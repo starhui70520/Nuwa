@@ -72,8 +72,9 @@ final class DraftStore: ObservableObject {
         }
 
         let isOpenAIMode = !settings.isUsingDeepSeekAccount && settings.effectiveProtocol == .openai
-        if isOpenAIMode && !isImage {
-            onToast("OpenAI 兼容模式暂仅支持上传图片，如需上传文档请切换为 Anthropic 兼容协议或登录 DeepSeek 账号")
+        let openAICap = isOpenAIMode ? AIClient.openAIFileCapability(for: settings.effectiveBaseUrl) : .unknown
+        if isOpenAIMode && !isImage && openAICap == .unsupported && !AIClient.canInlineTextFile(name: fileName, size: data.count) {
+            onToast(AIClientError.openAIFilesUnsupported.localizedDescription)
             return
         }
 
@@ -86,7 +87,14 @@ final class DraftStore: ObservableObject {
                        current.attachments.contains(where: { $0.sourcePhotoAssetId == assetId }) {
                         return
                     }
-                    if isOpenAIMode {
+                    // OpenAI 模式下：
+                    // - 已确认不支持 /files：图片与 ≤200KB 纯文本直接本地就绪；
+                    // - 未知第三方端点：图片保持走通用 base64 image_url，仅文档按需探测 /files；
+                    // - 已确认支持 /files（如 DeepSeek 官方 / *.rankai.rankchord.com）：图片和文档均直传 /files。
+                    let shouldLocalReady = isOpenAIMode && (
+                        openAICap == .unsupported || (openAICap == .unknown && isImage)
+                    )
+                    if shouldLocalReady {
                         current.attachments.append(DraftAttachment(id: file.id, file: file, status: .done, sourcePhotoAssetId: sourcePhotoAssetId))
                         self.drafts[k] = current
                     } else {
@@ -115,14 +123,12 @@ final class DraftStore: ObservableObject {
               let idx = entry.attachments.firstIndex(where: { $0.id == fileId })
         else { return }
         let file = entry.attachments[idx].file
-        if !settings.isUsingDeepSeekAccount && settings.effectiveProtocol == .openai {
-            if file.isImage {
-                entry.attachments[idx].status = .done
-                drafts[k] = entry
-            } else {
-                onToast("OpenAI 兼容模式暂仅支持上传图片，请切换为 Anthropic 兼容协议后重试")
+        let isOpenAIMode = !settings.isUsingDeepSeekAccount && settings.effectiveProtocol == .openai
+        if isOpenAIMode {
+            // 用户手动重试时清空该端点的 unsupported 缓存，便于服务端刚上线 /files 时立即重探
+            if AIClient.openAIFileCapability(for: settings.effectiveBaseUrl) == .unsupported {
+                AIClient.clearOpenAIFileCapability(for: settings.effectiveBaseUrl)
             }
-            return
         }
         guard let url = AttachmentStore.localURL(for: file),
               let data = try? Data(contentsOf: url)
@@ -149,8 +155,11 @@ final class DraftStore: ObservableObject {
     ) {
         let secret = settings.activeSecret
         let useAccount = settings.isUsingDeepSeekAccount
+        let apiProtocol = settings.effectiveProtocol
+        let isOpenAIMode = !useAccount && apiProtocol == .openai
         let baseUrl = settings.effectiveBaseUrl
         let purpose = AttachmentStore.uploadPurpose(fileName: file.name, isImage: file.isImage)
+        let scope = AIClient.providerScope(apiProtocol: apiProtocol, useAccount: useAccount, baseUrl: baseUrl, secret: secret)
 
         Task {
             do {
@@ -161,18 +170,35 @@ final class DraftStore: ObservableObject {
                     purpose: purpose,
                     secret: secret,
                     useAccount: useAccount,
-                    baseUrl: baseUrl
+                    baseUrl: baseUrl,
+                    apiProtocol: apiProtocol
                 )
                 guard var entry = drafts[k],
                       let idx = entry.attachments.firstIndex(where: { $0.id == fileId })
                 else { return }
                 entry.attachments[idx].file.serverId = serverId
+                entry.attachments[idx].file.serverIdScope = scope
                 entry.attachments[idx].status = .done
                 drafts[k] = entry
             } catch {
                 guard var entry = drafts[k],
                       let idx = entry.attachments.firstIndex(where: { $0.id == fileId })
                 else { return }
+                if isOpenAIMode && AIClient.isOpenAIFilesEndpointUnsupportedError(error) {
+                    AIClient.setOpenAIFileCapability(.unsupported, for: baseUrl)
+                    if file.isImage || AIClient.canInlineTextFile(name: file.name, size: file.size) {
+                        entry.attachments[idx].file.serverId = nil
+                        entry.attachments[idx].file.serverIdScope = nil
+                        entry.attachments[idx].status = .done
+                        drafts[k] = entry
+                        return
+                    }
+                    let msg = AIClientError.openAIFilesUnsupported.localizedDescription
+                    entry.attachments[idx].status = .failed(msg)
+                    drafts[k] = entry
+                    onToast(msg)
+                    return
+                }
                 entry.attachments[idx].status = .failed(error.localizedDescription)
                 drafts[k] = entry
                 let desc = error.localizedDescription
@@ -833,7 +859,7 @@ final class ChatStore: ObservableObject {
 
     // MARK: - Attachment Preparation & Re-upload Recovery
 
-    private func saveServerIds(sessionId: UUID, map: [String: String]) {
+    private func saveServerIds(sessionId: UUID, map: [String: String], scope: String) {
         guard !Task.isCancelled, !map.isEmpty,
               let sIdx = sessions.firstIndex(where: { $0.id == sessionId })
         else { return }
@@ -842,6 +868,7 @@ final class ChatStore: ObservableObject {
                 let localId = sessions[sIdx].messages[mIdx].files[fIdx].id
                 if let newServerId = map[localId] {
                     sessions[sIdx].messages[mIdx].files[fIdx].serverId = newServerId
+                    sessions[sIdx].messages[mIdx].files[fIdx].serverIdScope = scope
                 }
             }
         }
@@ -856,10 +883,11 @@ final class ChatStore: ObservableObject {
     ) async throws -> (history: [ChatMessage], question: ChatMessage) {
         let secret = settings.activeSecret
         let useAccount = settings.isUsingDeepSeekAccount
+        let apiProtocol = settings.effectiveProtocol
+        let isOpenAIMode = !useAccount && apiProtocol == .openai
         let baseUrl = settings.effectiveBaseUrl
-        guard useAccount || settings.effectiveProtocol == .anthropic else {
-            return (history, question)
-        }
+        let currentScope = AIClient.providerScope(apiProtocol: apiProtocol, useAccount: useAccount, baseUrl: baseUrl, secret: secret)
+        let openAICap = isOpenAIMode ? AIClient.openAIFileCapability(for: baseUrl) : .unknown
 
         let liveById: [UUID: ChatMessage]
         if let s = sessions.first(where: { $0.id == sessionId }) {
@@ -870,9 +898,22 @@ final class ChatStore: ObservableObject {
         let liveQuestion = liveById[question.id] ?? question
         let liveHistory = history.map { liveById[$0.id] ?? $0 }
 
+        if isOpenAIMode && openAICap == .unsupported {
+            if liveQuestion.files.contains(where: { !$0.isImage && !AIClient.canInlineTextFile(name: $0.name, size: $0.size) }) {
+                throw AIClientError.openAIFilesUnsupported
+            }
+            return (liveHistory, liveQuestion)
+        }
+
         var uploadedMap: [String: String] = [:]
 
-        for file in liveQuestion.files where file.serverId == nil {
+        for file in liveQuestion.files {
+            if AIClient.isServerIdUsable(file.serverId, scope: file.serverIdScope, currentScope: currentScope, isOpenAI: isOpenAIMode) {
+                continue
+            }
+            if isOpenAIMode && openAICap == .unknown && file.isImage {
+                continue
+            }
             try Task.checkCancellation()
             guard let url = AttachmentStore.localURL(for: file),
                   let rawData = try? Data(contentsOf: url)
@@ -881,62 +922,78 @@ final class ChatStore: ObservableObject {
                 ? AttachmentStore.normalizeImageForUpload(data: rawData, fileName: file.name)
                 : (data: rawData, fileName: file.name, mimeType: file.mimeType)
             let purpose = AttachmentStore.uploadPurpose(fileName: normalized.fileName, isImage: file.isImage)
-            let serverId: String
             do {
-                serverId = try await AIClient.uploadFile(
+                let serverId = try await AIClient.uploadFile(
                     data: normalized.data,
                     fileName: normalized.fileName,
                     mimeType: normalized.mimeType,
                     purpose: purpose,
                     secret: secret,
                     useAccount: useAccount,
-                    baseUrl: baseUrl
+                    baseUrl: baseUrl,
+                    apiProtocol: apiProtocol
                 )
+                uploadedMap[file.id] = serverId
             } catch {
                 if error is CancellationError || (error as? URLError)?.code == .cancelled {
                     throw error
+                }
+                if isOpenAIMode && AIClient.isOpenAIFilesEndpointUnsupportedError(error) {
+                    AIClient.setOpenAIFileCapability(.unsupported, for: baseUrl)
+                    if file.isImage || AIClient.canInlineTextFile(name: file.name, size: file.size) {
+                        continue
+                    }
+                    throw AIClientError.openAIFilesUnsupported
                 }
                 if case AIClientError.uploadFailed = error {
                     throw error
                 }
                 throw AIClientError.uploadFailed(error.localizedDescription)
             }
-            uploadedMap[file.id] = serverId
         }
         if !uploadedMap.isEmpty {
-            saveServerIds(sessionId: sessionId, map: uploadedMap)
+            saveServerIds(sessionId: sessionId, map: uploadedMap, scope: currentScope)
         }
 
-        let activeCompactions = sessions.first(where: { $0.id == sessionId })?.compactions
-        let projectedHistory = ContextCompaction.projectContextItems(history: liveHistory, compactions: activeCompactions)
-        var imageBudget = max(0, AIClient.maxRequestImages - liveQuestion.files.filter(\.isImage).count)
-        for item in projectedHistory.reversed() {
-            guard case .round(let msg, _) = item else { continue }
-            for file in msg.files.reversed() {
-                if file.isImage {
-                    if imageBudget <= 0 { continue }
-                    imageBudget -= 1
-                }
-                guard file.serverId == nil, uploadedMap[file.id] == nil else { continue }
-                try Task.checkCancellation()
-                guard let url = AttachmentStore.localURL(for: file),
-                      let rawData = try? Data(contentsOf: url)
-                else { continue }
-                let normalized = file.isImage
-                    ? AttachmentStore.normalizeImageForUpload(data: rawData, fileName: file.name)
-                    : (data: rawData, fileName: file.name, mimeType: file.mimeType)
-                let purpose = AttachmentStore.uploadPurpose(fileName: normalized.fileName, isImage: file.isImage)
-                if let serverId = try? await AIClient.uploadFile(
-                    data: normalized.data,
-                    fileName: normalized.fileName,
-                    mimeType: normalized.mimeType,
-                    purpose: purpose,
-                    secret: secret,
-                    useAccount: useAccount,
-                    baseUrl: baseUrl
-                ) {
-                    uploadedMap[file.id] = serverId
-                    saveServerIds(sessionId: sessionId, map: [file.id: serverId])
+        let latestCap = isOpenAIMode ? AIClient.openAIFileCapability(for: baseUrl) : .deepseekFlat
+        if !isOpenAIMode || latestCap == .deepseekFlat || latestCap == .openaiNested {
+            let activeCompactions = sessions.first(where: { $0.id == sessionId })?.compactions
+            let projectedHistory = ContextCompaction.projectContextItems(history: liveHistory, compactions: activeCompactions)
+            var imageBudget = max(0, AIClient.maxRequestImages - liveQuestion.files.filter(\.isImage).count)
+            for item in projectedHistory.reversed() {
+                guard case .round(let msg, _) = item else { continue }
+                for file in msg.files.reversed() {
+                    if isOpenAIMode && AIClient.openAIFileCapability(for: baseUrl) == .unsupported {
+                        break
+                    }
+                    if file.isImage {
+                        if imageBudget <= 0 { continue }
+                        imageBudget -= 1
+                    }
+                    guard !AIClient.isServerIdUsable(file.serverId, scope: file.serverIdScope, currentScope: currentScope, isOpenAI: isOpenAIMode),
+                          uploadedMap[file.id] == nil
+                    else { continue }
+                    try Task.checkCancellation()
+                    guard let url = AttachmentStore.localURL(for: file),
+                          let rawData = try? Data(contentsOf: url)
+                    else { continue }
+                    let normalized = file.isImage
+                        ? AttachmentStore.normalizeImageForUpload(data: rawData, fileName: file.name)
+                        : (data: rawData, fileName: file.name, mimeType: file.mimeType)
+                    let purpose = AttachmentStore.uploadPurpose(fileName: normalized.fileName, isImage: file.isImage)
+                    if let serverId = try? await AIClient.uploadFile(
+                        data: normalized.data,
+                        fileName: normalized.fileName,
+                        mimeType: normalized.mimeType,
+                        purpose: purpose,
+                        secret: secret,
+                        useAccount: useAccount,
+                        baseUrl: baseUrl,
+                        apiProtocol: apiProtocol
+                    ) {
+                        uploadedMap[file.id] = serverId
+                        saveServerIds(sessionId: sessionId, map: [file.id: serverId], scope: currentScope)
+                    }
                 }
             }
         }
@@ -960,6 +1017,7 @@ final class ChatStore: ObservableObject {
                    targetServerIds.contains(sid),
                    AttachmentStore.localURL(for: sessions[sIdx].messages[mIdx].files[fIdx]) != nil {
                     sessions[sIdx].messages[mIdx].files[fIdx].serverId = nil
+                    sessions[sIdx].messages[mIdx].files[fIdx].serverIdScope = nil
                     clearedAny = true
                 }
             }
@@ -1009,6 +1067,13 @@ final class ChatStore: ObservableObject {
             var cachedPrepared: (history: [ChatMessage], question: ChatMessage)?
             var cachedRecalled: RecalledMemoryResult?
             var didPreSendPrepare = false
+            var openAIFileStyleOverride: OpenAIFileBlockStyle?
+            var openAIFormatRetried = false
+            var openAIForceInlineFallback = false
+            var openAISearchModeOverride: OpenAISearchMode?
+            var triedOpenAISearchModes: Set<OpenAISearchMode> = []
+            var openAIDisableThinking = false
+            let isOpenAIMode = !useAccount && apiProtocol == .openai
             let maxFileRetries = 2
             let maxSkippedBadImages = 60
 
@@ -1016,6 +1081,14 @@ final class ChatStore: ObservableObject {
                 guard generationID == generation else { return }
                 var receivedContent = false
                 var working: ChatMessage?
+                let currentOpenAIFileStyle: OpenAIFileBlockStyle = openAIFileStyleOverride
+                    ?? (AIClient.openAIFileCapability(for: baseUrl) == .openaiNested ? .openaiNested : .deepseekFlat)
+                let activeOpenAISearchMode: OpenAISearchMode = (isOpenAIMode && searchEnabled && !omitExtendedFor1M)
+                    ? (openAISearchModeOverride ?? AIClient.openAISearchMode(for: baseUrl, model: model))
+                    : .none
+                let activeOpenAIIncludeThinking: Bool = isOpenAIMode
+                    && !openAIDisableThinking
+                    && AIClient.shouldIncludeOpenAIThinking(for: baseUrl, model: model)
                 do {
                     let prepared: (history: [ChatMessage], question: ChatMessage)
                     if let existingPrepared = cachedPrepared {
@@ -1098,7 +1171,11 @@ final class ChatStore: ObservableObject {
                         latestReminder: latestReminder,
                         omitExtendedFor1M: omitExtendedFor1M,
                         rejectedFileIds: rejectedHistoryImageIds,
-                        imageCap: imageCap
+                        imageCap: imageCap,
+                        openAIFileBlockStyle: currentOpenAIFileStyle,
+                        openAIForceInlineFallback: openAIForceInlineFallback,
+                        openAISearchMode: activeOpenAISearchMode,
+                        openAIIncludeThinking: activeOpenAIIncludeThinking
                     )
 
                     guard let initSIdx = sessions.firstIndex(where: { $0.id == sessionId }),
@@ -1231,6 +1308,41 @@ final class ChatStore: ObservableObject {
                     draft.status = .done
                     let fallbackTitle = question.content.trimmingCharacters(in: .whitespacesAndNewlines)
                     commitReply(draft, sessionId: sessionId, title: pendingTitle ?? (fallbackTitle.isEmpty ? "新对话" : String(fallbackTitle.prefix(24))))
+                    break
+                } catch AIClientError.openAISearchParamRejected where !receivedContent && isOpenAIMode && activeOpenAISearchMode != .none {
+                    triedOpenAISearchModes.insert(activeOpenAISearchMode)
+                    let nextMode = AIClient.nextOpenAISearchFallback(
+                        current: activeOpenAISearchMode,
+                        tried: triedOpenAISearchModes,
+                        baseUrl: baseUrl
+                    )
+                    if nextMode == .none {
+                        AIClient.setOpenAISearchMode(.none, for: baseUrl, model: model)
+                    }
+                    openAISearchModeOverride = nextMode
+                    continue
+                } catch AIClientError.openAIThinkingParamRejected where !receivedContent && isOpenAIMode && activeOpenAIIncludeThinking && !openAIDisableThinking {
+                    AIClient.markOpenAIThinkingUnsupported(for: baseUrl, model: model)
+                    openAIDisableThinking = true
+                    continue
+                } catch AIClientError.openAIFileBlockRejected(let message) where !receivedContent && isOpenAIMode {
+                    if !openAIFormatRetried && currentOpenAIFileStyle == .deepseekFlat && !AIClient.isDeepSeekHost(baseUrl) {
+                        openAIFormatRetried = true
+                        openAIFileStyleOverride = .openaiNested
+                        continue
+                    }
+                    AIClient.setOpenAIFileCapability(.unsupported, for: baseUrl)
+                    let currentHasUnsupportedBinary = (cachedPrepared?.question.files ?? []).contains {
+                        !$0.isImage && !AIClient.canInlineTextFile(name: $0.name, size: $0.size)
+                    }
+                    if !openAIForceInlineFallback && !currentHasUnsupportedBinary {
+                        openAIForceInlineFallback = true
+                        continue
+                    }
+                    let fallbackErr: AIClientError = AIClient.isDeepSeekHost(baseUrl)
+                        ? .openAIModelFileUnsupported(message)
+                        : .openAIFilesUnsupported
+                    setStreamError(sessionId: sessionId, assistantId: assistantId, message: fallbackErr.localizedDescription)
                     break
                 } catch let err as AIClientError where !receivedContent && !omitExtendedFor1M && err.is32kInputLimit {
                     omitExtendedFor1M = true

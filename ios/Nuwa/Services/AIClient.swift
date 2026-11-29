@@ -12,11 +12,34 @@ enum AIStreamEvent {
     case disablePrefix
 }
 
+enum OpenAIFileBlockStyle: String {
+    case deepseekFlat
+    case openaiNested
+}
+
+enum OpenAIFileCapability: Equatable {
+    case deepseekFlat
+    case openaiNested
+    case unsupported
+    case unknown
+}
+
+enum OpenAISearchMode: String, Hashable {
+    case deepseekTools
+    case openaiWebSearchOptions
+    case none
+}
+
 enum AIClientError: LocalizedError {
     case missingConfiguration
     case invalidURL
     case httpError(Int, String)
     case uploadFailed(String)
+    case openAIFilesUnsupported
+    case openAIModelFileUnsupported(String)
+    case openAIFileBlockRejected(message: String)
+    case openAISearchParamRejected(message: String)
+    case openAIThinkingParamRejected(message: String)
     case streamError(String)
     case interruptedStream
     case unsupportedImage(historyFileIds: [String], message: String)
@@ -74,6 +97,20 @@ enum AIClientError: LocalizedError {
             let clean = detail.trimmingCharacters(in: .whitespacesAndNewlines)
             if clean.isEmpty { return "附件上传失败" }
             return clean.hasPrefix("附件上传失败") || clean.hasPrefix("上传失败") ? clean : "附件上传失败：\(clean)"
+        case .openAIFilesUnsupported:
+            return "当前接口不支持上传文档，仅支持图片及 200KB 以内的纯文本/代码文件，如需解析文档请切换 DeepSeek 官方或 Anthropic 协议。"
+        case .openAIModelFileUnsupported(let message):
+            let clean = message.trimmingCharacters(in: .whitespacesAndNewlines)
+            return clean.isEmpty ? "当前模型或接口暂不支持读取该文件附件。" : "当前模型暂不支持读取该文件：\(clean)"
+        case .openAIFileBlockRejected(let message):
+            let clean = message.trimmingCharacters(in: .whitespacesAndNewlines)
+            return clean.isEmpty ? "当前接口不支持文件附件格式。" : clean
+        case .openAISearchParamRejected(let message):
+            let clean = message.trimmingCharacters(in: .whitespacesAndNewlines)
+            return clean.isEmpty ? "当前接口或模型不支持联网搜索参数。" : clean
+        case .openAIThinkingParamRejected(let message):
+            let clean = message.trimmingCharacters(in: .whitespacesAndNewlines)
+            return clean.isEmpty ? "当前接口或模型不支持深度思考参数。" : clean
         case .streamError(let message):
             return message
         case .interruptedStream:
@@ -102,16 +139,21 @@ enum AIClientError: LocalizedError {
     fileprivate func invalidatedFiles(in messages: [[String: Any]]) -> AIClientError? {
         guard case .httpError(400, let message) = self,
               message.range(
-                of: #"file_ids do not exist or are not created under your account|file data not found for file_id|\.source\.file_id: invalid file_id"#,
+                of: #"file_ids? do(?:es)? not exist or (?:are|is) not created under your account|file data not found for file_id|(?:\.source)?\.?file_id[:\s]+invalid file_id|invalid file_id"#,
                 options: [.regularExpression, .caseInsensitive]
               ) != nil
         else { return nil }
         let sentIds = Set(messages.flatMap { payload -> [String] in
             guard payload["role"] as? String == "user",
                   let blocks = payload["content"] as? [[String: Any]] else { return [] }
-            return blocks.compactMap { ($0["source"] as? [String: Any])?["file_id"] as? String }
+            return blocks.compactMap { block -> String? in
+                if let fid = (block["source"] as? [String: Any])?["file_id"] as? String, !fid.isEmpty { return fid }
+                if let fid = block["file_id"] as? String, !fid.isEmpty { return fid }
+                if let fid = (block["file"] as? [String: Any])?["file_id"] as? String, !fid.isEmpty { return fid }
+                return nil
+            }
         })
-        let regex = try? NSRegularExpression(pattern: #"file-api-[\w-]+"#)
+        let regex = try? NSRegularExpression(pattern: #"file-(?:api|rk)-[\w-]+|\bfile-[a-zA-Z0-9_-]{12,}\b"#)
         let range = NSRange(message.startIndex..., in: message)
         let mentioned = Set((regex?.matches(in: message, range: range) ?? []).compactMap {
             Range($0.range, in: message).map { String(message[$0]) }
@@ -247,7 +289,274 @@ enum AIClient {
         throw AIClientError.httpError(http.statusCode, msg)
     }
 
-    // MARK: - Files API Upload (1:1 client.ts uploadFile)
+    // MARK: - OpenAI Files API Capability & Scope Isolation
+
+    private struct CachedOpenAICapability {
+        let cap: OpenAIFileCapability
+        let expiresAt: Date?
+    }
+
+    private struct CachedOpenAISearchMode {
+        let mode: OpenAISearchMode
+        let expiresAt: Date?
+    }
+
+    private static let capabilityLock = NSLock()
+    private static var openAICapabilityCache: [String: CachedOpenAICapability] = [:]
+    private static var openAISearchCache: [String: CachedOpenAISearchMode] = [:]
+    private static var openAIThinkingUnsupportedCache: [String: Date] = [:]
+    static let maxInlineTextFileBytes = 200 * 1024
+
+    private static let inlineTextExtensions: Set<String> = [
+        "txt", "md", "markdown", "mkd", "csv", "tsv", "json", "json5", "jsonl", "yaml", "yml",
+        "toml", "ini", "cfg", "conf", "env", "log", "xml", "html", "htm", "css", "scss", "less",
+        "js", "jsx", "mjs", "cjs", "ts", "tsx", "mts", "cts", "py", "pyi", "java", "kt", "kts",
+        "swift", "m", "mm", "h", "hpp", "c", "cc", "cpp", "cxx", "cs", "go", "rs", "rb", "php",
+        "sh", "bash", "zsh", "fish", "ps1", "bat", "cmd", "sql", "graphql", "gql", "proto",
+        "vue", "svelte", "astro", "dart", "lua", "r", "scala", "groovy", "gradle", "cmake",
+        "dockerfile", "makefile", "diff", "patch", "tex", "rst", "adoc", "org", "properties",
+        "plist", "srt", "vtt", "svg",
+    ]
+
+    static func isDeepSeekHost(_ baseUrl: String) -> Bool {
+        let host = URL(string: normalizeOrigin(baseUrl))?.host?.lowercased() ?? ""
+        return host == "deepseek.com" || host.hasSuffix(".deepseek.com")
+    }
+
+    static func isRankAIHost(_ baseUrl: String) -> Bool {
+        let host = URL(string: normalizeOrigin(baseUrl))?.host?.lowercased() ?? ""
+        return host == "rankai.rankchord.com" || host.hasSuffix(".rankai.rankchord.com")
+    }
+
+    static func isOpenAIOfficialHost(_ baseUrl: String) -> Bool {
+        let host = URL(string: normalizeOrigin(baseUrl))?.host?.lowercased() ?? ""
+        return host == "api.openai.com" || host.hasSuffix(".openai.com")
+    }
+
+    static func isKnownDeepSeekFilesHost(_ baseUrl: String) -> Bool {
+        isDeepSeekHost(baseUrl) || isRankAIHost(baseUrl)
+    }
+
+    private static func modelScopeKey(baseUrl: String, model: String) -> String {
+        "\(normalizeOrigin(baseUrl).lowercased())::\(model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())"
+    }
+
+    static func openAISearchMode(for baseUrl: String, model: String) -> OpenAISearchMode {
+        let key = modelScopeKey(baseUrl: baseUrl, model: model)
+        capabilityLock.lock()
+        defer { capabilityLock.unlock() }
+        if let entry = openAISearchCache[key] {
+            if let exp = entry.expiresAt, Date() >= exp {
+                openAISearchCache.removeValue(forKey: key)
+            } else {
+                return entry.mode
+            }
+        }
+        if isDeepSeekHost(baseUrl) || isRankAIHost(baseUrl) {
+            return .deepseekTools
+        }
+        if isOpenAIOfficialHost(baseUrl) {
+            return .openaiWebSearchOptions
+        }
+        return model.lowercased().contains("deepseek") ? .deepseekTools : .openaiWebSearchOptions
+    }
+
+    static func setOpenAISearchMode(_ mode: OpenAISearchMode, for baseUrl: String, model: String) {
+        let key = modelScopeKey(baseUrl: baseUrl, model: model)
+        let expiresAt: Date? = mode == .none
+            ? Date().addingTimeInterval(isRankAIHost(baseUrl) ? 120 : 600)
+            : nil
+        capabilityLock.lock()
+        openAISearchCache[key] = CachedOpenAISearchMode(mode: mode, expiresAt: expiresAt)
+        capabilityLock.unlock()
+    }
+
+    static func nextOpenAISearchFallback(
+        current: OpenAISearchMode,
+        tried: Set<OpenAISearchMode>,
+        baseUrl: String
+    ) -> OpenAISearchMode {
+        if current == .deepseekTools && !tried.contains(.openaiWebSearchOptions) && !isDeepSeekHost(baseUrl) {
+            return .openaiWebSearchOptions
+        }
+        if current == .openaiWebSearchOptions && !tried.contains(.deepseekTools) && !isOpenAIOfficialHost(baseUrl) {
+            return .deepseekTools
+        }
+        return .none
+    }
+
+    static func shouldIncludeOpenAIThinking(for baseUrl: String, model: String) -> Bool {
+        guard isDeepSeekHost(baseUrl) || isRankAIHost(baseUrl) else { return false }
+        let key = modelScopeKey(baseUrl: baseUrl, model: model)
+        capabilityLock.lock()
+        defer { capabilityLock.unlock() }
+        if let exp = openAIThinkingUnsupportedCache[key] {
+            if Date() < exp { return false }
+            openAIThinkingUnsupportedCache.removeValue(forKey: key)
+        }
+        return true
+    }
+
+    static func markOpenAIThinkingUnsupported(for baseUrl: String, model: String) {
+        let key = modelScopeKey(baseUrl: baseUrl, model: model)
+        let exp = Date().addingTimeInterval(isRankAIHost(baseUrl) ? 120 : 600)
+        capabilityLock.lock()
+        openAIThinkingUnsupportedCache[key] = exp
+        capabilityLock.unlock()
+    }
+
+    static func isOpenAISearchParamRejectedError(_ error: Error) -> Bool {
+        guard case AIClientError.httpError(let status, let msg) = error, status == 400 || status == 422 else {
+            return false
+        }
+        if msg.range(
+            of: #"file_ids? do(?:es)? not exist or (?:are|is) not created under your account|file data not found for file_id|invalid file_id"#,
+            options: [.regularExpression, .caseInsensitive]
+        ) != nil {
+            return false
+        }
+        return msg.range(
+            of: #"deepseek_web_search|deepseek_read_url|web_search_options|web_search.*not supported|(?:invalid|unknown|unsupported|unrecognized|unexpected).*(?:tool|web_search)|(?:tools?|web_search_options).*(?:not supported|not allowed|not permitted|extra_forbidden|invalid|unknown)|does not support.*(?:tools?|web_search|search)|not supported.*search"#,
+            options: [.regularExpression, .caseInsensitive]
+        ) != nil
+    }
+
+    static func isOpenAIThinkingParamRejectedError(_ error: Error) -> Bool {
+        guard case AIClientError.httpError(let status, let msg) = error, status == 400 || status == 422 else {
+            return false
+        }
+        return msg.range(
+            of: #"(?:unknown|unrecognized|unexpected|invalid|unsupported).*(?:parameter|field|property).*thinking|thinking.*(?:not supported|not allowed|not permitted|extra_forbidden|unknown|invalid|unsupported)|extra_forbidden.*thinking"#,
+            options: [.regularExpression, .caseInsensitive]
+        ) != nil
+    }
+
+    static func openAIFileCapability(for baseUrl: String) -> OpenAIFileCapability {
+        let key = normalizeOrigin(baseUrl).lowercased()
+        capabilityLock.lock()
+        defer { capabilityLock.unlock() }
+        if let entry = openAICapabilityCache[key] {
+            if let exp = entry.expiresAt, Date() >= exp {
+                openAICapabilityCache.removeValue(forKey: key)
+            } else {
+                return entry.cap
+            }
+        }
+        return isKnownDeepSeekFilesHost(baseUrl) ? .deepseekFlat : .unknown
+    }
+
+    static func setOpenAIFileCapability(_ cap: OpenAIFileCapability, for baseUrl: String) {
+        let key = normalizeOrigin(baseUrl).lowercased()
+        let expiresAt: Date? = cap == .unsupported
+            ? Date().addingTimeInterval(isRankAIHost(baseUrl) ? 120 : 600)
+            : nil
+        capabilityLock.lock()
+        openAICapabilityCache[key] = CachedOpenAICapability(cap: cap, expiresAt: expiresAt)
+        capabilityLock.unlock()
+    }
+
+    static func clearOpenAIFileCapability(for baseUrl: String? = nil) {
+        capabilityLock.lock()
+        if let baseUrl {
+            openAICapabilityCache.removeValue(forKey: normalizeOrigin(baseUrl).lowercased())
+        } else {
+            openAICapabilityCache.removeAll()
+        }
+        capabilityLock.unlock()
+    }
+
+    private static func hashSecretFingerprint(_ secret: String) -> String {
+        let trimmed = secret.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "none" }
+        var hash: UInt32 = 0x811c9dc5
+        for byte in trimmed.utf8 {
+            hash ^= UInt32(byte)
+            hash = hash &* 0x01000193
+        }
+        return String(hash, radix: 16)
+    }
+
+    static func providerScope(apiProtocol: ApiProtocol, useAccount: Bool, baseUrl: String, secret: String) -> String {
+        let fp = hashSecretFingerprint(secret)
+        if useAccount {
+            return "dsh:\(deepSeekOrigin):\(fp)"
+        }
+        let origin = normalizeOrigin(baseUrl).lowercased()
+        return "\(apiProtocol.rawValue):\(origin):\(fp)"
+    }
+
+    static func isServerIdUsable(_ serverId: String?, scope: String?, currentScope: String, isOpenAI: Bool) -> Bool {
+        guard let sid = serverId, !sid.isEmpty else { return false }
+        if let scope, !scope.isEmpty {
+            return scope == currentScope
+        }
+        // 旧版无 scope 的历史附件仅允许在 DeepSeek / Anthropic 原有通道兼容复用，避免泄漏给第三方 OpenAI 网关
+        if !isOpenAI { return true }
+        return currentScope.contains("deepseek.com")
+    }
+
+    static func canInlineTextFile(name: String, size: Int) -> Bool {
+        guard size > 0 && size <= maxInlineTextFileBytes else { return false }
+        let ext = (name as NSString).pathExtension.lowercased()
+        return !ext.isEmpty && inlineTextExtensions.contains(ext)
+    }
+
+    static func readInlineTextFile(for file: FileAttachment) -> String? {
+        guard !file.isImage,
+              canInlineTextFile(name: file.name, size: file.size),
+              let url = AttachmentStore.localURL(for: file),
+              let data = try? Data(contentsOf: url),
+              !data.isEmpty,
+              data.count <= maxInlineTextFileBytes,
+              !data.contains(0),
+              let text = String(data: data, encoding: .utf8)
+        else { return nil }
+        let safeName = file.name.replacingOccurrences(of: "\"", with: "'")
+        return "<attached_file name=\"\(safeName)\">\n\(text)\n</attached_file>"
+    }
+
+    static func isOpenAIFilesEndpointUnsupportedError(_ error: Error) -> Bool {
+        if case AIClientError.decodingError = error { return true }
+        if case AIClientError.openAIFilesUnsupported = error { return true }
+        guard case AIClientError.httpError(let status, let msg) = error else { return false }
+        if status == 404 || status == 405 || status == 501 { return true }
+        if status == 400 || status == 422 {
+            return msg.range(
+                of: #"(?:files? endpoint|\/files).*(?:not supported|not implemented|not found)|unsupported.*(?:endpoint|route|purpose)|unknown endpoint|not implemented"#,
+                options: [.regularExpression, .caseInsensitive]
+            ) != nil
+        }
+        return false
+    }
+
+    static func isOpenAIModelFileUnsupportedError(_ error: Error) -> Bool {
+        guard case AIClientError.httpError(let status, let msg) = error, status == 400 || status == 422 else {
+            return false
+        }
+        return msg.range(
+            of: #"does not support.*(?:file|document|multimodal|attachment)|model.*not support.*file|file.*not supported by (?:this )?model"#,
+            options: [.regularExpression, .caseInsensitive]
+        ) != nil
+    }
+
+    static func isOpenAIFileBlockRejectedError(_ error: Error) -> Bool {
+        guard case AIClientError.httpError(let status, let msg) = error, status == 400 || status == 422 else {
+            return false
+        }
+        // 已失效的 file_id 交由重传自愈逻辑处理，不要误判为格式不支持
+        if msg.range(
+            of: #"file_ids? do(?:es)? not exist or (?:are|is) not created under your account|file data not found for file_id|(?:\.source)?\.?file_id[:\s]+invalid file_id|invalid file_id"#,
+            options: [.regularExpression, .caseInsensitive]
+        ) != nil {
+            return false
+        }
+        return msg.range(
+            of: #"(?:invalid|unknown|unsupported).*(?:content.*type|part.*type|type.*['"]?file['"]?|variant.*['"]?file['"]?)|expected.*(?:text|image_url)|missing.*(?:field|required).*(?:file|file_id)|extra_forbidden.*file_id|file_id.*not permitted|invalid_type.*file|content\.\d+\.type"#,
+            options: [.regularExpression, .caseInsensitive]
+        ) != nil
+    }
+
+    // MARK: - Files API Upload (1:1 client.ts uploadFile, supports Anthropic & OpenAI)
 
     static func uploadFile(
         data: Data,
@@ -256,18 +565,25 @@ enum AIClient {
         purpose: String?,
         secret: String,
         useAccount: Bool,
-        baseUrl: String
+        baseUrl: String,
+        apiProtocol: ApiProtocol = .anthropic
     ) async throws -> String {
-        guard let url = resolveAnthropicEndpoint(baseUrl, useAccount: useAccount, path: "files") else {
+        let isOpenAI = !useAccount && apiProtocol == .openai
+        let resolvedURL: URL? = isOpenAI
+            ? resolveOpenAIEndpoint(baseUrl, endpoint: "files")
+            : resolveAnthropicEndpoint(baseUrl, useAccount: useAccount, path: "files")
+        guard let url = resolvedURL else {
             throw AIClientError.invalidURL
         }
         let boundary = "Boundary-\(UUID().uuidString)"
         var body = Data()
 
-        if let purpose {
+        // DeepSeek OpenAI Files API 要求 purpose 必填且必须排在 file 字段之前（图片使用 user_data）
+        let effectivePurpose: String? = isOpenAI ? (purpose ?? "user_data") : purpose
+        if let effectivePurpose {
             body.append("--\(boundary)\r\n".data(using: .utf8)!)
             body.append("Content-Disposition: form-data; name=\"purpose\"\r\n\r\n".data(using: .utf8)!)
-            body.append("\(purpose)\r\n".data(using: .utf8)!)
+            body.append("\(effectivePurpose)\r\n".data(using: .utf8)!)
         }
 
         let safeMime = mimeType.isEmpty ? "application/octet-stream" : mimeType
@@ -279,13 +595,19 @@ enum AIClient {
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
-        request.timeoutInterval = 60
+        // DeepSeek 服务端解析 PDF/Word/PPT 同步耗时最高可达 120s，上传超时放宽至 180s
+        request.timeoutInterval = 180
         request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
-        request.setValue(filesBetaHeader, forHTTPHeaderField: "anthropic-beta")
-        if useAccount {
-            request.setValue(secret, forHTTPHeaderField: "x-dsh-auth-token")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        if isOpenAI {
+            request.setValue("Bearer \(secret)", forHTTPHeaderField: "Authorization")
         } else {
-            request.setValue(secret, forHTTPHeaderField: "x-api-key")
+            request.setValue(filesBetaHeader, forHTTPHeaderField: "anthropic-beta")
+            if useAccount {
+                request.setValue(secret, forHTTPHeaderField: "x-dsh-auth-token")
+            } else {
+                request.setValue(secret, forHTTPHeaderField: "x-api-key")
+            }
         }
         request.httpBody = body
 
@@ -463,6 +785,10 @@ enum AIClient {
         let omitExtendedFor1M: Bool
         let rejectedFileIds: Set<String>
         let imageCap: Int
+        var openAIFileBlockStyle: OpenAIFileBlockStyle = .deepseekFlat
+        var openAIForceInlineFallback: Bool = false
+        var openAISearchMode: OpenAISearchMode = .none
+        var openAIIncludeThinking: Bool = false
     }
 
     /// 所有上下文压缩摘要统一走内置 RankAI 免费接口（关闭深度思考），不消耗用户自有额度。
@@ -555,7 +881,8 @@ enum AIClient {
         }
 
         let host = url.host?.lowercased() ?? ""
-        let isDeepSeekTarget = params.useAccount || host == "deepseek.com" || host.hasSuffix(".deepseek.com")
+        let isAnthropicOfficial = !params.useAccount && (host == "anthropic.com" || host.hasSuffix(".anthropic.com"))
+        let isDeepSeekTarget = params.useAccount || !isAnthropicOfficial
         let systemPrompt = params.customSystemPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? (isDeepSeekTarget ? defaultSystemPrompt : "")
             : params.customSystemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1147,15 +1474,85 @@ enum AIClient {
         ]
     }
 
-    private static func buildOpenAIUserContent(_ message: ChatMessage, imageParts: [[String: Any]]) -> Any? {
-        if imageParts.isEmpty {
-            return message.content.isEmpty ? nil : message.content
+    private static func makeOpenAIFilePart(fileId: String, style: OpenAIFileBlockStyle) -> [String: Any] {
+        switch style {
+        case .deepseekFlat:
+            return ["type": "file", "file_id": fileId]
+        case .openaiNested:
+            return ["type": "file", "file": ["file_id": fileId]]
         }
-        var parts = imageParts
+    }
+
+    private static func buildOpenAIUserTurn(
+        _ message: ChatMessage,
+        isHistory: Bool,
+        currentScope: String,
+        allowFileBlocks: Bool,
+        forceInlineImages: Bool,
+        fileBlockStyle: OpenAIFileBlockStyle,
+        rejectedFileIds: Set<String>,
+        totalImageBudget: inout Int,
+        inlineImageBudget: inout Int
+    ) -> (content: Any?, usedFileBlock: Bool) {
+        var mediaParts: [[String: Any]] = []
+        var inlineTextParts: [String] = []
+        var skippedBinaryNames: [String] = []
+        var usedFileBlock = false
+
+        for file in message.files {
+            if file.isImage {
+                guard totalImageBudget > 0 else { continue }
+                if allowFileBlocks,
+                   !forceInlineImages,
+                   let sid = file.serverId,
+                   isServerIdUsable(sid, scope: file.serverIdScope, currentScope: currentScope, isOpenAI: true),
+                   !rejectedFileIds.contains(sid) {
+                    mediaParts.append(makeOpenAIFilePart(fileId: sid, style: fileBlockStyle))
+                    totalImageBudget -= 1
+                    usedFileBlock = true
+                    continue
+                }
+                guard inlineImageBudget > 0 else { continue }
+                if let part = buildOpenAIImagePart(for: file) {
+                    mediaParts.append(part)
+                    totalImageBudget -= 1
+                    inlineImageBudget -= 1
+                }
+                continue
+            }
+
+            if allowFileBlocks,
+               let sid = file.serverId,
+               isServerIdUsable(sid, scope: file.serverIdScope, currentScope: currentScope, isOpenAI: true) {
+                mediaParts.append(makeOpenAIFilePart(fileId: sid, style: fileBlockStyle))
+                usedFileBlock = true
+                continue
+            }
+
+            if let inlineText = readInlineTextFile(for: file) {
+                inlineTextParts.append(inlineText)
+                continue
+            }
+            if isHistory {
+                skippedBinaryNames.append(file.name)
+            }
+        }
+
+        var textParts = inlineTextParts
         if !message.content.isEmpty {
-            parts.append(["type": "text", "text": message.content])
+            textParts.append(message.content)
         }
-        return parts
+        var finalText = textParts.joined(separator: "\n\n")
+        if finalText.isEmpty && mediaParts.isEmpty && !skippedBinaryNames.isEmpty {
+            finalText = skippedBinaryNames.map { "[附件: \($0)]" }.joined(separator: " ")
+        }
+        if mediaParts.isEmpty {
+            return (finalText.isEmpty ? nil : finalText, usedFileBlock)
+        }
+        if !finalText.isEmpty {
+            mediaParts.append(["type": "text", "text": finalText])
+        }
+        return (mediaParts, usedFileBlock)
     }
 
     private static func streamOpenAI(
@@ -1166,33 +1563,56 @@ enum AIClient {
             throw AIClientError.invalidURL
         }
 
-        let projected = ContextCompaction.projectContextItems(history: params.history, compactions: params.compactions)
-        var imageBudget = min(maxOpenAIInlineImages, max(0, params.imageCap))
-        var questionImageParts: [[String: Any]] = []
-        for file in params.question.files where file.isImage && imageBudget > 0 {
-            if let part = buildOpenAIImagePart(for: file) {
-                questionImageParts.append(part)
-                imageBudget -= 1
-            }
-        }
+        let currentScope = providerScope(
+            apiProtocol: .openai,
+            useAccount: false,
+            baseUrl: params.baseUrl,
+            secret: params.secret
+        )
+        let currentCap = openAIFileCapability(for: params.baseUrl)
+        let allowFileBlocks = !params.openAIForceInlineFallback && currentCap != .unsupported
 
-        var historyImagePartsByItem: [Int: [[String: Any]]] = [:]
-        if imageBudget > 0 {
-            for idx in stride(from: projected.count - 1, through: 0, by: -1) {
-                guard imageBudget > 0 else { break }
-                guard case .round(let question, _) = projected[idx] else { continue }
-                let userFiles = question.files
-                guard userFiles.contains(where: \.isImage) else { continue }
-                var collected: [[String: Any]] = []
-                for file in userFiles.reversed() where file.isImage && imageBudget > 0 {
-                    if let part = buildOpenAIImagePart(for: file) {
-                        collected.append(part)
-                        imageBudget -= 1
-                    }
-                }
-                if !collected.isEmpty {
-                    historyImagePartsByItem[idx] = collected.reversed()
-                }
+        let projected = ContextCompaction.projectContextItems(history: params.history, compactions: params.compactions)
+        var totalImageBudget = max(0, params.imageCap)
+        var inlineImageBudget = min(maxOpenAIInlineImages, totalImageBudget)
+        var usedFileBlocks = false
+
+        let currentTurn = buildOpenAIUserTurn(
+            params.question,
+            isHistory: false,
+            currentScope: currentScope,
+            allowFileBlocks: allowFileBlocks,
+            forceInlineImages: params.openAIForceInlineFallback,
+            fileBlockStyle: params.openAIFileBlockStyle,
+            rejectedFileIds: params.rejectedFileIds,
+            totalImageBudget: &totalImageBudget,
+            inlineImageBudget: &inlineImageBudget
+        )
+        usedFileBlocks = usedFileBlocks || currentTurn.usedFileBlock
+
+        var historyContentByItem: [Int: Any] = [:]
+        for idx in stride(from: projected.count - 1, through: 0, by: -1) {
+            guard case .round(let question, let reply) = projected[idx] else { continue }
+            var effectiveQuestion = question
+            if let recalledPrefix = reply.recalledMemory?.blockText, !recalledPrefix.isEmpty {
+                effectiveQuestion.content = effectiveQuestion.content.isEmpty
+                    ? recalledPrefix
+                    : "\(recalledPrefix)\n\n\(effectiveQuestion.content)"
+            }
+            let built = buildOpenAIUserTurn(
+                effectiveQuestion,
+                isHistory: true,
+                currentScope: currentScope,
+                allowFileBlocks: allowFileBlocks,
+                forceInlineImages: params.openAIForceInlineFallback,
+                fileBlockStyle: params.openAIFileBlockStyle,
+                rejectedFileIds: params.rejectedFileIds,
+                totalImageBudget: &totalImageBudget,
+                inlineImageBudget: &inlineImageBudget
+            )
+            usedFileBlocks = usedFileBlocks || built.usedFileBlock
+            if let content = built.content {
+                historyContentByItem[idx] = content
             }
         }
 
@@ -1208,14 +1628,8 @@ enum AIClient {
                 payloadMessages.append(["role": "user", "content": pair.userText])
                 payloadMessages.append(["role": "assistant", "content": pair.assistantText])
 
-            case .round(let question, let reply):
-                var effectiveQuestion = question
-                if let recalledPrefix = reply.recalledMemory?.blockText, !recalledPrefix.isEmpty {
-                    effectiveQuestion.content = effectiveQuestion.content.isEmpty
-                        ? recalledPrefix
-                        : "\(recalledPrefix)\n\n\(effectiveQuestion.content)"
-                }
-                guard let userContent = buildOpenAIUserContent(effectiveQuestion, imageParts: historyImagePartsByItem[idx] ?? []) else {
+            case .round(_, let reply):
+                guard let userContent = historyContentByItem[idx] else {
                     continue
                 }
                 payloadMessages.append(["role": "user", "content": userContent])
@@ -1223,7 +1637,7 @@ enum AIClient {
                 payloadMessages.append(["role": "assistant", "content": text])
             }
         }
-        if let currentContent = buildOpenAIUserContent(params.question, imageParts: questionImageParts) {
+        if let currentContent = currentTurn.content {
             payloadMessages.append(["role": "user", "content": currentContent])
         }
         if let prefix = params.prefixReply, prefix.canContinueReply {
@@ -1239,8 +1653,19 @@ enum AIClient {
             "messages": payloadMessages,
             "stream": true,
         ]
-        if url.host?.lowercased().contains("api.rankai.rankchord.com") == true {
+        if params.openAIIncludeThinking {
             body["thinking"] = ["type": params.thinkingEnabled ? "enabled" : "disabled"]
+        }
+        switch params.openAISearchMode {
+        case .deepseekTools:
+            body["tools"] = [
+                ["type": "deepseek_read_url", "name": "deepseek_read_url"],
+                ["type": "deepseek_web_search", "name": "deepseek_web_search"],
+            ]
+        case .openaiWebSearchOptions:
+            body["web_search_options"] = [String: Any]()
+        case .none:
+            break
         }
 
         var request = URLRequest(url: url)
@@ -1257,7 +1682,28 @@ enum AIClient {
         }
         if !(200...299).contains(http.statusCode) {
             let errText = try await collectErrorText(from: bytes)
-            throw AIClientError.httpError(http.statusCode, errText)
+            let err = AIClientError.httpError(http.statusCode, errText)
+            if let reportedCap = err.tooManyImagesLimit() {
+                throw AIClientError.tooManyImages(maxImages: reportedCap, message: errText)
+            }
+            if let invalidated = err.invalidatedFiles(in: payloadMessages) {
+                throw invalidated
+            }
+            if params.openAISearchMode != .none && isOpenAISearchParamRejectedError(err) {
+                throw AIClientError.openAISearchParamRejected(message: errText)
+            }
+            if params.openAIIncludeThinking && isOpenAIThinkingParamRejectedError(err) {
+                throw AIClientError.openAIThinkingParamRejected(message: errText)
+            }
+            if usedFileBlocks {
+                if isOpenAIModelFileUnsupportedError(err) {
+                    throw AIClientError.openAIModelFileUnsupported(errText)
+                }
+                if isOpenAIFileBlockRejectedError(err) {
+                    throw AIClientError.openAIFileBlockRejected(message: errText)
+                }
+            }
+            throw err
         }
         guard isEventStream(http) else {
             throw AIClientError.streamError("服务端没有返回流式回复。")
@@ -1268,6 +1714,43 @@ enum AIClient {
         var textIdx: Int?
         var finishReason: String?
         var sawDone = false
+        var confirmedCapabilities = false
+        var emittedSearchResult = false
+
+        func confirmOpenAICapabilitiesIfNeeded() {
+            guard !confirmedCapabilities else { return }
+            confirmedCapabilities = true
+            if usedFileBlocks {
+                setOpenAIFileCapability(
+                    params.openAIFileBlockStyle == .openaiNested ? .openaiNested : .deepseekFlat,
+                    for: params.baseUrl
+                )
+            }
+            if params.openAISearchMode != .none {
+                setOpenAISearchMode(params.openAISearchMode, for: params.baseUrl, model: params.model)
+            }
+        }
+
+        func emitOpenAIServerToolBlock(_ raw: [String: Any]) {
+            let blockDict = (raw["content_block"] as? [String: Any]) ?? raw
+            guard let parsed = parseAnthropicStartBlock(blockDict) else { return }
+            confirmOpenAICapabilitiesIfNeeded()
+            if case .webSearchResult = parsed {
+                emittedSearchResult = true
+            }
+            if let thIdx = thinkingIdx {
+                continuation.yield(.blockStop(index: thIdx))
+                thinkingIdx = nil
+            }
+            if let tIdx = textIdx {
+                continuation.yield(.blockStop(index: tIdx))
+                textIdx = nil
+            }
+            let idx = blockIndex
+            blockIndex += 1
+            continuation.yield(.blockStart(index: idx, block: parsed))
+            continuation.yield(.blockStop(index: idx))
+        }
 
         for try await rawLine in bytes.lines {
             try Task.checkCancellation()
@@ -1292,12 +1775,63 @@ enum AIClient {
                     continuation.yield(.usage(inputTokens: promptTokens, outputTokens: completionTokens))
                 }
             }
+            if let topEvent = obj["server_tool_event"] as? [String: Any] {
+                emitOpenAIServerToolBlock(topEvent)
+            }
+            if !emittedSearchResult {
+                if let rawResults = obj["search_results"] as? [[String: Any]], !rawResults.isEmpty {
+                    let items: [WebSearchResultItem] = rawResults.compactMap { item in
+                        guard let u = item["url"] as? String, !u.isEmpty else { return nil }
+                        let title = (item["title"] as? String) ?? u
+                        return WebSearchResultItem(
+                            url: u,
+                            title: title,
+                            snippet: item["snippet"] as? String,
+                            siteName: item["site_name"] as? String,
+                            siteIcon: item["site_icon"] as? String,
+                            pageAge: item["page_age"] as? String
+                        )
+                    }
+                    if !items.isEmpty {
+                        emittedSearchResult = true
+                        confirmOpenAICapabilitiesIfNeeded()
+                        let idx = blockIndex
+                        blockIndex += 1
+                        continuation.yield(.blockStart(index: idx, block: .webSearchResult(id: UUID(), toolUseId: "openai_search", kind: "search", items: items, errorCode: nil)))
+                        continuation.yield(.blockStop(index: idx))
+                    }
+                } else if let rawCitations = obj["citations"] as? [String], !rawCitations.isEmpty {
+                    let items: [WebSearchResultItem] = rawCitations.compactMap { rawUrl in
+                        let trimmed = rawUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !trimmed.isEmpty else { return nil }
+                        return WebSearchResultItem(url: trimmed, title: trimmed, snippet: nil, siteName: nil, siteIcon: nil, pageAge: nil)
+                    }
+                    if !items.isEmpty {
+                        emittedSearchResult = true
+                        confirmOpenAICapabilitiesIfNeeded()
+                        let idx = blockIndex
+                        blockIndex += 1
+                        continuation.yield(.blockStart(index: idx, block: .webSearchResult(id: UUID(), toolUseId: "openai_citations", kind: "search", items: items, errorCode: nil)))
+                        continuation.yield(.blockStop(index: idx))
+                    }
+                }
+            }
             guard let choices = obj["choices"] as? [[String: Any]], let first = choices.first else { continue }
+            if let choiceEvent = first["server_tool_event"] as? [String: Any] {
+                emitOpenAIServerToolBlock(choiceEvent)
+            }
             if let fr = first["finish_reason"] as? String { finishReason = fr }
             guard let delta = first["delta"] as? [String: Any] else { continue }
 
+            if let toolCalls = delta["server_tool_calls"] as? [[String: Any]], !toolCalls.isEmpty {
+                for call in toolCalls {
+                    emitOpenAIServerToolBlock(call)
+                }
+            }
+
             let reasoning = (delta["reasoning_content"] as? String) ?? (delta["reasoning"] as? String)
             if let reasoning, !reasoning.isEmpty {
+                confirmOpenAICapabilitiesIfNeeded()
                 if let tIdx = textIdx {
                     continuation.yield(.blockStop(index: tIdx))
                     textIdx = nil
@@ -1312,6 +1846,7 @@ enum AIClient {
             }
 
             if let content = delta["content"] as? String, !content.isEmpty {
+                confirmOpenAICapabilitiesIfNeeded()
                 if let thIdx = thinkingIdx {
                     continuation.yield(.blockStop(index: thIdx))
                     thinkingIdx = nil
@@ -1323,6 +1858,30 @@ enum AIClient {
                     continuation.yield(.blockStart(index: idx, block: .text(id: UUID(), text: "", citations: [], isTemplate: false)))
                 }
                 continuation.yield(.textDelta(index: textIdx!, text: content))
+            }
+
+            if let annotations = delta["annotations"] as? [[String: Any]], !annotations.isEmpty {
+                for item in annotations {
+                    let cite = (item["url_citation"] as? [String: Any]) ?? item
+                    guard let citeUrl = cite["url"] as? String,
+                          !citeUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    else { continue }
+                    confirmOpenAICapabilitiesIfNeeded()
+                    if let thIdx = thinkingIdx {
+                        continuation.yield(.blockStop(index: thIdx))
+                        thinkingIdx = nil
+                    }
+                    if textIdx == nil {
+                        let idx = blockIndex
+                        blockIndex += 1
+                        textIdx = idx
+                        continuation.yield(.blockStart(index: idx, block: .text(id: UUID(), text: "", citations: [], isTemplate: false)))
+                    }
+                    continuation.yield(.citationDelta(
+                        index: textIdx!,
+                        citation: TextCitation(url: citeUrl, title: cite["title"] as? String, citedText: nil)
+                    ))
+                }
             }
         }
 

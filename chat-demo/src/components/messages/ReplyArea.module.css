@@ -147,7 +147,12 @@
 
   &.clickable {
     width: fit-content;
+    padding: 0 10px 0 8px;
     cursor: pointer;
+  }
+
+  &.clickable.withLine::after {
+    left: 15.5px;
   }
 
   &.clickable::before,
@@ -155,8 +160,9 @@
     content: '';
     position: absolute;
     z-index: -1;
-    left: -10px;
-    width: calc(100% + 20px);
+    left: 0;
+    top: 3px;
+    width: 100%;
     height: calc(100% - 6px);
     border-radius: 100px;
     opacity: 0;
@@ -169,8 +175,14 @@
     background-color: var(--dsw-alias-interactive-bg-hover);
   }
 
-  &.clickable:hover::before {
+  &.clickable:active::before {
     opacity: 1;
+  }
+
+  @media (hover: hover) {
+    &.clickable:hover::before {
+      opacity: 1;
+    }
   }
 
   &.active::before {

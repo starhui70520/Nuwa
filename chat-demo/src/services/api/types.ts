@@ -140,6 +140,12 @@ export type InlineImageBlockParam = {
   image_url: { url: string }
 }
 
+/** OpenAI 兼容协议引用的 Files API 文件块 */
+export type OpenAIFileBlockParam = {
+  type: 'file'
+  file_id: string
+}
+
 /** 接口接受的调用块；历史只回传 kind 为 read_link 的调用 */
 export type ServerToolUseBlockParam = Pick<
   ServerToolUseBlock,
@@ -163,7 +169,12 @@ export type AssistantBlockParam =
 export type MessageParam =
   /** Chat Engine 扩展角色，位于对应 user 前；需服务端支持 latest_reminder。 */
   | { role: 'latest_reminder'; content: string }
-  | { role: 'user'; content: string | (FileBlockParam | InlineImageBlockParam | TextBlockParam)[] }
+  | {
+      role: 'user'
+      content:
+        | string
+        | (FileBlockParam | InlineImageBlockParam | OpenAIFileBlockParam | TextBlockParam)[]
+    }
   | { role: 'assistant'; content: AssistantBlockParam[] }
 
 /** 开启联网搜索与边想边搜 */
@@ -215,6 +226,13 @@ export type ContentBlockDelta =
   | { type: 'citations_delta'; citation: TextCitation }
   | { type: 'input_json_delta'; partial_json: string }
 
+export type OpenAITextAnnotation = {
+  start_index?: number
+  end_index?: number
+  url: string
+  title: string | null
+}
+
 /** 流式事件：SSE 的 event 名与 JSON 的 type 相同，以 message_stop 结束，不发送 [DONE] */
 export type MessageStreamEvent =
   | {
@@ -225,6 +243,8 @@ export type MessageStreamEvent =
   | { type: 'content_block_start'; index: number; content_block: OutputBlockStart }
   | { type: 'content_block_delta'; index: number; delta: ContentBlockDelta }
   | { type: 'content_block_stop'; index: number }
+  | { type: 'openai_tool_blocks'; blocks: ServerToolBlock[] }
+  | { type: 'openai_text_annotations'; annotations: OpenAITextAnnotation[] }
   | {
       type: 'message_delta'
       /** title 仅在开启标题且生成成功时出现；stop_details 仅在 refusal 时出现 */

@@ -51,14 +51,16 @@ export class NativeAttachmentUploadError extends Error {
   readonly status?: number;
   readonly contentRejected: boolean;
   readonly quota?: NativeAttachmentQuota;
+  readonly filesEndpointUnsupported: boolean;
 
   constructor(detail: string, retryable: boolean, status?: number, contentRejected: boolean = false,
-    quota?: NativeAttachmentQuota) {
+    quota?: NativeAttachmentQuota, filesEndpointUnsupported: boolean = false) {
     super(detail);
     this.retryable = retryable;
     this.status = status;
     this.contentRejected = contentRejected;
     this.quota = quota;
+    this.filesEndpointUnsupported = filesEndpointUnsupported;
   }
 }
 
@@ -217,6 +219,28 @@ const FILE_TYPES: Set<string> = new Set<string>([
   'jpx mpeg mpg msp pbm pcd pcx pfm pgm pnm ppm psd pxr qoi ras rgb rgba sgi tga vda vst wmf xpm epub mobi',
 ].join(' ').split(' '));
 const LAYOUT_TYPES: Set<string> = new Set<string>(['pdf', 'doc', 'docx', 'ppt', 'pptx']);
+export const MAX_NATIVE_INLINE_TEXT_BYTES: number = 200 * 1024;
+const INLINE_TEXT_EXTS: Set<string> = new Set<string>([
+  'txt', 'md', 'markdown', 'csv', 'tsv', 'json', 'jsonl', 'yaml', 'yml', 'xml', 'html', 'htm',
+  'css', 'scss', 'less', 'js', 'mjs', 'cjs', 'jsx', 'ts', 'tsx', 'py', 'java', 'kt', 'kts',
+  'swift', 'c', 'h', 'cc', 'cpp', 'hpp', 'cs', 'go', 'rs', 'rb', 'php', 'sh', 'bash', 'zsh',
+  'sql', 'ini', 'conf', 'cfg', 'env', 'log', 'toml', 'tex', 'vue', 'svelte', 'dart', 'ets',
+  'gradle', 'properties', 'r', 'lua', 'pl', 'scala', 'groovy',
+]);
+
+export function canInlineNativeTextFile(name: string, size: number): boolean {
+  return size > 0 && size <= MAX_NATIVE_INLINE_TEXT_BYTES && INLINE_TEXT_EXTS.has(extension(name));
+}
+
+function isOpenAIFilesUnsupportedHttp(status: number, rawBody: string): boolean {
+  if (status === 404 || status === 405 || status === 501) {
+    return true;
+  }
+  if (status === 400 || status === 422) {
+    return /not implemented|unsupported endpoint|unknown endpoint|no route|invalid url|purpose.*(?:not supported|invalid|unknown)/i.test(rawBody);
+  }
+  return false;
+}
 
 function extension(name: string): string {
   const dot = name.lastIndexOf('.');
@@ -420,6 +444,7 @@ function filesEndpoint(config: NativeChatConfig): string {
   if (config.accountToken?.trim()) {
     return ACCOUNT_ORIGIN + '/anthropic/v1/files';
   }
+  const isOpenAI = config.protocol !== 'anthropic';
   let resolved: url.URL;
   try {
     resolved = url.URL.parseURL(config.baseUrl.trim());
@@ -430,7 +455,18 @@ function filesEndpoint(config: NativeChatConfig): string {
     resolved.hash || resolved.search) {
     throw new Error('附件服务地址必须使用 HTTPS 且不包含凭据、查询或片段。');
   }
-  const basePath = resolved.pathname.replace(/\/+$/, '').replace(/\/(?:anthropic(?:\/v1(?:\/(?:messages|files))?)?|v1)$/i, '');
+  const trimmedPath = resolved.pathname.replace(/\/+$/, '');
+  if (isOpenAI) {
+    if (trimmedPath.endsWith('/chat/completions')) {
+      resolved.pathname = trimmedPath.slice(0, -'/chat/completions'.length) + '/files';
+    } else if (!trimmedPath) {
+      resolved.pathname = '/v1/files';
+    } else if (!trimmedPath.endsWith('/files')) {
+      resolved.pathname = trimmedPath + '/files';
+    }
+    return resolved.href;
+  }
+  const basePath = trimmedPath.replace(/\/(?:anthropic(?:\/v1(?:\/(?:messages|files))?)?|v1)$/i, '');
   resolved.pathname = basePath + '/anthropic/v1/files';
   return resolved.href;
 }
@@ -812,6 +848,31 @@ export class NativeChatAttachments {
     }
   }
 
+  async readInlineText(context: common.UIAbilityContext, item: NativeAttachment): Promise<string | null> {
+    if (!item.local || item.isImage || !canInlineNativeTextFile(item.name, item.size)) {
+      return null;
+    }
+    try {
+      const bytes = await this.readOriginal(context, item);
+      if (!bytes || bytes.length === 0 || bytes.length > MAX_NATIVE_INLINE_TEXT_BYTES) {
+        return null;
+      }
+      for (let i = 0; i < bytes.length; i++) {
+        if (bytes[i] === 0) {
+          return null;
+        }
+      }
+      const text = util.TextDecoder.create('utf-8', { ignoreBOM: true }).decodeToString(bytes);
+      if (!text) {
+        return null;
+      }
+      const safeName = item.name.replace(/["\r\n<>]/g, '_');
+      return `<attached_file name="${safeName}">\n${text}\n</attached_file>`;
+    } catch {
+      return null;
+    }
+  }
+
   async encodeImageDataUrl(context: common.UIAbilityContext, item: NativeAttachment): Promise<string | null> {
     if (!item.local || !item.isImage) {
       return null;
@@ -930,8 +991,9 @@ export class NativeChatAttachments {
     rejectCanceled(transfer);
     const account = config.accountToken?.trim() ?? '';
     const apiKey = config.apiKey.trim();
-    if (!account && (!apiKey || config.protocol !== 'anthropic')) {
-      throw new NativeAttachmentUploadError('请登录 DeepSeek 账号或配置支持 Anthropic 文件接口的服务。', false);
+    const isOpenAI = !account && config.protocol !== 'anthropic';
+    if (!account && !apiKey) {
+      throw new NativeAttachmentUploadError('请先登录 DeepSeek 账号或配置 API Key。', false);
     }
     if (/[\r\n]/.test(account || apiKey)) {
       throw new NativeAttachmentUploadError('凭据不能包含换行。', false);
@@ -949,17 +1011,24 @@ export class NativeChatAttachments {
     try {
       rejectCanceled(transfer);
       const fields: http.MultiFormData[] = [];
-      if (item.purpose) {
-        fields.push({ name: 'purpose', contentType: 'text/plain', data: item.purpose });
+      // OpenAI / DeepSeek Files API 要求 purpose 必填且必须排在 file 之前（图片用 user_data）
+      const effectivePurpose = isOpenAI ? (item.purpose ?? 'user_data') : item.purpose;
+      if (effectivePurpose) {
+        fields.push({ name: 'purpose', contentType: 'text/plain', data: effectivePurpose });
       }
       fields.push({ name: 'file', contentType: file.mimeType, remoteFileName: file.name, filePath: file.localPath });
       const header: Record<string, string> = {
-        'content-type': 'multipart/form-data', 'anthropic-beta': 'files-api-2025-04-14', 'accept': 'application/json',
+        'content-type': 'multipart/form-data', 'accept': 'application/json',
       };
-      if (account) {
-        header['x-dsh-auth-token'] = account;
+      if (isOpenAI) {
+        header['authorization'] = 'Bearer ' + apiKey;
       } else {
-        header['x-api-key'] = apiKey;
+        header['anthropic-beta'] = 'files-api-2025-04-14';
+        if (account) {
+          header['x-dsh-auth-token'] = account;
+        } else {
+          header['x-api-key'] = apiKey;
+        }
       }
       const request = http.createHttp();
       transfer.request = request;
@@ -973,23 +1042,27 @@ export class NativeChatAttachments {
       if (status < 200 || status >= 300) {
         const rawBody = typeof response.result === 'string' ? response.result : '';
         const serverMessage = extractUploadErrorMessage(rawBody);
+        const endpointUnsupported = isOpenAI && isOpenAIFilesUnsupportedHttp(status, rawBody);
         const contentRejected = status === 400 && !!rawBody && rejectedAttachmentContents(rawBody);
         const quota = status === 400 && rawBody ? attachmentQuota(rawBody) : undefined;
-        const detail = formatUploadHttpError(status, serverMessage, contentRejected, quota);
+        const detail = endpointUnsupported
+          ? '当前接口暂不支持文件上传解析，请使用支持 Files API 的接口（如 DeepSeek 官方 / RankAI）或切换为 Anthropic 兼容协议'
+          : formatUploadHttpError(status, serverMessage, contentRejected, quota);
         void recordNativeFeedbackLog(context, 'error', 'api.upload',
           'POST /files -> HTTP ' + status.toString(), serverMessage || rawBody.slice(0, 400));
         throw new NativeAttachmentUploadError(detail,
-          status === 429 || status >= 500, status >= 100 && status <= 599 ? status : undefined, contentRejected,
-          quota);
+          !endpointUnsupported && (status === 429 || status >= 500),
+          status >= 100 && status <= 599 ? status : undefined,
+          contentRejected, quota, endpointUnsupported);
       }
       let payload: UploadData;
       try {
         payload = JSON.parse(typeof response.result === 'string' ? response.result : '') as UploadData;
       } catch {
-        throw new NativeAttachmentUploadError('附件服务返回的响应格式无效。', true);
+        throw new NativeAttachmentUploadError('附件服务返回的响应格式无效。', !isOpenAI, undefined, false, undefined, isOpenAI);
       }
       if (typeof payload?.id !== 'string' || !payload.id) {
-        throw new NativeAttachmentUploadError('附件服务未返回文件 ID。', true);
+        throw new NativeAttachmentUploadError('附件服务未返回文件 ID。', !isOpenAI, undefined, false, undefined, isOpenAI);
       }
       return payload.id;
     } catch (error) {

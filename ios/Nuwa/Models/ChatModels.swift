@@ -106,6 +106,8 @@ struct ProviderPreset: Identifiable, Hashable {
 struct FileAttachment: Identifiable, Codable, Equatable {
     let id: String
     var serverId: String?
+    /// 归属渠道作用域（协议 + 归一化域名 + 凭据指纹），防止切换服务商/账号后误把 A 平台的 file_id 发给 B 平台。
+    var serverIdScope: String?
     let name: String
     let size: Int
     let isImage: Bool
@@ -115,6 +117,7 @@ struct FileAttachment: Identifiable, Codable, Equatable {
     init(
         id: String = UUID().uuidString,
         serverId: String? = nil,
+        serverIdScope: String? = nil,
         name: String,
         size: Int,
         isImage: Bool,
@@ -123,6 +126,7 @@ struct FileAttachment: Identifiable, Codable, Equatable {
     ) {
         self.id = id
         self.serverId = serverId
+        self.serverIdScope = serverIdScope
         self.name = name
         self.size = size
         self.isImage = isImage

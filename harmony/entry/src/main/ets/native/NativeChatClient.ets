@@ -5,10 +5,16 @@ import { allowsKeylessNativeApi } from './NativeApiCredential';
 import { NativeReadLink } from './NativeReadLinks';
 import { NativePrefillBlock } from './NativeReplyPrefill';
 
+export type NativeOpenAIFileBlockStyle = 'deepseek-flat' | 'openai-nested';
+export type NativeOpenAIFileCapability = 'unknown' | NativeOpenAIFileBlockStyle | 'unsupported';
+export type NativeOpenAISearchMode = 'deepseek-tools' | 'openai-web-search-options' | 'none';
+
 export interface NativeChatFileRef {
   serverId: string;
   isImage: boolean;
   dataUrl?: string;
+  inlineText?: string;
+  name?: string;
 }
 
 export interface NativeChatMessage {
@@ -50,16 +56,25 @@ export interface NativeChatConfig {
   prefill?: NativeReplyPrefill;
   omitExtended?: boolean;
   requestTitle?: boolean;
+  openAIFileBlockStyle?: NativeOpenAIFileBlockStyle;
+  openAISearchMode?: NativeOpenAISearchMode;
+  openAIIncludeThinking?: boolean;
 }
 
 interface OpenAIImageUrl {
   url: string;
 }
 
+interface OpenAIFileRefNested {
+  file_id: string;
+}
+
 interface OpenAIContentPart {
-  type: 'text' | 'image_url';
+  type: 'text' | 'image_url' | 'file';
   text?: string;
   image_url?: OpenAIImageUrl;
+  file_id?: string;
+  file?: OpenAIFileRefNested;
 }
 
 interface OpenAIChatMessage {
@@ -71,11 +86,16 @@ interface OpenAIThinkingOption {
   type: 'enabled' | 'disabled';
 }
 
+interface OpenAIWebSearchOptions {
+}
+
 interface ChatRequestBody {
   model: string;
   messages: OpenAIChatMessage[];
   stream: boolean;
   thinking?: OpenAIThinkingOption;
+  tools?: AnthropicTool[];
+  web_search_options?: OpenAIWebSearchOptions;
 }
 
 interface ChatDelta {
@@ -260,6 +280,158 @@ const MAX_ERROR_BODY_BYTES: number = 8192;
 const MAX_BYTES_AWAITING_HEADERS: number = 1024 * 1024;
 const ANTHROPIC_STOP_REASONS: Set<string> = new Set<string>(['end_turn', 'max_tokens', 'tool_use', 'refusal']);
 const ANTHROPIC_SEARCH_KINDS: Set<string> = new Set<string>(['search', 'deep_search', 'image_search', 'deep_image_search']);
+const RANKAI_UNSUPPORTED_TTL_MS: number = 2 * 60 * 1000;
+const DEFAULT_UNSUPPORTED_TTL_MS: number = 10 * 60 * 1000;
+
+interface CachedFileCapability {
+  capability: NativeOpenAIFileCapability;
+  expiresAt: number;
+}
+
+interface CachedSearchMode {
+  mode: NativeOpenAISearchMode;
+  expiresAt: number;
+}
+
+const openAIFileCapCache: Map<string, CachedFileCapability> = new Map<string, CachedFileCapability>();
+const openAISearchModeCache: Map<string, CachedSearchMode> = new Map<string, CachedSearchMode>();
+const openAIThinkingUnsupportedCache: Map<string, number> = new Map<string, number>();
+
+function normalizeHostName(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) {
+    return 'api.deepseek.com';
+  }
+  try {
+    return url.URL.parseURL(trimmed).hostname.toLowerCase();
+  } catch {
+    return trimmed.replace(/^https?:\/\//i, '').split('/')[0].split(':')[0].toLowerCase();
+  }
+}
+
+function normalizeEndpointCacheKey(rawUrl: string): string {
+  const trimmed = rawUrl.trim().replace(/\/+$/, '');
+  if (!trimmed) {
+    return DEEPSEEK_ACCOUNT_ORIGIN;
+  }
+  try {
+    const parsed = url.URL.parseURL(trimmed);
+    const path = parsed.pathname.replace(/\/+$/, '').replace(/\/(?:chat\/completions|files|models)$/i, '');
+    return `${parsed.origin.toLowerCase()}${path}`;
+  } catch {
+    return trimmed.toLowerCase();
+  }
+}
+
+export function isDeepSeekOfficialNativeHost(rawUrl: string): boolean {
+  return normalizeHostName(rawUrl) === 'api.deepseek.com';
+}
+
+export function isRankAINativeHost(rawUrl: string): boolean {
+  const host = normalizeHostName(rawUrl);
+  return host === 'rankai.rankchord.com' || host.endsWith('.rankai.rankchord.com');
+}
+
+export function isOpenAIOfficialNativeHost(rawUrl: string): boolean {
+  const host = normalizeHostName(rawUrl);
+  return host === 'api.openai.com' || host.endsWith('.openai.com');
+}
+
+export function getNativeOpenAIFileCapability(baseUrl: string): NativeOpenAIFileCapability {
+  const key = normalizeEndpointCacheKey(baseUrl);
+  const cached = openAIFileCapCache.get(key);
+  if (cached) {
+    if (cached.expiresAt === 0 || Date.now() < cached.expiresAt) {
+      return cached.capability;
+    }
+    openAIFileCapCache.delete(key);
+  }
+  if (isDeepSeekOfficialNativeHost(baseUrl) || isRankAINativeHost(baseUrl)) {
+    return 'deepseek-flat';
+  }
+  return 'unknown';
+}
+
+export function setNativeOpenAIFileCapability(baseUrl: string, capability: NativeOpenAIFileCapability): void {
+  const key = normalizeEndpointCacheKey(baseUrl);
+  if (capability === 'unknown') {
+    openAIFileCapCache.delete(key);
+    return;
+  }
+  const expiresAt = capability === 'unsupported'
+    ? Date.now() + (isRankAINativeHost(baseUrl) ? RANKAI_UNSUPPORTED_TTL_MS : DEFAULT_UNSUPPORTED_TTL_MS)
+    : 0;
+  openAIFileCapCache.set(key, { capability, expiresAt });
+}
+
+export function clearNativeOpenAIFileCapability(baseUrl?: string): void {
+  if (baseUrl) {
+    openAIFileCapCache.delete(normalizeEndpointCacheKey(baseUrl));
+    return;
+  }
+  openAIFileCapCache.clear();
+}
+
+function modelCacheKey(baseUrl: string, model: string): string {
+  return `${normalizeEndpointCacheKey(baseUrl)}::${model.trim().toLowerCase()}`;
+}
+
+export function getNativeOpenAISearchMode(baseUrl: string, model: string): NativeOpenAISearchMode {
+  const key = modelCacheKey(baseUrl, model);
+  const cached = openAISearchModeCache.get(key);
+  if (cached) {
+    if (cached.expiresAt === 0 || Date.now() < cached.expiresAt) {
+      return cached.mode;
+    }
+    openAISearchModeCache.delete(key);
+  }
+  if (isDeepSeekOfficialNativeHost(baseUrl) || isRankAINativeHost(baseUrl)) {
+    return 'deepseek-tools';
+  }
+  if (isOpenAIOfficialNativeHost(baseUrl)) {
+    return 'openai-web-search-options';
+  }
+  return model.trim().toLowerCase().includes('deepseek') ? 'deepseek-tools' : 'openai-web-search-options';
+}
+
+export function setNativeOpenAISearchMode(baseUrl: string, model: string, mode: NativeOpenAISearchMode): void {
+  const key = modelCacheKey(baseUrl, model);
+  const expiresAt = mode === 'none'
+    ? Date.now() + (isRankAINativeHost(baseUrl) ? RANKAI_UNSUPPORTED_TTL_MS : DEFAULT_UNSUPPORTED_TTL_MS)
+    : 0;
+  openAISearchModeCache.set(key, { mode, expiresAt });
+}
+
+export function nextNativeOpenAISearchFallback(current: NativeOpenAISearchMode, tried: Set<NativeOpenAISearchMode>,
+  baseUrl: string): NativeOpenAISearchMode {
+  if (current === 'deepseek-tools' && !tried.has('openai-web-search-options') && !isDeepSeekOfficialNativeHost(baseUrl)) {
+    return 'openai-web-search-options';
+  }
+  if (current === 'openai-web-search-options' && !tried.has('deepseek-tools') && !isOpenAIOfficialNativeHost(baseUrl)) {
+    return 'deepseek-tools';
+  }
+  return 'none';
+}
+
+export function shouldIncludeNativeOpenAIThinking(baseUrl: string, model: string): boolean {
+  if (!isDeepSeekOfficialNativeHost(baseUrl) && !isRankAINativeHost(baseUrl)) {
+    return false;
+  }
+  const key = modelCacheKey(baseUrl, model);
+  const exp = openAIThinkingUnsupportedCache.get(key);
+  if (exp !== undefined) {
+    if (Date.now() < exp) {
+      return false;
+    }
+    openAIThinkingUnsupportedCache.delete(key);
+  }
+  return true;
+}
+
+export function markNativeOpenAIThinkingUnsupported(baseUrl: string, model: string): void {
+  const exp = Date.now() + (isRankAINativeHost(baseUrl) ? RANKAI_UNSUPPORTED_TTL_MS : DEFAULT_UNSUPPORTED_TTL_MS);
+  openAIThinkingUnsupportedCache.set(modelCacheKey(baseUrl, model), exp);
+}
 
 export type NativeModelErrorKind = 'http' | 'stream' | 'network' | 'interrupted' | 'protocol';
 
@@ -319,6 +491,10 @@ export class NativeModelError extends Error {
   readonly imageMessageIndex: number;
   readonly imageBlockIndex: number;
   readonly maxImagesLimit: number;
+  readonly searchParamRejected: boolean;
+  readonly thinkingParamRejected: boolean;
+  readonly fileBlockRejected: boolean;
+  readonly modelFileUnsupported: boolean;
 
   constructor(message: string, status: number, receivedContent: boolean, apiKey: string, accountToken: string,
     kind: NativeModelErrorKind = status === 0 ? 'network' : 'http') {
@@ -327,14 +503,23 @@ export class NativeModelError extends Error {
     this.status = status;
     this.receivedContent = receivedContent;
     this.inputLimit = /user input too long.*exceeds max 32768 tokens/i.test(message);
-    this.invalidFile = status === 400 && /file_ids do not exist or are not created under your account|file data not found for file_id|\.source\.file_id: invalid file_id/i.test(message);
-    this.fileIds = this.invalidFile ? Array.from(new Set(message.match(/file-api-[\w-]+/g) ?? [])) : [];
+    this.invalidFile = status === 400 && /file_ids? do(?:es)? not exist or (?:are|is) not created under your account|file data not found for file_id|(?:\.source)?\.?file_id[:\s]+invalid file_id|invalid file_id/i.test(message);
+    this.fileIds = this.invalidFile ? Array.from(new Set(message.match(/file-(?:api|rk)-[\w-]+|\bfile-[a-zA-Z0-9_-]{12,}\b/g) ?? [])) : [];
     const image = /messages\.(\d+)\.content\.(\d+):.*(?:unsupported image|invalid image|image is too large|too large to process)/i.exec(message);
     this.imageMessageIndex = image ? Number(image[1]) : -1;
     this.imageBlockIndex = image ? Number(image[2]) : -1;
     const tooMany = /Too many images:\s*max\s+(\d+)\s+images/i.exec(message);
     const parsedMax = tooMany ? Number.parseInt(tooMany[1], 10) : -1;
     this.maxImagesLimit = Number.isFinite(parsedMax) && parsedMax > 0 ? parsedMax : -1;
+    const isClientSchemaErr = status === 400 || status === 422;
+    this.searchParamRejected = isClientSchemaErr && !this.invalidFile &&
+      /deepseek_web_search|deepseek_read_url|web_search_options|web_search.*not supported|(?:invalid|unknown|unsupported|unrecognized|unexpected).*(?:tool|web_search)|(?:tools?|web_search_options).*(?:not supported|not allowed|not permitted|extra_forbidden|invalid|unknown)|does not support.*(?:tools?|web_search|search)|not supported.*search/i.test(message);
+    this.thinkingParamRejected = isClientSchemaErr &&
+      /(?:unknown|unrecognized|unexpected|invalid|unsupported).*(?:parameter|field|property).*thinking|thinking.*(?:not supported|not allowed|not permitted|extra_forbidden|unknown|invalid|unsupported)|extra_forbidden.*thinking/i.test(message);
+    this.modelFileUnsupported = isClientSchemaErr &&
+      /model.*does not support.*(?:file|document|attachment)|only.*deepseek-flash.*file|deepseek-flash.*file/i.test(message);
+    this.fileBlockRejected = isClientSchemaErr && !this.invalidFile &&
+      /(?:unsupported|invalid|unknown|unexpected|unrecognized).*(?:content.*type|type.*file|file_id|block)|does not support.*(?:file|document|multimodal)|missing required.*file|expected.*(?:object|string).*file|file.*field required/i.test(message);
   }
 }
 
@@ -1007,26 +1192,40 @@ export class NativeChatClient {
     } else {
       const openAIMessages: OpenAIChatMessage[] = [];
       const system = config.system ?? DEFAULT_DEEPSEEK_SYSTEM;
+      const fileStyle: NativeOpenAIFileBlockStyle = config.openAIFileBlockStyle ?? 'deepseek-flat';
       if (system.trim()) {
         openAIMessages.push({ role: 'system', content: system });
       }
       for (const message of messages) {
         if (message.role === 'user') {
-          const imageParts: OpenAIContentPart[] = [];
+          const mediaParts: OpenAIContentPart[] = [];
+          const inlineTexts: string[] = [];
           for (const file of message.files ?? []) {
-            if (file.isImage && file.dataUrl) {
+            if (file.serverId) {
+              if (fileStyle === 'openai-nested') {
+                const nested: OpenAIFileRefNested = { file_id: file.serverId };
+                mediaParts.push({ type: 'file', file: nested });
+              } else {
+                mediaParts.push({ type: 'file', file_id: file.serverId });
+              }
+            } else if (file.isImage && file.dataUrl) {
               const imgUrl: OpenAIImageUrl = { url: file.dataUrl };
-              imageParts.push({ type: 'image_url', image_url: imgUrl });
+              mediaParts.push({ type: 'image_url', image_url: imgUrl });
+            } else if (file.inlineText) {
+              inlineTexts.push(file.inlineText);
             }
           }
-          if (imageParts.length > 0) {
-            const parts: OpenAIContentPart[] = imageParts.slice();
-            if (message.content) {
-              parts.push({ type: 'text', text: message.content });
+          const combinedText = inlineTexts.length > 0
+            ? (message.content ? `${inlineTexts.join('\n\n')}\n\n${message.content}` : inlineTexts.join('\n\n'))
+            : message.content;
+          if (mediaParts.length > 0) {
+            const parts: OpenAIContentPart[] = mediaParts.slice();
+            if (combinedText) {
+              parts.push({ type: 'text', text: combinedText });
             }
             openAIMessages.push({ role: 'user', content: parts });
-          } else if (message.content) {
-            openAIMessages.push({ role: 'user', content: message.content });
+          } else if (combinedText) {
+            openAIMessages.push({ role: 'user', content: combinedText });
           }
         } else if (message.role === 'assistant') {
           const blocks = historicalAssistantBlocks(message, message.readLinks ?? []);
@@ -1043,20 +1242,30 @@ export class NativeChatClient {
           openAIAssistantText(anthropicPrefillContent(prefill, config.thinking === true));
         if (text) openAIMessages.push({ role: 'assistant', content: text });
       }
-      const isRankAI = config.baseUrl.trim().toLowerCase().includes('api.rankai.rankchord.com');
-      if (isRankAI) {
+      const includeThinking = config.openAIIncludeThinking !== undefined
+        ? config.openAIIncludeThinking
+        : (isRankAINativeHost(config.baseUrl) || isDeepSeekOfficialNativeHost(config.baseUrl));
+      const searchMode: NativeOpenAISearchMode = config.openAISearchMode ?? 'none';
+      const chatBody: ChatRequestBody = {
+        model: model,
+        messages: openAIMessages,
+        stream: true,
+      };
+      if (includeThinking) {
         const thinkingOption: OpenAIThinkingOption = { type: config.thinking ? 'enabled' : 'disabled' };
-        const chatBody: ChatRequestBody = {
-          model: model,
-          messages: openAIMessages,
-          stream: true,
-          thinking: thinkingOption,
-        };
-        body = chatBody;
-      } else {
-        const chatBody: ChatRequestBody = { model: model, messages: openAIMessages, stream: true };
-        body = chatBody;
+        chatBody.thinking = thinkingOption;
       }
+      if (searchMode === 'deepseek-tools') {
+        const searchTools: AnthropicTool[] = [
+          { type: 'deepseek_read_url', name: 'deepseek_read_url' },
+          { type: 'deepseek_web_search', name: 'deepseek_web_search' },
+        ];
+        chatBody.tools = searchTools;
+      } else if (searchMode === 'openai-web-search-options') {
+        const opts: OpenAIWebSearchOptions = {};
+        chatBody.web_search_options = opts;
+      }
+      body = chatBody;
     }
     const options: http.HttpRequestOptions = {
       method: http.RequestMethod.POST,

@@ -33,8 +33,12 @@ import {
   NUWA_CONTINUATION_SEQ_KEY, takePendingNativeContinuation, updateNativeContinuationSnapshot,
 } from '../native/NativeContinuity';
 import {
-  limitNativeRequestImages, MAX_NATIVE_REQUEST_IMAGES, NativeChatClient, NativeChatConfig, NativeChatFileRef,
-  NativeChatMessage, NativeModelError, NativeReplyOutcome, usesExtendedNativeRequest,
+  clearNativeOpenAIFileCapability, getNativeOpenAIFileCapability, getNativeOpenAISearchMode,
+  isDeepSeekOfficialNativeHost, limitNativeRequestImages, markNativeOpenAIThinkingUnsupported,
+  MAX_NATIVE_REQUEST_IMAGES, NativeChatClient, NativeChatConfig, NativeChatFileRef,
+  NativeChatMessage, NativeModelError, NativeOpenAIFileBlockStyle, NativeOpenAISearchMode,
+  NativeReplyOutcome, nextNativeOpenAISearchFallback, setNativeOpenAIFileCapability,
+  setNativeOpenAISearchMode, shouldIncludeNativeOpenAIThinking, usesExtendedNativeRequest,
 } from '../native/NativeChatClient';
 import { loadNativeAccount, saveNativeAccount } from '../native/NativeAccountStore';
 import { allowsKeylessNativeApi, NativeApiCredential, verifyNativeApiCredential } from '../native/NativeApiCredential';
@@ -47,8 +51,8 @@ import { NativeDeepSeekAccount, NativeDeepSeekAccountController,
 import { NativeOAuthLoopbackServer } from '../native/NativeOAuthLoopbackServer';
 import { nativeCredentialError, NativeOnboarding, NativeOnboardingView } from '../native/NativeOnboarding';
 import {
-  attachmentMime, NativeAttachment, NativeAttachmentQuota, NativeAttachmentUploadError, NativeAttachmentValidationError,
-  NativeChatAttachments,
+  attachmentMime, canInlineNativeTextFile, NativeAttachment, NativeAttachmentQuota, NativeAttachmentUploadError,
+  NativeAttachmentValidationError, NativeChatAttachments,
 } from '../native/NativeChatAttachments';
 import {
   hasNativeClipboardAttachments, NativeClipboardAttachments, readNativeAttachmentClipboard, releaseNativeAttachmentClipboard,
@@ -2317,14 +2321,17 @@ struct NativeChat {
         drop?.setResult(DragResult.DRAG_FAILED);
         return;
       }
-      if (openAIMode && items.length > 0) {
-        const nonImages = items.filter((file: NativeAttachment): boolean => !file.isImage);
-        if (nonImages.length > 0) {
-          await Promise.all(nonImages.map((file: NativeAttachment): Promise<void> => this.attachments.remove(context, file).catch(() => {})));
-          items = items.filter((file: NativeAttachment): boolean => file.isImage);
+      const openAICap = openAIMode ? getNativeOpenAIFileCapability(config.baseUrl) : 'unknown';
+      if (openAIMode && openAICap === 'unsupported' && items.length > 0) {
+        const unsupportedDocs = items.filter((file: NativeAttachment): boolean =>
+          !file.isImage && !canInlineNativeTextFile(file.name, file.size));
+        if (unsupportedDocs.length > 0) {
+          await Promise.all(unsupportedDocs.map((file: NativeAttachment): Promise<void> => this.attachments.remove(context, file).catch(() => {})));
+          items = items.filter((file: NativeAttachment): boolean =>
+            file.isImage || canInlineNativeTextFile(file.name, file.size));
           this.toast(this.label(
-            'OpenAI 兼容模式暂仅支持上传图片，如需上传文档请切换为 Anthropic 兼容协议或登录 DeepSeek 账号',
-            'OpenAI-compatible mode supports images only. Switch to Anthropic protocol or sign in for documents.'
+            '当前接口暂不支持文件上传解析，仅支持图片及 200KB 以内纯文本/代码文件，或切换为支持 Files API 的接口',
+            'This endpoint does not support file uploads. Only images and plain text/code files <= 200KB are supported here.'
           ));
         }
       }
@@ -2337,18 +2344,17 @@ struct NativeChat {
         }
         return;
       }
-      if (openAIMode) {
-        const drafts = items.map<NativeDraftAttachment>((item: NativeAttachment): NativeDraftAttachment => ({
-          item, state: 'ready', error: '',
-        }));
-        this.updateDraftItems(id, [...this.draftItems(id), ...drafts]);
-      } else {
-        const drafts = items.map<NativeDraftAttachment>((item: NativeAttachment): NativeDraftAttachment => ({
-          item, state: 'uploading', error: '',
-        }));
-        this.updateDraftItems(id, [...this.draftItems(id), ...drafts]);
-        drafts.forEach((file: NativeDraftAttachment) => { void this.uploadDraftFile(id, file.item); });
+      const drafts: NativeDraftAttachment[] = [];
+      const toUpload: NativeAttachment[] = [];
+      for (const item of items) {
+        const localReady = openAIMode && (openAICap === 'unsupported' || (openAICap === 'unknown' && item.isImage));
+        drafts.push({ item, state: localReady ? 'ready' : 'uploading', error: '' });
+        if (!localReady) {
+          toUpload.push(item);
+        }
       }
+      this.updateDraftItems(id, [...this.draftItems(id), ...drafts]);
+      toUpload.forEach((item: NativeAttachment) => { void this.uploadDraftFile(id, item); });
       drop?.setResult(DragResult.DRAG_SUCCESSFUL);
     } catch (error) {
       drop?.setResult(DragResult.DRAG_FAILED);
@@ -2392,13 +2398,9 @@ struct NativeChat {
 
   private async uploadDraftFile(draftId: string, item: NativeAttachment): Promise<void> {
     const config = this.requestConfig();
-    if (!config.accountToken && config.protocol !== 'anthropic') {
-      if (item.isImage) {
-        this.replaceDraftFile(draftId, item, 'ready', '');
-      } else {
-        this.replaceDraftFile(draftId, item, 'failed', this.label('仅支持图片', 'Images only'), false);
-      }
-      return;
+    const openAIMode = !config.accountToken && config.protocol !== 'anthropic';
+    if (openAIMode && getNativeOpenAIFileCapability(config.baseUrl) === 'unsupported') {
+      clearNativeOpenAIFileCapability(config.baseUrl);
     }
     const binding = this.settings.attachmentBinding;
     this.replaceDraftFile(draftId, item, 'uploading', '');
@@ -2408,7 +2410,17 @@ struct NativeChat {
       this.replaceDraftFile(draftId, item, 'ready', '');
     } catch (error) {
       const failure = error instanceof NativeAttachmentUploadError ? error : undefined;
-      const message = failure?.contentRejected ? this.label('解析失败', 'Parsing failed') :
+      if (openAIMode && failure?.filesEndpointUnsupported) {
+        setNativeOpenAIFileCapability(config.baseUrl, 'unsupported');
+        if (item.isImage || canInlineNativeTextFile(item.name, item.size)) {
+          item.serverId = null;
+          item.serverBinding = undefined;
+          this.replaceDraftFile(draftId, item, 'ready', '');
+          return;
+        }
+      }
+      const message = failure?.filesEndpointUnsupported ? this.label('接口不支持', 'Unsupported') :
+        failure?.contentRejected ? this.label('解析失败', 'Parsing failed') :
         (failure?.status ?? 0) >= 500 ? this.label('服务器繁忙', 'Server busy') : this.label('上传失败', 'Upload failed');
       this.replaceDraftFile(draftId, item, 'failed', message, failure?.retryable ?? true);
       if (this.visible &&
@@ -2442,17 +2454,18 @@ struct NativeChat {
   private canSendDraft(): boolean {
     const session = this.session();
     return !session?.unloaded && !session?.unreadable && this.attachmentIntakeDraftId !== (this.history.activeId ?? '') &&
-      (!this.draftFiles.length || (!this.isUsingRankAIFree() && (!!this.accountToken() || this.settings.protocol === 'anthropic')) ||
-        this.draftFiles.every((file: NativeDraftAttachment): boolean => file.item.isImage)) &&
       !this.recognitionId && this.canModifyHistory() && (!!this.draft.trim() || this.draftFiles.length > 0) &&
       this.draftFiles.every((file: NativeDraftAttachment): boolean => file.state === 'ready');
   }
 
-  private async prepareOpenAIInlineImages(context: common.UIAbilityContext, session: NativeConversation,
+  private async prepareOpenAIInlineFallbacks(context: common.UIAbilityContext, session: NativeConversation,
     reply: NativeReply, path: NativeConversationMessage[], prepared: Map<string, NativeChatFileRef>): Promise<void> {
     let imageBudget = 16;
     const encodeOne = async (original: NativeAttachment): Promise<void> => {
-      if (!original.isImage || imageBudget <= 0 || prepared.has(original.id) || reply.stopped) {
+      if (prepared.has(original.id) || reply.stopped) {
+        return;
+      }
+      if (original.isImage && imageBudget <= 0) {
         return;
       }
       let file = original;
@@ -2466,22 +2479,29 @@ struct NativeChat {
         file = hydrated;
       }
       if (reply.stopped) return;
-      const dataUrl = await this.attachments.encodeImageDataUrl(context, file);
-      if (dataUrl && !reply.stopped) {
-        prepared.set(file.id, { serverId: '', isImage: true, dataUrl });
-        imageBudget -= 1;
+      if (file.isImage) {
+        const dataUrl = await this.attachments.encodeImageDataUrl(context, file);
+        if (dataUrl && !reply.stopped) {
+          prepared.set(file.id, { serverId: '', isImage: true, dataUrl, name: file.name });
+          imageBudget -= 1;
+        }
+      } else {
+        const inlineText = await this.attachments.readInlineText(context, file);
+        if (inlineText && !reply.stopped) {
+          prepared.set(file.id, { serverId: '', isImage: false, inlineText, name: file.name });
+        }
       }
     };
     const prompt = path[path.length - 2];
     for (const item of prompt?.files ?? []) {
-      if (reply.stopped || imageBudget <= 0) break;
+      if (reply.stopped) break;
       await encodeOne(item);
     }
-    for (let index = path.length - 3; index >= 0 && !reply.stopped && imageBudget > 0; index--) {
+    for (let index = path.length - 3; index >= 0 && !reply.stopped; index--) {
       const message = path[index];
       if (message.role === 'user' && this.usableContextReply(session, path[index + 1])) {
         const items = message.files ?? [];
-        for (let fileIndex = items.length - 1; fileIndex >= 0 && !reply.stopped && imageBudget > 0; fileIndex--) {
+        for (let fileIndex = items.length - 1; fileIndex >= 0 && !reply.stopped; fileIndex--) {
           await encodeOne(items[fileIndex]);
         }
       }
@@ -2489,24 +2509,102 @@ struct NativeChat {
   }
 
   private async prepareReplyAttachmentMap(context: common.UIAbilityContext, session: NativeConversation,
-    config: NativeChatConfig, reply: NativeReply): Promise<Map<string, NativeChatFileRef>> {
+    config: NativeChatConfig, reply: NativeReply, forceInlineOpenAI: boolean = false): Promise<Map<string, NativeChatFileRef>> {
     const current = this.session(session.id) ?? session;
     const path = visibleMessages(current);
-    const usesFiles = !!config.accountToken || config.protocol === 'anthropic';
+    const openAIMode = !config.accountToken && config.protocol !== 'anthropic';
     const prepared = new Map<string, NativeChatFileRef>();
     const stopped = new Promise<void>((resolve): void => {
       reply.stopPreparing = (): void => { resolve(); };
     });
     try {
-      if (usesFiles) {
+      if (!openAIMode) {
         await Promise.race([this.prepareReplyFiles(context, current, config, reply, path, prepared), stopped]);
       } else {
-        await Promise.race([this.prepareOpenAIInlineImages(context, current, reply, path, prepared), stopped]);
+        const cap = forceInlineOpenAI ? 'unsupported' : getNativeOpenAIFileCapability(config.baseUrl);
+        if (cap === 'unsupported') {
+          const prompt = path[path.length - 2];
+          const unsupportedDoc = (prompt?.files ?? []).find((file: NativeAttachment): boolean =>
+            !file.isImage && !canInlineNativeTextFile(file.name, file.size));
+          if (unsupportedDoc) {
+            throw new Error(this.label(
+              '当前接口暂不支持文件上传解析，请使用支持 Files API 的接口（如 DeepSeek 官方 / RankAI）或切换为 Anthropic 兼容协议',
+              'This endpoint does not support file uploads.'
+            ));
+          }
+          await Promise.race([this.prepareOpenAIInlineFallbacks(context, current, reply, path, prepared), stopped]);
+        } else {
+          // 优先复用/上传 Files API；对未知端点的图片及降级后的附件再补充 base64 / 内联文本兜底
+          await Promise.race([this.prepareOpenAIReplyFiles(context, current, config, reply, path, prepared), stopped]);
+          if (!reply.stopped) {
+            await Promise.race([this.prepareOpenAIInlineFallbacks(context, current, reply, path, prepared), stopped]);
+          }
+        }
       }
     } finally {
       reply.stopPreparing = undefined;
     }
     return prepared;
+  }
+
+  private async prepareOpenAIReplyFiles(context: common.UIAbilityContext, session: NativeConversation,
+    config: NativeChatConfig, reply: NativeReply, path: NativeConversationMessage[],
+    prepared: Map<string, NativeChatFileRef>): Promise<void> {
+    const cap = getNativeOpenAIFileCapability(config.baseUrl);
+    const prompt = path[path.length - 2];
+    for (const item of prompt?.files ?? []) {
+      if (reply.stopped) return;
+      if (cap === 'unknown' && item.isImage) {
+        continue;
+      }
+      if (item.serverId && item.serverBinding === reply.attachmentBinding) {
+        prepared.set(item.id, { serverId: item.serverId, isImage: item.isImage, name: item.name });
+        continue;
+      }
+      const result = await this.prepareReplyFile(context, session, config, reply, item);
+      if (result.file) {
+        prepared.set(item.id, result.file);
+      } else if (result.failure) {
+        if (getNativeOpenAIFileCapability(config.baseUrl) === 'unsupported' &&
+          (item.isImage || canInlineNativeTextFile(item.name, item.size))) {
+          continue;
+        }
+        reply.message.failure = {
+          kind: 'upload', detail: result.failure.detail, status: result.failure.status, uploadFiles: [result.failure],
+        };
+        throw new Error(result.failure.detail);
+      }
+    }
+    const latestCap = getNativeOpenAIFileCapability(config.baseUrl);
+    if (latestCap !== 'deepseek-flat' && latestCap !== 'openai-nested') {
+      return;
+    }
+    const promptImages = (prompt?.files ?? []).filter((file: NativeAttachment): boolean => file.isImage).length;
+    let imageBudget = Math.max(0, MAX_NATIVE_REQUEST_IMAGES - promptImages);
+    for (let index = path.length - 3; index >= 0 && !reply.stopped; index--) {
+      const message = path[index];
+      if (message.role === 'user' && this.usableContextReply(session, path[index + 1])) {
+        const items = message.files ?? [];
+        for (let fileIndex = items.length - 1; fileIndex >= 0 && !reply.stopped; fileIndex--) {
+          if (getNativeOpenAIFileCapability(config.baseUrl) === 'unsupported') {
+            return;
+          }
+          const item = items[fileIndex];
+          if (item.isImage) {
+            if (imageBudget <= 0) continue;
+            imageBudget -= 1;
+          }
+          if (item.serverId && item.serverBinding === reply.attachmentBinding) {
+            prepared.set(item.id, { serverId: item.serverId, isImage: item.isImage, name: item.name });
+            continue;
+          }
+          const result = await this.prepareReplyFile(context, session, config, reply, item);
+          if (result.file) {
+            prepared.set(item.id, result.file);
+          }
+        }
+      }
+    }
   }
 
   private buildPreparedMessages(session: NativeConversation, config: NativeChatConfig,
@@ -2659,6 +2757,9 @@ struct NativeChat {
       if (reply.stopped) return {};
       const detail = (cause as Error)?.message || '';
       const error = cause instanceof NativeAttachmentUploadError ? cause : undefined;
+      if (error?.filesEndpointUnsupported && !config.accountToken && config.protocol !== 'anthropic') {
+        setNativeOpenAIFileCapability(config.baseUrl, 'unsupported');
+      }
       if (error?.quota && !reply.uploadQuotaShown && this.visible && !this.signingOut &&
         this.history.activeId === session.id && this.session(session.id) && !this.deletingSessionIds.has(session.id) &&
         this.reply(session.id)?.client === reply.client && this.settings.attachmentBinding === reply.attachmentBinding) {
@@ -2814,11 +2915,25 @@ struct NativeChat {
     let fileRetries = 0;
     let imageCap = MAX_NATIVE_REQUEST_IMAGES;
     let cachedPrepared: Map<string, NativeChatFileRef> | null = null;
+    const openAIMode = !config.accountToken && config.protocol !== 'anthropic';
+    let forceInlineOpenAI = false;
+    const initialOpenAICap = openAIMode ? getNativeOpenAIFileCapability(config.baseUrl) : 'unknown';
+    let openAIFileBlockStyle: NativeOpenAIFileBlockStyle =
+      initialOpenAICap === 'openai-nested' ? 'openai-nested' : 'deepseek-flat';
+    let triedOpenAIFileBlockFallback = false;
+    let openAISearchMode: NativeOpenAISearchMode = openAIMode && config.search === true
+      ? getNativeOpenAISearchMode(config.baseUrl, config.model)
+      : 'none';
+    const triedOpenAISearchModes: Set<NativeOpenAISearchMode> = new Set<NativeOpenAISearchMode>();
+    if (openAISearchMode !== 'none') {
+      triedOpenAISearchModes.add(openAISearchMode);
+    }
+    let openAIIncludeThinking = openAIMode && shouldIncludeNativeOpenAIThinking(config.baseUrl, config.model);
     while (!reply.stopped) {
       let messages: NativeChatMessage[];
       try {
         if (!cachedPrepared) {
-          cachedPrepared = await this.prepareReplyAttachmentMap(context, session, config, reply);
+          cachedPrepared = await this.prepareReplyAttachmentMap(context, session, config, reply, forceInlineOpenAI);
         }
         messages = limitNativeRequestImages(
           this.buildPreparedMessages(session, config, reply, cachedPrepared, rejectedImages),
@@ -2832,6 +2947,26 @@ struct NativeChat {
         throw new Error(detail);
       }
       if (reply.stopped) return undefined;
+      let usedOpenAIFileBlock = false;
+      if (openAIMode && !forceInlineOpenAI) {
+        for (const msg of messages) {
+          for (const file of msg.files ?? []) {
+            if (file.serverId && !file.dataUrl && !file.inlineText) {
+              usedOpenAIFileBlock = true;
+              break;
+            }
+          }
+          if (usedOpenAIFileBlock) break;
+        }
+        config.openAIFileBlockStyle = openAIFileBlockStyle;
+        config.openAISearchMode = openAISearchMode;
+        config.openAIIncludeThinking = openAIIncludeThinking;
+      } else if (openAIMode) {
+        config.openAIFileBlockStyle = openAIFileBlockStyle;
+        config.openAISearchMode = openAISearchMode;
+        config.openAIIncludeThinking = openAIIncludeThinking;
+      }
+      let confirmedOpenAICapabilities = false;
       config.requestTitle = config.requestTitle === true && !this.session(session.id)?.title;
       const sources = new NativeChatSources(previousSources, previousCitations, previousTextLength);
       const timeline = new NativeToolTimeline();
@@ -2844,6 +2979,15 @@ struct NativeChat {
         const outcome = await reply.client.send(config, messages, (content: string, reasoning: string,
           outcome?: NativeReplyOutcome): void => {
           if (reply.message.stopReason === 'refusal') return;
+          if (openAIMode && !confirmedOpenAICapabilities && (content.length > 0 || reasoning.length > 0)) {
+            confirmedOpenAICapabilities = true;
+            if (usedOpenAIFileBlock) {
+              setNativeOpenAIFileCapability(config.baseUrl, openAIFileBlockStyle);
+            }
+            if (openAISearchMode !== 'none') {
+              setNativeOpenAISearchMode(config.baseUrl, config.model, openAISearchMode);
+            }
+          }
           if (outcome?.stopReason === 'refusal') {
             this.applyReplyOutcome(reply, outcome, prefixBlocks);
             this.paintLiveReplies();
@@ -2891,6 +3035,36 @@ struct NativeChat {
         }
         if (cause.receivedContent || reply.stopped) {
           throw cause;
+        }
+        if (openAIMode && openAISearchMode !== 'none' && cause.searchParamRejected) {
+          const nextMode = nextNativeOpenAISearchFallback(openAISearchMode, triedOpenAISearchModes, config.baseUrl);
+          openAISearchMode = nextMode;
+          triedOpenAISearchModes.add(nextMode);
+          if (nextMode === 'none') {
+            setNativeOpenAISearchMode(config.baseUrl, config.model, 'none');
+          }
+          continue;
+        }
+        if (openAIMode && openAIIncludeThinking && cause.thinkingParamRejected) {
+          markNativeOpenAIThinkingUnsupported(config.baseUrl, config.model);
+          openAIIncludeThinking = false;
+          continue;
+        }
+        if (openAIMode && usedOpenAIFileBlock && cause.modelFileUnsupported) {
+          throw cause;
+        }
+        if (openAIMode && usedOpenAIFileBlock && cause.fileBlockRejected) {
+          if (!triedOpenAIFileBlockFallback && !isDeepSeekOfficialNativeHost(config.baseUrl)) {
+            triedOpenAIFileBlockFallback = true;
+            openAIFileBlockStyle = openAIFileBlockStyle === 'deepseek-flat' ? 'openai-nested' : 'deepseek-flat';
+            continue;
+          }
+          if (!forceInlineOpenAI) {
+            setNativeOpenAIFileCapability(config.baseUrl, 'unsupported');
+            forceInlineOpenAI = true;
+            cachedPrepared = null;
+            continue;
+          }
         }
         if (cause.inputLimit && usesExtendedNativeRequest(config, messages)) {
           config.omitExtended = true;
@@ -5434,14 +5608,17 @@ struct NativeChat {
         await Promise.all(items.map((file: NativeAttachment): Promise<void> => this.attachments.remove(context, file).catch(() => {})));
         return;
       }
-      if (openAIMode && items.length > 0) {
-        const nonImages = items.filter((file: NativeAttachment): boolean => !file.isImage);
-        if (nonImages.length > 0) {
-          await Promise.all(nonImages.map((file: NativeAttachment): Promise<void> => this.attachments.remove(context, file).catch(() => {})));
-          items = items.filter((file: NativeAttachment): boolean => file.isImage);
+      const openAICap = openAIMode ? getNativeOpenAIFileCapability(config.baseUrl) : 'unknown';
+      if (openAIMode && openAICap === 'unsupported' && items.length > 0) {
+        const unsupportedDocs = items.filter((file: NativeAttachment): boolean =>
+          !file.isImage && !canInlineNativeTextFile(file.name, file.size));
+        if (unsupportedDocs.length > 0) {
+          await Promise.all(unsupportedDocs.map((file: NativeAttachment): Promise<void> => this.attachments.remove(context, file).catch(() => {})));
+          items = items.filter((file: NativeAttachment): boolean =>
+            file.isImage || canInlineNativeTextFile(file.name, file.size));
           this.toast(this.label(
-            'OpenAI 兼容模式暂仅支持上传图片，如需上传文档请切换为 Anthropic 兼容协议或登录 DeepSeek 账号',
-            'OpenAI-compatible mode supports images only. Switch to Anthropic protocol or sign in for documents.'
+            '当前接口暂不支持文件上传解析，仅支持图片及 200KB 以内纯文本/代码文件，或切换为支持 Files API 的接口',
+            'This endpoint does not support file uploads. Only images and plain text/code files <= 200KB are supported here.'
           ));
         }
       }
@@ -5451,18 +5628,17 @@ struct NativeChat {
         }
         return;
       }
-      if (openAIMode) {
-        const drafts = items.map<NativeDraftAttachment>((item: NativeAttachment): NativeDraftAttachment => ({
-          item, state: 'ready', error: '',
-        }));
-        this.updateDraftItems(id, [...this.draftItems(id), ...drafts]);
-      } else {
-        const drafts = items.map<NativeDraftAttachment>((item: NativeAttachment): NativeDraftAttachment => ({
-          item, state: 'uploading', error: '',
-        }));
-        this.updateDraftItems(id, [...this.draftItems(id), ...drafts]);
-        drafts.forEach((file: NativeDraftAttachment) => { void this.uploadDraftFile(id, file.item); });
+      const drafts: NativeDraftAttachment[] = [];
+      const toUpload: NativeAttachment[] = [];
+      for (const item of items) {
+        const localReady = openAIMode && (openAICap === 'unsupported' || (openAICap === 'unknown' && item.isImage));
+        drafts.push({ item, state: localReady ? 'ready' : 'uploading', error: '' });
+        if (!localReady) {
+          toUpload.push(item);
+        }
       }
+      this.updateDraftItems(id, [...this.draftItems(id), ...drafts]);
+      toUpload.forEach((item: NativeAttachment) => { void this.uploadDraftFile(id, item); });
       triggerNativeHaptic('light');
     } catch (error) {
       this.toast(error instanceof NativeAttachmentValidationError ? this.attachmentValidationMessage(error) :
@@ -6069,10 +6245,10 @@ struct NativeChat {
           if (this.account) {
             Text(this.accountToken() ? this.label(`当前生效：${this.account.label}`, `Active: ${this.account.label}`) :
               (this.isUsingRankAIFree() ?
-                this.label(`已登录：${this.account.label}（当前使用 RankAI 免费额度）`,
-                  `Signed in: ${this.account.label} (using RankAI Free Quota)`) :
-                this.label(`已登录：${this.account.label}（当前使用自定义 API Key）`,
-                  `Signed in: ${this.account.label} (using custom API Key)`)))
+                this.label('已登录（当前使用 RankAI 免费额度）',
+                  'Signed in (using RankAI Free Quota)') :
+                this.label('已登录（当前使用自定义 API Key）',
+                  'Signed in (using custom API Key)')))
               .fontSize(this.appFontSize(12)).fontColor($r('app.color.native_chat_secondary'))
           } else {
             Text(this.label('通过 DeepSeek 开放平台授权登录，免手动复制 API Key',
@@ -6084,7 +6260,7 @@ struct NativeChat {
         Row({ space: 6 }) {
           if (this.account) {
             if (!this.accountToken()) {
-              Button(this.label('切换为此账号', 'Use Account'), { buttonStyle: ButtonStyleMode.TEXTUAL })
+              Button(this.label('切换使用', 'Switch'), { buttonStyle: ButtonStyleMode.TEXTUAL })
                 .height(34).fontSize(this.appFontSize(13)).fontColor($r('app.color.native_chat_blue_text'))
                 .clickEffect(NATIVE_PILL_CLICK_EFFECT)
                 .enabled(!this.settingsVerifying).onClick(() => { void this.enableAccount(); })

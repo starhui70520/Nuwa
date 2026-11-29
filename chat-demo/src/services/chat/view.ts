@@ -148,6 +148,177 @@ class SourceRegistry {
 }
 
 /**
+ * 当回复已包含检索来源列表，但文本块没有结构化 citations（例如 OpenAI 兼容网关仅在正文保留 [1] [2] 编号），
+ * 把正文非代码/非链接处的 [N]（1 <= N <= maxIndex）转为 [citation:N] 小角标，并在复制/朗读纯文本中移除裸标号。
+ */
+const convertInlineNumericCitations = (
+  input: string,
+  maxIndex: number
+): { markdown: string; text: string } => {
+  if (maxIndex <= 0 || !input.includes('[')) {
+    return { markdown: input, text: input }
+  }
+  const len = input.length
+  let mdOut = ''
+  let txtOut = ''
+  let i = 0
+  let inFence = false
+  let fenceChar = ''
+  let fenceLen = 0
+  let inlineTicks = 0
+
+  const isIdentChar = (ch: string) =>
+    (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch === '_' || ch === '$'
+
+  while (i < len) {
+    const atLineStart = i === 0 || input.charCodeAt(i - 1) === 10
+    if (inlineTicks === 0 && atLineStart) {
+      let j = i
+      while (j < len && input[j] === ' ') {
+        j += 1
+      }
+      const ch = input[j]
+      if (ch === '`' || ch === '~') {
+        let k = j
+        while (k < len && input[k] === ch) {
+          k += 1
+        }
+        const run = k - j
+        if (!inFence && run >= 3) {
+          inFence = true
+          fenceChar = ch
+          fenceLen = run
+          let eol = input.indexOf('\n', k)
+          if (eol === -1) {
+            eol = len
+          } else {
+            eol += 1
+          }
+          const line = input.slice(i, eol)
+          mdOut += line
+          txtOut += line
+          i = eol
+          continue
+        }
+        if (inFence && ch === fenceChar && run >= fenceLen) {
+          let rest = k
+          while (rest < len && (input[rest] === ' ' || input[rest] === '\r')) {
+            rest += 1
+          }
+          if (rest === len || input[rest] === '\n') {
+            inFence = false
+            const end = rest < len ? rest + 1 : len
+            const line = input.slice(i, end)
+            mdOut += line
+            txtOut += line
+            i = end
+            continue
+          }
+        }
+      }
+    }
+    if (inFence) {
+      let eol = input.indexOf('\n', i)
+      if (eol === -1) {
+        eol = len
+      } else {
+        eol += 1
+      }
+      const line = input.slice(i, eol)
+      mdOut += line
+      txtOut += line
+      i = eol
+      continue
+    }
+    if (input[i] === '`') {
+      let k = i
+      while (k < len && input[k] === '`') {
+        k += 1
+      }
+      const run = k - i
+      if (inlineTicks === 0) {
+        inlineTicks = run
+      } else if (inlineTicks === run) {
+        inlineTicks = 0
+      }
+      const chunk = input.slice(i, k)
+      mdOut += chunk
+      txtOut += chunk
+      i = k
+      continue
+    }
+    if (inlineTicks === 0) {
+      // 匹配可选前导空格 + 一个或多个连续的 [N]（排除紧跟在变量名后的 arr[1]、排除链接 [1](url) 与定义 [1]: ）
+      const prevChar = i > 0 ? input[i - 1] : ''
+      let scan = i
+      while (scan < len && (input[scan] === ' ' || input[scan] === '\t')) {
+        scan += 1
+      }
+      if (scan < len && input[scan] === '[' && (scan > i || !isIdentChar(prevChar))) {
+        let cursor = scan
+        const nums: number[] = []
+        while (cursor < len && input[cursor] === '[') {
+          const numStart = cursor + 1
+          let numEnd = numStart
+          while (numEnd < len && input[numEnd] >= '0' && input[numEnd] <= '9') {
+            numEnd += 1
+          }
+          if (numEnd === numStart || numEnd - numStart > 3 || input[numEnd] !== ']') {
+            break
+          }
+          const nextAfter = input[numEnd + 1] ?? ''
+          // 排除 Markdown 链接 [1](...)、定义 [1]:
+          if (nextAfter === '(' || nextAfter === ':') {
+            break
+          }
+          const value = Number(input.slice(numStart, numEnd))
+          if (!Number.isInteger(value) || value < 1 || value > maxIndex) {
+            break
+          }
+          nums.push(value)
+          cursor = numEnd + 1
+          // 允许相邻 [2] [6] 之间有单个空格
+          let ws = cursor
+          while (ws < len && input[ws] === ' ') {
+            ws += 1
+          }
+          if (ws < len && input[ws] === '[') {
+            // 向前看是否还是有效数字引用
+            let p = ws + 1
+            while (p < len && input[p] >= '0' && input[p] <= '9') {
+              p += 1
+            }
+            if (
+              p > ws + 1 &&
+              p - (ws + 1) <= 3 &&
+              input[p] === ']' &&
+              input[p + 1] !== '(' &&
+              input[p + 1] !== ':'
+            ) {
+              const nextVal = Number(input.slice(ws + 1, p))
+              if (nextVal >= 1 && nextVal <= maxIndex) {
+                cursor = ws
+              }
+            }
+          }
+        }
+        if (nums.length > 0 && (!atLineStart || scan > i)) {
+          for (const n of nums) {
+            mdOut += `[citation:${n}]`
+          }
+          i = cursor
+          continue
+        }
+      }
+    }
+    mdOut += input[i]
+    txtOut += input[i]
+    i += 1
+  }
+  return { markdown: mdOut, text: txtOut }
+}
+
+/**
  * 文本块拼成一份 markdown：服务端在挂过引用的块之后另起新块，引用位置即块尾。
  * 引用之后的空白（含换行）仍留在被引用的块里，所以 [citation:N] 插在块尾空白之前。
  */
@@ -155,6 +326,7 @@ const joinTextBlocks = (
   blocks: { text: string; citations?: TextCitation[] }[],
   registry: SourceRegistry
 ) => {
+  const hasStructuredCitations = blocks.some((block) => (block.citations?.length ?? 0) > 0)
   let markdown = ''
   let text = ''
   for (const block of blocks) {
@@ -169,6 +341,9 @@ const joinTextBlocks = (
       markdown += `[citation:${index}]`
     }
     markdown += block.text.slice(body.length)
+  }
+  if (!hasStructuredCitations && registry.list.length > 0) {
+    return convertInlineNumericCitations(markdown, registry.list.length)
   }
   return { markdown, text }
 }

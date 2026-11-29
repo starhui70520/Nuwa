@@ -57,10 +57,16 @@ android {
     }
     buildTypes {
         debug {
-            manifestPlaceholders = [xiaomiMictDebug: "true"]
+            if (project.hasProperty("NUWA_DEBUG_SUFFIX")) {
+                applicationIdSuffix ".debug"
+                versionNameSuffix "-debug"
+                manifestPlaceholders = [xiaomiMictDebug: "true", appLabel: "Nuwa Debug"]
+            } else {
+                manifestPlaceholders = [xiaomiMictDebug: "true", appLabel: "@string/app_name"]
+            }
         }
         release {
-            manifestPlaceholders = [xiaomiMictDebug: "false"]
+            manifestPlaceholders = [xiaomiMictDebug: "false", appLabel: "@string/app_name"]
             if (keystoreFileEnv) {
                 signingConfig signingConfigs.release
             }

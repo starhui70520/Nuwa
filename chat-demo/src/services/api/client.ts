@@ -9,6 +9,7 @@ import {
   useSettings,
 } from '../settings.js'
 import { buildOpenAIChatBody, parseOpenAIStream, resolveOpenAIEndpoint } from './openai.js'
+import type { OpenAIFileBlockStyle, OpenAISearchMode } from './openaiFiles.js'
 import { readMessageEvent } from './parseEvent.js'
 import { readServerSentEvents } from './sse.js'
 import type {
@@ -149,8 +150,9 @@ export const verifyApiKey = async (apiKey: string, signal?: AbortSignal): Promis
 }
 
 /**
- * POST /anthropic/v1/files 上传附件（不设过期时间，会话里的历史附件一直可用）。
- * purpose 为 null 时不传该字段（图片）；purpose 必须排在 file 之前。
+ * 上传附件（不设过期时间，会话里的历史附件一直可用）：
+ * - OpenAI 兼容 / RankAI 模式：POST /v1/files（Authorization: Bearer，purpose 必填且须排在 file 之前，图片传 user_data）；
+ * - DeepSeek 账号 / Anthropic 兼容模式：POST /anthropic/v1/files（purpose 为 null 时不传该字段）。
  */
 export const uploadFile = async (
   apiKey: string,
@@ -158,12 +160,44 @@ export const uploadFile = async (
   purpose: FilePurpose | null,
   signal?: AbortSignal
 ): Promise<FileObject> => {
+  const useRankAIFree = isUsingRankAIFree()
+  const useAccount = isUsingDeepSeekAccount()
+  const { apiProtocol, apiBaseUrl } = useSettings.getState()
+  const useOpenAI = useRankAIFree || (!useAccount && apiProtocol === 'openai')
+
   const form = new FormData()
-  if (purpose) {
-    form.append('purpose', purpose)
+  const effectivePurpose: FilePurpose | null = useOpenAI ? (purpose ?? 'user_data') : purpose
+  if (effectivePurpose) {
+    form.append('purpose', effectivePurpose)
   }
   form.append('file', file)
-  const useAccount = isUsingDeepSeekAccount()
+
+  if (useOpenAI) {
+    const endpoint = resolveOpenAIEndpoint(
+      useRankAIFree ? RANKAI_BASE_URL : apiBaseUrl || API_ORIGIN,
+      'files'
+    )
+    const secret = useRankAIFree ? RANKAI_API_KEY : apiKey
+    const response = await request(endpoint, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${secret}`,
+      },
+      body: form,
+      signal,
+    })
+    let data: Partial<FileObject> | null = null
+    try {
+      data = (await response.json()) as Partial<FileObject>
+    } catch {
+      throw new ApiError('protocol', 'Invalid JSON response from /files endpoint')
+    }
+    if (!data || typeof data.id !== 'string' || !data.id.trim()) {
+      throw new ApiError('protocol', 'Missing file id in /files response')
+    }
+    return data as FileObject
+  }
+
   const base = useAccount ? ANTHROPIC_BASE_URL : `${getBaseOrigin()}/anthropic/v1`
   const response = await request(`${base}/files`, {
     method: 'POST',
@@ -174,9 +208,25 @@ export const uploadFile = async (
   return (await response.json()) as FileObject
 }
 
-/** DELETE /anthropic/v1/files/{file_id} */
+/** 删除已上传文件（自动按当前协议路由到 OpenAI /files 或 Anthropic /anthropic/v1/files） */
 export const deleteFile = async (apiKey: string, fileId: string): Promise<void> => {
+  const useRankAIFree = isUsingRankAIFree()
   const useAccount = isUsingDeepSeekAccount()
+  const { apiProtocol, apiBaseUrl } = useSettings.getState()
+  if (useRankAIFree || (!useAccount && apiProtocol === 'openai')) {
+    const endpoint = resolveOpenAIEndpoint(
+      useRankAIFree ? RANKAI_BASE_URL : apiBaseUrl || API_ORIGIN,
+      'files'
+    )
+    const secret = useRankAIFree ? RANKAI_API_KEY : apiKey
+    await request(`${endpoint}/${encodeURIComponent(fileId)}`, {
+      method: 'DELETE',
+      headers: {
+        Authorization: `Bearer ${secret}`,
+      },
+    })
+    return
+  }
   const base = useAccount ? ANTHROPIC_BASE_URL : `${getBaseOrigin()}/anthropic/v1`
   await request(`${base}/files/${encodeURIComponent(fileId)}`, {
     method: 'DELETE',
@@ -196,7 +246,11 @@ async function* streamOpenAICompatible(
   apiKey: string,
   body: CreateMessageRequest,
   signal: AbortSignal,
-  includeThinking = false
+  options?: {
+    includeThinking?: boolean
+    fileBlockStyle?: OpenAIFileBlockStyle
+    searchMode?: OpenAISearchMode
+  }
 ): AsyncGenerator<MessageStreamEvent> {
   const response = await request(endpoint, {
     method: 'POST',
@@ -205,7 +259,13 @@ async function* streamOpenAICompatible(
       'Content-Type': 'application/json',
       Accept: 'text/event-stream',
     },
-    body: JSON.stringify(buildOpenAIChatBody(body, { includeThinking })),
+    body: JSON.stringify(
+      buildOpenAIChatBody(body, {
+        includeThinking: options?.includeThinking ?? false,
+        fileBlockStyle: options?.fileBlockStyle ?? 'deepseek-flat',
+        searchMode: options?.searchMode ?? 'none',
+      })
+    ),
     signal,
   })
   const contentType = response.headers.get('Content-Type') ?? ''
@@ -251,7 +311,7 @@ export async function* streamRankAICompaction(
       thinking: { type: 'disabled' },
     },
     signal,
-    true
+    { includeThinking: true, searchMode: 'none' }
   )
 }
 
@@ -261,7 +321,12 @@ export async function* streamRankAICompaction(
 export async function* streamMessage(
   apiKey: string,
   body: CreateMessageRequest,
-  signal: AbortSignal
+  signal: AbortSignal,
+  options?: {
+    fileBlockStyle?: OpenAIFileBlockStyle
+    searchMode?: OpenAISearchMode
+    includeThinking?: boolean
+  }
 ): AsyncGenerator<MessageStreamEvent> {
   const useRankAIFree = isUsingRankAIFree()
   if (useRankAIFree) {
@@ -271,7 +336,11 @@ export async function* streamMessage(
       RANKAI_API_KEY,
       { ...body, model: RANKAI_MODEL },
       signal,
-      true
+      {
+        includeThinking: options?.includeThinking ?? true,
+        fileBlockStyle: options?.fileBlockStyle ?? 'deepseek-flat',
+        searchMode: options?.searchMode ?? 'none',
+      }
     )
     return
   }
@@ -280,8 +349,14 @@ export async function* streamMessage(
   const { apiProtocol, apiBaseUrl } = useSettings.getState()
   if (!useAccount && apiProtocol === 'openai') {
     const endpoint = resolveOpenAIEndpoint(apiBaseUrl || API_ORIGIN, 'chat/completions')
-    const isRankAIHost = endpoint.toLowerCase().includes('api.rankai.rankchord.com')
-    yield* streamOpenAICompatible(endpoint, apiKey, body, signal, isRankAIHost)
+    const defaultThinking =
+      endpoint.toLowerCase().includes('rankai.rankchord.com') ||
+      endpoint.toLowerCase().includes('api.deepseek.com')
+    yield* streamOpenAICompatible(endpoint, apiKey, body, signal, {
+      includeThinking: options?.includeThinking ?? defaultThinking,
+      fileBlockStyle: options?.fileBlockStyle ?? 'deepseek-flat',
+      searchMode: options?.searchMode ?? 'none',
+    })
     return
   }
 

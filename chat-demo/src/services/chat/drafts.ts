@@ -13,6 +13,11 @@ import {
   validateFiles,
   type UploadTask,
 } from '../attachments.js'
+import {
+  canInlineTextFile,
+  clearOpenAIFileCapability,
+  getOpenAIFileCapability,
+} from '../api/openaiFiles.js'
 import { isUsingDeepSeekAccount, isUsingRankAIFree, useSettings } from '../settings.js'
 import type { FileAttachment } from './types.js'
 
@@ -55,9 +60,22 @@ const isOpenAIMode = () =>
   isUsingRankAIFree() || (!isUsingDeepSeekAccount() && useSettings.getState().apiProtocol === 'openai')
 
 const upload = (attachment: DraftAttachment, apiKey: string) => {
-  if (isOpenAIMode() && attachment.isImage) {
-    markAttachmentLocalReady(attachment.id)
-    return
+  if (isOpenAIMode()) {
+    const cap = getOpenAIFileCapability()
+    if (attachment.isImage) {
+      // 未知或不支持 Files API 的第三方 OpenAI 端点，图片直接走最通用的 base64 image_url
+      if (cap === 'unknown' || cap === 'unsupported') {
+        markAttachmentLocalReady(attachment.id, true)
+        return
+      }
+    } else if (cap === 'unsupported') {
+      if (canInlineTextFile(attachment.file.name, attachment.file.size)) {
+        markAttachmentLocalReady(attachment.id, true)
+        return
+      }
+      showToast({ key: 'uploadOpenAIFilesUnsupported', type: 'error' })
+      return
+    }
   }
   // 上传任务负责记录错误，输入框的附件卡片展示失败及重试入口；非配额类错误额外弹 toast 说明具体原因。
   void uploadAttachment(
@@ -89,8 +107,13 @@ export const addDraftFiles = (
   if (error) {
     return error
   }
-  if (isOpenAIMode() && files.some((file) => !isImage(resolveMimeType(file)))) {
-    return { key: 'uploadOpenAIImagesOnly' }
+  if (isOpenAIMode() && getOpenAIFileCapability() === 'unsupported') {
+    const hasBlockedDoc = files.some(
+      (file) => !isImage(resolveMimeType(file)) && !canInlineTextFile(file.name, file.size)
+    )
+    if (hasBlockedDoc) {
+      return { key: 'uploadOpenAIFilesUnsupported' }
+    }
   }
   const added = files.map((file): DraftAttachment => {
     const image = isImage(resolveMimeType(file))
@@ -113,11 +136,15 @@ export const retryDraftAttachment = (
 ) => {
   const attachment = getDraft(sessionId).attachments.find((item) => item.id === attachmentId)
   if (attachment) {
+    if (isOpenAIMode()) {
+      // 用户主动重试时清空该端点的 unsupported 缓存，以便服务端刚上线 /files 后能立即生效
+      clearOpenAIFileCapability()
+    }
     upload(attachment, apiKey)
   }
 }
 
-/** 发送按钮和实际提交共用规则：有内容，且全部附件已就绪（Anthropic 模式需 serverId，OpenAI 模式图片本地就绪即可）。 */
+/** 发送按钮和实际提交共用规则：有内容，且全部附件已就绪（Anthropic 需 serverId；OpenAI 允许 serverId 或本地内联降级）。 */
 export const prepareDraftMessage = (draft: Draft, tasks: Record<string, UploadTask>) => {
   const text = draft.text.trim()
   if (!text && draft.attachments.length === 0) {
@@ -133,12 +160,19 @@ export const prepareDraftMessage = (draft: Draft, tasks: Record<string, UploadTa
     if (!openAI && !task.serverId) {
       return null
     }
-    if (openAI && !attachment.isImage) {
+    if (
+      openAI &&
+      !task.serverId &&
+      !attachment.isImage &&
+      !task.inlineFallback &&
+      !canInlineTextFile(attachment.file.name, attachment.file.size)
+    ) {
       return null
     }
     files.push({
       id: attachment.id,
       serverId: task.serverId,
+      ...(task.serverIdScope ? { serverIdScope: task.serverIdScope } : {}),
       name: attachment.file.name,
       size: attachment.file.size,
       isImage: attachment.isImage,

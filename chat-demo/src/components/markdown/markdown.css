@@ -7,6 +7,19 @@
   font-weight: 600;
 }
 
+.ds-markdown u,
+.ds-markdown ins {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.ds-markdown mark {
+  padding: 0 3px;
+  border-radius: 4px;
+  background-color: rgba(255, 212, 59, 0.35);
+  color: inherit;
+}
+
 .ds-markdown img {
   max-width: 100%;
 }

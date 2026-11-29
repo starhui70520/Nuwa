@@ -59,9 +59,9 @@ export type FileErrorCode = 'fileIdMissing' | 'fileDataMissing' | 'invalidFileId
 
 /** 400 只带 message 文本，按文案前缀区分；顺序无关，互不重叠 */
 const FILE_ERROR_PATTERNS: ReadonlyArray<readonly [FileErrorCode, RegExp]> = [
-  ['fileIdMissing', /file_ids do not exist or are not created under your account/i],
-  ['fileDataMissing', /file data not found for file_id/i],
-  ['invalidFileId', /\.source\.file_id: invalid file_id/i],
+  ['fileIdMissing', /file_ids? do(?:es)? not exist or (?:are|is) not created under your account/i],
+  ['fileDataMissing', /file data not found for file_id|file_id.*not found/i],
+  ['invalidFileId', /(?:\.source)?\.?file_id[:\s]+invalid file_id|invalid file_id/i],
 ]
 
 /**
@@ -75,9 +75,9 @@ export const getFileErrorCode = (error: unknown): FileErrorCode | null => {
   return FILE_ERROR_PATTERNS.find(([, pattern]) => pattern.test(error.message))?.[0] ?? null
 }
 
-/** 从报错文案里取出服务端 file_id，用于只重置真正失效的附件 */
+/** 从报错文案里取出服务端 file_id（兼容 DeepSeek file-api-、RankAI file-rk- 及 OpenAI file-），用于只重置真正失效的附件 */
 export const extractFileIds = (message: string): string[] => [
-  ...new Set(message.match(/file-api-[\w-]+/g) ?? []),
+  ...new Set(message.match(/file-(?:api|rk)-[\w-]+|\bfile-[a-zA-Z0-9_-]{12,}\b/g) ?? []),
 ]
 
 /** 上传失败里能识别出具体原因的情况；其余统一按「上传失败」处理 */

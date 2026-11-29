@@ -1,31 +1,107 @@
+import type { OpenAIFileBlockStyle, OpenAISearchMode } from './openaiFiles.js'
 import { readServerSentEvents } from './sse.js'
 import type {
   CreateMessageRequest,
   MessageParam,
   MessageStreamEvent,
   MessageUsage,
+  OpenAITextAnnotation,
+  ServerToolBlock,
+  ServerToolInput,
+  ServerToolKind,
+  ServerToolUseBlock,
   StopReason,
+  WebFetchToolResultBlock,
+  WebSearchResult,
+  WebSearchToolResultBlock,
 } from './types.js'
 
 type OpenAIContentPart =
   | { type: 'text'; text: string }
   | { type: 'image_url'; image_url: { url: string } }
+  | { type: 'file'; file_id: string }
+  | { type: 'file'; file: { file_id: string } }
 
 type OpenAIMessage = {
   role: 'system' | 'user' | 'assistant'
   content: string | OpenAIContentPart[]
 }
 
+type OpenAIAnnotation = {
+  type?: string
+  url?: string
+  title?: string | null
+  start_index?: number
+  end_index?: number
+  url_citation?: {
+    url?: string
+    title?: string | null
+    start_index?: number
+    end_index?: number
+  }
+}
+
+type OpenAISearchSourceItem = {
+  url?: string
+  title?: string | null
+  snippet?: string | null
+  content?: string | null
+  site_name?: string | null
+  site_icon?: string | null
+  favicon?: string | null
+  page_age?: string | null
+  published_at?: string | null
+  date?: string | null
+  image_url?: string
+  encrypted_content?: string
+}
+
+type OpenAIServerToolCall = {
+  index?: number
+  id?: string
+  type?: string
+  name?: string
+  kind?: string
+  status?: string
+  action?: {
+    type?: string
+    action?: string
+    queries?: string[]
+    query?: string
+    url?: string
+    pattern?: string
+  }
+  sources?: OpenAISearchSourceItem[]
+  results?: OpenAISearchSourceItem[]
+  result?: {
+    url?: string
+    title?: string | null
+    published_at?: string | null
+    error_code?: string
+  }
+}
+
+type OpenAIServerToolEvent = {
+  type?: string
+  step?: number
+  call?: OpenAIServerToolCall
+}
+
 type OpenAIChunk = {
   id?: string
   model?: string
   error?: { message?: string }
+  search_results?: OpenAISearchSourceItem[]
+  citations?: Array<string | OpenAISearchSourceItem>
   choices?: Array<{
     delta?: {
       content?: string | null
       reasoning_content?: string | null
       reasoning?: string | null
+      annotations?: OpenAIAnnotation[]
+      server_tool_calls?: OpenAIServerToolCall[]
     }
+    server_tool_event?: OpenAIServerToolEvent
     finish_reason?: string | null
   }>
   usage?: {
@@ -38,10 +114,10 @@ type OpenAIChunk = {
   }
 }
 
-/** 规范化第三方 OpenAI 兼容接口地址，自动补全 /v1/chat/completions 或 /models */
+/** 规范化第三方 OpenAI 兼容接口地址，自动补全 /v1/chat/completions、/models 或 /files */
 export const resolveOpenAIEndpoint = (
   rawBaseUrl: string,
-  endpoint: 'chat/completions' | 'models'
+  endpoint: 'chat/completions' | 'models' | 'files'
 ): string => {
   const trimmed = rawBaseUrl.trim().replace(/\/+$/, '')
   if (!trimmed) {
@@ -50,7 +126,7 @@ export const resolveOpenAIEndpoint = (
   if (trimmed.endsWith('/chat/completions')) {
     return endpoint === 'chat/completions'
       ? trimmed
-      : `${trimmed.slice(0, -'/chat/completions'.length)}/models`
+      : `${trimmed.slice(0, -'/chat/completions'.length)}/${endpoint}`
   }
   try {
     const parsed = new URL(trimmed)
@@ -75,31 +151,44 @@ const extractText = (content: MessageParam['content']): string => {
 }
 
 const buildOpenAIUserContent = (
-  content: Extract<MessageParam, { role: 'user' }>['content']
+  content: Extract<MessageParam, { role: 'user' }>['content'],
+  fileBlockStyle: OpenAIFileBlockStyle = 'deepseek-flat'
 ): string | OpenAIContentPart[] | null => {
   if (typeof content === 'string') {
     return content || null
   }
-  const imageParts: OpenAIContentPart[] = []
+  const mediaParts: OpenAIContentPart[] = []
   const textParts: string[] = []
   for (const block of content) {
     if (block.type === 'image_url' && block.image_url.url) {
-      imageParts.push({ type: 'image_url', image_url: { url: block.image_url.url } })
+      mediaParts.push({ type: 'image_url', image_url: { url: block.image_url.url } })
+    } else if (block.type === 'file' && block.file_id) {
+      mediaParts.push(
+        fileBlockStyle === 'openai-nested'
+          ? { type: 'file', file: { file_id: block.file_id } }
+          : { type: 'file', file_id: block.file_id }
+      )
     } else if (block.type === 'text' && block.text) {
       textParts.push(block.text)
     }
   }
   const text = textParts.join('\n')
-  if (imageParts.length === 0) {
+  if (mediaParts.length === 0) {
     return text || null
   }
-  return text ? [...imageParts, { type: 'text', text }] : imageParts
+  return text ? [...mediaParts, { type: 'text', text }] : mediaParts
 }
 
 export const buildOpenAIChatBody = (
   body: CreateMessageRequest,
-  options?: { includeThinking?: boolean }
+  options?: {
+    includeThinking?: boolean
+    fileBlockStyle?: OpenAIFileBlockStyle
+    searchMode?: OpenAISearchMode
+  }
 ) => {
+  const fileBlockStyle = options?.fileBlockStyle ?? 'deepseek-flat'
+  const searchMode = options?.searchMode ?? 'none'
   const messages: OpenAIMessage[] = []
   if (body.system.trim()) {
     messages.push({ role: 'system', content: body.system })
@@ -109,7 +198,7 @@ export const buildOpenAIChatBody = (
       continue
     }
     if (message.role === 'user') {
-      const content = buildOpenAIUserContent(message.content)
+      const content = buildOpenAIUserContent(message.content, fileBlockStyle)
       if (content) {
         messages.push({ role: 'user', content })
       }
@@ -120,11 +209,23 @@ export const buildOpenAIChatBody = (
       messages.push({ role: message.role, content })
     }
   }
+  const searchPayload =
+    searchMode === 'deepseek-tools'
+      ? {
+          tools: [
+            { type: 'deepseek_read_url', name: 'deepseek_read_url' },
+            { type: 'deepseek_web_search', name: 'deepseek_web_search' },
+          ],
+        }
+      : searchMode === 'openai-web-search-options'
+        ? { web_search_options: {} }
+        : {}
   return {
     model: body.model,
     messages,
     stream: true,
     ...(options?.includeThinking && body.thinking ? { thinking: body.thinking } : {}),
+    ...searchPayload,
   }
 }
 
@@ -138,6 +239,153 @@ const toStopReason = (finishReason: string | null | undefined): StopReason => {
   return 'end_turn'
 }
 
+const VALID_TOOL_KINDS = new Set<ServerToolKind>([
+  'search',
+  'deep_search',
+  'read_link',
+  'image_search',
+  'deep_image_search',
+])
+
+const normalizeServerToolKind = (raw: string | undefined, isReadUrl: boolean): ServerToolKind => {
+  if (raw && VALID_TOOL_KINDS.has(raw as ServerToolKind)) {
+    return raw as ServerToolKind
+  }
+  return isReadUrl ? 'read_link' : 'search'
+}
+
+const toWebSearchResult = (item: OpenAISearchSourceItem): WebSearchResult | null => {
+  const url = item.url?.trim()
+  if (!url) {
+    return null
+  }
+  return {
+    type: 'web_search_result',
+    url,
+    title: item.title?.trim() || url,
+    ...(item.image_url ? { image_url: item.image_url } : {}),
+    snippet: (item.snippet ?? item.content ?? '').trim(),
+    site_icon: item.site_icon?.trim() || item.favicon?.trim() || null,
+    site_name: item.site_name?.trim() || null,
+    encrypted_content: item.encrypted_content ?? '',
+    page_age: item.page_age?.trim() || item.published_at?.trim() || item.date?.trim() || null,
+  }
+}
+
+const toServerToolUseBlock = (call: OpenAIServerToolCall, fallbackId: string): ServerToolUseBlock => {
+  const actionType = (call.action?.type ?? call.action?.action ?? '').toLowerCase()
+  const isReadUrl =
+    call.type === 'deepseek_read_url' ||
+    call.name === 'deepseek_read_url' ||
+    actionType === 'read_link'
+  const kind = normalizeServerToolKind(call.kind, isReadUrl)
+  let input: ServerToolInput
+  if (actionType === 'read_link' || isReadUrl) {
+    input = { action: 'read_link', url: call.action?.url ?? '' }
+  } else if (actionType === 'open_page') {
+    input = { action: 'open_page', url: call.action?.url ?? '' }
+  } else if (actionType === 'find_in_page') {
+    input = {
+      action: 'find_in_page',
+      url: call.action?.url ?? '',
+      pattern: call.action?.pattern ?? '',
+    }
+  } else {
+    const queries = Array.isArray(call.action?.queries)
+      ? call.action.queries.filter((q): q is string => typeof q === 'string' && q.trim().length > 0)
+      : call.action?.query?.trim()
+        ? [call.action.query.trim()]
+        : []
+    input = { action: 'search', queries }
+  }
+  return {
+    type: 'server_tool_use',
+    id: call.id?.trim() || fallbackId,
+    name: isReadUrl ? 'deepseek_read_url' : 'deepseek_web_search',
+    input,
+    caller: { type: 'direct' },
+    kind,
+  }
+}
+
+const toServerToolResultBlock = (
+  call: OpenAIServerToolCall,
+  useBlock: ServerToolUseBlock
+): WebSearchToolResultBlock | WebFetchToolResultBlock | null => {
+  if (useBlock.input.action === 'search') {
+    const rawSources = Array.isArray(call.sources)
+      ? call.sources
+      : Array.isArray(call.results)
+        ? call.results
+        : null
+    const searchKind = useBlock.kind === 'read_link' ? 'search' : useBlock.kind
+    if (call.status === 'failed') {
+      return {
+        type: 'web_search_tool_result',
+        tool_use_id: useBlock.id,
+        kind: searchKind,
+        content: [{ type: 'web_search_tool_result_error', error_code: 'unavailable' }],
+      }
+    }
+    if (!rawSources && call.status !== 'completed') {
+      return null
+    }
+    const items = (rawSources ?? [])
+      .map(toWebSearchResult)
+      .filter((item): item is WebSearchResult => item !== null)
+    return {
+      type: 'web_search_tool_result',
+      tool_use_id: useBlock.id,
+      kind: searchKind,
+      content: items,
+    }
+  }
+  if (call.status !== 'completed' && call.status !== 'failed' && !call.result) {
+    return null
+  }
+  const fetchKind = useBlock.kind === 'read_link' ? 'read_link' : 'deep_search'
+  if (call.status === 'failed' || call.result?.error_code) {
+    return {
+      type: 'web_fetch_tool_result',
+      tool_use_id: useBlock.id,
+      kind: fetchKind,
+      content: { type: 'web_fetch_tool_result_error', error_code: 'unavailable' },
+    }
+  }
+  const fetchedUrl = call.result?.url || (useBlock.input.action !== 'find_in_page' ? useBlock.input.url : '')
+  return {
+    type: 'web_fetch_tool_result',
+    tool_use_id: useBlock.id,
+    kind: fetchKind,
+    content: {
+      type: 'web_fetch_result',
+      url: fetchedUrl,
+      published_at: call.result?.published_at ?? null,
+      content: {
+        type: 'document',
+        title: call.result?.title ?? null,
+        source: { type: 'text', media_type: 'text/plain', data: '' },
+      },
+    },
+  }
+}
+
+const parseOpenAIAnnotation = (item: OpenAIAnnotation): OpenAITextAnnotation | null => {
+  const nested = item.url_citation
+  const url = (nested?.url ?? item.url)?.trim()
+  if (!url) {
+    return null
+  }
+  const startIndex = nested?.start_index ?? item.start_index
+  const endIndex = nested?.end_index ?? item.end_index
+  return {
+    url,
+    title: nested?.title ?? item.title ?? null,
+    ...(typeof startIndex === 'number' ? { start_index: startIndex } : {}),
+    ...(typeof endIndex === 'number' ? { end_index: endIndex } : {}),
+  }
+}
+
 /** 将 OpenAI 兼容 SSE 流转换为应用内部统一的 MessageStreamEvent */
 export async function* parseOpenAIStream(
   body: ReadableStream<Uint8Array>,
@@ -148,8 +396,17 @@ export async function* parseOpenAIStream(
   let blockIndex = 0
   let thinkingIndex: number | null = null
   let textIndex: number | null = null
+  let emittedAnyText = false
   let finishReason: string | null | undefined
   let usage: MessageUsage | undefined
+  let syntheticToolSeq = 0
+
+  const emittedToolUseIds = new Set<string>()
+  const emittedToolResultIds = new Set<string>()
+  const deferredToolBlocks: ServerToolBlock[] = []
+  const collectedAnnotations: OpenAITextAnnotation[] = []
+  const fallbackSearchResults: WebSearchResult[] = []
+  const fallbackSearchUrls = new Set<string>()
 
   const closeThinking = function* (): Generator<MessageStreamEvent> {
     if (thinkingIndex !== null) {
@@ -162,6 +419,54 @@ export async function* parseOpenAIStream(
     if (textIndex !== null) {
       yield { type: 'content_block_stop', index: textIndex }
       textIndex = null
+    }
+  }
+
+  const emitToolBlock = function* (block: ServerToolBlock): Generator<MessageStreamEvent> {
+    if (emittedAnyText) {
+      deferredToolBlocks.push(block)
+      return
+    }
+    yield* closeThinking()
+    const idx = blockIndex++
+    yield { type: 'content_block_start', index: idx, content_block: block }
+    yield { type: 'content_block_stop', index: idx }
+  }
+
+  const processServerToolCall = function* (
+    call: OpenAIServerToolCall,
+    forceComplete: boolean
+  ): Generator<MessageStreamEvent> {
+    const fallbackId = `srvtoolu_oai_${call.index ?? syntheticToolSeq++}`
+    const useBlock = toServerToolUseBlock(call, fallbackId)
+    if (!emittedToolUseIds.has(useBlock.id)) {
+      emittedToolUseIds.add(useBlock.id)
+      yield* emitToolBlock(useBlock)
+    }
+    if (!emittedToolResultIds.has(useBlock.id)) {
+      const normalizedCall =
+        forceComplete && !call.status ? { ...call, status: 'completed' } : call
+      const resultBlock = toServerToolResultBlock(normalizedCall, useBlock)
+      if (resultBlock) {
+        emittedToolResultIds.add(useBlock.id)
+        yield* emitToolBlock(resultBlock)
+      }
+    }
+  }
+
+  const recordFallbackSources = (items: Array<string | OpenAISearchSourceItem> | undefined) => {
+    if (!Array.isArray(items)) {
+      return
+    }
+    for (const raw of items) {
+      const parsed =
+        typeof raw === 'string'
+          ? toWebSearchResult({ url: raw, title: raw })
+          : toWebSearchResult(raw)
+      if (parsed && !fallbackSearchUrls.has(parsed.url)) {
+        fallbackSearchUrls.add(parsed.url)
+        fallbackSearchResults.push(parsed)
+      }
     }
   }
 
@@ -191,6 +496,8 @@ export async function* parseOpenAIStream(
         },
       }
     }
+    recordFallbackSources(chunk.search_results)
+    recordFallbackSources(chunk.citations)
     if (chunk.usage) {
       const totalPrompt = chunk.usage.prompt_tokens ?? 0
       const cached = Math.min(
@@ -216,6 +523,13 @@ export async function* parseOpenAIStream(
     if (choice.finish_reason) {
       finishReason = choice.finish_reason
     }
+    if (choice.server_tool_event?.call) {
+      const evType = choice.server_tool_event.type
+      yield* processServerToolCall(
+        choice.server_tool_event.call,
+        evType === 'call_completed'
+      )
+    }
     const reasoning = choice.delta?.reasoning_content ?? choice.delta?.reasoning
     if (reasoning) {
       yield* closeText()
@@ -236,6 +550,7 @@ export async function* parseOpenAIStream(
     const content = choice.delta?.content
     if (content) {
       yield* closeThinking()
+      emittedAnyText = true
       if (textIndex === null) {
         textIndex = blockIndex++
         yield {
@@ -250,10 +565,60 @@ export async function* parseOpenAIStream(
         delta: { type: 'text_delta', text: content },
       }
     }
+    if (Array.isArray(choice.delta?.server_tool_calls)) {
+      for (const call of choice.delta.server_tool_calls) {
+        yield* processServerToolCall(call, true)
+      }
+    }
+    if (Array.isArray(choice.delta?.annotations) && choice.delta.annotations.length > 0) {
+      for (const item of choice.delta.annotations) {
+        const parsed = parseOpenAIAnnotation(item)
+        if (parsed) {
+          collectedAnnotations.push(parsed)
+        }
+      }
+    }
   }
 
   yield* closeThinking()
   yield* closeText()
+
+  // 若服务端仅返回了顶层 search_results/citations 或 OpenAI url_citation annotations 而无 server_tool_calls，
+  // 合成一组标准搜索结果块，使顶部「搜索到 N 个网页」和底部来源胶囊保持一致体验。
+  if (emittedToolResultIds.size === 0) {
+    if (fallbackSearchResults.length === 0 && collectedAnnotations.length > 0) {
+      for (const ann of collectedAnnotations) {
+        recordFallbackSources([{ url: ann.url, title: ann.title }])
+      }
+    }
+    if (fallbackSearchResults.length > 0) {
+      const synthId = `srvtoolu_oai_synth_${syntheticToolSeq++}`
+      deferredToolBlocks.push(
+        {
+          type: 'server_tool_use',
+          id: synthId,
+          name: 'deepseek_web_search',
+          input: { action: 'search', queries: [] },
+          caller: { type: 'direct' },
+          kind: 'search',
+        },
+        {
+          type: 'web_search_tool_result',
+          tool_use_id: synthId,
+          kind: 'search',
+          content: fallbackSearchResults,
+        }
+      )
+    }
+  }
+
+  if (deferredToolBlocks.length > 0) {
+    yield { type: 'openai_tool_blocks', blocks: deferredToolBlocks }
+  }
+  if (collectedAnnotations.length > 0) {
+    yield { type: 'openai_text_annotations', annotations: collectedAnnotations }
+  }
+
   yield {
     type: 'message_delta',
     delta: {

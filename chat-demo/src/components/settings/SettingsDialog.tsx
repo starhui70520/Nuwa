@@ -839,8 +839,8 @@ const DeepSeekAccountSetting = () => {
     ? authMode === 'deepseek-account'
       ? t('dshAccountActive', { name: labelText })
       : authMode === 'rankai-free'
-        ? t('dshAccountInactiveRankAI', { name: labelText })
-        : t('dshAccountInactive', { name: labelText })
+        ? t('dshAccountInactiveRankAI')
+        : t('dshAccountInactive')
     : t('dshAccountSignedOutDesc')
 
   return (
@@ -854,15 +854,18 @@ const DeepSeekAccountSetting = () => {
             {authMode !== 'deepseek-account' ? (
               <Button
                 variant="outlined"
-                size="m"
-                onClick={() => setAuthMode('deepseek-account')}
+                size="s"
+                onClick={() => {
+                  setAuthMode('deepseek-account')
+                  void refreshBalance({ force: true })
+                }}
               >
                 {t('dshAccountEnableButton')}
               </Button>
             ) : null}
             <Button
               variant="dangerOutlined"
-              size="m"
+              size="s"
               onClick={() => void logoutDeepSeekAccount()}
             >
               {t('dshAccountSignOutButton')}

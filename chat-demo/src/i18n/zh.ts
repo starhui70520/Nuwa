@@ -158,10 +158,10 @@ export const zh = {
   dshAccountLabel: 'DeepSeek API 账号',
   dshAccountSignedOutDesc: '通过 DeepSeek 开放平台授权登录，免手动复制 API Key',
   dshAccountActive: '当前生效：{name}',
-  dshAccountInactive: '已登录：{name}（当前使用自定义 API Key）',
-  dshAccountInactiveRankAI: '已登录：{name}（当前使用 RankAI 免费额度）',
+  dshAccountInactive: '已登录（当前使用自定义 API Key）',
+  dshAccountInactiveRankAI: '已登录（当前使用 RankAI 免费额度）',
   dshAccountSignInButton: '账号登录',
-  dshAccountEnableButton: '切换为此账号',
+  dshAccountEnableButton: '切换使用',
   dshAccountSignOutButton: '退出登录',
   rankaiFreeLabel: 'RankAI 免费额度',
   rankaiFreeLimitedBadge: '限时',
@@ -274,6 +274,10 @@ export const zh = {
   uploadFailedWithDetail: '上传失败：{detail}',
   uploadOpenAIImagesOnly:
     'OpenAI 兼容模式暂仅支持上传图片，如需上传文档请切换为 Anthropic 兼容协议或登录 DeepSeek 账号',
+  uploadOpenAIFilesUnsupported:
+    '当前接口暂不支持文件上传解析，请使用支持 Files API 的接口（如 DeepSeek 官方 / RankAI）或切换为 Anthropic 兼容协议',
+  uploadOpenAIModelUnsupported:
+    '当前模型暂不支持文件解析，使用 DeepSeek 官方接口时请将模型设为 deepseek-flash',
   replyHttpFailed: '请求失败（HTTP {status}）',
   replyInterrupted: '回复连接中断，请重试',
   replyProtocolError: '服务端返回异常，请重试',

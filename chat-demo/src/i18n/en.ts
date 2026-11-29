@@ -168,10 +168,10 @@ export const en = {
   dshAccountLabel: 'DeepSeek API Account',
   dshAccountSignedOutDesc: 'Authorize via DeepSeek Platform without pasting an API Key',
   dshAccountActive: 'Active: {name}',
-  dshAccountInactive: 'Signed in: {name} (using custom API Key)',
-  dshAccountInactiveRankAI: 'Signed in: {name} (using RankAI Free Quota)',
+  dshAccountInactive: 'Signed in (using custom API Key)',
+  dshAccountInactiveRankAI: 'Signed in (using RankAI Free Quota)',
   dshAccountSignInButton: 'Sign In',
-  dshAccountEnableButton: 'Use Account',
+  dshAccountEnableButton: 'Switch',
   dshAccountSignOutButton: 'Sign Out',
   rankaiFreeLabel: 'RankAI Free Quota',
   rankaiFreeLimitedBadge: 'Limited',
@@ -290,6 +290,10 @@ export const en = {
   uploadFailedWithDetail: 'Upload failed: {detail}',
   uploadOpenAIImagesOnly:
     'OpenAI-compatible mode currently supports images only. Switch to Anthropic-compatible protocol or sign in to DeepSeek for documents.',
+  uploadOpenAIFilesUnsupported:
+    'Current endpoint does not support Files API document parsing. Please use a Files API endpoint (e.g. DeepSeek / RankAI) or switch to Anthropic protocol.',
+  uploadOpenAIModelUnsupported:
+    'Current model does not support file parsing. For DeepSeek API, please set model to deepseek-flash.',
   replyHttpFailed: 'Request failed (HTTP {status})',
   replyInterrupted: 'Reply connection interrupted. Please try again.',
   replyProtocolError: 'Unexpected response from server. Please try again.',

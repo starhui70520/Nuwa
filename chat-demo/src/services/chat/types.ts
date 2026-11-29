@@ -17,6 +17,8 @@ import type {
 export type FileAttachment = {
   id: string
   serverId: string | null
+  /** 记录 serverId 所属的上传渠道与账号指纹，跨渠道切换时自动隔离防止误用 */
+  serverIdScope?: string
   name: string
   size: number
   /** 附件类别；导入时沿用归档的 is_image，不由 MIME 识别结果决定。 */

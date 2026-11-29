@@ -5,11 +5,34 @@ import { clearMdAstCache } from '../markdown/parse.js'
 import { createId } from '../../utils/id.js'
 import { refreshBalanceAfterReply } from '../api/balance.js'
 import { ApiError, streamMessage } from '../api/client.js'
+import {
+  canInlineTextFile,
+  getActiveFileProviderScope,
+  getActiveOpenAIBaseUrl,
+  getOpenAIFileCapability,
+  getOpenAISearchMode,
+  isDeepSeekOfficialHost,
+  isOpenAIFileBlockRejectedError,
+  isOpenAIFilesEndpointUnsupportedError,
+  isOpenAIModelFileUnsupportedError,
+  isOpenAISearchParamRejectedError,
+  isOpenAIThinkingParamRejectedError,
+  isServerIdUsableForCurrentScope,
+  markOpenAIThinkingUnsupported,
+  nextOpenAISearchFallback,
+  readInlineTextFile,
+  setOpenAIFileCapability,
+  setOpenAISearchMode,
+  shouldIncludeOpenAIThinking,
+  type OpenAIFileBlockStyle,
+  type OpenAISearchMode,
+} from '../api/openaiFiles.js'
 import type {
   ChatModel,
   CreateMessageRequest,
   InlineImageBlockParam,
   MessageParam,
+  OpenAIFileBlockParam,
 } from '../api/types.js'
 import { extractFileIds, getFileErrorCode, isRetryableApiError } from '../api/errors.js'
 import {
@@ -1144,9 +1167,10 @@ export const sendMessage = (targetSessionId: string | null) => {
     id: createId(),
     role: 'user',
     content: text,
-    files: files.map(({ id, serverId, name, size, isImage, mimeType }) => ({
+    files: files.map(({ id, serverId, serverIdScope, name, size, isImage, mimeType }) => ({
       id,
       serverId,
+      ...(serverIdScope ? { serverIdScope } : {}),
       name,
       size,
       isImage,
@@ -1307,11 +1331,12 @@ export const retryUpload = (sessionId: string, messageId: string) => {
 
 type Request = { history: Message[]; question: UserMessage; prefix?: AssistantMessage }
 
-/** 把补传得到的 serverId 写回会话里所有引用同一附件的消息（编辑、重新生成会共用附件） */
+/** 把补传得到的 serverId 与归属渠道写回会话里所有引用同一附件的消息（编辑、重新生成会共用附件） */
 const saveServerIds = (sessionId: string, serverIds: Map<string, string>) => {
   if (serverIds.size === 0) {
     return
   }
+  const scope = getActiveFileProviderScope()
   updateSession(sessionId, (session) => ({
     ...session,
     messages: session.messages.map((message) =>
@@ -1319,7 +1344,9 @@ const saveServerIds = (sessionId: string, serverIds: Map<string, string>) => {
         ? {
             ...message,
             files: message.files.map((file) =>
-              serverIds.has(file.id) ? { ...file, serverId: serverIds.get(file.id) ?? null } : file
+              serverIds.has(file.id)
+                ? { ...file, serverId: serverIds.get(file.id) ?? null, serverIdScope: scope }
+                : file
             ),
           }
         : message
@@ -1372,54 +1399,132 @@ const buildOpenAIImageBlock = async (
   return url ? { type: 'image_url', image_url: { url } } : null
 }
 
+type OpenAIUserBlock = InlineImageBlockParam | OpenAIFileBlockParam
+
+const buildOpenAIUserTurn = async (
+  sessionId: string,
+  user: UserMessage,
+  textContent: string,
+  signal: AbortSignal,
+  imageBudget: { totalRemaining: number; inlineRemaining: number },
+  options: { allowFileBlocks: boolean; forceInlineImages: boolean; isHistory: boolean }
+): Promise<{
+  blocks: OpenAIUserBlock[]
+  text: string
+  usedFileBlock: boolean
+}> => {
+  const blocks: OpenAIUserBlock[] = []
+  const inlineTextParts: string[] = []
+  const skippedBinaryNames: string[] = []
+  let usedFileBlock = false
+
+  for (const file of user.files) {
+    assertNotAborted(signal)
+    if (file.isImage) {
+      if (imageBudget.totalRemaining <= 0) {
+        continue
+      }
+      if (
+        options.allowFileBlocks &&
+        !options.forceInlineImages &&
+        isServerIdUsableForCurrentScope(file.serverId, file.serverIdScope) &&
+        file.serverId &&
+        !rejectedHistoryImageIds.has(file.serverId)
+      ) {
+        blocks.push({ type: 'file', file_id: file.serverId })
+        imageBudget.totalRemaining -= 1
+        usedFileBlock = true
+        continue
+      }
+      if (imageBudget.inlineRemaining <= 0) {
+        continue
+      }
+      const imgBlock = await buildOpenAIImageBlock(sessionId, file)
+      if (imgBlock) {
+        blocks.push(imgBlock)
+        imageBudget.totalRemaining -= 1
+        imageBudget.inlineRemaining -= 1
+      }
+      continue
+    }
+
+    // 非图片文档：支持 Files API 且有当前渠道有效 serverId 时直接用 file_id 引用
+    if (
+      options.allowFileBlocks &&
+      isServerIdUsableForCurrentScope(file.serverId, file.serverIdScope) &&
+      file.serverId
+    ) {
+      blocks.push({ type: 'file', file_id: file.serverId })
+      usedFileBlock = true
+      continue
+    }
+
+    // 降级兜底：纯文本/代码小文件自动内联进消息正文；二进制历史附件安全跳过不触发 400
+    const blob = await loadLocalFileBlob(sessionId, file.id)
+    if (blob) {
+      const inlineText = await readInlineTextFile(blob, file.name)
+      if (inlineText) {
+        inlineTextParts.push(inlineText)
+        continue
+      }
+    }
+    if (options.isHistory) {
+      skippedBinaryNames.push(file.name)
+    }
+  }
+
+  const combinedTextParts = [...inlineTextParts, ...(textContent ? [textContent] : [])]
+  let finalText = combinedTextParts.join('\n\n')
+  if (!finalText && blocks.length === 0 && skippedBinaryNames.length > 0) {
+    finalText = skippedBinaryNames.map((name) => `[附件: ${name}]`).join(' ')
+  }
+  return { blocks, text: finalText, usedFileBlock }
+}
+
 const buildOpenAIRequestMessages = async (
   sessionId: string,
   request: Request,
   signal: AbortSignal,
   imageCap: number,
-  compactions?: CompactionSpan[]
-): Promise<MessageParam[]> => {
+  compactions?: CompactionSpan[],
+  options?: { allowFileBlocks?: boolean; forceInlineImages?: boolean }
+): Promise<{ messages: MessageParam[]; usedFileBlocks: boolean }> => {
+  const allowFileBlocks = options?.allowFileBlocks ?? true
+  const forceInlineImages = options?.forceInlineImages ?? false
   const projected = projectContextItems(request.history, compactions)
-  let remaining = Math.min(MAX_OPENAI_INLINE_IMAGES, Math.max(0, imageCap))
-  const questionBlocks: InlineImageBlockParam[] = []
-  for (const file of request.question.files) {
-    if (!file.isImage || remaining <= 0) {
-      continue
-    }
-    assertNotAborted(signal)
-    const block = await buildOpenAIImageBlock(sessionId, file)
-    if (block) {
-      questionBlocks.push(block)
-      remaining -= 1
-    }
+  const totalImageCap = Math.max(0, imageCap)
+  const imageBudget = {
+    totalRemaining: totalImageCap,
+    inlineRemaining: Math.min(MAX_OPENAI_INLINE_IMAGES, totalImageCap),
   }
+  let usedFileBlocks = false
 
-  const historyBlocksByItem = new Map<number, InlineImageBlockParam[]>()
-  for (let i = projected.length - 1; i >= 0 && remaining > 0; i--) {
+  const currentTurn = await buildOpenAIUserTurn(
+    sessionId,
+    request.question,
+    request.question.content,
+    signal,
+    imageBudget,
+    { allowFileBlocks, forceInlineImages, isHistory: false }
+  )
+  usedFileBlocks ||= currentTurn.usedFileBlock
+
+  const historyTurnsByItem = new Map<number, { blocks: OpenAIUserBlock[]; text: string }>()
+  for (let i = projected.length - 1; i >= 0; i--) {
     const item = projected[i]
     if (item.type !== 'round') {
       continue
     }
-    const { user } = item
-    if (!user.files.some((file) => file.isImage)) {
-      continue
-    }
-    const collected: InlineImageBlockParam[] = []
-    for (let j = user.files.length - 1; j >= 0 && remaining > 0; j--) {
-      const file = user.files[j]
-      if (!file.isImage) {
-        continue
-      }
-      assertNotAborted(signal)
-      const block = await buildOpenAIImageBlock(sessionId, file)
-      if (block) {
-        collected.push(block)
-        remaining -= 1
-      }
-    }
-    if (collected.length > 0) {
-      historyBlocksByItem.set(i, collected.reverse())
-    }
+    const { user, reply } = item
+    const recalledPrefix = reply.recalledMemory?.blockText
+    const userText = recalledPrefix ? `${recalledPrefix}\n\n${user.content}` : user.content
+    const built = await buildOpenAIUserTurn(sessionId, user, userText, signal, imageBudget, {
+      allowFileBlocks,
+      forceInlineImages,
+      isHistory: true,
+    })
+    usedFileBlocks ||= built.usedFileBlock
+    historyTurnsByItem.set(i, { blocks: built.blocks, text: built.text })
   }
 
   const messages: MessageParam[] = []
@@ -1430,19 +1535,17 @@ const buildOpenAIRequestMessages = async (
       messages.push(userMem, assistantAck)
       continue
     }
-    const { user, reply } = item
-    const imageBlocks = historyBlocksByItem.get(i) ?? []
-    if (!user.content && imageBlocks.length === 0) {
+    const { reply } = item
+    const built = historyTurnsByItem.get(i)
+    if (!built || (!built.text && built.blocks.length === 0)) {
       continue
     }
-    const recalledPrefix = reply.recalledMemory?.blockText
-    const userText = recalledPrefix ? `${recalledPrefix}\n\n${user.content}` : user.content
     messages.push({
       role: 'user',
       content:
-        imageBlocks.length > 0
-          ? [...imageBlocks, ...(userText ? [{ type: 'text' as const, text: userText }] : [])]
-          : userText,
+        built.blocks.length > 0
+          ? [...built.blocks, ...(built.text ? [{ type: 'text' as const, text: built.text }] : [])]
+          : built.text,
     })
     messages.push({
       role: 'assistant',
@@ -1452,14 +1555,12 @@ const buildOpenAIRequestMessages = async (
   messages.push({
     role: 'user',
     content:
-      questionBlocks.length > 0
+      currentTurn.blocks.length > 0
         ? [
-            ...questionBlocks,
-            ...(request.question.content
-              ? [{ type: 'text' as const, text: request.question.content }]
-              : []),
+            ...currentTurn.blocks,
+            ...(currentTurn.text ? [{ type: 'text' as const, text: currentTurn.text }] : []),
           ]
-        : request.question.content,
+        : currentTurn.text,
   })
   if (request.prefix?.prefix) {
     const prefixText = getReplyText(request.prefix)
@@ -1470,26 +1571,36 @@ const buildOpenAIRequestMessages = async (
       })
     }
   }
-  return messages
+  return { messages, usedFileBlocks }
 }
 
 /**
- * 附件的服务端 id：已有直接用；正在上传的等待同一任务；否则读取本地原件补传。
+ * 附件的服务端 id：归属当前渠道且已有直接用；正在上传的等待同一任务；否则读取本地原件补传。
  * 本地也没有原件（导入的文档附件只有元数据）时返回 null，该附件只展示、不进入请求。
  */
 const ensureServerId = async (apiKey: string, file: FileAttachment): Promise<string | null> => {
-  if (file.serverId) {
+  const currentScope = getActiveFileProviderScope()
+  if (isServerIdUsableForCurrentScope(file.serverId, file.serverIdScope)) {
     return file.serverId
   }
   const task = useUploads.getState().tasks[file.id]
-  if (task?.status === 'done' && task.serverId) {
+  if (
+    task?.status === 'done' &&
+    task.serverId &&
+    isServerIdUsableForCurrentScope(task.serverId, task.serverIdScope)
+  ) {
     return task.serverId
   }
   const blob = await db.loadFile(file.id)
   if (!blob) {
     return null
   }
-  return uploadAttachment(apiKey, file.id, blob, file.name, file.isImage)
+  // 跨渠道补传前若任务表残留了旧渠道结果，先清掉旧任务再上传到当前渠道
+  if (task && task.status === 'done' && task.serverIdScope && task.serverIdScope !== currentScope) {
+    cancelUpload(file.id)
+  }
+  const uploadedId = await uploadAttachment(apiKey, file.id, blob, file.name, file.isImage)
+  return uploadedId || null
 }
 
 /** 用会话里的最新消息替换请求快照：重传前会重置附件的 serverId，快照必须跟着更新 */
@@ -1519,8 +1630,17 @@ const prepareFiles = async (sessionId: string, request: Request, signal: AbortSi
   // 服务端判定 file_id 失效时会清掉会话里的 serverId，先用最新消息替换请求快照，
   // 否则快照里仍是旧 id，补传会直接复用它。
   request = refreshRequest(sessionId, request)
-  // OpenAI 兼容协议直接走内联 base64 image_url，不调用 Anthropic Files API。
-  if (isOpenAIProtocolActive()) {
+  const openAIActive = isOpenAIProtocolActive()
+  const openAICap = openAIActive ? getOpenAIFileCapability() : null
+  // OpenAI 端点已确认不支持 /files 时跳过服务端上传；
+  // 图片走 image_url、纯文本小文件内联兜底，但若本轮提问带二进制文档则明确提示不支持，避免静默丢失。
+  if (openAIActive && openAICap === 'unsupported') {
+    const unsupportedDoc = request.question.files.find(
+      (file) => !file.isImage && !canInlineTextFile(file.name, file.size)
+    )
+    if (unsupportedDoc) {
+      throw new ApiError('http', { key: 'uploadOpenAIFilesUnsupported' }, 404)
+    }
     return request
   }
   const apiKey = getActiveSecret()
@@ -1529,11 +1649,34 @@ const prepareFiles = async (sessionId: string, request: Request, signal: AbortSi
   const aborted = new Promise<never>((_, reject) => {
     signal.addEventListener('abort', () => reject(signal.reason), { once: true })
   })
+
+  // OpenAI 未知第三方端点：图片保持走通用 base64 image_url，仅文档按需探测 /files
+  const questionFilesToUpload = openAIActive
+    ? request.question.files.filter((file) =>
+        openAICap === 'unknown' ? !file.isImage : true
+      )
+    : request.question.files
+
   const uploads = Promise.allSettled(
-    request.question.files.map(async (file) => {
-      const serverId = await ensureServerId(apiKey, file)
-      if (serverId) {
-        serverIds.set(file.id, serverId)
+    questionFilesToUpload.map(async (file) => {
+      try {
+        const serverId = await ensureServerId(apiKey, file)
+        if (serverId) {
+          serverIds.set(file.id, serverId)
+        }
+      } catch (error) {
+        if (openAIActive && isOpenAIFilesEndpointUnsupportedError(error)) {
+          setOpenAIFileCapability('unsupported')
+          if (file.isImage || canInlineTextFile(file.name, file.size)) {
+            return
+          }
+          throw new ApiError(
+            'http',
+            { key: 'uploadOpenAIFilesUnsupported' },
+            error instanceof ApiError ? error.status : undefined
+          )
+        }
+        throw error
       }
     })
   )
@@ -1546,6 +1689,18 @@ const prepareFiles = async (sessionId: string, request: Request, signal: AbortSi
   const failed = results.find((result) => result.status === 'rejected')
   if (failed) {
     throw failed.reason
+  }
+
+  // OpenAI 端点若刚降级为 unsupported 或尚未确认支持 Files API，不盲目补传历史附件
+  if (openAIActive && getOpenAIFileCapability() !== 'deepseek-flat' && getOpenAIFileCapability() !== 'openai-nested') {
+    const session = getSession(sessionId)
+    const resolve = <T extends Message>(message: T): T =>
+      (session?.messages.find((m) => m.id === message.id) as T | undefined) ?? message
+    return {
+      history: request.history.map(resolve),
+      question: resolve(request.question),
+      prefix: request.prefix,
+    }
   }
 
   const pending = new Map<string, FileAttachment>()
@@ -1561,13 +1716,20 @@ const prepareFiles = async (sessionId: string, request: Request, signal: AbortSi
         }
         imageBudget -= 1
       }
-      if (!file.serverId && !serverIds.has(file.id) && !pending.has(file.id)) {
+      if (
+        !isServerIdUsableForCurrentScope(file.serverId, file.serverIdScope) &&
+        !serverIds.has(file.id) &&
+        !pending.has(file.id)
+      ) {
         pending.set(file.id, file)
       }
     }
   }
   for (const file of pending.values()) {
     assertNotAborted(signal)
+    if (openAIActive && getOpenAIFileCapability() === 'unsupported') {
+      break
+    }
     try {
       const serverId = await Promise.race([ensureServerId(apiKey, file), aborted])
       if (serverId) {
@@ -1579,7 +1741,7 @@ const prepareFiles = async (sessionId: string, request: Request, signal: AbortSi
     }
   }
 
-  // 用补齐后的会话重新取历史与提问，保证请求里都是 serverId
+  // 用补齐后的会话重新取历史与提问，保证请求里都是当前渠道有效的 serverId
   const session = getSession(sessionId)
   const resolve = <T extends Message>(message: T): T =>
     (session?.messages.find((m) => m.id === message.id) as T | undefined) ?? message
@@ -1595,7 +1757,7 @@ const collectServerFileIds = (request: Request): Set<string> => {
   const ids = new Set<string>()
   const add = (files: FileAttachment[]) => {
     for (const file of files) {
-      if (file.serverId) {
+      if (file.serverId && isServerIdUsableForCurrentScope(file.serverId, file.serverIdScope)) {
         ids.add(file.serverId)
       }
     }
@@ -1638,7 +1800,7 @@ const reuploadInvalidatedFiles = (sessionId: string, request: Request, error: un
       }
       localIds.push(file.id)
       changed = true
-      return { ...file, serverId: null }
+      return { ...file, serverId: null, serverIdScope: undefined }
     })
     return changed ? { ...message, files } : message
   })
@@ -1758,6 +1920,12 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
   let imageCap = MAX_REQUEST_IMAGES
   let sentMessages: MessageParam[] = []
   let cachedPrepared: Request | null = null
+  let openAIFileStyleOverride: OpenAIFileBlockStyle | null = null
+  let openAIFormatRetried = false
+  let openAIForceInlineFallback = false
+  let openAISearchModeOverride: OpenAISearchMode | null = null
+  const triedOpenAISearchModes = new Set<OpenAISearchMode>()
+  let openAIDisableThinking = false
   let sawBackground = typeof document !== 'undefined' && document.visibilityState === 'hidden'
   let backgroundedAt = sawBackground ? Date.now() : 0
   let backgroundRetryUsed = false
@@ -1791,6 +1959,11 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
       /** 附件补齐前出错属于上传失败，请求还没有发出 */
       let preparing = !cachedPrepared
       let receivedContent = false
+      let sentOpenAIFileBlocks = false
+      let activeOpenAIFileStyle: OpenAIFileBlockStyle = 'deepseek-flat'
+      let activeOpenAISearchMode: OpenAISearchMode = 'none'
+      let activeOpenAIIncludeThinking = false
+      let activeResolvedModel = MODEL
       try {
         const prepared: Request =
           cachedPrepared ?? (await prepareFiles(sessionId, request, controller.signal))
@@ -1853,28 +2026,44 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
             ? { type: 'compaction', pair: toCompactionMessagePair(item.span) }
             : item
         )
-        const messages = isOpenAIProtocolActive()
-          ? await buildOpenAIRequestMessages(
-              sessionId,
-              requestForSend,
-              controller.signal,
-              imageCap,
-              sessionCompactions
-            )
-          : limitRequestImages(
-              stripRejectedImages(
-                toRequestMessages(
-                  prepared.history,
-                  requestQuestion,
-                  prepared.prefix,
-                  initial.thinking ?? false,
-                  latestReminder,
-                  projectedHistory
-                ),
-                rejectedHistoryImageIds
+        const openAIMode = isOpenAIProtocolActive()
+        const currentOpenAICap = openAIMode ? getOpenAIFileCapability() : 'unsupported'
+        activeOpenAIFileStyle =
+          openAIFileStyleOverride ??
+          (currentOpenAICap === 'openai-nested' ? 'openai-nested' : 'deepseek-flat')
+        const allowOpenAIFileBlocks =
+          openAIMode && !openAIForceInlineFallback && currentOpenAICap !== 'unsupported'
+        let messages: MessageParam[]
+        if (openAIMode) {
+          const built = await buildOpenAIRequestMessages(
+            sessionId,
+            requestForSend,
+            controller.signal,
+            imageCap,
+            sessionCompactions,
+            {
+              allowFileBlocks: allowOpenAIFileBlocks,
+              forceInlineImages: openAIForceInlineFallback,
+            }
+          )
+          messages = built.messages
+          sentOpenAIFileBlocks = built.usedFileBlocks
+        } else {
+          messages = limitRequestImages(
+            stripRejectedImages(
+              toRequestMessages(
+                prepared.history,
+                requestQuestion,
+                prepared.prefix,
+                initial.thinking ?? false,
+                latestReminder,
+                projectedHistory
               ),
-              imageCap
-            )
+              rejectedHistoryImageIds
+            ),
+            imageCap
+          )
+        }
         sentMessages = messages
         const configuredModel = useSettings.getState().apiModel.trim()
         const resolvedModel = isUsingDeepSeekAccount()
@@ -1882,6 +2071,7 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
           : isUsingRankAIFree()
             ? RANKAI_MODEL
             : configuredModel || initial.model || MODEL
+        activeResolvedModel = resolvedModel
         // 服务端只要收到 tools 或 title.enabled 就会把用户输入上限降到 32,768 tokens；
         // 有文档附件且未开搜索、未带网址时直接走 1M 通道，其他场景命中 32K 上限则自动降级重试。
         const omitExtended =
@@ -1890,6 +2080,12 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
             prepared.question.files.some((file) => !file.isImage) &&
             !/https?:\/\//i.test(prepared.question.content))
         const tools = serverTools(initial.search ?? false, !omitExtended) ?? []
+        activeOpenAISearchMode =
+          openAIMode && initial.search && !dropExtendedFor1M
+            ? (openAISearchModeOverride ?? getOpenAISearchMode(resolvedModel))
+            : 'none'
+        activeOpenAIIncludeThinking =
+          openAIMode && !openAIDisableThinking && shouldIncludeOpenAIThinking(resolvedModel)
         const events = streamMessage(
           getActiveSecret(),
           {
@@ -1901,11 +2097,24 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
             ...(tools.length > 0 ? { tools } : {}),
             ...(!omitExtended && titleRequests.has(controller) ? { title: { enabled: true } } : {}),
           },
-          controller.signal
+          controller.signal,
+          {
+            fileBlockStyle: activeOpenAIFileStyle,
+            searchMode: activeOpenAISearchMode,
+            includeThinking: activeOpenAIIncludeThinking,
+          }
         )
         const blockIndexes = new Map<number, number>()
         for await (const event of events) {
-          receivedContent ||= event.type === 'content_block_start'
+          if (!receivedContent && event.type === 'content_block_start') {
+            receivedContent = true
+            if (openAIMode && sentOpenAIFileBlocks) {
+              setOpenAIFileCapability(activeOpenAIFileStyle)
+            }
+            if (openAIMode && activeOpenAISearchMode !== 'none') {
+              setOpenAISearchMode(activeOpenAISearchMode, resolvedModel)
+            }
+          }
           if (
             event.type === 'message_delta' &&
             (event.delta.stop_reason === 'end_turn' || event.delta.stop_reason === 'max_tokens') &&
@@ -1950,6 +2159,72 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
             retryable: isRetryableApiError(error),
           })
           break
+        }
+        // OpenAI 兼容端点拒绝搜索工具或 thinking 扩展字段时，自动切换格式或剥离降级重试，避免中断对话。
+        if (!receivedContent && isOpenAIProtocolActive()) {
+          if (activeOpenAISearchMode !== 'none' && isOpenAISearchParamRejectedError(error)) {
+            triedOpenAISearchModes.add(activeOpenAISearchMode)
+            const nextMode = nextOpenAISearchFallback(activeOpenAISearchMode, triedOpenAISearchModes)
+            if (nextMode === 'none') {
+              setOpenAISearchMode('none', activeResolvedModel)
+            }
+            openAISearchModeOverride = nextMode
+            continue
+          }
+          if (
+            activeOpenAIIncludeThinking &&
+            !openAIDisableThinking &&
+            isOpenAIThinkingParamRejectedError(error)
+          ) {
+            markOpenAIThinkingUnsupported(activeResolvedModel)
+            openAIDisableThinking = true
+            continue
+          }
+        }
+        // OpenAI 兼容端点拒绝 file 内容块时：先在第三方网关上自适应切换平铺/嵌套格式重试一次，
+        // 仍不支持则降级为 image_url / 纯文本内联或给出明确中文引导。
+        if (!receivedContent && sentOpenAIFileBlocks && isOpenAIProtocolActive()) {
+          if (isOpenAIModelFileUnsupportedError(error) && error instanceof ApiError) {
+            reply = settleReply(reply, 'error', Date.now(), {
+              kind: error.kind,
+              message: error.message,
+              status: error.status,
+              localMessage: { key: 'uploadOpenAIModelUnsupported' },
+            })
+            break
+          }
+          if (isOpenAIFileBlockRejectedError(error)) {
+            if (
+              !openAIFormatRetried &&
+              activeOpenAIFileStyle === 'deepseek-flat' &&
+              !isDeepSeekOfficialHost(getActiveOpenAIBaseUrl())
+            ) {
+              openAIFormatRetried = true
+              openAIFileStyleOverride = 'openai-nested'
+              continue
+            }
+            setOpenAIFileCapability('unsupported')
+            const currentHasUnsupportedBinary = (cachedPrepared?.question.files ?? []).some(
+              (file) => !file.isImage && !canInlineTextFile(file.name, file.size)
+            )
+            if (!openAIForceInlineFallback && !currentHasUnsupportedBinary) {
+              openAIForceInlineFallback = true
+              continue
+            }
+            if (error instanceof ApiError) {
+              reply = settleReply(reply, 'error', Date.now(), {
+                kind: error.kind,
+                message: error.message,
+                status: error.status,
+                localMessage: {
+                  key: isDeepSeekOfficialHost(getActiveOpenAIBaseUrl())
+                    ? 'uploadOpenAIModelUnsupported'
+                    : 'uploadOpenAIFilesUnsupported',
+                },
+              })
+              break
+            }
+          }
         }
         // 扩展参数（tools / title）触发服务端 32K 限流时，自动剥离并重试一次以使用 1M 上下文。
         if (!receivedContent && !dropExtendedFor1M && is32kInputLimitError(error)) {

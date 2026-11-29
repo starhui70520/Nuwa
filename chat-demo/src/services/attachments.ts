@@ -2,8 +2,15 @@ import { create } from 'zustand'
 import type { LinkedMessage, TranslationMessage } from '../i18n/index.js'
 import { ApiError, uploadFile } from './api/client.js'
 import { classifyApiError, getUploadErrorInfo, isRetryableApiError } from './api/errors.js'
+import {
+  canInlineTextFile,
+  getActiveFileProviderScope,
+  isOpenAIFilesEndpointUnsupportedError,
+  setOpenAIFileCapability,
+} from './api/openaiFiles.js'
 import type { FilePurpose } from './api/types.js'
 import { recordAppLog } from './errorLog.js'
+import { isUsingDeepSeekAccount, isUsingRankAIFree, useSettings } from './settings.js'
 import { ACCEPT_FILE_EXTS } from './uploadExts.js'
 
 /** 允许上传的扩展名，按扩展名白名单过滤，清单见 uploadExts.ts */
@@ -86,6 +93,9 @@ const sanitizeUploadDetail = (raw: string): string =>
  * 保留配额上限、401/402/413/429/5xx、网络异常以及其他 HTTP 状态码与服务端精简原文，不再全部折叠为「上传失败」。
  */
 export const describeUploadFailure = (error: unknown): TranslationMessage => {
+  if (error instanceof ApiError && error.localMessage) {
+    return error.localMessage
+  }
   const info = getUploadErrorInfo(error)
   if (info?.code === 'fileCountLimit') {
     return { key: 'uploadFileCountLimitReply', params: { limit: info.limit ?? '' } }
@@ -328,7 +338,7 @@ const enqueueUpload = (
  */
 export type UploadTask =
   | { status: 'uploading' }
-  | { status: 'done'; serverId: string | null }
+  | { status: 'done'; serverId: string | null; serverIdScope?: string; inlineFallback?: boolean }
   | { status: 'error'; error: TranslationMessage; retryable: boolean }
 
 type UploadState = { tasks: Record<string, UploadTask> }
@@ -344,7 +354,11 @@ const setTask = (id: string, task: UploadTask | null) =>
 
 const pending = new Map<string, { promise: Promise<string>; controller: AbortController }>()
 
-/** 开始（或复用进行中的）上传，返回服务端 file_id；失败时任务记为 error 并抛出原错误 */
+const isOpenAIUploadActive = () =>
+  isUsingRankAIFree() ||
+  (!isUsingDeepSeekAccount() && useSettings.getState().apiProtocol === 'openai')
+
+/** 开始（或复用进行中的）上传，返回服务端 file_id；OpenAI 接口不支持 /files 时自动降级或给出明确提示 */
 export const uploadAttachment = (
   apiKey: string,
   id: string,
@@ -357,30 +371,51 @@ export const uploadAttachment = (
     return current.promise
   }
   const controller = new AbortController()
+  const uploadScope = getActiveFileProviderScope()
+  const openAIActive = isOpenAIUploadActive()
   setTask(id, { status: 'uploading' })
   const promise = enqueueUpload(apiKey, blob, name, isImage, controller.signal)
     .then((serverId) => {
-      setTask(id, { status: 'done', serverId })
+      setTask(id, { status: 'done', serverId, serverIdScope: uploadScope })
       return serverId
     })
     .catch((error: unknown) => {
       if (controller.signal.aborted) {
         setTask(id, null)
-      } else {
-        if (!(error instanceof ApiError)) {
-          const msg = error instanceof Error ? `${error.name}: ${error.message}` : String(error)
-          recordAppLog('error', 'attachment.upload', `Upload failed (${name})`, msg)
+        throw error
+      }
+      if (openAIActive && isOpenAIFilesEndpointUnsupportedError(error)) {
+        setOpenAIFileCapability('unsupported')
+        // 图片或 ≤200KB 纯文本/代码文件无缝降级为本地内联模式，不打断用户发送
+        if (isImage || canInlineTextFile(name, blob.size)) {
+          setTask(id, { status: 'done', serverId: null, inlineFallback: true })
+          return ''
         }
+        const wrapped = new ApiError(
+          'http',
+          { key: 'uploadOpenAIFilesUnsupported' },
+          error instanceof ApiError ? error.status : undefined
+        )
         setTask(id, {
           status: 'error',
-          error: describeUploadError(error),
-          retryable: isRetryableApiError(error),
+          error: { key: 'uploadOpenAIFilesUnsupported' },
+          retryable: false,
         })
-        const notice = describeUploadQuota(error)
-        if (notice) {
-          for (const listener of noticeListeners) {
-            listener(notice)
-          }
+        throw wrapped
+      }
+      if (!(error instanceof ApiError)) {
+        const msg = error instanceof Error ? `${error.name}: ${error.message}` : String(error)
+        recordAppLog('error', 'attachment.upload', `Upload failed (${name})`, msg)
+      }
+      setTask(id, {
+        status: 'error',
+        error: describeUploadError(error),
+        retryable: isRetryableApiError(error),
+      })
+      const notice = describeUploadQuota(error)
+      if (notice) {
+        for (const listener of noticeListeners) {
+          listener(notice)
         }
       }
       throw error
@@ -390,9 +425,9 @@ export const uploadAttachment = (
   return promise
 }
 
-/** OpenAI 兼容协议图片无需走 Anthropic Files API，直接标记本地就绪（发送时内联 base64） */
-export const markAttachmentLocalReady = (id: string) => {
-  setTask(id, { status: 'done', serverId: null })
+/** OpenAI 兼容协议图片或小文本文件无需走 Files API 时直接标记本地就绪（发送时内联） */
+export const markAttachmentLocalReady = (id: string, inlineFallback = true) => {
+  setTask(id, { status: 'done', serverId: null, inlineFallback })
 }
 
 export const cancelUpload = (id: string) => {

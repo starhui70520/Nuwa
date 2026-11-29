@@ -1,4 +1,4 @@
-import type { Node as MdAstNode, Nodes, Parent, RootContent, Root, Text } from 'mdast'
+import type { Node as MdAstNode, Nodes, Parent, PhrasingContent, RootContent, Root, Text } from 'mdast'
 import { findAndReplace } from 'mdast-util-find-and-replace'
 import { fromMarkdown } from 'mdast-util-from-markdown'
 import { gfmFromMarkdown } from 'mdast-util-gfm'
@@ -13,13 +13,35 @@ export interface CitationNode extends MdAstNode {
   source: Source
 }
 
+export type SafeInlineHtmlTag =
+  | 'u'
+  | 'sup'
+  | 'sub'
+  | 'mark'
+  | 'ins'
+  | 'b'
+  | 'strong'
+  | 'i'
+  | 'em'
+  | 's'
+  | 'del'
+
+/** 安全行内 HTML 标签（如 <u>...</u>、<sup>...</sup>），避免原始标签直接裸露在正文里 */
+export interface InlineHtmlSpanNode extends MdAstNode {
+  type: 'inlineHtmlSpan'
+  tag: SafeInlineHtmlTag
+  children: PhrasingContent[]
+}
+
 declare module 'mdast' {
   interface RootContentMap {
     citation: CitationNode
+    inlineHtmlSpan: InlineHtmlSpanNode
   }
 
   interface PhrasingContentMap {
     citation: CitationNode
+    inlineHtmlSpan: InlineHtmlSpanNode
   }
 }
 
@@ -82,6 +104,106 @@ const setCachedAst = (key: string, ast: Root, chars: number): void => {
 
 const rawSlice = (node: Nodes, input: string): string =>
   input.slice(node.position?.start.offset, node.position?.end.offset)
+
+const SAFE_INLINE_HTML_TAGS = new Set<SafeInlineHtmlTag>([
+  'u',
+  'sup',
+  'sub',
+  'mark',
+  'ins',
+  'b',
+  'strong',
+  'i',
+  'em',
+  's',
+  'del',
+])
+
+const parseSafeInlineTag = (
+  raw: string
+): { tag: SafeInlineHtmlTag; closing: boolean } | null => {
+  const match = /^<\s*(\/)?\s*([a-z]+)\s*>$/i.exec(raw.trim())
+  if (!match) {
+    return null
+  }
+  const tag = match[2].toLowerCase() as SafeInlineHtmlTag
+  if (!SAFE_INLINE_HTML_TAGS.has(tag)) {
+    return null
+  }
+  return { tag, closing: Boolean(match[1]) }
+}
+
+/**
+ * 把同级 phrasing 节点中的安全行内成对 HTML 标签（如 <u>、</u>）折叠为 InlineHtmlSpanNode；
+ * 流式输出尚未闭合时自动包住后续内容，避免正文闪出原始 <u> 标签，孤立闭合标签直接吞掉。
+ */
+const foldSafeInlineHtmlTags = (children: RootContent[]): RootContent[] | null => {
+  let hasInlineTag = false
+  for (let i = 0; i < children.length; i++) {
+    const child = children[i]
+    if (child.type === 'html' && parseSafeInlineTag(child.value)) {
+      hasInlineTag = true
+      break
+    }
+  }
+  if (!hasInlineTag) {
+    return null
+  }
+  const root: RootContent[] = []
+  const stack: Array<{ tag: SafeInlineHtmlTag; items: PhrasingContent[] }> = []
+  const pushToCurrent = (node: RootContent) => {
+    const top = stack.at(-1)
+    if (top) {
+      top.items.push(node as PhrasingContent)
+    } else {
+      root.push(node)
+    }
+  }
+  for (let i = 0; i < children.length; i++) {
+    const child = children[i]
+    if (child.type === 'html') {
+      const parsed = parseSafeInlineTag(child.value)
+      if (parsed) {
+        if (!parsed.closing) {
+          stack.push({ tag: parsed.tag, items: [] })
+        } else {
+          let matchIdx = -1
+          for (let s = stack.length - 1; s >= 0; s--) {
+            if (stack[s].tag === parsed.tag) {
+              matchIdx = s
+              break
+            }
+          }
+          if (matchIdx >= 0) {
+            while (stack.length > matchIdx) {
+              const frame = stack.pop()
+              if (frame) {
+                pushToCurrent({
+                  type: 'inlineHtmlSpan',
+                  tag: frame.tag,
+                  children: frame.items,
+                })
+              }
+            }
+          }
+        }
+        continue
+      }
+    }
+    pushToCurrent(child)
+  }
+  while (stack.length > 0) {
+    const frame = stack.pop()
+    if (frame) {
+      pushToCurrent({
+        type: 'inlineHtmlSpan',
+        tag: frame.tag,
+        children: frame.items,
+      })
+    }
+  }
+  return root
+}
 
 // 原地/写时复制简化子节点，绝大多数无展开节点时零额外数组分配。
 const simplifyChildren = (parent: Parent, input: string, disableLink: boolean): void => {
@@ -159,6 +281,12 @@ const simplifyChildren = (parent: Parent, input: string, disableLink: boolean): 
   }
   if (next) {
     parent.children = next
+  }
+  if (parent.type !== 'root' && parent.type !== 'blockquote' && parent.type !== 'list' && parent.type !== 'listItem') {
+    const folded = foldSafeInlineHtmlTags(parent.children as RootContent[])
+    if (folded) {
+      parent.children = folded
+    }
   }
 }
 

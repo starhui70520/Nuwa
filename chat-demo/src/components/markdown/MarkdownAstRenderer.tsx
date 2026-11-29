@@ -95,6 +95,31 @@ const MarkdownPhrasingContent = memo(function MarkdownPhrasingContent({
   return (
     <>
       {nodes.map((node, index) => {
+        if (node.type === 'citation') {
+          // 相邻角标（如 2 8 / 5 7 10）归为一组，点击任意小标时抽屉同屏展示该处引用的全部网页
+          let start = index
+          while (start > 0 && nodes[start - 1]?.type === 'citation') {
+            start -= 1
+          }
+          let end = index
+          while (end + 1 < nodes.length && nodes[end + 1]?.type === 'citation') {
+            end += 1
+          }
+          const groupSources = []
+          for (let j = start; j <= end; j++) {
+            const item = nodes[j]
+            if (item?.type === 'citation') {
+              groupSources.push(item.source)
+            }
+          }
+          return (
+            <CitationLink
+              key={index}
+              source={node.source}
+              groupSources={groupSources.length > 1 ? groupSources : undefined}
+            />
+          )
+        }
         return <MarkdownPhrasingContentItem key={index} node={node} />
       })}
     </>
@@ -121,6 +146,8 @@ const MarkdownPhrasingContentItem = memo(function MarkdownPhrasingContentItem({
       return <ImageAsLink node={node} />
     case 'html':
       return <Html value={node.value} />
+    case 'inlineHtmlSpan':
+      return createElement(node.tag, null, <MarkdownPhrasingContent nodes={node.children} />)
     case 'inlineCode':
       return <code>{node.value}</code>
     case 'link':

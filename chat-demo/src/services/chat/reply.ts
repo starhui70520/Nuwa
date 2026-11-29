@@ -3,8 +3,10 @@ import type {
   FileBlockParam,
   MessageParam,
   MessageStreamEvent,
+  OpenAITextAnnotation,
   OutputBlockStart,
   TextBlockParam,
+  TextCitation,
 } from '../api/types.js'
 import type {
   AssistantMessage,
@@ -66,6 +68,95 @@ const updateBlock = (
 }
 
 /**
+ * OpenAI 末帧收到带字符偏移量（Unicode code point）的 url_citation 注释时，
+ * 把末尾正文文本块按 end_index 拆分为带 citations 的多个 TextBlock，与 Anthropic 引用块模型完全对齐。
+ */
+const applyOpenAITextAnnotations = (
+  blocks: ReplyBlock[],
+  annotations: OpenAITextAnnotation[],
+  blockIndexes: Map<number, number>
+): ReplyBlock[] => {
+  if (annotations.length === 0) {
+    return blocks
+  }
+  let answerStart = blocks.length
+  while (answerStart > 0 && blocks[answerStart - 1]?.type === 'text') {
+    answerStart -= 1
+  }
+  if (answerStart >= blocks.length) {
+    return blocks
+  }
+  const trailingText = blocks
+    .slice(answerStart)
+    .map((block) => (block.type === 'text' ? block.text : ''))
+    .join('')
+  if (!trailingText) {
+    return blocks
+  }
+  const hasExplicitOffsets = annotations.some(
+    (ann) => typeof ann.end_index === 'number' && Number.isFinite(ann.end_index)
+  )
+  // 若注释未带偏移量且正文里已有内联 [1] [2] 标号，则留给 view.ts 按来源序号精准原地转成小角标，避免全堆到文末。
+  if (!hasExplicitOffsets && /\[\d{1,3}\]/.test(trailingText)) {
+    return blocks
+  }
+  const codePoints = Array.from(trailingText)
+  const totalLen = codePoints.length
+
+  // 按 end_index 分组（无 end_index 的挂到正文末尾）
+  const grouped = new Map<number, TextCitation[]>()
+  for (const ann of annotations) {
+    const url = ann.url.trim()
+    if (!url) {
+      continue
+    }
+    const rawEnd = typeof ann.end_index === 'number' && Number.isFinite(ann.end_index) ? ann.end_index : totalLen
+    const end = Math.max(1, Math.min(totalLen, Math.floor(rawEnd)))
+    const list = grouped.get(end) ?? []
+    if (!list.some((item) => item.url === url)) {
+      list.push({
+        type: 'web_search_result_location',
+        url,
+        title: ann.title,
+        cited_text: '',
+        encrypted_index: '',
+      })
+    }
+    grouped.set(end, list)
+  }
+  if (grouped.size === 0) {
+    return blocks
+  }
+
+  const cutPoints = Array.from(grouped.keys()).sort((a, b) => a - b)
+  const segmented: ReplyBlock[] = []
+  let cursor = 0
+  for (const end of cutPoints) {
+    const segment = codePoints.slice(cursor, end).join('')
+    segmented.push({
+      type: 'text',
+      text: segment,
+      citations: grouped.get(end) ?? [],
+    })
+    cursor = end
+  }
+  if (cursor < totalLen) {
+    segmented.push({
+      type: 'text',
+      text: codePoints.slice(cursor).join(''),
+      citations: [],
+    })
+  }
+  // 重写末尾文本块后，清掉指向旧末尾文本块的临时流索引
+  for (const [streamIdx, localIdx] of blockIndexes) {
+    if (localIdx >= answerStart) {
+      blockIndexes.delete(streamIdx)
+    }
+  }
+  return [...blocks.slice(0, answerStart), ...segmented]
+}
+
+/**
  * 把一个流式事件合并进回复：只追加可识别的内容块，用本次请求的临时索引映射处理增量。
  * 跳过的块不占位；续写直接追加到已有内容之后，message_delta 更新结束原因与累计用量。
  */
@@ -123,6 +214,36 @@ export const applyEvent = (
           ? { ...block, endedAt: now }
           : block
       )
+    }
+    case 'openai_tool_blocks': {
+      if (event.blocks.length === 0) {
+        return next
+      }
+      // 末帧才到达的 OpenAI 搜索块插到首个正文文本块之前，避免把已流出的正文误判为工具前说明文字。
+      const firstTextIndex = next.blocks.findIndex((block) => block.type === 'text')
+      if (firstTextIndex === -1) {
+        return { ...next, blocks: [...next.blocks, ...event.blocks] }
+      }
+      const delta = event.blocks.length
+      for (const [streamIdx, localIdx] of blockIndexes) {
+        if (localIdx >= firstTextIndex) {
+          blockIndexes.set(streamIdx, localIdx + delta)
+        }
+      }
+      return {
+        ...next,
+        blocks: [
+          ...next.blocks.slice(0, firstTextIndex),
+          ...event.blocks,
+          ...next.blocks.slice(firstTextIndex),
+        ],
+      }
+    }
+    case 'openai_text_annotations': {
+      return {
+        ...next,
+        blocks: applyOpenAITextAnnotations(next.blocks, event.annotations, blockIndexes),
+      }
     }
     case 'message_delta':
       return {
