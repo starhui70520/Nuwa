@@ -3,8 +3,10 @@ import { NativeApiProtocol } from './NativeSettings';
 import { allowsKeylessNativeApi, NativeApiCredential, verifyNativeApiCredential } from './NativeApiCredential';
 import { NATIVE_CARD_CLICK_EFFECT, triggerNativeHaptic } from './NativeImmersiveUI';
 import { NativeLocale } from './NativeLocation';
+import { NativeRankChordSession } from './NativeRankChordAccount';
+import { NativeRankChordLoginForm } from './NativeRankChordLogin';
 
-export type NativeOnboardingView = 'home' | 'deepseek-key' | 'third-party';
+export type NativeOnboardingView = 'home' | 'rankchord-account' | 'deepseek-key' | 'third-party';
 const DEEPSEEK_BASE = 'https://api.deepseek.com';
 
 export function nativeCredentialError(error: Error, locale: NativeLocale): string {
@@ -50,9 +52,12 @@ export struct NativeOnboarding {
   @State private verifying: boolean = false;
   @State private failure: string = '';
   onAccount: () => void = () => {};
+  onRankChordAuthenticated: (session: NativeRankChordSession, isNewUser: boolean) => Promise<void> = async () => {};
   onConnect: (credential: NativeApiCredential) => Promise<void> = async () => {};
   onHelp: () => void = () => {};
   onPlatformKeys: () => void = () => {};
+  onOpenLink: (url: string) => void = () => {};
+  onToast: (message: string) => void = () => {};
 
   private text(chinese: string, english: string): string {
     return this.locale === 'zh-CN' ? chinese : english;
@@ -218,11 +223,23 @@ export struct NativeOnboarding {
           .justifyContent(FlexAlign.Center).padding({ top: this.compact ? 6 : 12, bottom: 12 })
           Column({ space: this.compact ? 8 : 12 }) {
             if (this.view === 'home') {
-              this.action(() => this.text('DeepSeek API 账号登录', 'Sign in with DeepSeek API'), true, () => !this.busy, this.onAccount)
+              this.action(() => this.text('使用 RankChord 账号登录（免费使用）', 'Sign in with RankChord Account (Free)'), true,
+                () => !this.busy, () => { this.switchView('rankchord-account'); })
+              this.action(() => this.text('DeepSeek API 账号登录', 'Sign in with DeepSeek API'), false, () => !this.busy, this.onAccount)
               this.action(() => this.text('使用 DeepSeek API Key', 'Use DeepSeek API Key'), false, () => !this.busy,
                 () => { this.switchView('deepseek-key'); })
               this.action(() => this.text('配置第三方兼容 API', 'Configure 3rd-Party API'), false, () => !this.busy,
                 () => { this.switchView('third-party'); })
+            } else if (this.view === 'rankchord-account') {
+              NativeRankChordLoginForm({
+                locale: this.locale,
+                compact: this.compact,
+                fontScale: this.fontScale,
+                onAuthenticated: (session: NativeRankChordSession, isNewUser: boolean): Promise<void> =>
+                  this.onRankChordAuthenticated(session, isNewUser),
+                onOpenLink: (target: string): void => { this.onOpenLink(target); },
+                onToast: (message: string): void => { this.onToast(message); },
+              })
             } else {
               this.form()
             }

@@ -1,15 +1,30 @@
 import { create } from 'zustand'
 import {
   hasActiveCredential,
+  hasPersonalRankAIKey,
   isUsingDeepSeekAccount,
   isUsingRankAIFree,
+  RANKAI_BASE_URL,
+  setRankChordDailyQuotaMode,
   useSettings,
 } from '../settings.js'
 import { API_ORIGIN } from './client.js'
 
+export type GrantedCreditLot = {
+  id: string
+  remainingBalance: string
+  expiresAt: string | null
+  channelScope: string
+}
+
 export type AccountBalance = {
   currency: string
   totalBalance: string
+  grantedBalance?: string
+  toppedUpBalance?: string
+  grantedLots?: GrantedCreditLot[]
+  dailyQuotaMode?: string
+  unlimited?: boolean
   formatted: string
   isAvailable: boolean
 }
@@ -38,8 +53,15 @@ const normalizeOrigin = (rawBaseUrl: string): string => {
 }
 
 const getCredentialTag = (state: SettingsState = useSettings.getState()): string | null => {
-  if (!hasActiveCredential(state) || isUsingRankAIFree(state)) {
+  if (!hasActiveCredential(state)) {
     return null
+  }
+  if (isUsingRankAIFree(state)) {
+    if (!hasPersonalRankAIKey(state)) {
+      return null
+    }
+    const key = state.rcRankaiApiKey?.trim() ?? ''
+    return `rc:${state.rcUser?.id ?? ''}:${key.slice(0, 6)}:${String(key.length)}`
   }
   if (isUsingDeepSeekAccount(state)) {
     const token = state.dshToken ?? ''
@@ -49,22 +71,34 @@ const getCredentialTag = (state: SettingsState = useSettings.getState()): string
   return `key:${normalizeOrigin(state.apiBaseUrl)}:${key.slice(0, 6)}:${String(key.length)}`
 }
 
-const buildAccountBalance = (
-  currency: string,
-  rawTotal: string | number,
-  isAvailable: boolean
-): AccountBalance | null => {
-  const numeric = typeof rawTotal === 'number' ? rawTotal : Number(rawTotal.trim())
+const formatNumericAmount = (raw: string | number): string | null => {
+  const numeric = typeof raw === 'number' ? raw : Number(raw.trim())
   if (!Number.isFinite(numeric)) {
     return null
   }
-  let amount: string
-  if (typeof rawTotal === 'string' && /^-?\d+\.\d{2}$/.test(rawTotal.trim())) {
-    amount = rawTotal.trim()
-  } else if (numeric !== 0 && Math.abs(numeric) < 0.01) {
-    amount = numeric.toFixed(4).replace(/0+$/, '').replace(/\.$/, '')
-  } else {
-    amount = numeric.toFixed(2)
+  if (typeof raw === 'string' && /^-?\d+\.\d{2}$/.test(raw.trim())) {
+    return raw.trim()
+  }
+  if (numeric !== 0 && Math.abs(numeric) < 0.01) {
+    return numeric.toFixed(4).replace(/0+$/, '').replace(/\.$/, '')
+  }
+  return numeric.toFixed(2)
+}
+
+const buildAccountBalance = (
+  currency: string,
+  rawTotal: string | number,
+  isAvailable: boolean,
+  extra?: Partial<
+    Pick<
+      AccountBalance,
+      'grantedBalance' | 'toppedUpBalance' | 'grantedLots' | 'dailyQuotaMode' | 'unlimited'
+    >
+  >
+): AccountBalance | null => {
+  const amount = formatNumericAmount(rawTotal)
+  if (!amount) {
+    return null
   }
 
   const upperCurrency = currency.trim().toUpperCase()
@@ -84,6 +118,7 @@ const buildAccountBalance = (
     totalBalance: amount,
     formatted,
     isAvailable,
+    ...extra,
   }
 }
 
@@ -91,7 +126,13 @@ const parseDeepSeekBalance = (payload: unknown, locale: string): AccountBalance 
   if (!isRecord(payload) || !Array.isArray(payload.balance_infos)) {
     return null
   }
-  const candidates: Array<{ currency: string; total: string | number; numeric: number }> = []
+  const candidates: Array<{
+    currency: string
+    total: string | number
+    granted?: string | number
+    toppedUp?: string | number
+    numeric: number
+  }> = []
   for (const item of payload.balance_infos) {
     if (!isRecord(item) || typeof item.currency !== 'string') {
       continue
@@ -104,7 +145,19 @@ const parseDeepSeekBalance = (payload: unknown, locale: string): AccountBalance 
     if (!Number.isFinite(numeric)) {
       continue
     }
-    candidates.push({ currency: item.currency, total, numeric })
+    candidates.push({
+      currency: item.currency,
+      total,
+      granted:
+        typeof item.granted_balance === 'string' || typeof item.granted_balance === 'number'
+          ? item.granted_balance
+          : undefined,
+      toppedUp:
+        typeof item.topped_up_balance === 'string' || typeof item.topped_up_balance === 'number'
+          ? item.topped_up_balance
+          : undefined,
+      numeric,
+    })
   }
   if (candidates.length === 0) {
     return null
@@ -120,7 +173,48 @@ const parseDeepSeekBalance = (payload: unknown, locale: string): AccountBalance 
   }
   const isAvailable =
     typeof payload.is_available === 'boolean' ? payload.is_available : chosen.numeric > 0
-  return buildAccountBalance(chosen.currency, chosen.total, isAvailable)
+
+  const grantedLots: GrantedCreditLot[] = []
+  if (Array.isArray(payload.granted_lots)) {
+    for (const rawLot of payload.granted_lots) {
+      if (!isRecord(rawLot)) {
+        continue
+      }
+      // 兼容服务端实际字段 remaining_balance 与文档字段 remaining_credits
+      const rawRem = rawLot.remaining_balance ?? rawLot.remaining_credits
+      if (typeof rawRem !== 'string' && typeof rawRem !== 'number') {
+        continue
+      }
+      const formattedRem = formatNumericAmount(rawRem)
+      if (!formattedRem) {
+        continue
+      }
+      grantedLots.push({
+        id: typeof rawLot.id === 'string' ? rawLot.id : String(grantedLots.length),
+        remainingBalance: formattedRem,
+        expiresAt: typeof rawLot.expires_at === 'string' ? rawLot.expires_at : null,
+        channelScope: typeof rawLot.channel_scope === 'string' ? rawLot.channel_scope : 'global',
+      })
+    }
+  }
+
+  const grantedBalance =
+    chosen.granted !== undefined ? (formatNumericAmount(chosen.granted) ?? undefined) : undefined
+  const toppedUpBalance =
+    chosen.toppedUp !== undefined ? (formatNumericAmount(chosen.toppedUp) ?? undefined) : undefined
+  const dailyQuotaMode =
+    typeof payload.app_daily_quota_mode === 'string' && payload.app_daily_quota_mode.trim()
+      ? payload.app_daily_quota_mode.trim()
+      : undefined
+  const unlimited = typeof payload.unlimited === 'boolean' ? payload.unlimited : undefined
+
+  return buildAccountBalance(chosen.currency, chosen.total, isAvailable, {
+    ...(grantedBalance !== undefined ? { grantedBalance } : {}),
+    ...(toppedUpBalance !== undefined ? { toppedUpBalance } : {}),
+    ...(grantedLots.length > 0 ? { grantedLots } : {}),
+    ...(dailyQuotaMode !== undefined ? { dailyQuotaMode } : {}),
+    ...(unlimited !== undefined ? { unlimited } : {}),
+  })
 }
 
 const fetchJson = async (
@@ -165,8 +259,28 @@ const fetchBalanceForCurrentSettings = async (
   signal: AbortSignal
 ): Promise<AccountBalance | null> => {
   const state = useSettings.getState()
-  if (!hasActiveCredential(state) || isUsingRankAIFree(state)) {
+  if (!hasActiveCredential(state)) {
     return null
+  }
+
+  if (isUsingRankAIFree(state)) {
+    if (!hasPersonalRankAIKey(state)) {
+      return null
+    }
+    const rankaiKey = state.rcRankaiApiKey?.trim() ?? ''
+    if (!rankaiKey) {
+      return null
+    }
+    const rankaiOrigin = normalizeOrigin(RANKAI_BASE_URL)
+    const authHeaders = { Authorization: `Bearer ${rankaiKey}` }
+    const payload =
+      (await fetchJson(`${rankaiOrigin}/v1/user/balance`, authHeaders, signal)) ??
+      (await fetchJson(`${rankaiOrigin}/user/balance`, authHeaders, signal))
+    const parsed = parseDeepSeekBalance(payload, state.locale)
+    if (parsed?.dailyQuotaMode) {
+      setRankChordDailyQuotaMode(parsed.dailyQuotaMode)
+    }
+    return parsed
   }
 
   if (isUsingDeepSeekAccount(state)) {
@@ -183,7 +297,9 @@ const fetchBalanceForCurrentSettings = async (
   const origin = normalizeOrigin(state.apiBaseUrl)
   const authHeaders = { Authorization: `Bearer ${state.apiKey ?? ''}` }
 
-  const deepseekPayload = await fetchJson(`${origin}/user/balance`, authHeaders, signal)
+  const deepseekPayload =
+    (await fetchJson(`${origin}/user/balance`, authHeaders, signal)) ??
+    (await fetchJson(`${origin}/v1/user/balance`, authHeaders, signal))
   const direct = parseDeepSeekBalance(deepseekPayload, state.locale)
   if (direct) {
     return direct
@@ -260,7 +376,17 @@ const readCachedBalance = (expectedTag: string | null): AccountBalance | null =>
     if (!isRecord(parsed) || parsed.tag !== expectedTag || !isRecord(parsed.balance)) {
       return null
     }
-    const { currency, totalBalance, formatted, isAvailable } = parsed.balance
+    const {
+      currency,
+      totalBalance,
+      formatted,
+      isAvailable,
+      grantedBalance,
+      toppedUpBalance,
+      grantedLots,
+      dailyQuotaMode,
+      unlimited,
+    } = parsed.balance
     if (
       typeof currency !== 'string' ||
       typeof totalBalance !== 'string' ||
@@ -269,7 +395,17 @@ const readCachedBalance = (expectedTag: string | null): AccountBalance | null =>
     ) {
       return null
     }
-    return { currency, totalBalance, formatted, isAvailable }
+    return {
+      currency,
+      totalBalance,
+      formatted,
+      isAvailable,
+      ...(typeof grantedBalance === 'string' ? { grantedBalance } : {}),
+      ...(typeof toppedUpBalance === 'string' ? { toppedUpBalance } : {}),
+      ...(Array.isArray(grantedLots) ? { grantedLots: grantedLots as GrantedCreditLot[] } : {}),
+      ...(typeof dailyQuotaMode === 'string' ? { dailyQuotaMode } : {}),
+      ...(typeof unlimited === 'boolean' ? { unlimited } : {}),
+    }
   } catch {
     return null
   }

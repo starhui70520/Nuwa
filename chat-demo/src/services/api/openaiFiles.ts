@@ -179,7 +179,7 @@ export const getActiveFileProviderScope = (): string => {
     return 'deepseek-account'
   }
   if (isUsingRankAIFree()) {
-    return 'rankai-free'
+    return `rankai-free:${shortHash(getActiveSecret())}`
   }
   const { apiProtocol, apiBaseUrl } = useSettings.getState()
   const baseKey = normalizeCacheKey(apiBaseUrl || DEFAULT_API_ORIGIN)

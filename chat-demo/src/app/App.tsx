@@ -1,7 +1,7 @@
 import clsx from 'clsx'
 import { useEffect, useRef, useState } from 'react'
 import { useTranslate } from '../i18n/index.js'
-import { hasActiveCredential, useSettings } from '../services/settings.js'
+import { dismissLegacyRankAIFreeNotice, hasActiveCredential, useSettings } from '../services/settings.js'
 import { isLegacyWebView } from '../services/nativeBridge.js'
 import { useIsMobile, useMobileViewport, usePreventPageScroll } from './viewport.js'
 import { bindMigrationBridge, runZipImport } from '../services/chat/migrationBridge.js'
@@ -23,11 +23,13 @@ import { Welcome } from '../components/session/Welcome.js'
 import { AppUpdateModal } from '../components/settings/AppUpdateModal.js'
 import { SettingsDialog } from '../components/settings/SettingsDialog.js'
 import { startAppUpdateWatcher } from '../services/appUpdate.js'
+import { syncRankChordOnActive } from '../services/api/rankchordAccount.js'
 import { Toast } from '../components/base/Toast.js'
 import { showToast } from '../components/base/toastState.js'
 import { onUploadNotice } from '../services/attachments.js'
 import { Button } from '../components/base/Button.js'
-import { handleTopModalBack } from '../components/base/Modal.js'
+import { handleTopModalBack, Modal } from '../components/base/Modal.js'
+import { RankChordAuthForm } from '../components/settings/RankChordAuthForm.js'
 import { stopReadAloud } from '../services/speech/readAloud.js'
 import { CollapsedSider } from '../components/sider/CollapsedSider.js'
 import {
@@ -45,6 +47,8 @@ export const App = () => {
   const locale = useSettings((state) => state.locale)
   const authenticated = useSettings((state) => hasActiveCredential(state))
   const showMigrationPrompt = useSettings((state) => state.showMigrationPrompt)
+  const legacyFreeNotice = useSettings((state) => state.legacyRankAIFreeNotice)
+  const [rcUpgradeLoginOpen, setRcUpgradeLoginOpen] = useState(false)
   // 移动端侧边栏以独立抽屉管理开合状态
   const siderCollapsed = useSettings((state) => state.siderCollapsed) && !isMobile
   const ready = useChatStore((state) => state.ready)
@@ -242,7 +246,17 @@ export const App = () => {
   useEffect(() => {
     const stopUpdateWatcher = startAppUpdateWatcher()
     void maybeAutoBackupToIcloud()
-    return stopUpdateWatcher
+    void syncRankChordOnActive()
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void syncRankChordOnActive()
+      }
+    }
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility)
+      stopUpdateWatcher()
+    }
   }, [])
 
   useEffect(() => {
@@ -399,6 +413,35 @@ export const App = () => {
         <SearchPanel />
       </div>
       {showMigrationPrompt && !isLegacyWebView() ? <MigrationPromptModal /> : null}
+      {legacyFreeNotice ? (
+        <Modal
+          title={t('legacyFreeUpgradeTitle')}
+          onClose={dismissLegacyRankAIFreeNotice}
+          footer={
+            <>
+              <Button variant="outlined" onClick={dismissLegacyRankAIFreeNotice}>
+                {t('legacyFreeUpgradeLater')}
+              </Button>
+              <Button
+                variant="primary"
+                onClick={() => {
+                  dismissLegacyRankAIFreeNotice()
+                  setRcUpgradeLoginOpen(true)
+                }}
+              >
+                {t('legacyFreeUpgradeLogin')}
+              </Button>
+            </>
+          }
+        >
+          {t('legacyFreeUpgradeDesc')}
+        </Modal>
+      ) : null}
+      {rcUpgradeLoginOpen ? (
+        <Modal title={t('rcAccountLoginTitle')} onClose={() => setRcUpgradeLoginOpen(false)}>
+          <RankChordAuthForm activate onSuccess={() => setRcUpgradeLoginOpen(false)} />
+        </Modal>
+      ) : null}
       <SettingsDialog />
       <AppUpdateModal />
       <Toast />

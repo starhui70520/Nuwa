@@ -82,6 +82,23 @@ export type DeepSeekMigrationPlugin = {
     mimeType: string
     data: string
   }>
+  getDeviceDisplayName: () => Promise<{
+    deviceName: string
+    platform: string
+  }>
+  rankChordRequest: (options: {
+    url: string
+    method?: string
+    headers?: Record<string, string>
+    body?: string
+    bodyBase64?: string
+    responseBase64?: boolean
+  }) => Promise<{
+    status: number
+    body: string
+    bodyBase64?: string
+    contentType: string
+  }>
 }
 
 export const DeepSeekMigration = registerPlugin<DeepSeekMigrationPlugin>('DeepSeekMigration')

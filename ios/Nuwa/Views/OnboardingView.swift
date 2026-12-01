@@ -3,6 +3,7 @@ import UniformTypeIdentifiers
 
 private enum OnboardingStep {
     case home
+    case rankchordAccount
     case deepseekKey
     case thirdParty
 }
@@ -95,14 +96,29 @@ struct OnboardingScreenView: View {
                         VStack(spacing: 12) {
                             if step == .home {
                                 Button {
-                                    showDeepSeekAuth = true
+                                    errorText = nil
+                                    withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                                        step = .rankchordAccount
+                                    }
                                 } label: {
-                                    Text("DeepSeek API 账号登录")
+                                    Text(L10n.t("onboardingLoginRankChordAccount", locale: settings.locale))
                                         .font(NuwaFont.sized(16, weight: .semibold, scale: fontScale))
                                         .foregroundStyle(.white)
                                         .frame(maxWidth: .infinity)
                                         .frame(minHeight: max(50, 34 + 16 * fontScale))
                                         .background(Color.nuwaBrand, in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+
+                                Button {
+                                    showDeepSeekAuth = true
+                                } label: {
+                                    Text("DeepSeek API 账号登录")
+                                        .font(NuwaFont.bodyMedium(fontScale))
+                                        .foregroundStyle(Color.nuwaLabelPrimary)
+                                        .frame(maxWidth: .infinity)
+                                        .frame(minHeight: max(50, 34 + 16 * fontScale))
+                                        .nuwaGlass(in: Capsule(), interactive: true)
                                 }
                                 .buttonStyle(.plain)
 
@@ -141,6 +157,8 @@ struct OnboardingScreenView: View {
                                         .nuwaGlass(in: Capsule(), interactive: true)
                                 }
                                 .buttonStyle(.plain)
+                            } else if step == .rankchordAccount {
+                                RankChordAuthFormView(settings: settings, chatStore: chatStore, activate: true)
                             } else {
                                 VStack(alignment: .leading, spacing: 12) {
                                     if step == .thirdParty {
@@ -268,6 +286,26 @@ struct OnboardingScreenView: View {
                 }
             }
             .ignoresSafeArea()
+        }
+        .alert(
+            L10n.t("legacyFreeUpgradeTitle", locale: settings.locale),
+            isPresented: Binding(
+                get: { settings.legacyRankAIFreeNotice },
+                set: { if !$0 { settings.dismissLegacyRankAIFreeNotice() } }
+            )
+        ) {
+            Button(L10n.t("legacyFreeUpgradeLater", locale: settings.locale), role: .cancel) {
+                settings.dismissLegacyRankAIFreeNotice()
+            }
+            Button(L10n.t("legacyFreeUpgradeLogin", locale: settings.locale)) {
+                settings.dismissLegacyRankAIFreeNotice()
+                errorText = nil
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                    step = .rankchordAccount
+                }
+            }
+        } message: {
+            Text(L10n.t("legacyFreeUpgradeDesc", locale: settings.locale))
         }
         .sheet(item: Binding(
             get: { showDeepSeekAuth ? nil : chatStore.pendingIncomingFile },

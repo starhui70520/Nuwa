@@ -19,6 +19,8 @@ struct ChatView: View {
     @SceneStorage("chat.sidebarVisible") private var sidebarVisible = true
 
     @State private var showSettings = false
+    @State private var settingsInitialPage: SettingsSubpage = .root
+    @State private var showRankChordUpgradeLogin = false
     @State private var showMigrationWeb = false
     @State private var showZipImporter = false
     @State private var showAttachmentFilePicker = false
@@ -146,7 +148,8 @@ struct ChatView: View {
                                 onDeleteSessions: { chatStore.deleteSessions($0) },
                                 onSearch: { await chatStore.matchingSessionIDs(query: $0) },
                                 onClose: { if !wide { closeDrawer() } },
-                                onOpenSettings: openSettingsFromDrawer
+                                onOpenSettings: { openSettingsFromDrawer(initialPage: .root) },
+                                onOpenBalance: { openSettingsFromDrawer(initialPage: .balance) }
                             )
                             .padding(.top, topSafe)
                             .padding(.bottom, bottomSafe)
@@ -244,6 +247,8 @@ struct ChatView: View {
             .nuwaOnChange(of: showSettings) { open in
                 if open {
                     isAttachmentPanelOpen = false
+                } else {
+                    settingsInitialPage = .root
                 }
                 if open || !sidebarSearchFocus.isFocused {
                     dismissKeyboard()
@@ -293,8 +298,29 @@ struct ChatView: View {
         )
         return content
             .sheet(isPresented: $showSettings) {
-                SettingsView(settings: settings, chatStore: chatStore)
+                SettingsView(settings: settings, chatStore: chatStore, initialPage: settingsInitialPage)
                     .environment(\.nuwaFontScale, fontScale)
+            }
+            .sheet(isPresented: $showRankChordUpgradeLogin) {
+                RankChordLoginSheetView(settings: settings, chatStore: chatStore)
+                    .environment(\.nuwaFontScale, fontScale)
+            }
+            .alert(
+                L10n.t("legacyFreeUpgradeTitle", locale: settings.locale),
+                isPresented: Binding(
+                    get: { settings.legacyRankAIFreeNotice },
+                    set: { if !$0 { settings.dismissLegacyRankAIFreeNotice() } }
+                )
+            ) {
+                Button(L10n.t("legacyFreeUpgradeLater", locale: settings.locale), role: .cancel) {
+                    settings.dismissLegacyRankAIFreeNotice()
+                }
+                Button(L10n.t("legacyFreeUpgradeLogin", locale: settings.locale)) {
+                    settings.dismissLegacyRankAIFreeNotice()
+                    showRankChordUpgradeLogin = true
+                }
+            } message: {
+                Text(L10n.t("legacyFreeUpgradeDesc", locale: settings.locale))
             }
             .sheet(isPresented: $showContextMemory) {
                 if let sessionId = chatStore.activeSessionId {
@@ -1362,7 +1388,8 @@ struct ChatView: View {
         drawerOpen = false
     }
 
-    private func openSettingsFromDrawer() {
+    private func openSettingsFromDrawer(initialPage: SettingsSubpage = .root) {
+        settingsInitialPage = initialPage
         let shouldDefer = sidebarSearchFocus.isFocused || sidebarSearchFocus.wasRecentlyDismissed || holdKeyboardFreeze
         if shouldDefer {
             freezeKeyboardBriefly()

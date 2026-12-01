@@ -49,9 +49,11 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -1594,9 +1596,12 @@ public class DeepSeekMigrationPlugin extends Plugin {
             safeName = "nuwa-history.zip";
         }
         final String finalName = safeName;
-        final String mimeType = finalName.toLowerCase(Locale.ROOT).endsWith(".zip")
+        final String lowerName = finalName.toLowerCase(Locale.ROOT);
+        final String mimeType = lowerName.endsWith(".zip")
             ? "application/zip"
-            : "application/octet-stream";
+            : lowerName.endsWith(".pdf")
+                ? "application/pdf"
+                : "application/octet-stream";
 
         new Thread(() -> {
             try {
@@ -1893,6 +1898,158 @@ public class DeepSeekMigrationPlugin extends Plugin {
                 mainHandler.post(() -> call.resolve(ret));
             } catch (Exception e) {
                 mainHandler.post(() -> call.reject("READ_PHOTO_FAILED: " + e.getMessage(), e));
+            }
+        }).start();
+    }
+
+    @PluginMethod
+    public void getDeviceDisplayName(PluginCall call) {
+        String manufacturer = Build.MANUFACTURER != null ? Build.MANUFACTURER.trim() : "";
+        String model = Build.MODEL != null ? Build.MODEL.trim() : "";
+        String displayName;
+        if (model.isEmpty()) {
+            displayName = manufacturer.isEmpty() ? "Android" : manufacturer;
+        } else if (!manufacturer.isEmpty()
+            && model.toLowerCase(Locale.ROOT).startsWith(manufacturer.toLowerCase(Locale.ROOT))) {
+            displayName = model;
+        } else if (!manufacturer.isEmpty()) {
+            displayName = manufacturer + " " + model;
+        } else {
+            displayName = model;
+        }
+        JSObject ret = new JSObject();
+        ret.put("deviceName", displayName);
+        ret.put("platform", "android");
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void rankChordRequest(PluginCall call) {
+        final String urlStr = call.getString("url", "");
+        final String rawMethod = call.getString("method", "GET");
+        final String method = rawMethod != null ? rawMethod.trim().toUpperCase(Locale.ROOT) : "GET";
+        final JSObject headersObj = call.getObject("headers");
+        final String bodyText = call.getString("body");
+        final String bodyBase64 = call.getString("bodyBase64");
+        final boolean responseBase64 = Boolean.TRUE.equals(call.getBoolean("responseBase64", false));
+
+        if (urlStr == null || urlStr.trim().isEmpty()) {
+            call.reject("INVALID_URL");
+            return;
+        }
+        if (!("GET".equals(method) || "POST".equals(method) || "PATCH".equals(method)
+            || "PUT".equals(method) || "DELETE".equals(method))) {
+            call.reject("UNSUPPORTED_METHOD");
+            return;
+        }
+
+        final URL parsedUrl;
+        try {
+            parsedUrl = new URL(urlStr.trim());
+        } catch (Exception e) {
+            call.reject("INVALID_URL", e);
+            return;
+        }
+        String protocol = parsedUrl.getProtocol() != null ? parsedUrl.getProtocol().toLowerCase(Locale.ROOT) : "";
+        String host = parsedUrl.getHost() != null ? parsedUrl.getHost().toLowerCase(Locale.ROOT) : "";
+        if (!"https".equals(protocol)
+            || (!"account.rankchord.com".equals(host) && !"api.rankai.rankchord.com".equals(host))) {
+            call.reject("HOST_NOT_ALLOWED");
+            return;
+        }
+
+        new Thread(() -> {
+            HttpURLConnection conn = null;
+            try {
+                conn = (HttpURLConnection) parsedUrl.openConnection();
+                conn.setRequestMethod(method);
+                conn.setInstanceFollowRedirects(false);
+                conn.setConnectTimeout(15000);
+                conn.setReadTimeout(responseBase64 ? 45000 : 25000);
+                conn.setRequestProperty("Accept", "application/json");
+                conn.setRequestProperty("User-Agent", "Nuwa-Android");
+
+                if (headersObj != null) {
+                    Iterator<String> keys = headersObj.keys();
+                    while (keys.hasNext()) {
+                        String key = keys.next();
+                        if (key == null || key.trim().isEmpty()) {
+                            continue;
+                        }
+                        String val = headersObj.getString(key);
+                        if (val != null) {
+                            conn.setRequestProperty(key, val);
+                        }
+                    }
+                }
+
+                byte[] payload = null;
+                if (bodyBase64 != null && !bodyBase64.isEmpty()) {
+                    payload = Base64.decode(bodyBase64, Base64.DEFAULT);
+                } else if (bodyText != null) {
+                    payload = bodyText.getBytes(StandardCharsets.UTF_8);
+                }
+
+                if (payload != null && !"GET".equals(method)) {
+                    conn.setDoOutput(true);
+                    conn.setFixedLengthStreamingMode(payload.length);
+                    try (OutputStream out = conn.getOutputStream()) {
+                        out.write(payload);
+                        out.flush();
+                    }
+                } else if ("POST".equals(method) || "PATCH".equals(method) || "PUT".equals(method)) {
+                    conn.setDoOutput(true);
+                    conn.setFixedLengthStreamingMode(0);
+                    try (OutputStream out = conn.getOutputStream()) {
+                        out.flush();
+                    }
+                }
+
+                int status = conn.getResponseCode();
+                String contentType = conn.getContentType();
+                InputStream stream = status >= 400 ? conn.getErrorStream() : conn.getInputStream();
+                byte[] rawBytes = new byte[0];
+                if (stream != null) {
+                    int maxBytes = responseBase64 ? 12 * 1024 * 1024 : 2 * 1024 * 1024;
+                    try (InputStream in = stream;
+                         ByteArrayOutputStream baos = new ByteArrayOutputStream()) {
+                        byte[] buf = new byte[8192];
+                        int read;
+                        int total = 0;
+                        while ((read = in.read(buf)) != -1) {
+                            total += read;
+                            if (total > maxBytes) {
+                                break;
+                            }
+                            baos.write(buf, 0, read);
+                        }
+                        rawBytes = baos.toByteArray();
+                    }
+                }
+
+                final int finalStatus = status;
+                final boolean returnBinary = responseBase64 && status >= 200 && status < 300;
+                final String finalBody = returnBinary ? "" : new String(rawBytes, StandardCharsets.UTF_8);
+                final String finalBodyBase64 = returnBinary
+                    ? Base64.encodeToString(rawBytes, Base64.NO_WRAP)
+                    : "";
+                final String finalContentType = contentType != null ? contentType : "";
+                mainHandler.post(() -> {
+                    JSObject ret = new JSObject();
+                    ret.put("status", finalStatus);
+                    ret.put("body", finalBody);
+                    if (returnBinary) {
+                        ret.put("bodyBase64", finalBodyBase64);
+                    }
+                    ret.put("contentType", finalContentType);
+                    call.resolve(ret);
+                });
+            } catch (Exception e) {
+                mainHandler.post(() -> call.reject("RANKCHORD_REQUEST_FAILED: " + e.getMessage(), e));
+            } finally {
+                if (conn != null) {
+                    conn.disconnect();
+                }
             }
         }).start();
     }

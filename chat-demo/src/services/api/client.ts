@@ -1,6 +1,7 @@
 import { translate, type TranslationMessage } from '../../i18n/index.js'
 import { recordAppLog } from '../errorLog.js'
 import {
+  getActiveRankAISecret,
   isUsingDeepSeekAccount,
   isUsingRankAIFree,
   RANKAI_API_KEY,
@@ -177,7 +178,7 @@ export const uploadFile = async (
       useRankAIFree ? RANKAI_BASE_URL : apiBaseUrl || API_ORIGIN,
       'files'
     )
-    const secret = useRankAIFree ? RANKAI_API_KEY : apiKey
+    const secret = useRankAIFree ? getActiveRankAISecret() : apiKey
     const response = await request(endpoint, {
       method: 'POST',
       headers: {
@@ -218,7 +219,7 @@ export const deleteFile = async (apiKey: string, fileId: string): Promise<void> 
       useRankAIFree ? RANKAI_BASE_URL : apiBaseUrl || API_ORIGIN,
       'files'
     )
-    const secret = useRankAIFree ? RANKAI_API_KEY : apiKey
+    const secret = useRankAIFree ? getActiveRankAISecret() : apiKey
     await request(`${endpoint}/${encodeURIComponent(fileId)}`, {
       method: 'DELETE',
       headers: {
@@ -333,7 +334,7 @@ export async function* streamMessage(
     const endpoint = resolveOpenAIEndpoint(RANKAI_BASE_URL, 'chat/completions')
     yield* streamOpenAICompatible(
       endpoint,
-      RANKAI_API_KEY,
+      getActiveRankAISecret(),
       { ...body, model: RANKAI_MODEL },
       signal,
       {

@@ -120,7 +120,13 @@ import {
   NativeSidebarSection, NativeSidebarSession, normalizeSidebarQuery, SIDEBAR_HISTORY_PAGE_SIZE, visibleSidebarRowIndex,
 } from '../native/NativeSidebarHistory';
 
-import { NativeBalanceRequest, NativeBalanceStore, NativeDeepSeekBalance } from '../native/NativeProviderBalance';
+import { NativeBalanceRequest, NativeBalanceStore, NativeDeepSeekBalance, NativeGrantedCreditLot } from '../native/NativeProviderBalance';
+import {
+  formatRankChordLotExpiry, loadNativeRankChordSession, NativeRankChordController, NativeRankChordSession,
+  RANKCHORD_ACCOUNT_ORIGIN, rankChordDisplayName, saveNativeRankChordSession,
+} from '../native/NativeRankChordAccount';
+import { NativeRankAIBalanceView } from '../native/NativeRankAIBalance';
+import { NativeRankChordLoginForm } from '../native/NativeRankChordLogin';
 import {
   checkNativeUpdate, fetchNativeReleaseHistory, getNativeCurrentVersion, isUpdateSnoozed, NativeReleaseHistoryItem,
   NativeUpdateCheck, NativeUpdatePreferences, NativeUpdateSchedule, UPDATE_POLL_MS, UPDATE_RESUME_MS,
@@ -263,6 +269,9 @@ struct NativeChat {
   @State private selecting: boolean = false;
   @State private settingsVisible: boolean = false;
   @State private settingsDragOffset: number = 0;
+  @State private rcSession: NativeRankChordSession | null = null;
+  @State private rcLoginVisible: boolean = false;
+  private readonly rcController: NativeRankChordController = new NativeRankChordController();
   private readonly settingsScroll = new Scroller();
   private settingsTouchDownAt: number = 0;
   private settingsDragStartedAt: number = 0;
@@ -559,6 +568,7 @@ struct NativeChat {
       void this.consumeContinuation();
       void this.consumeIncomingShares();
       void this.refreshBalance();
+      void this.syncRankChordOnActive();
     }
     if (this.updateTimer >= 0) {
       void this.resumeUpdateChecks();
@@ -682,6 +692,8 @@ struct NativeChat {
       this.imagePreviewZoomed = false;
     } else if (this.authorizing) {
       this.cancelAuthorization();
+    } else if (this.rcLoginVisible) {
+      this.rcLoginVisible = false;
     } else if (this.sourcePanelEntry) {
       this.closeSources();
     } else if (this.shareImportVisible) {
@@ -745,27 +757,39 @@ struct NativeChat {
       // Start a fresh chat on cold launch. Drafts are restored by session when opened.
       this.history = selectConversation(await this.storage.loadConversations(context, true), null);
       this.conversationCache.confirm(this.history.sessions);
+      let legacyFreeUpgrade = false;
       try {
         this.settings = await this.settingsStore.load(context);
         if (this.updateNotice) this.presentUpdate(this.updateNotice.update);
         if (this.settings.signedOut) {
           this.account = null;
+          this.rcSession = null;
           void this.balanceStore.clear(context);
           await saveNativeAccount(null).catch(() => {});
+          await saveNativeRankChordSession(context, null).catch(() => {});
         } else {
           this.account = await loadNativeAccount();
+          this.rcSession = await loadNativeRankChordSession(context);
         }
-        if (this.account && !this.settings.apiKey &&
+        if (!this.settings.signedOut && this.settings.authMode === 'rankai-free' && !this.isRankChordSignedIn()) {
+          legacyFreeUpgrade = true;
+          this.settings.authMode = this.account ? 'deepseek-account' : 'api-key';
+        }
+        if (this.account && !this.settings.apiKey && !this.isUsingRankAIFree() &&
           !allowsKeylessNativeApi(this.settings.baseUrl, this.settings.protocol)) {
           this.settings.authMode = 'deepseek-account';
         }
         void this.refreshBalance();
+        void this.syncRankChordOnActive();
       } catch {
         this.toast(this.label('无法读取已保存的服务设置', 'Unable to load the saved API configuration'));
       }
       await this.loadDrafts(context);
       await this.loadMigrationUsed(context);
       this.loaded = true;
+      if (legacyFreeUpgrade) {
+        void this.promptLegacyRankAIFreeUpgrade();
+      }
       this.trimConversationCache();
       this.applyTheme();
       setNativeHapticEnabled(this.settings.hapticFeedback);
@@ -948,6 +972,33 @@ struct NativeChat {
     return label;
   }
 
+  private async promptLegacyRankAIFreeUpgrade(): Promise<void> {
+    if (this.isRankChordSignedIn()) {
+      return;
+    }
+    const selected = await this.getUIContext().getPromptAction().showDialog({
+      title: this.label('免费通道已升级', 'Free Access Upgraded'),
+      message: this.label(
+        '免费通道现已支持 联网搜索 和 文档上传，请登录 RankChord 账号继续免费体验吧',
+        'Free access now supports Web Search and Document Upload. Sign in to your RankChord Account to continue enjoying it for free.'
+      ),
+      buttons: [
+        { text: this.label('稍后再说', 'Later'), color: '#61666B' },
+        { text: this.label('登录 RankChord 账号', 'Sign in to RankChord Account'), color: '#2563EB' },
+      ],
+    }).catch(() => undefined);
+    if (!this.isRankChordSignedIn() && this.settings.authMode !== 'rankai-free') {
+      void this.saveSettings();
+    }
+    if (selected?.index === 1) {
+      if (this.authenticated()) {
+        this.rcLoginVisible = true;
+      } else {
+        this.onboardingView = 'rankchord-account';
+      }
+    }
+  }
+
   private async saveSettings(manualPreference?: 'locale' | 'location'): Promise<void> {
     try {
       await this.settingsStore.save(this.host(), this.settingsSnapshot(), manualPreference);
@@ -971,8 +1022,65 @@ struct NativeChat {
     return !this.settings.signedOut && this.settings.authMode === 'deepseek-account' ? this.account?.token ?? '' : '';
   }
 
+  private isRankChordSignedIn(): boolean {
+    return this.rcSession !== null && !!this.rcSession.user.id &&
+      (!!this.rcSession.refreshToken || !!this.rcSession.accessToken);
+  }
+
+  private hasPersonalRankAIKey(): boolean {
+    return this.isRankChordSignedIn() && !!(this.rcSession?.rankaiApiKey.trim());
+  }
+
+  /** 赠金/余额数字展示严格由服务端 app_daily_quota_mode 控制；限时免费期（unlimited）对外隐藏 */
+  private shouldShowRankAIGiftUi(): boolean {
+    const mode = this.rcSession?.dailyQuotaMode ?? 'unlimited';
+    return this.hasPersonalRankAIKey() &&
+      (mode === 'daily_grant' || mode === 'strict_billing' || mode === 'daily_random');
+  }
+
+  private activeRankAISecret(): string {
+    const personal = this.rcSession?.rankaiApiKey.trim() ?? '';
+    return personal || RANKAI_API_KEY;
+  }
+
   private isUsingRankAIFree(): boolean {
-    return !this.settings.signedOut && this.settings.authMode === 'rankai-free';
+    return !this.settings.signedOut && this.settings.authMode === 'rankai-free' && this.isRankChordSignedIn();
+  }
+
+  private visibleBalance(): NativeDeepSeekBalance | null {
+    if (this.isUsingRankAIFree() && !this.shouldShowRankAIGiftUi()) {
+      return null;
+    }
+    return this.balance;
+  }
+
+  private visibleBalanceFormatted(): string {
+    const bal = this.visibleBalance();
+    return bal ? bal.formatted : '';
+  }
+
+  private soonestExpiringGiftHint(): string {
+    if (!this.shouldShowRankAIGiftUi() || !this.isUsingRankAIFree() || !this.balance?.grantedLots) {
+      return '';
+    }
+    const lots = this.balance.grantedLots;
+    for (let i = 0; i < lots.length; i++) {
+      const lot: NativeGrantedCreditLot = lots[i];
+      if (lot.expiresAt && Number(lot.remainingBalance) > 0) {
+        const timeStr = formatRankChordLotExpiry(lot.expiresAt, this.settings.locale);
+        if (!timeStr) continue;
+        return this.label(
+          `¥${lot.remainingBalance} 将于 ${timeStr} 过期，调用时优先消耗`,
+          `¥${lot.remainingBalance} expires ${timeStr} (used first)`
+        );
+      }
+    }
+    return '';
+  }
+
+  private rankChordAvatarSource(): ResourceStr {
+    const url = this.rcSession?.user.avatarUrl?.trim() ?? '';
+    return url.length > 0 ? url : $r('app.media.native_welcome_logo');
   }
 
   private authenticated(): boolean {
@@ -996,12 +1104,15 @@ struct NativeChat {
 
   private async refreshBalance(force: boolean = false): Promise<void> {
     if (!this.balanceRefreshEnabled || this.signingOut) return;
-    if (this.isUsingRankAIFree()) {
+    const usingRankAI = this.isUsingRankAIFree();
+    if (usingRankAI && !this.hasPersonalRankAIKey()) {
       this.resetBalance();
       return;
     }
-    const token = this.accountToken();
-    const key = this.settings.signedOut ? '' : this.settings.apiKey.trim();
+    const token = usingRankAI ? '' : this.accountToken();
+    const key = usingRankAI ? (this.rcSession?.rankaiApiKey.trim() ?? '') :
+      (this.settings.signedOut ? '' : this.settings.apiKey.trim());
+    const baseUrl = usingRankAI ? RANKAI_BASE_URL : this.settings.baseUrl;
     const binding = this.settings.attachmentBinding;
     const locale = this.settings.locale;
     if (binding !== this.balanceBinding) {
@@ -1034,13 +1145,28 @@ struct NativeChat {
         if (cached) this.balance = cached;
       }
       if (Date.now() < this.balanceRateLimitedUntil) return;
-      const balance = await request.fetch(this.settings.baseUrl, key, token, locale);
+      const balance = await request.fetch(baseUrl, key, token, locale);
       if (!isCurrent()) return;
       if (request.retryAfterMs) this.balanceRateLimitedUntil = Date.now() + request.retryAfterMs;
       if (balance) {
         this.balance = balance;
         this.balanceFetchedAt = Date.now();
         void this.balanceStore.save(context, binding, locale, balance);
+        if (usingRankAI && balance.dailyQuotaMode && this.rcSession &&
+          this.rcSession.dailyQuotaMode !== balance.dailyQuotaMode) {
+          const updated: NativeRankChordSession = {
+            accessToken: this.rcSession.accessToken,
+            refreshToken: this.rcSession.refreshToken,
+            accessExpiresAt: this.rcSession.accessExpiresAt,
+            sessionId: this.rcSession.sessionId,
+            user: this.rcSession.user,
+            rankaiApiKey: this.rcSession.rankaiApiKey,
+            rankaiKeyId: this.rcSession.rankaiKeyId,
+            dailyQuotaMode: balance.dailyQuotaMode,
+          };
+          this.rcSession = updated;
+          void saveNativeRankChordSession(context, updated).catch(() => {});
+        }
       }
     } finally {
       if (this.balanceRequest === request) this.balanceRequest = undefined;
@@ -1352,7 +1478,111 @@ struct NativeChat {
     }
   }
 
+  private async completeRankChordLogin(session: NativeRankChordSession, isNewUser: boolean): Promise<void> {
+    this.rcSession = session;
+    this.rcLoginVisible = false;
+    const settings = this.settingsSnapshot();
+    settings.authMode = 'rankai-free';
+    settings.signedOut = false;
+    settings.attachmentBinding = util.generateRandomUUID(true);
+    try {
+      await this.settingsStore.save(this.host(), settings);
+      this.settings = settings;
+      this.onboardingView = 'home';
+      this.resetBalance(true);
+      this.toast(isNewUser ?
+        this.label('已注册并登录 RankChord 账号', 'RankChord Account created & signed in') :
+        this.label('已登录 RankChord 账号', 'Signed in to RankChord Account'));
+      if (!settings.migrationPromptHandled) {
+        this.migrationPromptVisible = true;
+      }
+      void this.syncRankChordOnActive(true);
+    } catch {
+      this.toast(this.label('无法保存设置', 'Unable to save settings'));
+    }
+  }
+
+  private async syncRankChordOnActive(forceExchange: boolean = false): Promise<void> {
+    if (!this.isRankChordSignedIn() || !this.rcSession || this.signingOut) return;
+    const context = this.host();
+    let current: NativeRankChordSession | null = this.rcSession;
+    if (!current.rankaiApiKey) {
+      current = await this.rcController.exchangeManagedRankAIKey(context, current, forceExchange);
+      if (!current) {
+        this.rcSession = null;
+        if (this.settings.authMode === 'rankai-free') {
+          this.settings.authMode = this.account ? 'deepseek-account' : 'api-key';
+        }
+        return;
+      }
+      this.rcSession = current;
+    }
+    if (current.rankaiApiKey) {
+      const outcome = await this.rcController.runDailyCheckin(context, current, false);
+      if (outcome && this.rcSession) {
+        if (this.rcSession.dailyQuotaMode !== outcome.mode) {
+          const updated: NativeRankChordSession = {
+            accessToken: this.rcSession.accessToken,
+            refreshToken: this.rcSession.refreshToken,
+            accessExpiresAt: this.rcSession.accessExpiresAt,
+            sessionId: this.rcSession.sessionId,
+            user: this.rcSession.user,
+            rankaiApiKey: this.rcSession.rankaiApiKey,
+            rankaiKeyId: this.rcSession.rankaiKeyId,
+            dailyQuotaMode: outcome.mode,
+          };
+          this.rcSession = updated;
+          void saveNativeRankChordSession(context, updated).catch(() => {});
+        }
+        if (outcome.mode === 'daily_random' && outcome.granted && outcome.grantedCreditsDisplay) {
+          void this.refreshBalance(true);
+          this.toast(this.label(
+            `今日首次登录已获赠 ¥${outcome.grantedCreditsDisplay}，当日 24:00 前有效`,
+            `Daily gift received: ¥${outcome.grantedCreditsDisplay} (valid until 24:00 CST)`
+          ));
+        }
+      }
+      void this.refreshBalance();
+    }
+    const refreshed = await this.rcController.fetchMe(context, current, false);
+    if (refreshed) {
+      this.rcSession = refreshed;
+    } else if (this.rcSession) {
+      this.rcSession = null;
+      if (this.settings.authMode === 'rankai-free') {
+        this.settings.authMode = this.account ? 'deepseek-account' : 'api-key';
+      }
+    }
+  }
+
+  private async logoutRankChord(): Promise<void> {
+    const prev = this.rcSession;
+    this.rcSession = null;
+    this.resetBalance(true);
+    if (this.settings.authMode === 'rankai-free') {
+      const settings = this.settingsSnapshot();
+      settings.authMode = this.account ? 'deepseek-account' : 'api-key';
+      settings.attachmentBinding = util.generateRandomUUID(true);
+      try {
+        await this.settingsStore.save(this.host(), settings);
+        this.settings = settings;
+      } catch {
+        // Continue clearing session even if settings save fails.
+      }
+    }
+    void this.rcController.logout(this.host(), prev, false);
+    void this.refreshBalance(true);
+    this.toast(this.label('已退出 RankChord 账号', 'Signed out of RankChord Account'));
+    if (!this.authenticated()) {
+      this.settingsVisible = false;
+    }
+  }
+
   private async enableRankAIFree(): Promise<void> {
+    if (!this.isRankChordSignedIn()) {
+      this.rcLoginVisible = true;
+      return;
+    }
     const settings = this.settingsSnapshot();
     settings.authMode = 'rankai-free';
     settings.signedOut = false;
@@ -1361,6 +1591,7 @@ struct NativeChat {
       await this.settingsStore.save(this.host(), settings);
       this.settings = settings;
       this.resetBalance(true);
+      void this.refreshBalance(true);
       this.toast(this.label('已切换为 RankAI 免费额度', 'Switched to RankAI Free Quota'));
     } catch {
       this.toast(this.label('无法保存设置', "Unable to save settings"));
@@ -1407,7 +1638,8 @@ struct NativeChat {
       this.account = null;
       this.resetBalance(true);
       if (this.settings.authMode === 'deepseek-account') {
-        this.settings.authMode = 'api-key';
+        this.settings.authMode = (!this.settings.apiKey.trim() && this.isRankChordSignedIn())
+          ? 'rankai-free' : 'api-key';
       }
       this.settings.attachmentBinding = util.generateRandomUUID(true);
       await this.saveSettings();
@@ -1426,6 +1658,7 @@ struct NativeChat {
     this.signingOut = true;
     const context = this.host();
     const account = this.account;
+    const rcSession = this.rcSession;
     const settings = this.settingsSnapshot();
     settings.apiKey = '';
     settings.credentialDraft = null;
@@ -1437,6 +1670,7 @@ struct NativeChat {
       const locale = settings.locale === 'en-US' ? 'en_US' : 'zh_CN';
       this.settings = settings;
       this.account = null;
+      this.rcSession = null;
       this.resetBalance(true);
       this.stopVoice();
       this.closeMessageEditor();
@@ -1444,9 +1678,11 @@ struct NativeChat {
       this.onboardingView = 'home';
       this.settingsKey = '';
       this.settingsVisible = false;
+      this.rcLoginVisible = false;
       this.migrationPromptVisible = false;
       this.setDrawer(false);
       void this.accountController.logout(account?.token ?? '', locale);
+      void this.rcController.logout(context, rcSession, false);
       const results = await Promise.allSettled([saveNativeAccount(null), this.settingsStore.save(context, settings)]);
       if (results.some((result: PromiseSettledResult<void>): boolean => result.status === 'rejected')) {
         this.toast(this.label('已退出登录，本地凭据清理将在下次启动时重试',
@@ -2236,7 +2472,7 @@ struct NativeChat {
   private requestConfig(): NativeChatConfig {
     if (this.isUsingRankAIFree()) {
       return {
-        baseUrl: RANKAI_BASE_URL, model: RANKAI_MODEL, apiKey: RANKAI_API_KEY,
+        baseUrl: RANKAI_BASE_URL, model: RANKAI_MODEL, apiKey: this.activeRankAISecret(),
         protocol: 'openai', thinking: this.settings.thinking, search: false,
         accountToken: '',
       };
@@ -5922,6 +6158,7 @@ struct NativeChat {
   private settingsTitle(): string {
     switch (this.settingsSection) {
       case 'account': return this.label('账号管理', "Account management");
+      case 'balance': return this.label('余额与套餐', 'Balance & Plans');
       case 'data': return this.label('数据管理', "Data management");
       case 'notes': return this.label('更新日志', "Release notes");
       case 'feedback': return this.label('日志上报与问题反馈', 'Issue Feedback and Diagnostics');
@@ -5951,8 +6188,8 @@ struct NativeChat {
       Row({ space: 12 }) {
         this.settingsIcon(icon)
         Text(title()).layoutWeight(1).fontSize(this.appFontSize(15)).fontColor($r('app.color.native_chat_primary'))
-        if (showsBalance && this.balance) {
-          Text(this.balance.formatted).fontSize(this.appFontSize(13)).fontWeight(FontWeight.Medium)
+        if (showsBalance && this.visibleBalanceFormatted().length > 0) {
+          Text(this.visibleBalanceFormatted()).fontSize(this.appFontSize(13)).fontWeight(FontWeight.Medium)
             .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).constraintSize({ maxWidth: '48%' })
             .padding({ left: 8, right: 8, top: 2, bottom: 2 }).borderRadius(100)
             .fontColor(this.lowBalance() ? $r('app.color.native_settings_balance_low') :
@@ -6038,12 +6275,21 @@ struct NativeChat {
     Column() {
       this.settingsRow($r('app.media.native_settings_account'), () => this.label('账号管理', 'Account management'), () =>
         this.accountToken() ? this.account?.label ?? this.label('DeepSeek API 账号', 'DeepSeek API account') :
-          (this.isUsingRankAIFree() ? this.label('RankAI 免费额度', 'RankAI Free Quota') : this.settings.model),
+          (this.isUsingRankAIFree()
+            ? (rankChordDisplayName(this.rcSession?.user) || this.label('RankChord 账号', 'RankChord Account'))
+            : this.settings.model),
         () => { this.openSettings('account'); })
       Divider().color($r('app.color.native_chat_stroke'))
       this.settingsRow($r('app.media.native_settings_wallet'), () => this.label('API 余额', 'API balance'),
-        () => this.isUsingRankAIFree() ? this.label('限时免费', 'Free') : this.label('前往充值', 'Top up'),
-        () => { void this.openLink('https://platform.deepseek.com/top_up'); },
+        () => (this.isUsingRankAIFree() && !this.shouldShowRankAIGiftUi())
+          ? this.label('限时免费', 'Free') : this.label('前往充值', 'Top up'),
+        () => {
+          if (this.isUsingRankAIFree()) {
+            this.switchSettingsSection('balance');
+            return;
+          }
+          void this.openLink('https://platform.deepseek.com/top_up');
+        },
         () => true, true)
       Divider().color($r('app.color.native_chat_stroke'))
       this.settingsRow($r('app.media.native_settings_data'), () => this.label('数据管理', 'Data management'),
@@ -6213,7 +6459,104 @@ struct NativeChat {
   }
 
   @Builder
+  private rankChordAccountCard() {
+    Row({ space: 12 }) {
+      Column({ space: 4 }) {
+        Row({ space: 6 }) {
+          if (this.isRankChordSignedIn()) {
+            Image(this.rankChordAvatarSource())
+              .alt($r('app.media.native_welcome_logo'))
+              .width(22).height(22).borderRadius(11).objectFit(ImageFit.Cover).draggable(false)
+          }
+          Text(this.isRankChordSignedIn()
+            ? (rankChordDisplayName(this.rcSession?.user) || this.label('RankChord 账号', 'RankChord Account'))
+            : this.label('RankChord 账号', 'RankChord Account'))
+            .fontSize(this.appFontSize(14)).fontWeight(FontWeight.Medium)
+            .fontColor($r('app.color.native_chat_primary')).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+          if (!this.shouldShowRankAIGiftUi()) {
+            Text(this.label('限时', 'Limited'))
+              .fontSize(this.appFontSize(11)).fontWeight(FontWeight.Medium)
+              .fontColor('#D97706').backgroundColor('#24F59E0B')
+              .padding({ left: 6, right: 6, top: 2, bottom: 2 }).borderRadius(100)
+          }
+        }
+        .alignItems(VerticalAlign.Center)
+        if (this.isRankChordSignedIn()) {
+          Text(this.isUsingRankAIFree()
+            ? this.label(
+              `当前生效：${this.rcSession?.user.primaryEmail || rankChordDisplayName(this.rcSession?.user)}`,
+              `Active: ${this.rcSession?.user.primaryEmail || rankChordDisplayName(this.rcSession?.user)}`
+            )
+            : this.label('已登录（当前使用其他凭据）', 'Signed in (using another credential)'))
+            .fontSize(this.appFontSize(12)).fontColor($r('app.color.native_chat_secondary'))
+            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+          if (this.shouldShowRankAIGiftUi() && this.isUsingRankAIFree() &&
+            this.balance?.grantedBalance !== undefined && this.balance?.toppedUpBalance !== undefined) {
+            Text(this.label(
+              `赠金 ¥${this.balance.grantedBalance} · 充值 ¥${this.balance.toppedUpBalance}`,
+              `Gift ¥${this.balance.grantedBalance} · Top-up ¥${this.balance.toppedUpBalance}`
+            ))
+              .fontSize(this.appFontSize(12)).fontColor($r('app.color.native_chat_secondary'))
+          }
+          if (this.soonestExpiringGiftHint().length > 0) {
+            Text(this.soonestExpiringGiftHint())
+              .fontSize(this.appFontSize(11)).fontColor('#D97706')
+          }
+        } else {
+          Text(this.label('登录或注册 RankChord 账号即可免费使用', 'Sign in or register a RankChord Account for free access'))
+            .fontSize(this.appFontSize(12)).fontColor($r('app.color.native_chat_secondary'))
+        }
+      }
+      .layoutWeight(1).alignItems(HorizontalAlign.Start)
+
+      if (this.isRankChordSignedIn()) {
+        Row({ space: 6 }) {
+          if (!this.isUsingRankAIFree()) {
+            Button(this.label('切换使用', 'Switch'), { buttonStyle: ButtonStyleMode.TEXTUAL })
+              .height(34).fontSize(this.appFontSize(13)).fontColor($r('app.color.native_chat_blue_text'))
+              .clickEffect(NATIVE_PILL_CLICK_EFFECT)
+              .enabled(!this.settingsVerifying && !this.backupBusy)
+              .onClick(() => {
+                triggerNativeHaptic('light');
+                void this.enableRankAIFree();
+              })
+          } else {
+            Button(this.label('账号中心', 'Profile'), { buttonStyle: ButtonStyleMode.TEXTUAL })
+              .height(34).fontSize(this.appFontSize(13)).fontColor($r('app.color.native_chat_primary'))
+              .clickEffect(NATIVE_PILL_CLICK_EFFECT)
+              .onClick(() => {
+                triggerNativeHaptic('light');
+                void this.openLink(RANKCHORD_ACCOUNT_ORIGIN);
+              })
+          }
+          Button(this.label('退出登录', 'Sign Out'), { buttonStyle: ButtonStyleMode.TEXTUAL })
+            .height(34).fontSize(this.appFontSize(13)).fontColor($r('app.color.native_chat_error'))
+            .clickEffect(NATIVE_PILL_CLICK_EFFECT)
+            .enabled(!this.settingsVerifying && !this.backupBusy)
+            .onClick(() => {
+              triggerNativeHaptic('light');
+              void this.logoutRankChord();
+            })
+        }
+      } else {
+        Button(this.label('登录 / 注册', 'Sign In'), { type: ButtonType.Capsule })
+          .height(34).padding({ left: 14, right: 14 }).fontSize(this.appFontSize(13)).fontWeight(FontWeight.Medium)
+          .backgroundColor($r('app.color.native_chat_blue')).fontColor(Color.White)
+          .clickEffect(NATIVE_PILL_CLICK_EFFECT)
+          .enabled(!this.settingsVerifying && !this.backupBusy)
+          .onClick(() => {
+            triggerNativeHaptic('light');
+            this.rcLoginVisible = true;
+          })
+      }
+    }
+    .width('100%').padding(14).borderRadius(16).alignItems(VerticalAlign.Center)
+    .backgroundColor($r('app.color.native_chat_surface'))
+  }
+
+  @Builder
   private accountSettings() {
+    this.rankChordAccountCard()
     if (!this.account && !this.compact()) {
       Row({ space: 12 }) {
         Column({ space: 4 }) {
@@ -6245,8 +6588,8 @@ struct NativeChat {
           if (this.account) {
             Text(this.accountToken() ? this.label(`当前生效：${this.account.label}`, `Active: ${this.account.label}`) :
               (this.isUsingRankAIFree() ?
-                this.label('已登录（当前使用 RankAI 免费额度）',
-                  'Signed in (using RankAI Free Quota)') :
+                this.label('已登录（当前使用 RankChord 账号）',
+                  'Signed in (using RankChord Account)') :
                 this.label('已登录（当前使用自定义 API Key）',
                   'Signed in (using custom API Key)')))
               .fontSize(this.appFontSize(12)).fontColor($r('app.color.native_chat_secondary'))
@@ -6280,46 +6623,6 @@ struct NativeChat {
       }
       .width('100%').padding(14).borderRadius(16).backgroundColor($r('app.color.native_chat_surface'))
     }
-    Row({ space: 12 }) {
-      Column({ space: 4 }) {
-        Row({ space: 6 }) {
-          Text(this.label('RankAI 免费额度', 'RankAI Free Quota')).fontSize(this.appFontSize(14))
-            .fontWeight(FontWeight.Medium).fontColor($r('app.color.native_chat_primary'))
-          Text(this.label('限时', 'Limited'))
-            .fontSize(this.appFontSize(11)).fontWeight(FontWeight.Medium)
-            .fontColor('#D97706').backgroundColor('#24F59E0B')
-            .padding({ left: 6, right: 6, top: 2, bottom: 2 }).borderRadius(100)
-        }
-        .alignItems(VerticalAlign.Center)
-        Text(this.isUsingRankAIFree() ?
-          this.label('当前生效 · 免费使用DeepSeek额度', 'Active · Use DeepSeek quota for free') :
-          this.label('免费使用DeepSeek额度', 'Use DeepSeek quota for free'))
-          .fontSize(this.appFontSize(12)).fontColor($r('app.color.native_chat_secondary'))
-      }
-      .layoutWeight(1).alignItems(HorizontalAlign.Start)
-      if (this.isUsingRankAIFree()) {
-        Button(this.label('取消使用', 'Disable'), { buttonStyle: ButtonStyleMode.TEXTUAL })
-          .height(34).fontSize(this.appFontSize(13)).fontColor($r('app.color.native_chat_primary'))
-          .clickEffect(NATIVE_PILL_CLICK_EFFECT)
-          .enabled(!this.settingsVerifying && !this.backupBusy)
-          .onClick(() => {
-            triggerNativeHaptic('light');
-            void this.disableRankAIFree();
-          })
-      } else {
-        Button(this.label('切换使用', 'Switch'), { type: ButtonType.Capsule })
-          .height(34).padding({ left: 14, right: 14 }).fontSize(this.appFontSize(13)).fontWeight(FontWeight.Medium)
-          .backgroundColor($r('app.color.native_chat_blue')).fontColor(Color.White)
-          .clickEffect(NATIVE_PILL_CLICK_EFFECT)
-          .enabled(!this.settingsVerifying && !this.backupBusy)
-          .onClick(() => {
-            triggerNativeHaptic('light');
-            void this.enableRankAIFree();
-          })
-      }
-    }
-    .width('100%').padding(14).borderRadius(16).alignItems(VerticalAlign.Center)
-    .backgroundColor($r('app.color.native_chat_surface'))
     Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.SpaceBetween, alignItems: ItemAlign.Center,
       space: { main: LengthMetrics.vp(10), cross: LengthMetrics.vp(8) } }) {
       Text(this.label('接口协议', 'API Protocol')).fontSize(this.appFontSize(14)).fontWeight(FontWeight.Medium)
@@ -6512,6 +6815,25 @@ struct NativeChat {
           Blank().height(this.settingsHeaderHeight())
           if (this.settingsSection === 'account') {
             this.accountSettings()
+          } else if (this.settingsSection === 'balance') {
+            NativeRankAIBalanceView({
+              locale: this.settings.locale,
+              compact: this.compact(),
+              fontScale: this.appFontScale(),
+              session: this.rcSession,
+              onSessionUpdated: (next: NativeRankChordSession): void => {
+                this.rcSession = next;
+              },
+              onRefreshBalance: (): void => {
+                void this.refreshBalance(true);
+              },
+              onOpenLink: (url: string): void => {
+                void this.openLink(url);
+              },
+              onToast: (message: string): void => {
+                this.toast(message);
+              },
+            })
           } else if (this.settingsSection === 'data') {
             NativeDataSettings({
               busy: this.backupBusy, sessionCount: this.history.sessions.length, locale: this.settings.locale,
@@ -6869,7 +7191,9 @@ struct NativeChat {
 
   private sidebarProfileName(): string {
     if (this.accountToken()) return this.account?.label || this.label('DeepSeek API 账号', 'DeepSeek API Account');
-    if (this.isUsingRankAIFree()) return this.label('RankAI 免费额度', 'RankAI Free Quota');
+    if (this.isUsingRankAIFree()) {
+      return rankChordDisplayName(this.rcSession?.user) || this.label('RankChord 账号', 'RankChord Account');
+    }
     return this.settings.model.trim() || 'Nuwa';
   }
 
@@ -7043,7 +7367,9 @@ struct NativeChat {
         } else {
           Row({ space: 8 }) {
             Row({ space: 10 }) {
-              Image($r('app.media.native_welcome_logo')).width(32).height(32).borderRadius(16)
+              Image(this.isUsingRankAIFree() ? this.rankChordAvatarSource() : $r('app.media.native_welcome_logo'))
+                .alt($r('app.media.native_welcome_logo'))
+                .width(32).height(32).borderRadius(16).objectFit(ImageFit.Cover)
                 .draggable(false).accessibilityLevel('no')
               Text(this.sidebarProfileName()).fontSize(this.appFontSize(14)).fontWeight(FontWeight.Medium)
                 .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).fontColor($r('app.color.native_chat_primary'))
@@ -7051,9 +7377,9 @@ struct NativeChat {
             }
             .flexShrink(1).alignItems(VerticalAlign.Center)
 
-            if (this.balance) {
+            if (this.visibleBalanceFormatted().length > 0) {
               Button({ type: ButtonType.Capsule }) {
-                Text(this.balance.formatted).fontSize(this.appFontSize(12)).fontWeight(FontWeight.Medium)
+                Text(this.visibleBalanceFormatted()).fontSize(this.appFontSize(12)).fontWeight(FontWeight.Medium)
                   .maxLines(1).lineHeight(this.appFontSize(18))
                   .fontColor(this.lowBalance() ? $r('app.color.native_settings_balance_low') :
                     $r('app.color.native_settings_balance'))
@@ -7062,10 +7388,14 @@ struct NativeChat {
               .backgroundColor(this.lowBalance() ? $r('app.color.native_settings_balance_low_bg') :
                 $r('app.color.native_settings_balance_bg'))
               .clickEffect(NATIVE_PILL_CLICK_EFFECT)
-              .accessibilityText(this.label(`账户余额：${this.balance.formatted}（点击充值）`,
-                `Account balance: ${this.balance.formatted} (tap to top up)`))
+              .accessibilityText(this.label(`账户余额：${this.visibleBalanceFormatted()}（点击充值）`,
+                `Account balance: ${this.visibleBalanceFormatted()} (tap to top up)`))
               .onClick(() => {
                 triggerNativeHaptic('light');
+                if (this.isUsingRankAIFree()) {
+                  this.openSettings('balance');
+                  return;
+                }
                 void this.openLink('https://platform.deepseek.com/top_up');
               })
             }
@@ -7435,9 +7765,13 @@ struct NativeChat {
               fontScale: this.fontPreferenceScale(),
               initialUrl: this.settings.baseUrl, initialModel: this.settings.model, initialProtocol: this.settings.protocol,
               onAccount: () => { void this.startAuthorization(); },
+              onRankChordAuthenticated: (session: NativeRankChordSession, isNewUser: boolean): Promise<void> =>
+                this.completeRankChordLogin(session, isNewUser),
               onConnect: (credential: NativeApiCredential): Promise<void> => this.connectKey(credential),
               onHelp: () => { void this.openLink(DEEPSEEK_DOCS_URL); },
               onPlatformKeys: () => { void this.openLink('https://platform.deepseek.com/api_keys'); },
+              onOpenLink: (target: string): void => { void this.openLink(target); },
+              onToast: (message: string): void => { this.toast(message); },
             })
           } else {
             this.chatPage()
@@ -7550,6 +7884,35 @@ struct NativeChat {
           Column().width('100%').height('100%').backgroundColor('#66000000')
             .onClick(() => { this.closeShareImport(); })
           this.shareImportDialog()
+        }
+        .width('100%').height('100%')
+      }
+      if (this.rcLoginVisible) {
+        Stack({ alignContent: Alignment.Center }) {
+          Column().width('100%').height('100%').backgroundColor('#66000000')
+            .onClick(() => { this.rcLoginVisible = false; })
+          Column({ space: 14 }) {
+            Row() {
+              Text(this.label('登录或注册 RankChord 账号', 'Sign in to RankChord Account'))
+                .fontSize(this.appFontSize(16)).fontWeight(FontWeight.Medium)
+                .fontColor($r('app.color.native_chat_primary')).layoutWeight(1)
+              Button(this.label('关闭', 'Close'), { buttonStyle: ButtonStyleMode.TEXTUAL })
+                .fontSize(this.appFontSize(14)).fontColor($r('app.color.native_chat_secondary'))
+                .onClick(() => { this.rcLoginVisible = false; })
+            }
+            .width('100%')
+            NativeRankChordLoginForm({
+              locale: this.settings.locale,
+              compact: this.compact(),
+              fontScale: this.fontPreferenceScale(),
+              onAuthenticated: (session: NativeRankChordSession, isNewUser: boolean): Promise<void> =>
+                this.completeRankChordLogin(session, isNewUser),
+              onOpenLink: (target: string): void => { void this.openLink(target); },
+              onToast: (message: string): void => { this.toast(message); },
+            })
+          }
+          .width('90%').constraintSize({ maxWidth: 400 }).padding(18).borderRadius(20)
+          .backgroundColor($r('app.color.native_chat_bg'))
         }
         .width('100%').height('100%')
       }

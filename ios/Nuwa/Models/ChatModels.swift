@@ -55,11 +55,67 @@ enum ThemePreference: String, Codable, CaseIterable, Identifiable {
     }
 }
 
+struct GrantedCreditLot: Codable, Equatable, Identifiable {
+    let id: String
+    let remainingBalance: String
+    let expiresAt: String?
+    let channelScope: String
+}
+
 struct AccountBalance: Codable, Equatable {
     let currency: String
     let totalBalance: String
     let formatted: String
     let isAvailable: Bool
+    var grantedBalance: String? = nil
+    var toppedUpBalance: String? = nil
+    var grantedLots: [GrantedCreditLot]? = nil
+    var dailyQuotaMode: String? = nil
+    var unlimited: Bool? = nil
+}
+
+struct RankChordAccountUser: Codable, Equatable {
+    let id: String
+    var username: String
+    var canChangeUsername: Bool?
+    var nickname: String
+    var avatarUrl: String?
+    var primaryEmail: String
+    var gender: String?
+    var genderCustom: String?
+    var birthday: String?
+    var hasPassword: Bool?
+    var mfaEnabled: Bool?
+    var mfaEmailEnabled: Bool?
+    var totpEnabled: Bool?
+    var status: String?
+    var createdAt: String?
+
+    var displayName: String {
+        let trimmedNick = nickname.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedNick.isEmpty { return trimmedNick }
+        let trimmedUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedUser.isEmpty { return trimmedUser }
+        return primaryEmail.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case username
+        case canChangeUsername = "can_change_username"
+        case nickname
+        case avatarUrl = "avatar_url"
+        case primaryEmail = "primary_email"
+        case gender
+        case genderCustom = "gender_custom"
+        case birthday
+        case hasPassword = "has_password"
+        case mfaEnabled = "mfa_enabled"
+        case mfaEmailEnabled = "mfa_email_enabled"
+        case totpEnabled = "totp_enabled"
+        case status
+        case createdAt = "created_at"
+    }
 }
 
 struct ProviderPreset: Identifiable, Hashable {

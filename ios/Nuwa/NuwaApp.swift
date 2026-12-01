@@ -40,6 +40,9 @@ struct NuwaApp: App {
                 updateMonitor.start()
                 ShareSuggestionDonor.donateDefaultSuggestionsIfNeeded()
                 chatStore.consumePendingAppGroupShares(settings: settings)
+                await RankChordAccountService.syncOnActive(settings: settings) { toast in
+                    chatStore.showToast(toast)
+                }
             }
             .onOpenURL { url in
                 chatStore.handleIncomingURL(url, settings: settings)
@@ -55,6 +58,11 @@ struct NuwaApp: App {
                     updateMonitor.handleForegroundActive()
                     ShareSuggestionDonor.donateDefaultSuggestionsIfNeeded()
                     chatStore.consumePendingAppGroupShares(settings: settings)
+                    Task {
+                        await RankChordAccountService.syncOnActive(settings: settings) { toast in
+                            chatStore.showToast(toast)
+                        }
+                    }
                 } else if phase == .background {
                     chatStore.handleBackground()
                     updateMonitor.handleBackground()

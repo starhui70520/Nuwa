@@ -59,9 +59,10 @@ private struct SettingsSelectTrigger<Label: View>: View {
     }
 }
 
-private enum SettingsSubpage {
+enum SettingsSubpage {
     case root
     case account
+    case balance
     case data
     case location
     case changelog
@@ -86,7 +87,13 @@ struct SettingsView: View {
     @Environment(\.openURL) private var openURL
     @Environment(\.colorScheme) private var colorScheme
 
-    @State private var page: SettingsSubpage = .root
+    @State private var page: SettingsSubpage
+
+    init(settings: SettingsStore, chatStore: ChatStore, initialPage: SettingsSubpage = .root) {
+        self.settings = settings
+        self.chatStore = chatStore
+        _page = State(initialValue: initialPage)
+    }
     @State private var showApiKey = false
     @State private var apiProtocolDraft: ApiProtocol = .anthropic
     @State private var apiBaseUrlDraft = ""
@@ -96,6 +103,8 @@ struct SettingsView: View {
     @State private var keyVerifyError: String?
 
     @State private var showDeepSeekAuth = false
+    @State private var showRankChordAuth = false
+    @State private var showRankChordProfile = false
     @State private var migrationOptions: MigrationLaunchOptions?
     @State private var showMigrationChooser = false
     @State private var showShareLinkAlert = false
@@ -145,6 +154,7 @@ struct SettingsView: View {
         switch page {
         case .root: return L10n.t("settings", locale: loc)
         case .account: return L10n.t("accountManage", locale: loc)
+        case .balance: return L10n.t("balanceManage", locale: loc)
         case .data: return L10n.t("dataManage", locale: loc)
         case .location: return L10n.t("location", locale: loc)
         case .changelog: return L10n.t("releaseNotes", locale: loc)
@@ -202,6 +212,7 @@ struct SettingsView: View {
                                 switch page {
                                 case .root: rootPage
                                 case .account: accountPage
+                                case .balance: RankAIBalanceView(settings: settings, chatStore: chatStore, cardBg: cardBg)
                                 case .data: dataPage
                                 case .location: locationPage
                                 case .changelog: changelogPage
@@ -251,6 +262,14 @@ struct SettingsView: View {
                 }
             }
             .ignoresSafeArea()
+        }
+        .sheet(isPresented: $showRankChordAuth) {
+            RankChordLoginSheetView(settings: settings, chatStore: chatStore)
+                .environment(\.nuwaFontScale, fontScale)
+        }
+        .sheet(isPresented: $showRankChordProfile) {
+            RankChordProfileSheetView(settings: settings, chatStore: chatStore)
+                .environment(\.nuwaFontScale, fontScale)
         }
         .sheet(item: $migrationOptions) { opts in
             DeepSeekMigrationSheet(clearSession: opts.clearSession, forceReExport: opts.forceReExport) { filePath, _ in
@@ -348,7 +367,7 @@ struct SettingsView: View {
                 dismiss()
             }
         } message: {
-            Text("将清除本地保存的 DeepSeek 账号与 API Key 凭据，历史对话仍保留在设备上。")
+            Text("将清除本地保存的 RankChord 账号、DeepSeek 账号与 API Key 凭据，历史对话仍保留在设备上。")
         }
         .alert("版本检查", isPresented: $updateAlertPresented) {
             if let url = updateResult?.storeUrl, updateResult?.hasUpdate == true {
@@ -388,13 +407,17 @@ struct SettingsView: View {
             navRow(
                 icon: "creditcard",
                 label: L10n.t("apiBalance", locale: loc),
-                value: settings.isUsingRankAIFree
+                value: (settings.isUsingRankAIFree && !settings.shouldShowRankAIGiftUi)
                     ? L10n.t("apiBalanceFree", locale: loc)
-                    : (settings.deepSeekBalanceText ?? L10n.t("topUp", locale: loc)),
-                valueAccent: settings.isUsingRankAIFree || settings.deepSeekBalanceText != nil,
-                valueDanger: !settings.isUsingRankAIFree && settings.isBalanceLow
+                    : (settings.visibleBalanceText ?? L10n.t("topUp", locale: loc)),
+                valueAccent: (settings.isUsingRankAIFree && !settings.shouldShowRankAIGiftUi) || settings.visibleBalanceText != nil,
+                valueDanger: (!settings.isUsingRankAIFree || settings.shouldShowRankAIGiftUi) && settings.isBalanceLow
             ) {
-                openURL(topUpURL)
+                if settings.isUsingRankAIFree {
+                    withAnimation(.easeInOut(duration: 0.2)) { page = .balance }
+                } else {
+                    openURL(topUpURL)
+                }
             }
             rowDivider
             navRow(
@@ -626,6 +649,10 @@ struct SettingsView: View {
         let loc = settings.locale
         groupCard {
             VStack(alignment: .leading, spacing: 0) {
+                rankChordAccountSection(locale: loc)
+
+                rowDivider
+
                 VStack(alignment: .leading, spacing: 10) {
                     HStack {
                         VStack(alignment: .leading, spacing: 4) {
@@ -636,7 +663,7 @@ struct SettingsView: View {
                                 Text(settings.isUsingDeepSeekAccount
                                      ? "当前生效：\(settings.dshAccountLabel.isEmpty ? "DeepSeek API 账号" : settings.dshAccountLabel)"
                                      : (settings.isUsingRankAIFree
-                                        ? "已登录（当前使用 RankAI 免费额度）"
+                                        ? "已登录（当前使用 RankChord 账号）"
                                         : "已登录（当前使用自定义 API Key）"))
                                     .font(NuwaFont.badge(fontScale))
                                     .foregroundStyle(Color.nuwaLabelTertiary)
@@ -681,58 +708,6 @@ struct SettingsView: View {
                                 .buttonStyle(NuwaTactileButtonStyle())
                             }
                         }
-                    }
-                }
-                .padding(16)
-
-                rowDivider
-
-                HStack(spacing: 12) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack(spacing: 6) {
-                            Text(L10n.t("rankaiFreeLabel", locale: loc))
-                                .font(NuwaFont.controlMedium(fontScale))
-                                .foregroundStyle(Color.nuwaLabelPrimary)
-                            Text(L10n.t("rankaiFreeLimitedBadge", locale: loc))
-                                .font(NuwaFont.sized(11, weight: .semibold, scale: fontScale))
-                                .foregroundStyle(colorScheme == .dark
-                                    ? Color(red: 251 / 255, green: 191 / 255, blue: 36 / 255)
-                                    : Color(red: 217 / 255, green: 119 / 255, blue: 6 / 255))
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(
-                                    Color(red: 245 / 255, green: 158 / 255, blue: 11 / 255)
-                                        .opacity(colorScheme == .dark ? 0.22 : 0.14),
-                                    in: Capsule()
-                                )
-                        }
-                        Text(L10n.t(settings.isUsingRankAIFree ? "rankaiFreeActiveDesc" : "rankaiFreeDesc", locale: loc))
-                            .font(NuwaFont.badge(fontScale))
-                            .foregroundStyle(Color.nuwaLabelTertiary)
-                    }
-                    Spacer()
-                    if settings.isUsingRankAIFree {
-                        Button(L10n.t("rankaiFreeDisableButton", locale: loc)) {
-                            settings.disableRankAIFree()
-                            chatStore.showToast(L10n.t("rankaiFreeDisabledToast", locale: loc))
-                        }
-                        .font(NuwaFont.captionMedium(fontScale))
-                        .foregroundStyle(Color.nuwaLabelPrimary)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 7)
-                        .nuwaPillSurface()
-                        .buttonStyle(NuwaTactileButtonStyle())
-                    } else {
-                        Button(L10n.t("rankaiFreeEnableButton", locale: loc)) {
-                            settings.enableRankAIFree()
-                            chatStore.showToast(L10n.t("rankaiFreeEnabledToast", locale: loc))
-                        }
-                        .font(NuwaFont.sized(13, weight: .semibold, scale: fontScale))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                        .background(Color.nuwaBrand, in: Capsule())
-                        .buttonStyle(NuwaTactileButtonStyle())
                     }
                 }
                 .padding(16)
@@ -903,6 +878,155 @@ struct SettingsView: View {
             .foregroundStyle(Color.nuwaLabelTertiary)
             .padding(.horizontal, 12)
             .padding(.top, 8)
+    }
+
+    @ViewBuilder
+    private func rankChordAccountSection(locale loc: AppLocale) -> some View {
+        let signedIn = settings.isRankChordSignedIn
+        let isActive = settings.isUsingRankAIFree
+        let showGiftUi = settings.shouldShowRankAIGiftUi
+        let displayName = settings.rcUser?.displayName ?? L10n.t("rcAccountLabel", locale: loc)
+        let soonestLot = (showGiftUi && isActive)
+            ? settings.accountBalance?.grantedLots?.first(where: { $0.expiresAt != nil && (Double($0.remainingBalance) ?? 0) > 0 })
+            : nil
+
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    if signedIn {
+                        RankChordAvatarImage(urlString: settings.rcUser?.avatarUrl, size: 22)
+                    }
+                    Text(signedIn ? displayName : L10n.t("rcAccountLabel", locale: loc))
+                        .font(NuwaFont.controlMedium(fontScale))
+                        .foregroundStyle(Color.nuwaLabelPrimary)
+                        .lineLimit(1)
+                    if !showGiftUi {
+                        Text(L10n.t("rankaiFreeLimitedBadge", locale: loc))
+                            .font(NuwaFont.sized(11, weight: .semibold, scale: fontScale))
+                            .foregroundStyle(colorScheme == .dark
+                                ? Color(red: 251 / 255, green: 191 / 255, blue: 36 / 255)
+                                : Color(red: 217 / 255, green: 119 / 255, blue: 6 / 255))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(
+                                Color(red: 245 / 255, green: 158 / 255, blue: 11 / 255)
+                                    .opacity(colorScheme == .dark ? 0.22 : 0.14),
+                                in: Capsule()
+                            )
+                    }
+                }
+
+                if signedIn {
+                    let emailText = settings.rcUser?.primaryEmail.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    let activeTarget = emailText.isEmpty ? displayName : emailText
+                    let subLabel = isActive
+                        ? L10n.t("rcAccountActive", locale: loc).replacingOccurrences(of: "{name}", with: activeTarget)
+                        : L10n.t("rcAccountInactive", locale: loc)
+                    Text(subLabel)
+                        .font(NuwaFont.badge(fontScale))
+                        .foregroundStyle(Color.nuwaLabelTertiary)
+                        .lineLimit(1)
+
+                    if showGiftUi, isActive,
+                       let granted = settings.accountBalance?.grantedBalance,
+                       let toppedUp = settings.accountBalance?.toppedUpBalance {
+                        Text(L10n.t("rankaiBalanceBreakdown", locale: loc)
+                            .replacingOccurrences(of: "{granted}", with: granted)
+                            .replacingOccurrences(of: "{toppedUp}", with: toppedUp))
+                            .font(NuwaFont.badge(fontScale))
+                            .foregroundStyle(Color.nuwaLabelTertiary)
+                    }
+
+                    if let lot = soonestLot, let expLabel = formatLotExpiry(lot.expiresAt, locale: loc) {
+                        Text(L10n.t("rankaiBalanceExpiringSoon", locale: loc)
+                            .replacingOccurrences(of: "{amount}", with: lot.remainingBalance)
+                            .replacingOccurrences(of: "{time}", with: expLabel))
+                            .font(NuwaFont.badge(fontScale))
+                            .foregroundStyle(colorScheme == .dark
+                                ? Color(red: 251 / 255, green: 191 / 255, blue: 36 / 255)
+                                : Color(red: 217 / 255, green: 119 / 255, blue: 6 / 255))
+                    }
+                } else {
+                    Text(L10n.t("rcAccountSignedOutDesc", locale: loc))
+                        .font(NuwaFont.badge(fontScale))
+                        .foregroundStyle(Color.nuwaLabelTertiary)
+                }
+            }
+
+            Spacer(minLength: 8)
+
+            if signedIn {
+                HStack(spacing: 8) {
+                    if !isActive {
+                        Button(L10n.t("rankaiFreeEnableButton", locale: loc)) {
+                            if settings.enableRankAIFree() {
+                                chatStore.showToast(L10n.t("rankaiFreeEnabledToast", locale: loc))
+                            }
+                        }
+                        .font(NuwaFont.captionMedium(fontScale))
+                        .foregroundStyle(Color.nuwaBrandText)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .nuwaPillSurface(selected: true)
+                        .buttonStyle(NuwaTactileButtonStyle())
+                    } else {
+                        Button(L10n.t("rcAccountEditProfileButton", locale: loc)) {
+                            showRankChordProfile = true
+                        }
+                        .font(NuwaFont.captionMedium(fontScale))
+                        .foregroundStyle(Color.nuwaLabelPrimary)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .nuwaPillSurface()
+                        .buttonStyle(NuwaTactileButtonStyle())
+                    }
+
+                    Button(loc == .enUS ? "Out" : "退出") {
+                        Task { await RankChordAccountService.logout(settings: settings) }
+                        chatStore.showToast(L10n.t("rcAccountLogoutSuccess", locale: loc))
+                    }
+                    .font(NuwaFont.captionMedium(fontScale))
+                    .foregroundStyle(.red)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .nuwaPillSurface(destructive: true)
+                    .buttonStyle(NuwaTactileButtonStyle())
+                }
+            } else {
+                Button(L10n.t("rcAccountSignInButton", locale: loc)) {
+                    showRankChordAuth = true
+                }
+                .font(NuwaFont.sized(13, weight: .semibold, scale: fontScale))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(Color.nuwaBrand, in: Capsule())
+                .buttonStyle(NuwaTactileButtonStyle())
+            }
+        }
+        .padding(16)
+    }
+
+    private func formatLotExpiry(_ iso: String?, locale: AppLocale) -> String? {
+        guard let iso, !iso.isEmpty else { return nil }
+        let parser = ISO8601DateFormatter()
+        parser.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        var date = parser.date(from: iso)
+        if date == nil {
+            parser.formatOptions = [.withInternetDateTime]
+            date = parser.date(from: iso)
+        }
+        guard let expDate = date else { return nil }
+        let todayCst = RankChordAccountService.beijingDateString()
+        let lotCst = RankChordAccountService.beijingDateString(for: expDate)
+        if lotCst == todayCst {
+            return locale == .enUS ? "today 24:00 CST" : "今日 24:00"
+        }
+        let df = DateFormatter()
+        df.calendar = Calendar(identifier: .gregorian)
+        df.timeZone = TimeZone(secondsFromGMT: 8 * 3600)
+        df.dateFormat = "MM-dd HH:mm"
+        return df.string(from: expDate)
     }
 
     // MARK: - Subpage: 数据管理

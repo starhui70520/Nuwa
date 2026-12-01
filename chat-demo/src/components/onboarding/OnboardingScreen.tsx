@@ -8,18 +8,22 @@ import {
 } from '../../services/api/dshAuth.js'
 import { isLegacyWebView } from '../../services/nativeBridge.js'
 import {
+  dismissLegacyRankAIFreeNotice,
   setApiBaseUrl,
   setApiModel,
   setApiProtocol,
   useSettings,
   type ApiProtocol,
 } from '../../services/settings.js'
+import { Button } from '../base/Button.js'
+import { Modal } from '../base/Modal.js'
 import { Select } from '../base/Select.js'
 import { showToast } from '../base/toastState.js'
+import { RankChordAuthForm } from '../settings/RankChordAuthForm.js'
 import { useApiKeyForm } from '../settings/useApiKeyForm.js'
 import styles from './OnboardingScreen.module.css'
 
-type OnboardingView = 'home' | 'deepseek-key' | 'third-party'
+type OnboardingView = 'home' | 'rankchord-account' | 'deepseek-key' | 'third-party'
 
 const DOCS_URL = 'https://api-docs.deepseek.com/zh-cn/'
 const PLATFORM_KEYS_URL = 'https://platform.deepseek.com/api_keys'
@@ -31,6 +35,7 @@ export const OnboardingScreen = () => {
   const apiProtocol = useSettings((state) => state.apiProtocol)
   const apiBaseUrl = useSettings((state) => state.apiBaseUrl)
   const apiModel = useSettings((state) => state.apiModel)
+  const legacyFreeNotice = useSettings((state) => state.legacyRankAIFreeNotice)
   const form = useApiKeyForm()
   const legacyWebView = isLegacyWebView()
 
@@ -93,10 +98,17 @@ export const OnboardingScreen = () => {
       <div className={styles.bottom}>
         {view === 'home' ? (
           <>
+            <button
+              type="button"
+              className={clsx(styles.pillButton, styles.pillPrimary)}
+              onClick={() => setView('rankchord-account')}
+            >
+              {t('onboardingLoginRankChordAccount')}
+            </button>
             {!legacyWebView ? (
               <button
                 type="button"
-                className={clsx(styles.pillButton, styles.pillPrimary)}
+                className={styles.pillButton}
                 disabled={authorizing}
                 onClick={() => void onDeepSeekAccountClick()}
               >
@@ -105,7 +117,7 @@ export const OnboardingScreen = () => {
             ) : null}
             <button
               type="button"
-              className={clsx(styles.pillButton, legacyWebView && styles.pillPrimary)}
+              className={styles.pillButton}
               onClick={enterDeepSeekKeyView}
             >
               {t('onboardingUseDeepSeekKey')}
@@ -118,6 +130,8 @@ export const OnboardingScreen = () => {
               {t('onboardingUseThirdParty')}
             </button>
           </>
+        ) : view === 'rankchord-account' ? (
+          <RankChordAuthForm activate />
         ) : (
           <div className={styles.formGroup}>
             {view === 'third-party' ? (
@@ -207,6 +221,30 @@ export const OnboardingScreen = () => {
         )}
         <div className={styles.footerNote}>{t('onboardingFooterNote')}</div>
       </div>
+      {legacyFreeNotice ? (
+        <Modal
+          title={t('legacyFreeUpgradeTitle')}
+          onClose={dismissLegacyRankAIFreeNotice}
+          footer={
+            <>
+              <Button variant="outlined" onClick={dismissLegacyRankAIFreeNotice}>
+                {t('legacyFreeUpgradeLater')}
+              </Button>
+              <Button
+                variant="primary"
+                onClick={() => {
+                  dismissLegacyRankAIFreeNotice()
+                  setView('rankchord-account')
+                }}
+              >
+                {t('legacyFreeUpgradeLogin')}
+              </Button>
+            </>
+          }
+        >
+          {t('legacyFreeUpgradeDesc')}
+        </Modal>
+      ) : null}
     </div>
   )
 }

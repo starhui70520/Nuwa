@@ -658,8 +658,27 @@ enum AIClient {
 
         let authHeaders = ["Authorization": "Bearer \(secret)"]
 
+        if isRankAIHost(baseUrl) {
+            if let v1URL = URL(string: "\(origin)/v1/user/balance"),
+               let payload = await fetchJSON(url: v1URL, headers: authHeaders),
+               let bal = parseDeepSeekBalance(payload, locale: locale) {
+                return bal
+            }
+            if let dsURL = URL(string: "\(origin)/user/balance"),
+               let payload = await fetchJSON(url: dsURL, headers: authHeaders),
+               let bal = parseDeepSeekBalance(payload, locale: locale) {
+                return bal
+            }
+            return nil
+        }
+
         if let dsURL = URL(string: "\(origin)/user/balance"),
            let payload = await fetchJSON(url: dsURL, headers: authHeaders),
+           let bal = parseDeepSeekBalance(payload, locale: locale) {
+            return bal
+        }
+        if let v1URL = URL(string: "\(origin)/v1/user/balance"),
+           let payload = await fetchJSON(url: v1URL, headers: authHeaders),
            let bal = parseDeepSeekBalance(payload, locale: locale) {
             return bal
         }
@@ -721,20 +740,50 @@ enum AIClient {
         return try? JSONSerialization.jsonObject(with: data)
     }
 
+    private static func parseNumericField(_ raw: Any?) -> Double? {
+        if let s = raw as? String {
+            let v = Double(s.trimmingCharacters(in: .whitespacesAndNewlines))
+            return (v?.isFinite == true) ? v : nil
+        }
+        if let d = raw as? Double, d.isFinite { return d }
+        if let n = raw as? NSNumber {
+            let d = n.doubleValue
+            return d.isFinite ? d : nil
+        }
+        return nil
+    }
+
+    private static func formatBalanceNumeric(_ numeric: Double) -> String {
+        if numeric != 0 && abs(numeric) < 0.01 {
+            var s = String(format: "%.4f", numeric)
+            while s.hasSuffix("0") { s.removeLast() }
+            if s.hasSuffix(".") { s.removeLast() }
+            return s
+        }
+        return String(format: "%.2f", numeric)
+    }
+
     private static func parseDeepSeekBalance(_ payload: Any, locale: AppLocale) -> AccountBalance? {
         guard let dict = payload as? [String: Any],
               let infos = dict["balance_infos"] as? [[String: Any]]
         else { return nil }
 
-        struct Candidate { let currency: String; let numeric: Double }
+        struct Candidate {
+            let currency: String
+            let numeric: Double
+            let granted: Double?
+            let toppedUp: Double?
+        }
         let candidates: [Candidate] = infos.compactMap { item in
-            guard let currency = item["currency"] as? String else { return nil }
-            let num: Double?
-            if let s = item["total_balance"] as? String { num = Double(s.trimmingCharacters(in: .whitespaces)) }
-            else if let d = item["total_balance"] as? Double { num = d }
-            else { num = nil }
-            guard let value = num, value.isFinite else { return nil }
-            return Candidate(currency: currency, numeric: value)
+            guard let currency = item["currency"] as? String,
+                  let value = parseNumericField(item["total_balance"])
+            else { return nil }
+            return Candidate(
+                currency: currency,
+                numeric: value,
+                granted: parseNumericField(item["granted_balance"]),
+                toppedUp: parseNumericField(item["topped_up_balance"])
+            )
         }
         guard !candidates.isEmpty else { return nil }
         let preferred = locale == .zhCN ? "CNY" : "USD"
@@ -744,16 +793,38 @@ enum AIClient {
             return nil
         }
         let isAvailable = (dict["is_available"] as? Bool) ?? (chosen.numeric > 0)
-        return buildBalance(currency: chosen.currency, numeric: chosen.numeric, isAvailable: isAvailable)
+
+        var parsedLots: [GrantedCreditLot] = []
+        if let rawLots = dict["granted_lots"] as? [[String: Any]] {
+            for (idx, rawLot) in rawLots.enumerated() {
+                // 兼容服务端实际字段 remaining_balance 与文档字段 remaining_credits
+                guard let rem = parseNumericField(rawLot["remaining_balance"] ?? rawLot["remaining_credits"]) else {
+                    continue
+                }
+                parsedLots.append(GrantedCreditLot(
+                    id: (rawLot["id"] as? String) ?? String(idx),
+                    remainingBalance: formatBalanceNumeric(rem),
+                    expiresAt: rawLot["expires_at"] as? String,
+                    channelScope: (rawLot["channel_scope"] as? String) ?? "global"
+                ))
+            }
+        }
+
+        let dailyQuotaMode = (dict["app_daily_quota_mode"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let unlimited = dict["unlimited"] as? Bool
+
+        var result = buildBalance(currency: chosen.currency, numeric: chosen.numeric, isAvailable: isAvailable)
+        result.grantedBalance = chosen.granted.map(formatBalanceNumeric)
+        result.toppedUpBalance = chosen.toppedUp.map(formatBalanceNumeric)
+        result.grantedLots = parsedLots.isEmpty ? nil : parsedLots
+        result.dailyQuotaMode = (dailyQuotaMode?.isEmpty == false) ? dailyQuotaMode : nil
+        result.unlimited = unlimited
+        return result
     }
 
     private static func buildBalance(currency: String, numeric: Double, isAvailable: Bool) -> AccountBalance {
-        let amount: String
-        if numeric != 0 && abs(numeric) < 0.01 {
-            amount = String(format: "%.4f", numeric)
-        } else {
-            amount = String(format: "%.2f", numeric)
-        }
+        let amount = formatBalanceNumeric(numeric)
         let upper = currency.uppercased()
         let formatted: String
         switch upper {

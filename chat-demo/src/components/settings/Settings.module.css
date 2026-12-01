@@ -745,3 +745,84 @@
 .aiDisclaimer {
   opacity: 0.85;
 }
+
+.rcIdentityRow {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.rcAvatar {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  object-fit: cover;
+  flex-shrink: 0;
+  background-color: var(--dsw-alias-bg-layer-3);
+}
+
+.rcAvatarLarge {
+  width: 64px;
+  height: 64px;
+  border-radius: 50%;
+  object-fit: cover;
+  flex-shrink: 0;
+  background-color: var(--dsw-alias-bg-layer-3);
+}
+
+.rcProfileModalBody {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.rcAvatarRow {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.rcProfileMeta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.rcProfileEmail {
+  font-size: 0.75rem;
+  color: var(--dsw-alias-label-tertiary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rcBalanceSub {
+  margin-top: 2px;
+  font-size: 0.75rem;
+  line-height: 17px;
+  color: var(--dsw-alias-label-tertiary);
+}
+
+.rcExpiringHint {
+  margin-top: 2px;
+  font-size: 0.75rem;
+  line-height: 17px;
+  color: #d97706;
+
+  [data-ds-dark-theme] & {
+    color: #fbbf24;
+  }
+}
+
+.rcWebLink {
+  font-size: 0.8125rem;
+  color: var(--dsw-alias-brand-text);
+  text-decoration: none;
+  align-self: flex-start;
+
+  &:hover {
+    text-decoration: underline;
+  }
+}

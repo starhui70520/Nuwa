@@ -10,9 +10,11 @@ import { groupSessions } from '../../services/chat/sessionGroups.js'
 import { newChat, removeSession, setSessionsPinned, useChatStore } from '../../services/chat/store.js'
 import type { SessionSummary } from '../../services/chat/types.js'
 import {
+  getRankChordDisplayName,
   isUsingDeepSeekAccount,
   isUsingRankAIFree,
   setSiderCollapsed,
+  shouldShowRankAIGiftUi,
   useSettings,
 } from '../../services/settings.js'
 import { Button } from '../base/Button.js'
@@ -43,6 +45,8 @@ export const Sider = ({ mobile = false }: { mobile?: boolean }) => {
   const activeId = useChatStore((state) => state.activeId)
   const isAccount = useSettings((state) => isUsingDeepSeekAccount(state))
   const isRankAIFree = useSettings((state) => isUsingRankAIFree(state))
+  const showRankAIGiftUi = useSettings((state) => shouldShowRankAIGiftUi(state))
+  const rcUser = useSettings((state) => state.rcUser)
   const dshAccountLabel = useSettings((state) => state.dshAccountLabel)
   const apiModel = useSettings((state) => state.apiModel)
   const balance = useBalance((state) => state.balance)
@@ -229,8 +233,17 @@ export const Sider = ({ mobile = false }: { mobile?: boolean }) => {
   const profileName = isAccount
     ? dshAccountLabel || t('dshAccountLabel')
     : isRankAIFree
-      ? t('rankaiFreeLabel')
+      ? getRankChordDisplayName(rcUser) || t('rcAccountLabel')
       : apiModel.trim() || t('appName')
+  const profileAvatarUrl = isRankAIFree && rcUser?.avatar_url ? rcUser.avatar_url : logoUrl
+  const visibleBalance = isRankAIFree && !showRankAIGiftUi ? null : balance
+  const onOpenBalance = () => {
+    if (isRankAIFree) {
+      openSettings('balance')
+      return
+    }
+    openExternalUrl('https://platform.deepseek.com/top_up')
+  }
 
   return (
     <div className={clsx(styles.sider, mobile && styles.mobile)}>
@@ -389,32 +402,32 @@ export const Sider = ({ mobile = false }: { mobile?: boolean }) => {
           </div>
         ) : (
           <button type="button" className={styles.settings} onClick={() => openSettings('general')}>
-            <img src={logoUrl} alt="" className={styles.profileAvatar} />
+            <img src={profileAvatarUrl} alt="" className={styles.profileAvatar} />
             <span className={styles.profileMain}>
               <span className={styles.settingsLabel}>{profileName}</span>
-              {balance ? (
+              {visibleBalance ? (
                 <span
                   role="button"
                   tabIndex={0}
                   className={clsx(
                     styles.profileBalance,
-                    (!balance.isAvailable || Number(balance.totalBalance) <= 0) &&
+                    (!visibleBalance.isAvailable || Number(visibleBalance.totalBalance) <= 0) &&
                       styles.profileBalanceLow
                   )}
-                  title={t('accountBalanceTooltip', { amount: balance.formatted })}
+                  title={t('accountBalanceTooltip', { amount: visibleBalance.formatted })}
                   onClick={(event) => {
                     event.stopPropagation()
-                    openExternalUrl('https://platform.deepseek.com/top_up')
+                    onOpenBalance()
                   }}
                   onKeyDown={(event) => {
                     if (event.key === 'Enter' || event.key === ' ') {
                       event.preventDefault()
                       event.stopPropagation()
-                      openExternalUrl('https://platform.deepseek.com/top_up')
+                      onOpenBalance()
                     }
                   }}
                 >
-                  {balance.formatted}
+                  {visibleBalance.formatted}
                 </span>
               ) : null}
             </span>

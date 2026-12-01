@@ -38,8 +38,17 @@ final class SettingsStore: ObservableObject {
     private enum Keys {
         static let apiKeyAccount = "nuwa_api_key"
         static let dshTokenAccount = "nuwa_dsh_token"
+        static let rcAccessTokenAccount = "nuwa_rc_access_token"
+        static let rcRefreshTokenAccount = "nuwa_rc_refresh_token"
+        static let rcRankaiApiKeyAccount = "nuwa_rc_rankai_api_key"
         static let authMode = "nuwa.authMode"
         static let dshAccountLabel = "nuwa.dshAccountLabel"
+        static let rcAccessExpiresAt = "nuwa.rcAccessExpiresAt"
+        static let rcSessionId = "nuwa.rcSessionId"
+        static let rcUser = "nuwa.rcUser"
+        static let rcRankaiKeyId = "nuwa.rcRankaiKeyId"
+        static let rcDailyQuotaMode = "nuwa.rcDailyQuotaMode"
+        static let rcDeviceId = "nuwa.rcDeviceId"
         static let apiProtocol = "nuwa.apiProtocol"
         static let apiBaseUrl = "nuwa.apiBaseUrl"
         static let apiModel = "nuwa.apiModel"
@@ -66,6 +75,8 @@ final class SettingsStore: ObservableObject {
     static let rankAIBaseUrl = "https://api.rankai.rankchord.com/v1"
     static let rankAIModel = "deepseek-v4.1-flash"
     static let rankAIKey = "chd_cm6J1GxDVbfPvFKycJGi74TtbJbsmrpXi_HSpF3p1lc"
+    static let rankChordAccountOrigin = "https://account.rankchord.com"
+    static let rankChordClientId = "nuwa-app"
 
     @Published var authMode: AuthMode {
         didSet { UserDefaults.standard.set(authMode.rawValue, forKey: Keys.authMode) }
@@ -78,6 +89,48 @@ final class SettingsStore: ObservableObject {
     @Published var dshAccountLabel: String {
         didSet { UserDefaults.standard.set(dshAccountLabel, forKey: Keys.dshAccountLabel) }
     }
+
+    @Published var rcAccessToken: String {
+        didSet { KeychainStore.save(rcAccessToken.trimmingCharacters(in: .whitespacesAndNewlines), account: Keys.rcAccessTokenAccount) }
+    }
+
+    @Published var rcRefreshToken: String {
+        didSet { KeychainStore.save(rcRefreshToken.trimmingCharacters(in: .whitespacesAndNewlines), account: Keys.rcRefreshTokenAccount) }
+    }
+
+    @Published var rcAccessExpiresAt: TimeInterval {
+        didSet { UserDefaults.standard.set(rcAccessExpiresAt, forKey: Keys.rcAccessExpiresAt) }
+    }
+
+    @Published var rcSessionId: String {
+        didSet { UserDefaults.standard.set(rcSessionId, forKey: Keys.rcSessionId) }
+    }
+
+    @Published var rcUser: RankChordAccountUser? {
+        didSet {
+            if let rcUser, let data = try? JSONEncoder().encode(rcUser) {
+                UserDefaults.standard.set(data, forKey: Keys.rcUser)
+            } else {
+                UserDefaults.standard.removeObject(forKey: Keys.rcUser)
+            }
+        }
+    }
+
+    @Published var rcRankaiApiKey: String {
+        didSet { KeychainStore.save(rcRankaiApiKey.trimmingCharacters(in: .whitespacesAndNewlines), account: Keys.rcRankaiApiKeyAccount) }
+    }
+
+    @Published var rcRankaiKeyId: String {
+        didSet { UserDefaults.standard.set(rcRankaiKeyId, forKey: Keys.rcRankaiKeyId) }
+    }
+
+    @Published var legacyRankAIFreeNotice: Bool = false
+
+    @Published var rcDailyQuotaMode: String {
+        didSet { UserDefaults.standard.set(rcDailyQuotaMode, forKey: Keys.rcDailyQuotaMode) }
+    }
+
+    let rcDeviceId: String
 
     @Published var apiKey: String {
         didSet { KeychainStore.save(apiKey.trimmingCharacters(in: .whitespacesAndNewlines), account: Keys.apiKeyAccount) }
@@ -167,24 +220,67 @@ final class SettingsStore: ObservableObject {
         let defaults = UserDefaults.standard
         let loadedToken = KeychainStore.load(account: Keys.dshTokenAccount) ?? ""
         let loadedKey = KeychainStore.load(account: Keys.apiKeyAccount) ?? ""
+        let loadedRcAccess = KeychainStore.load(account: Keys.rcAccessTokenAccount) ?? ""
+        let loadedRcRefresh = KeychainStore.load(account: Keys.rcRefreshTokenAccount) ?? ""
+        let loadedRcRankaiKey = KeychainStore.load(account: Keys.rcRankaiApiKeyAccount) ?? ""
+        let loadedRcUser: RankChordAccountUser?
+        if let userData = defaults.data(forKey: Keys.rcUser),
+           let decoded = try? JSONDecoder().decode(RankChordAccountUser.self, from: userData),
+           !decoded.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            loadedRcUser = decoded
+        } else {
+            loadedRcUser = nil
+        }
+
         dshToken = loadedToken
         apiKey = loadedKey
         dshAccountLabel = defaults.string(forKey: Keys.dshAccountLabel) ?? ""
+        rcAccessToken = loadedRcAccess
+        rcRefreshToken = loadedRcRefresh
+        rcAccessExpiresAt = defaults.double(forKey: Keys.rcAccessExpiresAt)
+        rcSessionId = defaults.string(forKey: Keys.rcSessionId) ?? ""
+        rcUser = loadedRcUser
+        rcRankaiApiKey = loadedRcRankaiKey
+        rcRankaiKeyId = defaults.string(forKey: Keys.rcRankaiKeyId) ?? ""
+        let storedQuotaMode = (defaults.string(forKey: Keys.rcDailyQuotaMode) ?? "unlimited")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        rcDailyQuotaMode = storedQuotaMode.isEmpty ? "unlimited" : storedQuotaMode
+
+        if let existingDevId = defaults.string(forKey: Keys.rcDeviceId), !existingDevId.isEmpty {
+            rcDeviceId = existingDevId
+        } else {
+            let created = UUID().uuidString.lowercased()
+            defaults.set(created, forKey: Keys.rcDeviceId)
+            rcDeviceId = created
+        }
+
         let storedAuthMode = AuthMode(rawValue: defaults.string(forKey: Keys.authMode) ?? "")
         let hasToken = !loadedToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let hasKey = !loadedKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasRc = (!loadedRcRefresh.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !loadedRcAccess.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            && loadedRcUser != nil
+        legacyRankAIFreeNotice = (storedAuthMode == .rankaiFree && !hasRc)
         if let storedAuthMode {
-            if storedAuthMode == .rankaiFree {
+            if storedAuthMode == .rankaiFree && hasRc {
                 authMode = .rankaiFree
-            } else if storedAuthMode == .apiKey && !hasKey && hasToken {
+            } else if storedAuthMode == .deepseekAccount && hasToken {
                 authMode = .deepseekAccount
-            } else if storedAuthMode == .deepseekAccount && !hasToken && hasKey {
+            } else if storedAuthMode == .apiKey && hasKey {
                 authMode = .apiKey
+            } else if hasRc {
+                authMode = .rankaiFree
+            } else if hasToken {
+                authMode = .deepseekAccount
             } else {
-                authMode = storedAuthMode
+                authMode = .apiKey
             }
         } else {
-            authMode = hasToken ? .deepseekAccount : .apiKey
+            if hasRc {
+                authMode = .rankaiFree
+            } else {
+                authMode = hasToken ? .deepseekAccount : .apiKey
+            }
         }
         // Default to DeepSeek Anthropic protocol + deepseek-flash matching Android v0.1.31
         apiProtocol = ApiProtocol(rawValue: defaults.string(forKey: Keys.apiProtocol) ?? "") ?? .anthropic
@@ -223,9 +319,45 @@ final class SettingsStore: ObservableObject {
 
     var deepSeekBalanceText: String? { accountBalance?.formatted }
 
+    /// 侧边栏与设置入口可见的余额文案：限时免费期隐藏 RankAI 赠金数值
+    var visibleBalanceText: String? {
+        if isUsingRankAIFree && !shouldShowRankAIGiftUi {
+            return nil
+        }
+        return accountBalance?.formatted
+    }
+
     var isBalanceLow: Bool {
         guard let bal = accountBalance else { return false }
         return !bal.isAvailable || (Double(bal.totalBalance) ?? 0) <= 0
+    }
+
+    var isRankChordSignedIn: Bool {
+        let hasToken = !rcRefreshToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !rcAccessToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return hasToken && !(rcUser?.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+    }
+
+    var hasPersonalRankAIKey: Bool {
+        isRankChordSignedIn && !rcRankaiApiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    static func isDailyGrantMode(_ mode: String) -> Bool {
+        mode == "daily_grant" || mode == "daily_random"
+    }
+
+    /// 赠金/余额数字展示严格由服务端 app_daily_quota_mode 控制；限时免费期（unlimited）对外隐藏
+    var shouldShowRankAIGiftUi: Bool {
+        hasPersonalRankAIKey && (
+            rcDailyQuotaMode == "daily_grant"
+                || rcDailyQuotaMode == "strict_billing"
+                || rcDailyQuotaMode == "daily_random"
+        )
+    }
+
+    var activeRankAISecret: String {
+        let personal = rcRankaiApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        return personal.isEmpty ? Self.rankAIKey : personal
     }
 
     var isUsingDeepSeekAccount: Bool {
@@ -233,7 +365,7 @@ final class SettingsStore: ObservableObject {
     }
 
     var isUsingRankAIFree: Bool {
-        authMode == .rankaiFree
+        authMode == .rankaiFree && isRankChordSignedIn
     }
 
     var activeSecret: String {
@@ -241,7 +373,7 @@ final class SettingsStore: ObservableObject {
             return dshToken.trimmingCharacters(in: .whitespacesAndNewlines)
         }
         if isUsingRankAIFree {
-            return Self.rankAIKey
+            return activeRankAISecret
         }
         return apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
     }
@@ -296,13 +428,22 @@ final class SettingsStore: ObservableObject {
             return dshAccountLabel.isEmpty ? "DeepSeek API 账号" : dshAccountLabel
         }
         if isUsingRankAIFree {
-            return L10n.t("rankaiFreeLabel", locale: locale)
+            let name = rcUser?.displayName ?? ""
+            return name.isEmpty ? L10n.t("rcAccountLabel", locale: locale) : name
         }
         let trimmed = apiModel.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? "API Key" : trimmed
     }
 
+    func dismissLegacyRankAIFreeNotice() {
+        legacyRankAIFreeNotice = false
+        if !isRankChordSignedIn && authMode != .rankaiFree {
+            UserDefaults.standard.set(authMode.rawValue, forKey: Keys.authMode)
+        }
+    }
+
     func completeAuthentication() {
+        legacyRankAIFreeNotice = false
         if !migrationPromptHandled {
             showMigrationPrompt = true
         }
@@ -320,16 +461,99 @@ final class SettingsStore: ObservableObject {
         dshToken = ""
         dshAccountLabel = ""
         if authMode == .deepseekAccount {
-            authMode = .apiKey
+            let hasKey = !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            authMode = (!hasKey && isRankChordSignedIn) ? .rankaiFree : .apiKey
         }
         accountBalance = nil
         UserDefaults.standard.removeObject(forKey: Keys.cachedBalance)
     }
 
-    func enableRankAIFree() {
+    func applyRankChordAuth(
+        accessToken: String,
+        refreshToken: String,
+        expiresIn: Int,
+        sessionId: String?,
+        user: RankChordAccountUser,
+        activate: Bool = true
+    ) {
+        let sameUser = rcUser?.id == user.id
+        rcAccessToken = accessToken
+        rcRefreshToken = refreshToken
+        rcAccessExpiresAt = Date().timeIntervalSince1970 + Double(max(60, expiresIn))
+        if let sessionId, !sessionId.isEmpty {
+            rcSessionId = sessionId
+        }
+        rcUser = user
+        if !sameUser {
+            rcRankaiApiKey = ""
+            rcRankaiKeyId = ""
+            rcDailyQuotaMode = "unlimited"
+        }
+        if activate {
+            authMode = .rankaiFree
+            completeAuthentication()
+        }
+    }
+
+    func updateRankChordTokens(
+        accessToken: String,
+        refreshToken: String,
+        expiresIn: Int,
+        sessionId: String?,
+        user: RankChordAccountUser?
+    ) {
+        rcAccessToken = accessToken
+        rcRefreshToken = refreshToken
+        rcAccessExpiresAt = Date().timeIntervalSince1970 + Double(max(60, expiresIn))
+        if let sessionId, !sessionId.isEmpty {
+            rcSessionId = sessionId
+        }
+        if let user {
+            rcUser = user
+        }
+    }
+
+    func setRankChordRankAIKey(apiKey: String, keyId: String?, dailyQuotaMode: String?) {
+        rcRankaiApiKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        rcRankaiKeyId = keyId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if let mode = dailyQuotaMode?.trimmingCharacters(in: .whitespacesAndNewlines), !mode.isEmpty {
+            rcDailyQuotaMode = mode
+        }
+    }
+
+    func updateRankChordDailyQuotaMode(_ mode: String) {
+        let clean = mode.trimmingCharacters(in: .whitespacesAndNewlines)
+        let target = clean.isEmpty ? "unlimited" : clean
+        if rcDailyQuotaMode != target {
+            rcDailyQuotaMode = target
+        }
+    }
+
+    func clearRankChordAuthLocal() {
+        rcAccessToken = ""
+        rcRefreshToken = ""
+        rcAccessExpiresAt = 0
+        rcSessionId = ""
+        rcUser = nil
+        rcRankaiApiKey = ""
+        rcRankaiKeyId = ""
+        rcDailyQuotaMode = "unlimited"
+        if authMode == .rankaiFree {
+            let hasToken = !dshToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            authMode = hasToken ? .deepseekAccount : .apiKey
+        }
+        accountBalance = nil
+        UserDefaults.standard.removeObject(forKey: Keys.cachedBalance)
+    }
+
+    @discardableResult
+    func enableRankAIFree() -> Bool {
+        guard isRankChordSignedIn else { return false }
         authMode = .rankaiFree
         accountBalance = nil
         UserDefaults.standard.removeObject(forKey: Keys.cachedBalance)
+        Task { await refreshBalance(force: true) }
+        return true
     }
 
     func disableRankAIFree() {
@@ -339,6 +563,7 @@ final class SettingsStore: ObservableObject {
     }
 
     func signOutAll() {
+        Task { await RankChordAccountService.logout(settings: self) }
         dshToken = ""
         dshAccountLabel = ""
         apiKey = ""
@@ -359,7 +584,11 @@ final class SettingsStore: ObservableObject {
     }
 
     func refreshBalance(force: Bool = false) async {
-        guard hasActiveCredential, !isUsingRankAIFree else {
+        guard hasActiveCredential else {
+            accountBalance = nil
+            return
+        }
+        if isUsingRankAIFree && !hasPersonalRankAIKey {
             accountBalance = nil
             return
         }
@@ -375,6 +604,9 @@ final class SettingsStore: ObservableObject {
             baseUrl: effectiveBaseUrl,
             locale: locale
         )
+        if let mode = result?.dailyQuotaMode, !mode.isEmpty, isUsingRankAIFree {
+            updateRankChordDailyQuotaMode(mode)
+        }
         accountBalance = result
         if let result, let data = try? JSONEncoder().encode(result) {
             UserDefaults.standard.set(data, forKey: Keys.cachedBalance)

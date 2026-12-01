@@ -16,6 +16,14 @@ import {
   startDeepSeekAccountLogin,
 } from '../../services/api/dshAuth.js'
 import {
+  getBeijingDateYmd,
+  logoutRankChordAccount,
+  RankChordApiError,
+  updateRankChordProfile,
+  uploadRankChordAvatar,
+} from '../../services/api/rankchordAccount.js'
+import logoUrl from '../../assets/logo.png'
+import {
   BackupError,
   clearHistory,
   exportHistory,
@@ -34,11 +42,13 @@ import { getRegionName, provinces, regionCodes } from '../../services/location.j
 import {
   CHAT_FONT_SIZES,
   DEFAULT_CHAT_FONT_SIZE,
-  disableRankAIFreeAuth,
   enableRankAIFreeAuth,
+  getRankChordDisplayName,
   isChineseBrowser,
+  isRankChordSignedIn,
   isUsingDeepSeekAccount,
   isUsingRankAIFree,
+  RANKCHORD_ACCOUNT_ORIGIN,
   setApiBaseUrl,
   setApiKey,
   setApiModel,
@@ -51,6 +61,7 @@ import {
   setSpeechEngine,
   setThemePreference,
   setTtsVoice,
+  shouldShowRankAIGiftUi,
   useSettings,
   type ApiProtocol,
   type ChatFontSize,
@@ -90,10 +101,12 @@ import { Select } from '../base/Select.js'
 import { showToast } from '../base/toastState.js'
 import { ApiKeyConfirm, ApiKeyField, useApiKeyEditor } from './ApiKeyField.js'
 import { FeedbackReportPage } from './FeedbackReportPage.js'
+import { RankAIBalancePage } from './RankAIBalancePage.js'
+import { RankChordAuthForm } from './RankChordAuthForm.js'
 import styles from './Settings.module.css'
 import { closeSettings, useSettingsDialog } from './settingsDialogState.js'
 
-type SettingsPage = 'root' | 'account' | 'data' | 'changelog' | 'feedback'
+type SettingsPage = 'root' | 'account' | 'balance' | 'data' | 'changelog' | 'feedback'
 
 const DOCS_URL = 'https://api-docs.deepseek.com/zh-cn/'
 const TOP_UP_URL = 'https://platform.deepseek.com/top_up'
@@ -122,6 +135,8 @@ const SettingsContent = () => {
   const sessionCount = useChatStore((state) => state.sessions.length)
   const isAccount = useSettings((state) => isUsingDeepSeekAccount(state))
   const isRankAIFree = useSettings((state) => isUsingRankAIFree(state))
+  const showRankAIGiftUi = useSettings((state) => shouldShowRankAIGiftUi(state))
+  const rcUser = useSettings((state) => state.rcUser)
   const dshAccountLabel = useSettings((state) => state.dshAccountLabel)
   const apiModel = useSettings((state) => state.apiModel)
   const balance = useBalance((state) => state.balance)
@@ -286,22 +301,25 @@ const SettingsContent = () => {
   const accountSummary = isAccount
     ? dshAccountLabel || t('dshAccountLabel')
     : isRankAIFree
-      ? t('rankaiFreeLabel')
+      ? getRankChordDisplayName(rcUser) || t('rcAccountLabel')
       : apiModel.trim() || t('settingsApiKeyMode')
 
   const pageTitle =
     page === 'account'
       ? t('settingsAccountManage')
-      : page === 'data'
-        ? t('settingsDataManage')
-        : page === 'changelog'
-          ? t('settingsReleaseNotes')
-          : page === 'feedback'
-            ? '日志上报与问题反馈'
-            : t('settings')
+      : page === 'balance'
+        ? t('rankaiBalancePageTitle')
+        : page === 'data'
+          ? t('settingsDataManage')
+          : page === 'changelog'
+            ? t('settingsReleaseNotes')
+            : page === 'feedback'
+              ? '日志上报与问题反馈'
+              : t('settings')
 
   const onSignOutAll = () => {
     void logoutDeepSeekAccount()
+    void logoutRankChordAccount()
     setApiKey(null)
     setAuthMode('api-key')
     closeSettings()
@@ -374,13 +392,19 @@ const SettingsContent = () => {
                 <button
                   type="button"
                   className={clsx(styles.groupRow, styles.groupRowButton)}
-                  onClick={() => openExternalUrl(TOP_UP_URL)}
+                  onClick={() => {
+                    if (isRankAIFree) {
+                      setPage('balance')
+                      return
+                    }
+                    openExternalUrl(TOP_UP_URL)
+                  }}
                 >
                   <span className={styles.rowIcon}>
                     <IconWalletOutline18 />
                   </span>
                   <span className={styles.rowLabel}>{t('settingsApiBalance')}</span>
-                  {isRankAIFree ? (
+                  {isRankAIFree && !showRankAIGiftUi ? (
                     <span className={styles.balanceBadge}>{t('settingsApiBalanceFree')}</span>
                   ) : balance ? (
                     <span
@@ -589,8 +613,8 @@ const SettingsContent = () => {
           ) : page === 'account' ? (
             <>
               <div className={styles.groupCard}>
+                <RankChordAccountSetting />
                 <DeepSeekAccountSetting />
-                <RankAIFreeSetting />
               </div>
               <div className={clsx(styles.groupCard, styles.cardGap)}>
                 <ApiProviderSettings />
@@ -598,6 +622,8 @@ const SettingsContent = () => {
               </div>
               {isMobile ? <ApiKeyConfirm editor={apiKeyEditor} /> : null}
             </>
+          ) : page === 'balance' ? (
+            <RankAIBalancePage />
           ) : page === 'changelog' ? (
             <ReleaseNotesPage />
           ) : page === 'feedback' ? (
@@ -888,48 +914,301 @@ const DeepSeekAccountSetting = () => {
   )
 }
 
-const RankAIFreeSetting = () => {
+const formatLotExpiryLabel = (expiresAt: string | null, locale: string): string | null => {
+  if (!expiresAt) {
+    return null
+  }
+  const ts = Date.parse(expiresAt)
+  if (!Number.isFinite(ts)) {
+    return null
+  }
+  const todayCst = getBeijingDateYmd()
+  const lotCst = getBeijingDateYmd(ts)
+  if (lotCst === todayCst) {
+    return locale.toLowerCase().startsWith('zh') ? '今日 24:00' : 'today 24:00 CST'
+  }
+  const cst = new Date(ts + 8 * 3600_000)
+  const mm = String(cst.getUTCMonth() + 1).padStart(2, '0')
+  const dd = String(cst.getUTCDate()).padStart(2, '0')
+  const hh = String(cst.getUTCHours()).padStart(2, '0')
+  const min = String(cst.getUTCMinutes()).padStart(2, '0')
+  return `${mm}-${dd} ${hh}:${min}`
+}
+
+const RankChordAccountSetting = () => {
   const t = useTranslate()
+  const locale = useSettings((state) => state.locale)
+  const signedIn = useSettings((state) => isRankChordSignedIn(state))
   const isActive = useSettings((state) => isUsingRankAIFree(state))
+  const showGiftUi = useSettings((state) => shouldShowRankAIGiftUi(state))
+  const rcUser = useSettings((state) => state.rcUser)
+  const balance = useBalance((state) => state.balance)
+  const [loginOpen, setLoginOpen] = useState(false)
+  const [profileOpen, setProfileOpen] = useState(false)
+  const [nickname, setNickname] = useState('')
+  const [savingProfile, setSavingProfile] = useState(false)
+  const [uploadingAvatar, setUploadingAvatar] = useState(false)
+  const [profileError, setProfileError] = useState<string | null>(null)
+  const avatarInputRef = useRef<HTMLInputElement>(null)
+
+  const displayName = getRankChordDisplayName(rcUser) || t('rcAccountLabel')
+  const soonestExpiringLot =
+    showGiftUi && isActive && balance?.grantedLots
+      ? balance.grantedLots.find((lot) => Boolean(lot.expiresAt) && Number(lot.remainingBalance) > 0)
+      : undefined
+  const soonestExpiryText = soonestExpiringLot
+    ? formatLotExpiryLabel(soonestExpiringLot.expiresAt, locale)
+    : null
+
+  const openProfileModal = () => {
+    setNickname(rcUser?.nickname ?? '')
+    setProfileError(null)
+    setProfileOpen(true)
+  }
+
+  const onSaveProfile = async () => {
+    const clean = nickname.trim()
+    if (!clean || savingProfile) {
+      return
+    }
+    setSavingProfile(true)
+    setProfileError(null)
+    try {
+      await updateRankChordProfile({ nickname: clean })
+      showToast({ key: 'rcAccountProfileSaved' })
+      setProfileOpen(false)
+    } catch (error) {
+      setProfileError(
+        error instanceof RankChordApiError
+          ? error.message
+          : error instanceof Error
+            ? error.message
+            : t('unknownError')
+      )
+    } finally {
+      setSavingProfile(false)
+    }
+  }
+
+  const onAvatarSelected = async (file: File) => {
+    if (uploadingAvatar) {
+      return
+    }
+    setUploadingAvatar(true)
+    setProfileError(null)
+    try {
+      await uploadRankChordAvatar(file)
+      showToast({ key: 'rcAccountAvatarUpdated' })
+    } catch (error) {
+      setProfileError(
+        error instanceof RankChordApiError
+          ? error.message
+          : error instanceof Error
+            ? error.message
+            : t('unknownError')
+      )
+    } finally {
+      setUploadingAvatar(false)
+    }
+  }
+
+  const statusText = signedIn
+    ? isActive
+      ? t('rcAccountActive', { name: rcUser?.primary_email || displayName })
+      : t('rcAccountInactive')
+    : t('rcAccountSignedOutDesc')
 
   return (
-    <SettingCell
-      label={
-        <span className={styles.labelWithBadge}>
-          <span>{t('rankaiFreeLabel')}</span>
-          <span className={styles.limitedBadge}>{t('rankaiFreeLimitedBadge')}</span>
-        </span>
-      }
-      description={isActive ? t('rankaiFreeActiveDesc') : t('rankaiFreeDesc')}
-      status={null}
-      action={
-        isActive ? (
-          <Button
-            variant="outlined"
-            size="m"
-            className={styles.cellButton}
-            onClick={() => {
-              disableRankAIFreeAuth()
-              showToast({ key: 'rankaiFreeDisabledToast' })
-            }}
-          >
-            {t('rankaiFreeDisableButton')}
-          </Button>
+    <>
+      <div className={clsx(styles.cell, styles.row)}>
+        <div className={styles.text}>
+          <div className={styles.label}>
+            {signedIn ? (
+              <span className={styles.rcIdentityRow}>
+                <img
+                  src={rcUser?.avatar_url || logoUrl}
+                  alt=""
+                  className={styles.rcAvatar}
+                />
+                <span>{displayName}</span>
+                {!showGiftUi ? (
+                  <span className={styles.limitedBadge}>{t('rankaiFreeLimitedBadge')}</span>
+                ) : null}
+              </span>
+            ) : (
+              <span className={styles.labelWithBadge}>
+                <span>{t('rcAccountLabel')}</span>
+                <span className={styles.limitedBadge}>{t('rankaiFreeLimitedBadge')}</span>
+              </span>
+            )}
+          </div>
+          <div className={styles.description}>{statusText}</div>
+          {showGiftUi && isActive && balance?.grantedBalance !== undefined && balance?.toppedUpBalance !== undefined ? (
+            <div className={styles.rcBalanceSub}>
+              {t('rankaiBalanceBreakdown', {
+                granted: balance.grantedBalance,
+                toppedUp: balance.toppedUpBalance,
+              })}
+            </div>
+          ) : null}
+          {soonestExpiringLot && soonestExpiryText ? (
+            <div className={styles.rcExpiringHint}>
+              {t('rankaiBalanceExpiringSoon', {
+                amount: soonestExpiringLot.remainingBalance,
+                time: soonestExpiryText,
+              })}
+            </div>
+          ) : null}
+        </div>
+        {signedIn ? (
+          <div className={styles.actionGroup}>
+            {!isActive ? (
+              <Button
+                variant="outlined"
+                size="s"
+                onClick={() => {
+                  if (enableRankAIFreeAuth()) {
+                    void refreshBalance({ force: true })
+                    showToast({ key: 'rankaiFreeEnabledToast' })
+                  }
+                }}
+              >
+                {t('dshAccountEnableButton')}
+              </Button>
+            ) : (
+              <Button variant="outlined" size="s" onClick={openProfileModal}>
+                {t('rcAccountEditProfileButton')}
+              </Button>
+            )}
+            <Button
+              variant="dangerOutlined"
+              size="s"
+              onClick={() => {
+                void logoutRankChordAccount()
+                showToast({ key: 'rcAccountLogoutSuccess' })
+              }}
+            >
+              {t('dshAccountSignOutButton')}
+            </Button>
+          </div>
         ) : (
           <Button
             variant="primary"
             size="m"
             className={styles.cellButton}
-            onClick={() => {
-              enableRankAIFreeAuth()
-              showToast({ key: 'rankaiFreeEnabledToast' })
-            }}
+            onClick={() => setLoginOpen(true)}
           >
-            {t('rankaiFreeEnableButton')}
+            {t('rcAccountSignInButton')}
           </Button>
-        )
-      }
-    />
+        )}
+      </div>
+
+      {loginOpen ? (
+        <Modal
+          title={t('rcAccountLoginTitle')}
+          onClose={() => setLoginOpen(false)}
+        >
+          <RankChordAuthForm activate onSuccess={() => setLoginOpen(false)} />
+        </Modal>
+      ) : null}
+
+      {profileOpen && rcUser ? (
+        <Modal
+          title={t('rcAccountProfileTitle')}
+          onClose={() => {
+            if (!savingProfile && !uploadingAvatar) {
+              setProfileOpen(false)
+            }
+          }}
+          footer={
+            <>
+              <Button
+                variant="outlined"
+                size="m"
+                disabled={savingProfile || uploadingAvatar}
+                onClick={() => setProfileOpen(false)}
+              >
+                {t('cancel')}
+              </Button>
+              <Button
+                variant="primary"
+                size="m"
+                disabled={savingProfile || uploadingAvatar || !nickname.trim()}
+                onClick={() => void onSaveProfile()}
+              >
+                {t('compactMemorySave')}
+              </Button>
+            </>
+          }
+        >
+          <div className={styles.rcProfileModalBody}>
+            <div className={styles.rcAvatarRow}>
+              <img
+                src={rcUser.avatar_url || logoUrl}
+                alt=""
+                className={styles.rcAvatarLarge}
+              />
+              <div className={styles.rcProfileMeta}>
+                <Button
+                  variant="outlined"
+                  size="s"
+                  disabled={uploadingAvatar}
+                  onClick={() => avatarInputRef.current?.click()}
+                >
+                  {uploadingAvatar ? t('rcAccountAvatarUploading') : t('rcAccountAvatarUpload')}
+                </Button>
+                <div className={styles.rcProfileEmail}>
+                  {rcUser.username ? `@${rcUser.username}` : rcUser.primary_email}
+                </div>
+                <input
+                  ref={avatarInputRef}
+                  type="file"
+                  accept="image/webp,image/png,image/jpeg"
+                  hidden
+                  onChange={(event) => {
+                    const file = event.target.files?.[0]
+                    event.target.value = ''
+                    if (file) {
+                      void onAvatarSelected(file)
+                    }
+                  }}
+                />
+              </div>
+            </div>
+
+            <div className={styles.apiKey}>
+              <div className={styles.label}>{t('rcAccountNicknameLabel')}</div>
+              <div className={styles.apiKeyInput}>
+                <input
+                  type="text"
+                  maxLength={32}
+                  placeholder={t('rcAccountNicknamePlaceholder')}
+                  value={nickname}
+                  onChange={(event) => {
+                    setNickname(event.target.value)
+                    if (profileError) {
+                      setProfileError(null)
+                    }
+                  }}
+                />
+              </div>
+            </div>
+
+            {profileError ? <div className={styles.error}>{profileError}</div> : null}
+
+            <a
+              className={styles.rcWebLink}
+              href={RANKCHORD_ACCOUNT_ORIGIN}
+              target="_blank"
+              rel="noopener noreferrer"
+              onClick={(event) => handleExternalAnchorClick(event, RANKCHORD_ACCOUNT_ORIGIN)}
+            >
+              {t('rcAccountManageSecurity')} →
+            </a>
+          </div>
+        </Modal>
+      ) : null}
+    </>
   )
 }
 

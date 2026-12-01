@@ -9,11 +9,23 @@ const BALANCE_PREFERENCES: string = 'nuwa_balance_cache';
 const BALANCE_CACHE_KEY: string = 'latest_v1';
 let balanceCacheWrites: Promise<void> = Promise.resolve();
 
+export interface NativeGrantedCreditLot {
+  id: string;
+  remainingBalance: string;
+  expiresAt: string | null;
+  channelScope: string;
+}
+
 export interface NativeDeepSeekBalance {
   currency: string;
   totalBalance: string;
   formatted: string;
   isAvailable: boolean;
+  grantedBalance?: string;
+  toppedUpBalance?: string;
+  grantedLots?: NativeGrantedCreditLot[];
+  dailyQuotaMode?: string;
+  unlimited?: boolean;
 }
 
 type JsonRecord = Record<string, Object>;
@@ -27,6 +39,8 @@ interface NormalizedProviderBase {
 interface BalanceCandidate {
   currency: string;
   total: string | number;
+  granted?: string | number;
+  toppedUp?: string | number;
   numeric: number;
 }
 
@@ -61,18 +75,24 @@ function finiteAmount(value: Object | null): number | null {
   return null;
 }
 
-function buildBalance(currency: string, total: string | number, available: boolean): NativeDeepSeekBalance | null {
+function formatRawAmount(total: string | number): string | null {
   const numeric = typeof total === 'number' ? total : Number(total.trim());
   if (!Number.isFinite(numeric)) {
     return null;
   }
-  let amount: string;
   if (typeof total === 'string' && /^-?\d+\.\d{2}$/.test(total.trim())) {
-    amount = total.trim();
-  } else if (numeric !== 0 && Math.abs(numeric) < 0.01) {
-    amount = numeric.toFixed(4).replace(/0+$/, '').replace(/\.$/, '');
-  } else {
-    amount = numeric.toFixed(2);
+    return total.trim();
+  }
+  if (numeric !== 0 && Math.abs(numeric) < 0.01) {
+    return numeric.toFixed(4).replace(/0+$/, '').replace(/\.$/, '');
+  }
+  return numeric.toFixed(2);
+}
+
+function buildBalance(currency: string, total: string | number, available: boolean): NativeDeepSeekBalance | null {
+  const amount = formatRawAmount(total);
+  if (amount === null) {
+    return null;
   }
   return displayBalance(currency, amount, available);
 }
@@ -275,7 +295,17 @@ function parseDeepSeekBalance(value: Object | null, locale: string): NativeDeepS
     }
     const numeric = finiteAmount(info.total_balance);
     if (numeric !== null) {
-      candidates.push({ currency: info.currency, total: info.total_balance as string | number, numeric: numeric });
+      const granted = (typeof info.granted_balance === 'string' || typeof info.granted_balance === 'number')
+        ? info.granted_balance as string | number : undefined;
+      const toppedUp = (typeof info.topped_up_balance === 'string' || typeof info.topped_up_balance === 'number')
+        ? info.topped_up_balance as string | number : undefined;
+      candidates.push({
+        currency: info.currency,
+        total: info.total_balance as string | number,
+        granted: granted,
+        toppedUp: toppedUp,
+        numeric: numeric,
+      });
     }
   }
   if (candidates.length === 0) {
@@ -297,7 +327,45 @@ function parseDeepSeekBalance(value: Object | null, locale: string): NativeDeepS
     }
   }
   const available = typeof payload.is_available === 'boolean' ? payload.is_available : chosen.numeric > 0;
-  return buildBalance(chosen.currency, chosen.total, available);
+  const base = buildBalance(chosen.currency, chosen.total, available);
+  if (!base) {
+    return null;
+  }
+  if (chosen.granted !== undefined) {
+    const formattedGranted = formatRawAmount(chosen.granted);
+    if (formattedGranted !== null) base.grantedBalance = formattedGranted;
+  }
+  if (chosen.toppedUp !== undefined) {
+    const formattedTopped = formatRawAmount(chosen.toppedUp);
+    if (formattedTopped !== null) base.toppedUpBalance = formattedTopped;
+  }
+  if (Array.isArray(payload.granted_lots)) {
+    const rawLots = payload.granted_lots as Array<Object>;
+    const lots: NativeGrantedCreditLot[] = [];
+    for (let index = 0; index < rawLots.length; index++) {
+      const lot = asRecord(rawLots[index]);
+      if (!lot) continue;
+      // 兼容服务端实际字段 remaining_balance 与文档字段 remaining_credits
+      const rawRem = lot.remaining_balance !== undefined ? lot.remaining_balance : lot.remaining_credits;
+      if (typeof rawRem !== 'string' && typeof rawRem !== 'number') continue;
+      const formattedRem = formatRawAmount(rawRem as string | number);
+      if (formattedRem === null) continue;
+      lots.push({
+        id: typeof lot.id === 'string' ? lot.id : String(index),
+        remainingBalance: formattedRem,
+        expiresAt: typeof lot.expires_at === 'string' ? lot.expires_at : null,
+        channelScope: typeof lot.channel_scope === 'string' ? lot.channel_scope : 'global',
+      });
+    }
+    if (lots.length > 0) base.grantedLots = lots;
+  }
+  if (typeof payload.app_daily_quota_mode === 'string' && payload.app_daily_quota_mode.trim().length > 0) {
+    base.dailyQuotaMode = payload.app_daily_quota_mode.trim();
+  }
+  if (typeof payload.unlimited === 'boolean') {
+    base.unlimited = payload.unlimited;
+  }
+  return base;
 }
 
 function toYmd(timestamp: number): string {
@@ -330,10 +398,26 @@ async function fetchNativeProviderBalance(
   const header: Record<string, string> = {};
   header['Authorization'] = `Bearer ${key}`;
 
+  if (normalized.hostname.includes('rankai.rankchord.com')) {
+    const rankaiV1 = parseDeepSeekBalance(await request.getJson(base, '/v1/user/balance', header), locale);
+    if (rankaiV1) {
+      return rankaiV1;
+    }
+    const rankaiDirect = parseDeepSeekBalance(await request.getJson(base, '/user/balance', header), locale);
+    if (rankaiDirect) {
+      return rankaiDirect;
+    }
+    return null;
+  }
+
   const deepSeek = await request.getJson(base, '/user/balance', header);
   const directBalance = parseDeepSeekBalance(deepSeek, locale);
   if (directBalance) {
     return directBalance;
+  }
+  const v1Balance = parseDeepSeekBalance(await request.getJson(base, '/v1/user/balance', header), locale);
+  if (v1Balance) {
+    return v1Balance;
   }
 
   if (normalized.hostname.includes('openrouter.ai')) {

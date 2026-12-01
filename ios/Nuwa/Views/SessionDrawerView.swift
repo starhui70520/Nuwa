@@ -26,6 +26,7 @@ struct SessionDrawerView: View {
     let onSearch: (String) async -> Set<UUID>
     let onClose: () -> Void
     let onOpenSettings: () -> Void
+    var onOpenBalance: (() -> Void)? = nil
 
     @Environment(\.openURL) private var openURL
     @Environment(\.colorScheme) private var colorScheme
@@ -371,11 +372,10 @@ struct SessionDrawerView: View {
                         onOpenSettings()
                     } label: {
                         HStack(spacing: 10) {
-                            Image("NuwaLogo")
-                                .resizable()
-                                .scaledToFill()
-                                .frame(width: 34, height: 34)
-                                .clipShape(Circle())
+                            RankChordAvatarImage(
+                                urlString: settings.isUsingRankAIFree ? settings.rcUser?.avatarUrl : nil,
+                                size: 34
+                            )
 
                             Text(settings.profileDisplayName)
                                 .font(NuwaFont.sized(15.5, weight: .medium, scale: fontScale))
@@ -389,10 +389,18 @@ struct SessionDrawerView: View {
                     .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.98))
                     .layoutPriority(1)
 
-                    if let balance = settings.deepSeekBalanceText {
+                    if let balance = settings.visibleBalanceText {
                         Button {
                             dismissSearchFocus()
-                            openURL(topUpURL)
+                            if settings.isUsingRankAIFree {
+                                if let onOpenBalance {
+                                    onOpenBalance()
+                                } else {
+                                    onOpenSettings()
+                                }
+                            } else {
+                                openURL(topUpURL)
+                            }
                         } label: {
                             Text(balance)
                                 .font(NuwaFont.badge(fontScale).monospacedDigit())
