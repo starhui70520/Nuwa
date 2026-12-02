@@ -219,7 +219,7 @@ enum ContextCompaction {
             if lenL != lenR {
                 return lenL > lenR
             }
-            return lhs.span.updatedAt > rhs.span.updatedAt
+            return lhs.span.updatedAt.timeIntervalSinceReferenceDate > rhs.span.updatedAt.timeIntervalSinceReferenceDate
         }
 
         var active: [ResolvedCompaction] = []
@@ -284,15 +284,20 @@ enum ContextCompaction {
         let active = resolveActiveCompactions(rounds: rounds, compactions: compactions)
 
         var coveredFlags = [Bool](repeating: false, count: rounds.count)
-        var latestCompactionTime: Date?
+        var latestCompactionTs: TimeInterval?
         var summaryTokens = 0
         var compactedRounds = 0
 
         for item in active {
             summaryTokens += item.span.summaryTokensEstimate
             compactedRounds += item.span.coveredRounds
-            if latestCompactionTime == nil || item.span.updatedAt > latestCompactionTime! {
-                latestCompactionTime = item.span.updatedAt
+            let spanTs = item.span.updatedAt.timeIntervalSinceReferenceDate
+            if let currentTs = latestCompactionTs {
+                if spanTs > currentTs {
+                    latestCompactionTs = spanTs
+                }
+            } else {
+                latestCompactionTs = spanTs
             }
             for i in item.startRoundIndex...item.endRoundIndex where i < coveredFlags.count {
                 coveredFlags[i] = true
@@ -310,7 +315,11 @@ enum ContextCompaction {
         for i in stride(from: rounds.count - 1, through: 0, by: -1) {
             let reply = rounds[i].reply
             if let tokens = reply.usage?.inputTokens, tokens > 0 {
-                if latestCompactionTime == nil || reply.createdAt > latestCompactionTime! {
+                if let cutoff = latestCompactionTs {
+                    if reply.createdAt.timeIntervalSinceReferenceDate > cutoff {
+                        latestUsageInput = tokens
+                    }
+                } else {
                     latestUsageInput = tokens
                 }
                 break

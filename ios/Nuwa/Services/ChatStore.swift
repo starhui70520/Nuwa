@@ -1389,7 +1389,9 @@ final class ChatStore: ObservableObject {
                     guard generationID == generation else { return }
                     let backgroundedDuringStream = isInBackground
                         || UIApplication.shared.applicationState != .active
-                        || (lastBackgroundedAt.map { $0 >= requestStartedAt } ?? false)
+                        || (lastBackgroundedAt.map {
+                            $0.timeIntervalSinceReferenceDate >= requestStartedAt.timeIntervalSinceReferenceDate
+                        } ?? false)
                     if !receivedContent && !backgroundRetryUsed && !Task.isCancelled
                         && backgroundedDuringStream
                         && Self.isTransientBackgroundDisconnect(error) {

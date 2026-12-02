@@ -346,7 +346,7 @@ enum AIClient {
         capabilityLock.lock()
         defer { capabilityLock.unlock() }
         if let entry = openAISearchCache[key] {
-            if let exp = entry.expiresAt, Date() >= exp {
+            if let exp = entry.expiresAt, Date().timeIntervalSinceReferenceDate >= exp.timeIntervalSinceReferenceDate {
                 openAISearchCache.removeValue(forKey: key)
             } else {
                 return entry.mode
@@ -391,7 +391,7 @@ enum AIClient {
         capabilityLock.lock()
         defer { capabilityLock.unlock() }
         if let exp = openAIThinkingUnsupportedCache[key] {
-            if Date() < exp { return false }
+            if Date().timeIntervalSinceReferenceDate < exp.timeIntervalSinceReferenceDate { return false }
             openAIThinkingUnsupportedCache.removeValue(forKey: key)
         }
         return true
@@ -436,7 +436,7 @@ enum AIClient {
         capabilityLock.lock()
         defer { capabilityLock.unlock() }
         if let entry = openAICapabilityCache[key] {
-            if let exp = entry.expiresAt, Date() >= exp {
+            if let exp = entry.expiresAt, Date().timeIntervalSinceReferenceDate >= exp.timeIntervalSinceReferenceDate {
                 openAICapabilityCache.removeValue(forKey: key)
             } else {
                 return entry.cap
