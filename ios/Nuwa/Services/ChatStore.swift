@@ -432,7 +432,7 @@ final class ChatStore: ObservableObject {
 
     private static func isTransientBackgroundDisconnect(_ error: Error) -> Bool {
         if error is CancellationError { return false }
-        if case AIClientError.streamInterrupted = error { return true }
+        if case AIClientError.interruptedStream = error { return true }
         let nsError = error as NSError
         if nsError.domain == NSURLErrorDomain {
             return [

@@ -72,11 +72,11 @@ final class SettingsStore: ObservableObject {
     static let fontSizeOptions: [Double] = [12, 14, 16, 18, 20, 22]
 
     /// 内置 RankAI 接口配置（免费上下文压缩 + 限时免费 DeepSeek 额度）
-    static let rankAIBaseUrl = "https://api.rankai.rankchord.com/v1"
-    static let rankAIModel = "deepseek-v4.1-flash"
-    static let rankAIKey = "chd_cm6J1GxDVbfPvFKycJGi74TtbJbsmrpXi_HSpF3p1lc"
-    static let rankChordAccountOrigin = "https://account.rankchord.com"
-    static let rankChordClientId = "nuwa-app"
+    nonisolated static let rankAIBaseUrl = "https://api.rankai.rankchord.com/v1"
+    nonisolated static let rankAIModel = "deepseek-v4.1-flash"
+    nonisolated static let rankAIKey = "chd_cm6J1GxDVbfPvFKycJGi74TtbJbsmrpXi_HSpF3p1lc"
+    nonisolated static let rankChordAccountOrigin = "https://account.rankchord.com"
+    nonisolated static let rankChordClientId = "nuwa-app"
 
     @Published var authMode: AuthMode {
         didSet { UserDefaults.standard.set(authMode.rawValue, forKey: Keys.authMode) }
@@ -342,7 +342,7 @@ final class SettingsStore: ObservableObject {
         isRankChordSignedIn && !rcRankaiApiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    static func isDailyGrantMode(_ mode: String) -> Bool {
+    nonisolated static func isDailyGrantMode(_ mode: String) -> Bool {
         mode == "daily_grant" || mode == "daily_random"
     }
 
