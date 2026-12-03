@@ -1,3 +1,4 @@
+import { isServerIdUsableForCurrentScope } from '../api/openaiFiles.js'
 import type {
   AssistantBlockParam,
   FileBlockParam,
@@ -19,11 +20,12 @@ import type {
 
 /**
  * 文件按 Files API 的 file_id（附件的 serverId）引用：图片用 image 块，其余用 document 块。
- * 发送前 streamReply 会先补齐 serverId；仍为 null 的是本地没有原件的附件，不进入请求。
+ * 仅携带归属当前渠道且有效的 serverId；发送前 streamReply 会先补齐，仍不可用的（跨渠道残留或本地缺原件）跳过，
+ * 避免把其他渠道的 file-rk-... 误发给 DeepSeek 触发 422 invalid file_id。
  */
 const toFileBlocks = (files: FileAttachment[]): FileBlockParam[] =>
-  files.flatMap(({ serverId, isImage }) =>
-    serverId
+  files.flatMap(({ serverId, serverIdScope, isImage }) =>
+    serverId && isServerIdUsableForCurrentScope(serverId, serverIdScope)
       ? [
           {
             type: isImage ? 'image' : 'document',

@@ -26,10 +26,9 @@ import logoUrl from '../../assets/logo.png'
 import {
   BackupError,
   clearHistory,
-  exportHistory,
+  exportAndSaveHistory,
   importHistory,
   maybeAutoBackupToIcloud,
-  saveExportArchive,
   type ExportDestination,
 } from '../../services/chat/backup.js'
 import {
@@ -37,7 +36,12 @@ import {
   triggerOneClickMigration,
 } from '../../services/chat/migrationBridge.js'
 import { importFromLink } from '../../services/chat/history/importShareLink.js'
-import { useChatStore } from '../../services/chat/store.js'
+import {
+  clearAllHistoryCompactions,
+  disableAllAutoCompact,
+  inspectAllSessionsCompaction,
+  useChatStore,
+} from '../../services/chat/store.js'
 import { getRegionName, provinces, regionCodes } from '../../services/location.js'
 import {
   CHAT_FONT_SIZES,
@@ -54,6 +58,7 @@ import {
   setApiModel,
   setApiProtocol,
   setAuthMode,
+  setAutoCompactEnabled,
   setChatFontSize,
   setIcloudAutoBackup,
   setLocale,
@@ -471,6 +476,7 @@ const SettingsContent = () => {
                   <span className={styles.rowLabel}>{t('settingsLocation')}</span>
                   <LocationInlineSelect />
                 </div>
+                <GlobalAutoCompactRow />
               </div>
 
               <div className={styles.groupTitle}>{t('settingsGroupVoice')}</div>
@@ -636,6 +642,9 @@ const SettingsContent = () => {
                 <ImportHistory historyImport={historyImport} disabled={historyBusy} />
                 <ExportHistory disabled={historyBusy} />
                 {isNativeIos() ? <IcloudAutoBackup disabled={historyBusy} /> : null}
+              </div>
+              <div className={clsx(styles.groupCard, styles.cardGap)}>
+                <GlobalCompactionManagement disabled={historyBusy} />
               </div>
               <div className={clsx(styles.groupCard, styles.cardGap)}>
                 <SettingCell
@@ -1864,8 +1873,7 @@ const ExportHistory = ({ disabled }: { disabled: boolean }) => {
     setExportMode(mode)
     setStatus(null)
     try {
-      const { name, blob } = await exportHistory()
-      const res = await saveExportArchive(name, blob, mode)
+      const res = await exportAndSaveHistory(mode)
       setModalOpen(false)
       if (res.savedPath) {
         setStatus({ key: 'historyExportSaved', params: { path: res.savedPath } })
@@ -1904,6 +1912,174 @@ const ExportHistory = ({ disabled }: { disabled: boolean }) => {
           onSelect={(mode) => void onExport(mode)}
           onClose={() => setModalOpen(false)}
         />
+      ) : null}
+    </>
+  )
+}
+
+const GlobalAutoCompactRow = () => {
+  const t = useTranslate()
+  const enabled = useSettings((state) => state.autoCompactEnabled)
+  const [busy, setBusy] = useState(false)
+
+  const onChange = (value: string) => {
+    const next = value === 'on'
+    if (next === enabled || busy) {
+      return
+    }
+    if (!next) {
+      setBusy(true)
+      void disableAllAutoCompact()
+        .then(() => {
+          showToast({ key: 'settingsAutoCompactOffToast' })
+        })
+        .finally(() => setBusy(false))
+      return
+    }
+    setAutoCompactEnabled(true)
+    showToast({ key: 'settingsAutoCompactOnToast' })
+  }
+
+  return (
+    <div className={styles.groupRow}>
+      <span className={styles.rowIcon}>
+        <IconDocOutline18 />
+      </span>
+      <span className={styles.rowLabel}>{t('settingsAutoCompactLabel')}</span>
+      <Select
+        variant="inline"
+        ariaLabel={t('settingsAutoCompactLabel')}
+        disabled={busy}
+        value={enabled ? 'on' : 'off'}
+        options={[
+          { value: 'off', label: t('icloudBackupOff') },
+          { value: 'on', label: t('icloudBackupOn') },
+        ]}
+        onChange={onChange}
+      />
+    </div>
+  )
+}
+
+/** 数据管理页内的「上下文自动压缩与记忆」总控：支持一键全局关闭 + 无损清除全部历史压缩块 */
+const GlobalCompactionManagement = ({ disabled }: { disabled: boolean }) => {
+  const t = useTranslate()
+  const enabled = useSettings((state) => state.autoCompactEnabled)
+  const [stats, setStats] = useState<{ withAutoCompact: number; withCompactions: number } | null>(
+    null
+  )
+  const [busy, setBusy] = useState(false)
+  const [confirmOpen, setConfirmOpen] = useState(false)
+
+  const reloadStats = useCallback(() => {
+    void inspectAllSessionsCompaction()
+      .then((res) => setStats(res))
+      .catch(() => {})
+  }, [])
+
+  useEffect(() => {
+    reloadStats()
+  }, [reloadStats])
+
+  const onToggleGlobal = async () => {
+    if (busy) {
+      return
+    }
+    if (enabled) {
+      setBusy(true)
+      try {
+        await disableAllAutoCompact()
+        showToast({ key: 'settingsAutoCompactOffToast' })
+        reloadStats()
+      } finally {
+        setBusy(false)
+      }
+      return
+    }
+    setAutoCompactEnabled(true)
+    showToast({ key: 'settingsAutoCompactOnToast' })
+    reloadStats()
+  }
+
+  const onConfirmClearAll = async () => {
+    if (busy) {
+      return
+    }
+    setBusy(true)
+    try {
+      const count = await clearAllHistoryCompactions()
+      setConfirmOpen(false)
+      reloadStats()
+      if (count > 0) {
+        showToast({ key: 'settingsClearAllCompactionsDone', params: { count } })
+      } else {
+        showToast({ key: 'settingsClearAllCompactionsNone' })
+      }
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const clearDesc = stats
+    ? `${t('settingsClearAllCompactionsDesc')}（当前 ${stats.withCompactions} 个对话含压缩记忆）`
+    : t('settingsClearAllCompactionsDesc')
+
+  return (
+    <>
+      <SettingCell
+        label={t('settingsAutoCompactLabel')}
+        description={enabled ? t('settingsAutoCompactDescOn') : t('settingsAutoCompactDescOff')}
+        status={null}
+        action={
+          <Button
+            variant="outlined"
+            size="m"
+            className={styles.cellButton}
+            disabled={disabled || busy}
+            onClick={() => void onToggleGlobal()}
+          >
+            {t(enabled ? 'icloudBackupOn' : 'icloudBackupOff')}
+          </Button>
+        }
+      />
+      <SettingCell
+        label={t('settingsClearAllCompactionsLabel')}
+        description={clearDesc}
+        status={null}
+        action={
+          <Button
+            variant="outlined"
+            size="m"
+            className={styles.cellButton}
+            disabled={disabled || busy}
+            onClick={() => setConfirmOpen(true)}
+          >
+            {t('settingsClearAllCompactionsBtn')}
+          </Button>
+        }
+      />
+      {confirmOpen ? (
+        <Modal
+          title={t('settingsClearAllCompactionsConfirmTitle')}
+          className={styles.deleteConfirm}
+          onClose={() => {
+            if (!busy) {
+              setConfirmOpen(false)
+            }
+          }}
+          footer={
+            <div className={styles.deleteActions}>
+              <Button variant="outlined" disabled={busy} onClick={() => setConfirmOpen(false)}>
+                {t('cancel')}
+              </Button>
+              <Button variant="primary" disabled={busy} onClick={() => void onConfirmClearAll()}>
+                {t('settingsClearAllCompactionsBtn')}
+              </Button>
+            </div>
+          }
+        >
+          {t('settingsClearAllCompactionsConfirmDesc')}
+        </Modal>
       ) : null}
     </>
   )

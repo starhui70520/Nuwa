@@ -50,6 +50,7 @@ import {
   isUsingDeepSeekAccount,
   isUsingRankAIFree,
   RANKAI_MODEL,
+  setAutoCompactEnabled,
   useSettings,
 } from '../settings.js'
 import { isBillingSupportedSettings } from './billing.js'
@@ -110,10 +111,17 @@ const SAFETY_CHECK_LOW = { level: 'low' } as const
 const FILE_RETRY_LIMIT = 2
 /** 退避基数，第 n 次重试等待 2^n 倍；连续失败达到上限就放弃，把原始报错展示出来 */
 const FILE_RETRY_BASE_DELAY = 1000
-/** 切后台断链后允许回前台自动无缝重连的最长间隔（5 分钟） */
-const BACKGROUND_RESUME_RETRY_WINDOW_MS = 5 * 60 * 1000
+/**
+ * 切后台瞬断自动重连窗口（仅限快速网络未送达场景，严格避免误触发重复计费或「回来没聊天却扣费」）：
+ * - 仅允许 error.kind === 'network' 且请求发起 3 秒内即断网（基本未进入服务端推理）；
+ * - 切回前台等待窗口收紧至 20 秒，绝不对已收到 200 响应的 interrupted 流静默重发。
+ */
+const BACKGROUND_RESUME_RETRY_WINDOW_MS = 20_000
+const BACKGROUND_SAFE_NETWORK_RETRY_MAX_ELAPSED_MS = 3_000
 /** 切回前台后等待网络接口恢复的短暂缓冲时间 */
 const BACKGROUND_RESUME_SETTLE_DELAY_MS = 450
+/** 已触达 DeepSeek 32K 扩展工具上限的会话集合，后续未开搜索时直走 1M 通道，避免每轮白撞 400 与破坏前缀缓存 */
+const sessionsRequiring1M = new Set<string>()
 
 /**
  * 扩展工具会触发服务端 32K 输入上限；仅在需要时声明：
@@ -578,9 +586,9 @@ const persist = (sessionId: string) => {
         return
       }
       const attempt = (persistRetryCounts.get(sessionId) ?? 0) + 1
-      if (attempt <= 2) {
+      if (attempt <= 3) {
         persistRetryCounts.set(sessionId, attempt)
-        const delay = attempt === 1 ? 1000 : 2500
+        const delay = attempt === 1 ? 1000 : attempt === 2 ? 2500 : 5000
         const existing = persistRetryTimers.get(sessionId)
         if (existing !== undefined) {
           clearTimeout(existing)
@@ -627,6 +635,7 @@ export const bindChatPersistence = () => {
         persist(id)
       }
     }
+    db.flushPendingVaultMirrors()
   }
   const onResume = () => {
     if (unsavedSessions.size > 0) {
@@ -1736,8 +1745,13 @@ const prepareFiles = async (sessionId: string, request: Request, signal: AbortSi
         serverIds.set(file.id, serverId)
         saveServerIds(sessionId, new Map([[file.id, serverId]]))
       }
-    } catch {
+    } catch (error) {
       assertNotAborted(signal)
+      // 余额不足（402）或鉴权失效（401）属于账号级硬错误，立即短路终止历史附件补传，
+      // 避免几十张历史附件连续空打 /files 402 并把旧渠道 file_id 串发进 /messages 引发 422。
+      if (error instanceof ApiError && (error.status === 401 || error.status === 402)) {
+        throw error
+      }
     }
   }
 
@@ -1915,7 +1929,7 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
   let reply = initial
   let frame = 0
   let flushTimer: ReturnType<typeof setTimeout> | null = null
-  let dropExtendedFor1M = false
+  let dropExtendedFor1M = !initial.search && sessionsRequiring1M.has(sessionId)
   let skippedBadImages = 0
   let imageCap = MAX_REQUEST_IMAGES
   let sentMessages: MessageParam[] = []
@@ -1964,6 +1978,7 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
       let activeOpenAISearchMode: OpenAISearchMode = 'none'
       let activeOpenAIIncludeThinking = false
       let activeResolvedModel = MODEL
+      let requestAttemptStartedAt = 0
       try {
         const prepared: Request =
           cachedPrepared ?? (await prepareFiles(sessionId, request, controller.signal))
@@ -1974,15 +1989,16 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
         const latestReminder = prepared.prefix
           ? prepared.prefix.latestReminder
           : createLatestReminder(useSettings.getState())
+        let needsReplyMetaPersist = false
         if (firstPrepared) {
           reply = { ...reply, latestReminder }
-          updateReply(sessionId, reply)
-          persist(sessionId)
+          needsReplyMetaPersist = true
         }
         const currentSession = get().sessionCache[sessionId]
         const initialCompactions = currentSession?.compactions
-        const autoCompactEnabled = currentSession?.autoCompact === true
-        // 发送前检查：仅当当前会话主动开启自动压缩，且上下文达到阈值时，才在回复气泡内自动分块整理。
+        const autoCompactEnabled =
+          useSettings.getState().autoCompactEnabled && currentSession?.autoCompact === true
+        // 发送前检查：仅当全局总开关与当前会话均主动开启自动压缩，且上下文达到阈值时，才在回复气泡内自动分块整理。
         if (
           firstPrepared &&
           !prepared.prefix &&
@@ -2006,8 +2022,11 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
               blockText: recalled.blockText,
             },
           }
+          needsReplyMetaPersist = true
+        }
+        if (needsReplyMetaPersist) {
+          // 合并 latestReminder 与 recalledMemory 更新，减少超大对话单轮连续写盘引发 IndexedDB 超时。
           updateReply(sessionId, reply)
-          persist(sessionId)
         }
         const requestQuestion: UserMessage = recalled
           ? {
@@ -2086,6 +2105,7 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
             : 'none'
         activeOpenAIIncludeThinking =
           openAIMode && !openAIDisableThinking && shouldIncludeOpenAIThinking(resolvedModel)
+        requestAttemptStartedAt = Date.now()
         const events = streamMessage(
           getActiveSecret(),
           {
@@ -2226,9 +2246,10 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
             }
           }
         }
-        // 扩展参数（tools / title）触发服务端 32K 限流时，自动剥离并重试一次以使用 1M 上下文。
+        // 扩展参数（tools / title）触发服务端 32K 限流时，自动剥离并重试一次以使用 1M 上下文，同时记住该会话避免后续每轮白撞 400。
         if (!receivedContent && !dropExtendedFor1M && is32kInputLimitError(error)) {
           dropExtendedFor1M = true
+          sessionsRequiring1M.add(sessionId)
           continue
         }
         // 若服务端返回更严格的图片数上限（如 Too many images: max N images），按上限裁剪历史旧图后自动重试。
@@ -2281,12 +2302,16 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
           }
           continue
         }
-        // 切后台期间在收到任何内容前被系统断链时：回到前台后自动无缝重连一次，避免直接弹「请重试」。
+        // 切后台瞬断自动重连：仅限请求发出 3 秒内快速网络失败（尚未送达服务端，排除已收 200 的 interrupted），
+        // 且切回前台窗口严格限制在 20 秒内，彻底杜绝切回 App 时静默重发或重复扣费。
+        const attemptElapsedMs =
+          requestAttemptStartedAt > 0 ? Date.now() - requestAttemptStartedAt : Number.POSITIVE_INFINITY
         if (
           !receivedContent &&
           !backgroundRetryUsed &&
           error instanceof ApiError &&
-          (error.kind === 'network' || error.kind === 'interrupted') &&
+          error.kind === 'network' &&
+          attemptElapsedMs <= BACKGROUND_SAFE_NETWORK_RETRY_MAX_ELAPSED_MS &&
           (sawBackground ||
             (typeof document !== 'undefined' && document.visibilityState === 'hidden'))
         ) {
@@ -2382,7 +2407,8 @@ export const compactSession = async (
   const visible = historyOverride ?? getVisibleMessages(session)
   if (
     source === 'auto' &&
-    (session.autoCompact !== true ||
+    (!useSettings.getState().autoCompactEnabled ||
+      session.autoCompact !== true ||
       selectCompactionTarget(visible, session.compactions, 'auto') === null)
   ) {
     return false
@@ -2500,10 +2526,76 @@ export const deleteCompactionSpan = (sessionId: string, spanId: string): void =>
   persist(sessionId)
 }
 
-/** 设置当前会话是否开启发送前自动上下文压缩（默认关闭） */
+/** 一键清空单个会话的全部记忆压缩块（完全无损，全部原始对话恢复进入上下文） */
+export const clearSessionCompactions = (sessionId: string): void => {
+  stopCompaction(sessionId)
+  updateSession(sessionId, (session) =>
+    session.compactions?.length ? { ...session, compactions: undefined } : session
+  )
+  persist(sessionId)
+}
+
+/** 设置当前会话是否开启发送前自动上下文压缩（默认关闭；显式开启时同步打开全局允许开关） */
 export const setSessionAutoCompact = (sessionId: string, enabled: boolean): void => {
+  if (enabled && !useSettings.getState().autoCompactEnabled) {
+    setAutoCompactEnabled(true)
+  }
   updateSession(sessionId, (session) =>
     Boolean(session.autoCompact) === enabled ? session : { ...session, autoCompact: enabled }
   )
   persist(sessionId)
 }
+
+/** 全局关闭所有会话的自动上下文压缩（含所有未加载进内存的历史会话） */
+export const disableAllAutoCompact = async (): Promise<number> => {
+  setAutoCompactEnabled(false)
+  for (const controller of compactionControllers.values()) {
+    controller.abort()
+  }
+  set((state) => {
+    let changed = false
+    const nextCache: Record<string, Session> = {}
+    for (const [id, session] of Object.entries(state.sessionCache)) {
+      if (session.autoCompact) {
+        nextCache[id] = { ...session, autoCompact: false }
+        changed = true
+      } else {
+        nextCache[id] = session
+      }
+    }
+    return changed ? { sessionCache: nextCache } : state
+  })
+  const updatedIds = await db.bulkUpdateSessions((session) =>
+    session.autoCompact ? { ...session, autoCompact: false } : null
+  )
+  return updatedIds.length
+}
+
+/** 一键清空全部会话的历史压缩记忆并关闭自动压缩（完全无损，原始聊天记录 100% 保留并恢复进入上下文） */
+export const clearAllHistoryCompactions = async (): Promise<number> => {
+  setAutoCompactEnabled(false)
+  for (const controller of compactionControllers.values()) {
+    controller.abort()
+  }
+  set((state) => {
+    let changed = false
+    const nextCache: Record<string, Session> = {}
+    for (const [id, session] of Object.entries(state.sessionCache)) {
+      if (session.autoCompact || session.compactions?.length) {
+        nextCache[id] = { ...session, autoCompact: false, compactions: undefined }
+        changed = true
+      } else {
+        nextCache[id] = session
+      }
+    }
+    return changed ? { sessionCache: nextCache } : state
+  })
+  const updatedIds = await db.bulkUpdateSessions((session) =>
+    session.autoCompact || session.compactions?.length
+      ? { ...session, autoCompact: false, compactions: undefined }
+      : null
+  )
+  return updatedIds.length
+}
+
+export const inspectAllSessionsCompaction = () => db.inspectAllSessionsCompaction()

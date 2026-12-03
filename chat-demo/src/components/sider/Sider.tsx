@@ -5,6 +5,7 @@ import logoUrl from '../../assets/logo.png'
 import { useTranslate } from '../../i18n/index.js'
 import { refreshBalance, useBalance } from '../../services/api/balance.js'
 import { openExternalUrl } from '../../services/externalLink.js'
+import { exportAndSaveSessions, type ExportDestination } from '../../services/chat/backup.js'
 import { searchSessionIdsByContent } from '../../services/chat/db.js'
 import { groupSessions } from '../../services/chat/sessionGroups.js'
 import { newChat, removeSession, setSessionsPinned, useChatStore } from '../../services/chat/store.js'
@@ -18,10 +19,12 @@ import {
   useSettings,
 } from '../../services/settings.js'
 import { Button } from '../base/Button.js'
+import { ExportActionModal } from '../base/ExportActionModal.js'
 import { IconButton } from '../base/IconButton.js'
 import {
   IconCloseFill14,
   IconCloseOutline16,
+  IconDownloadOutline16,
   IconEllipsisOutline16,
   IconPanelLeftOutline16,
   IconPinOutline16,
@@ -62,6 +65,8 @@ export const Sider = ({ mobile = false }: { mobile?: boolean }) => {
   const [selectMode, setSelectMode] = useState(false)
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set())
   const [batchDeleting, setBatchDeleting] = useState(false)
+  const [batchExportOpen, setBatchExportOpen] = useState(false)
+  const [batchExportMode, setBatchExportMode] = useState<ExportDestination | null>(null)
   const [renderLimit, setRenderLimit] = useState(getSiderBatchSize)
   const listRef = useRef<HTMLDivElement | null>(null)
   const sessionsRef = useRef(sessions)
@@ -230,6 +235,28 @@ export const Sider = ({ mobile = false }: { mobile?: boolean }) => {
     exitSelectMode()
   }
 
+  const onBatchExport = async (mode: ExportDestination) => {
+    if (validSelectedIds.length === 0 || batchExportMode !== null) {
+      return
+    }
+    setBatchExportMode(mode)
+    try {
+      const res = await exportAndSaveSessions(validSelectedIds, mode)
+      setBatchExportOpen(false)
+      exitSelectMode()
+      if (res.savedPath) {
+        showToast({ key: 'historyExportSaved', params: { path: res.savedPath } })
+      } else if (mode === 'save') {
+        showToast({ key: 'sessionExported' })
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      showToast({ key: 'historyExportFailed', params: { message }, type: 'error' })
+    } finally {
+      setBatchExportMode(null)
+    }
+  }
+
   const profileName = isAccount
     ? dshAccountLabel || t('dshAccountLabel')
     : isRankAIFree
@@ -392,6 +419,16 @@ export const Sider = ({ mobile = false }: { mobile?: boolean }) => {
             <span className={styles.selectDivider} aria-hidden="true" />
             <button
               type="button"
+              className={styles.selectAction}
+              disabled={validSelectedIds.length === 0 || batchExportMode !== null}
+              onClick={() => setBatchExportOpen(true)}
+            >
+              <IconDownloadOutline16 />
+              <span>{t('siderBatchExport')}</span>
+            </button>
+            <span className={styles.selectDivider} aria-hidden="true" />
+            <button
+              type="button"
               className={clsx(styles.selectAction, styles.selectActionDanger)}
               disabled={validSelectedIds.length === 0}
               onClick={() => setBatchDeleting(true)}
@@ -437,6 +474,16 @@ export const Sider = ({ mobile = false }: { mobile?: boolean }) => {
           </button>
         )}
       </div>
+
+      {batchExportOpen ? (
+        <ExportActionModal
+          title={t('siderBatchExportTitle', { count: validSelectedIds.length })}
+          busy={batchExportMode !== null}
+          activeMode={batchExportMode}
+          onSelect={(mode) => void onBatchExport(mode)}
+          onClose={() => setBatchExportOpen(false)}
+        />
+      ) : null}
 
       {batchDeleting ? (
         <Modal

@@ -503,7 +503,7 @@ export class NativeModelError extends Error {
     this.status = status;
     this.receivedContent = receivedContent;
     this.inputLimit = /user input too long.*exceeds max 32768 tokens/i.test(message);
-    this.invalidFile = status === 400 && /file_ids? do(?:es)? not exist or (?:are|is) not created under your account|file data not found for file_id|(?:\.source)?\.?file_id[:\s]+invalid file_id|invalid file_id/i.test(message);
+    this.invalidFile = (status === 400 || status === 422) && /file_ids? do(?:es)? not exist or (?:are|is) not created under your account|file data not found for file_id|(?:\.source)?\.?file_id[:\s]+invalid file_id|invalid file_id/i.test(message);
     this.fileIds = this.invalidFile ? Array.from(new Set(message.match(/file-(?:api|rk)-[\w-]+|\bfile-[a-zA-Z0-9_-]{12,}\b/g) ?? [])) : [];
     const image = /messages\.(\d+)\.content\.(\d+):.*(?:unsupported image|invalid image|image is too large|too large to process)/i.exec(message);
     this.imageMessageIndex = image ? Number(image[1]) : -1;

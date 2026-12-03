@@ -40,6 +40,8 @@ const CACHE_KEY = 'chat-demo:balance-cache'
 const REQUEST_TIMEOUT_MS = 10_000
 const REFRESH_COOLDOWN_MS = 15_000
 const POST_REPLY_REFRESH_DELAY_MS = 2500
+/** DeepSeek 官方余额常有 5~15 秒延迟入账，二次补刷避免下次打开 App 时突降引发「不聊天也扣费」错觉 */
+const POST_REPLY_SETTLE_REFRESH_DELAY_MS = 12_000
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null
@@ -434,6 +436,7 @@ let lastTag: string | null = initialTag
 let lastFetchedAt = 0
 let activeRequest: { tag: string; controller: AbortController } | null = null
 let postReplyTimer = 0
+let postReplySettleTimer = 0
 
 /** 刷新当前生效凭据的账户余额；冷却期内非强制调用会跳过重复请求 */
 export const refreshBalance = async (options?: { force?: boolean }): Promise<void> => {
@@ -487,13 +490,17 @@ export const refreshBalance = async (options?: { force?: boolean }): Promise<voi
   }
 }
 
-/** 每次回复结束后刷新余额，并延迟补刷一次以等待服务端计费入账 */
+/** 每次回复结束后刷新余额，并在 2.5s 与 12s 补刷两次以覆盖服务端延迟计费入账 */
 export const refreshBalanceAfterReply = (): void => {
   window.clearTimeout(postReplyTimer)
+  window.clearTimeout(postReplySettleTimer)
   void refreshBalance({ force: true })
   postReplyTimer = window.setTimeout(() => {
     void refreshBalance({ force: true })
   }, POST_REPLY_REFRESH_DELAY_MS)
+  postReplySettleTimer = window.setTimeout(() => {
+    void refreshBalance({ force: true })
+  }, POST_REPLY_SETTLE_REFRESH_DELAY_MS)
 }
 
 useSettings.subscribe((state) => {
@@ -504,6 +511,7 @@ useSettings.subscribe((state) => {
   lastTag = nextTag
   lastFetchedAt = 0
   window.clearTimeout(postReplyTimer)
+  window.clearTimeout(postReplySettleTimer)
   activeRequest?.controller.abort()
   activeRequest = null
   if (!nextTag) {

@@ -1,12 +1,18 @@
 import clsx from 'clsx'
 import { memo, useMemo, useState } from 'react'
 import { useTranslate } from '../../i18n/index.js'
+import {
+  exportAndSaveSelectedRounds,
+  type ExportDestination,
+} from '../../services/chat/backup.js'
 import { getVisibleMessages } from '../../services/chat/branches.js'
 import {
   inspectContextStats,
   PROTECTED_TAIL_ROUNDS,
 } from '../../services/chat/compaction.js'
+import { getContextRounds, getReplyText } from '../../services/chat/reply.js'
 import {
+  clearSessionCompactions,
   compactSession,
   deleteCompactionSpan,
   setSessionAutoCompact,
@@ -17,7 +23,12 @@ import {
 import type { CompactionSpan, Session } from '../../services/chat/types.js'
 import { setTtsMuted, useSettings } from '../../services/settings.js'
 import { stopReadAloud, useReadAloud } from '../../services/speech/readAloud.js'
-import { IconSpeakerMutedOutline20, IconSpeakerOutline20 } from '../base/icons.js'
+import {
+  IconCheckMark12,
+  IconDownloadOutline16,
+  IconSpeakerMutedOutline20,
+  IconSpeakerOutline20,
+} from '../base/icons.js'
 import { Modal } from '../base/Modal.js'
 import { showToast } from '../base/toastState.js'
 import styles from './ContextStatus.module.css'
@@ -203,7 +214,8 @@ export const ContextStatus = memo(function ContextStatus({
     }
   }, [session])
 
-  const autoCompact = session.autoCompact === true
+  const globalAutoCompact = useSettings((state) => state.autoCompactEnabled)
+  const autoCompact = globalAutoCompact && session.autoCompact === true
 
   if (
     stats.totalRounds < 1 &&
@@ -290,13 +302,15 @@ export const SessionSettingsModal = ({
   const t = useTranslate()
   const reading = useReadAloud((state) => state.status !== 'idle')
   const ttsMuted = useSettings((state) => state.ttsMuted)
+  const globalAutoCompact = useSettings((state) => state.autoCompactEnabled)
   const speakerActive = reading || !ttsMuted
   const compactProgress = useChatStore((state) =>
     session ? state.compacting[session.id] : undefined
   )
   const compacting = Boolean(compactProgress)
   const importingHistory = useChatStore((state) => state.importingHistory)
-  const autoCompact = session?.autoCompact === true
+  const autoCompact = globalAutoCompact && session?.autoCompact === true
+  const [selectiveExportOpen, setSelectiveExportOpen] = useState(false)
 
   const stats = useMemo(() => {
     if (!session) {
@@ -456,8 +470,43 @@ export const SessionSettingsModal = ({
 
           <div className={styles.divider} />
 
-          <div className={styles.sectionTitle}>
-            {t('contextStatusMemoryListTitle', { count: stats.activeCompactions.length })}
+          <div className={styles.quickRow}>
+            <div className={styles.quickInfo}>
+              <span className={styles.quickTitle}>{t('selectiveExportLabel')}</span>
+              <span className={styles.quickDesc}>{t('selectiveExportDesc')}</span>
+            </div>
+            <button
+              type="button"
+              className={styles.btn}
+              disabled={streaming || importingHistory || stats.totalRounds === 0}
+              onClick={() => setSelectiveExportOpen(true)}
+            >
+              <span className={styles.btnIcon} aria-hidden="true">
+                <IconDownloadOutline16 />
+              </span>
+              <span>{t('selectiveExportBtn')}</span>
+            </button>
+          </div>
+
+          <div className={styles.divider} />
+
+          <div className={styles.sectionHeaderRow}>
+            <div className={styles.sectionTitle}>
+              {t('contextStatusMemoryListTitle', { count: stats.activeCompactions.length })}
+            </div>
+            {stats.activeCompactions.length > 0 ? (
+              <button
+                type="button"
+                className={clsx(styles.btn, styles.btnGhostDanger)}
+                disabled={streaming || importingHistory}
+                onClick={() => {
+                  clearSessionCompactions(session.id)
+                  showToast({ key: 'compactMemoryRestoreAllToast' })
+                }}
+              >
+                {t('compactMemoryRestoreAll')}
+              </button>
+            ) : null}
           </div>
 
           {stats.activeCompactions.length === 0 ? (
@@ -475,6 +524,174 @@ export const SessionSettingsModal = ({
       ) : (
         <div className={styles.emptyState}>
           开始对话后，这里将实时显示上下文水位、自动压缩与记忆管理。
+        </div>
+      )}
+      {selectiveExportOpen && session ? (
+        <SelectiveRoundsExportModal
+          session={session}
+          onClose={() => setSelectiveExportOpen(false)}
+        />
+      ) : null}
+    </Modal>
+  )
+}
+
+/** 自选本对话中的任意轮次，导出为可读 Markdown 文本或可重新导入的 Nuwa ZIP 备份包 */
+const SelectiveRoundsExportModal = ({
+  session,
+  onClose,
+}: {
+  session: Session
+  onClose: () => void
+}) => {
+  const t = useTranslate()
+  const rounds = useMemo(() => getContextRounds(getVisibleMessages(session)), [session])
+  const [selected, setSelected] = useState<Set<number>>(
+    () => new Set(rounds.map((_, idx) => idx))
+  )
+  const [format, setFormat] = useState<'md' | 'zip'>('md')
+  const [busyMode, setBusyMode] = useState<ExportDestination | null>(null)
+
+  const toggleRound = (index: number) => {
+    setSelected((prev) => {
+      const next = new Set(prev)
+      if (next.has(index)) {
+        next.delete(index)
+      } else {
+        next.add(index)
+      }
+      return next
+    })
+  }
+
+  const runExport = async (mode: ExportDestination) => {
+    if (selected.size === 0 || busyMode !== null) {
+      return
+    }
+    setBusyMode(mode)
+    try {
+      const res = await exportAndSaveSelectedRounds(session.id, selected, format, mode)
+      onClose()
+      if (res.savedPath) {
+        showToast({ key: 'historyExportSaved', params: { path: res.savedPath } })
+      } else if (mode === 'save') {
+        showToast({ key: 'selectiveExportDone' })
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      showToast({ key: 'historyExportFailed', params: { message }, type: 'error' })
+    } finally {
+      setBusyMode(null)
+    }
+  }
+
+  return (
+    <Modal
+      title={t('selectiveExportTitle')}
+      closable
+      className={styles.modal}
+      mainClassName={styles.modalMain}
+      onClose={() => {
+        if (busyMode === null) {
+          onClose()
+        }
+      }}
+      footer={
+        <div className={styles.exportFooterBtns}>
+          <button
+            type="button"
+            className={styles.btn}
+            disabled={selected.size === 0 || busyMode !== null}
+            onClick={() => void runExport('share')}
+          >
+            {busyMode === 'share' ? t('exporting') : t('selectiveExportShare')}
+          </button>
+          <button
+            type="button"
+            className={clsx(styles.btn, styles.btnPrimary)}
+            disabled={selected.size === 0 || busyMode !== null}
+            onClick={() => void runExport('save')}
+          >
+            {busyMode === 'save' ? t('exporting') : t('selectiveExportSave')}
+          </button>
+        </div>
+      }
+    >
+      <div className={styles.formatTabs} role="tablist">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={format === 'md'}
+          className={clsx(styles.formatTab, format === 'md' && styles.formatTabActive)}
+          onClick={() => setFormat('md')}
+        >
+          {t('selectiveExportFormatMd')}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={format === 'zip'}
+          className={clsx(styles.formatTab, format === 'zip' && styles.formatTabActive)}
+          onClick={() => setFormat('zip')}
+        >
+          {t('selectiveExportFormatZip')}
+        </button>
+      </div>
+
+      <div className={styles.selectExportToolbar}>
+        <span className={styles.sectionTitle}>
+          {t('selectiveExportSelectedCount', {
+            selected: selected.size,
+            total: rounds.length,
+          })}
+        </span>
+        <div className={styles.selectExportActions}>
+          <button
+            type="button"
+            className={styles.btn}
+            onClick={() => setSelected(new Set(rounds.map((_, idx) => idx)))}
+          >
+            {t('selectiveExportSelectAll')}
+          </button>
+          <button type="button" className={styles.btn} onClick={() => setSelected(new Set())}>
+            {t('selectiveExportClearAll')}
+          </button>
+        </div>
+      </div>
+
+      {rounds.length === 0 ? (
+        <div className={styles.emptyState}>{t('selectiveExportEmpty')}</div>
+      ) : (
+        <div className={styles.roundList}>
+          {rounds.map(([user, reply], index) => {
+            const checked = selected.has(index)
+            const userPreview =
+              user.content.trim() ||
+              (user.files.length > 0 ? `[附件: ${user.files.map((f) => f.name).join('、')}]` : '…')
+            const replyPreview = getReplyText(reply).trim().slice(0, 100)
+            return (
+              <button
+                key={user.id}
+                type="button"
+                className={clsx(styles.roundItem, checked && styles.roundItemSelected)}
+                onClick={() => toggleRound(index)}
+              >
+                <span
+                  className={clsx(styles.roundCheck, checked && styles.roundCheckSelected)}
+                  aria-hidden="true"
+                >
+                  {checked ? <IconCheckMark12 /> : null}
+                </span>
+                <span className={styles.roundContent}>
+                  <span className={styles.roundMeta}>第 {index + 1} 轮</span>
+                  <span className={styles.roundPreview}>{userPreview}</span>
+                  {replyPreview ? (
+                    <span className={styles.roundReplyPreview}>{replyPreview}</span>
+                  ) : null}
+                </span>
+              </button>
+            )
+          })}
         </div>
       )}
     </Modal>

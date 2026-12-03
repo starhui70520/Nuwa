@@ -130,5 +130,10 @@
         </intent>
         <package android:name="com.android.browser" />
         <package android:name="com.mi.globalbrowser" />
+        <!-- QQ / TIM group jump -->
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="mqqapi" />
+        </intent>
     </queries>
 </manifest>

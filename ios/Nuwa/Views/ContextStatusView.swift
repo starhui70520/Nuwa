@@ -113,7 +113,7 @@ struct ContextMemorySheetView: View {
         let session = chatStore.sessions.first(where: { $0.id == sessionId })
         let visible = session?.hasLoadedMessages == true ? (session?.visibleMessages() ?? []) : []
         let stats = ContextCompaction.inspectContextStats(visibleMessages: visible, compactions: session?.compactions)
-        let autoCompactEnabled = session?.autoCompact == true
+        let autoCompactEnabled = settings.autoCompactEnabled && session?.autoCompact == true
         let compactProgress = chatStore.compactingProgress[sessionId]
         let compacting = compactProgress != nil
         let level = ContextPressureLevel(pressure: stats.pressure)
@@ -197,7 +197,7 @@ struct ContextMemorySheetView: View {
                             Toggle("", isOn: Binding(
                                 get: { autoCompactEnabled },
                                 set: { next in
-                                    chatStore.setSessionAutoCompact(sessionId, enabled: next)
+                                    chatStore.setSessionAutoCompact(sessionId, enabled: next, settings: settings)
                                     chatStore.showToast(
                                         L10n.t(
                                             next ? "contextStatusAutoCompactOnToast" : "contextStatusAutoCompactOffToast",
@@ -213,13 +213,25 @@ struct ContextMemorySheetView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background(cardBg, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
 
-                        // Section Header
-                        Text(
-                            L10n.t("contextStatusMemoryListTitle", locale: loc)
-                                .replacingOccurrences(of: "{count}", with: String(stats.activeCompactions.count))
-                        )
-                        .font(NuwaFont.sectionHeader(fontScale))
-                        .foregroundStyle(Color.nuwaLabelTertiary)
+                        // Section Header + One-Click Restore All
+                        HStack {
+                            Text(
+                                L10n.t("contextStatusMemoryListTitle", locale: loc)
+                                    .replacingOccurrences(of: "{count}", with: String(stats.activeCompactions.count))
+                            )
+                            .font(NuwaFont.sectionHeader(fontScale))
+                            .foregroundStyle(Color.nuwaLabelTertiary)
+                            Spacer()
+                            if !stats.activeCompactions.isEmpty {
+                                Button(loc == .zhCN ? "全部还原原文" : "Restore All") {
+                                    chatStore.clearSessionCompactions(sessionId)
+                                    chatStore.showToast(loc == .zhCN ? "已还原当前对话全部原文" : "All compacted memories restored")
+                                }
+                                .font(NuwaFont.caption(fontScale))
+                                .foregroundStyle(Color.red)
+                                .disabled(chatStore.isGenerating || chatStore.importingHistory)
+                            }
+                        }
                         .padding(.horizontal, 6)
                         .padding(.top, 2)
 

@@ -311,6 +311,7 @@ final class ChatStore: ObservableObject {
     private var saveToken: UUID?
     private var lastIcloudBackupAt: Date?
     private var manuallyRenamedSessions: Set<UUID> = []
+    private var sessionsRequiring1M: Set<UUID> = []
     private var rejectedHistoryImageOrder: [String] = []
     private var rejectedHistoryImageIds: Set<String> = []
     private static let rejectedHistoryImagesStorageKey = "nuwa_rejected_history_images"
@@ -432,7 +433,7 @@ final class ChatStore: ObservableObject {
 
     private static func isTransientBackgroundDisconnect(_ error: Error) -> Bool {
         if error is CancellationError { return false }
-        if case AIClientError.interruptedStream = error { return true }
+        // 绝不对已收到 HTTP 200 的 interruptedStream 静默重发，避免重复计费
         let nsError = error as NSError
         if nsError.domain == NSURLErrorDomain {
             return [
@@ -981,18 +982,24 @@ final class ChatStore: ObservableObject {
                         ? AttachmentStore.normalizeImageForUpload(data: rawData, fileName: file.name)
                         : (data: rawData, fileName: file.name, mimeType: file.mimeType)
                     let purpose = AttachmentStore.uploadPurpose(fileName: normalized.fileName, isImage: file.isImage)
-                    if let serverId = try? await AIClient.uploadFile(
-                        data: normalized.data,
-                        fileName: normalized.fileName,
-                        mimeType: normalized.mimeType,
-                        purpose: purpose,
-                        secret: secret,
-                        useAccount: useAccount,
-                        baseUrl: baseUrl,
-                        apiProtocol: apiProtocol
-                    ) {
+                    do {
+                        let serverId = try await AIClient.uploadFile(
+                            data: normalized.data,
+                            fileName: normalized.fileName,
+                            mimeType: normalized.mimeType,
+                            purpose: purpose,
+                            secret: secret,
+                            useAccount: useAccount,
+                            baseUrl: baseUrl,
+                            apiProtocol: apiProtocol
+                        )
                         uploadedMap[file.id] = serverId
                         saveServerIds(sessionId: sessionId, map: [file.id: serverId], scope: currentScope)
+                    } catch AIClientError.httpError(let code, let msg) where code == 401 || code == 402 {
+                        // 余额不足（402）或鉴权失效（401）立即短路，避免几十张历史图连打 /files 402
+                        throw AIClientError.httpError(code, msg)
+                    } catch {
+                        // 单张历史附件失败跳过，不影响本轮消息
                     }
                 }
             }
@@ -1060,7 +1067,7 @@ final class ChatStore: ObservableObject {
             let supportsReplyHaptics = UIDevice.current.userInterfaceIdiom == .phone
             var lastReplyHaptic: TimeInterval?
             var replyHaptics: UIImpactFeedbackGenerator?
-            var omitExtendedFor1M = false
+            var omitExtendedFor1M = !searchEnabled && sessionsRequiring1M.contains(sessionId)
             var fileRetryAttempt = 0
             var skippedBadImages = 0
             var imageCap = AIClient.maxRequestImages
@@ -1081,6 +1088,7 @@ final class ChatStore: ObservableObject {
                 guard generationID == generation else { return }
                 var receivedContent = false
                 var working: ChatMessage?
+                var attemptStartedAt: TimeInterval = 0
                 let currentOpenAIFileStyle: OpenAIFileBlockStyle = openAIFileStyleOverride
                     ?? (AIClient.openAIFileCapability(for: baseUrl) == .openaiNested ? .openaiNested : .deepseekFlat)
                 let activeOpenAISearchMode: OpenAISearchMode = (isOpenAIMode && searchEnabled && !omitExtendedFor1M)
@@ -1110,7 +1118,7 @@ final class ChatStore: ObservableObject {
                         if prefixReply == nil {
                             let currentSession = sessions.first(where: { $0.id == sessionId })
                             let initialCompactions = currentSession?.compactions
-                            let autoCompactEnabled = currentSession?.autoCompact == true
+                            let autoCompactEnabled = settings.autoCompactEnabled && currentSession?.autoCompact == true
                             if autoCompactEnabled,
                                ContextCompaction.selectCompactionTarget(
                                    visibleMessages: prepared.history,
@@ -1195,6 +1203,7 @@ final class ChatStore: ObservableObject {
                     }
 
                     do {
+                        attemptStartedAt = Date().timeIntervalSinceReferenceDate
                         for try await event in AIClient.streamChat(params) {
                             guard generationID == generation else { return }
                             draft.status = .streaming
@@ -1346,6 +1355,7 @@ final class ChatStore: ObservableObject {
                     break
                 } catch let err as AIClientError where !receivedContent && !omitExtendedFor1M && err.is32kInputLimit {
                     omitExtendedFor1M = true
+                    sessionsRequiring1M.insert(sessionId)
                     continue
                 } catch AIClientError.tooManyImages(let reportedCap, let message) where !receivedContent {
                     if reportedCap > 0 && reportedCap < imageCap {
@@ -1392,11 +1402,15 @@ final class ChatStore: ObservableObject {
                         || (lastBackgroundedAt.map {
                             $0.timeIntervalSinceReferenceDate >= requestStartedAt.timeIntervalSinceReferenceDate
                         } ?? false)
+                    let attemptElapsed = attemptStartedAt > 0
+                        ? (Date().timeIntervalSinceReferenceDate - attemptStartedAt)
+                        : .infinity
                     if !receivedContent && !backgroundRetryUsed && !Task.isCancelled
                         && backgroundedDuringStream
+                        && attemptElapsed <= 3.0
                         && Self.isTransientBackgroundDisconnect(error) {
                         let elapsed = lastBackgroundedAt.map { Date().timeIntervalSince($0) } ?? 0
-                        let remaining = max(0, 300 - elapsed)
+                        let remaining = max(0, 20 - elapsed)
                         if remaining > 0 {
                             backgroundRetryUsed = true
                             let resumed = await waitForForegroundActive(maxWaitSeconds: remaining)
@@ -1474,7 +1488,8 @@ final class ChatStore: ObservableObject {
 
         let visible = historyOverride ?? session.visibleMessages()
         if source == .auto,
-           session.autoCompact != true
+           !settings.autoCompactEnabled
+               || session.autoCompact != true
                || ContextCompaction.selectCompactionTarget(visibleMessages: visible, compactions: session.compactions, source: .auto) == nil {
             return false
         }
@@ -1616,12 +1631,62 @@ final class ChatStore: ObservableObject {
         scheduleSave(immediate: true)
     }
 
-    func setSessionAutoCompact(_ sessionId: UUID, enabled: Bool) {
+    func clearSessionCompactions(_ sessionId: UUID) {
+        stopCompaction(sessionId)
+        guard let sIdx = sessions.firstIndex(where: { $0.id == sessionId }) else { return }
+        if sessions[sIdx].compactions?.isEmpty == false {
+            sessions[sIdx].compactions = nil
+            scheduleSave(immediate: true)
+        }
+    }
+
+    func setSessionAutoCompact(_ sessionId: UUID, enabled: Bool, settings: SettingsStore? = nil) {
+        if enabled, let settings, !settings.autoCompactEnabled {
+            settings.autoCompactEnabled = true
+        }
         guard let sIdx = sessions.firstIndex(where: { $0.id == sessionId }),
               sessions[sIdx].hasLoadedMessages
         else { return }
         if (sessions[sIdx].autoCompact == true) == enabled { return }
         sessions[sIdx].autoCompact = enabled
+        scheduleSave(immediate: true)
+    }
+
+    func disableAllAutoCompact(settings: SettingsStore) {
+        settings.autoCompactEnabled = false
+        for id in Array(compactionTasks.keys) { stopCompaction(id) }
+        for idx in sessions.indices where sessions[idx].autoCompact == true {
+            sessions[idx].autoCompact = false
+        }
+        let legacyURL = Self.storageURL
+        Self.persistenceQueue.async {
+            _ = try? Self.persistence.updateAllCompactions(clearSpans: false, legacyURL: legacyURL)
+        }
+        scheduleSave(immediate: true)
+    }
+
+    func clearAllHistoryCompactions(settings: SettingsStore, completion: (@MainActor @Sendable (Int) -> Void)? = nil) {
+        settings.autoCompactEnabled = false
+        for id in Array(compactionTasks.keys) { stopCompaction(id) }
+        var memChanged = 0
+        for idx in sessions.indices {
+            if sessions[idx].autoCompact == true || sessions[idx].compactions?.isEmpty == false {
+                sessions[idx].autoCompact = false
+                sessions[idx].compactions = nil
+                memChanged += 1
+            }
+        }
+        let legacyURL = Self.storageURL
+        let localChanged = memChanged
+        Self.persistenceQueue.async {
+            let dbChanged = (try? Self.persistence.updateAllCompactions(clearSpans: true, legacyURL: legacyURL)) ?? 0
+            let total = max(localChanged, dbChanged)
+            if let completion {
+                Task { @MainActor in
+                    completion(total)
+                }
+            }
+        }
         scheduleSave(immediate: true)
     }
 

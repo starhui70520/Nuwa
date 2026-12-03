@@ -137,7 +137,8 @@ enum AIClientError: LocalizedError {
     }
 
     fileprivate func invalidatedFiles(in messages: [[String: Any]]) -> AIClientError? {
-        guard case .httpError(400, let message) = self,
+        guard case .httpError(let code, let message) = self,
+              code == 400 || code == 422,
               message.range(
                 of: #"file_ids? do(?:es)? not exist or (?:are|is) not created under your account|file data not found for file_id|(?:\.source)?\.?file_id[:\s]+invalid file_id|invalid file_id"#,
                 options: [.regularExpression, .caseInsensitive]
@@ -970,6 +971,12 @@ enum AIClient {
             previousReminder = normalized
         }
 
+        let currentScope = providerScope(
+            apiProtocol: params.apiProtocol,
+            useAccount: params.useAccount,
+            baseUrl: params.baseUrl,
+            secret: params.secret
+        )
         let projected = ContextCompaction.projectContextItems(history: params.history, compactions: params.compactions)
         for item in projected {
             switch item {
@@ -985,7 +992,11 @@ enum AIClient {
                         ? recalledPrefix
                         : "\(recalledPrefix)\n\n\(effectiveQuestion.content)"
                 }
-                guard let (message, hasFile) = buildAnthropicUserMessage(effectiveQuestion, rejectedFileIds: params.rejectedFileIds)
+                guard let (message, hasFile) = buildAnthropicUserMessage(
+                    effectiveQuestion,
+                    rejectedFileIds: params.rejectedFileIds,
+                    currentScope: currentScope
+                )
                 else { continue }
                 let blocks = buildAnthropicAssistantBlocks(reply, includeReadLinks: isDeepSeekTarget)
                 guard !blocks.isEmpty else { continue }
@@ -997,7 +1008,11 @@ enum AIClient {
         }
 
         appendReminder(params.latestReminder)
-        let (qObj, qHasFile) = buildAnthropicUserMessage(params.question, rejectedFileIds: [])
+        let (qObj, qHasFile) = buildAnthropicUserMessage(
+            params.question,
+            rejectedFileIds: [],
+            currentScope: currentScope
+        )
             ?? (["role": "user", "content": params.question.content], false)
         hasAnyFile = hasAnyFile || qHasFile
         payloadMessages.append(qObj)
@@ -1341,9 +1356,15 @@ enum AIClient {
         return ([], false)
     }
 
-    private static func buildAnthropicUserMessage(_ message: ChatMessage, rejectedFileIds: Set<String>) -> ([String: Any], Bool)? {
+    private static func buildAnthropicUserMessage(
+        _ message: ChatMessage,
+        rejectedFileIds: Set<String>,
+        currentScope: String
+    ) -> ([String: Any], Bool)? {
         let uploadedFiles = message.files.filter { file in
-            guard let fid = file.serverId else { return false }
+            guard isServerIdUsable(file.serverId, scope: file.serverIdScope, currentScope: currentScope, isOpenAI: false),
+                  let fid = file.serverId
+            else { return false }
             return !(file.isImage && rejectedFileIds.contains(fid))
         }
         guard !uploadedFiles.isEmpty else {

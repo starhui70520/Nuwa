@@ -61,6 +61,7 @@ final class SettingsStore: ObservableObject {
         static let ttsVoice = "nuwa.ttsVoice"
         static let speechEngine = "nuwa.speechEngine"
         static let icloudAutoBackup = "nuwa.icloudAutoBackup"
+        static let autoCompactEnabled = "nuwa.autoCompactEnabled"
         static let location = "nuwa.location"
         static let locale = "nuwa.locale"
         static let themePreference = "nuwa.themePreference"
@@ -185,6 +186,10 @@ final class SettingsStore: ObservableObject {
         didSet { UserDefaults.standard.set(icloudAutoBackup, forKey: Keys.icloudAutoBackup) }
     }
 
+    @Published var autoCompactEnabled: Bool {
+        didSet { UserDefaults.standard.set(autoCompactEnabled, forKey: Keys.autoCompactEnabled) }
+    }
+
     @Published var location: UserLocation? {
         didSet {
             if let location, let data = try? JSONEncoder().encode(location) {
@@ -295,6 +300,7 @@ final class SettingsStore: ObservableObject {
         ttsVoice = TtsVoiceOption(rawValue: defaults.string(forKey: Keys.ttsVoice) ?? "") ?? .stella
         speechEngine = SpeechEngineOption(rawValue: defaults.string(forKey: Keys.speechEngine) ?? "") ?? .auto
         icloudAutoBackup = defaults.bool(forKey: Keys.icloudAutoBackup)
+        autoCompactEnabled = defaults.bool(forKey: Keys.autoCompactEnabled)
         if let locData = defaults.data(forKey: Keys.location),
            let decodedLoc = try? JSONDecoder().decode(UserLocation.self, from: locData) {
             location = decodedLoc
@@ -613,9 +619,17 @@ final class SettingsStore: ObservableObject {
         }
     }
 
+    private var postReplyBalanceTask: Task<Void, Never>?
+
     func schedulePostReplyBalanceRefresh() {
-        Task {
+        postReplyBalanceTask?.cancel()
+        postReplyBalanceTask = Task {
             try? await Task.sleep(nanoseconds: 2_500_000_000)
+            guard !Task.isCancelled else { return }
+            await refreshBalance(force: true)
+            // DeepSeek 官方余额常有 5~15 秒延迟入账，二次补刷避免下次打开 App 余额突降
+            try? await Task.sleep(nanoseconds: 9_500_000_000)
+            guard !Task.isCancelled else { return }
             await refreshBalance(force: true)
         }
     }

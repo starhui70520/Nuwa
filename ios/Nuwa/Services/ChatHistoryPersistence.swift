@@ -117,6 +117,33 @@ final class ChatHistoryPersistence {
         savedPayloads = savedPayloads.filter { $0.key == id }
     }
 
+    func updateAllCompactions(clearSpans: Bool, legacyURL: URL) throws -> Int {
+        let db = try Database(url: Self.databaseURL(for: legacyURL))
+        var changedCount = 0
+        try db.transaction {
+            if clearSpans {
+                try db.run("""
+                    UPDATE sessions
+                    SET payload = CAST(json_remove(CAST(payload AS TEXT), '$.compactions', '$.autoCompact') AS BLOB)
+                    WHERE json_type(CAST(payload AS TEXT), '$.compactions') IS NOT NULL
+                       OR json_type(CAST(payload AS TEXT), '$.autoCompact') IS NOT NULL
+                    """)
+            } else {
+                try db.run("""
+                    UPDATE sessions
+                    SET payload = CAST(json_remove(CAST(payload AS TEXT), '$.autoCompact') AS BLOB)
+                    WHERE json_type(CAST(payload AS TEXT), '$.autoCompact') IS NOT NULL
+                    """)
+            }
+            changedCount = try db.statement("SELECT changes()") { statement in
+                try db.check(sqlite3_step(statement), expecting: SQLITE_ROW)
+                return Int(sqlite3_column_int(statement, 0))
+            }
+        }
+        savedPayloads.removeAll()
+        return changedCount
+    }
+
     func loadSession(_ id: UUID, legacyURL: URL) throws -> ChatSession {
         let session = try Self.withSessionLoader(legacyURL: legacyURL) { read in try read(id) }
         savedPayloads = [id: session]

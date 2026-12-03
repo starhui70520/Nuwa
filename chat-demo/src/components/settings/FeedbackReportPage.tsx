@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import {
   collectDeviceInfo,
   getAppLogs,
@@ -7,7 +7,37 @@ import {
   type AppDeviceInfo,
   type AppLogEntry,
 } from '../../services/errorLog.js'
+import { DeepSeekMigration, isNativeAndroid } from '../../services/nativeBridge.js'
 import { Button } from '../base/Button.js'
+
+const FEEDBACK_QQ_GROUP = '4502059'
+const FEEDBACK_QQ_GROUP_URI =
+  `mqqapi://card/show_pslcard?src_type=internal&version=1&uin=${FEEDBACK_QQ_GROUP}&card_type=group&source=qrcode`
+
+const copyText = async (text: string): Promise<boolean> => {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text)
+      return true
+    }
+  } catch {
+    // 降级到传统选区复制，兼容旧版 Android WebView
+  }
+  try {
+    const textarea = document.createElement('textarea')
+    textarea.value = text
+    textarea.setAttribute('readonly', '')
+    textarea.style.position = 'fixed'
+    textarea.style.opacity = '0'
+    document.body.appendChild(textarea)
+    textarea.select()
+    const ok = document.execCommand('copy')
+    document.body.removeChild(textarea)
+    return ok
+  } catch {
+    return false
+  }
+}
 
 export const FeedbackReportPage = () => {
   const [issueType, setIssueType] = useState<string>(ISSUE_TYPE_OPTIONS[0])
@@ -21,11 +51,121 @@ export const FeedbackReportPage = () => {
   const [submitError, setSubmitError] = useState<string | null>(null)
   const [reportCode, setReportCode] = useState<string | null>(null)
   const [copied, setCopied] = useState(false)
+  const [qqCopied, setQqCopied] = useState(false)
+  const [qqHint, setQqHint] = useState<string | null>(null)
+  const qqHintTimerRef = useRef<number | null>(null)
 
   useEffect(() => {
     setLogs(getAppLogs())
     void collectDeviceInfo().then(setDeviceInfo)
+    return () => {
+      if (qqHintTimerRef.current !== null) {
+        window.clearTimeout(qqHintTimerRef.current)
+      }
+    }
   }, [])
+
+  const showQqNotice = (message: string, markCopied = false) => {
+    if (qqHintTimerRef.current !== null) {
+      window.clearTimeout(qqHintTimerRef.current)
+    }
+    setQqHint(message)
+    if (markCopied) {
+      setQqCopied(true)
+    }
+    qqHintTimerRef.current = window.setTimeout(() => {
+      setQqHint(null)
+      setQqCopied(false)
+      qqHintTimerRef.current = null
+    }, 3200)
+  }
+
+  const handleCopyQqGroup = async () => {
+    const ok = await copyText(FEEDBACK_QQ_GROUP)
+    if (ok) {
+      showQqNotice(`已复制 QQ 群号 ${FEEDBACK_QQ_GROUP}，可在 QQ 搜索加群`, true)
+    }
+  }
+
+  const handleOpenQqGroup = async () => {
+    if (isNativeAndroid()) {
+      try {
+        const res = await DeepSeekMigration.openQQGroup({ groupNumber: FEEDBACK_QQ_GROUP })
+        if (res?.opened) {
+          return
+        }
+      } catch {
+        // 降级复制群号
+      }
+      const ok = await copyText(FEEDBACK_QQ_GROUP)
+      showQqNotice(
+        ok
+          ? `未检测到手机 QQ，已复制群号 ${FEEDBACK_QQ_GROUP}，可在 QQ 搜索加群`
+          : `未检测到手机 QQ，请手动搜索群号 ${FEEDBACK_QQ_GROUP}`,
+        ok
+      )
+      return
+    }
+    const ok = await copyText(FEEDBACK_QQ_GROUP)
+    window.location.href = FEEDBACK_QQ_GROUP_URI
+    showQqNotice(
+      ok
+        ? `正在尝试拉起 QQ，如未跳转已复制群号 ${FEEDBACK_QQ_GROUP}`
+        : `正在尝试拉起 QQ，群号：${FEEDBACK_QQ_GROUP}`,
+      ok
+    )
+  }
+
+  const renderQqGroupCard = () => (
+    <div
+      style={{
+        padding: '14px 16px',
+        borderRadius: '16px',
+        backgroundColor: 'var(--dsw-alias-bg-layer-2, rgba(128,128,128,0.08))',
+        display: 'flex',
+        flexDirection: 'column',
+        gap: '10px',
+        textAlign: 'left',
+      }}
+    >
+      <div
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: '12px',
+          flexWrap: 'wrap',
+        }}
+      >
+        <div style={{ minWidth: 0, flex: '1 1 180px' }}>
+          <div style={{ fontSize: '14px', fontWeight: 600, marginBottom: '2px' }}>
+            官方反馈交流 QQ 群
+          </div>
+          <div
+            style={{
+              fontSize: '12px',
+              color: 'var(--dsw-alias-label-secondary, #666)',
+              lineHeight: '18px',
+            }}
+          >
+            群号：<span style={{ fontFamily: 'monospace', fontWeight: 600 }}>{FEEDBACK_QQ_GROUP}</span>
+            {reportCode ? ' · 可直接进群发送上方记录码' : ' · 欢迎进群反馈问题或交流使用'}
+          </div>
+        </div>
+        <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+          <Button variant="primary" size="s" onClick={() => void handleOpenQqGroup()}>
+            打开 QQ 加群
+          </Button>
+          <Button variant="outlined" size="s" onClick={() => void handleCopyQqGroup()}>
+            {qqCopied ? '已复制群号' : '复制群号'}
+          </Button>
+        </div>
+      </div>
+      {qqHint ? (
+        <div style={{ fontSize: '12px', color: '#4d6bfe', lineHeight: '18px' }}>{qqHint}</div>
+      ) : null}
+    </div>
+  )
 
   const handleSubmit = async () => {
     if (!description.trim()) {
@@ -54,77 +194,79 @@ export const FeedbackReportPage = () => {
     if (!reportCode) {
       return
     }
-    try {
-      await navigator.clipboard.writeText(reportCode)
-      setCopied(true)
+    const ok = await copyText(reportCode)
+    setCopied(ok)
+    if (ok) {
       window.setTimeout(() => setCopied(false), 2000)
-    } catch {
-      setCopied(false)
     }
   }
 
   if (reportCode) {
     return (
-      <div
-        style={{
-          padding: '20px',
-          borderRadius: '16px',
-          backgroundColor: 'var(--dsw-alias-bg-layer-2, rgba(128,128,128,0.08))',
-          textAlign: 'center',
-        }}
-      >
-        <div style={{ fontSize: '16px', fontWeight: 600, marginBottom: '8px' }}>
-          日志上报成功
-        </div>
+      <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
         <div
           style={{
-            fontSize: '13px',
-            color: 'var(--dsw-alias-label-secondary, #666)',
-            marginBottom: '16px',
-            lineHeight: '20px',
+            padding: '20px',
+            borderRadius: '16px',
+            backgroundColor: 'var(--dsw-alias-bg-layer-2, rgba(128,128,128,0.08))',
+            textAlign: 'center',
           }}
         >
-          请将下方记录码发给开发者，我们会根据记录码快速定位并修复您遇到的问题。
-        </div>
-        <div
-          style={{
-            padding: '14px 16px',
-            borderRadius: '12px',
-            backgroundColor: 'var(--dsw-alias-bg-base, #fff)',
-            border: '1px solid var(--dsw-alias-border-l1, rgba(128,128,128,0.2))',
-            fontFamily: 'monospace',
-            fontSize: '22px',
-            fontWeight: 700,
-            letterSpacing: '1.5px',
-            marginBottom: '16px',
-            userSelect: 'all',
-          }}
-        >
-          {reportCode}
-        </div>
-        <div style={{ display: 'flex', gap: '10px', justifyContent: 'center', flexWrap: 'wrap' }}>
-          <Button variant="primary" size="m" onClick={() => void handleCopyCode()}>
-            {copied ? '已复制记录码' : '复制记录码'}
-          </Button>
-          <Button
-            variant="outlined"
-            size="m"
-            onClick={() => {
-              setReportCode(null)
-              setDescription('')
-              setSubmitError(null)
-              setLogs(getAppLogs())
+          <div style={{ fontSize: '16px', fontWeight: 600, marginBottom: '8px' }}>
+            日志上报成功
+          </div>
+          <div
+            style={{
+              fontSize: '13px',
+              color: 'var(--dsw-alias-label-secondary, #666)',
+              marginBottom: '16px',
+              lineHeight: '20px',
             }}
           >
-            继续提交新反馈
-          </Button>
+            请将下方记录码发给开发者，我们会根据记录码快速定位并修复您遇到的问题。
+          </div>
+          <div
+            style={{
+              padding: '14px 16px',
+              borderRadius: '12px',
+              backgroundColor: 'var(--dsw-alias-bg-base, #fff)',
+              border: '1px solid var(--dsw-alias-border-l1, rgba(128,128,128,0.2))',
+              fontFamily: 'monospace',
+              fontSize: '22px',
+              fontWeight: 700,
+              letterSpacing: '1.5px',
+              marginBottom: '16px',
+              userSelect: 'all',
+            }}
+          >
+            {reportCode}
+          </div>
+          <div style={{ display: 'flex', gap: '10px', justifyContent: 'center', flexWrap: 'wrap' }}>
+            <Button variant="primary" size="m" onClick={() => void handleCopyCode()}>
+              {copied ? '已复制记录码' : '复制记录码'}
+            </Button>
+            <Button
+              variant="outlined"
+              size="m"
+              onClick={() => {
+                setReportCode(null)
+                setDescription('')
+                setSubmitError(null)
+                setLogs(getAppLogs())
+              }}
+            >
+              继续提交新反馈
+            </Button>
+          </div>
         </div>
+        {renderQqGroupCard()}
       </div>
     )
   }
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
+      {renderQqGroupCard()}
       <div
         style={{
           padding: '16px',

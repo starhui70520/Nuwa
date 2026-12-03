@@ -75,6 +75,8 @@ type Settings = {
   ttsMuted: boolean
   speechEngine: SpeechEngine
   icloudAutoBackup: boolean
+  /** 上下文自动压缩全局总开关（默认关闭；关闭后全局禁止自动压缩，不影响已有原文记录） */
+  autoCompactEnabled: boolean
   thinking: boolean
   search: boolean
   siderCollapsed: boolean
@@ -106,6 +108,7 @@ const KEYS = {
   ttsMuted: 'chat-demo:tts-muted',
   speechEngine: 'chat-demo:speech-engine',
   icloudAutoBackup: 'chat-demo:icloud-auto-backup',
+  autoCompactEnabled: 'chat-demo:auto-compact-enabled',
   thinking: 'chat-demo:thinking',
   search: 'chat-demo:search',
   siderCollapsed: 'chat-demo:sider-collapsed',
@@ -293,6 +296,7 @@ export const useSettings = create<Settings>(() => ({
   ttsMuted: read(KEYS.ttsMuted) !== 'false',
   speechEngine: initialSpeechEngine(),
   icloudAutoBackup: read(KEYS.icloudAutoBackup) === 'true',
+  autoCompactEnabled: read(KEYS.autoCompactEnabled) === 'true',
   thinking: read(KEYS.thinking) === 'true',
   search: read(KEYS.search) === 'true',
   siderCollapsed: read(KEYS.siderCollapsed) === 'true',
@@ -374,6 +378,11 @@ export const setSpeechEngine = (speechEngine: SpeechEngine) => {
 export const setIcloudAutoBackup = (icloudAutoBackup: boolean) => {
   write(KEYS.icloudAutoBackup, String(icloudAutoBackup))
   useSettings.setState({ icloudAutoBackup })
+}
+
+export const setAutoCompactEnabled = (autoCompactEnabled: boolean) => {
+  write(KEYS.autoCompactEnabled, String(autoCompactEnabled))
+  useSettings.setState({ autoCompactEnabled })
 }
 
 export const setTtsMuted = (ttsMuted: boolean) => {

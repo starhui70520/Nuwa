@@ -69,7 +69,10 @@ const hasExistingLoginInLocalStorage = (): boolean => {
   }
 }
 
-const mirrorSessionToVault = (session: Session) => {
+const pendingVaultMirrors = new Map<string, Session>()
+let vaultMirrorTimer: ReturnType<typeof setTimeout> | null = null
+
+const flushVaultMirrorNow = (session: Session) => {
   if (!isNativeAndroid()) {
     return
   }
@@ -81,10 +84,48 @@ const mirrorSessionToVault = (session: Session) => {
   }
 }
 
+/** 立即刷出所有待镜像到 Android 原生保险库的会话（切后台 / pagehide 时调用） */
+export const flushPendingVaultMirrors = (): void => {
+  if (vaultMirrorTimer !== null) {
+    clearTimeout(vaultMirrorTimer)
+    vaultMirrorTimer = null
+  }
+  if (pendingVaultMirrors.size === 0) {
+    return
+  }
+  const batch = Array.from(pendingVaultMirrors.values())
+  pendingVaultMirrors.clear()
+  for (const session of batch) {
+    if (!deletedInVaultEpoch.has(session.id)) {
+      flushVaultMirrorNow(session)
+    }
+  }
+}
+
+/** 合并同一会话的短时间连续镜像，延后到当前事件循环后执行，避免超大对话 JSON.stringify 阻塞 IndexedDB 事务导致 TimeoutError。 */
+const mirrorSessionToVault = (session: Session) => {
+  if (!isNativeAndroid()) {
+    return
+  }
+  deletedInVaultEpoch.delete(session.id)
+  pendingVaultMirrors.set(session.id, session)
+  if (vaultMirrorTimer === null) {
+    vaultMirrorTimer = setTimeout(() => {
+      vaultMirrorTimer = null
+      flushPendingVaultMirrors()
+    }, 80)
+  }
+}
+
 /** 仅在用户主动确认「删除所有对话」时同步清空 Android 原生会话保险库。 */
 export const clearNativeVault = async (): Promise<void> => {
   vaultEpoch += 1
   deletedInVaultEpoch.clear()
+  pendingVaultMirrors.clear()
+  if (vaultMirrorTimer !== null) {
+    clearTimeout(vaultMirrorTimer)
+    vaultMirrorTimer = null
+  }
   await clearNativeVaultSessions()
 }
 
@@ -209,8 +250,9 @@ const isConnectionClosedError = (error: unknown): boolean => {
     error.name === 'InvalidStateError' ||
     error.name === 'AbortError' ||
     error.name === 'TransactionInactiveError' ||
+    error.name === 'TimeoutError' ||
     error.name === 'UnknownError' ||
-    /database connection is closing|connection.*closed|backing store|transaction.*abort|inactive/i.test(
+    /database connection is closing|connection.*closed|backing store|transaction.*abort|timed out|timeout|inactive/i.test(
       error.message
     )
   )
@@ -368,26 +410,38 @@ export const loadSession = async (id: string): Promise<Session | undefined> => {
 }
 
 export const saveSession = async (session: Session, files: StoredFile[] = []): Promise<void> => {
-  // 先向 Android 原生保险库异步原子落盘，即使随后 IndexedDB 连接意外中断也能保住本轮记录
+  // 异步合并镜像到 Android 原生保险库，既保底防丢，又避免大对象同步 JSON.stringify 阻塞 IndexedDB 事务
   mirrorSessionToVault(session)
   await withDbReconnect(async (db) => {
     const summary = storedSummary(session)
+    if (files.length === 0) {
+      // 无新增附件时不锁 files 存储；同一同步轮次管线化提交全部 put，消除事务空闲超时（TimeoutError）
+      const tx = db.transaction(['sessions', 'sessionSummaries'], 'readwrite')
+      try {
+        await Promise.all([
+          tx.objectStore('sessions').put(session),
+          tx.objectStore('sessionSummaries').put(summary),
+          tx.done,
+        ])
+      } catch (error) {
+        abortTransaction(tx)
+        throw error
+      }
+      return
+    }
     const tx = db.transaction(['sessions', 'sessionSummaries', 'files'], 'readwrite')
-    await Promise.all([
-      (async () => {
-        try {
-          for (const file of files) {
-            await tx.objectStore('files').put(file)
-          }
-          await tx.objectStore('sessions').put(session)
-          await tx.objectStore('sessionSummaries').put(summary)
-        } catch (error) {
-          abortTransaction(tx)
-          throw error
-        }
-      })(),
-      tx.done,
-    ])
+    try {
+      const fileStore = tx.objectStore('files')
+      await Promise.all([
+        ...files.map((file) => fileStore.put(file)),
+        tx.objectStore('sessions').put(session),
+        tx.objectStore('sessionSummaries').put(summary),
+        tx.done,
+      ])
+    } catch (error) {
+      abortTransaction(tx)
+      throw error
+    }
   })
 }
 
@@ -457,6 +511,7 @@ export const setSessionPinned = async (id: string, pinnedAt: number | undefined)
 export const deleteSession = async (sessionId: string): Promise<void> => {
   // 先删原生保险库再删 IndexedDB，防止中途强杀导致已删除会话在下次启动被恢复
   deletedInVaultEpoch.add(sessionId)
+  pendingVaultMirrors.delete(sessionId)
   await deleteSessionFromNativeVault(sessionId)
   await withDbReconnect(async (db) => {
     const tx = db.transaction(['sessions', 'sessionSummaries', 'files'], 'readwrite')
@@ -492,6 +547,10 @@ export const saveFiles = (files: StoredFile[]): Promise<void> => putFiles('files
 
 export const loadFile = async (id: string): Promise<Blob | undefined> =>
   withDbReconnect(async (db) => (await db.get('files', id))?.blob)
+
+/** 仅检查文件原件是否存在（不读取 Blob 字节，零内存占用，供流式导出首阶段生成会话索引） */
+export const hasFile = async (id: string): Promise<boolean> =>
+  withDbReconnect(async (db) => (await db.getKey('files', id)) !== undefined)
 
 /** 清空导入暂存：开始导入前清除上次中断（如关闭页面）遗留的数据，导入失败后清除本次写入。 */
 export const clearStaging = async (): Promise<void> => {
@@ -874,6 +933,81 @@ const sessionMatchesKeyword = (session: Session, q: string): boolean => {
     }
   }
   return false
+}
+
+/** 统计全部本地会话中开启了自动压缩或存在记忆压缩块的会话数（分片只读，不阻塞主线程） */
+export const inspectAllSessionsCompaction = async (): Promise<{
+  withAutoCompact: number
+  withCompactions: number
+}> => {
+  const db = await getDB()
+  const allKeys = await db.getAllKeys('sessions')
+  let withAutoCompact = 0
+  let withCompactions = 0
+  const batchSize = isLowPerfDevice() ? 20 : 40
+  for (let offset = 0; offset < allKeys.length; offset += batchSize) {
+    const keys = allKeys.slice(offset, offset + batchSize)
+    const tx = db.transaction('sessions', 'readonly')
+    tx.done.catch(() => {})
+    const sessions = await Promise.all(keys.map((id) => tx.store.get(id)))
+    for (const session of sessions) {
+      if (!session) {
+        continue
+      }
+      if (session.autoCompact === true) {
+        withAutoCompact += 1
+      }
+      if (session.compactions && session.compactions.length > 0) {
+        withCompactions += 1
+      }
+    }
+    await yieldToMain()
+  }
+  return { withAutoCompact, withCompactions }
+}
+
+/** 分片批量更新所有满足条件的本地会话（用于一键关闭全部自动压缩 / 一键还原全部压缩记忆） */
+export const bulkUpdateSessions = async (
+  transform: (session: Session) => Session | null
+): Promise<string[]> => {
+  const db = await getDB()
+  const allKeys = await db.getAllKeys('sessions')
+  const updatedIds: string[] = []
+  const batchSize = isLowPerfDevice() ? 16 : 32
+  for (let offset = 0; offset < allKeys.length; offset += batchSize) {
+    const keys = allKeys.slice(offset, offset + batchSize)
+    const changed: Session[] = []
+    await withDbReconnect(async (conn) => {
+      const readTx = conn.transaction('sessions', 'readonly')
+      readTx.done.catch(() => {})
+      const loaded = await Promise.all(keys.map((id) => readTx.store.get(id)))
+      for (const session of loaded) {
+        if (!session) {
+          continue
+        }
+        const next = transform(session)
+        if (next) {
+          changed.push(next)
+        }
+      }
+      if (changed.length === 0) {
+        return
+      }
+      const writeTx = conn.transaction('sessions', 'readwrite')
+      try {
+        await Promise.all([...changed.map((item) => writeTx.store.put(item)), writeTx.done])
+      } catch (error) {
+        abortTransaction(writeTx)
+        throw error
+      }
+    })
+    for (const item of changed) {
+      updatedIds.push(item.id)
+      mirrorSessionToVault(item)
+    }
+    await yieldToMain()
+  }
+  return updatedIds
 }
 
 /** 按关键词分片扫描本地会话正文，跳过已标题命中的会话并定期让出主线程，返回命中的会话 ID 集合 */

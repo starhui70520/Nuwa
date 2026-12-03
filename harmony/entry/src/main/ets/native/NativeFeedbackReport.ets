@@ -13,6 +13,10 @@ interface NativeDiagnosticsPreview {
   recentLogs: NativeFeedbackLog[];
 }
 
+const FEEDBACK_QQ_GROUP = '4502059';
+const FEEDBACK_QQ_GROUP_URI =
+  `mqqapi://card/show_pslcard?src_type=internal&version=1&uin=${FEEDBACK_QQ_GROUP}&card_type=group&source=qrcode`;
+
 @Component
 export struct NativeFeedbackReport {
   @Prop fontScale: number = 1;
@@ -32,7 +36,10 @@ export struct NativeFeedbackReport {
   @State private submitError: string = '';
   @State private reportCode: string = '';
   @State private copied: boolean = false;
+  @State private qqCopied: boolean = false;
+  @State private qqHint: string = '';
   private copyTimer: number = -1;
+  private qqTimer: number = -1;
 
   aboutToAppear(): void {
     void this.refreshLogs();
@@ -40,6 +47,7 @@ export struct NativeFeedbackReport {
 
   aboutToDisappear(): void {
     if (this.copyTimer >= 0) clearTimeout(this.copyTimer);
+    if (this.qqTimer >= 0) clearTimeout(this.qqTimer);
   }
 
   private host(): common.UIAbilityContext {
@@ -103,6 +111,82 @@ export struct NativeFeedbackReport {
     } catch {
       this.copied = false;
     }
+  }
+
+  private async copyQqGroup(notInstalledFallback: boolean): Promise<void> {
+    let copiedOk = false;
+    try {
+      const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, FEEDBACK_QQ_GROUP);
+      await pasteboard.getSystemPasteboard().setData(data);
+      copiedOk = true;
+    } catch {
+      copiedOk = false;
+    }
+    this.qqCopied = copiedOk;
+    if (notInstalledFallback) {
+      this.qqHint = copiedOk
+        ? this.label(
+            `未检测到手机 QQ，已复制群号 ${FEEDBACK_QQ_GROUP}，可在 QQ 搜索加群`,
+            `QQ was not detected. Copied group ${FEEDBACK_QQ_GROUP} to clipboard.`)
+        : this.label(
+            `未检测到手机 QQ，请手动搜索群号 ${FEEDBACK_QQ_GROUP}`,
+            `QQ was not detected. Search group ${FEEDBACK_QQ_GROUP} in QQ.`);
+    } else if (copiedOk) {
+      this.qqHint = this.label(
+        `已复制 QQ 群号 ${FEEDBACK_QQ_GROUP}，可在 QQ 搜索加群`,
+        `Copied QQ group ${FEEDBACK_QQ_GROUP} to clipboard.`);
+    }
+    if (this.qqTimer >= 0) clearTimeout(this.qqTimer);
+    this.qqTimer = setTimeout(() => {
+      this.qqCopied = false;
+      this.qqHint = '';
+      this.qqTimer = -1;
+    }, 3200);
+  }
+
+  private async openQqGroup(): Promise<void> {
+    try {
+      await this.host().openLink(FEEDBACK_QQ_GROUP_URI, { appLinkingOnly: false });
+    } catch {
+      await this.copyQqGroup(true);
+    }
+  }
+
+  @Builder
+  private qqGroupCard() {
+    Column({ space: 10 }) {
+      Column({ space: 3 }) {
+        Text(this.label('官方反馈交流 QQ 群', 'Official Feedback QQ Group'))
+          .fontSize(14 * this.fontScale).fontWeight(FontWeight.Medium).fontColor($r('app.color.native_chat_primary'))
+          .width('100%')
+        Text(this.reportCode.length > 0
+          ? this.label(
+              `群号：${FEEDBACK_QQ_GROUP} · 可直接进群发送上方记录码`,
+              `Group: ${FEEDBACK_QQ_GROUP} · Share the report code above in the group`)
+          : this.label(
+              `群号：${FEEDBACK_QQ_GROUP} · 欢迎进群反馈问题或交流使用`,
+              `Group: ${FEEDBACK_QQ_GROUP} · Join to report issues or discuss Nuwa`))
+          .fontSize(12 * this.fontScale).lineHeight(18 * this.fontScale).fontColor($r('app.color.native_chat_secondary'))
+          .width('100%')
+      }
+      .width('100%')
+      Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(8), cross: LengthMetrics.vp(8) } }) {
+        Button(this.label('打开 QQ 加群', 'Open QQ Group'))
+          .fontSize(13 * this.fontScale).backgroundColor($r('app.color.native_chat_blue'))
+          .onClick(() => { void this.openQqGroup(); })
+        Button(this.qqCopied ? this.label('已复制群号', 'Group copied') : this.label('复制群号', 'Copy group ID'),
+          { buttonStyle: ButtonStyleMode.TEXTUAL })
+          .fontSize(13 * this.fontScale).fontColor($r('app.color.native_chat_blue_text'))
+          .onClick(() => { void this.copyQqGroup(false); })
+      }
+      .width('100%')
+      if (this.qqHint) {
+        Text(this.qqHint).width('100%').fontSize(12 * this.fontScale).lineHeight(18 * this.fontScale)
+          .fontColor($r('app.color.native_chat_blue_text'))
+      }
+    }
+    .alignItems(HorizontalAlign.Start).width('100%').padding(14).borderRadius(12)
+    .backgroundColor($r('app.color.native_chat_field'))
   }
 
   @Builder
@@ -213,7 +297,9 @@ export struct NativeFeedbackReport {
     Column({ space: 12 }) {
       if (this.reportCode) {
         this.reportResult()
+        this.qqGroupCard()
       } else {
+        this.qqGroupCard()
         this.reportForm()
       }
     }

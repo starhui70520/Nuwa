@@ -430,6 +430,7 @@ struct NativeChat {
   private balanceLocale: string = '';
   private balanceRateLimitedUntil: number = 0;
   private balanceRefreshTimer: number = -1;
+  private balanceSettleTimer: number = -1;
   private balanceRefreshEnabled: boolean = true;
   @State private migrationInProgress: boolean = false;
   private migrationNavigationStarted: boolean = false;
@@ -1091,6 +1092,8 @@ struct NativeChat {
   private resetBalance(clearCached: boolean = false): void {
     clearTimeout(this.balanceRefreshTimer);
     this.balanceRefreshTimer = -1;
+    clearTimeout(this.balanceSettleTimer);
+    this.balanceSettleTimer = -1;
     this.balanceRequest?.cancel();
     this.balanceRequest = undefined;
     this.balance = null;
@@ -1177,11 +1180,17 @@ struct NativeChat {
     if (!this.balanceRefreshEnabled || this.signingOut || this.settings.signedOut ||
       this.settings.attachmentBinding !== binding) return;
     clearTimeout(this.balanceRefreshTimer);
+    clearTimeout(this.balanceSettleTimer);
     void this.refreshBalance(true);
     this.balanceRefreshTimer = setTimeout(() => {
       this.balanceRefreshTimer = -1;
       if (this.settings.attachmentBinding === binding) void this.refreshBalance(true);
     }, 2500);
+    // DeepSeek 官方余额常有 5~15 秒延迟入账，二次补刷避免下次打开 App 余额突降
+    this.balanceSettleTimer = setTimeout(() => {
+      this.balanceSettleTimer = -1;
+      if (this.settings.attachmentBinding === binding) void this.refreshBalance(true);
+    }, 12000);
   }
 
   private async connectKey(credential: NativeApiCredential): Promise<void> {
@@ -2837,6 +2846,11 @@ struct NativeChat {
           const result = await this.prepareReplyFile(context, session, config, reply, item);
           if (result.file) {
             prepared.set(item.id, result.file);
+          } else if (result.failure && (result.failure.status === 401 || result.failure.status === 402)) {
+            reply.message.failure = {
+              kind: 'upload', detail: result.failure.detail, status: result.failure.status, uploadFiles: [result.failure],
+            };
+            throw new Error(result.failure.detail);
           }
         }
       }
@@ -2941,7 +2955,13 @@ struct NativeChat {
             }
             imageBudget -= 1;
           }
-          await prepare(item);
+          const histResult = await prepare(item);
+          if (histResult.failure && (histResult.failure.status === 401 || histResult.failure.status === 402)) {
+            reply.message.failure = {
+              kind: 'upload', detail: histResult.failure.detail, status: histResult.failure.status, uploadFiles: [histResult.failure],
+            };
+            throw new Error(histResult.failure.detail);
+          }
         }
       }
     }

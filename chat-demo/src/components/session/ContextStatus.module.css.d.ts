@@ -47,5 +47,26 @@ declare const styles: {
   readonly btnGhostDanger: string
   readonly modalFooter: string
   readonly footerHint: string
+  readonly quickRow: string
+  readonly quickInfo: string
+  readonly quickTitle: string
+  readonly quickDesc: string
+  readonly btnIcon: string
+  readonly sectionHeaderRow: string
+  readonly selectExportToolbar: string
+  readonly selectExportActions: string
+  readonly formatTabs: string
+  readonly formatTab: string
+  readonly formatTabActive: string
+  readonly roundList: string
+  readonly roundItem: string
+  readonly roundItemSelected: string
+  readonly roundCheck: string
+  readonly roundCheckSelected: string
+  readonly roundContent: string
+  readonly roundMeta: string
+  readonly roundPreview: string
+  readonly roundReplyPreview: string
+  readonly exportFooterBtns: string
 }
 export = styles

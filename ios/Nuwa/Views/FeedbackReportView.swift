@@ -7,6 +7,11 @@ struct FeedbackReportView: View {
     @ObservedObject private var logStore = AppLogStore.shared
     @Environment(\.nuwaFontScale) private var fontScale
 
+    private static let qqGroupNumber = "4502059"
+    private static let qqGroupUrl = URL(
+        string: "mqqapi://card/show_pslcard?src_type=internal&version=1&uin=4502059&card_type=group&source=qrcode"
+    )
+
     @State private var issueType = AppLogStore.issueTypeOptions[0]
     @State private var descriptionText = ""
     @State private var contactText = ""
@@ -16,6 +21,8 @@ struct FeedbackReportView: View {
     @State private var submitError: String?
     @State private var reportCode: String?
     @State private var copied = false
+    @State private var qqCopied = false
+    @State private var qqHint: String?
 
     let cardBg: Color
     let fieldBg: Color
@@ -74,7 +81,11 @@ struct FeedbackReportView: View {
                 }
                 .padding(20)
                 .background(cardBg, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+
+                qqGroupCard(hasReportCode: true)
             } else {
+                qqGroupCard(hasReportCode: false)
+
                 VStack(alignment: .leading, spacing: 14) {
                     Text("遇到的问题")
                         .font(NuwaFont.captionMedium(fontScale))
@@ -209,6 +220,85 @@ struct FeedbackReportView: View {
             }
         }
         .padding(.top, 8)
+    }
+
+    @ViewBuilder
+    private func qqGroupCard(hasReportCode: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text("官方反馈交流 QQ 群")
+                    .font(NuwaFont.sized(14, weight: .semibold, scale: fontScale))
+                    .foregroundStyle(Color.nuwaLabelPrimary)
+                Text(
+                    hasReportCode
+                        ? "群号：\(Self.qqGroupNumber) · 可直接进群发送上方记录码"
+                        : "群号：\(Self.qqGroupNumber) · 欢迎进群反馈问题或交流使用"
+                )
+                .font(NuwaFont.badge(fontScale))
+                .foregroundStyle(Color.nuwaLabelSecondary)
+            }
+
+            HStack(spacing: 10) {
+                Button {
+                    openQQGroup()
+                } label: {
+                    Text("打开 QQ 加群")
+                        .font(NuwaFont.sized(13, weight: .semibold, scale: fontScale))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(Color.nuwaBrand, in: Capsule())
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    copyQQGroupNumber(notInstalledFallback: false)
+                } label: {
+                    Text(qqCopied ? "已复制群号" : "复制群号")
+                        .font(NuwaFont.sized(13, weight: .medium, scale: fontScale))
+                        .foregroundStyle(Color.nuwaLabelPrimary)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .nuwaPillSurface()
+                }
+                .buttonStyle(NuwaTactileButtonStyle())
+            }
+
+            if let qqHint {
+                Text(qqHint)
+                    .font(NuwaFont.badge(fontScale))
+                    .foregroundStyle(Color.nuwaBrandText)
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(cardBg, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+    }
+
+    private func openQQGroup() {
+        guard let url = Self.qqGroupUrl else {
+            copyQQGroupNumber(notInstalledFallback: true)
+            return
+        }
+        UIApplication.shared.open(url, options: [:]) { opened in
+            if !opened {
+                DispatchQueue.main.async {
+                    copyQQGroupNumber(notInstalledFallback: true)
+                }
+            }
+        }
+    }
+
+    private func copyQQGroupNumber(notInstalledFallback: Bool) {
+        UIPasteboard.general.string = Self.qqGroupNumber
+        qqCopied = true
+        qqHint = notInstalledFallback
+            ? "未检测到手机 QQ，已复制群号 \(Self.qqGroupNumber)，可在 QQ 搜索加群"
+            : "已复制 QQ 群号 \(Self.qqGroupNumber)，可在 QQ 搜索加群"
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+            qqCopied = false
+            qqHint = nil
+        }
     }
 
     private func submit() async {

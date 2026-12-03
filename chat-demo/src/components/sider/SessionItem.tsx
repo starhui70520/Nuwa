@@ -11,8 +11,7 @@ import {
   IconTrashOutline16,
 } from '../base/icons.js'
 import {
-  exportSession,
-  saveExportArchive,
+  exportAndSaveSession,
   type ExportDestination,
 } from '../../services/chat/backup.js'
 import { renameSession, selectSession, togglePinSession } from '../../services/chat/store.js'
@@ -59,8 +58,7 @@ export const SessionItem = memo(function SessionItem({
     setExportMode(mode)
     void (async () => {
       try {
-        const { name, blob } = await exportSession(session.id)
-        const res = await saveExportArchive(name, blob, mode)
+        const res = await exportAndSaveSession(session.id, mode)
         setExportModalOpen(false)
         if (res.savedPath) {
           showToast({ key: 'historyExportSaved', params: { path: res.savedPath } })

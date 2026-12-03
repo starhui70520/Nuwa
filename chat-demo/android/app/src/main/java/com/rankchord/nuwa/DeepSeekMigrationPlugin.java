@@ -1,6 +1,7 @@
 package com.rankchord.nuwa;
 
 import android.Manifest;
+import android.content.ActivityNotFoundException;
 import android.content.ComponentName;
 import android.content.ContentResolver;
 import android.content.ContentUris;
@@ -42,8 +43,10 @@ import com.getcapacitor.annotation.CapacitorPlugin;
 import com.getcapacitor.annotation.Permission;
 import com.getcapacitor.annotation.PermissionCallback;
 
+import java.io.BufferedOutputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -59,6 +62,12 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.zip.Deflater;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
 
 @CapacitorPlugin(
     name = "DeepSeekMigration",
@@ -101,6 +110,57 @@ public class DeepSeekMigrationPlugin extends Plugin {
     };
     private volatile boolean updateDownloading = false;
     private volatile boolean streamKeepAliveActive = false;
+
+    private static final class StreamingZipSession {
+        final String fileName;
+        final String mode;
+        final File partFile;
+        final FileOutputStream fos;
+        final ZipOutputStream zos;
+        boolean entryOpen = false;
+        boolean closed = false;
+
+        StreamingZipSession(String fileName, String mode, File partFile) throws Exception {
+            this.fileName = fileName;
+            this.mode = mode;
+            this.partFile = partFile;
+            this.fos = new FileOutputStream(partFile);
+            this.zos = new ZipOutputStream(new BufferedOutputStream(this.fos, 65536), StandardCharsets.UTF_8);
+            this.zos.setLevel(Deflater.BEST_SPEED);
+        }
+
+        void closeQuietly(boolean deletePart) {
+            if (!closed) {
+                closed = true;
+                try {
+                    if (entryOpen) {
+                        zos.closeEntry();
+                        entryOpen = false;
+                    }
+                } catch (Exception ignored) {
+                }
+                try {
+                    zos.close();
+                } catch (Exception ignored) {
+                    try {
+                        fos.close();
+                    } catch (Exception ignored2) {
+                    }
+                }
+            }
+            if (deletePart && partFile.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                partFile.delete();
+            }
+        }
+    }
+
+    private final ExecutorService exportZipExecutor = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "nuwa-export-zip");
+        t.setDaemon(true);
+        return t;
+    });
+    private final Map<String, StreamingZipSession> activeZipExports = new ConcurrentHashMap<>();
     @PluginMethod
     public void openExportBrowser(PluginCall call) {
         boolean clearSession = Boolean.TRUE.equals(call.getBoolean("clearSession", false));
@@ -569,6 +629,13 @@ public class DeepSeekMigrationPlugin extends Plugin {
     protected void handleOnDestroy() {
         streamKeepAliveActive = false;
         StreamKeepAliveService.stop(getContext());
+        exportZipExecutor.execute(() -> {
+            for (StreamingZipSession session : activeZipExports.values()) {
+                session.closeQuietly(true);
+            }
+            activeZipExports.clear();
+        });
+        exportZipExecutor.shutdown();
         mainHandler.post(() -> {
             speechActive = false;
             pendingStopCall = null;
@@ -974,6 +1041,38 @@ public class DeepSeekMigrationPlugin extends Plugin {
                 InAppBrowserHelper.getInstance().openUrl(getActivity(), url, dark);
             }
             call.resolve();
+        });
+    }
+
+    @PluginMethod
+    public void openQQGroup(PluginCall call) {
+        final String rawGroup = call.getString("groupNumber", "");
+        final String group = rawGroup != null ? rawGroup.trim() : "";
+        if (!group.matches("^[0-9]{5,15}$")) {
+            JSObject ret = new JSObject();
+            ret.put("opened", false);
+            call.resolve(ret);
+            return;
+        }
+        final String uri = "mqqapi://card/show_pslcard?src_type=internal&version=1&uin="
+            + group + "&card_type=group&source=qrcode";
+        mainHandler.post(() -> {
+            JSObject ret = new JSObject();
+            try {
+                Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(uri));
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                if (getActivity() != null) {
+                    getActivity().startActivity(intent);
+                } else {
+                    getContext().startActivity(intent);
+                }
+                ret.put("opened", true);
+            } catch (ActivityNotFoundException ignored) {
+                ret.put("opened", false);
+            } catch (Exception ignored) {
+                ret.put("opened", false);
+            }
+            call.resolve(ret);
         });
     }
 
@@ -1601,7 +1700,11 @@ public class DeepSeekMigrationPlugin extends Plugin {
             ? "application/zip"
             : lowerName.endsWith(".pdf")
                 ? "application/pdf"
-                : "application/octet-stream";
+                : lowerName.endsWith(".md")
+                    ? "text/markdown"
+                    : lowerName.endsWith(".txt")
+                        ? "text/plain"
+                        : "application/octet-stream";
 
         new Thread(() -> {
             try {
@@ -1686,6 +1789,260 @@ public class DeepSeekMigrationPlugin extends Plugin {
                 mainHandler.post(() -> call.reject("EXPORT_SAVE_FAILED: " + e.getMessage(), e));
             }
         }).start();
+    }
+
+    @PluginMethod
+    public void exportZipBegin(PluginCall call) {
+        String rawName = call.getString("name", "nuwa-history.zip");
+        final String mode = call.getString("mode", "save");
+        String safeName = rawName != null ? rawName.trim().replaceAll("[\\\\/:*?\"<>|]", "_") : "";
+        if (safeName.isEmpty()) {
+            safeName = "nuwa-history.zip";
+        }
+        if (!safeName.toLowerCase(Locale.ROOT).endsWith(".zip")) {
+            safeName = safeName + ".zip";
+        }
+        final String finalName = safeName;
+        final String exportId = UUID.randomUUID().toString();
+
+        exportZipExecutor.execute(() -> {
+            try {
+                File exportDir = new File(getContext().getCacheDir(), "exports");
+                if (!exportDir.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    exportDir.mkdirs();
+                }
+                // 清理超过 2 小时残留的未完成临时分片文件
+                long cutoff = System.currentTimeMillis() - 2L * 60L * 60L * 1000L;
+                File[] existing = exportDir.listFiles();
+                if (existing != null) {
+                    for (File f : existing) {
+                        if (f != null && f.isFile() && f.getName().endsWith(".zip.part") && f.lastModified() < cutoff) {
+                            //noinspection ResultOfMethodCallIgnored
+                            f.delete();
+                        }
+                    }
+                }
+                File partFile = new File(exportDir, exportId + ".zip.part");
+                StreamingZipSession session = new StreamingZipSession(finalName, mode != null ? mode : "save", partFile);
+                activeZipExports.put(exportId, session);
+                JSObject ret = new JSObject();
+                ret.put("exportId", exportId);
+                mainHandler.post(() -> call.resolve(ret));
+            } catch (Exception e) {
+                mainHandler.post(() -> call.reject("EXPORT_ZIP_BEGIN_FAILED: " + e.getMessage(), e));
+            }
+        });
+    }
+
+    @PluginMethod
+    public void exportZipOpenEntry(PluginCall call) {
+        final String exportId = call.getString("exportId", "");
+        final String entryName = call.getString("entryName", "");
+        final boolean compress = !Boolean.FALSE.equals(call.getBoolean("compress", true));
+        if (exportId == null || exportId.isEmpty() || entryName == null || entryName.isEmpty()) {
+            call.reject("INVALID_ARGS");
+            return;
+        }
+        exportZipExecutor.execute(() -> {
+            StreamingZipSession session = activeZipExports.get(exportId);
+            if (session == null || session.closed) {
+                mainHandler.post(() -> call.reject("EXPORT_SESSION_NOT_FOUND"));
+                return;
+            }
+            try {
+                if (session.entryOpen) {
+                    session.zos.closeEntry();
+                    session.entryOpen = false;
+                }
+                session.zos.setLevel(compress ? Deflater.BEST_SPEED : Deflater.NO_COMPRESSION);
+                ZipEntry entry = new ZipEntry(entryName);
+                entry.setMethod(ZipEntry.DEFLATED);
+                entry.setTime(315532800000L);
+                session.zos.putNextEntry(entry);
+                session.entryOpen = true;
+                mainHandler.post(call::resolve);
+            } catch (Exception e) {
+                mainHandler.post(() -> call.reject("EXPORT_ZIP_ENTRY_FAILED: " + e.getMessage(), e));
+            }
+        });
+    }
+
+    @PluginMethod
+    public void exportZipWriteChunk(PluginCall call) {
+        final String exportId = call.getString("exportId", "");
+        final String dataUtf8 = call.getString("dataUtf8");
+        final String dataBase64 = call.getString("dataBase64");
+        if (exportId == null || exportId.isEmpty()) {
+            call.reject("INVALID_ARGS");
+            return;
+        }
+        exportZipExecutor.execute(() -> {
+            StreamingZipSession session = activeZipExports.get(exportId);
+            if (session == null || session.closed || !session.entryOpen) {
+                mainHandler.post(() -> call.reject("EXPORT_ENTRY_NOT_OPEN"));
+                return;
+            }
+            try {
+                if (dataUtf8 != null && !dataUtf8.isEmpty()) {
+                    byte[] bytes = dataUtf8.getBytes(StandardCharsets.UTF_8);
+                    session.zos.write(bytes);
+                } else if (dataBase64 != null && !dataBase64.isEmpty()) {
+                    byte[] bytes = Base64.decode(dataBase64, Base64.DEFAULT);
+                    if (bytes != null && bytes.length > 0) {
+                        session.zos.write(bytes);
+                    }
+                }
+                mainHandler.post(call::resolve);
+            } catch (Exception e) {
+                mainHandler.post(() -> call.reject("EXPORT_ZIP_WRITE_FAILED: " + e.getMessage(), e));
+            }
+        });
+    }
+
+    @PluginMethod
+    public void exportZipCloseEntry(PluginCall call) {
+        final String exportId = call.getString("exportId", "");
+        if (exportId == null || exportId.isEmpty()) {
+            call.reject("INVALID_ARGS");
+            return;
+        }
+        exportZipExecutor.execute(() -> {
+            StreamingZipSession session = activeZipExports.get(exportId);
+            if (session == null || session.closed) {
+                mainHandler.post(() -> call.reject("EXPORT_SESSION_NOT_FOUND"));
+                return;
+            }
+            try {
+                if (session.entryOpen) {
+                    session.zos.closeEntry();
+                    session.entryOpen = false;
+                }
+                mainHandler.post(call::resolve);
+            } catch (Exception e) {
+                mainHandler.post(() -> call.reject("EXPORT_ZIP_CLOSE_ENTRY_FAILED: " + e.getMessage(), e));
+            }
+        });
+    }
+
+    @PluginMethod
+    public void exportZipFinish(PluginCall call) {
+        final String exportId = call.getString("exportId", "");
+        if (exportId == null || exportId.isEmpty()) {
+            call.reject("INVALID_ARGS");
+            return;
+        }
+        exportZipExecutor.execute(() -> {
+            StreamingZipSession session = activeZipExports.remove(exportId);
+            if (session == null) {
+                mainHandler.post(() -> call.reject("EXPORT_SESSION_NOT_FOUND"));
+                return;
+            }
+            try {
+                if (session.entryOpen) {
+                    session.zos.closeEntry();
+                    session.entryOpen = false;
+                }
+                session.zos.finish();
+                session.zos.flush();
+                session.zos.close();
+                session.closed = true;
+
+                // Android 10+ 且为「保存到本机」模式：64KB 恒定内存流式拷贝进 Download/Nuwa，绝不整包读入内存
+                if (!"share".equals(session.mode) && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    try {
+                        ContentResolver resolver = getContext().getContentResolver();
+                        ContentValues values = new ContentValues();
+                        values.put(MediaStore.Downloads.DISPLAY_NAME, session.fileName);
+                        values.put(MediaStore.Downloads.MIME_TYPE, "application/zip");
+                        values.put(
+                            MediaStore.Downloads.RELATIVE_PATH,
+                            Environment.DIRECTORY_DOWNLOADS + "/Nuwa"
+                        );
+                        values.put(MediaStore.Downloads.IS_PENDING, 1);
+
+                        Uri uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                        if (uri != null) {
+                            try (FileInputStream in = new FileInputStream(session.partFile);
+                                 OutputStream out = resolver.openOutputStream(uri)) {
+                                if (out == null) {
+                                    throw new IllegalStateException("Cannot open MediaStore output stream");
+                                }
+                                byte[] buf = new byte[65536];
+                                int read;
+                                while ((read = in.read(buf)) != -1) {
+                                    out.write(buf, 0, read);
+                                }
+                                out.flush();
+                            } catch (Exception writeErr) {
+                                resolver.delete(uri, null, null);
+                                throw writeErr;
+                            }
+                            ContentValues doneValues = new ContentValues();
+                            doneValues.put(MediaStore.Downloads.IS_PENDING, 0);
+                            resolver.update(uri, doneValues, null, null);
+                            //noinspection ResultOfMethodCallIgnored
+                            session.partFile.delete();
+
+                            JSObject ret = new JSObject();
+                            ret.put("presented", true);
+                            ret.put("savedPath", "Download/Nuwa/" + session.fileName);
+                            mainHandler.post(() -> call.resolve(ret));
+                            return;
+                        }
+                    } catch (Exception ignored) {
+                        // 定制 ROM MediaStore 异常时降级到 FileProvider 分享
+                    }
+                }
+
+                // 分享模式或低版本系统：直接原子重命名后走 FileProvider 分享，零内存拷贝
+                File exportDir = session.partFile.getParentFile();
+                File outFile = new File(exportDir, session.fileName);
+                if (outFile.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    outFile.delete();
+                }
+                if (!session.partFile.renameTo(outFile)) {
+                    outFile = session.partFile;
+                }
+                Uri shareUri = FileProvider.getUriForFile(
+                    getContext(),
+                    getContext().getPackageName() + ".fileprovider",
+                    outFile
+                );
+                Intent shareIntent = new Intent(Intent.ACTION_SEND);
+                shareIntent.setType("application/zip");
+                shareIntent.putExtra(Intent.EXTRA_STREAM, shareUri);
+                shareIntent.putExtra(Intent.EXTRA_SUBJECT, session.fileName);
+                shareIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                Intent chooser = Intent.createChooser(shareIntent, session.fileName);
+                chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+
+                mainHandler.post(() -> {
+                    getContext().startActivity(chooser);
+                    JSObject ret = new JSObject();
+                    ret.put("presented", true);
+                    call.resolve(ret);
+                });
+            } catch (Exception e) {
+                session.closeQuietly(true);
+                mainHandler.post(() -> call.reject("EXPORT_ZIP_FINISH_FAILED: " + e.getMessage(), e));
+            }
+        });
+    }
+
+    @PluginMethod
+    public void exportZipAbort(PluginCall call) {
+        final String exportId = call.getString("exportId", "");
+        exportZipExecutor.execute(() -> {
+            if (exportId != null && !exportId.isEmpty()) {
+                StreamingZipSession session = activeZipExports.remove(exportId);
+                if (session != null) {
+                    session.closeQuietly(true);
+                }
+            }
+            mainHandler.post(call::resolve);
+        });
     }
 
     private boolean hasPhotoReadPermission() {

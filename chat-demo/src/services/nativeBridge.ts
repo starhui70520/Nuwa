@@ -53,11 +53,31 @@ export type DeepSeekMigrationPlugin = {
   openSystemTtsSettings: () => Promise<void>
   prepareExternalUrls: (options: { urls: string[] }) => Promise<void>
   openExternalUrl: (options: { url: string; dark?: boolean }) => Promise<void>
+  openQQGroup: (options: { groupNumber: string }) => Promise<{ opened: boolean }>
   saveFileToDocuments: (options: {
     name: string
     data: string
     mode?: 'save' | 'share'
   }) => Promise<{ presented: boolean; savedPath?: string }>
+  exportZipBegin: (options: {
+    name: string
+    mode?: 'save' | 'share'
+  }) => Promise<{ exportId: string }>
+  exportZipOpenEntry: (options: {
+    exportId: string
+    entryName: string
+    compress?: boolean
+  }) => Promise<void>
+  exportZipWriteChunk: (options: {
+    exportId: string
+    dataBase64?: string
+    dataUtf8?: string
+  }) => Promise<void>
+  exportZipCloseEntry: (options: { exportId: string }) => Promise<void>
+  exportZipFinish: (options: {
+    exportId: string
+  }) => Promise<{ presented: boolean; savedPath?: string }>
+  exportZipAbort: (options: { exportId: string }) => Promise<void>
   icloudStatus: () => Promise<{ available: boolean }>
   icloudBackupNow: (options: { name: string; data: string }) => Promise<{ path: string }>
   fetchShareContent: (options: { shareId: string }) => Promise<{ status: number; body: string }>
