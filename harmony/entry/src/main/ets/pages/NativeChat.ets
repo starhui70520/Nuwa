@@ -6695,6 +6695,11 @@ struct NativeChat {
           void this.verifySettingsKey();
         })
     }
+    Text(this.label(
+      '聊天记录仅保存在当前设备本地，换机或跨设备请前往「数据管理」导出并导入记录包。',
+      'Chat history is stored locally on this device. To move chats to another device, use Export / Import in Data Management.'))
+      .width('100%').fontSize(this.appFontSize(12)).lineHeight(this.appFontSize(18))
+      .fontColor($r('app.color.native_chat_caption')).padding({ left: 6, right: 6, top: 4 })
   }
 
   @Builder

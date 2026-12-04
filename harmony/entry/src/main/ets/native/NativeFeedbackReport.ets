@@ -9,7 +9,7 @@ import { NativeLocale } from './NativeLocation';
 import { NativeApiProtocol, NativeAuthMode } from './NativeSettings';
 
 interface NativeDiagnosticsPreview {
-  deviceInfo: NativeFeedbackDevice;
+  deviceInfo?: NativeFeedbackDevice;
   recentLogs: NativeFeedbackLog[];
 }
 
@@ -71,7 +71,7 @@ export struct NativeFeedbackReport {
 
   private preview(): string {
     const preview: NativeDiagnosticsPreview = {
-      deviceInfo: this.device(),
+      deviceInfo: this.includeLogs ? this.device() : undefined,
       recentLogs: this.includeLogs ? this.logs.slice(-8) : [],
     };
     return JSON.stringify(preview, undefined, 2);
@@ -88,7 +88,8 @@ export struct NativeFeedbackReport {
     this.submitError = '';
     try {
       const logs = this.includeLogs ? await getNativeFeedbackLogs(this.host()) : [];
-      this.reportCode = await submitNativeFeedback(this.issue, description, this.contact, this.device(), logs, this.locale);
+      const device = this.includeLogs ? this.device() : undefined;
+      this.reportCode = await submitNativeFeedback(this.issue, description, this.contact, device, logs, this.locale);
       this.copied = false;
     } catch (error) {
       this.submitError = (error as Error).message || this.label('日志上报失败，请重试', 'Report failed. Please try again.');
@@ -232,16 +233,18 @@ export struct NativeFeedbackReport {
     Row({ space: 6 }) {
       Checkbox({ name: 'feedback-logs' }).select(this.includeLogs).selectedColor($r('app.color.native_chat_blue'))
         .width(32).height(32)
-        .accessibilityText(this.label('附带最近的错误日志', 'Include recent error logs')).enabled(!this.submitting)
+        .accessibilityText(this.label('附带设备信息与最近的错误日志', 'Include device info and recent error logs')).enabled(!this.submitting)
         .onChange((selected: boolean) => { this.includeLogs = selected; })
-      Text(this.label(`附带最近 ${this.logs.length} 条脱敏错误日志（不含 API Key）`,
-        `Include ${this.logs.length} recent redacted error logs (API keys excluded)`))
+      Text(this.label(`附带设备信息与最近 ${this.logs.length} 条脱敏错误日志（不含 API Key）`,
+        `Include device info and ${this.logs.length} recent redacted error logs (API keys excluded)`))
         .layoutWeight(1).fontSize(12 * this.fontScale).fontColor($r('app.color.native_chat_secondary'))
         .onClick(() => { if (!this.submitting) this.includeLogs = !this.includeLogs; })
     }
     .width('100%')
     Row({ space: 8 }) {
-      Text(this.label('上报包含设备信息', 'Reports include device information'))
+      Text(this.includeLogs
+        ? this.label('已勾选附带设备信息与日志', 'Device info and logs included')
+        : this.label('仅提交问题描述（不含设备信息与日志）', 'Submitting description only (no device info or logs)'))
         .layoutWeight(1).fontSize(12 * this.fontScale).fontColor($r('app.color.native_chat_secondary'))
       Button(this.showPreview ? this.label('收起预览', 'Hide preview') : this.label('预览附带信息', 'Preview diagnostics'),
         { buttonStyle: ButtonStyleMode.TEXTUAL })

@@ -76,6 +76,7 @@ import {
 import {
   estimateTextTokens,
   generateCompactionSpan,
+  inspectContextStats,
   projectContextItems,
   recallRelevantHistory,
   removeCompactionSpan,
@@ -111,17 +112,10 @@ const SAFETY_CHECK_LOW = { level: 'low' } as const
 const FILE_RETRY_LIMIT = 2
 /** 退避基数，第 n 次重试等待 2^n 倍；连续失败达到上限就放弃，把原始报错展示出来 */
 const FILE_RETRY_BASE_DELAY = 1000
-/**
- * 切后台瞬断自动重连窗口（仅限快速网络未送达场景，严格避免误触发重复计费或「回来没聊天却扣费」）：
- * - 仅允许 error.kind === 'network' 且请求发起 3 秒内即断网（基本未进入服务端推理）；
- * - 切回前台等待窗口收紧至 20 秒，绝不对已收到 200 响应的 interrupted 流静默重发。
- */
-const BACKGROUND_RESUME_RETRY_WINDOW_MS = 20_000
-const BACKGROUND_SAFE_NETWORK_RETRY_MAX_ELAPSED_MS = 3_000
-/** 切回前台后等待网络接口恢复的短暂缓冲时间 */
-const BACKGROUND_RESUME_SETTLE_DELAY_MS = 450
 /** 已触达 DeepSeek 32K 扩展工具上限的会话集合，后续未开搜索时直走 1M 通道，避免每轮白撞 400 与破坏前缀缓存 */
 const sessionsRequiring1M = new Set<string>()
+/** 预估上下文达到该 Token 阈值且未开搜索/无链接时，直接省去扩展工具与标题字段走 1M 通道，避免冷启首轮白撞 32K 400 */
+const PROACTIVE_1M_CONTEXT_TOKENS = 28_000
 
 /**
  * 扩展工具会触发服务端 32K 输入上限；仅在需要时声明：
@@ -1858,66 +1852,11 @@ const syncStreamKeepAlive = () => {
   setNativeStreamKeepAlive(active)
 }
 
-/** 等待页面回到前台（或原生层 resume）；超时或停止生成时返回 false */
-const waitForForegroundResume = (signal: AbortSignal, maxWaitMs: number): Promise<boolean> => {
-  if (signal.aborted) {
-    return Promise.resolve(false)
-  }
-  if (typeof document === 'undefined' || document.visibilityState === 'visible') {
-    return Promise.resolve(true)
-  }
-  return new Promise<boolean>((resolve) => {
-    let settled = false
-    const finish = (resumed: boolean) => {
-      if (settled) {
-        return
-      }
-      settled = true
-      clearTimeout(timer)
-      document.removeEventListener('visibilitychange', onVisibility)
-      window.removeEventListener('dsapp:native-resume', onResume)
-      signal.removeEventListener('abort', onAbort)
-      resolve(resumed)
-    }
-    const onVisibility = () => {
-      if (document.visibilityState === 'visible') {
-        finish(true)
-      }
-    }
-    const onResume = () => {
-      if (document.visibilityState === 'visible') {
-        finish(true)
-      }
-    }
-    const onAbort = () => finish(false)
-    const timer = setTimeout(() => finish(false), maxWaitMs)
-    document.addEventListener('visibilitychange', onVisibility)
-    window.addEventListener('dsapp:native-resume', onResume)
-    signal.addEventListener('abort', onAbort, { once: true })
-  })
-}
-
-const waitAbortableDelay = (ms: number, signal: AbortSignal): Promise<boolean> => {
-  if (signal.aborted) {
-    return Promise.resolve(false)
-  }
-  return new Promise<boolean>((resolve) => {
-    const onAbort = () => {
-      clearTimeout(timer)
-      resolve(false)
-    }
-    const timer = setTimeout(() => {
-      signal.removeEventListener('abort', onAbort)
-      resolve(true)
-    }, ms)
-    signal.addEventListener('abort', onAbort, { once: true })
-  })
-}
-
 /**
  * 请求并消费流：先补齐附件的 serverId，再发请求；流式增量按动画帧刷新内存，完成、失败或停止后落盘。
  * 补传失败时回复记为 upload 错误，可重试。
  * 服务端判定 file_id 失效时重新补传后重发，退避重试且次数有上限，超过则按原始报错收尾。
+ * 计费安全：模型 POST 发出后若遇网络异常或切后台断连，绝不静默重发第二次，统一报错由用户主动决定是否重试。
  */
 const streamReply = async (sessionId: string, initial: AssistantMessage, request: Request) => {
   const controller = new AbortController()
@@ -1940,18 +1879,6 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
   let openAISearchModeOverride: OpenAISearchMode | null = null
   const triedOpenAISearchModes = new Set<OpenAISearchMode>()
   let openAIDisableThinking = false
-  let sawBackground = typeof document !== 'undefined' && document.visibilityState === 'hidden'
-  let backgroundedAt = sawBackground ? Date.now() : 0
-  let backgroundRetryUsed = false
-  const trackVisibility = () => {
-    if (document.visibilityState === 'hidden') {
-      sawBackground = true
-      backgroundedAt = Date.now()
-    }
-  }
-  if (typeof document !== 'undefined') {
-    document.addEventListener('visibilitychange', trackVisibility)
-  }
   const cancelScheduledFlush = () => {
     if (frame) {
       cancelAnimationFrame(frame)
@@ -1978,7 +1905,6 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
       let activeOpenAISearchMode: OpenAISearchMode = 'none'
       let activeOpenAIIncludeThinking = false
       let activeResolvedModel = MODEL
-      let requestAttemptStartedAt = 0
       try {
         const prepared: Request =
           cachedPrepared ?? (await prepareFiles(sessionId, request, controller.signal))
@@ -2092,12 +2018,24 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
             : configuredModel || initial.model || MODEL
         activeResolvedModel = resolvedModel
         // 服务端只要收到 tools 或 title.enabled 就会把用户输入上限降到 32,768 tokens；
-        // 有文档附件且未开搜索、未带网址时直接走 1M 通道，其他场景命中 32K 上限则自动降级重试。
+        // 有文档附件或上下文已接近 32K 且未开搜索、未带网址时直接走 1M 通道，其他场景命中 32K 上限再降级。
+        const hasUrlInQuestion = /https?:\/\//i.test(prepared.question.content)
+        const exceeds32kProactively =
+          !dropExtendedFor1M &&
+          !initial.search &&
+          !hasUrlInQuestion &&
+          inspectContextStats(prepared.history, sessionCompactions).effectiveTokens +
+            estimateTextTokens(requestQuestion.content) >=
+            PROACTIVE_1M_CONTEXT_TOKENS
+        if (exceeds32kProactively) {
+          dropExtendedFor1M = true
+          sessionsRequiring1M.add(sessionId)
+        }
         const omitExtended =
           dropExtendedFor1M ||
           (!initial.search &&
             prepared.question.files.some((file) => !file.isImage) &&
-            !/https?:\/\//i.test(prepared.question.content))
+            !hasUrlInQuestion)
         const tools = serverTools(initial.search ?? false, !omitExtended) ?? []
         activeOpenAISearchMode =
           openAIMode && initial.search && !dropExtendedFor1M
@@ -2105,7 +2043,6 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
             : 'none'
         activeOpenAIIncludeThinking =
           openAIMode && !openAIDisableThinking && shouldIncludeOpenAIThinking(resolvedModel)
-        requestAttemptStartedAt = Date.now()
         const events = streamMessage(
           getActiveSecret(),
           {
@@ -2302,44 +2239,8 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
           }
           continue
         }
-        // 切后台瞬断自动重连：仅限请求发出 3 秒内快速网络失败（尚未送达服务端，排除已收 200 的 interrupted），
-        // 且切回前台窗口严格限制在 20 秒内，彻底杜绝切回 App 时静默重发或重复扣费。
-        const attemptElapsedMs =
-          requestAttemptStartedAt > 0 ? Date.now() - requestAttemptStartedAt : Number.POSITIVE_INFINITY
-        if (
-          !receivedContent &&
-          !backgroundRetryUsed &&
-          error instanceof ApiError &&
-          error.kind === 'network' &&
-          attemptElapsedMs <= BACKGROUND_SAFE_NETWORK_RETRY_MAX_ELAPSED_MS &&
-          (sawBackground ||
-            (typeof document !== 'undefined' && document.visibilityState === 'hidden'))
-        ) {
-          const elapsedSinceHide = backgroundedAt > 0 ? Date.now() - backgroundedAt : 0
-          const remainingWait = Math.max(0, BACKGROUND_RESUME_RETRY_WINDOW_MS - elapsedSinceHide)
-          if (remainingWait > 0) {
-            backgroundRetryUsed = true
-            const resumed = await waitForForegroundResume(controller.signal, remainingWait)
-            if (controller.signal.aborted) {
-              reply = settleReply(reply, 'stopped', Date.now())
-              break
-            }
-            if (resumed) {
-              const readyToRetry = await waitAbortableDelay(
-                BACKGROUND_RESUME_SETTLE_DELAY_MS,
-                controller.signal
-              )
-              if (!readyToRetry || controller.signal.aborted) {
-                reply = settleReply(reply, 'stopped', Date.now())
-                break
-              }
-              sawBackground =
-                typeof document !== 'undefined' && document.visibilityState === 'hidden'
-              backgroundedAt = sawBackground ? Date.now() : 0
-              continue
-            }
-          }
-        }
+        // 计费安全：模型 POST 已发出后若网络中断或切后台失败，无法确认服务端是否已受理，
+        // 绝不自动静默重发第二次；统一落为错误状态由用户决定是否手动重试。
         if (error instanceof ApiError && error.kind === 'interrupted' && reply.stopReason) {
           // 已收到 message_delta 的结束原因，只是缺了结尾的 message_stop
           reply = settleReply(reply, 'done', Date.now())
@@ -2360,9 +2261,6 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
       }
     }
   } finally {
-    if (typeof document !== 'undefined') {
-      document.removeEventListener('visibilitychange', trackVisibility)
-    }
     titleRequests.delete(controller)
     streamFlushes.delete(sessionId)
     cancelScheduledFlush()

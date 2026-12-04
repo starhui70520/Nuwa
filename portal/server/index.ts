@@ -94,6 +94,23 @@ function sanitizeSlug(input: string): string {
   return cleaned || `post-${Date.now()}`;
 }
 
+function resolveUniqueArticleSlug(articles: ArticleItem[], baseSlug: string, excludeId?: string): string {
+  const taken = new Set<string>();
+  for (const article of articles) {
+    if (excludeId && article.id === excludeId) continue;
+    taken.add(article.slug);
+    taken.add(article.id);
+  }
+  if (!taken.has(baseSlug)) {
+    return baseSlug;
+  }
+  let suffix = 2;
+  while (taken.has(`${baseSlug}-${suffix}`)) {
+    suffix += 1;
+  }
+  return `${baseSlug}-${suffix}`;
+}
+
 function getLatestByPlatform(releases: ReleaseItem[]): Record<Platform, ReleaseItem | null> {
   const published = releases.filter((r) => r.published);
   const pick = (platform: Platform): ReleaseItem | null => {
@@ -142,15 +159,18 @@ async function main() {
   });
 
   app.get('/api/releases/:id/download', async (req, res) => {
-    const manifest = await storage.readManifest();
-    const item = manifest.releases.find((r) => r.id === req.params.id && r.published);
+    const item = await storage.mutateManifest((manifest) => {
+      const found = manifest.releases.find((r) => r.id === req.params.id && r.published);
+      if (!found) {
+        return { result: null, changed: false };
+      }
+      found.downloads += 1;
+      return { result: { ...found }, changed: true };
+    });
     if (!item) {
       res.status(404).json({ error: '版本不存在或已下线' });
       return;
     }
-
-    item.downloads += 1;
-    await storage.writeManifest(manifest);
 
     if (storage.shouldProxyDownload() && req.query.mode !== 'json') {
       const stream = await storage.getPackageStream(item.objectKey);
@@ -291,33 +311,34 @@ async function main() {
 
       await storage.uploadPackage(objectKey, tempFile.path, contentType);
 
-      const manifest = await storage.readManifest();
-      if (isLatest) {
-        for (const rel of manifest.releases) {
-          if (rel.platform === platform) {
-            rel.isLatest = false;
+      const newRelease = await storage.mutateManifest((manifest) => {
+        if (isLatest) {
+          for (const rel of manifest.releases) {
+            if (rel.platform === platform) {
+              rel.isLatest = false;
+            }
           }
         }
-      }
 
-      const newRelease: ReleaseItem = {
-        id: crypto.randomUUID(),
-        platform,
-        version,
-        versionCode: Number.isFinite(versionCode) ? versionCode : 1,
-        fileName: safeName,
-        objectKey,
-        fileSize: tempFile.size,
-        sha256,
-        changelog: changelog || `Nuwa ${version} 正式发布。`,
-        isLatest,
-        published,
-        downloads: 0,
-        createdAt: new Date().toISOString()
-      };
+        const created: ReleaseItem = {
+          id: crypto.randomUUID(),
+          platform,
+          version,
+          versionCode: Number.isFinite(versionCode) ? versionCode : 1,
+          fileName: safeName,
+          objectKey,
+          fileSize: tempFile.size,
+          sha256,
+          changelog: changelog || `Nuwa ${version} 正式发布。`,
+          isLatest,
+          published,
+          downloads: 0,
+          createdAt: new Date().toISOString()
+        };
 
-      manifest.releases.unshift(newRelease);
-      await storage.writeManifest(manifest);
+        manifest.releases.unshift(created);
+        return { result: created, changed: true };
+      });
 
       res.status(201).json({ release: newRelease });
     } catch (err) {
@@ -329,50 +350,61 @@ async function main() {
   });
 
   app.patch('/api/admin/releases/:id', requireAdmin, async (req, res) => {
-    const manifest = await storage.readManifest();
-    const target = manifest.releases.find((r) => r.id === req.params.id);
-    if (!target) {
+    const updated = await storage.mutateManifest((manifest) => {
+      const target = manifest.releases.find((r) => r.id === req.params.id);
+      if (!target) {
+        return { result: null, changed: false };
+      }
+
+      if (typeof req.body?.published === 'boolean') {
+        target.published = req.body.published;
+      }
+      if (typeof req.body?.changelog === 'string') {
+        target.changelog = req.body.changelog;
+      }
+      if (typeof req.body?.version === 'string' && req.body.version.trim()) {
+        target.version = req.body.version.trim();
+      }
+      if (typeof req.body?.versionCode === 'number') {
+        target.versionCode = req.body.versionCode;
+      }
+      if (req.body?.isLatest === true) {
+        for (const rel of manifest.releases) {
+          if (rel.platform === target.platform) {
+            rel.isLatest = rel.id === target.id;
+          }
+        }
+      }
+
+      return { result: { ...target }, changed: true };
+    });
+
+    if (!updated) {
       res.status(404).json({ error: '版本不存在' });
       return;
     }
 
-    if (typeof req.body?.published === 'boolean') {
-      target.published = req.body.published;
-    }
-    if (typeof req.body?.changelog === 'string') {
-      target.changelog = req.body.changelog;
-    }
-    if (typeof req.body?.version === 'string' && req.body.version.trim()) {
-      target.version = req.body.version.trim();
-    }
-    if (typeof req.body?.versionCode === 'number') {
-      target.versionCode = req.body.versionCode;
-    }
-    if (req.body?.isLatest === true) {
-      for (const rel of manifest.releases) {
-        if (rel.platform === target.platform) {
-          rel.isLatest = rel.id === target.id;
-        }
-      }
-    }
-
-    await storage.writeManifest(manifest);
-    res.json({ release: target });
+    res.json({ release: updated });
   });
 
   app.delete('/api/admin/releases/:id', requireAdmin, async (req, res) => {
-    const manifest = await storage.readManifest();
-    const index = manifest.releases.findIndex((r) => r.id === req.params.id);
-    if (index === -1) {
+    const removed = await storage.mutateManifest((manifest) => {
+      const index = manifest.releases.findIndex((r) => r.id === req.params.id);
+      if (index === -1) {
+        return { result: null, changed: false };
+      }
+      const [item] = manifest.releases.splice(index, 1);
+      return { result: item, changed: true };
+    });
+
+    if (!removed) {
       res.status(404).json({ error: '版本不存在' });
       return;
     }
 
-    const [removed] = manifest.releases.splice(index, 1);
     await storage.deletePackage(removed.objectKey).catch((err) => {
       console.warn('[storage] failed to remove object:', err);
     });
-    await storage.writeManifest(manifest);
     res.json({ ok: true });
   });
 
@@ -386,15 +418,16 @@ async function main() {
       return;
     }
 
-    const manifest = await storage.readManifest();
-    manifest.ios = {
-      status,
-      url,
-      note: note || manifest.ios.note,
-      updatedAt: new Date().toISOString()
-    };
-    await storage.writeManifest(manifest);
-    res.json({ ios: manifest.ios });
+    const ios = await storage.mutateManifest((manifest) => {
+      manifest.ios = {
+        status,
+        url,
+        note: note || manifest.ios.note,
+        updatedAt: new Date().toISOString()
+      };
+      return { result: manifest.ios, changed: true };
+    });
+    res.json({ ios });
   });
 
   app.put('/api/admin/harmony', requireAdmin, async (req, res) => {
@@ -407,15 +440,16 @@ async function main() {
       return;
     }
 
-    const manifest = await storage.readManifest();
-    manifest.harmony = {
-      status,
-      url,
-      note: note || manifest.harmony.note,
-      updatedAt: new Date().toISOString()
-    };
-    await storage.writeManifest(manifest);
-    res.json({ harmony: manifest.harmony });
+    const harmony = await storage.mutateManifest((manifest) => {
+      manifest.harmony = {
+        status,
+        url,
+        note: note || manifest.harmony.note,
+        updatedAt: new Date().toISOString()
+      };
+      return { result: manifest.harmony, changed: true };
+    });
+    res.json({ harmony });
   });
 
   // --- Admin Articles & Media ---
@@ -434,13 +468,7 @@ async function main() {
       return;
     }
 
-    const manifest = await storage.readManifest();
-    const now = new Date().toISOString();
-    let slug = sanitizeSlug(String(req.body?.slug || title));
-    if (manifest.articles.some((a) => a.slug === slug)) {
-      slug = `${slug}-${Date.now().toString(36)}`;
-    }
-
+    const baseSlug = sanitizeSlug(String(req.body?.slug || title));
     const tagsRaw = Array.isArray(req.body?.tags)
       ? req.body.tags
       : String(req.body?.tags || '')
@@ -448,81 +476,110 @@ async function main() {
           .map((t) => t.trim())
           .filter(Boolean);
 
-    const article: ArticleItem = {
-      id: crypto.randomUUID(),
-      slug,
-      title,
-      summary: String(req.body?.summary || '').trim(),
-      content: String(req.body?.content || '').trim(),
-      tags: tagsRaw,
-      coverUrl: String(req.body?.coverUrl || '').trim(),
-      author: String(req.body?.author || 'RankChord Team').trim(),
-      published: req.body?.published !== false,
-      featured: Boolean(req.body?.featured),
-      publishedAt: String(req.body?.publishedAt || now),
-      updatedAt: now
-    };
+    const article = await storage.mutateManifest((manifest) => {
+      const now = new Date().toISOString();
+      const slug = resolveUniqueArticleSlug(manifest.articles, baseSlug);
+      const created: ArticleItem = {
+        id: crypto.randomUUID(),
+        slug,
+        title,
+        summary: String(req.body?.summary || '').trim(),
+        content: String(req.body?.content || '').trim(),
+        tags: tagsRaw,
+        coverUrl: String(req.body?.coverUrl || '').trim(),
+        author: String(req.body?.author || 'RankChord Team').trim(),
+        published: req.body?.published !== false,
+        featured: Boolean(req.body?.featured),
+        publishedAt: String(req.body?.publishedAt || now),
+        updatedAt: now
+      };
 
-    manifest.articles.unshift(article);
-    await storage.writeManifest(manifest);
+      manifest.articles.unshift(created);
+      return { result: created, changed: true };
+    });
     res.status(201).json({ article });
   });
 
   app.put('/api/admin/articles/:id', requireAdmin, async (req, res) => {
-    const manifest = await storage.readManifest();
-    const target = manifest.articles.find((a) => a.id === req.params.id);
-    if (!target) {
+    type ArticleUpdateOutcome =
+      | { status: 404 }
+      | { status: 409 }
+      | { status: 200; article: ArticleItem };
+    const outcome = await storage.mutateManifest<ArticleUpdateOutcome>((manifest) => {
+      const target = manifest.articles.find((a) => a.id === req.params.id);
+      if (!target) {
+        return { result: { status: 404 as const }, changed: false };
+      }
+
+      if (typeof req.body?.slug === 'string' && req.body.slug.trim()) {
+        const nextSlug = sanitizeSlug(req.body.slug);
+        const duplicated = manifest.articles.some(
+          (a) => a.id !== target.id && (a.slug === nextSlug || a.id === nextSlug)
+        );
+        if (duplicated) {
+          return { result: { status: 409 as const }, changed: false };
+        }
+        target.slug = nextSlug;
+      }
+
+      if (typeof req.body?.title === 'string' && req.body.title.trim()) {
+        target.title = req.body.title.trim();
+      }
+      if (typeof req.body?.summary === 'string') {
+        target.summary = req.body.summary.trim();
+      }
+      if (typeof req.body?.content === 'string') {
+        target.content = req.body.content;
+      }
+      if (req.body?.tags !== undefined) {
+        target.tags = Array.isArray(req.body.tags)
+          ? req.body.tags
+          : String(req.body.tags)
+              .split(/[,，]/)
+              .map((t: string) => t.trim())
+              .filter(Boolean);
+      }
+      if (typeof req.body?.coverUrl === 'string') {
+        target.coverUrl = req.body.coverUrl.trim();
+      }
+      if (typeof req.body?.author === 'string' && req.body.author.trim()) {
+        target.author = req.body.author.trim();
+      }
+      if (typeof req.body?.published === 'boolean') {
+        target.published = req.body.published;
+      }
+      if (typeof req.body?.featured === 'boolean') {
+        target.featured = req.body.featured;
+      }
+      target.updatedAt = new Date().toISOString();
+
+      return { result: { status: 200 as const, article: { ...target } }, changed: true };
+    });
+
+    if (outcome.status === 404) {
       res.status(404).json({ error: '文章不存在' });
       return;
     }
-
-    if (typeof req.body?.title === 'string' && req.body.title.trim()) {
-      target.title = req.body.title.trim();
+    if (outcome.status === 409) {
+      res.status(409).json({ error: '文章短链接已被其他文章占用，请更换其他短链接' });
+      return;
     }
-    if (typeof req.body?.slug === 'string' && req.body.slug.trim()) {
-      target.slug = sanitizeSlug(req.body.slug);
-    }
-    if (typeof req.body?.summary === 'string') {
-      target.summary = req.body.summary.trim();
-    }
-    if (typeof req.body?.content === 'string') {
-      target.content = req.body.content;
-    }
-    if (req.body?.tags !== undefined) {
-      target.tags = Array.isArray(req.body.tags)
-        ? req.body.tags
-        : String(req.body.tags)
-            .split(/[,，]/)
-            .map((t: string) => t.trim())
-            .filter(Boolean);
-    }
-    if (typeof req.body?.coverUrl === 'string') {
-      target.coverUrl = req.body.coverUrl.trim();
-    }
-    if (typeof req.body?.author === 'string' && req.body.author.trim()) {
-      target.author = req.body.author.trim();
-    }
-    if (typeof req.body?.published === 'boolean') {
-      target.published = req.body.published;
-    }
-    if (typeof req.body?.featured === 'boolean') {
-      target.featured = req.body.featured;
-    }
-    target.updatedAt = new Date().toISOString();
-
-    await storage.writeManifest(manifest);
-    res.json({ article: target });
+    res.json({ article: outcome.article });
   });
 
   app.delete('/api/admin/articles/:id', requireAdmin, async (req, res) => {
-    const manifest = await storage.readManifest();
-    const idx = manifest.articles.findIndex((a) => a.id === req.params.id);
-    if (idx === -1) {
+    const deleted = await storage.mutateManifest((manifest) => {
+      const idx = manifest.articles.findIndex((a) => a.id === req.params.id);
+      if (idx === -1) {
+        return { result: false, changed: false };
+      }
+      manifest.articles.splice(idx, 1);
+      return { result: true, changed: true };
+    });
+    if (!deleted) {
       res.status(404).json({ error: '文章不存在' });
       return;
     }
-    manifest.articles.splice(idx, 1);
-    await storage.writeManifest(manifest);
     res.json({ ok: true });
   });
 
@@ -635,37 +692,40 @@ async function main() {
       const deviceInfo = sanitizeDeviceInfo(req.body?.deviceInfo);
       const logs = sanitizeLogEntries(req.body?.logs);
 
-      const index = await storage.readReportsIndex();
-      const existingCodes = new Set(index.map((item) => item.code));
-      const code = generateReportCode(existingCodes);
-      const nowIso = new Date().toISOString();
+      const { code, nowIso } = await storage.withReportsLock(async () => {
+        const index = await storage.readReportsIndex();
+        const existingCodes = new Set(index.map((item) => item.code));
+        const generatedCode = generateReportCode(existingCodes);
+        const createdIso = new Date().toISOString();
 
-      const summary: IssueReportSummary = {
-        code,
-        issueType,
-        description,
-        contact,
-        status: 'open',
-        appVersion: deviceInfo.appVersion,
-        platform: deviceInfo.platform,
-        logCount: logs.length,
-        createdAt: nowIso,
-        updatedAt: nowIso
-      };
+        const summary: IssueReportSummary = {
+          code: generatedCode,
+          issueType,
+          description,
+          contact,
+          status: 'open',
+          appVersion: deviceInfo.appVersion,
+          platform: deviceInfo.platform,
+          logCount: logs.length,
+          createdAt: createdIso,
+          updatedAt: createdIso
+        };
 
-      const detail: IssueReportDetail = {
-        ...summary,
-        deviceInfo,
-        logs,
-        clientIp
-      };
+        const detail: IssueReportDetail = {
+          ...summary,
+          deviceInfo,
+          logs,
+          clientIp
+        };
 
-      await storage.writeReportDetail(detail);
-      index.unshift(summary);
-      if (index.length > 1000) {
-        index.length = 1000;
-      }
-      await storage.writeReportsIndex(index);
+        await storage.writeReportDetail(detail);
+        index.unshift(summary);
+        if (index.length > 1000) {
+          index.length = 1000;
+        }
+        await storage.writeReportsIndex(index);
+        return { code: generatedCode, nowIso: createdIso };
+      });
 
       res.status(201).json({ code, createdAt: nowIso });
     } catch (err) {
@@ -707,30 +767,37 @@ async function main() {
 
   app.patch('/api/admin/reports/:code', requireAdmin, async (req, res) => {
     const code = String(req.params.code || '').trim().toUpperCase();
-    const detail = await storage.readReportDetail(code);
+    const detail = await storage.withReportsLock(async () => {
+      const current = await storage.readReportDetail(code);
+      if (!current) {
+        return null;
+      }
+
+      const nextStatus = req.body?.status as ReportStatus | undefined;
+      if (nextStatus === 'open' || nextStatus === 'resolved') {
+        current.status = nextStatus;
+      }
+      if (typeof req.body?.adminNote === 'string') {
+        current.adminNote = req.body.adminNote.trim().slice(0, 1000) || undefined;
+      }
+      current.updatedAt = new Date().toISOString();
+
+      await storage.writeReportDetail(current);
+
+      const index = await storage.readReportsIndex();
+      const target = index.find((item) => item.code === code);
+      if (target) {
+        target.status = current.status;
+        target.adminNote = current.adminNote;
+        target.updatedAt = current.updatedAt;
+        await storage.writeReportsIndex(index);
+      }
+      return current;
+    });
+
     if (!detail) {
       res.status(404).json({ error: '未找到该记录码对应的日志' });
       return;
-    }
-
-    const nextStatus = req.body?.status as ReportStatus | undefined;
-    if (nextStatus === 'open' || nextStatus === 'resolved') {
-      detail.status = nextStatus;
-    }
-    if (typeof req.body?.adminNote === 'string') {
-      detail.adminNote = req.body.adminNote.trim().slice(0, 1000) || undefined;
-    }
-    detail.updatedAt = new Date().toISOString();
-
-    await storage.writeReportDetail(detail);
-
-    const index = await storage.readReportsIndex();
-    const target = index.find((item) => item.code === code);
-    if (target) {
-      target.status = detail.status;
-      target.adminNote = detail.adminNote;
-      target.updatedAt = detail.updatedAt;
-      await storage.writeReportsIndex(index);
     }
 
     res.json({ report: detail });
@@ -738,14 +805,20 @@ async function main() {
 
   app.delete('/api/admin/reports/:code', requireAdmin, async (req, res) => {
     const code = String(req.params.code || '').trim().toUpperCase();
-    const index = await storage.readReportsIndex();
-    const next = index.filter((item) => item.code !== code);
-    if (next.length === index.length) {
+    const deleted = await storage.withReportsLock(async () => {
+      const index = await storage.readReportsIndex();
+      const next = index.filter((item) => item.code !== code);
+      if (next.length === index.length) {
+        return false;
+      }
+      await storage.writeReportsIndex(next);
+      await storage.deleteReportDetail(code);
+      return true;
+    });
+    if (!deleted) {
       res.status(404).json({ error: '未找到该记录码对应的日志' });
       return;
     }
-    await storage.writeReportsIndex(next);
-    await storage.deleteReportDetail(code);
     res.json({ ok: true });
   });
 

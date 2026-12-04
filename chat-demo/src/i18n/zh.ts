@@ -530,4 +530,5 @@ export const zh = {
   selectiveExportShare: '发送到其他软件',
   selectiveExportSave: '保存到本机',
   selectiveExportDone: '已导出选中的聊天内容',
+  accountLocalHistoryNote: '聊天记录仅保存在当前设备本地，换机或跨设备请前往「数据管理」导出并导入记录包。',
 } as const

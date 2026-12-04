@@ -443,8 +443,8 @@ export const FeedbackReportPage = () => {
           >
             {JSON.stringify(
               {
-                deviceInfo,
-                recentLogs: logs.slice(-8),
+                deviceInfo: includeLogs ? deviceInfo : null,
+                recentLogs: includeLogs ? logs.slice(-8) : [],
               },
               null,
               2

@@ -109,7 +109,7 @@ final class AppLogStore: ObservableObject {
             let issueType: String
             let description: String
             let contact: String?
-            let deviceInfo: AppDeviceInfo
+            let deviceInfo: AppDeviceInfo?
             let logs: [AppLogEntry]
         }
 
@@ -118,7 +118,7 @@ final class AppLogStore: ObservableObject {
             issueType: issueType.trimmingCharacters(in: .whitespacesAndNewlines),
             description: description.trimmingCharacters(in: .whitespacesAndNewlines),
             contact: trimmedContact.isEmpty ? nil : trimmedContact,
-            deviceInfo: collectDeviceInfo(settings: settings),
+            deviceInfo: includeLogs ? collectDeviceInfo(settings: settings) : nil,
             logs: includeLogs ? logs : []
         )
 

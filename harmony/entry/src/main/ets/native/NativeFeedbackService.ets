@@ -62,7 +62,7 @@ interface NativeFeedbackSubmission {
   issueType: string;
   description: string;
   contact?: string;
-  deviceInfo: NativeFeedbackDevice;
+  deviceInfo?: NativeFeedbackDevice;
   logs: NativeFeedbackLog[];
 }
 
@@ -162,7 +162,7 @@ export function collectNativeFeedbackDevice(env: NativeFeedbackEnvironment): Nat
 }
 
 export async function submitNativeFeedback(issueType: string, description: string, contact: string,
-  device: NativeFeedbackDevice, logs: NativeFeedbackLog[], locale: NativeLocale): Promise<string> {
+  device: NativeFeedbackDevice | undefined, logs: NativeFeedbackLog[], locale: NativeLocale): Promise<string> {
   const english = locale === 'en-US';
   const submission: NativeFeedbackSubmission = {
     issueType: issueType.trim().slice(0, 80),

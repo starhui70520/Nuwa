@@ -145,7 +145,7 @@ struct FeedbackReportView: View {
 
                     Toggle(isOn: $includeLogs) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("附带最近运行日志（\(logStore.logs.count) 条）")
+                            Text("附带设备信息与最近运行日志（\(logStore.logs.count) 条）")
                                 .font(NuwaFont.sublabel(fontScale))
                                 .foregroundStyle(Color.nuwaLabelPrimary)
                             Text("已自动脱敏 API Key 与令牌")

@@ -553,4 +553,6 @@ export const en = {
   selectiveExportShare: 'Share',
   selectiveExportSave: 'Save to Device',
   selectiveExportDone: 'Selected messages exported',
+  accountLocalHistoryNote:
+    'Chat history is stored locally on this device. To move chats to another device, use Export / Import in Data Management.',
 } satisfies Record<keyof typeof zh, string>

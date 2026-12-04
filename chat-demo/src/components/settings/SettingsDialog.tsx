@@ -627,6 +627,17 @@ const SettingsContent = () => {
                 <ApiKeyField editor={apiKeyEditor} />
               </div>
               {isMobile ? <ApiKeyConfirm editor={apiKeyEditor} /> : null}
+              <div
+                style={{
+                  marginTop: '12px',
+                  padding: '0 6px',
+                  fontSize: '12px',
+                  lineHeight: '18px',
+                  color: 'var(--dsw-alias-label-tertiary, var(--dsw-alias-label-secondary, #888))',
+                }}
+              >
+                {t('accountLocalHistoryNote')}
+              </div>
             </>
           ) : page === 'balance' ? (
             <RankAIBalancePage />

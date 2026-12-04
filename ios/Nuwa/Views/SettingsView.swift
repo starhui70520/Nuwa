@@ -906,6 +906,15 @@ struct SettingsView: View {
             .foregroundStyle(Color.nuwaLabelTertiary)
             .padding(.horizontal, 12)
             .padding(.top, 8)
+        Text(
+            settings.locale == .zhCN
+                ? "聊天记录仅保存在当前设备本地，换机或跨设备请前往「数据管理」导出并导入备份包。"
+                : "Chat history is stored locally on this device. To move chats to another device, use Export / Import in Data Management."
+        )
+        .font(NuwaFont.badge(fontScale))
+        .foregroundStyle(Color.nuwaLabelTertiary)
+        .padding(.horizontal, 12)
+        .padding(.top, 4)
     }
 
     @ViewBuilder

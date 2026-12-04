@@ -325,9 +325,6 @@ final class ChatStore: ObservableObject {
     private var sessionLoadTask: Task<Void, Never>?
     private var activeKeepAliveCount = 0
     private var backgroundTaskId: UIBackgroundTaskIdentifier = .invalid
-    private var isInBackground = false
-    private var lastBackgroundedAt: Date?
-    private var foregroundWaiters: [UUID: CheckedContinuation<Bool, Never>] = [:]
 
     private static let persistenceQueue = DispatchQueue(label: "com.rankchord.nuwa.persistence", qos: .utility)
     nonisolated(unsafe) private static let persistence = ChatHistoryPersistence()
@@ -343,25 +340,18 @@ final class ChatStore: ObservableObject {
         loadAsync()
     }
 
-    // MARK: - Background Stream Keep-Alive & Foreground Recovery
+    // MARK: - Background Stream Keep-Alive
 
     func handleBackground() {
-        isInBackground = true
-        lastBackgroundedAt = Date()
         if activeKeepAliveCount > 0 {
             armBackgroundTaskIfNeeded()
         }
     }
 
     func handleForegroundActive() {
-        isInBackground = false
         if activeKeepAliveCount > 0 {
             UIApplication.shared.isIdleTimerDisabled = true
             armBackgroundTaskIfNeeded()
-        }
-        let tokens = Array(foregroundWaiters.keys)
-        for token in tokens {
-            resolveForegroundWaiter(token, resumed: true)
         }
     }
 
@@ -392,64 +382,6 @@ final class ChatStore: ObservableObject {
         let taskId = backgroundTaskId
         backgroundTaskId = .invalid
         UIApplication.shared.endBackgroundTask(taskId)
-    }
-
-    private func resolveForegroundWaiter(_ token: UUID, resumed: Bool) {
-        guard let continuation = foregroundWaiters.removeValue(forKey: token) else { return }
-        continuation.resume(returning: resumed)
-    }
-
-    private func waitForForegroundActive(maxWaitSeconds: TimeInterval) async -> Bool {
-        if Task.isCancelled { return false }
-        if !isInBackground && UIApplication.shared.applicationState == .active {
-            return true
-        }
-        guard maxWaitSeconds > 0 else { return false }
-        let token = UUID()
-        let timeoutTask = Task { @MainActor [weak self] in
-            let nanos = UInt64(max(1, maxWaitSeconds) * 1_000_000_000)
-            try? await Task.sleep(nanoseconds: nanos)
-            self?.resolveForegroundWaiter(token, resumed: false)
-        }
-        defer { timeoutTask.cancel() }
-        return await withTaskCancellationHandler {
-            await withCheckedContinuation { continuation in
-                if Task.isCancelled {
-                    continuation.resume(returning: false)
-                    return
-                }
-                if !self.isInBackground && UIApplication.shared.applicationState == .active {
-                    continuation.resume(returning: true)
-                    return
-                }
-                self.foregroundWaiters[token] = continuation
-            }
-        } onCancel: {
-            Task { @MainActor [weak self] in
-                self?.resolveForegroundWaiter(token, resumed: false)
-            }
-        }
-    }
-
-    private static func isTransientBackgroundDisconnect(_ error: Error) -> Bool {
-        if error is CancellationError { return false }
-        // 绝不对已收到 HTTP 200 的 interruptedStream 静默重发，避免重复计费
-        let nsError = error as NSError
-        if nsError.domain == NSURLErrorDomain {
-            return [
-                NSURLErrorNetworkConnectionLost,
-                NSURLErrorNotConnectedToInternet,
-                NSURLErrorTimedOut,
-                NSURLErrorCannotConnectToHost,
-                NSURLErrorInternationalRoamingOff,
-                NSURLErrorDataNotAllowed,
-            ].contains(nsError.code)
-        }
-        if nsError.domain == NSPOSIXErrorDomain {
-            // ECONNABORTED (53), ECONNRESET (54), ENOTCONN (57), ETIMEDOUT (60)
-            return [53, 54, 57, 60].contains(nsError.code)
-        }
-        return false
     }
 
     private func loadRejectedHistoryImages() {
@@ -1062,8 +994,6 @@ final class ChatStore: ObservableObject {
         activeTask = Task {
             beginNetworkKeepAlive()
             defer { endNetworkKeepAlive() }
-            let requestStartedAt = Date()
-            var backgroundRetryUsed = false
             let supportsReplyHaptics = UIDevice.current.userInterfaceIdiom == .phone
             var lastReplyHaptic: TimeInterval?
             var replyHaptics: UIImpactFeedbackGenerator?
@@ -1088,7 +1018,6 @@ final class ChatStore: ObservableObject {
                 guard generationID == generation else { return }
                 var receivedContent = false
                 var working: ChatMessage?
-                var attemptStartedAt: TimeInterval = 0
                 let currentOpenAIFileStyle: OpenAIFileBlockStyle = openAIFileStyleOverride
                     ?? (AIClient.openAIFileCapability(for: baseUrl) == .openaiNested ? .openaiNested : .deepseekFlat)
                 let activeOpenAISearchMode: OpenAISearchMode = (isOpenAIMode && searchEnabled && !omitExtendedFor1M)
@@ -1161,6 +1090,20 @@ final class ChatStore: ObservableObject {
                             : "\(recalled.blockText)\n\n\(requestQuestion.content)"
                     }
 
+                    if !omitExtendedFor1M && !searchEnabled {
+                        let hasUrlInQuestion = prepared.question.content.range(of: "https?://", options: [.regularExpression, .caseInsensitive]) != nil
+                        if !hasUrlInQuestion {
+                            let estimatedTokens = ContextCompaction.inspectContextStats(
+                                visibleMessages: prepared.history,
+                                compactions: sessionCompactions
+                            ).effectiveTokens
+                            if estimatedTokens >= 28_000 {
+                                omitExtendedFor1M = true
+                                sessionsRequiring1M.insert(sessionId)
+                            }
+                        }
+                    }
+
                     let wantsTitle = initialWantsTitle && !manuallyRenamedSessions.contains(sessionId)
                     let params = AIClient.StreamParams(
                         history: prepared.history,
@@ -1203,7 +1146,6 @@ final class ChatStore: ObservableObject {
                     }
 
                     do {
-                        attemptStartedAt = Date().timeIntervalSinceReferenceDate
                         for try await event in AIClient.streamChat(params) {
                             guard generationID == generation else { return }
                             draft.status = .streaming
@@ -1397,31 +1339,8 @@ final class ChatStore: ObservableObject {
                     break
                 } catch {
                     guard generationID == generation else { return }
-                    let backgroundedDuringStream = isInBackground
-                        || UIApplication.shared.applicationState != .active
-                        || (lastBackgroundedAt.map {
-                            $0.timeIntervalSinceReferenceDate >= requestStartedAt.timeIntervalSinceReferenceDate
-                        } ?? false)
-                    let attemptElapsed = attemptStartedAt > 0
-                        ? (Date().timeIntervalSinceReferenceDate - attemptStartedAt)
-                        : .infinity
-                    if !receivedContent && !backgroundRetryUsed && !Task.isCancelled
-                        && backgroundedDuringStream
-                        && attemptElapsed <= 3.0
-                        && Self.isTransientBackgroundDisconnect(error) {
-                        let elapsed = lastBackgroundedAt.map { Date().timeIntervalSince($0) } ?? 0
-                        let remaining = max(0, 20 - elapsed)
-                        if remaining > 0 {
-                            backgroundRetryUsed = true
-                            let resumed = await waitForForegroundActive(maxWaitSeconds: remaining)
-                            guard generationID == generation, !Task.isCancelled else { return }
-                            if resumed {
-                                try? await Task.sleep(nanoseconds: 450_000_000)
-                                guard generationID == generation, !Task.isCancelled else { return }
-                                continue
-                            }
-                        }
-                    }
+                    // 计费安全：模型 POST 已发出后若网络中断或切后台断连，无法确认服务端是否受理，
+                    // 绝不静默重发第二次；统一落为错误状态由用户主动决定是否重试。
                     if var partial = working, receivedContent {
                         partial.status = .error
                         partial.errorMessage = error.localizedDescription

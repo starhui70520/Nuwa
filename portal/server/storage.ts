@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
@@ -12,13 +13,34 @@ import type {
 } from './types.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const DATA_DIR = path.resolve(__dirname, '../data');
+const DATA_DIR = process.env.PORTAL_DATA_DIR
+  ? path.resolve(process.env.PORTAL_DATA_DIR)
+  : path.resolve(__dirname, '../data');
 const LOCAL_FILES_DIR = path.join(DATA_DIR, 'files');
 const LOCAL_MANIFEST_PATH = path.join(DATA_DIR, 'releases.json');
 const LOCAL_REPORTS_INDEX_PATH = path.join(DATA_DIR, 'reports-index.json');
 const LOCAL_REPORTS_DIR = path.join(DATA_DIR, 'reports');
 const MINIO_MANIFEST_KEY = 'metadata/releases.json';
 const MINIO_REPORTS_INDEX_KEY = 'metadata/reports-index.json';
+const MAX_REPORT_INDEX_SIZE = 1000;
+
+class AsyncMutex {
+  private tail: Promise<void> = Promise.resolve();
+
+  async run<T>(task: () => Promise<T>): Promise<T> {
+    const previous = this.tail;
+    let release!: () => void;
+    this.tail = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await previous;
+    try {
+      return await task();
+    } finally {
+      release();
+    }
+  }
+}
 
 function loadSeedArticles(): ArticleItem[] {
   try {
@@ -62,6 +84,51 @@ export class StorageService {
   private useSSL = process.env.MINIO_USE_SSL === 'true';
   private publicUrl = (process.env.MINIO_PUBLIC_URL || '').replace(/\/+$/, '');
   private presignExpiry = Number(process.env.MINIO_PRESIGN_EXPIRY || 3600);
+  private readonly manifestMutex = new AsyncMutex();
+  private readonly reportsMutex = new AsyncMutex();
+
+  private async writeLocalFileAtomic(targetPath: string, payload: string): Promise<void> {
+    await fsp.mkdir(path.dirname(targetPath), { recursive: true });
+    const tmpPath = `${targetPath}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+    await fsp.writeFile(tmpPath, payload, 'utf-8');
+    let lastError: unknown;
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      try {
+        await fsp.rename(tmpPath, targetPath);
+        return;
+      } catch (err) {
+        lastError = err;
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code !== 'EPERM' && code !== 'EBUSY' && code !== 'EACCES') {
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 15 * (attempt + 1)));
+      }
+    }
+    await fsp.unlink(tmpPath).catch(() => {});
+    throw lastError;
+  }
+
+  withManifestLock<T>(task: () => Promise<T>): Promise<T> {
+    return this.manifestMutex.run(task);
+  }
+
+  withReportsLock<T>(task: () => Promise<T>): Promise<T> {
+    return this.reportsMutex.run(task);
+  }
+
+  async mutateManifest<T>(
+    updater: (manifest: PortalManifest) => Promise<{ result: T; changed?: boolean }> | { result: T; changed?: boolean }
+  ): Promise<T> {
+    return this.manifestMutex.run(async () => {
+      const manifest = await this.readManifest();
+      const { result, changed } = await updater(manifest);
+      if (changed !== false) {
+        await this.writeManifest(manifest);
+      }
+      return result;
+    });
+  }
 
   async init(): Promise<void> {
     await fsp.mkdir(LOCAL_FILES_DIR, { recursive: true });
@@ -91,6 +158,9 @@ export class StorageService {
         this.minioConnected = true;
         this.initError = undefined;
         console.log(`[storage] MinIO connected (${this.endpoint}:${this.port}, bucket=${this.bucket})`);
+        await this.reconcileReportsIndex().catch((err) => {
+          console.warn('[storage] reports index reconciliation skipped:', err);
+        });
         return;
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
@@ -98,12 +168,14 @@ export class StorageService {
         this.minioConnected = false;
         this.driver = 'local';
         console.warn(`[storage] MinIO unavailable (${message}), falling back to local storage at ${DATA_DIR}`);
+        await this.reconcileReportsIndex().catch(() => {});
         return;
       }
     }
 
     this.driver = 'local';
     console.log(`[storage] Using local storage at ${DATA_DIR}`);
+    await this.reconcileReportsIndex().catch(() => {});
   }
 
   getInfo(): StorageInfo {
@@ -161,8 +233,7 @@ export class StorageService {
       return;
     }
 
-    await fsp.mkdir(DATA_DIR, { recursive: true });
-    await fsp.writeFile(LOCAL_MANIFEST_PATH, payload, 'utf-8');
+    await this.writeLocalFileAtomic(LOCAL_MANIFEST_PATH, payload);
   }
 
   async uploadPackage(objectKey: string, localTempPath: string, contentType: string): Promise<void> {
@@ -293,8 +364,7 @@ export class StorageService {
       return;
     }
 
-    await fsp.mkdir(DATA_DIR, { recursive: true });
-    await fsp.writeFile(LOCAL_REPORTS_INDEX_PATH, payload, 'utf-8');
+    await this.writeLocalFileAtomic(LOCAL_REPORTS_INDEX_PATH, payload);
   }
 
   async writeReportDetail(report: IssueReportDetail): Promise<void> {
@@ -307,8 +377,7 @@ export class StorageService {
       return;
     }
 
-    await fsp.mkdir(LOCAL_REPORTS_DIR, { recursive: true });
-    await fsp.writeFile(this.resolveLocalReportPath(report.code), payload, 'utf-8');
+    await this.writeLocalFileAtomic(this.resolveLocalReportPath(report.code), payload);
   }
 
   async readReportDetail(code: string): Promise<IssueReportDetail | null> {
@@ -343,5 +412,77 @@ export class StorageService {
     if (fs.existsSync(filePath)) {
       await fsp.unlink(filePath).catch(() => {});
     }
+  }
+
+  private async listReportCodes(): Promise<string[]> {
+    const codes: string[] = [];
+    if (this.driver === 'minio' && this.client) {
+      const stream = this.client.listObjectsV2(this.bucket, 'reports/', true);
+      for await (const obj of stream) {
+        const name = typeof obj?.name === 'string' ? obj.name : '';
+        const match = /^reports\/([A-Z0-9-]+)\.json$/i.exec(name);
+        if (match) {
+          codes.push(match[1].toUpperCase());
+        }
+      }
+      return codes;
+    }
+
+    if (!fs.existsSync(LOCAL_REPORTS_DIR)) {
+      return [];
+    }
+    const entries = await fsp.readdir(LOCAL_REPORTS_DIR);
+    for (const name of entries) {
+      const match = /^([A-Z0-9-]+)\.json$/i.exec(name);
+      if (match) {
+        codes.push(match[1].toUpperCase());
+      }
+    }
+    return codes;
+  }
+
+  /** 启动时自动校验并修复 reports-index.json，补回历史上因并发覆盖漏列的详情记录 */
+  async reconcileReportsIndex(): Promise<number> {
+    return this.reportsMutex.run(async () => {
+      const index = await this.readReportsIndex();
+      const existing = new Set(index.map((item) => item.code.toUpperCase()));
+      const allCodes = await this.listReportCodes();
+      const missingCodes = allCodes.filter((code) => !existing.has(code));
+      if (missingCodes.length === 0) {
+        return 0;
+      }
+
+      const recovered: IssueReportSummary[] = [];
+      for (const code of missingCodes) {
+        const detail = await this.readReportDetail(code);
+        if (!detail || !detail.code) continue;
+        recovered.push({
+          code: detail.code,
+          issueType: detail.issueType,
+          description: detail.description,
+          contact: detail.contact,
+          status: detail.status === 'resolved' ? 'resolved' : 'open',
+          adminNote: detail.adminNote,
+          appVersion: detail.appVersion ?? detail.deviceInfo?.appVersion,
+          platform: detail.platform ?? detail.deviceInfo?.platform,
+          logCount: typeof detail.logCount === 'number' ? detail.logCount : Array.isArray(detail.logs) ? detail.logs.length : 0,
+          createdAt: detail.createdAt,
+          updatedAt: detail.updatedAt || detail.createdAt
+        });
+      }
+      if (recovered.length === 0) {
+        return 0;
+      }
+
+      const merged = [...index, ...recovered].sort(
+        (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+      );
+      if (merged.length > MAX_REPORT_INDEX_SIZE) {
+        merged.length = MAX_REPORT_INDEX_SIZE;
+      }
+      await this.writeReportsIndex(merged);
+      console.log(`[storage] reconciled ${recovered.length} missing report(s) into reports index`);
+      return recovered.length;
+    });
   }
 }

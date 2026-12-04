@@ -236,8 +236,9 @@ export const submitIssueReport = async (params: {
   contact?: string
   includeLogs?: boolean
 }): Promise<IssueReportResult> => {
-  const deviceInfo = await collectDeviceInfo()
-  const logs = params.includeLogs === false ? [] : getAppLogs()
+  const includeDiagnostics = params.includeLogs !== false
+  const deviceInfo = includeDiagnostics ? await collectDeviceInfo() : undefined
+  const logs = includeDiagnostics ? getAppLogs() : []
 
   const response = await fetch(REPORT_API_URL, {
     method: 'POST',
@@ -248,7 +249,7 @@ export const submitIssueReport = async (params: {
       issueType: params.issueType.trim(),
       description: params.description.trim(),
       contact: params.contact?.trim() || undefined,
-      deviceInfo,
+      ...(deviceInfo ? { deviceInfo } : {}),
       logs,
     }),
   })
