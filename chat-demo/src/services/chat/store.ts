@@ -6,6 +6,14 @@ import { createId } from '../../utils/id.js'
 import { refreshBalanceAfterReply } from '../api/balance.js'
 import { ApiError, streamMessage } from '../api/client.js'
 import {
+  DEFAULT_GEMINI_MODEL,
+  inferGeminiMimeType,
+  isGeminiNativeBinaryMime,
+  isGeminiSearchRejectedError,
+  isGeminiThinkingRejectedError,
+  MAX_GEMINI_INLINE_FILE_BYTES,
+} from '../api/gemini.js'
+import {
   canInlineTextFile,
   getActiveFileProviderScope,
   getActiveOpenAIBaseUrl,
@@ -30,6 +38,7 @@ import {
 import type {
   ChatModel,
   CreateMessageRequest,
+  InlineDataBlockParam,
   InlineImageBlockParam,
   MessageParam,
   OpenAIFileBlockParam,
@@ -1375,6 +1384,167 @@ const assertNotAborted = (signal: AbortSignal) => {
 const isOpenAIProtocolActive = () =>
   isUsingRankAIFree() || (!isUsingDeepSeekAccount() && useSettings.getState().apiProtocol === 'openai')
 
+const isGeminiProtocolActive = () =>
+  !isUsingRankAIFree() &&
+  !isUsingDeepSeekAccount() &&
+  useSettings.getState().apiProtocol === 'gemini'
+
+const buildGeminiInlineBlock = async (
+  sessionId: string,
+  file: FileAttachment,
+  remainingBytes: { value: number }
+): Promise<InlineDataBlockParam | null> => {
+  const blob = await loadLocalFileBlob(sessionId, file.id)
+  if (!blob || blob.size === 0) {
+    return null
+  }
+  const sourceBlob = file.isImage ? await normalizeImageForUpload(blob, file.name) : blob
+  if (sourceBlob.size === 0 || sourceBlob.size > remainingBytes.value) {
+    return null
+  }
+  const dataUrl = await blobToDataUrl(sourceBlob)
+  const comma = dataUrl.indexOf(',')
+  if (comma < 0) {
+    return null
+  }
+  const base64 = dataUrl.slice(comma + 1)
+  if (!base64) {
+    return null
+  }
+  remainingBytes.value -= sourceBlob.size
+  return {
+    type: 'inline_data',
+    mime_type: inferGeminiMimeType(sourceBlob.type || file.mimeType || '', file.name),
+    data: base64,
+  }
+}
+
+const buildGeminiUserTurn = async (
+  sessionId: string,
+  user: UserMessage,
+  textContent: string,
+  signal: AbortSignal,
+  budget: { remainingImages: number; remainingBytes: { value: number } },
+  isHistory: boolean
+): Promise<{ blocks: InlineDataBlockParam[]; text: string }> => {
+  const blocks: InlineDataBlockParam[] = []
+  const inlineTextParts: string[] = []
+  const skippedNames: string[] = []
+
+  for (const file of user.files) {
+    assertNotAborted(signal)
+    if (file.isImage) {
+      if (budget.remainingImages <= 0) {
+        continue
+      }
+      const block = await buildGeminiInlineBlock(sessionId, file, budget.remainingBytes)
+      if (block) {
+        blocks.push(block)
+        budget.remainingImages -= 1
+      }
+      continue
+    }
+    const blob = await loadLocalFileBlob(sessionId, file.id)
+    if (blob && canInlineTextFile(file.name, blob.size)) {
+      const inlineText = await readInlineTextFile(blob, file.name)
+      if (inlineText) {
+        inlineTextParts.push(inlineText)
+        continue
+      }
+    }
+    if (isGeminiNativeBinaryMime(file.mimeType || '', file.name)) {
+      const block = await buildGeminiInlineBlock(sessionId, file, budget.remainingBytes)
+      if (block) {
+        blocks.push(block)
+        continue
+      }
+    }
+    if (isHistory) {
+      skippedNames.push(file.name)
+    }
+  }
+
+  const combinedTextParts = [...inlineTextParts, ...(textContent ? [textContent] : [])]
+  let finalText = combinedTextParts.join('\n\n')
+  if (!finalText && blocks.length === 0 && skippedNames.length > 0) {
+    finalText = skippedNames.map((name) => `[附件: ${name}]`).join(' ')
+  }
+  return { blocks, text: finalText }
+}
+
+const buildGeminiRequestMessages = async (
+  sessionId: string,
+  request: Request,
+  signal: AbortSignal,
+  imageCap: number,
+  compactions?: CompactionSpan[]
+): Promise<MessageParam[]> => {
+  const projected = projectContextItems(request.history, compactions)
+  const budget = {
+    remainingImages: Math.min(MAX_OPENAI_INLINE_IMAGES, Math.max(0, imageCap)),
+    remainingBytes: { value: MAX_GEMINI_INLINE_FILE_BYTES },
+  }
+
+  const currentTurn = await buildGeminiUserTurn(
+    sessionId,
+    request.question,
+    request.question.content,
+    signal,
+    budget,
+    false
+  )
+
+  const historyTurnsByItem = new Map<number, { blocks: InlineDataBlockParam[]; text: string }>()
+  for (let i = projected.length - 1; i >= 0; i--) {
+    const item = projected[i]
+    if (item.type !== 'round') {
+      continue
+    }
+    const { user, reply } = item
+    const recalledPrefix = reply.recalledMemory?.blockText
+    const userText = recalledPrefix ? `${recalledPrefix}\n\n${user.content}` : user.content
+    const built = await buildGeminiUserTurn(sessionId, user, userText, signal, budget, true)
+    historyTurnsByItem.set(i, built)
+  }
+
+  const messages: MessageParam[] = []
+  for (let i = 0; i < projected.length; i++) {
+    const item = projected[i]
+    if (item.type === 'compaction') {
+      const [userMem, assistantAck] = toCompactionMessagePair(item.span)
+      messages.push(userMem, assistantAck)
+      continue
+    }
+    const { reply } = item
+    const built = historyTurnsByItem.get(i)
+    if (!built || (!built.text && built.blocks.length === 0)) {
+      continue
+    }
+    messages.push({
+      role: 'user',
+      content:
+        built.blocks.length > 0
+          ? [...built.blocks, ...(built.text ? [{ type: 'text' as const, text: built.text }] : [])]
+          : built.text,
+    })
+    messages.push({
+      role: 'assistant',
+      content: [{ type: 'text', text: getReplyText(reply) }],
+    })
+  }
+  messages.push({
+    role: 'user',
+    content:
+      currentTurn.blocks.length > 0
+        ? [
+            ...currentTurn.blocks,
+            ...(currentTurn.text ? [{ type: 'text' as const, text: currentTurn.text }] : []),
+          ]
+        : currentTurn.text,
+  })
+  return messages
+}
+
 const loadLocalFileBlob = async (sessionId: string, fileId: string): Promise<Blob | null> => {
   const inMemory = pendingFiles.get(sessionId)?.find((entry) => entry.id === fileId)
   if (inMemory) {
@@ -1633,6 +1803,10 @@ const prepareFiles = async (sessionId: string, request: Request, signal: AbortSi
   // 服务端判定 file_id 失效时会清掉会话里的 serverId，先用最新消息替换请求快照，
   // 否则快照里仍是旧 id，补传会直接复用它。
   request = refreshRequest(sessionId, request)
+  if (isGeminiProtocolActive()) {
+    // Google Gemini 原生协议通过 inlineData / 纯文本内联发送附件，无需走 /files 上传
+    return request
+  }
   const openAIActive = isOpenAIProtocolActive()
   const openAICap = openAIActive ? getOpenAIFileCapability() : null
   // OpenAI 端点已确认不支持 /files 时跳过服务端上传；
@@ -1879,6 +2053,8 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
   let openAISearchModeOverride: OpenAISearchMode | null = null
   const triedOpenAISearchModes = new Set<OpenAISearchMode>()
   let openAIDisableThinking = false
+  let geminiDisableThinking = false
+  let geminiDisableSearch = false
   const cancelScheduledFlush = () => {
     if (frame) {
       cancelAnimationFrame(frame)
@@ -1971,6 +2147,7 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
             ? { type: 'compaction', pair: toCompactionMessagePair(item.span) }
             : item
         )
+        const geminiMode = isGeminiProtocolActive()
         const openAIMode = isOpenAIProtocolActive()
         const currentOpenAICap = openAIMode ? getOpenAIFileCapability() : 'unsupported'
         activeOpenAIFileStyle =
@@ -1979,7 +2156,15 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
         const allowOpenAIFileBlocks =
           openAIMode && !openAIForceInlineFallback && currentOpenAICap !== 'unsupported'
         let messages: MessageParam[]
-        if (openAIMode) {
+        if (geminiMode) {
+          messages = await buildGeminiRequestMessages(
+            sessionId,
+            requestForSend,
+            controller.signal,
+            imageCap,
+            sessionCompactions
+          )
+        } else if (openAIMode) {
           const built = await buildOpenAIRequestMessages(
             sessionId,
             requestForSend,
@@ -2015,7 +2200,7 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
           ? MODEL
           : isUsingRankAIFree()
             ? RANKAI_MODEL
-            : configuredModel || initial.model || MODEL
+            : configuredModel || initial.model || (geminiMode ? DEFAULT_GEMINI_MODEL : MODEL)
         activeResolvedModel = resolvedModel
         // 服务端只要收到 tools 或 title.enabled 就会把用户输入上限降到 32,768 tokens；
         // 有文档附件或上下文已接近 32K 且未开搜索、未带网址时直接走 1M 通道，其他场景命中 32K 上限再降级。
@@ -2043,6 +2228,8 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
             : 'none'
         activeOpenAIIncludeThinking =
           openAIMode && !openAIDisableThinking && shouldIncludeOpenAIThinking(resolvedModel)
+        const activeGeminiSearch = geminiMode && Boolean(initial.search) && !geminiDisableSearch
+        const activeGeminiThinking = geminiMode && Boolean(initial.thinking) && !geminiDisableThinking
         const events = streamMessage(
           getActiveSecret(),
           {
@@ -2059,6 +2246,8 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
             fileBlockStyle: activeOpenAIFileStyle,
             searchMode: activeOpenAISearchMode,
             includeThinking: activeOpenAIIncludeThinking,
+            geminiSearch: activeGeminiSearch,
+            geminiThinking: activeGeminiThinking,
           }
         )
         const blockIndexes = new Map<number, number>()
@@ -2116,6 +2305,17 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
             retryable: isRetryableApiError(error),
           })
           break
+        }
+        // Google Gemini 端点若当前模型不支持 thinkingConfig 或 google_search 工具，自动剥离并重试一次
+        if (!receivedContent && isGeminiProtocolActive()) {
+          if (initial.thinking && !geminiDisableThinking && isGeminiThinkingRejectedError(error)) {
+            geminiDisableThinking = true
+            continue
+          }
+          if (initial.search && !geminiDisableSearch && isGeminiSearchRejectedError(error)) {
+            geminiDisableSearch = true
+            continue
+          }
         }
         // OpenAI 兼容端点拒绝搜索工具或 thinking 扩展字段时，自动切换格式或剥离降级重试，避免中断对话。
         if (!receivedContent && isOpenAIProtocolActive()) {

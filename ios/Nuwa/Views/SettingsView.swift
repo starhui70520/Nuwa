@@ -795,10 +795,25 @@ struct SettingsView: View {
                                 apiProtocolDraft = proto
                                 let base = apiBaseUrlDraft.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                                 let model = apiModelDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                                if proto == .anthropic &&
-                                    (base.isEmpty || base.contains("api.deepseek.com")) &&
-                                    (model.isEmpty || model == "deepseek-chat") {
+                                if proto == .gemini {
+                                    if base.isEmpty || base.contains("api.deepseek.com") || base.contains("api.openai.com") || base.contains("api.anthropic.com") {
+                                        apiBaseUrlDraft = AIClient.defaultGeminiBaseUrl
+                                    }
+                                    if model.isEmpty || model.lowercased().hasPrefix("deepseek-") || model.lowercased().hasPrefix("gpt-") || model.lowercased().hasPrefix("claude-") {
+                                        apiModelDraft = AIClient.defaultGeminiModel
+                                    }
+                                } else if proto == .anthropic &&
+                                    (base.isEmpty || base.contains("api.deepseek.com") || base.contains("generativelanguage.googleapis.com")) &&
+                                    (model.isEmpty || model == "deepseek-chat" || model.lowercased().hasPrefix("gemini-")) {
+                                    if base.contains("generativelanguage.googleapis.com") {
+                                        apiBaseUrlDraft = "https://api.deepseek.com"
+                                    }
                                     apiModelDraft = "deepseek-flash"
+                                } else if proto == .openai && base.contains("generativelanguage.googleapis.com") {
+                                    apiBaseUrlDraft = "https://api.deepseek.com"
+                                    if model.lowercased().hasPrefix("gemini-") {
+                                        apiModelDraft = "deepseek-chat"
+                                    }
                                 }
                             }
                         }
@@ -822,8 +837,8 @@ struct SettingsView: View {
                     .contentShape(Rectangle())
                 }
 
-                labeledInput("API 地址 (Base URL)", placeholder: "https://api.deepseek.com", text: $apiBaseUrlDraft)
-                labeledInput("模型名称", placeholder: "deepseek-flash / deepseek-v4-pro / gpt-4o", text: $apiModelDraft)
+                labeledInput("API 地址 (Base URL)", placeholder: apiProtocolDraft == .gemini ? AIClient.defaultGeminiBaseUrl : "https://api.deepseek.com", text: $apiBaseUrlDraft)
+                labeledInput("模型名称", placeholder: apiProtocolDraft == .gemini ? AIClient.defaultGeminiModel : "deepseek-flash / gpt-4o / gemini-flash-latest", text: $apiModelDraft)
 
                 VStack(alignment: .leading, spacing: 6) {
                     Text("API Key")

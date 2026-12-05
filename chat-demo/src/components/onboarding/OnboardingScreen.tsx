@@ -144,8 +144,32 @@ export const OnboardingScreen = () => {
                     options={[
                       { value: 'openai', label: t('apiProtocolOpenAI') },
                       { value: 'anthropic', label: t('apiProtocolAnthropic') },
+                      { value: 'gemini', label: t('apiProtocolGemini') },
                     ]}
-                    onChange={(value) => setApiProtocol(value as ApiProtocol)}
+                    onChange={(value) => {
+                      const nextProtocol = value as ApiProtocol
+                      setApiProtocol(nextProtocol)
+                      const base = apiBaseUrl.trim().toLowerCase()
+                      const model = apiModel.trim()
+                      if (nextProtocol === 'gemini') {
+                        if (
+                          !base ||
+                          base.includes('api.deepseek.com') ||
+                          base.includes('api.openai.com') ||
+                          base.includes('api.anthropic.com')
+                        ) {
+                          setApiBaseUrl('https://generativelanguage.googleapis.com')
+                        }
+                        if (!model || /^(?:deepseek|gpt|claude)-/i.test(model)) {
+                          setApiModel('gemini-flash-latest')
+                        }
+                      } else if (base.includes('generativelanguage.googleapis.com')) {
+                        setApiBaseUrl('https://api.deepseek.com')
+                        if (/^gemini-/i.test(model)) {
+                          setApiModel(nextProtocol === 'anthropic' ? 'deepseek-flash' : 'deepseek-chat')
+                        }
+                      }
+                    }}
                   />
                 </div>
                 <div className={styles.field}>

@@ -123,6 +123,7 @@ export const zh = {
   apiProtocolLabel: '接口协议',
   apiProtocolOpenAI: 'OpenAI 兼容',
   apiProtocolAnthropic: 'Anthropic 兼容',
+  apiProtocolGemini: 'Google Gemini',
   apiBaseUrlLabel: 'API 地址 (Base URL)',
   apiBaseUrlPlaceholder: '例如 https://api.deepseek.com 或 https://api.openai.com/v1',
   apiModelLabel: '模型名称',

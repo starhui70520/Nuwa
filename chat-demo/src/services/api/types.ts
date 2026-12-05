@@ -146,6 +146,13 @@ export type OpenAIFileBlockParam = {
   file_id: string
 }
 
+/** Google Gemini 原生内联二进制块（图片 / PDF / 音频 / 视频） */
+export type InlineDataBlockParam = {
+  type: 'inline_data'
+  mime_type: string
+  data: string
+}
+
 /** 接口接受的调用块；历史只回传 kind 为 read_link 的调用 */
 export type ServerToolUseBlockParam = Pick<
   ServerToolUseBlock,
@@ -173,7 +180,13 @@ export type MessageParam =
       role: 'user'
       content:
         | string
-        | (FileBlockParam | InlineImageBlockParam | OpenAIFileBlockParam | TextBlockParam)[]
+        | (
+            | FileBlockParam
+            | InlineImageBlockParam
+            | InlineDataBlockParam
+            | OpenAIFileBlockParam
+            | TextBlockParam
+          )[]
     }
   | { role: 'assistant'; content: AssistantBlockParam[] }
 

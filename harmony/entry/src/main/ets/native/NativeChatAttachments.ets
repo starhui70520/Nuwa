@@ -440,11 +440,21 @@ export function attachmentPurpose(name: string, isImage: boolean): string | null
   return isImage ? null : (LAYOUT_TYPES.has(extension(name)) ? 'rich_layout_recognition' : 'user_data');
 }
 
+const MAX_NATIVE_GEMINI_INLINE_BINARY_BYTES = 18 * 1024 * 1024;
+
+export function canInlineNativeGeminiBinaryFile(mimeType: string, size: number): boolean {
+  if (size <= 0 || size > MAX_NATIVE_GEMINI_INLINE_BINARY_BYTES) {
+    return false;
+  }
+  const lower = mimeType.trim().toLowerCase();
+  return lower === 'application/pdf' || lower.startsWith('audio/') || lower.startsWith('video/');
+}
+
 function filesEndpoint(config: NativeChatConfig): string {
   if (config.accountToken?.trim()) {
     return ACCOUNT_ORIGIN + '/anthropic/v1/files';
   }
-  const isOpenAI = config.protocol !== 'anthropic';
+  const isOpenAI = config.protocol === 'openai' || !config.protocol;
   let resolved: url.URL;
   try {
     resolved = url.URL.parseURL(config.baseUrl.trim());
@@ -873,6 +883,23 @@ export class NativeChatAttachments {
     }
   }
 
+  async encodeBinaryDataUrl(context: common.UIAbilityContext, item: NativeAttachment): Promise<string | null> {
+    const mime = item.mimeType || attachmentMime(item.name);
+    if (!item.local || item.isImage || !canInlineNativeGeminiBinaryFile(mime, item.size)) {
+      return null;
+    }
+    try {
+      const bytes = await this.readOriginal(context, item);
+      if (!bytes || bytes.length === 0 || bytes.length > MAX_NATIVE_GEMINI_INLINE_BINARY_BYTES) {
+        return null;
+      }
+      const encoded = new util.Base64Helper().encodeToStringSync(bytes);
+      return `data:${mime};base64,${encoded}`;
+    } catch {
+      return null;
+    }
+  }
+
   async encodeImageDataUrl(context: common.UIAbilityContext, item: NativeAttachment): Promise<string | null> {
     if (!item.local || !item.isImage) {
       return null;
@@ -991,7 +1018,7 @@ export class NativeChatAttachments {
     rejectCanceled(transfer);
     const account = config.accountToken?.trim() ?? '';
     const apiKey = config.apiKey.trim();
-    const isOpenAI = !account && config.protocol !== 'anthropic';
+    const isOpenAI = !account && (config.protocol === 'openai' || !config.protocol);
     if (!account && !apiKey) {
       throw new NativeAttachmentUploadError('请先登录 DeepSeek 账号或配置 API Key。', false);
     }

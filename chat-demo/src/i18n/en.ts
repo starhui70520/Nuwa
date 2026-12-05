@@ -131,6 +131,7 @@ export const en = {
   apiProtocolLabel: 'API Protocol',
   apiProtocolOpenAI: 'OpenAI Compatible',
   apiProtocolAnthropic: 'Anthropic Compatible',
+  apiProtocolGemini: 'Google Gemini',
   apiBaseUrlLabel: 'API Base URL',
   apiBaseUrlPlaceholder: 'e.g. https://api.deepseek.com or https://api.openai.com/v1',
   apiModelLabel: 'Model Name',

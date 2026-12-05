@@ -296,6 +296,10 @@ const fetchBalanceForCurrentSettings = async (
     return parseDeepSeekBalance(payload, state.locale)
   }
 
+  if (state.apiProtocol === 'gemini') {
+    return null
+  }
+
   const origin = normalizeOrigin(state.apiBaseUrl)
   const authHeaders = { Authorization: `Bearer ${state.apiKey ?? ''}` }
 

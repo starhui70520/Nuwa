@@ -8,6 +8,8 @@ import { NativeRankChordLoginForm } from './NativeRankChordLogin';
 
 export type NativeOnboardingView = 'home' | 'rankchord-account' | 'deepseek-key' | 'third-party';
 const DEEPSEEK_BASE = 'https://api.deepseek.com';
+const GEMINI_BASE = 'https://generativelanguage.googleapis.com';
+const GEMINI_DEFAULT_MODEL = 'gemini-flash-latest';
 
 export function nativeCredentialError(error: Error, locale: NativeLocale): string {
   const english = locale === 'en-US';
@@ -153,23 +155,53 @@ export struct NativeOnboarding {
           Text(this.text('接口协议', 'API Protocol')).fontSize(this.fontSize(12))
             .fontColor($r('app.color.native_chat_secondary'))
           Select([{ value: this.text('OpenAI 兼容', 'OpenAI Compatible') },
-            { value: this.text('Anthropic 兼容', 'Anthropic Compatible') }])
+            { value: this.text('Anthropic 兼容', 'Anthropic Compatible') },
+            { value: 'Google Gemini' }])
             .font({ size: this.fontSize(14) })
             .optionFont({ size: this.fontSize(14) })
             .selectedOptionFont({ size: this.fontSize(14) })
-            .selected(this.protocol === 'anthropic' ? 1 : 0)
+            .selected(this.protocol === 'anthropic' ? 1 : (this.protocol === 'gemini' ? 2 : 0))
             .value(this.protocol === 'anthropic' ? this.text('Anthropic 兼容', 'Anthropic Compatible') :
-              this.text('OpenAI 兼容', 'OpenAI Compatible'))
-            .onSelect((index: number) => { this.protocol = index === 1 ? 'anthropic' : 'openai'; })
+              (this.protocol === 'gemini' ? 'Google Gemini' : this.text('OpenAI 兼容', 'OpenAI Compatible')))
+            .onSelect((index: number) => {
+              const next: NativeApiProtocol = index === 1 ? 'anthropic' : (index === 2 ? 'gemini' : 'openai');
+              this.protocol = next;
+              const base = this.baseUrl.trim().toLowerCase();
+              const model = this.model.trim();
+              if (next === 'gemini') {
+                if (!base || base.includes('api.deepseek.com')) {
+                  this.baseUrl = GEMINI_BASE;
+                }
+                if (!model || model === 'deepseek-chat' || model === 'deepseek-flash') {
+                  this.model = GEMINI_DEFAULT_MODEL;
+                }
+              } else {
+                if (base.includes('generativelanguage.googleapis.com')) {
+                  this.baseUrl = DEEPSEEK_BASE;
+                }
+                if (next === 'anthropic' && (!base || base.includes('api.deepseek.com') || base.includes('generativelanguage.googleapis.com')) &&
+                  (!model || model === 'deepseek-chat' || model.startsWith('gemini-'))) {
+                  this.model = 'deepseek-flash';
+                } else if (next === 'openai' && model.startsWith('gemini-')) {
+                  this.model = 'deepseek-chat';
+                }
+              }
+            })
         }
         .width('100%').padding({ left: 6 })
         this.field(() => this.text('API 地址 (Base URL)', 'API Base URL'), () => this.baseUrl,
-          () => this.text('例如 https://api.deepseek.com 或 https://api.openai.com/v1',
-            'e.g. https://api.deepseek.com or https://api.openai.com/v1'), InputType.URL,
+          () => this.protocol === 'gemini'
+            ? this.text('例如 https://generativelanguage.googleapis.com 或自定义反代地址',
+              'e.g. https://generativelanguage.googleapis.com or custom proxy')
+            : this.text('例如 https://api.deepseek.com 或 https://api.openai.com/v1',
+              'e.g. https://api.deepseek.com or https://api.openai.com/v1'), InputType.URL,
           (value: string) => { this.baseUrl = value; })
         this.field(() => this.text('模型名称', 'Model Name'), () => this.model,
-          () => this.text('例如 deepseek-chat、deepseek-reasoner、gpt-4o',
-            'e.g. deepseek-chat, deepseek-reasoner, gpt-4o'), InputType.Normal,
+          () => this.protocol === 'gemini'
+            ? this.text('例如 gemini-flash-latest、gemini-pro-latest',
+              'e.g. gemini-flash-latest, gemini-pro-latest')
+            : this.text('例如 deepseek-chat、deepseek-reasoner、gpt-4o',
+              'e.g. deepseek-chat, deepseek-reasoner, gpt-4o'), InputType.Normal,
           (value: string) => { this.model = value; })
       }
       this.field(() => this.keylessApiAllowed() ? this.text('API Key（可选）', 'API Key (optional)') : 'API Key',

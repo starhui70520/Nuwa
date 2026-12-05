@@ -1324,18 +1324,39 @@ const ApiProviderSettings = () => {
             options={[
               { value: 'openai', label: t('apiProtocolOpenAI') },
               { value: 'anthropic', label: t('apiProtocolAnthropic') },
+              { value: 'gemini', label: t('apiProtocolGemini') },
             ]}
             onChange={(value) => {
               const nextProtocol = value as ApiProtocol
               setApiProtocol(nextProtocol)
               const base = apiBaseUrl.trim().toLowerCase()
               const model = apiModel.trim()
-              if (
+              if (nextProtocol === 'gemini') {
+                if (
+                  !base ||
+                  base.includes('api.deepseek.com') ||
+                  base.includes('api.openai.com') ||
+                  base.includes('api.anthropic.com')
+                ) {
+                  setApiBaseUrl('https://generativelanguage.googleapis.com')
+                }
+                if (!model || /^(?:deepseek|gpt|claude)-/i.test(model)) {
+                  setApiModel('gemini-flash-latest')
+                }
+              } else if (
                 nextProtocol === 'anthropic' &&
-                (!base || base.includes('api.deepseek.com')) &&
-                (!model || model === 'deepseek-chat')
+                (!base || base.includes('api.deepseek.com') || base.includes('generativelanguage.googleapis.com')) &&
+                (!model || model === 'deepseek-chat' || /^gemini-/i.test(model))
               ) {
+                if (base.includes('generativelanguage.googleapis.com')) {
+                  setApiBaseUrl('https://api.deepseek.com')
+                }
                 setApiModel('deepseek-flash')
+              } else if (nextProtocol === 'openai' && base.includes('generativelanguage.googleapis.com')) {
+                setApiBaseUrl('https://api.deepseek.com')
+                if (/^gemini-/i.test(model)) {
+                  setApiModel('deepseek-chat')
+                }
               }
             }}
           />

@@ -421,7 +421,14 @@ final class SettingsStore: ObservableObject {
         if effectiveProtocol == .openai && thinkingEnabled && isDeepSeekOfficial && (trimmed.isEmpty || trimmed == "deepseek-chat") {
             return "deepseek-reasoner"
         }
-        return trimmed.isEmpty ? (effectiveProtocol == .anthropic ? "deepseek-flash" : "deepseek-chat") : trimmed
+        if !trimmed.isEmpty {
+            return trimmed
+        }
+        switch effectiveProtocol {
+        case .anthropic: return "deepseek-flash"
+        case .gemini: return AIClient.defaultGeminiModel
+        case .openai: return "deepseek-chat"
+        }
     }
 
     /// Model used for context compaction summaries (always routed to built-in RankAI free endpoint).
@@ -595,6 +602,10 @@ final class SettingsStore: ObservableObject {
             return
         }
         if isUsingRankAIFree && !hasPersonalRankAIKey {
+            accountBalance = nil
+            return
+        }
+        if authMode == .apiKey && apiProtocol == .gemini {
             accountBalance = nil
             return
         }

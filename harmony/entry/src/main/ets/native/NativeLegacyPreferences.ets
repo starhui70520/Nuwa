@@ -132,7 +132,7 @@ export async function migrateNativeLegacyPreferences(context: common.UIAbilityCo
   const model = legacyValue(legacy, 'api-model');
   if (!protectApiBinding) {
     if (!await saved('baseUrl') && safeEndpoint(baseUrl)) next.baseUrl = baseUrl!.trim();
-    if (!await saved('protocol') && (protocol === 'openai' || protocol === 'anthropic')) next.protocol = protocol;
+    if (!await saved('protocol') && (protocol === 'openai' || protocol === 'anthropic' || protocol === 'gemini')) next.protocol = protocol;
     if (!await saved('model') && model !== undefined && model.trim().length > 0 && model.length <= 256) {
       next.model = model.trim();
     }

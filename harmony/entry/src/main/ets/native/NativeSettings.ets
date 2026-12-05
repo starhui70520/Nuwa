@@ -6,7 +6,7 @@ import { BusinessError } from '@kit.BasicServicesKit';
 import { defaultNativeLocale, NativeLocale, NativeUserLocation, restoreNativeLocation } from './NativeLocation';
 import { HarmonySpeechEngine, HarmonySpeechVoice } from '../speech/HarmonySpeechOptions';
 
-export type NativeApiProtocol = 'openai' | 'anthropic';
+export type NativeApiProtocol = 'openai' | 'anthropic' | 'gemini';
 export type NativeAuthMode = 'api-key' | 'deepseek-account' | 'rankai-free';
 export type NativeTheme = 'system' | 'light' | 'dark';
 export type NativeManualPreference = 'locale' | 'location';
@@ -75,7 +75,7 @@ const parseCredentialDraft = (value: string): NativeApiCredentialDraft | null =>
   try {
     const draft = JSON.parse(value) as NativeApiCredentialDraft;
     return typeof draft.baseUrl === 'string' && typeof draft.model === 'string' &&
-      (draft.protocol === 'openai' || draft.protocol === 'anthropic') ? draft : null;
+      (draft.protocol === 'openai' || draft.protocol === 'anthropic' || draft.protocol === 'gemini') ? draft : null;
   } catch {
     return null;
   }
@@ -175,7 +175,9 @@ export class NativeSettingsController {
     const migrationPromptHandled = await store.get('migrationPromptHandled', false) as boolean;
     const desktopSidebarCollapsed = await store.get('desktopSidebarCollapsed', false) as boolean;
     const credentialDraft = signedOut ? null : parseCredentialDraft(await store.get('credentialDraft', '') as string);
-    const resolvedProtocol: NativeApiProtocol = protocol === 'anthropic' ? 'anthropic' : 'openai';
+    const resolvedProtocol: NativeApiProtocol = protocol === 'anthropic'
+      ? 'anthropic'
+      : (protocol === 'gemini' ? 'gemini' : 'openai');
     const apiKey = credential && credential.binding === bindingFor(baseUrl, resolvedProtocol)
       ? credential.apiKey : '';
     return {

@@ -59,7 +59,17 @@ export const setDraftText = (sessionId: string | null, text: string) =>
 const isOpenAIMode = () =>
   isUsingRankAIFree() || (!isUsingDeepSeekAccount() && useSettings.getState().apiProtocol === 'openai')
 
+const isGeminiMode = () =>
+  !isUsingRankAIFree() &&
+  !isUsingDeepSeekAccount() &&
+  useSettings.getState().apiProtocol === 'gemini'
+
 const upload = (attachment: DraftAttachment, apiKey: string) => {
+  if (isGeminiMode()) {
+    // Google Gemini 原生协议通过 inlineData / 纯文本内联直传图片、PDF、音视频与文档，无需走 /files 上传
+    markAttachmentLocalReady(attachment.id, true)
+    return
+  }
   if (isOpenAIMode()) {
     const cap = getOpenAIFileCapability()
     if (attachment.isImage) {

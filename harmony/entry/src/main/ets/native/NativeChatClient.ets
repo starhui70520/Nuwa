@@ -42,12 +42,15 @@ export interface NativeReplyPrefill {
 
 type ReplyDeltaCallback = (content: string, reasoning: string, outcome?: NativeReplyOutcome) => void;
 
+export const DEFAULT_GEMINI_BASE_URL: string = 'https://generativelanguage.googleapis.com';
+export const DEFAULT_GEMINI_MODEL: string = 'gemini-flash-latest';
+
 export interface NativeChatConfig {
   baseUrl: string;
   apiKey: string;
   model: string;
   /** Omitted protocol preserves the original OpenAI-compatible transport. */
-  protocol?: 'openai' | 'anthropic';
+  protocol?: 'openai' | 'anthropic' | 'gemini';
   /** OAuth token for the official DeepSeek App account endpoint; never used as an API key. */
   accountToken?: string;
   system?: string;
@@ -59,6 +62,8 @@ export interface NativeChatConfig {
   openAIFileBlockStyle?: NativeOpenAIFileBlockStyle;
   openAISearchMode?: NativeOpenAISearchMode;
   openAIIncludeThinking?: boolean;
+  geminiIncludeThinking?: boolean;
+  geminiEnableSearch?: boolean;
 }
 
 interface OpenAIImageUrl {
@@ -117,6 +122,143 @@ interface ChatChunk {
   choices?: ChatChoice[];
   error?: ChatError;
   message?: string;
+}
+
+interface GeminiInlineData {
+  mimeType: string;
+  data: string;
+}
+
+interface GeminiPart {
+  text?: string;
+  thought?: boolean;
+  inlineData?: GeminiInlineData;
+}
+
+interface GeminiContent {
+  role?: 'user' | 'model';
+  parts?: GeminiPart[];
+}
+
+interface GeminiThinkingConfig {
+  includeThoughts: boolean;
+}
+
+interface GeminiGenerationConfig {
+  thinkingConfig?: GeminiThinkingConfig;
+}
+
+interface GeminiGoogleSearchTool {
+}
+
+interface GeminiTool {
+  google_search: GeminiGoogleSearchTool;
+}
+
+interface GeminiRequestBody {
+  contents: GeminiContent[];
+  systemInstruction?: GeminiContent;
+  generationConfig?: GeminiGenerationConfig;
+  tools?: GeminiTool[];
+}
+
+interface GeminiGroundingWeb {
+  uri?: string;
+  title?: string;
+}
+
+interface GeminiGroundingChunk {
+  web?: GeminiGroundingWeb;
+}
+
+interface GeminiGroundingMetadata {
+  webSearchQueries?: string[];
+  groundingChunks?: GeminiGroundingChunk[];
+}
+
+interface GeminiCandidate {
+  content?: GeminiContent;
+  finishReason?: string;
+  groundingMetadata?: GeminiGroundingMetadata;
+}
+
+interface GeminiPromptFeedback {
+  blockReason?: string;
+}
+
+interface GeminiErrorBody {
+  message?: string;
+  status?: string;
+  code?: number;
+}
+
+interface GeminiResponseChunk {
+  candidates?: GeminiCandidate[];
+  promptFeedback?: GeminiPromptFeedback;
+  error?: GeminiErrorBody;
+  message?: string;
+}
+
+interface SyntheticThinkingBlock {
+  type: 'thinking';
+  thinking: string;
+  signature: string;
+}
+
+interface SyntheticThinkingDelta {
+  type: 'thinking_delta';
+  thinking: string;
+}
+
+interface SyntheticSearchInput {
+  action: 'search';
+  queries: string[];
+}
+
+interface SyntheticSearchCallBlock {
+  type: 'server_tool_use';
+  id: string;
+  name: 'deepseek_web_search';
+  kind: 'search';
+  input: SyntheticSearchInput;
+}
+
+interface SyntheticSearchResultItem {
+  type: 'web_search_result';
+  url: string;
+  title: string;
+  snippet: null;
+  site_name: null;
+  site_icon: null;
+  page_age: null;
+}
+
+interface SyntheticSearchResultBlock {
+  type: 'web_search_tool_result';
+  tool_use_id: string;
+  kind: 'search';
+  content: SyntheticSearchResultItem[];
+}
+
+interface SyntheticStartEvent {
+  type: 'content_block_start';
+  index: number;
+  content_block: SyntheticThinkingBlock | SyntheticSearchCallBlock | SyntheticSearchResultBlock;
+}
+
+interface SyntheticDeltaEvent {
+  type: 'content_block_delta';
+  index: number;
+  delta: SyntheticThinkingDelta;
+}
+
+interface SyntheticStopEvent {
+  type: 'content_block_stop';
+  index: number;
+}
+
+interface SyntheticMessageStopEvent {
+  type: 'message_stop';
 }
 
 interface AnthropicEventDelta {
@@ -492,6 +634,7 @@ export class NativeModelError extends Error {
   readonly imageBlockIndex: number;
   readonly maxImagesLimit: number;
   readonly searchParamRejected: boolean;
+  readonly geminiSearchQuotaRejected: boolean;
   readonly thinkingParamRejected: boolean;
   readonly fileBlockRejected: boolean;
   readonly modelFileUnsupported: boolean;
@@ -513,9 +656,10 @@ export class NativeModelError extends Error {
     this.maxImagesLimit = Number.isFinite(parsedMax) && parsedMax > 0 ? parsedMax : -1;
     const isClientSchemaErr = status === 400 || status === 422;
     this.searchParamRejected = isClientSchemaErr && !this.invalidFile &&
-      /deepseek_web_search|deepseek_read_url|web_search_options|web_search.*not supported|(?:invalid|unknown|unsupported|unrecognized|unexpected).*(?:tool|web_search)|(?:tools?|web_search_options).*(?:not supported|not allowed|not permitted|extra_forbidden|invalid|unknown)|does not support.*(?:tools?|web_search|search)|not supported.*search/i.test(message);
+      /deepseek_web_search|deepseek_read_url|web_search_options|google_search|googleSearch|search grounding|grounding is not supported|Tool use with function calling is unsupported|web_search.*not supported|(?:invalid|unknown|unsupported|unrecognized|unexpected).*(?:tool|web_search)|(?:tools?|web_search_options).*(?:not supported|not allowed|not permitted|extra_forbidden|invalid|unknown)|does not support.*(?:tools?|web_search|search)|not supported.*search/i.test(message);
+    this.geminiSearchQuotaRejected = status === 429 && /exceeded your current quota|RESOURCE_EXHAUSTED/i.test(message);
     this.thinkingParamRejected = isClientSchemaErr &&
-      /(?:unknown|unrecognized|unexpected|invalid|unsupported).*(?:parameter|field|property).*thinking|thinking.*(?:not supported|not allowed|not permitted|extra_forbidden|unknown|invalid|unsupported)|extra_forbidden.*thinking/i.test(message);
+      /(?:unknown|unrecognized|unexpected|invalid|unsupported).*(?:parameter|field|property).*thinking|thinking.*(?:not supported|not allowed|not permitted|extra_forbidden|unknown|invalid|unsupported)|extra_forbidden.*thinking|thinkingConfig|thinking_config|includeThoughts|include_thoughts|thought summaries|Thinking is not supported/i.test(message);
     this.modelFileUnsupported = isClientSchemaErr &&
       /model.*does not support.*(?:file|document|attachment)|only.*deepseek-flash.*file|deepseek-flash.*file/i.test(message);
     this.fileBlockRejected = isClientSchemaErr && !this.invalidFile &&
@@ -582,7 +726,10 @@ export function usesExtendedNativeRequest(config: NativeChatConfig, messages: Na
 function httpErrorMessage(bytes: Uint8Array, fallback: string): string {
   const response = util.TextDecoder.create('utf-8').decodeToString(bytes).trim();
   try {
-    const body = JSON.parse(response) as ChatChunk;
+    const parsed: Object = JSON.parse(response) as Object;
+    const body: ChatChunk | undefined = Array.isArray(parsed)
+      ? (parsed as ChatChunk[])[0]
+      : (parsed as ChatChunk);
     const message = body?.error?.message ?? body?.message;
     if (typeof message === 'string' && message.trim()) {
       return message;
@@ -714,6 +861,56 @@ function resolveAnthropicEndpoint(baseUrl: string): string {
   return endpoint.href;
 }
 
+function resolveGeminiStreamEndpoint(baseUrl: string, model: string): string {
+  let endpoint: url.URL;
+  try {
+    endpoint = url.URL.parseURL(baseUrl.trim());
+  } catch {
+    throw new Error('请输入有效的服务器地址');
+  }
+  if ((endpoint.protocol !== 'https:' && endpoint.protocol !== 'http:') ||
+    !endpoint.hostname || endpoint.username || endpoint.password || endpoint.hash) {
+    throw new Error('请输入不含账号、密码或片段的 HTTP 或 HTTPS 地址');
+  }
+  if (endpoint.protocol !== 'https:') {
+    throw new Error('Google Gemini 服务地址必须使用 HTTPS');
+  }
+  let geminiBase = endpoint.pathname
+    .replace(/\/+$/, '')
+    .replace(/\/models\/[^/]+:(?:streamGenerateContent|generateContent)$/i, '')
+    .replace(/\/models$/i, '')
+    .replace(/\/+$/, '');
+  if (!/\/v1(?:beta|alpha)?$/i.test(geminiBase)) {
+    geminiBase = `${geminiBase}/v1beta`;
+  }
+  const cleanModel = model.trim().replace(/^models\//i, '');
+  endpoint.pathname = `${geminiBase}/models/${encodeURIComponent(cleanModel)}:streamGenerateContent`;
+  const href = endpoint.href;
+  return `${href}${href.includes('?') ? '&' : '?'}alt=sse`;
+}
+
+function parseDataUrlInlineData(dataUrl: string): GeminiInlineData | null {
+  const match = /^data:([^;,]+);base64,(.+)$/i.exec(dataUrl.trim());
+  if (!match || !match[1] || !match[2]) {
+    return null;
+  }
+  return { mimeType: match[1].trim(), data: match[2].trim() };
+}
+
+function appendGeminiContent(contents: GeminiContent[], role: 'user' | 'model', parts: GeminiPart[]): void {
+  if (!parts.length) {
+    return;
+  }
+  const last = contents.length > 0 ? contents[contents.length - 1] : undefined;
+  if (last && last.role === role && last.parts) {
+    for (const part of parts) {
+      last.parts.push(part);
+    }
+    return;
+  }
+  contents.push({ role: role, parts: parts.slice() });
+}
+
 function resolveChatEndpoint(baseUrl: string, authenticated: boolean): string {
   let endpoint: url.URL;
   try {
@@ -750,12 +947,17 @@ class ChatStream {
   receivedContent: boolean = false;
   private outcome: NativeReplyOutcome = { stopReason: '', canPrefill: true, thinkingSignature: '' };
   private readonly onDelta: ReplyDeltaCallback;
-  private readonly protocol: 'openai' | 'anthropic';
+  private readonly protocol: 'openai' | 'anthropic' | 'gemini';
   private readonly onAnthropicEvent?: (data: string, outcome: NativeReplyOutcome) => void;
   private readonly onTitle?: (title: string) => void;
+  private geminiNextBlockIndex: number = 0;
+  private geminiThinkingBlockIndex: number = -1;
+  private geminiSearchCount: number = 0;
+  private readonly geminiEmittedQueries: Set<string> = new Set<string>();
+  private readonly geminiEmittedSourceUrls: Set<string> = new Set<string>();
 
   constructor(onDelta: ReplyDeltaCallback,
-    protocol: 'openai' | 'anthropic' = 'openai', onAnthropicEvent?: (data: string, outcome: NativeReplyOutcome) => void,
+    protocol: 'openai' | 'anthropic' | 'gemini' = 'openai', onAnthropicEvent?: (data: string, outcome: NativeReplyOutcome) => void,
     onTitle?: (title: string) => void) {
     this.onAnthropicEvent = onAnthropicEvent;
     this.onTitle = onTitle;
@@ -771,11 +973,24 @@ class ChatStream {
     this.appendText(this.decoder.decodeToString(new Uint8Array(0), { stream: false }));
     if (this.pendingLine.endsWith('\r')) {
       this.readLine(this.pendingLine.slice(0, -1));
+      this.pendingLine = '';
+    } else if (this.protocol === 'gemini' && this.pendingLine) {
+      this.readLine(this.pendingLine);
+      this.pendingLine = '';
+    }
+    if (this.protocol === 'gemini' && this.dataLines.length && !this.done) {
+      const lines = this.dataLines;
+      const eventName = this.eventName;
+      this.dataLines = [];
+      this.eventName = '';
+      this.dispatch(lines.join('\n'), eventName);
     }
     if (this.protocol === 'anthropic') {
       if (!this.done && !this.outcome.stopReason) {
         throw new ChatStreamError('interrupted', '');
       }
+    } else if (this.protocol === 'gemini') {
+      this.finishGemini();
     } else {
       this.finishOpenAI();
     }
@@ -800,6 +1015,25 @@ class ChatStream {
   private finishOpenAI(): void {
     this.done = true;
     if (!this.outcome.stopReason) this.outcome.stopReason = 'end_turn';
+  }
+
+  private closeGeminiThinkingBlock(): void {
+    if (this.geminiThinkingBlockIndex < 0) {
+      return;
+    }
+    const stopEvent: SyntheticStopEvent = {
+      type: 'content_block_stop',
+      index: this.geminiThinkingBlockIndex,
+    };
+    this.geminiThinkingBlockIndex = -1;
+    this.emitAnthropicEvent(JSON.stringify(stopEvent));
+  }
+
+  private finishGemini(): void {
+    this.closeGeminiThinkingBlock();
+    const stopMsg: SyntheticMessageStopEvent = { type: 'message_stop' };
+    this.emitAnthropicEvent(JSON.stringify(stopMsg));
+    this.finishOpenAI();
   }
 
   private appendOpenAIPrefill(type: 'text' | 'thinking', text: string): void {
@@ -867,6 +1101,10 @@ class ChatStream {
       this.dispatchAnthropic(data, eventName);
       return;
     }
+    if (this.protocol === 'gemini') {
+      this.dispatchGemini(data, eventName);
+      return;
+    }
     if (data.trim() === '[DONE]') {
       this.finishOpenAI();
       return;
@@ -901,6 +1139,153 @@ class ChatStream {
       this.appendOpenAIPrefill('thinking', reasoning);
       this.appendOpenAIPrefill('text', content);
       this.onDelta(content, reasoning, this.currentOutcome());
+    }
+  }
+
+  private dispatchGemini(data: string, eventName: string): void {
+    if (data.trim() === '[DONE]') {
+      this.finishGemini();
+      return;
+    }
+    let chunk: GeminiResponseChunk;
+    try {
+      chunk = JSON.parse(data) as GeminiResponseChunk;
+    } catch {
+      if (eventName === 'error') {
+        throw new ChatStreamError('stream', data || '服务端报告了流式错误');
+      }
+      return;
+    }
+    if (!isRecord(chunk)) {
+      return;
+    }
+    if (chunk.error || eventName === 'error') {
+      const message = chunk.error?.message ?? chunk.message;
+      throw new ChatStreamError('stream', typeof message === 'string' && message ? message : '服务端报告了流式错误');
+    }
+    if (chunk.promptFeedback?.blockReason && (!chunk.candidates || chunk.candidates.length === 0)) {
+      this.outcome.stopReason = 'refusal';
+      this.onDelta('', '', this.currentOutcome());
+      return;
+    }
+    const candidate = chunk.candidates?.[0];
+    if (!candidate) {
+      return;
+    }
+    const parts = candidate.content?.parts ?? [];
+    for (const part of parts) {
+      if (typeof part.text !== 'string' || !part.text) {
+        continue;
+      }
+      if (part.thought === true) {
+        this.receivedContent = true;
+        if (this.geminiThinkingBlockIndex < 0) {
+          this.geminiThinkingBlockIndex = this.geminiNextBlockIndex++;
+          const startBlock: SyntheticThinkingBlock = { type: 'thinking', thinking: '', signature: '' };
+          const startEvent: SyntheticStartEvent = {
+            type: 'content_block_start',
+            index: this.geminiThinkingBlockIndex,
+            content_block: startBlock,
+          };
+          this.emitAnthropicEvent(JSON.stringify(startEvent));
+        }
+        const deltaPayload: SyntheticThinkingDelta = { type: 'thinking_delta', thinking: part.text };
+        const deltaEvent: SyntheticDeltaEvent = {
+          type: 'content_block_delta',
+          index: this.geminiThinkingBlockIndex,
+          delta: deltaPayload,
+        };
+        this.emitAnthropicEvent(JSON.stringify(deltaEvent));
+        this.appendOpenAIPrefill('thinking', part.text);
+        this.onDelta('', part.text, this.currentOutcome());
+      } else {
+        this.closeGeminiThinkingBlock();
+        this.receivedContent = true;
+        this.appendOpenAIPrefill('text', part.text);
+        this.onDelta(part.text, '', this.currentOutcome());
+      }
+    }
+    const grounding = candidate.groundingMetadata;
+    if (grounding) {
+      const newQueries: string[] = [];
+      for (const query of grounding.webSearchQueries ?? []) {
+        const trimmed = typeof query === 'string' ? query.trim() : '';
+        if (trimmed && !this.geminiEmittedQueries.has(trimmed)) {
+          this.geminiEmittedQueries.add(trimmed);
+          newQueries.push(trimmed);
+        }
+      }
+      const newResults: SyntheticSearchResultItem[] = [];
+      for (const item of grounding.groundingChunks ?? []) {
+        const uri = typeof item.web?.uri === 'string' ? item.web.uri.trim() : '';
+        if (!uri || !/^https?:\/\//i.test(uri) || this.geminiEmittedSourceUrls.has(uri)) {
+          continue;
+        }
+        this.geminiEmittedSourceUrls.add(uri);
+        const title = typeof item.web?.title === 'string' && item.web.title.trim() ? item.web.title.trim() : uri;
+        newResults.push({
+          type: 'web_search_result',
+          url: uri,
+          title: title,
+          snippet: null,
+          site_name: null,
+          site_icon: null,
+          page_age: null,
+        });
+      }
+      if (newQueries.length > 0 || newResults.length > 0) {
+        this.closeGeminiThinkingBlock();
+        this.geminiSearchCount += 1;
+        const callId = `gemini-search-${this.geminiSearchCount}`;
+        const callIndex = this.geminiNextBlockIndex++;
+        const searchInput: SyntheticSearchInput = {
+          action: 'search',
+          queries: newQueries.length > 0 ? newQueries : ['Google Search'],
+        };
+        const callBlock: SyntheticSearchCallBlock = {
+          type: 'server_tool_use',
+          id: callId,
+          name: 'deepseek_web_search',
+          kind: 'search',
+          input: searchInput,
+        };
+        const callStart: SyntheticStartEvent = {
+          type: 'content_block_start',
+          index: callIndex,
+          content_block: callBlock,
+        };
+        const callStop: SyntheticStopEvent = { type: 'content_block_stop', index: callIndex };
+        this.emitAnthropicEvent(JSON.stringify(callStart));
+        this.emitAnthropicEvent(JSON.stringify(callStop));
+
+        const resultIndex = this.geminiNextBlockIndex++;
+        const resultBlock: SyntheticSearchResultBlock = {
+          type: 'web_search_tool_result',
+          tool_use_id: callId,
+          kind: 'search',
+          content: newResults,
+        };
+        const resultStart: SyntheticStartEvent = {
+          type: 'content_block_start',
+          index: resultIndex,
+          content_block: resultBlock,
+        };
+        const resultStop: SyntheticStopEvent = { type: 'content_block_stop', index: resultIndex };
+        this.emitAnthropicEvent(JSON.stringify(resultStart));
+        this.emitAnthropicEvent(JSON.stringify(resultStop));
+      }
+    }
+    const finish = candidate.finishReason;
+    if (finish) {
+      if (finish === 'MAX_TOKENS') {
+        this.outcome.stopReason = 'max_tokens';
+      } else if (finish === 'SAFETY' || finish === 'RECITATION' || finish === 'BLOCKLIST' ||
+        finish === 'PROHIBITED_CONTENT' || finish === 'SPII' || finish === 'IMAGE_SAFETY') {
+        this.outcome.stopReason = 'refusal';
+        this.onDelta('', '', this.currentOutcome());
+      } else {
+        this.outcome.stopReason = 'end_turn';
+      }
     }
   }
 
@@ -1134,16 +1519,18 @@ export class NativeChatClient {
     this.cancel();
     const apiKey = config.apiKey.trim();
     const accountToken = config.accountToken?.trim() ?? '';
-    const protocol = accountToken ? 'anthropic' : (config.protocol ?? 'openai');
-    const endpoint = accountToken
-      ? `${DEEPSEEK_ACCOUNT_ORIGIN}/anthropic/v1/messages`
-      : protocol === 'anthropic'
-        ? resolveAnthropicEndpoint(config.baseUrl)
-      : resolveChatEndpoint(config.baseUrl, !!apiKey);
+    const protocol: 'openai' | 'anthropic' | 'gemini' = accountToken ? 'anthropic' : (config.protocol ?? 'openai');
     const model = (accountToken ? 'deepseek-flash' : config.model).trim();
     if (!model) {
       throw new Error('请输入模型名称');
     }
+    const endpoint = accountToken
+      ? `${DEEPSEEK_ACCOUNT_ORIGIN}/anthropic/v1/messages`
+      : protocol === 'anthropic'
+        ? resolveAnthropicEndpoint(config.baseUrl)
+      : protocol === 'gemini'
+        ? resolveGeminiStreamEndpoint(config.baseUrl, model)
+      : resolveChatEndpoint(config.baseUrl, !!apiKey);
     if (!apiKey && !accountToken && !allowsKeylessNativeApi(config.baseUrl, protocol)) {
       throw new Error('请输入 API Key');
     }
@@ -1161,9 +1548,10 @@ export class NativeChatClient {
       headers['x-dsh-auth-token'] = accountToken;
     } else if (apiKey) {
       if (protocol === 'anthropic') headers['x-api-key'] = apiKey;
+      else if (protocol === 'gemini') headers['x-goog-api-key'] = apiKey;
       else headers['authorization'] = `Bearer ${apiKey}`;
     }
-    let body: ChatRequestBody | AnthropicRequestBody;
+    let body: ChatRequestBody | AnthropicRequestBody | GeminiRequestBody;
     if (protocol === 'anthropic') {
       const tools: AnthropicTool[] = [
         { type: 'deepseek_read_url', name: 'deepseek_read_url' },
@@ -1189,6 +1577,67 @@ export class NativeChatClient {
         tools: extended ? tools : undefined,
         title: extended && config.requestTitle ? { enabled: true } : undefined,
       } as AnthropicRequestBody;
+    } else if (protocol === 'gemini') {
+      const contents: GeminiContent[] = [];
+      for (const message of messages) {
+        if (message.role === 'user') {
+          const parts: GeminiPart[] = [];
+          const inlineTexts: string[] = [];
+          for (const file of message.files ?? []) {
+            if (file.dataUrl) {
+              const inlineData = parseDataUrlInlineData(file.dataUrl);
+              if (inlineData) {
+                parts.push({ inlineData: inlineData });
+              }
+            } else if (file.inlineText) {
+              inlineTexts.push(file.inlineText);
+            }
+          }
+          const combinedText = inlineTexts.length > 0
+            ? (message.content ? `${inlineTexts.join('\n\n')}\n\n${message.content}` : inlineTexts.join('\n\n'))
+            : message.content;
+          if (combinedText) {
+            parts.push({ text: combinedText });
+          }
+          appendGeminiContent(contents, 'user', parts);
+        } else if (message.role === 'assistant') {
+          const blocks = historicalAssistantBlocks(message, message.readLinks ?? []);
+          const text = blocks ? openAIAssistantText(blocks) : message.content;
+          if (text) {
+            appendGeminiContent(contents, 'model', [{ text: text }]);
+          }
+        }
+      }
+      const prefill = config.prefill;
+      if (prefill) {
+        const text = prefill.blocks === undefined ?
+          (hasPrefillContent(prefill, config.thinking === true) ? prefill.text : '') :
+          openAIAssistantText(anthropicPrefillContent(prefill, config.thinking === true));
+        if (text) {
+          appendGeminiContent(contents, 'model', [{ text: text }]);
+        }
+      }
+      const geminiBody: GeminiRequestBody = {
+        contents: contents,
+      };
+      if (config.system && config.system.trim()) {
+        geminiBody.systemInstruction = { parts: [{ text: config.system.trim() }] };
+      }
+      const includeThinking = config.geminiIncludeThinking !== undefined
+        ? config.geminiIncludeThinking
+        : (config.thinking === true);
+      if (includeThinking) {
+        const thinkingCfg: GeminiThinkingConfig = { includeThoughts: true };
+        geminiBody.generationConfig = { thinkingConfig: thinkingCfg };
+      }
+      const enableSearch = config.geminiEnableSearch !== undefined
+        ? config.geminiEnableSearch
+        : (config.search === true);
+      if (enableSearch) {
+        const searchTool: GeminiGoogleSearchTool = {};
+        geminiBody.tools = [{ google_search: searchTool }];
+      }
+      body = geminiBody;
     } else {
       const openAIMessages: OpenAIChatMessage[] = [];
       const system = config.system ?? DEFAULT_DEEPSEEK_SYSTEM;

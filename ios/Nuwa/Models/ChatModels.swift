@@ -4,6 +4,7 @@ import SwiftUI
 enum ApiProtocol: String, Codable, CaseIterable, Identifiable {
     case openai
     case anthropic
+    case gemini
 
     var id: String { rawValue }
 
@@ -11,6 +12,7 @@ enum ApiProtocol: String, Codable, CaseIterable, Identifiable {
         switch self {
         case .openai: "OpenAI 兼容"
         case .anthropic: "Anthropic 兼容"
+        case .gemini: "Google Gemini"
         }
     }
 }
@@ -153,6 +155,13 @@ struct ProviderPreset: Identifiable, Hashable {
             apiProtocol: .anthropic,
             baseUrl: "https://api.anthropic.com",
             defaultModel: "claude-sonnet-4-20250514"
+        ),
+        ProviderPreset(
+            id: "gemini",
+            name: "Google Gemini 官方",
+            apiProtocol: .gemini,
+            baseUrl: "https://generativelanguage.googleapis.com",
+            defaultModel: "gemini-flash-latest"
         ),
     ]
 }

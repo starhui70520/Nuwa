@@ -107,17 +107,34 @@ export async function verifyNativeApiCredential(credential: NativeApiCredential)
   const path = endpoint.pathname.replace(/\/+$/, '');
   if (credential.protocol === 'anthropic') {
     endpoint.pathname = `${path.replace(/\/(?:anthropic(?:\/v1(?:\/messages)?)?|v1)$/i, '')}/models`;
+  } else if (credential.protocol === 'gemini') {
+    let geminiBase = path
+      .replace(/\/models\/[^/]+:(?:streamGenerateContent|generateContent)$/i, '')
+      .replace(/\/models$/i, '')
+      .replace(/\/+$/, '');
+    if (!/\/v1(?:beta|alpha)?$/i.test(geminiBase)) {
+      geminiBase = `${geminiBase}/v1beta`;
+    }
+    endpoint.pathname = `${geminiBase}/models`;
   } else {
     endpoint.pathname = `${path.replace(/\/chat\/completions$/, '') || '/v1'}/models`;
   }
+  const requestUrl = credential.protocol === 'gemini'
+    ? `${endpoint.href}${endpoint.href.includes('?') ? '&' : '?'}pageSize=1`
+    : endpoint.href;
   const headers: Record<string, string> = {};
   if (key) {
-    headers['authorization'] = `Bearer ${key}`;
+    if (credential.protocol === 'gemini') {
+      headers['x-goog-api-key'] = key;
+    } else {
+      headers['authorization'] = `Bearer ${key}`;
+    }
   }
   const request = http.createHttp();
   let status: number;
+  let bodyText: string = '';
   try {
-    const response = await request.request(endpoint.href, {
+    const response = await request.request(requestUrl, {
       method: http.RequestMethod.GET,
       header: headers,
       usingCache: false,
@@ -127,15 +144,19 @@ export async function verifyNativeApiCredential(credential: NativeApiCredential)
       readTimeout: 15000,
     });
     status = response.responseCode;
+    if (typeof response.result === 'string') {
+      bodyText = response.result;
+    }
   } catch {
     throw new Error('网络异常，请检查你的网络状况');
   } finally {
     request.destroy();
   }
-  if (status === 401 || status === 403) {
+  if (status === 401 || status === 403 ||
+    (credential.protocol === 'gemini' && status === 400 && /API_KEY_INVALID|API key not valid/i.test(bodyText))) {
     throw new Error('API Key 无效，请检查后重试');
   }
-  if (credential.protocol === 'openai' && (status === 404 || status === 405)) {
+  if ((credential.protocol === 'openai' || credential.protocol === 'gemini') && (status === 404 || status === 405)) {
     return;
   }
   if (status < 200 || status >= 300) {

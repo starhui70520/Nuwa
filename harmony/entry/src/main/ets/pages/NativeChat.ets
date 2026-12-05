@@ -33,7 +33,8 @@ import {
   NUWA_CONTINUATION_SEQ_KEY, takePendingNativeContinuation, updateNativeContinuationSnapshot,
 } from '../native/NativeContinuity';
 import {
-  clearNativeOpenAIFileCapability, getNativeOpenAIFileCapability, getNativeOpenAISearchMode,
+  clearNativeOpenAIFileCapability, DEFAULT_GEMINI_BASE_URL, DEFAULT_GEMINI_MODEL,
+  getNativeOpenAIFileCapability, getNativeOpenAISearchMode,
   isDeepSeekOfficialNativeHost, limitNativeRequestImages, markNativeOpenAIThinkingUnsupported,
   MAX_NATIVE_REQUEST_IMAGES, NativeChatClient, NativeChatConfig, NativeChatFileRef,
   NativeChatMessage, NativeModelError, NativeOpenAIFileBlockStyle, NativeOpenAISearchMode,
@@ -51,8 +52,8 @@ import { NativeDeepSeekAccount, NativeDeepSeekAccountController,
 import { NativeOAuthLoopbackServer } from '../native/NativeOAuthLoopbackServer';
 import { nativeCredentialError, NativeOnboarding, NativeOnboardingView } from '../native/NativeOnboarding';
 import {
-  attachmentMime, canInlineNativeTextFile, NativeAttachment, NativeAttachmentQuota, NativeAttachmentUploadError,
-  NativeAttachmentValidationError, NativeChatAttachments,
+  attachmentMime, canInlineNativeGeminiBinaryFile, canInlineNativeTextFile, NativeAttachment, NativeAttachmentQuota,
+  NativeAttachmentUploadError, NativeAttachmentValidationError, NativeChatAttachments,
 } from '../native/NativeChatAttachments';
 import {
   hasNativeClipboardAttachments, NativeClipboardAttachments, readNativeAttachmentClipboard, releaseNativeAttachmentClipboard,
@@ -112,7 +113,7 @@ import {
   nativeProvinceOptions, nativeRegionOptions, NativeUserLocation, usesChineseLocationPicker,
 } from '../native/NativeLocation';
 import {
-  NativeApiCredentialDraft, NativeSettings, NativeSettingsController, NATIVE_CHAT_FONT_SIZES,
+  NativeApiCredentialDraft, NativeApiProtocol, NativeSettings, NativeSettingsController, NATIVE_CHAT_FONT_SIZES,
   RANKAI_API_KEY, RANKAI_BASE_URL, RANKAI_MODEL,
 } from '../native/NativeSettings';
 import {
@@ -314,7 +315,7 @@ struct NativeChat {
   @State private settingsKeyEditing: boolean = false;
   @State private settingsBase: string = '';
   @State private settingsModel: string = '';
-  @State private settingsProtocol: 'openai' | 'anthropic' = 'openai';
+  @State private settingsProtocol: NativeApiProtocol = 'openai';
   @State private settingsVerifying: boolean = false;
   @State private signingOut: boolean = false;
   @State private settingsError: string = '';
@@ -1113,6 +1114,10 @@ struct NativeChat {
       return;
     }
     const token = usingRankAI ? '' : this.accountToken();
+    if (!usingRankAI && !token && this.settings.protocol === 'gemini') {
+      this.resetBalance();
+      return;
+    }
     const key = usingRankAI ? (this.rcSession?.rankaiApiKey.trim() ?? '') :
       (this.settings.signedOut ? '' : this.settings.apiKey.trim());
     const baseUrl = usingRankAI ? RANKAI_BASE_URL : this.settings.baseUrl;
@@ -2550,7 +2555,8 @@ struct NativeChat {
         return;
       }
       const config = this.requestConfig();
-      const openAIMode = !config.accountToken && config.protocol !== 'anthropic';
+      const geminiMode = !config.accountToken && config.protocol === 'gemini';
+      const openAIMode = !config.accountToken && (config.protocol === 'openai' || !config.protocol);
       const existingCount = this.draftItems(id).length;
       let items: NativeAttachment[];
       if (clipboard) {
@@ -2592,7 +2598,8 @@ struct NativeChat {
       const drafts: NativeDraftAttachment[] = [];
       const toUpload: NativeAttachment[] = [];
       for (const item of items) {
-        const localReady = openAIMode && (openAICap === 'unsupported' || (openAICap === 'unknown' && item.isImage));
+        const localReady = geminiMode ||
+          (openAIMode && (openAICap === 'unsupported' || (openAICap === 'unknown' && item.isImage)));
         drafts.push({ item, state: localReady ? 'ready' : 'uploading', error: '' });
         if (!localReady) {
           toUpload.push(item);
@@ -2643,7 +2650,13 @@ struct NativeChat {
 
   private async uploadDraftFile(draftId: string, item: NativeAttachment): Promise<void> {
     const config = this.requestConfig();
-    const openAIMode = !config.accountToken && config.protocol !== 'anthropic';
+    if (!config.accountToken && config.protocol === 'gemini') {
+      item.serverId = null;
+      item.serverBinding = undefined;
+      this.replaceDraftFile(draftId, item, 'ready', '');
+      return;
+    }
+    const openAIMode = !config.accountToken && (config.protocol === 'openai' || !config.protocol);
     if (openAIMode && getNativeOpenAIFileCapability(config.baseUrl) === 'unsupported') {
       clearNativeOpenAIFileCapability(config.baseUrl);
     }
@@ -2704,7 +2717,8 @@ struct NativeChat {
   }
 
   private async prepareOpenAIInlineFallbacks(context: common.UIAbilityContext, session: NativeConversation,
-    reply: NativeReply, path: NativeConversationMessage[], prepared: Map<string, NativeChatFileRef>): Promise<void> {
+    reply: NativeReply, path: NativeConversationMessage[], prepared: Map<string, NativeChatFileRef>,
+    allowGeminiBinary: boolean = false): Promise<void> {
     let imageBudget = 16;
     const encodeOne = async (original: NativeAttachment): Promise<void> => {
       if (prepared.has(original.id) || reply.stopped) {
@@ -2734,6 +2748,11 @@ struct NativeChat {
         const inlineText = await this.attachments.readInlineText(context, file);
         if (inlineText && !reply.stopped) {
           prepared.set(file.id, { serverId: '', isImage: false, inlineText, name: file.name });
+        } else if (allowGeminiBinary && canInlineNativeGeminiBinaryFile(file.mimeType || attachmentMime(file.name), file.size)) {
+          const dataUrl = await this.attachments.encodeBinaryDataUrl(context, file);
+          if (dataUrl && !reply.stopped) {
+            prepared.set(file.id, { serverId: '', isImage: false, dataUrl, name: file.name });
+          }
         }
       }
     };
@@ -2757,13 +2776,16 @@ struct NativeChat {
     config: NativeChatConfig, reply: NativeReply, forceInlineOpenAI: boolean = false): Promise<Map<string, NativeChatFileRef>> {
     const current = this.session(session.id) ?? session;
     const path = visibleMessages(current);
-    const openAIMode = !config.accountToken && config.protocol !== 'anthropic';
+    const geminiMode = !config.accountToken && config.protocol === 'gemini';
+    const openAIMode = !config.accountToken && (config.protocol === 'openai' || !config.protocol);
     const prepared = new Map<string, NativeChatFileRef>();
     const stopped = new Promise<void>((resolve): void => {
       reply.stopPreparing = (): void => { resolve(); };
     });
     try {
-      if (!openAIMode) {
+      if (geminiMode) {
+        await Promise.race([this.prepareOpenAIInlineFallbacks(context, current, reply, path, prepared, true), stopped]);
+      } else if (!openAIMode) {
         await Promise.race([this.prepareReplyFiles(context, current, config, reply, path, prepared), stopped]);
       } else {
         const cap = forceInlineOpenAI ? 'unsupported' : getNativeOpenAIFileCapability(config.baseUrl);
@@ -3013,7 +3035,8 @@ struct NativeChat {
       if (reply.stopped) return {};
       const detail = (cause as Error)?.message || '';
       const error = cause instanceof NativeAttachmentUploadError ? cause : undefined;
-      if (error?.filesEndpointUnsupported && !config.accountToken && config.protocol !== 'anthropic') {
+      if (error?.filesEndpointUnsupported && !config.accountToken &&
+        (config.protocol === 'openai' || !config.protocol)) {
         setNativeOpenAIFileCapability(config.baseUrl, 'unsupported');
       }
       if (error?.quota && !reply.uploadQuotaShown && this.visible && !this.signingOut &&
@@ -3171,7 +3194,10 @@ struct NativeChat {
     let fileRetries = 0;
     let imageCap = MAX_NATIVE_REQUEST_IMAGES;
     let cachedPrepared: Map<string, NativeChatFileRef> | null = null;
-    const openAIMode = !config.accountToken && config.protocol !== 'anthropic';
+    const geminiMode = !config.accountToken && config.protocol === 'gemini';
+    const openAIMode = !config.accountToken && (config.protocol === 'openai' || !config.protocol);
+    let geminiIncludeThinking = geminiMode && config.thinking === true;
+    let geminiEnableSearch = geminiMode && config.search === true;
     let forceInlineOpenAI = false;
     const initialOpenAICap = openAIMode ? getNativeOpenAIFileCapability(config.baseUrl) : 'unknown';
     let openAIFileBlockStyle: NativeOpenAIFileBlockStyle =
@@ -3221,6 +3247,9 @@ struct NativeChat {
         config.openAIFileBlockStyle = openAIFileBlockStyle;
         config.openAISearchMode = openAISearchMode;
         config.openAIIncludeThinking = openAIIncludeThinking;
+      } else if (geminiMode) {
+        config.geminiIncludeThinking = geminiIncludeThinking;
+        config.geminiEnableSearch = geminiEnableSearch;
       }
       let confirmedOpenAICapabilities = false;
       config.requestTitle = config.requestTitle === true && !this.session(session.id)?.title;
@@ -3291,6 +3320,14 @@ struct NativeChat {
         }
         if (cause.receivedContent || reply.stopped) {
           throw cause;
+        }
+        if (geminiMode && geminiIncludeThinking && cause.thinkingParamRejected) {
+          geminiIncludeThinking = false;
+          continue;
+        }
+        if (geminiMode && geminiEnableSearch && (cause.searchParamRejected || cause.geminiSearchQuotaRejected)) {
+          geminiEnableSearch = false;
+          continue;
         }
         if (openAIMode && openAISearchMode !== 'none' && cause.searchParamRejected) {
           const nextMode = nextNativeOpenAISearchFallback(openAISearchMode, triedOpenAISearchModes, config.baseUrl);
@@ -5852,7 +5889,8 @@ struct NativeChat {
       return;
     }
     const config = this.requestConfig();
-    const openAIMode = !config.accountToken && config.protocol !== 'anthropic';
+    const geminiMode = !config.accountToken && config.protocol === 'gemini';
+    const openAIMode = !config.accountToken && (config.protocol === 'openai' || !config.protocol);
     const id = this.history.activeId ?? '';
     const context = this.host();
     const binding = this.settings.attachmentBinding;
@@ -5887,7 +5925,8 @@ struct NativeChat {
       const drafts: NativeDraftAttachment[] = [];
       const toUpload: NativeAttachment[] = [];
       for (const item of items) {
-        const localReady = openAIMode && (openAICap === 'unsupported' || (openAICap === 'unknown' && item.isImage));
+        const localReady = geminiMode ||
+          (openAIMode && (openAICap === 'unsupported' || (openAICap === 'unknown' && item.isImage)));
         drafts.push({ item, state: localReady ? 'ready' : 'uploading', error: '' });
         if (!localReady) {
           toUpload.push(item);
@@ -6647,22 +6686,41 @@ struct NativeChat {
       space: { main: LengthMetrics.vp(10), cross: LengthMetrics.vp(8) } }) {
       Text(this.label('接口协议', 'API Protocol')).fontSize(this.appFontSize(14)).fontWeight(FontWeight.Medium)
         .fontColor($r('app.color.native_chat_primary'))
-      Select([{ value: this.label('OpenAI 兼容', 'OpenAI Compatible') }, { value: this.label('Anthropic 兼容', 'Anthropic Compatible') }])
+      Select([
+        { value: this.label('OpenAI 兼容', 'OpenAI Compatible') },
+        { value: this.label('Anthropic 兼容', 'Anthropic Compatible') },
+        { value: 'Google Gemini' },
+      ])
         .font({ size: this.appFontSize(14) })
         .optionFont({ size: this.appFontSize(14) })
         .selectedOptionFont({ size: this.appFontSize(14) })
-        .selected(this.settingsProtocol === 'anthropic' ? 1 : 0)
+        .selected(this.settingsProtocol === 'anthropic' ? 1 : (this.settingsProtocol === 'gemini' ? 2 : 0))
         .value(this.settingsProtocol === 'anthropic' ? this.label('Anthropic 兼容', 'Anthropic Compatible') :
-          this.label('OpenAI 兼容', 'OpenAI Compatible'))
+          (this.settingsProtocol === 'gemini' ? 'Google Gemini' : this.label('OpenAI 兼容', 'OpenAI Compatible')))
         .enabled(!this.settingsVerifying)
         .onSelect((index: number) => {
-          this.settingsProtocol = index === 1 ? 'anthropic' : 'openai';
+          const next: NativeApiProtocol = index === 1 ? 'anthropic' : (index === 2 ? 'gemini' : 'openai');
+          this.settingsProtocol = next;
           const base = this.settingsBase.trim().toLowerCase();
           const model = this.settingsModel.trim();
-          if (this.settingsProtocol === 'anthropic' &&
-            (!base || base.includes('api.deepseek.com')) &&
-            (!model || model === 'deepseek-chat')) {
-            this.settingsModel = 'deepseek-flash';
+          if (next === 'gemini') {
+            if (!base || base.includes('api.deepseek.com')) {
+              this.settingsBase = DEFAULT_GEMINI_BASE_URL;
+            }
+            if (!model || model === 'deepseek-chat' || model === 'deepseek-flash') {
+              this.settingsModel = DEFAULT_GEMINI_MODEL;
+            }
+          } else {
+            if (base.includes('generativelanguage.googleapis.com')) {
+              this.settingsBase = 'https://api.deepseek.com';
+            }
+            if (next === 'anthropic' &&
+              (!base || base.includes('api.deepseek.com') || base.includes('generativelanguage.googleapis.com')) &&
+              (!model || model === 'deepseek-chat' || model.startsWith('gemini-'))) {
+              this.settingsModel = 'deepseek-flash';
+            } else if (next === 'openai' && model.startsWith('gemini-')) {
+              this.settingsModel = 'deepseek-chat';
+            }
           }
           this.settingsError = '';
           this.commitSettingsModel();
@@ -6676,11 +6734,16 @@ struct NativeChat {
         .padding({ left: 14, right: 14, top: 2, bottom: 4 })
     }
     this.credentialField(() => this.label('API 地址 (Base URL)', 'API Base URL'), () => this.settingsBase,
-      () => this.label('例如 https://api.deepseek.com 或 https://api.openai.com/v1',
-        'e.g. https://api.deepseek.com or https://api.openai.com/v1'),
+      () => this.settingsProtocol === 'gemini'
+        ? this.label('例如 https://generativelanguage.googleapis.com 或自定义反代地址',
+          'e.g. https://generativelanguage.googleapis.com or custom proxy')
+        : this.label('例如 https://api.deepseek.com 或 https://api.openai.com/v1',
+          'e.g. https://api.deepseek.com or https://api.openai.com/v1'),
       InputType.URL, (value: string) => { this.settingsBase = value; this.settingsError = ''; })
     this.credentialField(() => this.label('模型名称', 'Model Name'), () => this.settingsModel,
-      () => this.label('例如 deepseek-chat、deepseek-reasoner、gpt-4o', 'e.g. deepseek-chat, deepseek-reasoner, gpt-4o'),
+      () => this.settingsProtocol === 'gemini'
+        ? this.label('例如 gemini-flash-latest、gemini-pro-latest', 'e.g. gemini-flash-latest, gemini-pro-latest')
+        : this.label('例如 deepseek-chat、deepseek-reasoner、gpt-4o', 'e.g. deepseek-chat, deepseek-reasoner, gpt-4o'),
       InputType.Normal, (value: string) => { this.settingsModel = value; this.settingsError = ''; })
     this.apiKeySettings()
     if (!this.wide() && this.canVerifySettings()) {

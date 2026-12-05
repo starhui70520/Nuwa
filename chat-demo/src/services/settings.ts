@@ -14,7 +14,7 @@ export type ChatFontSize = (typeof CHAT_FONT_SIZES)[number]
 export const DEFAULT_CHAT_FONT_SIZE: ChatFontSize = 16
 
 /** API 接口协议 */
-export type ApiProtocol = 'openai' | 'anthropic'
+export type ApiProtocol = 'openai' | 'anthropic' | 'gemini'
 
 /** 内置 RankAI 接口配置（免费上下文压缩 + 限时免费 DeepSeek 额度） */
 export const RANKAI_BASE_URL = 'https://api.rankai.rankchord.com/v1'
@@ -186,8 +186,13 @@ const initialSpeechEngine = (): SpeechEngine => {
   return saved === 'native' || saved === 'cloud' ? saved : 'auto'
 }
 
-const initialApiProtocol = (): ApiProtocol =>
-  read(KEYS.apiProtocol) === 'anthropic' ? 'anthropic' : 'openai'
+const initialApiProtocol = (): ApiProtocol => {
+  const saved = read(KEYS.apiProtocol)
+  if (saved === 'anthropic' || saved === 'gemini') {
+    return saved
+  }
+  return 'openai'
+}
 
 const initialDshToken = read(KEYS.dshToken)
 const initialRcAccessToken = read(KEYS.rcAccessToken)

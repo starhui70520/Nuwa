@@ -87,13 +87,13 @@ final class DraftStore: ObservableObject {
                        current.attachments.contains(where: { $0.sourcePhotoAssetId == assetId }) {
                         return
                     }
-                    // OpenAI 模式下：
-                    // - 已确认不支持 /files：图片与 ≤200KB 纯文本直接本地就绪；
-                    // - 未知第三方端点：图片保持走通用 base64 image_url，仅文档按需探测 /files；
-                    // - 已确认支持 /files（如 DeepSeek 官方 / *.rankai.rankchord.com）：图片和文档均直传 /files。
-                    let shouldLocalReady = isOpenAIMode && (
+                    let isGeminiMode = !settings.isUsingDeepSeekAccount && settings.effectiveProtocol == .gemini
+                    // OpenAI / Gemini 模式下本地就绪判断：
+                    // - Gemini 原生协议通过 inlineData / 纯文本直传，不走 /files 上传；
+                    // - OpenAI 已确认不支持 /files 或未知端点的图片走本地内联。
+                    let shouldLocalReady = isGeminiMode || (isOpenAIMode && (
                         openAICap == .unsupported || (openAICap == .unknown && isImage)
-                    )
+                    ))
                     if shouldLocalReady {
                         current.attachments.append(DraftAttachment(id: file.id, file: file, status: .done, sourcePhotoAssetId: sourcePhotoAssetId))
                         self.drafts[k] = current
@@ -123,6 +123,11 @@ final class DraftStore: ObservableObject {
               let idx = entry.attachments.firstIndex(where: { $0.id == fileId })
         else { return }
         let file = entry.attachments[idx].file
+        if !settings.isUsingDeepSeekAccount && settings.effectiveProtocol == .gemini {
+            entry.attachments[idx].status = .done
+            drafts[k] = entry
+            return
+        }
         let isOpenAIMode = !settings.isUsingDeepSeekAccount && settings.effectiveProtocol == .openai
         if isOpenAIMode {
             // 用户手动重试时清空该端点的 unsupported 缓存，便于服务端刚上线 /files 时立即重探
@@ -830,6 +835,11 @@ final class ChatStore: ObservableObject {
         }
         let liveQuestion = liveById[question.id] ?? question
         let liveHistory = history.map { liveById[$0.id] ?? $0 }
+
+        if !useAccount && apiProtocol == .gemini {
+            // Google Gemini 原生协议通过 inlineData / 纯文本内联发送附件，无需走 /files 上传
+            return (liveHistory, liveQuestion)
+        }
 
         if isOpenAIMode && openAICap == .unsupported {
             if liveQuestion.files.contains(where: { !$0.isImage && !AIClient.canInlineTextFile(name: $0.name, size: $0.size) }) {

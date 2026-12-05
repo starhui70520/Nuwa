@@ -9,6 +9,13 @@ import {
   RANKAI_MODEL,
   useSettings,
 } from '../settings.js'
+import {
+  buildGeminiRequestBody,
+  DEFAULT_GEMINI_BASE_URL,
+  parseGeminiStream,
+  resolveGeminiModelsUrl,
+  resolveGeminiStreamUrl,
+} from './gemini.js'
 import { buildOpenAIChatBody, parseOpenAIStream, resolveOpenAIEndpoint } from './openai.js'
 import type { OpenAIFileBlockStyle, OpenAISearchMode } from './openaiFiles.js'
 import { readMessageEvent } from './parseEvent.js'
@@ -68,7 +75,8 @@ const readErrorResponse = async (
   const text = await response.text().catch(() => '')
   let message = text || fallback
   try {
-    const body: unknown = JSON.parse(text)
+    const parsed: unknown = JSON.parse(text)
+    const body: unknown = Array.isArray(parsed) ? parsed[0] : parsed
     if (isErrorBody(body)) {
       message = body.error.message
     }
@@ -129,18 +137,32 @@ export const verifyApiKey = async (apiKey: string, signal?: AbortSignal): Promis
   }
   const { apiProtocol, apiBaseUrl } = useSettings.getState()
   const url =
-    apiProtocol === 'openai'
-      ? resolveOpenAIEndpoint(apiBaseUrl || API_ORIGIN, 'models')
-      : `${getBaseOrigin()}/models`
+    apiProtocol === 'gemini'
+      ? resolveGeminiModelsUrl(apiBaseUrl || DEFAULT_GEMINI_BASE_URL)
+      : apiProtocol === 'openai'
+        ? resolveOpenAIEndpoint(apiBaseUrl || API_ORIGIN, 'models')
+        : `${getBaseOrigin()}/models`
+  const headers: Record<string, string> =
+    apiProtocol === 'gemini'
+      ? { 'x-goog-api-key': cleanKey }
+      : { Authorization: `Bearer ${cleanKey}` }
   try {
     await request(url, {
       method: 'GET',
-      headers: { Authorization: `Bearer ${cleanKey}` },
+      headers,
       signal,
     })
   } catch (error) {
     if (
-      apiProtocol === 'openai' &&
+      apiProtocol === 'gemini' &&
+      error instanceof ApiError &&
+      error.status === 400 &&
+      /API_KEY_INVALID|API key not valid/i.test(error.message)
+    ) {
+      throw new ApiError('http', error.message, 401)
+    }
+    if (
+      (apiProtocol === 'openai' || apiProtocol === 'gemini') &&
       error instanceof ApiError &&
       (error.status === 404 || error.status === 405)
     ) {
@@ -295,6 +317,57 @@ async function* streamOpenAICompatible(
   }
 }
 
+async function* streamGeminiCompatible(
+  endpoint: string,
+  apiKey: string,
+  body: CreateMessageRequest,
+  signal: AbortSignal,
+  options?: {
+    enableThinking?: boolean
+    enableSearch?: boolean
+  }
+): AsyncGenerator<MessageStreamEvent> {
+  const response = await request(endpoint, {
+    method: 'POST',
+    headers: {
+      'x-goog-api-key': apiKey,
+      'Content-Type': 'application/json',
+      Accept: 'text/event-stream',
+    },
+    body: JSON.stringify(
+      buildGeminiRequestBody(body, {
+        enableThinking: options?.enableThinking ?? false,
+        enableSearch: options?.enableSearch ?? false,
+      })
+    ),
+    signal,
+  })
+  const contentType = response.headers.get('Content-Type') ?? ''
+  if (!response.body || !contentType.includes('text/event-stream')) {
+    const protocolErr = await readErrorResponse(response, 'protocol', '')
+    recordAppLog(
+      'error',
+      'api.stream',
+      `POST ${endpoint.split('?')[0]} non-SSE (${contentType || 'unknown'})`,
+      protocolErr.message
+    )
+    throw protocolErr
+  }
+  try {
+    yield* parseGeminiStream(response.body, signal, (message) => {
+      recordAppLog('error', 'api.stream', 'Gemini stream error', message)
+      return new ApiError('stream', message)
+    })
+  } catch (error) {
+    if (signal.aborted || error instanceof ApiError) {
+      throw error
+    }
+    const msg = error instanceof Error ? error.message : String(error)
+    recordAppLog('error', 'api.stream', `POST ${endpoint.split('?')[0]} stream read failed`, msg)
+    throw new ApiError('interrupted', '')
+  }
+}
+
 /**
  * 所有上下文压缩请求统一走内置 RankAI 免费接口（关闭深度思考），不消耗用户自有额度。
  */
@@ -317,7 +390,7 @@ export async function* streamRankAICompaction(
 }
 
 /**
- * 发送流式对话请求，支持 RankAI 免费额度、OpenAI 兼容协议与 Anthropic 兼容协议。
+ * 发送流式对话请求，支持 RankAI 免费额度、OpenAI 兼容协议、Google Gemini 原生协议与 Anthropic 兼容协议。
  */
 export async function* streamMessage(
   apiKey: string,
@@ -327,6 +400,8 @@ export async function* streamMessage(
     fileBlockStyle?: OpenAIFileBlockStyle
     searchMode?: OpenAISearchMode
     includeThinking?: boolean
+    geminiSearch?: boolean
+    geminiThinking?: boolean
   }
 ): AsyncGenerator<MessageStreamEvent> {
   const useRankAIFree = isUsingRankAIFree()
@@ -348,6 +423,14 @@ export async function* streamMessage(
 
   const useAccount = isUsingDeepSeekAccount()
   const { apiProtocol, apiBaseUrl } = useSettings.getState()
+  if (!useAccount && apiProtocol === 'gemini') {
+    const endpoint = resolveGeminiStreamUrl(apiBaseUrl || DEFAULT_GEMINI_BASE_URL, body.model)
+    yield* streamGeminiCompatible(endpoint, apiKey, body, signal, {
+      enableThinking: options?.geminiThinking ?? body.thinking?.type === 'enabled',
+      enableSearch: options?.geminiSearch ?? false,
+    })
+    return
+  }
   if (!useAccount && apiProtocol === 'openai') {
     const endpoint = resolveOpenAIEndpoint(apiBaseUrl || API_ORIGIN, 'chat/completions')
     const defaultThinking =

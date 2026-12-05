@@ -162,39 +162,55 @@ struct OnboardingScreenView: View {
                             } else {
                                 VStack(alignment: .leading, spacing: 12) {
                                     if step == .thirdParty {
-                                        HStack(spacing: 8) {
+                                        VStack(alignment: .leading, spacing: 6) {
                                             Text("接口协议")
                                                 .font(NuwaFont.pill(fontScale))
                                                 .foregroundStyle(Color.nuwaLabelSecondary)
-                                            Spacer(minLength: 8)
-                                            HStack(spacing: 6) {
-                                                ForEach(ApiProtocol.allCases) { p in
-                                                    let selected = settings.apiProtocol == p
-                                                    Button {
-                                                        settings.apiProtocol = p
-                                                    } label: {
-                                                        Text(p.displayName)
-                                                            .font(NuwaFont.badge(fontScale))
-                                                            .foregroundStyle(selected ? Color.nuwaBrandText : Color.nuwaLabelPrimary)
-                                                            .padding(.horizontal, 10)
-                                                            .padding(.vertical, 6)
-                                                            .nuwaPillSurface(selected: selected)
+                                            ScrollView(.horizontal, showsIndicators: false) {
+                                                HStack(spacing: 6) {
+                                                    ForEach(ApiProtocol.allCases) { p in
+                                                        let selected = settings.apiProtocol == p
+                                                        Button {
+                                                            settings.apiProtocol = p
+                                                            let base = settings.apiBaseUrl.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                                                            let model = settings.apiModel.trimmingCharacters(in: .whitespacesAndNewlines)
+                                                            if p == .gemini {
+                                                                if base.isEmpty || base.contains("api.deepseek.com") || base.contains("api.openai.com") || base.contains("api.anthropic.com") {
+                                                                    settings.apiBaseUrl = AIClient.defaultGeminiBaseUrl
+                                                                }
+                                                                if model.isEmpty || model.lowercased().hasPrefix("deepseek-") || model.lowercased().hasPrefix("gpt-") || model.lowercased().hasPrefix("claude-") {
+                                                                    settings.apiModel = AIClient.defaultGeminiModel
+                                                                }
+                                                            } else if base.contains("generativelanguage.googleapis.com") {
+                                                                settings.apiBaseUrl = "https://api.deepseek.com"
+                                                                if model.lowercased().hasPrefix("gemini-") {
+                                                                    settings.apiModel = p == .anthropic ? "deepseek-flash" : "deepseek-chat"
+                                                                }
+                                                            }
+                                                        } label: {
+                                                            Text(p.displayName)
+                                                                .font(NuwaFont.badge(fontScale))
+                                                                .foregroundStyle(selected ? Color.nuwaBrandText : Color.nuwaLabelPrimary)
+                                                                .padding(.horizontal, 10)
+                                                                .padding(.vertical, 6)
+                                                                .nuwaPillSurface(selected: selected)
+                                                        }
+                                                        .buttonStyle(NuwaTactileButtonStyle())
                                                     }
-                                                    .buttonStyle(NuwaTactileButtonStyle())
                                                 }
                                             }
                                         }
 
                                         inputField(
                                             label: "API 地址 (Base URL)",
-                                            placeholder: "https://api.deepseek.com",
+                                            placeholder: settings.apiProtocol == .gemini ? AIClient.defaultGeminiBaseUrl : "https://api.deepseek.com",
                                             text: $settings.apiBaseUrl,
                                             secure: false
                                         )
 
                                         inputField(
                                             label: "模型名称",
-                                            placeholder: "deepseek-chat",
+                                            placeholder: settings.apiProtocol == .gemini ? AIClient.defaultGeminiModel : "deepseek-chat",
                                             text: $settings.apiModel,
                                             secure: false
                                         )

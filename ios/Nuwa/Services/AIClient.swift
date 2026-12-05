@@ -257,6 +257,41 @@ enum AIClient {
         return URL(string: "\(origin)/anthropic/v1/\(path)")
     }
 
+    static let defaultGeminiBaseUrl = "https://generativelanguage.googleapis.com"
+    static let defaultGeminiModel = "gemini-flash-latest"
+    private static let maxGeminiInlineFileBytes = 18 * 1024 * 1024
+
+    static func resolveGeminiBaseUrl(_ rawBaseUrl: String) -> String {
+        var trimmed = rawBaseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        while trimmed.hasSuffix("/") { trimmed.removeLast() }
+        if trimmed.isEmpty { trimmed = defaultGeminiBaseUrl }
+        if let range = trimmed.range(of: #":(?:streamGenerateContent|generateContent)$"#, options: [.regularExpression, .caseInsensitive]) {
+            trimmed.removeSubrange(range)
+        }
+        if let range = trimmed.range(of: #"/models(?:/[^/]+)?$"#, options: [.regularExpression, .caseInsensitive]) {
+            trimmed.removeSubrange(range)
+        }
+        while trimmed.hasSuffix("/") { trimmed.removeLast() }
+        if trimmed.range(of: #"/v1(?:beta|alpha)?$"#, options: [.regularExpression, .caseInsensitive]) != nil {
+            return trimmed
+        }
+        return "\(trimmed)/v1beta"
+    }
+
+    static func resolveGeminiModelsURL(_ rawBaseUrl: String) -> URL? {
+        URL(string: "\(resolveGeminiBaseUrl(rawBaseUrl))/models?pageSize=1")
+    }
+
+    static func resolveGeminiStreamURL(_ rawBaseUrl: String, model: String) -> URL? {
+        var cleanModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleanModel.isEmpty { cleanModel = defaultGeminiModel }
+        if cleanModel.lowercased().hasPrefix("models/") {
+            cleanModel = String(cleanModel.dropFirst(7))
+        }
+        let encoded = cleanModel.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? cleanModel
+        return URL(string: "\(resolveGeminiBaseUrl(rawBaseUrl))/models/\(encoded):streamGenerateContent?alt=sse")
+    }
+
     // MARK: - Verify API Key (1:1 client.ts verifyApiKey)
 
     static func verifyApiKey(apiKey: String, apiProtocol: ApiProtocol, baseUrl: String) async throws {
@@ -266,9 +301,12 @@ enum AIClient {
             throw AIClientError.streamError("API Key 包含无效字符或空格，请仅粘贴纯英文与数字密钥。")
         }
         let url: URL?
-        if apiProtocol == .openai {
+        switch apiProtocol {
+        case .gemini:
+            url = resolveGeminiModelsURL(baseUrl)
+        case .openai:
             url = resolveOpenAIEndpoint(baseUrl, endpoint: "models")
-        } else {
+        case .anthropic:
             url = URL(string: "\(normalizeOrigin(baseUrl))/models")
         }
         guard let targetURL = url else { throw AIClientError.invalidURL }
@@ -276,17 +314,25 @@ enum AIClient {
         var request = URLRequest(url: targetURL)
         request.httpMethod = "GET"
         request.timeoutInterval = 15
-        request.setValue("Bearer \(cleanKey)", forHTTPHeaderField: "Authorization")
+        if apiProtocol == .gemini {
+            request.setValue(cleanKey, forHTTPHeaderField: "x-goog-api-key")
+        } else {
+            request.setValue("Bearer \(cleanKey)", forHTTPHeaderField: "Authorization")
+        }
 
         let (data, response) = try await URLSession.shared.data(for: request)
         guard let http = response as? HTTPURLResponse else {
             throw AIClientError.decodingError
         }
         if (200...299).contains(http.statusCode) { return }
-        if apiProtocol == .openai && (http.statusCode == 404 || http.statusCode == 405) {
+        if (apiProtocol == .openai || apiProtocol == .gemini) && (http.statusCode == 404 || http.statusCode == 405) {
             return
         }
         let msg = extractErrorMessage(from: data)
+        if apiProtocol == .gemini && http.statusCode == 400 &&
+            (msg.localizedCaseInsensitiveContains("API_KEY_INVALID") || msg.localizedCaseInsensitiveContains("API key not valid")) {
+            throw AIClientError.httpError(401, msg)
+        }
         throw AIClientError.httpError(http.statusCode, msg)
     }
 
@@ -911,7 +957,9 @@ enum AIClient {
                     guard !params.secret.isEmpty else {
                         throw AIClientError.missingConfiguration
                     }
-                    if !params.useAccount && params.apiProtocol == .openai {
+                    if !params.useAccount && params.apiProtocol == .gemini {
+                        try await streamGemini(params, continuation: continuation)
+                    } else if !params.useAccount && params.apiProtocol == .openai {
                         try await streamOpenAI(params, continuation: continuation)
                     } else {
                         try await streamAnthropic(params, continuation: continuation)
@@ -1982,6 +2030,408 @@ enum AIClient {
         if let tIdx = textIdx { continuation.yield(.blockStop(index: tIdx)) }
         let mappedStop = finishReason == "length" ? "max_tokens" : (finishReason == "content_filter" ? "refusal" : "end_turn")
         continuation.yield(.messageDelta(stopReason: mappedStop, title: nil))
+    }
+
+    // MARK: - Google Gemini Native Streaming Protocol
+
+    private static func inferGeminiMimeType(mimeType: String, fileName: String) -> String {
+        let trimmed = mimeType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !trimmed.isEmpty && trimmed != "application/octet-stream" {
+            return trimmed
+        }
+        let ext = (fileName as NSString).pathExtension.lowercased()
+        switch ext {
+        case "pdf": return "application/pdf"
+        case "jpg", "jpeg": return "image/jpeg"
+        case "png": return "image/png"
+        case "webp": return "image/webp"
+        case "gif": return "image/gif"
+        case "heic": return "image/heic"
+        case "heif": return "image/heif"
+        case "mp3": return "audio/mpeg"
+        case "wav": return "audio/wav"
+        case "ogg": return "audio/ogg"
+        case "flac": return "audio/flac"
+        case "aac": return "audio/aac"
+        case "m4a": return "audio/mp4"
+        case "mp4": return "video/mp4"
+        case "mov": return "video/quicktime"
+        case "webm": return "video/webm"
+        case "mpeg", "mpg": return "video/mpeg"
+        default: return "application/octet-stream"
+        }
+    }
+
+    private static func isGeminiNativeBinary(mimeType: String, fileName: String) -> Bool {
+        let mime = inferGeminiMimeType(mimeType: mimeType, fileName: fileName)
+        return mime.hasPrefix("image/")
+            || mime == "application/pdf"
+            || mime.hasPrefix("audio/")
+            || mime.hasPrefix("video/")
+    }
+
+    private static func buildGeminiInlinePart(for file: FileAttachment, remainingBytes: inout Int) -> [String: Any]? {
+        guard let url = AttachmentStore.localURL(for: file),
+              let rawData = try? Data(contentsOf: url),
+              !rawData.isEmpty
+        else { return nil }
+        let finalData: Data
+        let mime: String
+        if file.isImage {
+            let normalized = AttachmentStore.normalizeImageForUpload(data: rawData, fileName: file.name)
+            finalData = normalized.data
+            mime = inferGeminiMimeType(mimeType: normalized.mimeType, fileName: normalized.fileName)
+        } else {
+            finalData = rawData
+            mime = inferGeminiMimeType(mimeType: file.mimeType, fileName: file.name)
+        }
+        guard !finalData.isEmpty, finalData.count <= remainingBytes else { return nil }
+        remainingBytes -= finalData.count
+        return [
+            "inlineData": [
+                "mimeType": mime,
+                "data": finalData.base64EncodedString(),
+            ],
+        ]
+    }
+
+    private static func buildGeminiUserParts(
+        _ message: ChatMessage,
+        isHistory: Bool,
+        remainingImages: inout Int,
+        remainingBytes: inout Int
+    ) -> [[String: Any]] {
+        var mediaParts: [[String: Any]] = []
+        var inlineTextParts: [String] = []
+        var skippedNames: [String] = []
+
+        for file in message.files {
+            if file.isImage {
+                guard remainingImages > 0 else { continue }
+                if let part = buildGeminiInlinePart(for: file, remainingBytes: &remainingBytes) {
+                    mediaParts.append(part)
+                    remainingImages -= 1
+                }
+                continue
+            }
+            if let inlineText = readInlineTextFile(for: file) {
+                inlineTextParts.append(inlineText)
+                continue
+            }
+            if isGeminiNativeBinary(mimeType: file.mimeType, fileName: file.name),
+               let part = buildGeminiInlinePart(for: file, remainingBytes: &remainingBytes) {
+                mediaParts.append(part)
+                continue
+            }
+            if isHistory {
+                skippedNames.append(file.name)
+            }
+        }
+
+        var textParts = inlineTextParts
+        if !message.content.isEmpty {
+            textParts.append(message.content)
+        }
+        var finalText = textParts.joined(separator: "\n\n")
+        if finalText.isEmpty && mediaParts.isEmpty && !skippedNames.isEmpty {
+            finalText = skippedNames.map { "[附件: \($0)]" }.joined(separator: " ")
+        }
+        if !finalText.isEmpty {
+            mediaParts.append(["text": finalText])
+        }
+        return mediaParts
+    }
+
+    private static func isGeminiThinkingRejected(status: Int, message: String) -> Bool {
+        guard status == 400 || status == 422 else { return false }
+        return message.range(
+            of: #"thinkingConfig|includeThoughts|thinking_config|include_thoughts|thinking is not supported|thought summaries"#,
+            options: [.regularExpression, .caseInsensitive]
+        ) != nil
+    }
+
+    private static func isGeminiSearchRejected(status: Int, message: String) -> Bool {
+        if status == 429 && message.range(
+            of: #"exceeded your current quota|RESOURCE_EXHAUSTED"#,
+            options: [.regularExpression, .caseInsensitive]
+        ) != nil {
+            return true
+        }
+        guard status == 400 || status == 422 else { return false }
+        return message.range(
+            of: #"google_search|googleSearch|search grounding|grounding is not supported|tools.*not supported"#,
+            options: [.regularExpression, .caseInsensitive]
+        ) != nil
+    }
+
+    private static func mapGeminiStopReason(finishReason: String?, blockReason: String?) -> String {
+        if let blockReason, !blockReason.isEmpty {
+            return "refusal"
+        }
+        switch finishReason {
+        case "MAX_TOKENS":
+            return "max_tokens"
+        case "SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII", "IMAGE_SAFETY":
+            return "refusal"
+        default:
+            return "end_turn"
+        }
+    }
+
+    private static func streamGemini(
+        _ params: StreamParams,
+        continuation: AsyncThrowingStream<AIStreamEvent, Error>.Continuation
+    ) async throws {
+        guard let url = resolveGeminiStreamURL(params.baseUrl, model: params.model) else {
+            throw AIClientError.invalidURL
+        }
+
+        let projected = ContextCompaction.projectContextItems(history: params.history, compactions: params.compactions)
+        var remainingImages = min(maxOpenAIInlineImages, max(0, params.imageCap))
+        var remainingBytes = maxGeminiInlineFileBytes
+
+        let currentParts = buildGeminiUserParts(
+            params.question,
+            isHistory: false,
+            remainingImages: &remainingImages,
+            remainingBytes: &remainingBytes
+        )
+
+        var historyPartsByItem: [Int: [[String: Any]]] = [:]
+        for idx in stride(from: projected.count - 1, through: 0, by: -1) {
+            guard case .round(let question, let reply) = projected[idx] else { continue }
+            var effectiveQuestion = question
+            if let recalledPrefix = reply.recalledMemory?.blockText, !recalledPrefix.isEmpty {
+                effectiveQuestion.content = effectiveQuestion.content.isEmpty
+                    ? recalledPrefix
+                    : "\(recalledPrefix)\n\n\(effectiveQuestion.content)"
+            }
+            let built = buildGeminiUserParts(
+                effectiveQuestion,
+                isHistory: true,
+                remainingImages: &remainingImages,
+                remainingBytes: &remainingBytes
+            )
+            if !built.isEmpty {
+                historyPartsByItem[idx] = built
+            }
+        }
+
+        var contents: [[String: Any]] = []
+        func appendTurn(role: String, parts: [[String: Any]]) {
+            guard !parts.isEmpty else { return }
+            if var last = contents.last, (last["role"] as? String) == role,
+               var existingParts = last["parts"] as? [[String: Any]] {
+                existingParts.append(contentsOf: parts)
+                last["parts"] = existingParts
+                contents[contents.count - 1] = last
+            } else {
+                contents.append(["role": role, "parts": parts])
+            }
+        }
+
+        for (idx, item) in projected.enumerated() {
+            switch item {
+            case .compaction(let span):
+                let pair = ContextCompaction.toCompactionMessagePair(span)
+                appendTurn(role: "user", parts: [["text": pair.userText]])
+                appendTurn(role: "model", parts: [["text": pair.assistantText]])
+            case .round(_, let reply):
+                guard let userParts = historyPartsByItem[idx] else { continue }
+                appendTurn(role: "user", parts: userParts)
+                let text = buildAnthropicAssistantBlocks(reply).compactMap { $0["text"] as? String }.joined(separator: "\n")
+                if !text.isEmpty {
+                    appendTurn(role: "model", parts: [["text": text]])
+                }
+            }
+        }
+        appendTurn(role: "user", parts: currentParts)
+
+        let trimmedSystem = params.customSystemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        var includeThinking = params.thinkingEnabled
+        var includeSearch = params.searchEnabled
+
+        for _ in 0..<3 {
+            var body: [String: Any] = ["contents": contents]
+            if !trimmedSystem.isEmpty {
+                body["systemInstruction"] = ["parts": [["text": trimmedSystem]]]
+            }
+            if includeThinking {
+                body["generationConfig"] = ["thinkingConfig": ["includeThoughts": true]]
+            }
+            if includeSearch {
+                body["tools"] = [["google_search": [String: Any]()]]
+            }
+
+            var request = URLRequest(url: url)
+            request.httpMethod = "POST"
+            request.timeoutInterval = 300
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.setValue(params.secret, forHTTPHeaderField: "x-goog-api-key")
+            request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+            request.httpBody = try JSONSerialization.data(withJSONObject: body)
+
+            let (bytes, response) = try await streamSession.bytes(for: request)
+            guard let http = response as? HTTPURLResponse else {
+                throw AIClientError.decodingError
+            }
+            if !(200...299).contains(http.statusCode) {
+                let errText = try await collectErrorText(from: bytes)
+                if includeThinking && isGeminiThinkingRejected(status: http.statusCode, message: errText) {
+                    includeThinking = false
+                    continue
+                }
+                if includeSearch && isGeminiSearchRejected(status: http.statusCode, message: errText) {
+                    includeSearch = false
+                    continue
+                }
+                throw AIClientError.httpError(http.statusCode, errText)
+            }
+            guard isEventStream(http) else {
+                throw AIClientError.streamError("服务端没有返回流式回复。")
+            }
+
+            var blockIndex = 0
+            var thinkingIdx: Int?
+            var textIdx: Int?
+            var finishReason: String?
+            var blockReason: String?
+            var sawAnyChunk = false
+            var searchQueries: [String] = []
+            var seenQueries = Set<String>()
+            var searchResults: [WebSearchResultItem] = []
+            var seenUrls = Set<String>()
+
+            for try await rawLine in bytes.lines {
+                try Task.checkCancellation()
+                let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard line.hasPrefix("data:") else { continue }
+                let jsonStr = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
+                if jsonStr.isEmpty || jsonStr == "[DONE]" { continue }
+                guard let data = jsonStr.data(using: .utf8),
+                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+                else { continue }
+
+                if let err = obj["error"] as? [String: Any], let msg = err["message"] as? String {
+                    throw AIClientError.streamError(msg)
+                }
+                sawAnyChunk = true
+
+                if let pf = obj["promptFeedback"] as? [String: Any], let br = pf["blockReason"] as? String {
+                    blockReason = br
+                }
+                if let usageObj = obj["usageMetadata"] as? [String: Any] {
+                    let promptTokens = usageObj["promptTokenCount"] as? Int
+                    let candTokens = usageObj["candidatesTokenCount"] as? Int
+                    let thoughtTokens = usageObj["thoughtsTokenCount"] as? Int
+                    let outTokens: Int? = (candTokens != nil || thoughtTokens != nil)
+                        ? ((candTokens ?? 0) + (thoughtTokens ?? 0))
+                        : nil
+                    if promptTokens != nil || outTokens != nil {
+                        continuation.yield(.usage(inputTokens: promptTokens, outputTokens: outTokens))
+                    }
+                }
+
+                guard let candidates = obj["candidates"] as? [[String: Any]], let first = candidates.first else {
+                    continue
+                }
+                if let fr = first["finishReason"] as? String, !fr.isEmpty {
+                    finishReason = fr
+                }
+                if let contentObj = first["content"] as? [String: Any],
+                   let parts = contentObj["parts"] as? [[String: Any]] {
+                    for part in parts {
+                        guard let text = part["text"] as? String, !text.isEmpty else { continue }
+                        let isThought = (part["thought"] as? Bool) == true
+                        if isThought {
+                            if let tIdx = textIdx {
+                                continuation.yield(.blockStop(index: tIdx))
+                                textIdx = nil
+                            }
+                            if thinkingIdx == nil {
+                                let idx = blockIndex
+                                blockIndex += 1
+                                thinkingIdx = idx
+                                continuation.yield(.blockStart(index: idx, block: .thinking(id: UUID(), text: "", signature: nil, startedAt: Date(), endedAt: nil, elapsedSeconds: nil)))
+                            }
+                            continuation.yield(.thinkingDelta(index: thinkingIdx!, thinking: text))
+                        } else {
+                            if let thIdx = thinkingIdx {
+                                continuation.yield(.blockStop(index: thIdx))
+                                thinkingIdx = nil
+                            }
+                            if textIdx == nil {
+                                let idx = blockIndex
+                                blockIndex += 1
+                                textIdx = idx
+                                continuation.yield(.blockStart(index: idx, block: .text(id: UUID(), text: "", citations: [], isTemplate: false)))
+                            }
+                            continuation.yield(.textDelta(index: textIdx!, text: text))
+                        }
+                    }
+                }
+                if let grounding = first["groundingMetadata"] as? [String: Any] {
+                    if let queries = grounding["webSearchQueries"] as? [String] {
+                        for q in queries {
+                            let clean = q.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !clean.isEmpty && seenQueries.insert(clean).inserted {
+                                searchQueries.append(clean)
+                            }
+                        }
+                    }
+                    if let chunks = grounding["groundingChunks"] as? [[String: Any]] {
+                        for chunk in chunks {
+                            guard let web = chunk["web"] as? [String: Any],
+                                  let uri = (web["uri"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                                  !uri.isEmpty
+                            else { continue }
+                            let title = (web["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if seenUrls.insert(uri).inserted {
+                                searchResults.append(
+                                    WebSearchResultItem(
+                                        url: uri,
+                                        title: (title?.isEmpty == false ? title! : uri),
+                                        snippet: nil,
+                                        siteName: nil,
+                                        siteIcon: nil,
+                                        pageAge: nil
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            guard sawAnyChunk || finishReason != nil || blockReason != nil else {
+                throw AIClientError.interruptedStream
+            }
+            if let thIdx = thinkingIdx { continuation.yield(.blockStop(index: thIdx)) }
+            if let tIdx = textIdx { continuation.yield(.blockStop(index: tIdx)) }
+            if !searchResults.isEmpty || !searchQueries.isEmpty {
+                let toolId = "srvtoolu_gemini_search_0"
+                let useIdx = blockIndex
+                blockIndex += 1
+                continuation.yield(.blockStart(
+                    index: useIdx,
+                    block: .serverToolUse(
+                        id: UUID(),
+                        info: ServerToolUseInfo(id: toolId, name: "deepseek_web_search", kind: "search", action: "search", queries: searchQueries, url: nil, pattern: nil)
+                    )
+                ))
+                continuation.yield(.blockStop(index: useIdx))
+                let resIdx = blockIndex
+                blockIndex += 1
+                continuation.yield(.blockStart(
+                    index: resIdx,
+                    block: .webSearchResult(id: UUID(), toolUseId: toolId, kind: "search", items: searchResults, errorCode: nil)
+                ))
+                continuation.yield(.blockStop(index: resIdx))
+            }
+            let mappedStop = mapGeminiStopReason(finishReason: finishReason, blockReason: blockReason)
+            continuation.yield(.messageDelta(stopReason: mappedStop, title: nil))
+            return
+        }
     }
 
     private static func isEventStream(_ response: HTTPURLResponse) -> Bool {
