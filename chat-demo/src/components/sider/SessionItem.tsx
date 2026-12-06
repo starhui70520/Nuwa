@@ -1,7 +1,8 @@
 import clsx from 'clsx'
-import { memo, useRef, useState } from 'react'
+import { memo, useEffect, useRef, useState } from 'react'
 import { useTranslate } from '../../i18n/index.js'
 import {
+  IconBranchOutline16,
   IconCheckMark12,
   IconDownloadOutline16,
   IconEditOutline16,
@@ -14,7 +15,12 @@ import {
   exportAndSaveSession,
   type ExportDestination,
 } from '../../services/chat/backup.js'
-import { renameSession, selectSession, togglePinSession } from '../../services/chat/store.js'
+import {
+  branchSession,
+  renameSession,
+  selectSession,
+  togglePinSession,
+} from '../../services/chat/store.js'
 import type { SessionSummary } from '../../services/chat/types.js'
 import { ExportActionModal } from '../base/ExportActionModal.js'
 import { IconButton } from '../base/IconButton.js'
@@ -42,13 +48,35 @@ export const SessionItem = memo(function SessionItem({
 }) {
   const t = useTranslate()
   const [editing, setEditing] = useState(false)
+  const [menuOpen, setMenuOpen] = useState(false)
   const [exportModalOpen, setExportModalOpen] = useState(false)
   const [exportMode, setExportMode] = useState<ExportDestination | null>(null)
   const exportingRef = useRef(false)
+  const branchingRef = useRef(false)
   const longPressTimerRef = useRef<number | null>(null)
   const longPressTriggeredRef = useRef(false)
   const touchStartRef = useRef<{ x: number; y: number } | null>(null)
   const displayTitle = session.title || t('untitledChat')
+
+  const handleBranch = () => {
+    if (branchingRef.current) {
+      return
+    }
+    branchingRef.current = true
+    void (async () => {
+      try {
+        const created = await branchSession(session.id)
+        if (created) {
+          closeMobileSider()
+          showToast({ key: 'sessionBranchedToast', params: { title: created.title } })
+        }
+      } catch {
+        showToast({ key: 'sessionBranchFailedToast', type: 'error' })
+      } finally {
+        branchingRef.current = false
+      }
+    })()
+  }
 
   const handleExport = (mode: ExportDestination) => {
     if (exportingRef.current) {
@@ -83,6 +111,8 @@ export const SessionItem = memo(function SessionItem({
     touchStartRef.current = null
   }
 
+  useEffect(() => () => clearLongPress(), [])
+
   if (editing && !selectMode) {
     const finish = (title: string) => {
       setEditing(false)
@@ -110,9 +140,13 @@ export const SessionItem = memo(function SessionItem({
 
   return (
     <div
-      className={clsx(styles.item, !selectMode && active && styles.active)}
+      className={clsx(
+        styles.item,
+        !selectMode && active && styles.active,
+        !selectMode && menuOpen && styles.menuOpen
+      )}
       onTouchStart={(event) => {
-        if (selectMode || !onEnterSelect || event.touches.length !== 1) {
+        if (selectMode || event.touches.length !== 1) {
           return
         }
         const touch = event.touches[0]
@@ -121,7 +155,10 @@ export const SessionItem = memo(function SessionItem({
         longPressTimerRef.current = window.setTimeout(() => {
           longPressTimerRef.current = null
           longPressTriggeredRef.current = true
-          onEnterSelect()
+          if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+            navigator.vibrate(12)
+          }
+          setMenuOpen(true)
         }, 450)
       }}
       onTouchMove={(event) => {
@@ -139,6 +176,14 @@ export const SessionItem = memo(function SessionItem({
       }}
       onTouchEnd={clearLongPress}
       onTouchCancel={clearLongPress}
+      onContextMenu={(event) => {
+        if (selectMode) {
+          return
+        }
+        event.preventDefault()
+        clearLongPress()
+        setMenuOpen(true)
+      }}
       onClick={() => {
         if (longPressTriggeredRef.current) {
           longPressTriggeredRef.current = false
@@ -164,8 +209,14 @@ export const SessionItem = memo(function SessionItem({
       ) : null}
       <div className={styles.title}>{displayTitle}</div>
       {!selectMode ? (
-        <div className={styles.action} onClick={(event) => event.stopPropagation()}>
+        <div
+          className={styles.action}
+          onClick={(event) => event.stopPropagation()}
+          onTouchStart={(event) => event.stopPropagation()}
+        >
           <Menu
+            open={menuOpen}
+            onOpenChange={setMenuOpen}
             options={[
               {
                 key: 'pin',
@@ -174,6 +225,12 @@ export const SessionItem = memo(function SessionItem({
                   : t('sessionItemMenuPinOption'),
                 icon: <IconPinOutline16 />,
                 onSelect: () => togglePinSession(session.id),
+              },
+              {
+                key: 'branch',
+                label: t('sessionItemMenuBranchOption'),
+                icon: <IconBranchOutline16 />,
+                onSelect: handleBranch,
               },
               ...(onEnterSelect
                 ? [

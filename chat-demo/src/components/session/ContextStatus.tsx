@@ -16,10 +16,10 @@ import {
   clearSessionCompactions,
   compactSession,
   deleteCompactionSpan,
+  restoreDisabledCompactions,
   setSessionAutoCompact,
   startHandoffSession,
   stopCompaction,
-  undoClearSessionCompactions,
   updateCompactionSummary,
   useChatStore,
 } from '../../services/chat/store.js'
@@ -311,14 +311,13 @@ export const SessionSettingsModal = ({
   const compactProgress = useChatStore((state) =>
     session ? state.compacting[session.id] : undefined
   )
-  const restorableSpans = useChatStore((state) =>
-    session ? state.restorableCompactions[session.id] : undefined
-  )
   const compacting = Boolean(compactProgress)
   const importingHistory = useChatStore((state) => state.importingHistory)
   const autoCompact = globalAutoCompact && session?.autoCompact === true
   const [selectiveExportOpen, setSelectiveExportOpen] = useState(false)
   const [confirmRestoreAllOpen, setConfirmRestoreAllOpen] = useState(false)
+  const [confirmOverwriteDisabledOpen, setConfirmOverwriteDisabledOpen] = useState(false)
+  const [confirmAutoCompactOnOpen, setConfirmAutoCompactOnOpen] = useState(false)
 
   const stats = useMemo(() => {
     if (!session) {
@@ -347,6 +346,49 @@ export const SessionSettingsModal = ({
         : level === 'yellow'
           ? styles.barYellow
           : styles.barGreen
+
+  const runManualCompact = (purgeDisabled: boolean) => {
+    if (!session) {
+      return
+    }
+    void compactSession(session.id, 'manual', undefined, undefined, purgeDisabled).then(
+      (outcome) => {
+        if (outcome.status === 'busy') {
+          return
+        }
+        if (outcome.status === 'success') {
+          showToast({ key: 'compactMemorySuccess' })
+        } else if (outcome.status === 'empty') {
+          showToast({ key: 'compactMemoryEmpty' })
+        } else if (outcome.status === 'aborted') {
+          if (outcome.succeeded > 0) {
+            showToast({
+              key: 'compactMemoryStoppedPartial',
+              params: { succeeded: outcome.succeeded },
+            })
+          } else {
+            showToast({ key: 'compactMemoryAborted' })
+          }
+        } else if (outcome.status === 'partial') {
+          showToast({
+            key: 'compactMemoryPartial',
+            params: {
+              succeeded: outcome.succeeded,
+              total: outcome.total,
+              reason: outcome.errorMessage || t('compactMemoryFailed'),
+            },
+            type: 'error',
+          })
+        } else {
+          showToast({
+            key: 'compactMemoryFailedDetail',
+            params: { reason: outcome.errorMessage || t('compactMemoryFailed') },
+            type: 'error',
+          })
+        }
+      }
+    )
+  }
 
   const onToggleSpeaker = () => {
     if (reading) {
@@ -395,41 +437,11 @@ export const SessionSettingsModal = ({
                 className={clsx(styles.btn, styles.btnPrimary)}
                 disabled={streaming || importingHistory || !stats.canManualCompact}
                 onClick={() => {
-                  void compactSession(session.id, 'manual').then((outcome) => {
-                    if (outcome.status === 'busy') {
-                      return
-                    }
-                    if (outcome.status === 'success') {
-                      showToast({ key: 'compactMemorySuccess' })
-                    } else if (outcome.status === 'empty') {
-                      showToast({ key: 'compactMemoryEmpty' })
-                    } else if (outcome.status === 'aborted') {
-                      if (outcome.succeeded > 0) {
-                        showToast({
-                          key: 'compactMemoryStoppedPartial',
-                          params: { succeeded: outcome.succeeded },
-                        })
-                      } else {
-                        showToast({ key: 'compactMemoryAborted' })
-                      }
-                    } else if (outcome.status === 'partial') {
-                      showToast({
-                        key: 'compactMemoryPartial',
-                        params: {
-                          succeeded: outcome.succeeded,
-                          total: outcome.total,
-                          reason: outcome.errorMessage || t('compactMemoryFailed'),
-                        },
-                        type: 'error',
-                      })
-                    } else {
-                      showToast({
-                        key: 'compactMemoryFailedDetail',
-                        params: { reason: outcome.errorMessage || t('compactMemoryFailed') },
-                        type: 'error',
-                      })
-                    }
-                  })
+                  if (stats.disabledCompactions.length > 0) {
+                    setConfirmOverwriteDisabledOpen(true)
+                    return
+                  }
+                  runManualCompact(false)
                 }}
               >
                 {t('compactMemoryNowButton')}
@@ -495,13 +507,12 @@ export const SessionSettingsModal = ({
               aria-label={t('contextStatusAutoCompactLabel')}
               className={clsx(styles.switchTrack, autoCompact && styles.switchTrackOn)}
               onClick={() => {
-                const next = !autoCompact
-                setSessionAutoCompact(session.id, next)
-                showToast({
-                  key: next
-                    ? 'contextStatusAutoCompactOnToast'
-                    : 'contextStatusAutoCompactOffToast',
-                })
+                if (autoCompact) {
+                  setSessionAutoCompact(session.id, false)
+                  showToast({ key: 'contextStatusAutoCompactOffToast' })
+                  return
+                }
+                setConfirmAutoCompactOnOpen(true)
               }}
             >
               <span className={styles.switchThumb} />
@@ -530,7 +541,7 @@ export const SessionSettingsModal = ({
 
           <div className={styles.divider} />
 
-          <div className={styles.quickRow}>
+          <div className={styles.quickBlock}>
             <div className={styles.quickInfo}>
               <span className={styles.quickTitle}>{t('handoffLabel')}</span>
               <span className={styles.quickDesc}>
@@ -596,35 +607,34 @@ export const SessionSettingsModal = ({
             ) : null}
           </div>
 
+          {stats.disabledCompactions.length > 0 ? (
+            <div className={styles.undoBanner}>
+              <span className={styles.undoBannerText}>
+                {t('compactMemoryUndoRestoreHint', { count: stats.disabledCompactions.length })}
+              </span>
+              <button
+                type="button"
+                className={clsx(styles.btn, styles.btnPrimary)}
+                disabled={streaming || importingHistory || compacting}
+                onClick={() => {
+                  const count = restoreDisabledCompactions(session.id)
+                  if (count > 0) {
+                    showToast({
+                      key: 'compactMemoryUndoRestoreToast',
+                      params: { count },
+                    })
+                  }
+                }}
+              >
+                {t('compactMemoryUndoRestoreBtn', { count: stats.disabledCompactions.length })}
+              </button>
+            </div>
+          ) : null}
+
           {stats.activeCompactions.length === 0 ? (
-            <>
-              {restorableSpans && restorableSpans.length > 0 ? (
-                <div className={styles.undoBanner}>
-                  <span className={styles.undoBannerText}>
-                    {t('compactMemoryUndoRestoreHint', { count: restorableSpans.length })}
-                  </span>
-                  <button
-                    type="button"
-                    className={clsx(styles.btn, styles.btnPrimary)}
-                    disabled={streaming || importingHistory || compacting}
-                    onClick={() => {
-                      const count = undoClearSessionCompactions(session.id)
-                      if (count > 0) {
-                        showToast({
-                          key: 'compactMemoryUndoRestoreToast',
-                          params: { count },
-                        })
-                      }
-                    }}
-                  >
-                    {t('compactMemoryUndoRestoreBtn', { count: restorableSpans.length })}
-                  </button>
-                </div>
-              ) : null}
-              <div className={styles.emptyState}>
-                {autoCompact ? t('contextStatusMemoryEmpty') : t('contextStatusMemoryEmptyManual')}
-              </div>
-            </>
+            <div className={styles.emptyState}>
+              {autoCompact ? t('contextStatusMemoryEmpty') : t('contextStatusMemoryEmptyManual')}
+            </div>
           ) : (
             <div className={styles.memoryList}>
               {stats.activeCompactions.map(({ span }) => (
@@ -681,6 +691,73 @@ export const SessionSettingsModal = ({
               rounds: stats.compactedRounds,
             })}
           </p>
+        </Modal>
+      ) : null}
+      {confirmOverwriteDisabledOpen && session && stats ? (
+        <Modal
+          title={t('compactOverwriteDisabledConfirmTitle')}
+          closable
+          className={styles.modal}
+          onClose={() => setConfirmOverwriteDisabledOpen(false)}
+          footer={
+            <div className={styles.exportFooterBtns}>
+              <button
+                type="button"
+                className={styles.btn}
+                onClick={() => setConfirmOverwriteDisabledOpen(false)}
+              >
+                {t('compactMemoryCancel')}
+              </button>
+              <button
+                type="button"
+                className={clsx(styles.btn, styles.btnDanger)}
+                onClick={() => {
+                  setConfirmOverwriteDisabledOpen(false)
+                  runManualCompact(true)
+                }}
+              >
+                {t('compactOverwriteDisabledConfirmBtn')}
+              </button>
+            </div>
+          }
+        >
+          <p className={styles.confirmBody}>
+            {t('compactOverwriteDisabledConfirmDesc', {
+              count: stats.disabledCompactions.length,
+            })}
+          </p>
+        </Modal>
+      ) : null}
+      {confirmAutoCompactOnOpen && session ? (
+        <Modal
+          title={t('autoCompactCautionTitle')}
+          closable
+          className={styles.modal}
+          onClose={() => setConfirmAutoCompactOnOpen(false)}
+          footer={
+            <div className={styles.exportFooterBtns}>
+              <button
+                type="button"
+                className={styles.btn}
+                onClick={() => setConfirmAutoCompactOnOpen(false)}
+              >
+                {t('compactMemoryCancel')}
+              </button>
+              <button
+                type="button"
+                className={clsx(styles.btn, styles.btnPrimary)}
+                onClick={() => {
+                  setConfirmAutoCompactOnOpen(false)
+                  setSessionAutoCompact(session.id, true)
+                  showToast({ key: 'contextStatusAutoCompactOnToast' })
+                }}
+              >
+                {t('autoCompactCautionConfirmBtn')}
+              </button>
+            </div>
+          }
+        >
+          <p className={styles.confirmBody}>{t('autoCompactCautionDesc')}</p>
         </Modal>
       ) : null}
     </Modal>

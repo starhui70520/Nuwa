@@ -12,15 +12,27 @@ export type MenuOption = {
   onSelect: () => void
 }
 
-/** 点击触发，向下展开；点外部或 Esc 关闭 */
+/** 点击或受控触发，向下展开；点外部或 Esc 关闭 */
 export const Menu = ({
   options,
+  open: controlledOpen,
+  onOpenChange,
   children,
 }: {
   options: MenuOption[]
+  open?: boolean
+  onOpenChange?: (open: boolean) => void
   children: (props: { open: boolean; toggle: () => void }) => ReactNode
 }) => {
-  const [open, setOpen] = useState(false)
+  const [uncontrolledOpen, setUncontrolledOpen] = useState(false)
+  const isControlled = controlledOpen !== undefined
+  const open = isControlled ? controlledOpen : uncontrolledOpen
+  const setOpen = (next: boolean) => {
+    if (!isControlled) {
+      setUncontrolledOpen(next)
+    }
+    onOpenChange?.(next)
+  }
   const close = () => setOpen(false)
   // 左侧对齐并再左移 5px，让菜单文字与触发元素图标对齐
   const { anchorRef, floatingRef, position } = useAnchoredPosition<HTMLSpanElement, HTMLDivElement>(
@@ -32,7 +44,7 @@ export const Menu = ({
   return (
     <>
       <span ref={anchorRef} className={styles.anchor}>
-        {children({ open, toggle: () => setOpen((value) => !value) })}
+        {children({ open, toggle: () => setOpen(!open) })}
       </span>
       {open
         ? createPortal(

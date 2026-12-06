@@ -136,6 +136,8 @@ export type CompactionSpan = {
   keywords?: string[]
   /** 是否经用户手动编辑（编辑后锁定内容） */
   editedByUser?: boolean
+  /** 软停用标记：还原原文/停用时仅标记为不使用，不真删除；仅在用户确认再次整理且新记忆落盘时覆盖真删除 */
+  disabled?: boolean
   source: CompactionSource
   coveredRounds: number
   originalTokensEstimate: number

@@ -31,6 +31,7 @@ struct CompactionTarget {
 struct ContextStats: Equatable {
     let totalRounds: Int
     let activeCompactions: [ResolvedCompaction]
+    let disabledCompactions: [ResolvedCompaction]
     let compactedRounds: Int
     let uncompactedCount: Int
     let effectiveTokens: Int
@@ -244,6 +245,7 @@ enum ContextCompaction {
 
         var matched: [ResolvedCompaction] = []
         for span in compactions {
+            if span.disabled == true { continue }
             if let startIdx = userIndexById[span.startMessageId],
                let endIdx = replyIndexById[span.endMessageId],
                startIdx <= endIdx {
@@ -273,6 +275,34 @@ enum ContextCompaction {
             }
         }
         return active
+    }
+
+    static func resolveDisabledCompactions(
+        rounds: [(question: ChatMessage, reply: ChatMessage)],
+        compactions: [CompactionSpan]?
+    ) -> [ResolvedCompaction] {
+        guard let compactions, !compactions.isEmpty, !rounds.isEmpty else { return [] }
+        var userIndexById = [UUID: Int](minimumCapacity: rounds.count)
+        var replyIndexById = [UUID: Int](minimumCapacity: rounds.count)
+        for (i, round) in rounds.enumerated() {
+            userIndexById[round.question.id] = i
+            replyIndexById[round.reply.id] = i
+        }
+        var disabled: [ResolvedCompaction] = []
+        for span in compactions where span.disabled == true {
+            if let startIdx = userIndexById[span.startMessageId],
+               let endIdx = replyIndexById[span.endMessageId],
+               startIdx <= endIdx {
+                disabled.append(ResolvedCompaction(span: span, startRoundIndex: startIdx, endRoundIndex: endIdx))
+            }
+        }
+        disabled.sort { lhs, rhs in
+            if lhs.startRoundIndex != rhs.startRoundIndex {
+                return lhs.startRoundIndex < rhs.startRoundIndex
+            }
+            return lhs.span.updatedAt.timeIntervalSinceReferenceDate > rhs.span.updatedAt.timeIntervalSinceReferenceDate
+        }
+        return disabled
     }
 
     static func projectContextItems(
@@ -375,6 +405,7 @@ enum ContextCompaction {
     ) -> ContextStats {
         let rounds = AIClient.contextRounds(visibleMessages)
         let active = resolveActiveCompactions(rounds: rounds, compactions: compactions)
+        let disabled = resolveDisabledCompactions(rounds: rounds, compactions: compactions)
 
         var coveredFlags = [Bool](repeating: false, count: rounds.count)
         var latestCompactionTs: TimeInterval?
@@ -450,6 +481,7 @@ enum ContextCompaction {
         return ContextStats(
             totalRounds: rounds.count,
             activeCompactions: active,
+            disabledCompactions: disabled,
             compactedRounds: compactedRounds,
             uncompactedCount: uncompactedCount,
             effectiveTokens: effectiveTokens,
@@ -1011,14 +1043,50 @@ enum ContextCompaction {
 
     // MARK: - Span Mutation Helpers
 
-    static func upsertSpan(_ span: CompactionSpan, into existing: [CompactionSpan]?) -> [CompactionSpan] {
-        var list = existing ?? []
-        if let idx = list.firstIndex(where: { $0.id == span.id }) {
-            list[idx] = span
+    static func upsertSpan(
+        _ span: CompactionSpan,
+        into existing: [CompactionSpan]?,
+        purgeDisabled: Bool = false
+    ) -> [CompactionSpan] {
+        var list = (existing ?? []).filter { !(purgeDisabled && $0.disabled == true) }
+        var cleanSpan = span
+        cleanSpan.disabled = nil
+        if let idx = list.firstIndex(where: { $0.id == cleanSpan.id }) {
+            list[idx] = cleanSpan
         } else {
-            list.append(span)
+            list.append(cleanSpan)
         }
         return list
+    }
+
+    static func disableSpan(id spanId: UUID, in existing: [CompactionSpan]?) -> (spans: [CompactionSpan]?, changed: Bool) {
+        guard var list = existing, !list.isEmpty else { return (existing, false) }
+        var changed = false
+        for i in list.indices where list[i].id == spanId && list[i].disabled != true {
+            list[i].disabled = true
+            changed = true
+        }
+        return (list, changed)
+    }
+
+    static func disableAllSpans(in existing: [CompactionSpan]?) -> (spans: [CompactionSpan]?, disabledCount: Int) {
+        guard var list = existing, !list.isEmpty else { return (existing, 0) }
+        var count = 0
+        for i in list.indices where list[i].disabled != true {
+            list[i].disabled = true
+            count += 1
+        }
+        return (list, count)
+    }
+
+    static func enableDisabledSpans(in existing: [CompactionSpan]?) -> (spans: [CompactionSpan]?, enabledCount: Int) {
+        guard var list = existing, !list.isEmpty else { return (existing, 0) }
+        var count = 0
+        for i in list.indices where list[i].disabled == true {
+            list[i].disabled = nil
+            count += 1
+        }
+        return (list, count)
     }
 
     static func removeSpan(id spanId: UUID, from existing: [CompactionSpan]?) -> [CompactionSpan]? {

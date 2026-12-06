@@ -122,22 +122,52 @@ final class ChatHistoryPersistence {
         var changedCount = 0
         try db.transaction {
             if clearSpans {
-                let isoNow = ISO8601DateFormatter().string(from: Date())
-                try db.statement("""
-                    UPDATE sessions
-                    SET payload = CAST(
-                        CASE
-                            WHEN json_type(CAST(payload AS TEXT), '$.compactions') IS NOT NULL
-                            THEN json_set(json_remove(CAST(payload AS TEXT), '$.compactions', '$.autoCompact'), '$.compactionsUpdatedAt', ?)
-                            ELSE json_remove(CAST(payload AS TEXT), '$.compactions', '$.autoCompact')
-                        END
-                        AS BLOB
-                    )
+                let decoder = JSONDecoder()
+                decoder.dateDecodingStrategy = .iso8601
+                let encoder = JSONEncoder()
+                encoder.dateEncodingStrategy = .iso8601
+                let now = Date()
+                let rows: [(String, Data)] = try db.statement("""
+                    SELECT id, payload FROM sessions
                     WHERE json_type(CAST(payload AS TEXT), '$.compactions') IS NOT NULL
                        OR json_type(CAST(payload AS TEXT), '$.autoCompact') IS NOT NULL
                     """) { statement in
-                    try db.check(sqlite3_bind_text(statement, 1, isoNow, -1, Self.transient))
-                    try db.check(sqlite3_step(statement), expecting: SQLITE_DONE)
+                    var out: [(String, Data)] = []
+                    while true {
+                        let step = sqlite3_step(statement)
+                        if step == SQLITE_DONE { return out }
+                        try db.check(step, expecting: SQLITE_ROW)
+                        guard let cStr = sqlite3_column_text(statement, 0),
+                              let bytes = sqlite3_column_blob(statement, 1)
+                        else { continue }
+                        let id = String(cString: cStr)
+                        let data = Data(bytes: bytes, count: Int(sqlite3_column_bytes(statement, 1)))
+                        out.append((id, data))
+                    }
+                }
+                try db.statement("UPDATE sessions SET payload = ? WHERE id = ?") { statement in
+                    for (id, data) in rows {
+                        guard var session = try? decoder.decode(ChatSession.self, from: data) else { continue }
+                        let res = ContextCompaction.disableAllSpans(in: session.compactions)
+                        if session.autoCompact == true || res.disabledCount > 0 {
+                            session.autoCompact = false
+                            if res.disabledCount > 0 {
+                                session.compactions = res.spans
+                                session.compactionsUpdatedAt = now
+                            }
+                            let encoded = try encoder.encode(session)
+                            try encoded.withUnsafeBytes { buffer in
+                                defer {
+                                    sqlite3_reset(statement)
+                                    sqlite3_clear_bindings(statement)
+                                }
+                                try db.check(sqlite3_bind_blob64(statement, 1, buffer.baseAddress, UInt64(buffer.count), nil))
+                                try db.check(sqlite3_bind_text(statement, 2, id, -1, Self.transient))
+                                try db.check(sqlite3_step(statement), expecting: SQLITE_DONE)
+                            }
+                            changedCount += 1
+                        }
+                    }
                 }
             } else {
                 try db.run("""
@@ -145,10 +175,10 @@ final class ChatHistoryPersistence {
                     SET payload = CAST(json_remove(CAST(payload AS TEXT), '$.autoCompact') AS BLOB)
                     WHERE json_type(CAST(payload AS TEXT), '$.autoCompact') IS NOT NULL
                     """)
-            }
-            changedCount = try db.statement("SELECT changes()") { statement in
-                try db.check(sqlite3_step(statement), expecting: SQLITE_ROW)
-                return Int(sqlite3_column_int(statement, 0))
+                changedCount = try db.statement("SELECT changes()") { statement in
+                    try db.check(sqlite3_step(statement), expecting: SQLITE_ROW)
+                    return Int(sqlite3_column_int(statement, 0))
+                }
             }
         }
         savedPayloads.removeAll()

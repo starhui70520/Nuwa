@@ -84,7 +84,7 @@ import { clearNativeCodeHighlightCache } from '../native/NativeCodeHighlightQueu
 import { NativeConversationCache } from '../native/NativeConversationCache';
 import { isHarmonyLowPerfDevice, onHarmonyLowMemory } from '../native/NativeDevicePerf';
 import {
-  appendBranch, createConversation, createConversationMessage, deleteConversations, groupConversations,
+  appendBranch, branchConversation, createConversation, createConversationMessage, deleteConversations, groupConversations,
   messageVersions, NativeConversation, NativeConversationGroup, NativeConversationMessage, NativeConversationState,
   renameConversation, replaceConversationAttachment, selectConversation, selectMessageVersion,
   setConversationsPinned, toggleConversationPin,
@@ -7124,6 +7124,40 @@ struct NativeChat {
     });
   }
 
+  private branchSidebarSession(id: string): Promise<void> {
+    return this.editSidebarConversation(id, (): void => {
+      const source = this.session(id);
+      if (!source || source.unloaded || source.unreadable) return;
+      const existingTitles = new Set<string>();
+      for (const item of this.history.sessions) {
+        existingTitles.add(item.title);
+      }
+      const branched = branchConversation(
+        source,
+        existingTitles,
+        this.label('新对话', 'New chat'),
+        this.label('分支', 'Branch')
+      );
+      this.rememberCurrentDraft();
+      this.stopVoice();
+      this.history = upsertConversation(this.history, branched, true);
+      this.restoreDraft(branched.id);
+      this.closeMessageEditor();
+      this.titleTap = 0;
+      this.status = '';
+      this.scrollToLatest();
+      void this.save();
+      this.setDrawer(false);
+      this.syncContinuationState();
+      this.toast(
+        this.label(
+          `已创建分支「${branched.title}」，原对话完整保留`,
+          `Created branch "${branched.title}" — original chat kept intact`
+        )
+      );
+    });
+  }
+
   private async pinSidebarSelection(): Promise<void> {
     if (!this.canPinSidebarSelection()) return;
     const ids = this.selectedIds;
@@ -7172,6 +7206,11 @@ struct NativeChat {
         .enabled(this.canEditSidebarMetadata(session.id)).onClick(() => {
           triggerNativeHaptic('selection');
           void this.pinSidebarSession(session.id);
+        })
+      MenuItem(this.sidebarMenuLabel($r('app.media.native_copy'), this.label('创建分支', "Branch chat")))
+        .enabled(this.canEditSidebarMetadata(session.id)).onClick(() => {
+          triggerNativeHaptic('selection');
+          void this.branchSidebarSession(session.id);
         })
       MenuItem(this.sidebarMenuSymbolLabel($r('sys.symbol.share'), this.label('分享对话', 'Share')))
         .enabled(!this.backupBusy).onClick(() => { void this.shareSessionById(session.id); })
@@ -7223,44 +7262,55 @@ struct NativeChat {
         .onBlur(() => { this.finishSidebarRename(session.id, this.renameText); })
         .onKeyPreIme((event: KeyEvent): boolean => this.handleSidebarRenameKey(session.id, event))
     } else {
-      Row() {
+      if (this.selecting) {
         Row() {
-          if (this.selecting) {
+          Row() {
             Checkbox({ name: session.id }).select(this.selectedIds.includes(session.id))
               .shape(CheckBoxShape.CIRCLE).selectedColor($r('app.color.native_chat_blue'))
               .width(20).height(20).margin({ right: 10 })
               .hitTestBehavior(HitTestMode.None).accessibilityLevel('no')
+            if (session.pinnedAt) {
+              Image($r('app.media.native_pin')).width(13).height(13).margin({ right: 5 }).opacity(0.85)
+                .colorFilter(nativeIconTint($r('app.color.native_chat_blue_text'))).draggable(false).accessibilityLevel('no')
+            }
+            Text(this.sidebarSessionTitle(session.title)).fontSize(this.appFontSize(this.wide() ? 14 : 16)).layoutWeight(1).maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .fontColor($r('app.color.native_chat_primary'))
           }
-          if (session.pinnedAt) {
-            Image($r('app.media.native_pin')).width(13).height(13).margin({ right: 5 }).opacity(0.85)
-              .colorFilter(nativeIconTint($r('app.color.native_chat_blue_text'))).draggable(false).accessibilityLevel('no')
-          }
-          Text(this.sidebarSessionTitle(session.title)).fontSize(this.appFontSize(this.wide() ? 14 : 16)).layoutWeight(1).maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-            .fontColor(!this.selecting && session.id === this.history.activeId ?
-              $r('app.color.native_chat_blue_text') : $r('app.color.native_chat_primary'))
-        }
-        .height('100%').layoutWeight(1).focusable(true)
-        .onClick(() => {
-          triggerNativeHaptic('selection');
-          if (this.selecting) {
+          .height('100%').layoutWeight(1).focusable(true)
+          .onClick(() => {
+            triggerNativeHaptic('selection');
             this.toggleSelected(session.id);
-          } else {
-            this.activate(session.id);
+          })
+        }
+        .height(this.wide() ? 40 : 44).width('100%').padding({ left: this.wide() ? 10 : 12, right: SIDEBAR_ROW_END_PADDING })
+        .borderRadius(this.wide() ? 12 : 16)
+        .backgroundColor(Color.Transparent)
+      } else {
+        Row() {
+          Row() {
+            if (session.pinnedAt) {
+              Image($r('app.media.native_pin')).width(13).height(13).margin({ right: 5 }).opacity(0.85)
+                .colorFilter(nativeIconTint($r('app.color.native_chat_blue_text'))).draggable(false).accessibilityLevel('no')
+            }
+            Text(this.sidebarSessionTitle(session.title)).fontSize(this.appFontSize(this.wide() ? 14 : 16)).layoutWeight(1).maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .fontColor(session.id === this.history.activeId ?
+                $r('app.color.native_chat_blue_text') : $r('app.color.native_chat_primary'))
           }
-        })
-        .priorityGesture(LongPressGesture({ duration: 450 }).onAction(() => {
-          triggerNativeHaptic('medium');
-          this.beginSidebarSelection(session.id);
-        }))
-        if (!this.selecting) {
+          .height('100%').layoutWeight(1).focusable(true)
+          .onClick(() => {
+            triggerNativeHaptic('selection');
+            this.activate(session.id);
+          })
+          .bindContextMenu(this.sessionMenu(session), ResponseType.LongPress)
           this.sidebarMenuTrigger(session, this.sidebarMenuAnchorInset())
         }
+        .height(this.wide() ? 40 : 44).width('100%').padding({ left: this.wide() ? 10 : 12, right: SIDEBAR_ROW_END_PADDING })
+        .borderRadius(this.wide() ? 12 : 16)
+        .backgroundColor(session.id === this.history.activeId ?
+          $r('app.color.native_chat_active_session') : Color.Transparent)
       }
-      .height(this.wide() ? 40 : 44).width('100%').padding({ left: this.wide() ? 10 : 12, right: SIDEBAR_ROW_END_PADDING })
-      .borderRadius(this.wide() ? 12 : 16)
-      .backgroundColor(!this.selecting && session.id === this.history.activeId ?
-        $r('app.color.native_chat_active_session') : Color.Transparent)
     }
   }
 

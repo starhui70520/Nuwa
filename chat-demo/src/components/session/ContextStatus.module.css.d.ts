@@ -49,6 +49,7 @@ declare const styles: {
   readonly footerHint: string
   readonly quickRow: string
   readonly quickInfo: string
+  readonly quickBlock: string
   readonly quickTitle: string
   readonly quickDesc: string
   readonly btnIcon: string

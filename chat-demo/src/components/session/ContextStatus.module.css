@@ -339,6 +339,11 @@
 }
 
 .btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  white-space: nowrap;
   padding: 6px 14px;
   border-radius: 999px;
   border: none;
@@ -346,6 +351,7 @@
   color: var(--dsw-alias-label-secondary);
   font-size: 12.5px;
   font-weight: 500;
+  line-height: 1.25;
   cursor: pointer;
   transition:
     background-color var(--ds-transition-duration) var(--ds-ease-in-out),
@@ -407,7 +413,15 @@
   display: flex;
   flex-direction: column;
   gap: 2px;
+  flex: 1;
   min-width: 0;
+}
+
+.quickBlock {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 2px 0;
 }
 
 .quickTitle {
@@ -568,9 +582,8 @@
 .quickActions {
   display: flex;
   align-items: center;
-  gap: 6px;
-  flex-shrink: 0;
-  white-space: nowrap;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 
 .btnDanger {

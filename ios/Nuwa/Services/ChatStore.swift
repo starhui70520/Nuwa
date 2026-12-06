@@ -295,7 +295,6 @@ final class ChatStore: ObservableObject {
     @Published private(set) var activeSessionLoadFailed = false
     @Published var isGenerating = false
     @Published private(set) var compactingProgress: [UUID: CompactionProgress] = [:]
-    @Published private(set) var restorableCompactions: [UUID: [CompactionSpan]] = [:]
     @Published private(set) var importingHistory = false
     @Published private(set) var importProgress: ImportProgress?
     @Published var toastMessage: String?
@@ -551,6 +550,42 @@ final class ChatStore: ObservableObject {
         scheduleSave()
     }
 
+    @discardableResult
+    func branchSession(_ id: UUID, locale: AppLocale) async -> ChatSession? {
+        guard historyLoaded, !committingImport, !importingHistory else { return nil }
+        do {
+            var source = try await sessionForSharing(id)
+            guard !committingImport, !importingHistory,
+                  sessions.contains(where: { $0.id == id })
+            else { return nil }
+            if isGenerating, activeSessionId == id,
+               let liveMsg = liveReply.message,
+               let mIdx = source.messages.firstIndex(where: { $0.id == liveMsg.id }) {
+                source.messages[mIdx] = liveMsg
+            }
+            let existingTitles = Set(sessions.map(\.title))
+            let branched = source.clonedAsBranch(
+                existingTitles: existingTitles,
+                untitledFallback: L10n.t("untitledChat", locale: locale),
+                branchSuffix: L10n.t("sessionBranchSuffix", locale: locale)
+            )
+            stopGenerating()
+            sessions.insert(branched, at: 0)
+            activeSessionId = branched.id
+            listStore.sync(from: sessions)
+            scheduleSave(immediate: true)
+            showToast(
+                L10n.t("sessionBranchedToast", locale: locale)
+                    .replacingOccurrences(of: "{title}", with: branched.title)
+            )
+            return branched
+        } catch {
+            AppLogStore.shared.record(.error, source: "chat.branch", message: "branch session failed", detail: error.localizedDescription)
+            showToast(L10n.t("sessionBranchFailedToast", locale: locale))
+            return nil
+        }
+    }
+
     func deleteSession(_ id: UUID) {
         guard !committingImport else { return }
         stopCompaction(id)
@@ -559,7 +594,6 @@ final class ChatStore: ObservableObject {
             activeSessionId = nil
         }
         sessions.removeAll { $0.id == id }
-        restorableCompactions.removeValue(forKey: id)
         draftStore.removeDraft(for: id)
         listStore.sync(from: sessions)
         scheduleSave()
@@ -574,7 +608,6 @@ final class ChatStore: ObservableObject {
         }
         sessions.removeAll { ids.contains($0.id) }
         for id in ids {
-            restorableCompactions.removeValue(forKey: id)
             draftStore.removeDraft(for: id)
         }
         listStore.sync(from: sessions)
@@ -586,7 +619,6 @@ final class ChatStore: ObservableObject {
         for id in Array(compactionTasks.keys) { stopCompaction(id) }
         stopGenerating()
         sessions.removeAll()
-        restorableCompactions.removeAll()
         draftStore.clearAll()
         activeSessionId = nil
         listStore.sync(from: sessions)
@@ -1497,7 +1529,8 @@ final class ChatStore: ObservableObject {
         _ sessionId: UUID,
         source: CompactionSource = .manual,
         settings: SettingsStore,
-        historyOverride: [ChatMessage]? = nil
+        historyOverride: [ChatMessage]? = nil,
+        purgeDisabled: Bool = false
     ) async -> CompactionOutcome {
         guard compactionTasks[sessionId] == nil, !importingHistory else {
             return CompactionOutcome(status: .busy)
@@ -1553,6 +1586,7 @@ final class ChatStore: ObservableObject {
             var inFlight = 0
             var circuitBroken = false
             var cooldownUntilTs: TimeInterval = 0
+            var pendingPurgeDisabled = purgeDisabled
             var firstError: (status: Int?, message: String)? = nil
 
             await withTaskGroup(of: (CompactionTarget, ChunkResult).self) { group in
@@ -1661,12 +1695,14 @@ final class ChatStore: ObservableObject {
                            !self.importingHistory,
                            let sIdx = self.sessions.firstIndex(where: { $0.id == sessionId }),
                            self.sessions[sIdx].hasLoadedMessages {
+                            let doPurge = pendingPurgeDisabled
+                            pendingPurgeDisabled = false
                             self.sessions[sIdx].compactions = ContextCompaction.upsertSpan(
                                 span,
-                                into: self.sessions[sIdx].compactions
+                                into: self.sessions[sIdx].compactions,
+                                purgeDisabled: doPurge
                             )
                             self.sessions[sIdx].compactionsUpdatedAt = Date()
-                            self.restorableCompactions.removeValue(forKey: sessionId)
                             self.scheduleSave(immediate: true)
                             succeeded += 1
                         }
@@ -1783,7 +1819,9 @@ final class ChatStore: ObservableObject {
 
     func deleteCompactionSpan(sessionId: UUID, spanId: UUID) {
         guard let sIdx = sessions.firstIndex(where: { $0.id == sessionId }) else { return }
-        sessions[sIdx].compactions = ContextCompaction.removeSpan(id: spanId, from: sessions[sIdx].compactions)
+        let res = ContextCompaction.disableSpan(id: spanId, in: sessions[sIdx].compactions)
+        guard res.changed else { return }
+        sessions[sIdx].compactions = res.spans
         sessions[sIdx].compactionsUpdatedAt = Date()
         scheduleSave(immediate: true)
     }
@@ -1791,29 +1829,26 @@ final class ChatStore: ObservableObject {
     @discardableResult
     func clearSessionCompactions(_ sessionId: UUID) -> Int {
         stopCompaction(sessionId)
-        guard let sIdx = sessions.firstIndex(where: { $0.id == sessionId }),
-              let existing = sessions[sIdx].compactions,
-              !existing.isEmpty
-        else { return 0 }
-        restorableCompactions[sessionId] = existing
-        sessions[sIdx].compactions = nil
+        guard let sIdx = sessions.firstIndex(where: { $0.id == sessionId }) else { return 0 }
+        let res = ContextCompaction.disableAllSpans(in: sessions[sIdx].compactions)
+        guard res.disabledCount > 0 else { return 0 }
+        sessions[sIdx].compactions = res.spans
+        sessions[sIdx].autoCompact = false
         sessions[sIdx].compactionsUpdatedAt = Date()
         scheduleSave(immediate: true)
-        return existing.count
+        return res.disabledCount
     }
 
     @discardableResult
-    func undoClearSessionCompactions(_ sessionId: UUID) -> Int {
-        guard let snapshot = restorableCompactions[sessionId],
-              !snapshot.isEmpty,
-              let sIdx = sessions.firstIndex(where: { $0.id == sessionId })
-        else { return 0 }
+    func restoreDisabledCompactions(_ sessionId: UUID) -> Int {
+        guard let sIdx = sessions.firstIndex(where: { $0.id == sessionId }) else { return 0 }
+        let res = ContextCompaction.enableDisabledSpans(in: sessions[sIdx].compactions)
+        guard res.enabledCount > 0 else { return 0 }
         stopCompaction(sessionId)
-        sessions[sIdx].compactions = snapshot
+        sessions[sIdx].compactions = res.spans
         sessions[sIdx].compactionsUpdatedAt = Date()
-        restorableCompactions.removeValue(forKey: sessionId)
         scheduleSave(immediate: true)
-        return snapshot.count
+        return res.enabledCount
     }
 
     @discardableResult
@@ -1864,17 +1899,16 @@ final class ChatStore: ObservableObject {
         let now = Date()
         var memChanged = 0
         for idx in sessions.indices {
-            if sessions[idx].autoCompact == true || sessions[idx].compactions?.isEmpty == false {
-                let hadSpans = sessions[idx].compactions?.isEmpty == false
+            let res = ContextCompaction.disableAllSpans(in: sessions[idx].compactions)
+            if sessions[idx].autoCompact == true || res.disabledCount > 0 {
                 sessions[idx].autoCompact = false
-                sessions[idx].compactions = nil
-                if hadSpans {
+                if res.disabledCount > 0 {
+                    sessions[idx].compactions = res.spans
                     sessions[idx].compactionsUpdatedAt = now
                 }
                 memChanged += 1
             }
         }
-        restorableCompactions.removeAll()
         let legacyURL = Self.storageURL
         let localChanged = memChanged
         Self.persistenceQueue.async {

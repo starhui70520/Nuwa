@@ -343,6 +343,57 @@ export function deleteConversations(state: NativeConversationState, ids: string[
   return { sessions: sessions, activeId: activeId };
 }
 
+const BRANCH_SUFFIX_RE = /\s*·\s*(?:分支|Branch)(?:\s+\d+)?$/i;
+
+export function makeUniqueBranchTitle(sourceTitle: string, existingTitles: Set<string>,
+  untitledFallback: string, branchSuffix: string): string {
+  const stripped = sourceTitle.trim().replace(BRANCH_SUFFIX_RE, '').trim();
+  const base = stripped || untitledFallback;
+  const first = `${base} · ${branchSuffix}`;
+  if (!existingTitles.has(first)) {
+    return first;
+  }
+  let index = 2;
+  while (existingTitles.has(`${first} ${index}`)) {
+    index += 1;
+  }
+  return `${first} ${index}`;
+}
+
+export function branchConversation(source: NativeConversation, existingTitles: Set<string>,
+  untitledFallback: string, branchSuffix: string, now: number = Date.now()): NativeConversation {
+  const idMap = new Map<string, string>();
+  for (const message of source.messages) {
+    idMap.set(message.id, util.generateRandomUUID(true));
+  }
+  const messages: NativeConversationMessage[] = source.messages.map((message: NativeConversationMessage): NativeConversationMessage => {
+    const next = copyMessage(message);
+    next.id = idMap.get(message.id) ?? util.generateRandomUUID(true);
+    next.parentId = message.parentId !== null ? (idMap.get(message.parentId) ?? message.parentId) : null;
+    next.selectedChildId = message.selectedChildId ? idMap.get(message.selectedChildId) : undefined;
+    if (next.status === 'pending' || next.status === 'streaming') {
+      next.status = 'stopped';
+    }
+    if (message.files) {
+      next.files = message.files.slice();
+    }
+    return next;
+  });
+  const rootMessageId = source.rootMessageId !== null ? (idMap.get(source.rootMessageId) ?? null) : null;
+  return {
+    id: util.generateRandomUUID(true),
+    title: makeUniqueBranchTitle(source.title, existingTitles, untitledFallback, branchSuffix),
+    createdAt: now,
+    updatedAt: now,
+    pinnedAt: undefined,
+    rootMessageId: rootMessageId,
+    messages: messages,
+    archiveJson: undefined,
+    unloaded: false,
+    unreadable: false,
+  };
+}
+
 function calendarDay(date: Date): number {
   return Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()) / DAY_MS;
 }

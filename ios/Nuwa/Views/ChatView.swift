@@ -126,6 +126,13 @@ struct ChatView: View {
                                 onSelectSession: { chatStore.selectSession($0) },
                                 onCreateNewSession: { chatStore.createNewSession(silentIfAlreadyNew: true) },
                                 onTogglePin: { chatStore.togglePin($0) },
+                                onBranchSession: { id in
+                                    if !wide { closeDrawer() }
+                                    dismissKeyboardAndPanels()
+                                    Task {
+                                        await chatStore.branchSession(id, locale: settings.locale)
+                                    }
+                                },
                                 onSetSessionsPinned: { chatStore.setSessionsPinned($0, pinned: $1) },
                                 onRenameSession: { chatStore.renameSession($0, title: $1) },
                                 onExportSession: { id in

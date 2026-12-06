@@ -92,10 +92,16 @@ struct ContextMemorySheetView: View {
     let sessionId: UUID
     let onRequireCredential: () -> Void
 
+    private enum SheetConfirmAlert {
+        case restoreAll
+        case overwriteDisabled
+        case enableAutoCompact
+    }
+
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.nuwaFontScale) private var fontScale
-    @State private var showRestoreAllConfirm = false
+    @State private var activeConfirmAlert: SheetConfirmAlert? = nil
 
     private var loc: AppLocale { settings.locale }
 
@@ -119,7 +125,6 @@ struct ContextMemorySheetView: View {
             compactions: session?.compactions,
             compactionsUpdatedAt: session?.compactionsUpdatedAt
         )
-        let restorableSpans = chatStore.restorableCompactions[sessionId]
         let autoCompactEnabled = settings.autoCompactEnabled && session?.autoCompact == true
         let compactProgress = chatStore.compactingProgress[sessionId]
         let compacting = compactProgress != nil
@@ -204,13 +209,12 @@ struct ContextMemorySheetView: View {
                             Toggle("", isOn: Binding(
                                 get: { autoCompactEnabled },
                                 set: { next in
-                                    chatStore.setSessionAutoCompact(sessionId, enabled: next, settings: settings)
-                                    chatStore.showToast(
-                                        L10n.t(
-                                            next ? "contextStatusAutoCompactOnToast" : "contextStatusAutoCompactOffToast",
-                                            locale: loc
-                                        )
-                                    )
+                                    if next {
+                                        activeConfirmAlert = .enableAutoCompact
+                                    } else {
+                                        chatStore.setSessionAutoCompact(sessionId, enabled: false, settings: settings)
+                                        chatStore.showToast(L10n.t("contextStatusAutoCompactOffToast", locale: loc))
+                                    }
                                 }
                             ))
                             .labelsHidden()
@@ -294,7 +298,7 @@ struct ContextMemorySheetView: View {
                             Spacer()
                             if !stats.activeCompactions.isEmpty {
                                 Button(L10n.t("compactMemoryRestoreAll", locale: loc)) {
-                                    showRestoreAllConfirm = true
+                                    activeConfirmAlert = .restoreAll
                                 }
                                 .font(NuwaFont.caption(fontScale))
                                 .foregroundStyle(Color.red)
@@ -304,50 +308,50 @@ struct ContextMemorySheetView: View {
                         .padding(.horizontal, 6)
                         .padding(.top, 2)
 
-                        if stats.activeCompactions.isEmpty {
-                            if let restorableSpans, !restorableSpans.isEmpty {
-                                VStack(alignment: .leading, spacing: 10) {
-                                    Text(
-                                        L10n.t("compactMemoryUndoRestoreHint", locale: loc)
-                                            .replacingOccurrences(of: "{count}", with: String(restorableSpans.count))
-                                    )
-                                    .font(NuwaFont.caption(fontScale))
-                                    .foregroundStyle(Color.nuwaLabelPrimary)
+                        if !stats.disabledCompactions.isEmpty {
+                            VStack(alignment: .leading, spacing: 10) {
+                                Text(
+                                    L10n.t("compactMemoryUndoRestoreHint", locale: loc)
+                                        .replacingOccurrences(of: "{count}", with: String(stats.disabledCompactions.count))
+                                )
+                                .font(NuwaFont.caption(fontScale))
+                                .foregroundStyle(Color.nuwaLabelPrimary)
 
-                                    Button {
-                                        let restored = chatStore.undoClearSessionCompactions(sessionId)
-                                        if restored > 0 {
-                                            chatStore.showToast(
-                                                L10n.t("compactMemoryUndoRestoreToast", locale: loc)
-                                                    .replacingOccurrences(of: "{count}", with: String(restored))
-                                            )
-                                        }
-                                    } label: {
-                                        Text(
-                                            L10n.t("compactMemoryUndoRestoreBtn", locale: loc)
-                                                .replacingOccurrences(of: "{count}", with: String(restorableSpans.count))
+                                Button {
+                                    let restored = chatStore.restoreDisabledCompactions(sessionId)
+                                    if restored > 0 {
+                                        chatStore.showToast(
+                                            L10n.t("compactMemoryUndoRestoreToast", locale: loc)
+                                                .replacingOccurrences(of: "{count}", with: String(restored))
                                         )
-                                        .font(NuwaFont.captionMedium(fontScale))
-                                        .foregroundStyle(.white)
-                                        .padding(.horizontal, 14)
-                                        .padding(.vertical, 7)
-                                        .background(Color.nuwaBrand, in: Capsule())
                                     }
-                                    .buttonStyle(NuwaTactileButtonStyle())
-                                    .disabled(chatStore.isGenerating || chatStore.importingHistory || compacting)
+                                } label: {
+                                    Text(
+                                        L10n.t("compactMemoryUndoRestoreBtn", locale: loc)
+                                            .replacingOccurrences(of: "{count}", with: String(stats.disabledCompactions.count))
+                                    )
+                                    .font(NuwaFont.captionMedium(fontScale))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 7)
+                                    .background(Color.nuwaBrand, in: Capsule())
                                 }
-                                .padding(14)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(
-                                    Color.nuwaBrand.opacity(colorScheme == .dark ? 0.16 : 0.08),
-                                    in: RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                )
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                        .strokeBorder(Color.nuwaBrand.opacity(0.28), lineWidth: 0.75)
-                                )
+                                .buttonStyle(NuwaTactileButtonStyle())
+                                .disabled(chatStore.isGenerating || chatStore.importingHistory || compacting)
                             }
+                            .padding(14)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(
+                                Color.nuwaBrand.opacity(colorScheme == .dark ? 0.16 : 0.08),
+                                in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                    .strokeBorder(Color.nuwaBrand.opacity(0.28), lineWidth: 0.75)
+                            )
+                        }
 
+                        if stats.activeCompactions.isEmpty {
                             Text(
                                 L10n.t(
                                     autoCompactEnabled ? "contextStatusMemoryEmpty" : "contextStatusMemoryEmptyManual",
@@ -421,39 +425,10 @@ struct ContextMemorySheetView: View {
                         } else {
                             let disabled = chatStore.isGenerating || chatStore.importingHistory || !stats.canManualCompact
                             Button {
-                                Task {
-                                    let outcome = await chatStore.compactSession(sessionId, source: .manual, settings: settings)
-                                    switch outcome.status {
-                                    case .busy:
-                                        break
-                                    case .success:
-                                        chatStore.showToast(L10n.t("compactMemorySuccess", locale: loc))
-                                    case .empty:
-                                        chatStore.showToast(L10n.t("compactMemoryEmpty", locale: loc))
-                                    case .aborted:
-                                        if outcome.succeeded > 0 {
-                                            chatStore.showToast(
-                                                L10n.t("compactMemoryStoppedPartial", locale: loc)
-                                                    .replacingOccurrences(of: "{succeeded}", with: String(outcome.succeeded))
-                                            )
-                                        } else {
-                                            chatStore.showToast(L10n.t("compactMemoryAborted", locale: loc))
-                                        }
-                                    case .partial:
-                                        let reason = outcome.errorMessage ?? L10n.t("compactMemoryFailed", locale: loc)
-                                        chatStore.showToast(
-                                            L10n.t("compactMemoryPartial", locale: loc)
-                                                .replacingOccurrences(of: "{succeeded}", with: String(outcome.succeeded))
-                                                .replacingOccurrences(of: "{total}", with: String(outcome.total))
-                                                .replacingOccurrences(of: "{reason}", with: reason)
-                                        )
-                                    case .failed:
-                                        let reason = outcome.errorMessage ?? L10n.t("compactMemoryFailed", locale: loc)
-                                        chatStore.showToast(
-                                            L10n.t("compactMemoryFailedDetail", locale: loc)
-                                                .replacingOccurrences(of: "{reason}", with: reason)
-                                        )
-                                    }
+                                if !stats.disabledCompactions.isEmpty {
+                                    activeConfirmAlert = .overwriteDisabled
+                                } else {
+                                    runManualCompact(purgeDisabled: false)
                                 }
                             } label: {
                                 Text(L10n.t("compactMemoryNowButton", locale: loc))
@@ -479,22 +454,103 @@ struct ContextMemorySheetView: View {
         .environment(\.nuwaFontScale, fontScale)
         .nuwaPresentationDragIndicatorVisible()
         .alert(
-            L10n.t("compactMemoryRestoreAllConfirmTitle", locale: loc),
-            isPresented: $showRestoreAllConfirm
+            confirmAlertTitle,
+            isPresented: Binding(
+                get: { activeConfirmAlert != nil },
+                set: { if !$0 { activeConfirmAlert = nil } }
+            )
         ) {
-            Button(L10n.t("compactMemoryCancel", locale: loc), role: .cancel) {}
-            Button(L10n.t("compactMemoryRestoreAllConfirmBtn", locale: loc), role: .destructive) {
-                let cleared = chatStore.clearSessionCompactions(sessionId)
-                if cleared > 0 {
-                    chatStore.showToast(L10n.t("compactMemoryRestoreAllToastUndoHint", locale: loc))
+            Button(L10n.t("compactMemoryCancel", locale: loc), role: .cancel) {
+                activeConfirmAlert = nil
+            }
+            if activeConfirmAlert == .overwriteDisabled {
+                Button(L10n.t("compactOverwriteDisabledConfirmBtn", locale: loc), role: .destructive) {
+                    activeConfirmAlert = nil
+                    runManualCompact(purgeDisabled: true)
+                }
+            } else if activeConfirmAlert == .enableAutoCompact {
+                Button(L10n.t("autoCompactCautionConfirmBtn", locale: loc)) {
+                    activeConfirmAlert = nil
+                    chatStore.setSessionAutoCompact(sessionId, enabled: true, settings: settings)
+                    chatStore.showToast(L10n.t("contextStatusAutoCompactOnToast", locale: loc))
+                }
+            } else {
+                Button(L10n.t("compactMemoryRestoreAllConfirmBtn", locale: loc), role: .destructive) {
+                    activeConfirmAlert = nil
+                    let cleared = chatStore.clearSessionCompactions(sessionId)
+                    if cleared > 0 {
+                        chatStore.showToast(L10n.t("compactMemoryRestoreAllToastUndoHint", locale: loc))
+                    }
                 }
             }
         } message: {
-            Text(
-                L10n.t("compactMemoryRestoreAllConfirmDesc", locale: loc)
-                    .replacingOccurrences(of: "{spans}", with: String(stats.activeCompactions.count))
-                    .replacingOccurrences(of: "{rounds}", with: String(stats.compactedRounds))
+            if activeConfirmAlert == .overwriteDisabled {
+                Text(
+                    L10n.t("compactOverwriteDisabledConfirmDesc", locale: loc)
+                        .replacingOccurrences(of: "{count}", with: String(stats.disabledCompactions.count))
+                )
+            } else if activeConfirmAlert == .enableAutoCompact {
+                Text(L10n.t("autoCompactCautionDesc", locale: loc))
+            } else {
+                Text(
+                    L10n.t("compactMemoryRestoreAllConfirmDesc", locale: loc)
+                        .replacingOccurrences(of: "{spans}", with: String(stats.activeCompactions.count))
+                        .replacingOccurrences(of: "{rounds}", with: String(stats.compactedRounds))
+                )
+            }
+        }
+    }
+
+    private var confirmAlertTitle: String {
+        switch activeConfirmAlert {
+        case .overwriteDisabled:
+            return L10n.t("compactOverwriteDisabledConfirmTitle", locale: loc)
+        case .enableAutoCompact:
+            return L10n.t("autoCompactCautionTitle", locale: loc)
+        case .restoreAll, .none:
+            return L10n.t("compactMemoryRestoreAllConfirmTitle", locale: loc)
+        }
+    }
+
+    private func runManualCompact(purgeDisabled: Bool) {
+        Task {
+            let outcome = await chatStore.compactSession(
+                sessionId,
+                source: .manual,
+                settings: settings,
+                purgeDisabled: purgeDisabled
             )
+            switch outcome.status {
+            case .busy:
+                break
+            case .success:
+                chatStore.showToast(L10n.t("compactMemorySuccess", locale: loc))
+            case .empty:
+                chatStore.showToast(L10n.t("compactMemoryEmpty", locale: loc))
+            case .aborted:
+                if outcome.succeeded > 0 {
+                    chatStore.showToast(
+                        L10n.t("compactMemoryStoppedPartial", locale: loc)
+                            .replacingOccurrences(of: "{succeeded}", with: String(outcome.succeeded))
+                    )
+                } else {
+                    chatStore.showToast(L10n.t("compactMemoryAborted", locale: loc))
+                }
+            case .partial:
+                let reason = outcome.errorMessage ?? L10n.t("compactMemoryFailed", locale: loc)
+                chatStore.showToast(
+                    L10n.t("compactMemoryPartial", locale: loc)
+                        .replacingOccurrences(of: "{succeeded}", with: String(outcome.succeeded))
+                        .replacingOccurrences(of: "{total}", with: String(outcome.total))
+                        .replacingOccurrences(of: "{reason}", with: reason)
+                )
+            case .failed:
+                let reason = outcome.errorMessage ?? L10n.t("compactMemoryFailed", locale: loc)
+                chatStore.showToast(
+                    L10n.t("compactMemoryFailedDetail", locale: loc)
+                        .replacingOccurrences(of: "{reason}", with: reason)
+                )
+            }
         }
     }
 

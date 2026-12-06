@@ -117,6 +117,7 @@ struct SettingsView: View {
     @State private var isImporting = false
     @State private var showDeleteAllConfirm = false
     @State private var showClearCompactionsConfirm = false
+    @State private var showEnableAutoCompactConfirm = false
     @State private var showSignOutConfirm = false
 
     @State private var isCheckingUpdate = false
@@ -362,7 +363,7 @@ struct SettingsView: View {
             Text("本地保存的附件及未发送的草稿也将被删除，不会清除您的 API Key。")
         }
         .alert(
-            settings.locale == .zhCN ? "还原全部压缩记忆？" : "Restore All Original Context?",
+            settings.locale == .zhCN ? "停用全部压缩记忆并还原原文？" : "Disable All Memories & Restore Original Context?",
             isPresented: $showClearCompactionsConfirm
         ) {
             Button(L10n.t("cancel", locale: settings.locale), role: .cancel) {}
@@ -384,9 +385,25 @@ struct SettingsView: View {
         } message: {
             Text(
                 settings.locale == .zhCN
-                    ? "将移除所有对话中的上下文压缩记忆块并关闭全部自动压缩，不会删除任何原始聊天记录。"
-                    : "This removes all compacted memory blocks and turns off auto compaction across all chats. No original messages will be deleted."
+                    ? "将把所有对话中的上下文压缩记忆标记为停用并关闭全部自动压缩（不会删除任何聊天记录或旧记忆，随时可重新启用）。"
+                    : "This marks all compacted memory blocks as inactive and turns off auto compaction across all chats. No messages or memories will be deleted."
             )
+        }
+        .alert(
+            L10n.t("autoCompactCautionTitle", locale: settings.locale),
+            isPresented: $showEnableAutoCompactConfirm
+        ) {
+            Button(L10n.t("cancel", locale: settings.locale), role: .cancel) {}
+            Button(L10n.t("autoCompactCautionConfirmBtn", locale: settings.locale)) {
+                settings.autoCompactEnabled = true
+                chatStore.showToast(
+                    settings.locale == .zhCN
+                        ? "已允许按需开启自动上下文压缩"
+                        : "Per-chat auto compaction enabled"
+                )
+            }
+        } message: {
+            Text(L10n.t("autoCompactCautionDesc", locale: settings.locale))
         }
         .alert("退出登录", isPresented: $showSignOutConfirm) {
             Button("取消", role: .cancel) {}
@@ -1196,8 +1213,7 @@ struct SettingsView: View {
                     get: { settings.autoCompactEnabled },
                     set: { next in
                         if next {
-                            settings.autoCompactEnabled = true
-                            chatStore.showToast(loc == .zhCN ? "已允许按需开启自动上下文压缩" : "Per-chat auto compaction enabled")
+                            showEnableAutoCompactConfirm = true
                         } else {
                             chatStore.disableAllAutoCompact(settings: settings)
                             chatStore.showToast(loc == .zhCN ? "已全局关闭所有对话的自动压缩" : "Auto compaction disabled for all chats")
@@ -1211,10 +1227,10 @@ struct SettingsView: View {
             .padding(.vertical, 12)
             rowDivider
             actionCell(
-                title: loc == .zhCN ? "清空全部压缩记忆（还原原文）" : "Clear All Compacted Memories",
+                title: loc == .zhCN ? "停用全部压缩记忆（还原原文）" : "Disable All Compacted Memories",
                 subtitle: loc == .zhCN
-                    ? "无损移除全部会话的自动记忆压缩块并关闭自动压缩，保留 100% 原始聊天内容"
-                    : "Losslessly removes all memory blocks and disables auto compaction",
+                    ? "无损停用全部会话的记忆压缩块并关闭自动压缩（不删除旧记忆，随时可在各对话内重新启用）"
+                    : "Losslessly disables all memory blocks and turns off auto compaction (memories can be re-enabled anytime)",
                 buttonTitle: loc == .zhCN ? "一键还原" : "Restore All",
                 destructive: false,
                 disabled: historyBusy

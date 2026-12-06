@@ -1,4 +1,5 @@
-import type { Message, Session } from './types.js'
+import { createId } from '../../utils/id.js'
+import type { CompactionSpan, Message, Session } from './types.js'
 
 /** 将线性消息列表规范化为单分支，保留消息 ID、内容及时间。 */
 export const normalizeSession = (session: Session): Session =>
@@ -145,5 +146,145 @@ export const selectVersion = (original: Session, messageId: string): Session => 
     messages: session.messages.map((item) =>
       item.id === message.parentId ? { ...item, selectedChildId: message.id } : item
     ),
+  }
+}
+
+const BRANCH_SUFFIX_RE = /\s*·\s*(?:分支|Branch)(?:\s+\d+)?$/i
+
+/** 生成不重复的分支标题，避免反复创建分支时出现「对话 · 分支 · 分支」叠层 */
+export const makeUniqueBranchTitle = (
+  sourceTitle: string,
+  existingTitles: ReadonlySet<string>,
+  untitledFallback: string,
+  branchSuffix: string
+): string => {
+  const cleaned = sourceTitle.trim().replace(BRANCH_SUFFIX_RE, '').trim()
+  const base = cleaned || untitledFallback
+  const first = `${base} · ${branchSuffix}`
+  if (!existingTitles.has(first)) {
+    return first
+  }
+  let index = 2
+  while (existingTitles.has(`${first} ${index}`)) {
+    index += 1
+  }
+  return `${first} ${index}`
+}
+
+/**
+ * 深拷贝完整会话作为独立分支：
+ * - 所有消息与压缩块重新分配独立 ID，严格保持消息树分支拓扑与压缩记忆锚点一致；
+ * - 复用本地附件 ID（删除任一分支时按引用计数安全清理，0 磁盘冗余拷贝）；
+ * - 若源会话存在流式进行中的消息，在分支内规范为 stopped，避免分支卡死在假流式状态。
+ */
+export const cloneSessionAsBranch = (
+  source: Session,
+  existingTitles: ReadonlySet<string>,
+  options: {
+    untitledFallback: string
+    branchSuffix: string
+    now?: number
+  }
+): Session => {
+  const now = options.now ?? Date.now()
+  const idMap = new Map<string, string>()
+  for (let i = 0; i < source.messages.length; i++) {
+    idMap.set(source.messages[i].id, createId())
+  }
+
+  const remapOptionalId = (id: string | null | undefined): string | null | undefined => {
+    if (id === null || id === undefined) {
+      return id
+    }
+    return idMap.get(id) ?? id
+  }
+
+  const messages: Message[] = source.messages.map((msg) => {
+    const newId = idMap.get(msg.id) ?? createId()
+    const parentId = remapOptionalId(msg.parentId)
+    const selectedChildId = msg.selectedChildId ? idMap.get(msg.selectedChildId) : undefined
+    const branchFields = {
+      ...(parentId !== undefined ? { parentId } : {}),
+      ...(selectedChildId !== undefined ? { selectedChildId } : {}),
+    }
+
+    if (msg.role === 'user') {
+      return {
+        ...msg,
+        ...branchFields,
+        id: newId,
+        files: msg.files.map((file) => ({ ...file })),
+      }
+    }
+
+    const status = msg.status === 'pending' || msg.status === 'streaming' ? 'stopped' : msg.status
+    return {
+      ...msg,
+      ...branchFields,
+      id: newId,
+      status,
+      blocks: msg.blocks.map((block) =>
+        block.type === 'text' && block.citations
+          ? { ...block, citations: block.citations.map((c) => ({ ...c })) }
+          : { ...block }
+      ),
+      ...(msg.usage ? { usage: { ...msg.usage } } : {}),
+      ...(msg.recalledMemory
+        ? {
+            recalledMemory: {
+              ...msg.recalledMemory,
+              roundNumbers: [...msg.recalledMemory.roundNumbers],
+              spanTitles: [...msg.recalledMemory.spanTitles],
+            },
+          }
+        : {}),
+      ...(msg.error ? { error: { ...msg.error } } : {}),
+    }
+  })
+
+  let compactions: CompactionSpan[] | undefined
+  if (source.compactions && source.compactions.length > 0) {
+    const remapped: CompactionSpan[] = []
+    for (const span of source.compactions) {
+      const startMessageId = idMap.get(span.startMessageId)
+      const endMessageId = idMap.get(span.endMessageId)
+      if (!startMessageId || !endMessageId) {
+        continue
+      }
+      remapped.push({
+        ...span,
+        id: createId(),
+        startMessageId,
+        endMessageId,
+        ...(span.keywords ? { keywords: [...span.keywords] } : {}),
+      })
+    }
+    if (remapped.length > 0) {
+      compactions = remapped
+    }
+  }
+
+  const rootMessageId =
+    source.rootMessageId === undefined
+      ? undefined
+      : source.rootMessageId === null
+        ? null
+        : (idMap.get(source.rootMessageId) ?? null)
+
+  return {
+    id: createId(),
+    title: makeUniqueBranchTitle(
+      source.title,
+      existingTitles,
+      options.untitledFallback,
+      options.branchSuffix
+    ),
+    createdAt: now,
+    updatedAt: now,
+    messages,
+    ...(rootMessageId !== undefined ? { rootMessageId } : {}),
+    ...(compactions ? { compactions } : {}),
+    ...(source.compactionsUpdatedAt ? { compactionsUpdatedAt: source.compactionsUpdatedAt } : {}),
+    ...(source.autoCompact !== undefined ? { autoCompact: source.autoCompact } : {}),
   }
 }

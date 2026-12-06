@@ -43,5 +43,8 @@ declare const styles: {
   readonly "importConfirmText": string;
   readonly "deleteConfirm": string;
   readonly "deleteActions": string;
+  readonly "switchTrack": string;
+  readonly "switchTrackOn": string;
+  readonly "switchThumb": string;
 };
 export = styles;

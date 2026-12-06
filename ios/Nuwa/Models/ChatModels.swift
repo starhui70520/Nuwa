@@ -287,6 +287,7 @@ struct CompactionSpan: Identifiable, Codable, Equatable {
     var summary: String
     var keywords: [String]?
     var editedByUser: Bool?
+    var disabled: Bool? = nil
     let source: CompactionSource
     let coveredRounds: Int
     let originalTokensEstimate: Int
@@ -627,6 +628,125 @@ struct ChatSession: Identifiable, Codable, Equatable {
         } else if let pIdx = messages.firstIndex(where: { $0.id == target.parentId }) {
             messages[pIdx].selectedChildId = target.id
         }
+    }
+
+    static func makeUniqueBranchTitle(
+        sourceTitle: String,
+        existingTitles: Set<String>,
+        untitledFallback: String,
+        branchSuffix: String
+    ) -> String {
+        let stripped = sourceTitle
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(
+                of: #"\s*·\s*(?:分支|Branch)(?:\s+\d+)?$"#,
+                with: "",
+                options: [.regularExpression, .caseInsensitive]
+            )
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let base = stripped.isEmpty ? untitledFallback : stripped
+        let first = "\(base) · \(branchSuffix)"
+        if !existingTitles.contains(first) {
+            return first
+        }
+        var idx = 2
+        while existingTitles.contains("\(first) \(idx)") {
+            idx += 1
+        }
+        return "\(first) \(idx)"
+    }
+
+    /// Deep-clones the session as an independent branch with fresh message & compaction span UUIDs.
+    /// Preserves tree topology, compacted memory anchors, and shared local attachment references.
+    func clonedAsBranch(
+        existingTitles: Set<String>,
+        untitledFallback: String,
+        branchSuffix: String,
+        now: Date = Date()
+    ) -> ChatSession {
+        var idMap = [UUID: UUID](minimumCapacity: messages.count)
+        for msg in messages {
+            idMap[msg.id] = UUID()
+        }
+
+        let clonedMessages: [ChatMessage] = messages.map { msg in
+            let newId = idMap[msg.id] ?? UUID()
+            let newParent = msg.parentId.map { idMap[$0] ?? $0 }
+            let newSelectedChild = msg.selectedChildId.map { idMap[$0] ?? $0 }
+            let normalizedStatus: ReplyStatus = (msg.status == .pending || msg.status == .streaming) ? .stopped : msg.status
+            return ChatMessage(
+                id: newId,
+                parentId: newParent,
+                selectedChildId: newSelectedChild,
+                role: msg.role,
+                content: msg.content,
+                reasoning: msg.reasoning,
+                thinkingSeconds: msg.thinkingSeconds,
+                files: msg.files,
+                blocks: msg.blocks,
+                status: normalizedStatus,
+                stopReason: msg.stopReason,
+                thinkingEnabled: msg.thinkingEnabled,
+                searchEnabled: msg.searchEnabled,
+                prefixEnabled: msg.prefixEnabled,
+                latestReminder: msg.latestReminder,
+                recalledMemory: msg.recalledMemory,
+                usage: msg.usage,
+                createdAt: msg.createdAt,
+                errorMessage: msg.errorMessage
+            )
+        }
+
+        var clonedCompactions: [CompactionSpan]? = nil
+        if let compactions, !compactions.isEmpty {
+            let remapped: [CompactionSpan] = compactions.compactMap { span in
+                guard let newStart = idMap[span.startMessageId],
+                      let newEnd = idMap[span.endMessageId]
+                else { return nil }
+                return CompactionSpan(
+                    id: UUID(),
+                    startMessageId: newStart,
+                    endMessageId: newEnd,
+                    title: span.title,
+                    summary: span.summary,
+                    keywords: span.keywords,
+                    editedByUser: span.editedByUser,
+                    disabled: span.disabled,
+                    source: span.source,
+                    coveredRounds: span.coveredRounds,
+                    originalTokensEstimate: span.originalTokensEstimate,
+                    summaryTokensEstimate: span.summaryTokensEstimate,
+                    model: span.model,
+                    createdAt: span.createdAt,
+                    updatedAt: span.updatedAt
+                )
+            }
+            if !remapped.isEmpty {
+                clonedCompactions = remapped
+            }
+        }
+
+        let newRoot = rootMessageId.flatMap { idMap[$0] }
+        let newTitle = Self.makeUniqueBranchTitle(
+            sourceTitle: title,
+            existingTitles: existingTitles,
+            untitledFallback: untitledFallback,
+            branchSuffix: branchSuffix
+        )
+
+        return ChatSession(
+            id: UUID(),
+            title: newTitle,
+            rootMessageId: newRoot,
+            messages: clonedMessages,
+            compactions: clonedCompactions,
+            compactionsUpdatedAt: compactionsUpdatedAt,
+            autoCompact: autoCompact,
+            createdAt: now,
+            updatedAt: now,
+            isPinned: false,
+            pinnedAt: nil
+        )
     }
 }
 

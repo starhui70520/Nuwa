@@ -17,6 +17,7 @@ struct SessionDrawerView: View {
     let onSelectSession: (UUID) -> Void
     let onCreateNewSession: () -> Void
     let onTogglePin: (UUID) -> Void
+    let onBranchSession: (UUID) -> Void
     let onSetSessionsPinned: (Set<UUID>, Bool) -> Void
     let onRenameSession: (UUID, String) -> Void
     let onExportSession: (UUID) -> Void
@@ -579,6 +580,12 @@ struct SessionDrawerView: View {
             onTogglePin(session.id)
         } label: {
             Label(L10n.t(session.isPinned ? "unpin" : "pin", locale: loc), systemImage: session.isPinned ? "pin.slash" : "pin")
+        }
+        Button {
+            dismissSearchFocus()
+            onBranchSession(session.id)
+        } label: {
+            Label(L10n.t("branchSession", locale: loc), systemImage: "arrow.triangle.branch")
         }
         Button {
             enterSelectMode(initialId: session.id)

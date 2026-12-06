@@ -907,3 +907,18 @@ export const IconCoinsOutline16 = () => (
     />
   </svg>
 )
+
+export const IconBranchOutline16 = () => (
+  <svg width={16} height={16} viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg">
+    <circle cx="4.5" cy="3.5" r="1.75" stroke="currentColor" strokeWidth="1.4" />
+    <circle cx="4.5" cy="12.5" r="1.75" stroke="currentColor" strokeWidth="1.4" />
+    <circle cx="11.5" cy="6" r="1.75" stroke="currentColor" strokeWidth="1.4" />
+    <path
+      d="M4.5 5.25V10.75M11.5 7.75C11.5 9.8 9.8 11 7.2 11H4.5"
+      stroke="currentColor"
+      strokeWidth="1.4"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    />
+  </svg>
+)

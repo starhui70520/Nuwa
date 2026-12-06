@@ -960,7 +960,7 @@ export const inspectAllSessionsCompaction = async (): Promise<{
       if (session.autoCompact === true) {
         withAutoCompact += 1
       }
-      if (session.compactions && session.compactions.length > 0) {
+      if (session.compactions?.some((span) => !span.disabled)) {
         withCompactions += 1
       }
     }

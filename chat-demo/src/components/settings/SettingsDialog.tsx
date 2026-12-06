@@ -1953,13 +1953,13 @@ const GlobalAutoCompactRow = () => {
   const t = useTranslate()
   const enabled = useSettings((state) => state.autoCompactEnabled)
   const [busy, setBusy] = useState(false)
+  const [confirmOnOpen, setConfirmOnOpen] = useState(false)
 
-  const onChange = (value: string) => {
-    const next = value === 'on'
-    if (next === enabled || busy) {
+  const onToggle = () => {
+    if (busy) {
       return
     }
-    if (!next) {
+    if (enabled) {
       setBusy(true)
       void disableAllAutoCompact()
         .then(() => {
@@ -1968,32 +1968,59 @@ const GlobalAutoCompactRow = () => {
         .finally(() => setBusy(false))
       return
     }
-    setAutoCompactEnabled(true)
-    showToast({ key: 'settingsAutoCompactOnToast' })
+    setConfirmOnOpen(true)
   }
 
   return (
-    <div className={styles.groupRow}>
-      <span className={styles.rowIcon}>
-        <IconDocOutline18 />
-      </span>
-      <span className={styles.rowLabel}>{t('settingsAutoCompactLabel')}</span>
-      <Select
-        variant="inline"
-        ariaLabel={t('settingsAutoCompactLabel')}
-        disabled={busy}
-        value={enabled ? 'on' : 'off'}
-        options={[
-          { value: 'off', label: t('icloudBackupOff') },
-          { value: 'on', label: t('icloudBackupOn') },
-        ]}
-        onChange={onChange}
-      />
-    </div>
+    <>
+      <div className={styles.groupRow}>
+        <span className={styles.rowIcon}>
+          <IconDocOutline18 />
+        </span>
+        <span className={styles.rowLabel}>{t('settingsAutoCompactLabel')}</span>
+        <button
+          type="button"
+          role="switch"
+          aria-checked={enabled}
+          aria-label={t('settingsAutoCompactLabel')}
+          disabled={busy}
+          className={clsx(styles.switchTrack, enabled && styles.switchTrackOn)}
+          onClick={onToggle}
+        >
+          <span className={styles.switchThumb} />
+        </button>
+      </div>
+      {confirmOnOpen ? (
+        <Modal
+          title={t('autoCompactCautionTitle')}
+          className={styles.deleteConfirm}
+          onClose={() => setConfirmOnOpen(false)}
+          footer={
+            <div className={styles.deleteActions}>
+              <Button variant="outlined" onClick={() => setConfirmOnOpen(false)}>
+                {t('cancel')}
+              </Button>
+              <Button
+                variant="primary"
+                onClick={() => {
+                  setConfirmOnOpen(false)
+                  setAutoCompactEnabled(true)
+                  showToast({ key: 'settingsAutoCompactOnToast' })
+                }}
+              >
+                {t('autoCompactCautionConfirmBtn')}
+              </Button>
+            </div>
+          }
+        >
+          {t('autoCompactCautionDesc')}
+        </Modal>
+      ) : null}
+    </>
   )
 }
 
-/** 数据管理页内的「上下文自动压缩与记忆」总控：支持一键全局关闭 + 无损清除全部历史压缩块 */
+/** 数据管理页内的「上下文自动压缩与记忆」总控：支持开关启停（开启前风险提醒）+ 无损停用全部历史压缩块 */
 const GlobalCompactionManagement = ({ disabled }: { disabled: boolean }) => {
   const t = useTranslate()
   const enabled = useSettings((state) => state.autoCompactEnabled)
@@ -2002,6 +2029,7 @@ const GlobalCompactionManagement = ({ disabled }: { disabled: boolean }) => {
   )
   const [busy, setBusy] = useState(false)
   const [confirmOpen, setConfirmOpen] = useState(false)
+  const [confirmOnOpen, setConfirmOnOpen] = useState(false)
 
   const reloadStats = useCallback(() => {
     void inspectAllSessionsCompaction()
@@ -2014,7 +2042,7 @@ const GlobalCompactionManagement = ({ disabled }: { disabled: boolean }) => {
   }, [reloadStats])
 
   const onToggleGlobal = async () => {
-    if (busy) {
+    if (busy || disabled) {
       return
     }
     if (enabled) {
@@ -2028,9 +2056,7 @@ const GlobalCompactionManagement = ({ disabled }: { disabled: boolean }) => {
       }
       return
     }
-    setAutoCompactEnabled(true)
-    showToast({ key: 'settingsAutoCompactOnToast' })
-    reloadStats()
+    setConfirmOnOpen(true)
   }
 
   const onConfirmClearAll = async () => {
@@ -2063,15 +2089,17 @@ const GlobalCompactionManagement = ({ disabled }: { disabled: boolean }) => {
         description={enabled ? t('settingsAutoCompactDescOn') : t('settingsAutoCompactDescOff')}
         status={null}
         action={
-          <Button
-            variant="outlined"
-            size="m"
-            className={styles.cellButton}
+          <button
+            type="button"
+            role="switch"
+            aria-checked={enabled}
+            aria-label={t('settingsAutoCompactLabel')}
             disabled={disabled || busy}
+            className={clsx(styles.switchTrack, enabled && styles.switchTrackOn)}
             onClick={() => void onToggleGlobal()}
           >
-            {t(enabled ? 'icloudBackupOn' : 'icloudBackupOff')}
-          </Button>
+            <span className={styles.switchThumb} />
+          </button>
         }
       />
       <SettingCell
@@ -2090,6 +2118,33 @@ const GlobalCompactionManagement = ({ disabled }: { disabled: boolean }) => {
           </Button>
         }
       />
+      {confirmOnOpen ? (
+        <Modal
+          title={t('autoCompactCautionTitle')}
+          className={styles.deleteConfirm}
+          onClose={() => setConfirmOnOpen(false)}
+          footer={
+            <div className={styles.deleteActions}>
+              <Button variant="outlined" onClick={() => setConfirmOnOpen(false)}>
+                {t('cancel')}
+              </Button>
+              <Button
+                variant="primary"
+                onClick={() => {
+                  setConfirmOnOpen(false)
+                  setAutoCompactEnabled(true)
+                  showToast({ key: 'settingsAutoCompactOnToast' })
+                  reloadStats()
+                }}
+              >
+                {t('autoCompactCautionConfirmBtn')}
+              </Button>
+            </div>
+          }
+        >
+          {t('autoCompactCautionDesc')}
+        </Modal>
+      ) : null}
       {confirmOpen ? (
         <Modal
           title={t('settingsClearAllCompactionsConfirmTitle')}

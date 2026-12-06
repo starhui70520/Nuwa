@@ -149,6 +149,9 @@ export const resolveActiveCompactions = (
 
   const matched: ResolvedCompaction[] = []
   for (const span of compactions) {
+    if (span.disabled) {
+      continue
+    }
     const startRoundIndex = userIndexById.get(span.startMessageId)
     const endRoundIndex = replyIndexById.get(span.endMessageId)
     if (
@@ -185,6 +188,42 @@ export const resolveActiveCompactions = (
     }
   }
   return active
+}
+
+/**
+ * 解析当前活跃分支上被标记为「停用（不使用）」的历史记忆块，
+ * 供 UI 展示恢复入口以及在用户再次点击「立即整理」前弹出覆盖确认。
+ */
+export const resolveDisabledCompactions = (
+  rounds: [UserMessage, AssistantMessage][],
+  compactions?: CompactionSpan[]
+): ResolvedCompaction[] => {
+  if (!compactions || compactions.length === 0 || rounds.length === 0) {
+    return []
+  }
+  const userIndexById = new Map<string, number>()
+  const replyIndexById = new Map<string, number>()
+  for (let i = 0; i < rounds.length; i++) {
+    userIndexById.set(rounds[i][0].id, i)
+    replyIndexById.set(rounds[i][1].id, i)
+  }
+  const disabled: ResolvedCompaction[] = []
+  for (const span of compactions) {
+    if (!span.disabled) {
+      continue
+    }
+    const startRoundIndex = userIndexById.get(span.startMessageId)
+    const endRoundIndex = replyIndexById.get(span.endMessageId)
+    if (
+      startRoundIndex !== undefined &&
+      endRoundIndex !== undefined &&
+      startRoundIndex <= endRoundIndex
+    ) {
+      disabled.push({ span, startRoundIndex, endRoundIndex })
+    }
+  }
+  disabled.sort((a, b) => a.startRoundIndex - b.startRoundIndex || b.span.updatedAt - a.span.updatedAt)
+  return disabled
 }
 
 export type ProjectedContextItem =
@@ -313,6 +352,7 @@ export const inspectContextStats = (
 ) => {
   const rounds = getContextRounds(visibleMessages)
   const active = resolveActiveCompactions(rounds, compactions)
+  const disabled = resolveDisabledCompactions(rounds, compactions)
 
   // 逐轮判断是否已被任一活跃记忆块覆盖（兼容 3 路并发压缩乱序完成时的实时统计）
   const coveredRoundFlags = new Uint8Array(rounds.length)
@@ -375,6 +415,7 @@ export const inspectContextStats = (
   return {
     totalRounds: rounds.length,
     activeCompactions: active,
+    disabledCompactions: disabled,
     uncompactedCount,
     effectiveTokens,
     estimatedProjectedTokens,
@@ -1023,15 +1064,89 @@ export const recallRelevantHistory = (
   }
 }
 
-/** 辅助：从 Session 上移除或更新某条 CompactionSpan */
-export const upsertCompactionSpan = (session: Session, span: CompactionSpan): Session => {
-  const existing = session.compactions ?? []
-  const index = existing.findIndex((item) => item.id === span.id)
+/** 辅助：从 Session 上新增或更新某条 CompactionSpan；可选同时真正清除已停用的旧记忆 */
+export const upsertCompactionSpan = (
+  session: Session,
+  span: CompactionSpan,
+  options?: { purgeDisabled?: boolean }
+): Session => {
+  const existing = (session.compactions ?? []).filter(
+    (item) => !(options?.purgeDisabled && item.disabled)
+  )
+  const cleanSpan: CompactionSpan = span.disabled ? { ...span, disabled: undefined } : span
+  const index = existing.findIndex((item) => item.id === cleanSpan.id)
   const next =
     index >= 0
-      ? existing.map((item, i) => (i === index ? span : item))
-      : [...existing, span]
+      ? existing.map((item, i) => (i === index ? cleanSpan : item))
+      : [...existing, cleanSpan]
   return { ...session, compactions: next, compactionsUpdatedAt: Date.now() }
+}
+
+/** 软停用单条记忆块（仅标记 disabled=true，不真删除，随时可恢复） */
+export const disableCompactionSpan = (session: Session, spanId: string): Session => {
+  const existing = session.compactions
+  if (!existing || existing.length === 0) {
+    return session
+  }
+  let changed = false
+  const next = existing.map((item) => {
+    if (item.id === spanId && !item.disabled) {
+      changed = true
+      return { ...item, disabled: true }
+    }
+    return item
+  })
+  if (!changed) {
+    return session
+  }
+  return { ...session, compactions: next, compactionsUpdatedAt: Date.now() }
+}
+
+/** 软停用会话内全部启用中的记忆块（不真删除，同时暂停本会话自动压缩） */
+export const disableAllCompactions = (session: Session, now = Date.now()): Session => {
+  const existing = session.compactions
+  if (!existing || existing.length === 0) {
+    return session.autoCompact ? { ...session, autoCompact: false } : session
+  }
+  let disabledAny = false
+  const next = existing.map((item) => {
+    if (!item.disabled) {
+      disabledAny = true
+      return { ...item, disabled: true }
+    }
+    return item
+  })
+  if (!disabledAny && !session.autoCompact) {
+    return session
+  }
+  return {
+    ...session,
+    autoCompact: false,
+    compactions: next,
+    ...(disabledAny ? { compactionsUpdatedAt: now } : {}),
+  }
+}
+
+/** 一键重新启用会话内所有被软停用的记忆块（0 延迟无损恢复） */
+export const enableDisabledCompactions = (session: Session, now = Date.now()): Session => {
+  const existing = session.compactions
+  if (!existing || existing.length === 0) {
+    return session
+  }
+  let enabledAny = false
+  const next = existing.map((item) => {
+    if (item.disabled) {
+      enabledAny = true
+      const restored = { ...item }
+      delete restored.disabled
+      return restored
+    }
+    return item
+  })
+  if (!enabledAny) {
+    return session
+  }
+  return { ...session, compactions: next, compactionsUpdatedAt: now }
 }
 
 export const removeCompactionSpan = (session: Session, spanId: string): Session => {

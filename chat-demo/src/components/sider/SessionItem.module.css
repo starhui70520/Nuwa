@@ -10,6 +10,8 @@
   line-height: 22px;
   color: var(--dsw-alias-label-primary);
   cursor: pointer;
+  user-select: none;
+  -webkit-touch-callout: none;
   content-visibility: auto;
   contain-intrinsic-size: auto 44px;
   transition:
@@ -19,6 +21,12 @@
   &.active {
     background-color: var(--dsw-specific-sidebar-nav-item-active-accent);
     color: var(--dsw-alias-brand-primary-invert);
+  }
+
+  &.menuOpen {
+    .action {
+      display: flex;
+    }
   }
 
   @media (hover: hover) {

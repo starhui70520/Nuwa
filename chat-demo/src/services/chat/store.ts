@@ -64,7 +64,13 @@ import {
   useSettings,
 } from '../settings.js'
 import { isBillingSupportedSettings } from './billing.js'
-import { appendBranch, getVisibleMessages, normalizeSession, selectVersion } from './branches.js'
+import {
+  appendBranch,
+  cloneSessionAsBranch,
+  getVisibleMessages,
+  normalizeSession,
+  selectVersion,
+} from './branches.js'
 import * as db from './db.js'
 import {
   clearAllDrafts,
@@ -86,12 +92,14 @@ import {
 } from './reply.js'
 import {
   buildSessionHandoffText,
+  disableAllCompactions,
+  disableCompactionSpan,
+  enableDisabledCompactions,
   estimateTextTokens,
   generateCompactionSpan,
   inspectContextStats,
   projectContextItems,
   recallRelevantHistory,
-  removeCompactionSpan,
   selectBatchCompactionTargets,
   selectCompactionTarget,
   splitCompactionTarget,
@@ -382,8 +390,6 @@ type ChatState = {
   streaming: Record<string, AbortController>
   /** 正在后台整理记忆的会话进度 */
   compacting: Record<string, { done: number; total: number }>
-  /** 「全部还原原文」前的内存快照，供用户误点后一键撤销恢复 */
-  restorableCompactions: Record<string, CompactionSpan[]>
 }
 
 export const useChatStore = create<ChatState>(() => ({
@@ -398,7 +404,6 @@ export const useChatStore = create<ChatState>(() => ({
   activeId: null,
   streaming: {},
   compacting: {},
-  restorableCompactions: {},
 }))
 
 export const setImportProgress = (importProgress: ImportProgress | null) => {
@@ -859,7 +864,6 @@ export const replaceHistory = async (write: () => Promise<void>): Promise<number
       sessionCache: {},
       sessionLoadErrors: {},
       sessionSaveErrors: {},
-      restorableCompactions: {},
       activeId: null,
     })
     return summaries.length
@@ -971,6 +975,38 @@ export const selectSession = (id: string) => {
     void ensureSessionLoaded(id)
     trimSessionCache()
   }
+}
+
+/**
+ * 为指定会话创建一个完全独立的副本分支（含完整历史消息树与已整理记忆，附件按引用计数零拷贝共享）：
+ * 即使该会话尚未打开也可直接从 IndexedDB 读取并分支，创建后自动切换至新分支，原对话 100% 保持原样。
+ */
+export const branchSession = async (id: string): Promise<Session | null> => {
+  if (get().importingHistory || deletingSessions.has(id)) {
+    return null
+  }
+  const epoch = historyEpoch
+  const source = getSession(id) ?? (await db.loadSession(id))
+  if (!source || epoch !== historyEpoch || get().importingHistory || deletingSessions.has(id)) {
+    return null
+  }
+  const existingTitles = new Set(get().sessions.map((item) => item.title))
+  const branched = cloneSessionAsBranch(source, existingTitles, {
+    untitledFallback: translate('untitledChat'),
+    branchSuffix: translate('sessionBranchSuffix'),
+  })
+  await db.saveSession(branched)
+  if (epoch !== historyEpoch || get().importingHistory) {
+    return null
+  }
+  touchSession(branched.id)
+  set((state) => ({
+    sessions: sortSessions([toSessionSummary(branched), ...state.sessions]),
+    sessionCache: { ...state.sessionCache, [branched.id]: branched },
+    activeId: branched.id,
+  }))
+  trimSessionCache()
+  return branched
 }
 
 export const renameSession = (id: string, title: string) => {
@@ -1120,9 +1156,6 @@ const removeSessionData = async (id: string): Promise<boolean> => {
       ),
       sessionSaveErrors: Object.fromEntries(
         Object.entries(state.sessionSaveErrors).filter(([key]) => key !== id)
-      ),
-      restorableCompactions: Object.fromEntries(
-        Object.entries(state.restorableCompactions).filter(([key]) => key !== id)
       ),
       activeId: state.activeId === id ? null : state.activeId,
     }))
@@ -2605,17 +2638,6 @@ const describeCompactionError = (error: unknown): { status?: number; message: st
   }
 }
 
-const dropRestorableCompactions = (sessionId: string) => {
-  if (!Object.hasOwn(get().restorableCompactions, sessionId)) {
-    return
-  }
-  set((state) => ({
-    restorableCompactions: Object.fromEntries(
-      Object.entries(state.restorableCompactions).filter(([key]) => key !== sessionId)
-    ),
-  }))
-}
-
 /** 中止指定会话正在进行的批量记忆整理（已完成的块保留落盘） */
 export const stopCompaction = (sessionId: string): void => {
   compactionControllers.get(sessionId)?.abort()
@@ -2627,13 +2649,15 @@ export const stopCompaction = (sessionId: string): void => {
  * - 命中内置免费整理接口 HTTP 401/402 时立即全局熔断，避免刷爆报错日志；
  * - 命中 HTTP 429 / 5xx / 网络波动时对免费整理请求有限退避重试（绝不重试用户自有付费模型）；
  * - 命中 HTTP 400 / 413 超长单块时自动对半拆分重试；
+ * - 传入 purgeDisabled=true 时，仅在首批新记忆实际生成落盘时原子真删除已停用的旧记忆，避免网络失败误删旧记录；
  * - 传入 externalSignal 时与当前发送请求的停止按钮联动，停止回复会同步中止整理。
  */
 export const compactSession = async (
   sessionId: string,
   source: CompactionSource = 'manual',
   externalSignal?: AbortSignal,
-  historyOverride?: Message[]
+  historyOverride?: Message[],
+  purgeDisabled = false
 ): Promise<CompactionOutcome> => {
   if (compactionControllers.has(sessionId) || get().importingHistory) {
     return { status: 'busy', succeeded: 0, failed: 0, total: 0 }
@@ -2674,6 +2698,7 @@ export const compactSession = async (
   let total = initialTargets.length
   let circuitBroken = false
   let cooldownUntil = 0
+  let pendingPurgeDisabled = purgeDisabled
   const errorBox: { first: { status?: number; message: string } | null } = { first: null }
 
   const updateProgress = () => {
@@ -2716,8 +2741,11 @@ export const compactSession = async (
             ) {
               return
             }
-            updateSession(sessionId, (current) => upsertCompactionSpan(current, span))
-            dropRestorableCompactions(sessionId)
+            const doPurge = pendingPurgeDisabled
+            pendingPurgeDisabled = false
+            updateSession(sessionId, (current) =>
+              upsertCompactionSpan(current, span, { purgeDisabled: doPurge })
+            )
             persist(sessionId)
             succeeded += 1
             chunkSucceeded = true
@@ -2883,47 +2911,36 @@ export const updateCompactionSummary = (
   persist(sessionId)
 }
 
-/** 撤销某条剧情记忆折叠（完全无损，原对话恢复进入请求上下文） */
+/** 软停用某条剧情记忆折叠（仅标记不使用，不真删除，原对话恢复进入上下文且随时可重新启用） */
 export const deleteCompactionSpan = (sessionId: string, spanId: string): void => {
-  updateSession(sessionId, (session) => removeCompactionSpan(session, spanId))
+  updateSession(sessionId, (session) => disableCompactionSpan(session, spanId))
   persist(sessionId)
 }
 
-/** 一键清空单个会话的全部记忆压缩块（完全无损，保存撤销快照以便误点后一键恢复） */
+/** 软停用单个会话的全部启用记忆块（不真删除、重启不丢失；同时暂停本会话自动压缩） */
 export const clearSessionCompactions = (sessionId: string): number => {
   stopCompaction(sessionId)
-  const existing = get().sessionCache[sessionId]?.compactions
-  if (!existing || existing.length === 0) {
+  const activeCount =
+    get().sessionCache[sessionId]?.compactions?.filter((span) => !span.disabled).length ?? 0
+  if (activeCount === 0) {
     return 0
   }
-  const snapshot = [...existing]
-  set((state) => ({
-    restorableCompactions: { ...state.restorableCompactions, [sessionId]: snapshot },
-  }))
-  updateSession(sessionId, (session) =>
-    session.compactions?.length
-      ? { ...session, compactions: undefined, compactionsUpdatedAt: Date.now() }
-      : session
-  )
+  updateSession(sessionId, (session) => disableAllCompactions(session))
   persist(sessionId)
-  return snapshot.length
+  return activeCount
 }
 
-/** 一键撤销刚才的「全部还原原文」，立刻恢复上次的记忆压缩块 */
-export const undoClearSessionCompactions = (sessionId: string): number => {
-  const snapshot = get().restorableCompactions[sessionId]
-  if (!snapshot || snapshot.length === 0) {
+/** 一键重新启用会话内所有被软停用的记忆块（持久保存，跨重启/低端机杀后台依然秒恢复） */
+export const restoreDisabledCompactions = (sessionId: string): number => {
+  const disabledCount =
+    get().sessionCache[sessionId]?.compactions?.filter((span) => span.disabled).length ?? 0
+  if (disabledCount === 0) {
     return 0
   }
   stopCompaction(sessionId)
-  updateSession(sessionId, (session) => ({
-    ...session,
-    compactions: snapshot,
-    compactionsUpdatedAt: Date.now(),
-  }))
-  dropRestorableCompactions(sessionId)
+  updateSession(sessionId, (session) => enableDisabledCompactions(session))
   persist(sessionId)
-  return snapshot.length
+  return disabledCount
 }
 
 /** 将当前对话的整理记忆与近期原文衔接填入新对话草稿并切换至新对话（0 费用，原对话完整保留） */
@@ -2982,7 +2999,7 @@ export const disableAllAutoCompact = async (): Promise<number> => {
   return updatedIds.length
 }
 
-/** 一键清空全部会话的历史压缩记忆并关闭自动压缩（完全无损，原始聊天记录 100% 保留并恢复进入上下文） */
+/** 一键停用全部会话的历史压缩记忆并关闭自动压缩（软停用不真删除，原始聊天记录 100% 恢复进入上下文） */
 export const clearAllHistoryCompactions = async (): Promise<number> => {
   setAutoCompactEnabled(false)
   for (const controller of compactionControllers.values()) {
@@ -2993,13 +3010,9 @@ export const clearAllHistoryCompactions = async (): Promise<number> => {
     let changed = false
     const nextCache: Record<string, Session> = {}
     for (const [id, session] of Object.entries(state.sessionCache)) {
-      if (session.autoCompact || session.compactions?.length) {
-        nextCache[id] = {
-          ...session,
-          autoCompact: false,
-          compactions: undefined,
-          ...(session.compactions?.length ? { compactionsUpdatedAt: now } : {}),
-        }
+      const hasActiveSpans = Boolean(session.compactions?.some((span) => !span.disabled))
+      if (session.autoCompact || hasActiveSpans) {
+        nextCache[id] = disableAllCompactions(session, now)
         changed = true
       } else {
         nextCache[id] = session
@@ -3007,16 +3020,10 @@ export const clearAllHistoryCompactions = async (): Promise<number> => {
     }
     return changed ? { sessionCache: nextCache } : state
   })
-  const updatedIds = await db.bulkUpdateSessions((session) =>
-    session.autoCompact || session.compactions?.length
-      ? {
-          ...session,
-          autoCompact: false,
-          compactions: undefined,
-          ...(session.compactions?.length ? { compactionsUpdatedAt: now } : {}),
-        }
-      : null
-  )
+  const updatedIds = await db.bulkUpdateSessions((session) => {
+    const hasActiveSpans = Boolean(session.compactions?.some((span) => !span.disabled))
+    return session.autoCompact || hasActiveSpans ? disableAllCompactions(session, now) : null
+  })
   return updatedIds.length
 }
 
