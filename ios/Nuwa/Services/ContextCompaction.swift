@@ -50,6 +50,40 @@ struct CompactionProgress: Equatable {
     let total: Int
 }
 
+enum CompactionOutcomeStatus: Equatable, Sendable {
+    case success
+    case partial
+    case empty
+    case busy
+    case aborted
+    case failed
+}
+
+struct CompactionOutcome: Equatable, Sendable {
+    let status: CompactionOutcomeStatus
+    let succeeded: Int
+    let failed: Int
+    let total: Int
+    let errorCode: Int?
+    let errorMessage: String?
+
+    init(
+        status: CompactionOutcomeStatus,
+        succeeded: Int = 0,
+        failed: Int = 0,
+        total: Int = 0,
+        errorCode: Int? = nil,
+        errorMessage: String? = nil
+    ) {
+        self.status = status
+        self.succeeded = succeeded
+        self.failed = failed
+        self.total = total
+        self.errorCode = errorCode
+        self.errorMessage = errorMessage
+    }
+}
+
 /// 1:1 Swift port of chat-demo/src/services/chat/compaction.ts:
 /// - Non-destructive chunked context compaction (auto pre-send + manual batch追赶)
 /// - Branch-aware active compaction span resolution
@@ -76,6 +110,14 @@ enum ContextCompaction {
     static let displayContextWindowTokens = 1_000_000
     /// Concurrent chunk summarization workers.
     static let batchCompactConcurrency = 3
+    /// Cap prior summaries included in compaction prompt so 80+ existing blocks never overflow context.
+    static let maxPreviousSummariesInPrompt = 3
+    /// Safe handoff prompt size limit (chars) for copy / new-chat draft prefill.
+    static let maxHandoffChars = 36_000
+    static let handoffTailRoundsWithMemory = 4
+    static let handoffTailRoundsNoMemory = 6
+    /// Reject stale pre-restore server usage when vastly below current projected token estimate.
+    static let staleUsageRatioThreshold = 0.3
 
     private static let creativeSceneRegex: NSRegularExpression? = try? NSRegularExpression(
         pattern: #"角色扮演|扮演|人设|世界观|小说|剧情|伏笔|口癖|第一章|第一卷|章节|主控|设定|修仙|穿越|重生|「[^」]{2,}」|『[^』]{2,}』|(?:他|她)[^。\n]{0,12}(?:说道|低声|轻笑|皱眉|冷声|问道)"#,
@@ -276,9 +318,60 @@ enum ContextCompaction {
 
     // MARK: - Context Stats & Target Selection
 
+    private struct UncoveredRange {
+        let start: Int
+        let end: Int
+    }
+
+    /// Scans all contiguous uncovered round intervals strictly before `limitExclusive`.
+    /// Prevents gap-skipping deadlock when earlier chunks failed or were restored while later chunks succeeded.
+    private static func collectUncoveredRanges(
+        totalRounds: Int,
+        active: [ResolvedCompaction],
+        limitExclusive: Int
+    ) -> [UncoveredRange] {
+        let limit = max(0, min(totalRounds, limitExclusive))
+        guard limit > 0 else { return [] }
+        var ranges: [UncoveredRange] = []
+        var cursor = 0
+        for item in active {
+            if item.startRoundIndex >= limit {
+                break
+            }
+            if item.startRoundIndex > cursor {
+                ranges.append(UncoveredRange(start: cursor, end: min(item.startRoundIndex - 1, limit - 1)))
+            }
+            cursor = max(cursor, item.endRoundIndex + 1)
+            if cursor >= limit {
+                break
+            }
+        }
+        if cursor < limit {
+            ranges.append(UncoveredRange(start: cursor, end: limit - 1))
+        }
+        return ranges
+    }
+
+    private static func manualTailKeep(for uncompactedCount: Int) -> Int {
+        uncompactedCount >= protectedTailRounds + manualMinCompactableRounds
+            ? protectedTailRounds
+            : manualMinTailRounds
+    }
+
+    private static func recentPreviousSummaries(
+        active: [ResolvedCompaction],
+        beforeRoundIndex: Int
+    ) -> [CompactionSpan] {
+        let preceding = active
+            .filter { $0.endRoundIndex < beforeRoundIndex }
+            .map(\.span)
+        return Array(preceding.suffix(maxPreviousSummariesInPrompt))
+    }
+
     static func inspectContextStats(
         visibleMessages: [ChatMessage],
-        compactions: [CompactionSpan]?
+        compactions: [CompactionSpan]?,
+        compactionsUpdatedAt: Date? = nil
     ) -> ContextStats {
         let rounds = AIClient.contextRounds(visibleMessages)
         let active = resolveActiveCompactions(rounds: rounds, compactions: compactions)
@@ -311,24 +404,48 @@ enum ContextCompaction {
             uncompactedTokens += estimateRoundTokens(rounds[i])
         }
 
+        let estimatedProjectedTokens = summaryTokens + uncompactedTokens
+
+        var compactionCutoffTs = latestCompactionTs
+        if let updatedTs = compactionsUpdatedAt?.timeIntervalSinceReferenceDate {
+            if let existingTs = compactionCutoffTs {
+                if updatedTs > existingTs {
+                    compactionCutoffTs = updatedTs
+                }
+            } else {
+                compactionCutoffTs = updatedTs
+            }
+        }
+
         var latestUsageInput: Int?
         for i in stride(from: rounds.count - 1, through: 0, by: -1) {
             let reply = rounds[i].reply
             if let tokens = reply.usage?.inputTokens, tokens > 0 {
-                if let cutoff = latestCompactionTs {
-                    if reply.createdAt.timeIntervalSinceReferenceDate > cutoff {
-                        latestUsageInput = tokens
-                    }
+                let newerThanMutation: Bool
+                if let cutoff = compactionCutoffTs {
+                    newerThanMutation = reply.createdAt.timeIntervalSinceReferenceDate > cutoff
                 } else {
+                    newerThanMutation = true
+                }
+                let consistentWithProjection = estimatedProjectedTokens == 0
+                    || Double(tokens) >= Double(estimatedProjectedTokens) * staleUsageRatioThreshold
+                if newerThanMutation && consistentWithProjection {
                     latestUsageInput = tokens
                 }
                 break
             }
         }
 
-        let estimatedProjectedTokens = summaryTokens + uncompactedTokens
         let effectiveTokens = latestUsageInput ?? estimatedProjectedTokens
         let pressure = min(1.0, Double(effectiveTokens) / Double(displayContextWindowTokens))
+
+        let tailKeep = manualTailKeep(for: uncompactedCount)
+        let protectedStart = max(0, rounds.count - tailKeep)
+        let canManualCompact = collectUncoveredRanges(
+            totalRounds: rounds.count,
+            active: active,
+            limitExclusive: protectedStart
+        ).contains { ($0.end - $0.start + 1) >= manualMinCompactableRounds }
 
         return ContextStats(
             totalRounds: rounds.count,
@@ -338,44 +455,56 @@ enum ContextCompaction {
             effectiveTokens: effectiveTokens,
             estimatedProjectedTokens: estimatedProjectedTokens,
             pressure: pressure,
-            canManualCompact: uncompactedCount >= manualMinCompactableRounds + manualMinTailRounds
+            canManualCompact: canManualCompact
         )
     }
 
     static func selectCompactionTarget(
         visibleMessages: [ChatMessage],
         compactions: [CompactionSpan]?,
-        source: CompactionSource
+        source: CompactionSource,
+        compactionsUpdatedAt: Date? = nil
     ) -> CompactionTarget? {
         let rounds = AIClient.contextRounds(visibleMessages)
         let active = resolveActiveCompactions(rounds: rounds, compactions: compactions)
-        let startOffset = active.last.map { $0.endRoundIndex + 1 } ?? 0
-        guard startOffset < rounds.count else { return nil }
-        let uncompacted = Array(rounds[startOffset...])
+        let stats = inspectContextStats(
+            visibleMessages: visibleMessages,
+            compactions: compactions,
+            compactionsUpdatedAt: compactionsUpdatedAt
+        )
 
         if source == .auto {
-            let stats = inspectContextStats(visibleMessages: visibleMessages, compactions: compactions)
-            let hitRoundThreshold = uncompacted.count >= autoCompactUncompactedRounds
+            let hitRoundThreshold = stats.uncompactedCount >= autoCompactUncompactedRounds
             let hitTokenThreshold = stats.effectiveTokens >= autoCompactTokenThreshold
             guard hitRoundThreshold || hitTokenThreshold else { return nil }
-            let compactCount = uncompacted.count - protectedTailRounds
-            guard compactCount >= autoMinCompactableRounds else { return nil }
+            let protectedStart = max(0, rounds.count - protectedTailRounds)
+            let ranges = collectUncoveredRanges(
+                totalRounds: rounds.count,
+                active: active,
+                limitExclusive: protectedStart
+            ).filter { ($0.end - $0.start + 1) >= manualMinCompactableRounds }
+            let compactableCount = ranges.reduce(0) { $0 + ($1.end - $1.start + 1) }
+            guard let first = ranges.first, compactableCount >= autoMinCompactableRounds else { return nil }
             return buildTarget(
-                rawSlice: Array(uncompacted.prefix(compactCount)),
-                startOffset: startOffset,
-                previousSummaries: active.map(\.span)
+                rawSlice: Array(rounds[first.start...first.end]),
+                startOffset: first.start,
+                previousSummaries: recentPreviousSummaries(active: active, beforeRoundIndex: first.start)
             )
         }
 
-        let tailKeep = uncompacted.count >= protectedTailRounds + manualMinCompactableRounds
-            ? protectedTailRounds
-            : manualMinTailRounds
-        let compactCount = uncompacted.count - tailKeep
-        guard compactCount >= manualMinCompactableRounds else { return nil }
+        let tailKeep = manualTailKeep(for: stats.uncompactedCount)
+        let protectedStart = max(0, rounds.count - tailKeep)
+        guard let first = collectUncoveredRanges(
+            totalRounds: rounds.count,
+            active: active,
+            limitExclusive: protectedStart
+        ).first(where: { ($0.end - $0.start + 1) >= manualMinCompactableRounds }) else {
+            return nil
+        }
         return buildTarget(
-            rawSlice: Array(uncompacted.prefix(compactCount)),
-            startOffset: startOffset,
-            previousSummaries: active.map(\.span)
+            rawSlice: Array(rounds[first.start...first.end]),
+            startOffset: first.start,
+            previousSummaries: recentPreviousSummaries(active: active, beforeRoundIndex: first.start)
         )
     }
 
@@ -385,34 +514,159 @@ enum ContextCompaction {
     ) -> [CompactionTarget] {
         let rounds = AIClient.contextRounds(visibleMessages)
         let active = resolveActiveCompactions(rounds: rounds, compactions: compactions)
-        let startOffset = active.last.map { $0.endRoundIndex + 1 } ?? 0
-        guard startOffset < rounds.count else { return [] }
-        let uncompacted = Array(rounds[startOffset...])
+        let coveredCount = active.reduce(0) { $0 + ($1.endRoundIndex - $1.startRoundIndex + 1) }
+        let uncompactedCount = max(0, rounds.count - coveredCount)
+        let tailKeep = manualTailKeep(for: uncompactedCount)
+        let protectedStart = max(0, rounds.count - tailKeep)
+        let ranges = collectUncoveredRanges(
+            totalRounds: rounds.count,
+            active: active,
+            limitExclusive: protectedStart
+        )
+        guard !ranges.isEmpty else { return [] }
 
-        let tailKeep = uncompacted.count >= protectedTailRounds + manualMinCompactableRounds
-            ? protectedTailRounds
-            : manualMinTailRounds
-        let compactableTotal = uncompacted.count - tailKeep
-        guard compactableTotal >= manualMinCompactableRounds else { return [] }
-
-        let allCompactable = Array(uncompacted.prefix(compactableTotal))
-        let previousSummaries = active.map(\.span)
         var targets: [CompactionTarget] = []
-        var cursor = 0
-        while cursor < allCompactable.count {
-            let remaining = Array(allCompactable[cursor...])
-            if remaining.count < manualMinCompactableRounds { break }
-            let target = buildTarget(
-                rawSlice: remaining,
-                startOffset: startOffset + cursor,
-                previousSummaries: cursor == 0 ? previousSummaries : [],
-                maxRounds: batchMaxRoundsPerSpan,
-                maxTokens: batchMaxTokensPerSpan
-            )
-            targets.append(target)
-            cursor += target.rounds.count
+        for range in ranges {
+            let rangeSlice = Array(rounds[range.start...range.end])
+            if rangeSlice.count < manualMinCompactableRounds { continue }
+            let priorSummaries = recentPreviousSummaries(active: active, beforeRoundIndex: range.start)
+            var cursor = 0
+            while cursor < rangeSlice.count {
+                let remaining = Array(rangeSlice[cursor...])
+                if remaining.count < manualMinCompactableRounds { break }
+                var target = buildTarget(
+                    rawSlice: remaining,
+                    startOffset: range.start + cursor,
+                    previousSummaries: cursor == 0 ? priorSummaries : [],
+                    maxRounds: batchMaxRoundsPerSpan,
+                    maxTokens: batchMaxTokensPerSpan
+                )
+                let leftover = remaining.count - target.rounds.count
+                if leftover == 1 && target.rounds.count > manualMinCompactableRounds {
+                    target = buildTarget(
+                        rawSlice: Array(remaining.prefix(target.rounds.count - 1)),
+                        startOffset: range.start + cursor,
+                        previousSummaries: cursor == 0 ? priorSummaries : [],
+                        maxRounds: target.rounds.count - 1,
+                        maxTokens: batchMaxTokensPerSpan
+                    )
+                }
+                targets.append(target)
+                cursor += target.rounds.count
+            }
         }
         return targets
+    }
+
+    static func splitCompactionTarget(_ target: CompactionTarget) -> (CompactionTarget, CompactionTarget)? {
+        guard target.rounds.count >= manualMinCompactableRounds * 2 else { return nil }
+        let mid = target.rounds.count / 2
+        let startOffset = target.startRoundNumber - 1
+        let left = buildTarget(
+            rawSlice: Array(target.rounds[..<mid]),
+            startOffset: startOffset,
+            previousSummaries: target.previousSummaries,
+            maxRounds: mid,
+            maxTokens: Int.max
+        )
+        let right = buildTarget(
+            rawSlice: Array(target.rounds[mid...]),
+            startOffset: startOffset + mid,
+            previousSummaries: [],
+            maxRounds: target.rounds.count - mid,
+            maxTokens: Int.max
+        )
+        return (left, right)
+    }
+
+    private static func truncateForHandoff(_ text: String, maxChars: Int) -> String {
+        let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.count <= maxChars { return cleaned }
+        let headLen = Int(Double(maxChars) * 0.45)
+        let tailLen = max(100, maxChars - headLen - 16)
+        return "\(String(cleaned.prefix(headLen)))\n…（中间省略）…\n\(String(cleaned.suffix(tailLen)))"
+    }
+
+    static func buildSessionHandoffText(
+        visibleMessages: [ChatMessage],
+        compactions: [CompactionSpan]?
+    ) -> String {
+        let rounds = AIClient.contextRounds(visibleMessages)
+        let active = resolveActiveCompactions(rounds: rounds, compactions: compactions)
+        guard !rounds.isEmpty || !active.isEmpty else { return "" }
+
+        let scene = detectConversationScene(Array(rounds.suffix(6)))
+        let intro = scene == .creative
+            ? "以下是我从上一个对话整理带过来的核心记忆与近期剧情衔接，请先阅读并严格继承其中的人设、世界观、关系状态与约定，不要编造未发生的内容；确认接收后请简短回应，我们从这里继续："
+            : "以下是我从上一个对话整理带过来的阶段记忆与近期上下文，请先阅读并继承其中的背景、已定结论、约束条件与偏好；确认接收后请简短回应，我们从这里继续："
+
+        var sections: [String] = [intro]
+        var remainingBudget = maxHandoffChars - intro.count
+
+        var coveredSet = Set<Int>()
+        for item in active {
+            for i in item.startRoundIndex...item.endRoundIndex {
+                coveredSet.insert(i)
+            }
+        }
+        let uncompactedIndices = rounds.indices.filter { !coveredSet.contains($0) }
+        let tailLimit = active.isEmpty ? handoffTailRoundsNoMemory : handoffTailRoundsWithMemory
+        let tailIndices = uncompactedIndices.isEmpty
+            ? Array(rounds.indices.suffix(tailLimit))
+            : Array(uncompactedIndices.suffix(tailLimit))
+        let maxMsgChars = active.isEmpty ? 1_500 : 1_200
+
+        var tailSection = ""
+        if !tailIndices.isEmpty {
+            let tailBody = tailIndices.map { idx in
+                let round = rounds[idx]
+                let rawUser = round.question.content.trimmingCharacters(in: .whitespacesAndNewlines)
+                let userText = truncateForHandoff(rawUser.isEmpty ? "（附件消息）" : rawUser, maxChars: maxMsgChars)
+                let replyText = truncateForHandoff(round.reply.fullTextContent, maxChars: maxMsgChars)
+                return "--- 第 \(idx + 1) 轮 ---\n【用户】\(userText)\n【助手】\(replyText)"
+            }.joined(separator: "\n\n")
+            tailSection = "## 近期原文衔接\n\(tailBody)"
+            remainingBudget = max(4_000, remainingBudget - tailSection.count - 64)
+        }
+
+        if !active.isEmpty {
+            let formattedSpans = active.map { item in
+                "### \(item.span.title)\n\(item.span.summary.trimmingCharacters(in: .whitespacesAndNewlines))"
+            }
+            let totalChars = formattedSpans.reduce(0) { $0 + $1.count + 2 }
+            let memoryBody: String
+            if totalChars <= remainingBudget {
+                memoryBody = formattedSpans.joined(separator: "\n\n")
+            } else {
+                var pickedTail: [String] = []
+                let firstBlock = formattedSpans[0]
+                var used = firstBlock.count + 64
+                if formattedSpans.count > 1 {
+                    for i in stride(from: formattedSpans.count - 1, through: 1, by: -1) {
+                        let block = formattedSpans[i]
+                        if used + block.count + 2 > remainingBudget && !pickedTail.isEmpty {
+                            break
+                        }
+                        pickedTail.insert(block, at: 0)
+                        used += block.count + 2
+                    }
+                }
+                let omittedCount = max(0, formattedSpans.count - 1 - pickedTail.count)
+                var parts = [firstBlock]
+                if omittedCount > 0 {
+                    parts.append("（中间已省略 \(omittedCount) 段较早阶段记忆，如需完整细节可随时回原对话查阅）")
+                }
+                parts.append(contentsOf: pickedTail)
+                memoryBody = parts.joined(separator: "\n\n")
+            }
+            sections.append("## 已整理阶段记忆（共 \(active.count) 段）\n\(memoryBody)")
+        }
+
+        if !tailSection.isEmpty {
+            sections.append(tailSection)
+        }
+
+        return sections.joined(separator: "\n\n")
     }
 
     private static func capCompactionSlice(

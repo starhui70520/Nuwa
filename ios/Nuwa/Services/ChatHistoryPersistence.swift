@@ -63,7 +63,7 @@ final class ChatHistoryPersistence {
             }
             try db.statement("""
                 INSERT INTO session_catalog (id, metadata)
-                SELECT id, json_set(json_remove(CAST(payload AS TEXT), '$.messages', '$.compactions', '$.autoCompact'), '$.messages', json('[]'))
+                SELECT id, json_set(json_remove(CAST(payload AS TEXT), '$.messages', '$.compactions', '$.compactionsUpdatedAt', '$.autoCompact'), '$.messages', json('[]'))
                 FROM sessions WHERE rowid = ?
                 """) { statement in
                 for row in missing {
@@ -122,12 +122,23 @@ final class ChatHistoryPersistence {
         var changedCount = 0
         try db.transaction {
             if clearSpans {
-                try db.run("""
+                let isoNow = ISO8601DateFormatter().string(from: Date())
+                try db.statement("""
                     UPDATE sessions
-                    SET payload = CAST(json_remove(CAST(payload AS TEXT), '$.compactions', '$.autoCompact') AS BLOB)
+                    SET payload = CAST(
+                        CASE
+                            WHEN json_type(CAST(payload AS TEXT), '$.compactions') IS NOT NULL
+                            THEN json_set(json_remove(CAST(payload AS TEXT), '$.compactions', '$.autoCompact'), '$.compactionsUpdatedAt', ?)
+                            ELSE json_remove(CAST(payload AS TEXT), '$.compactions', '$.autoCompact')
+                        END
+                        AS BLOB
+                    )
                     WHERE json_type(CAST(payload AS TEXT), '$.compactions') IS NOT NULL
                        OR json_type(CAST(payload AS TEXT), '$.autoCompact') IS NOT NULL
-                    """)
+                    """) { statement in
+                    try db.check(sqlite3_bind_text(statement, 1, isoNow, -1, Self.transient))
+                    try db.check(sqlite3_step(statement), expecting: SQLITE_DONE)
+                }
             } else {
                 try db.run("""
                     UPDATE sessions

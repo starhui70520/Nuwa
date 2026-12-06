@@ -564,3 +564,48 @@
   gap: 8px;
   width: 100%;
 }
+
+.quickActions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.btnDanger {
+  background: var(--dsw-alias-state-error-primary);
+  color: #fff;
+}
+
+.btnDanger:hover:not(:disabled) {
+  filter: brightness(0.92);
+  color: #fff;
+}
+
+.undoBanner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--dsw-alias-brand-primary) 8%, transparent);
+  border: 1px solid color-mix(in srgb, var(--dsw-alias-brand-primary) 24%, transparent);
+}
+
+.undoBannerText {
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--dsw-alias-label-primary);
+  flex: 1 1 160px;
+  min-width: 0;
+}
+
+.confirmBody {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.65;
+  color: var(--dsw-alias-label-secondary);
+}

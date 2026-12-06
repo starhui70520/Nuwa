@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 enum ContextPressureLevel {
     case green
@@ -94,6 +95,7 @@ struct ContextMemorySheetView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.nuwaFontScale) private var fontScale
+    @State private var showRestoreAllConfirm = false
 
     private var loc: AppLocale { settings.locale }
 
@@ -112,7 +114,12 @@ struct ContextMemorySheetView: View {
     var body: some View {
         let session = chatStore.sessions.first(where: { $0.id == sessionId })
         let visible = session?.hasLoadedMessages == true ? (session?.visibleMessages() ?? []) : []
-        let stats = ContextCompaction.inspectContextStats(visibleMessages: visible, compactions: session?.compactions)
+        let stats = ContextCompaction.inspectContextStats(
+            visibleMessages: visible,
+            compactions: session?.compactions,
+            compactionsUpdatedAt: session?.compactionsUpdatedAt
+        )
+        let restorableSpans = chatStore.restorableCompactions[sessionId]
         let autoCompactEnabled = settings.autoCompactEnabled && session?.autoCompact == true
         let compactProgress = chatStore.compactingProgress[sessionId]
         let compacting = compactProgress != nil
@@ -213,7 +220,70 @@ struct ContextMemorySheetView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background(cardBg, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
 
-                        // Section Header + One-Click Restore All
+                        // Handoff to New Chat card (0 cost, works offline & >1M tokens)
+                        VStack(alignment: .leading, spacing: 10) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(L10n.t("handoffLabel", locale: loc))
+                                    .font(NuwaFont.controlMedium(fontScale))
+                                    .foregroundStyle(Color.nuwaLabelPrimary)
+                                Text(
+                                    stats.activeCompactions.isEmpty
+                                        ? L10n.t("handoffDescNoMemory", locale: loc)
+                                        : L10n.t("handoffDescWithMemory", locale: loc)
+                                            .replacingOccurrences(of: "{count}", with: String(stats.activeCompactions.count))
+                                )
+                                .font(NuwaFont.caption(fontScale))
+                                .foregroundStyle(Color.nuwaLabelTertiary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            }
+                            HStack(spacing: 8) {
+                                let handoffDisabled = chatStore.isGenerating || chatStore.importingHistory || stats.totalRounds == 0
+                                Button {
+                                    let text = ContextCompaction.buildSessionHandoffText(
+                                        visibleMessages: visible,
+                                        compactions: session?.compactions
+                                    )
+                                    guard !text.isEmpty else { return }
+                                    UIPasteboard.general.string = text
+                                    chatStore.showToast(L10n.t("handoffCopiedToast", locale: loc))
+                                } label: {
+                                    Text(L10n.t("handoffCopyBtn", locale: loc))
+                                        .font(NuwaFont.captionMedium(fontScale))
+                                        .foregroundStyle(Color.nuwaLabelPrimary)
+                                        .padding(.horizontal, 14)
+                                        .padding(.vertical, 7)
+                                        .nuwaPillSurface()
+                                }
+                                .buttonStyle(NuwaTactileButtonStyle())
+                                .disabled(handoffDisabled)
+
+                                Button {
+                                    if chatStore.startHandoffSession(sessionId) {
+                                        dismiss()
+                                        chatStore.showToast(L10n.t("handoffNewChatToast", locale: loc))
+                                    }
+                                } label: {
+                                    Text(L10n.t("handoffNewChatBtn", locale: loc))
+                                        .font(NuwaFont.captionMedium(fontScale))
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 14)
+                                        .padding(.vertical, 7)
+                                        .background(
+                                            handoffDisabled ? Color.nuwaBrand.opacity(0.38) : Color.nuwaBrand,
+                                            in: Capsule()
+                                        )
+                                }
+                                .buttonStyle(NuwaTactileButtonStyle())
+                                .disabled(handoffDisabled)
+
+                                Spacer(minLength: 0)
+                            }
+                        }
+                        .padding(16)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(cardBg, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+
+                        // Section Header + One-Click Restore All (with confirmation)
                         HStack {
                             Text(
                                 L10n.t("contextStatusMemoryListTitle", locale: loc)
@@ -223,9 +293,8 @@ struct ContextMemorySheetView: View {
                             .foregroundStyle(Color.nuwaLabelTertiary)
                             Spacer()
                             if !stats.activeCompactions.isEmpty {
-                                Button(loc == .zhCN ? "全部还原原文" : "Restore All") {
-                                    chatStore.clearSessionCompactions(sessionId)
-                                    chatStore.showToast(loc == .zhCN ? "已还原当前对话全部原文" : "All compacted memories restored")
+                                Button(L10n.t("compactMemoryRestoreAll", locale: loc)) {
+                                    showRestoreAllConfirm = true
                                 }
                                 .font(NuwaFont.caption(fontScale))
                                 .foregroundStyle(Color.red)
@@ -236,6 +305,49 @@ struct ContextMemorySheetView: View {
                         .padding(.top, 2)
 
                         if stats.activeCompactions.isEmpty {
+                            if let restorableSpans, !restorableSpans.isEmpty {
+                                VStack(alignment: .leading, spacing: 10) {
+                                    Text(
+                                        L10n.t("compactMemoryUndoRestoreHint", locale: loc)
+                                            .replacingOccurrences(of: "{count}", with: String(restorableSpans.count))
+                                    )
+                                    .font(NuwaFont.caption(fontScale))
+                                    .foregroundStyle(Color.nuwaLabelPrimary)
+
+                                    Button {
+                                        let restored = chatStore.undoClearSessionCompactions(sessionId)
+                                        if restored > 0 {
+                                            chatStore.showToast(
+                                                L10n.t("compactMemoryUndoRestoreToast", locale: loc)
+                                                    .replacingOccurrences(of: "{count}", with: String(restored))
+                                            )
+                                        }
+                                    } label: {
+                                        Text(
+                                            L10n.t("compactMemoryUndoRestoreBtn", locale: loc)
+                                                .replacingOccurrences(of: "{count}", with: String(restorableSpans.count))
+                                        )
+                                        .font(NuwaFont.captionMedium(fontScale))
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 14)
+                                        .padding(.vertical, 7)
+                                        .background(Color.nuwaBrand, in: Capsule())
+                                    }
+                                    .buttonStyle(NuwaTactileButtonStyle())
+                                    .disabled(chatStore.isGenerating || chatStore.importingHistory || compacting)
+                                }
+                                .padding(14)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(
+                                    Color.nuwaBrand.opacity(colorScheme == .dark ? 0.16 : 0.08),
+                                    in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                        .strokeBorder(Color.nuwaBrand.opacity(0.28), lineWidth: 0.75)
+                                )
+                            }
+
                             Text(
                                 L10n.t(
                                     autoCompactEnabled ? "contextStatusMemoryEmpty" : "contextStatusMemoryEmptyManual",
@@ -310,8 +422,38 @@ struct ContextMemorySheetView: View {
                             let disabled = chatStore.isGenerating || chatStore.importingHistory || !stats.canManualCompact
                             Button {
                                 Task {
-                                    let ok = await chatStore.compactSession(sessionId, source: .manual, settings: settings)
-                                    chatStore.showToast(L10n.t(ok ? "compactMemorySuccess" : "compactMemoryEmpty", locale: loc))
+                                    let outcome = await chatStore.compactSession(sessionId, source: .manual, settings: settings)
+                                    switch outcome.status {
+                                    case .busy:
+                                        break
+                                    case .success:
+                                        chatStore.showToast(L10n.t("compactMemorySuccess", locale: loc))
+                                    case .empty:
+                                        chatStore.showToast(L10n.t("compactMemoryEmpty", locale: loc))
+                                    case .aborted:
+                                        if outcome.succeeded > 0 {
+                                            chatStore.showToast(
+                                                L10n.t("compactMemoryStoppedPartial", locale: loc)
+                                                    .replacingOccurrences(of: "{succeeded}", with: String(outcome.succeeded))
+                                            )
+                                        } else {
+                                            chatStore.showToast(L10n.t("compactMemoryAborted", locale: loc))
+                                        }
+                                    case .partial:
+                                        let reason = outcome.errorMessage ?? L10n.t("compactMemoryFailed", locale: loc)
+                                        chatStore.showToast(
+                                            L10n.t("compactMemoryPartial", locale: loc)
+                                                .replacingOccurrences(of: "{succeeded}", with: String(outcome.succeeded))
+                                                .replacingOccurrences(of: "{total}", with: String(outcome.total))
+                                                .replacingOccurrences(of: "{reason}", with: reason)
+                                        )
+                                    case .failed:
+                                        let reason = outcome.errorMessage ?? L10n.t("compactMemoryFailed", locale: loc)
+                                        chatStore.showToast(
+                                            L10n.t("compactMemoryFailedDetail", locale: loc)
+                                                .replacingOccurrences(of: "{reason}", with: reason)
+                                        )
+                                    }
                                 }
                             } label: {
                                 Text(L10n.t("compactMemoryNowButton", locale: loc))
@@ -336,6 +478,24 @@ struct ContextMemorySheetView: View {
         }
         .environment(\.nuwaFontScale, fontScale)
         .nuwaPresentationDragIndicatorVisible()
+        .alert(
+            L10n.t("compactMemoryRestoreAllConfirmTitle", locale: loc),
+            isPresented: $showRestoreAllConfirm
+        ) {
+            Button(L10n.t("compactMemoryCancel", locale: loc), role: .cancel) {}
+            Button(L10n.t("compactMemoryRestoreAllConfirmBtn", locale: loc), role: .destructive) {
+                let cleared = chatStore.clearSessionCompactions(sessionId)
+                if cleared > 0 {
+                    chatStore.showToast(L10n.t("compactMemoryRestoreAllToastUndoHint", locale: loc))
+                }
+            }
+        } message: {
+            Text(
+                L10n.t("compactMemoryRestoreAllConfirmDesc", locale: loc)
+                    .replacingOccurrences(of: "{spans}", with: String(stats.activeCompactions.count))
+                    .replacingOccurrences(of: "{rounds}", with: String(stats.compactedRounds))
+            )
+        }
     }
 
     private func footerHint(progress: CompactionProgress?, canManualCompact: Bool) -> String {

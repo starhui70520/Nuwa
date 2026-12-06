@@ -851,6 +851,9 @@ export const mergeStaging = async (): Promise<{
           ...(existing.pinnedAt && !incoming.pinnedAt ? { pinnedAt: existing.pinnedAt } : {}),
           ...(existing.autoCompact !== undefined ? { autoCompact: existing.autoCompact } : {}),
           ...(existing.compactions?.length ? { compactions: existing.compactions } : {}),
+          ...(existing.compactionsUpdatedAt
+            ? { compactionsUpdatedAt: existing.compactionsUpdatedAt }
+            : {}),
         }
         await target.put(merged)
         await summaryStore.put(storedSummary(merged))

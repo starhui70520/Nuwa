@@ -1,6 +1,7 @@
 import { create } from 'zustand'
 import { isLowPerfDevice, onLowMemory } from '../../app/devicePerf.js'
 import { showToast } from '../../components/base/toastState.js'
+import { translate } from '../../i18n/index.js'
 import { clearMdAstCache } from '../markdown/parse.js'
 import { createId } from '../../utils/id.js'
 import { refreshBalanceAfterReply } from '../api/balance.js'
@@ -71,6 +72,7 @@ import {
   clearSentDraft,
   getDraft,
   prepareDraftMessage,
+  setDraftText,
 } from './drafts.js'
 import { createLatestReminder } from './latestReminder.js'
 import {
@@ -83,6 +85,7 @@ import {
   type RequestHistoryItem,
 } from './reply.js'
 import {
+  buildSessionHandoffText,
   estimateTextTokens,
   generateCompactionSpan,
   inspectContextStats,
@@ -91,8 +94,11 @@ import {
   removeCompactionSpan,
   selectBatchCompactionTargets,
   selectCompactionTarget,
+  splitCompactionTarget,
   toCompactionMessagePair,
   upsertCompactionSpan,
+  type CompactionOutcome,
+  type CompactionTarget,
 } from './compaction.js'
 import {
   toSessionSummary,
@@ -376,6 +382,8 @@ type ChatState = {
   streaming: Record<string, AbortController>
   /** 正在后台整理记忆的会话进度 */
   compacting: Record<string, { done: number; total: number }>
+  /** 「全部还原原文」前的内存快照，供用户误点后一键撤销恢复 */
+  restorableCompactions: Record<string, CompactionSpan[]>
 }
 
 export const useChatStore = create<ChatState>(() => ({
@@ -390,6 +398,7 @@ export const useChatStore = create<ChatState>(() => ({
   activeId: null,
   streaming: {},
   compacting: {},
+  restorableCompactions: {},
 }))
 
 export const setImportProgress = (importProgress: ImportProgress | null) => {
@@ -850,6 +859,7 @@ export const replaceHistory = async (write: () => Promise<void>): Promise<number
       sessionCache: {},
       sessionLoadErrors: {},
       sessionSaveErrors: {},
+      restorableCompactions: {},
       activeId: null,
     })
     return summaries.length
@@ -1110,6 +1120,9 @@ const removeSessionData = async (id: string): Promise<boolean> => {
       ),
       sessionSaveErrors: Object.fromEntries(
         Object.entries(state.sessionSaveErrors).filter(([key]) => key !== id)
+      ),
+      restorableCompactions: Object.fromEntries(
+        Object.entries(state.restorableCompactions).filter(([key]) => key !== id)
       ),
       activeId: state.activeId === id ? null : state.activeId,
     }))
@@ -2105,12 +2118,35 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
           firstPrepared &&
           !prepared.prefix &&
           autoCompactEnabled &&
-          selectCompactionTarget(prepared.history, initialCompactions, 'auto') !== null
+          selectCompactionTarget(
+            prepared.history,
+            initialCompactions,
+            'auto',
+            currentSession?.compactionsUpdatedAt
+          ) !== null
         ) {
-          await compactSession(sessionId, 'auto', controller.signal, prepared.history)
+          const outcome = await compactSession(sessionId, 'auto', controller.signal, prepared.history)
           assertNotAborted(controller.signal)
+          if (outcome.status === 'failed') {
+            showToast({
+              key: 'compactMemoryFailedDetail',
+              params: { reason: outcome.errorMessage || translate('compactMemoryFailed') },
+              type: 'error',
+            })
+          } else if (outcome.status === 'partial') {
+            showToast({
+              key: 'compactMemoryPartial',
+              params: {
+                succeeded: outcome.succeeded,
+                total: outcome.total,
+                reason: outcome.errorMessage || translate('compactMemoryFailed'),
+              },
+              type: 'error',
+            })
+          }
         }
-        const sessionCompactions = get().sessionCache[sessionId]?.compactions
+        const latestSession = get().sessionCache[sessionId]
+        const sessionCompactions = latestSession?.compactions
         // V1 纯本地 0 延迟记忆回溯：仅对当前请求在 Zone 4 临时注入，不修改本地原消息，不破坏 Prefix Cache
         const recalled = prepared.prefix
           ? null
@@ -2209,7 +2245,11 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
           !dropExtendedFor1M &&
           !initial.search &&
           !hasUrlInQuestion &&
-          inspectContextStats(prepared.history, sessionCompactions).effectiveTokens +
+          inspectContextStats(
+            prepared.history,
+            sessionCompactions,
+            latestSession?.compactionsUpdatedAt
+          ).effectiveTokens +
             estimateTextTokens(requestQuestion.content) >=
             PROACTIVE_1M_CONTEXT_TOKENS
         if (exceeds32kProactively) {
@@ -2478,6 +2518,103 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
 
 const compactionControllers = new Map<string, AbortController>()
 const BATCH_COMPACT_CONCURRENCY = 3
+const COMPACTION_TRANSIENT_MAX_RETRIES = 2
+const COMPACTION_RETRY_DELAYS_MS = [1500, 3500] as const
+const COMPACTION_429_COOLDOWN_MS = [2500, 5000] as const
+
+const sleepWithSignal = (ms: number, signal: AbortSignal): Promise<void> => {
+  if (ms <= 0 || signal.aborted) {
+    return Promise.resolve()
+  }
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    const onAbort = () => {
+      clearTimeout(timer)
+      resolve()
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+const isCompactionCircuitBreakerError = (error: unknown): number | null => {
+  if (error instanceof ApiError && (error.status === 401 || error.status === 402)) {
+    return error.status
+  }
+  return null
+}
+
+const isCompactionChunkTooLargeError = (error: unknown): number | null => {
+  if (error instanceof ApiError && (error.status === 400 || error.status === 413)) {
+    return error.status
+  }
+  return null
+}
+
+const isCompactionTransientError = (error: unknown): { retryable: boolean; isRateLimit: boolean } => {
+  if (!(error instanceof ApiError)) {
+    return { retryable: false, isRateLimit: false }
+  }
+  if (error.status === 429) {
+    return { retryable: true, isRateLimit: true }
+  }
+  if (error.status !== undefined && error.status >= 500 && error.status < 600) {
+    return { retryable: true, isRateLimit: false }
+  }
+  if (error.kind === 'network' || error.kind === 'interrupted' || error.kind === 'stream') {
+    return { retryable: true, isRateLimit: false }
+  }
+  return { retryable: false, isRateLimit: false }
+}
+
+const describeCompactionError = (error: unknown): { status?: number; message: string } => {
+  if (error instanceof ApiError) {
+    if (error.status === 401 || error.status === 402) {
+      return {
+        status: error.status,
+        message: translate('compactErrorQuota', { status: error.status }),
+      }
+    }
+    if (error.status === 429) {
+      return { status: 429, message: translate('compactErrorRateLimit') }
+    }
+    if (error.status === 400 || error.status === 413) {
+      return {
+        status: error.status,
+        message: translate('compactErrorTooLarge', { status: error.status }),
+      }
+    }
+    if (error.status !== undefined && error.status >= 500) {
+      return {
+        status: error.status,
+        message: translate('compactErrorServerBusy', { status: error.status }),
+      }
+    }
+    if (error.kind === 'network') {
+      return { message: translate('compactErrorNetwork') }
+    }
+    if (error.kind === 'interrupted') {
+      return { message: translate('compactErrorInterrupted') }
+    }
+    return { status: error.status, message: error.message || translate('compactMemoryFailed') }
+  }
+  return {
+    message: error instanceof Error && error.message ? error.message : translate('compactMemoryFailed'),
+  }
+}
+
+const dropRestorableCompactions = (sessionId: string) => {
+  if (!Object.hasOwn(get().restorableCompactions, sessionId)) {
+    return
+  }
+  set((state) => ({
+    restorableCompactions: Object.fromEntries(
+      Object.entries(state.restorableCompactions).filter(([key]) => key !== sessionId)
+    ),
+  }))
+}
 
 /** 中止指定会话正在进行的批量记忆整理（已完成的块保留落盘） */
 export const stopCompaction = (sessionId: string): void => {
@@ -2486,7 +2623,10 @@ export const stopCompaction = (sessionId: string): void => {
 
 /**
  * 触发非破坏性记忆整理：
- * - auto / manual 均支持超长历史自动分块 3 路并发追赶（每块完成立即落盘并更新进度）；
+ * - auto / manual 均支持超长历史全空洞扫描 + 3 路并发追赶（每块完成立即落盘并更新进度）；
+ * - 命中内置免费整理接口 HTTP 401/402 时立即全局熔断，避免刷爆报错日志；
+ * - 命中 HTTP 429 / 5xx / 网络波动时对免费整理请求有限退避重试（绝不重试用户自有付费模型）；
+ * - 命中 HTTP 400 / 413 超长单块时自动对半拆分重试；
  * - 传入 externalSignal 时与当前发送请求的停止按钮联动，停止回复会同步中止整理。
  */
 export const compactSession = async (
@@ -2494,40 +2634,48 @@ export const compactSession = async (
   source: CompactionSource = 'manual',
   externalSignal?: AbortSignal,
   historyOverride?: Message[]
-): Promise<boolean> => {
+): Promise<CompactionOutcome> => {
   if (compactionControllers.has(sessionId) || get().importingHistory) {
-    return false
+    return { status: 'busy', succeeded: 0, failed: 0, total: 0 }
   }
   const session = get().sessionCache[sessionId]
   if (!session) {
-    return false
+    return { status: 'empty', succeeded: 0, failed: 0, total: 0 }
   }
   const visible = historyOverride ?? getVisibleMessages(session)
   if (
     source === 'auto' &&
     (!useSettings.getState().autoCompactEnabled ||
       session.autoCompact !== true ||
-      selectCompactionTarget(visible, session.compactions, 'auto') === null)
+      selectCompactionTarget(visible, session.compactions, 'auto', session.compactionsUpdatedAt) ===
+        null)
   ) {
-    return false
+    return { status: 'empty', succeeded: 0, failed: 0, total: 0 }
   }
-  const targets = selectBatchCompactionTargets(visible, session.compactions)
-  if (targets.length === 0) {
-    return false
+  const initialTargets = selectBatchCompactionTargets(visible, session.compactions)
+  if (initialTargets.length === 0) {
+    return { status: 'empty', succeeded: 0, failed: 0, total: 0 }
   }
 
   const controller = new AbortController()
   const onExternalAbort = () => controller.abort()
   if (externalSignal) {
     if (externalSignal.aborted) {
-      return false
+      return { status: 'aborted', succeeded: 0, failed: 0, total: initialTargets.length }
     }
     externalSignal.addEventListener('abort', onExternalAbort, { once: true })
   }
   compactionControllers.set(sessionId, controller)
+
+  const queue: CompactionTarget[] = [...initialTargets]
   let completed = 0
   let succeeded = 0
-  const total = targets.length
+  let failed = 0
+  let total = initialTargets.length
+  let circuitBroken = false
+  let cooldownUntil = 0
+  const errorBox: { first: { status?: number; message: string } | null } = { first: null }
+
   const updateProgress = () => {
     set((state) => ({
       compacting: { ...state.compacting, [sessionId]: { done: completed, total } },
@@ -2537,40 +2685,155 @@ export const compactSession = async (
   syncStreamKeepAlive()
 
   try {
-    let nextIndex = 0
     const workerCount = Math.min(BATCH_COMPACT_CONCURRENCY, total)
     const runWorker = async () => {
-      while (nextIndex < total && !controller.signal.aborted) {
-        const currentIdx = nextIndex++
-        const target = targets[currentIdx]
-        try {
-          const span = await generateCompactionSpan(target, source, controller.signal)
-          if (controller.signal.aborted || !get().sessionCache[sessionId] || get().importingHistory) {
-            return
+      while (!controller.signal.aborted) {
+        const target = queue.shift()
+        if (!target) {
+          break
+        }
+        let handledBySplit = false
+        let chunkSucceeded = false
+        let lastError: unknown = null
+
+        for (let attempt = 0; attempt <= COMPACTION_TRANSIENT_MAX_RETRIES; attempt++) {
+          if (controller.signal.aborted) {
+            break
           }
-          updateSession(sessionId, (current) => upsertCompactionSpan(current, span))
-          persist(sessionId)
-          succeeded += 1
-        } catch (error) {
-          if (!controller.signal.aborted) {
-            recordAppLog(
-              'error',
-              'chat.compaction',
-              `compaction (${source}) chunk ${currentIdx + 1}/${total} failed for session ${sessionId}`,
-              error instanceof Error ? error.message : String(error)
-            )
+          const waitMs = cooldownUntil - Date.now()
+          if (waitMs > 0) {
+            await sleepWithSignal(waitMs, controller.signal)
+            if (controller.signal.aborted) {
+              break
+            }
           }
-        } finally {
-          completed += 1
-          if (!controller.signal.aborted) {
-            updateProgress()
+          try {
+            const span = await generateCompactionSpan(target, source, controller.signal)
+            if (
+              controller.signal.aborted ||
+              !get().sessionCache[sessionId] ||
+              get().importingHistory
+            ) {
+              return
+            }
+            updateSession(sessionId, (current) => upsertCompactionSpan(current, span))
+            dropRestorableCompactions(sessionId)
+            persist(sessionId)
+            succeeded += 1
+            chunkSucceeded = true
+            break
+          } catch (error) {
+            if (controller.signal.aborted) {
+              break
+            }
+            lastError = error
+
+            // 1. 401/402 额度/鉴权失败：立刻全局熔断，只记 1 条日志，停止剩余并发请求
+            const breakerStatus = isCompactionCircuitBreakerError(error)
+            if (breakerStatus !== null) {
+              const info = describeCompactionError(error)
+              if (!errorBox.first) {
+                errorBox.first = info
+              }
+              if (!circuitBroken) {
+                circuitBroken = true
+                recordAppLog(
+                  'error',
+                  'chat.compaction',
+                  `compaction (${source}) circuit breaker tripped (HTTP ${breakerStatus}) for session ${sessionId}`,
+                  error instanceof Error ? error.message : String(error)
+                )
+                controller.abort()
+              }
+              break
+            }
+
+            // 2. 400/413 单块超窗：若可拆分则自动对半重排入队，或去掉历史前置摘要重试
+            const tooLargeStatus = isCompactionChunkTooLargeError(error)
+            if (tooLargeStatus !== null) {
+              const parts = splitCompactionTarget(target)
+              if (parts) {
+                queue.unshift(parts[0], parts[1])
+                total += 1
+                handledBySplit = true
+                updateProgress()
+                break
+              }
+              if (target.previousSummaries.length > 0) {
+                queue.unshift({ ...target, previousSummaries: [] })
+                handledBySplit = true
+                break
+              }
+              break
+            }
+
+            // 3. 429 / 5xx / 网络瞬断：有限退避重试（429 同步放慢全体并发节奏）
+            const transient = isCompactionTransientError(error)
+            if (transient.retryable && attempt < COMPACTION_TRANSIENT_MAX_RETRIES) {
+              const delay = transient.isRateLimit
+                ? COMPACTION_429_COOLDOWN_MS[attempt] ?? 5000
+                : COMPACTION_RETRY_DELAYS_MS[attempt] ?? 3500
+              if (transient.isRateLimit) {
+                cooldownUntil = Math.max(cooldownUntil, Date.now() + delay)
+              }
+              await sleepWithSignal(delay, controller.signal)
+              continue
+            }
+
+            break
           }
+        }
+
+        if (handledBySplit) {
+          continue
+        }
+        if (!chunkSucceeded && !controller.signal.aborted && lastError !== null) {
+          failed += 1
+          const info = describeCompactionError(lastError)
+          if (!errorBox.first) {
+            errorBox.first = info
+          }
+          recordAppLog(
+            'error',
+            'chat.compaction',
+            `compaction (${source}) rounds ${target.startRoundNumber}-${target.endRoundNumber} failed for session ${sessionId}`,
+            lastError instanceof Error ? lastError.message : String(lastError)
+          )
+        }
+        completed += 1
+        if (!controller.signal.aborted) {
+          updateProgress()
         }
       }
     }
 
     await Promise.all(Array.from({ length: workerCount }, () => runWorker()))
-    return succeeded > 0
+
+    const userAborted = controller.signal.aborted && !circuitBroken
+    if (userAborted) {
+      return { status: 'aborted', succeeded, failed, total }
+    }
+    if (succeeded > 0 && failed === 0 && !circuitBroken) {
+      return { status: 'success', succeeded, failed: 0, total }
+    }
+    if (succeeded > 0) {
+      return {
+        status: 'partial',
+        succeeded,
+        failed: Math.max(failed, total - succeeded),
+        total,
+        errorCode: errorBox.first?.status,
+        errorMessage: errorBox.first?.message,
+      }
+    }
+    return {
+      status: 'failed',
+      succeeded: 0,
+      failed: Math.max(failed, total),
+      total,
+      errorCode: errorBox.first?.status,
+      errorMessage: errorBox.first?.message,
+    }
   } finally {
     externalSignal?.removeEventListener('abort', onExternalAbort)
     compactionControllers.delete(sessionId)
@@ -2594,6 +2857,7 @@ export const updateCompactionSummary = (
   if (!cleaned) {
     return
   }
+  const now = Date.now()
   updateSession(sessionId, (session) => {
     const list = session.compactions
     if (!list) {
@@ -2601,6 +2865,7 @@ export const updateCompactionSummary = (
     }
     return {
       ...session,
+      compactionsUpdatedAt: now,
       compactions: list.map((span) =>
         span.id === spanId
           ? {
@@ -2609,7 +2874,7 @@ export const updateCompactionSummary = (
               summary: cleaned,
               summaryTokensEstimate: estimateTextTokens(cleaned),
               editedByUser: true,
-              updatedAt: Date.now(),
+              updatedAt: now,
             }
           : span
       ),
@@ -2624,13 +2889,61 @@ export const deleteCompactionSpan = (sessionId: string, spanId: string): void =>
   persist(sessionId)
 }
 
-/** 一键清空单个会话的全部记忆压缩块（完全无损，全部原始对话恢复进入上下文） */
-export const clearSessionCompactions = (sessionId: string): void => {
+/** 一键清空单个会话的全部记忆压缩块（完全无损，保存撤销快照以便误点后一键恢复） */
+export const clearSessionCompactions = (sessionId: string): number => {
   stopCompaction(sessionId)
+  const existing = get().sessionCache[sessionId]?.compactions
+  if (!existing || existing.length === 0) {
+    return 0
+  }
+  const snapshot = [...existing]
+  set((state) => ({
+    restorableCompactions: { ...state.restorableCompactions, [sessionId]: snapshot },
+  }))
   updateSession(sessionId, (session) =>
-    session.compactions?.length ? { ...session, compactions: undefined } : session
+    session.compactions?.length
+      ? { ...session, compactions: undefined, compactionsUpdatedAt: Date.now() }
+      : session
   )
   persist(sessionId)
+  return snapshot.length
+}
+
+/** 一键撤销刚才的「全部还原原文」，立刻恢复上次的记忆压缩块 */
+export const undoClearSessionCompactions = (sessionId: string): number => {
+  const snapshot = get().restorableCompactions[sessionId]
+  if (!snapshot || snapshot.length === 0) {
+    return 0
+  }
+  stopCompaction(sessionId)
+  updateSession(sessionId, (session) => ({
+    ...session,
+    compactions: snapshot,
+    compactionsUpdatedAt: Date.now(),
+  }))
+  dropRestorableCompactions(sessionId)
+  persist(sessionId)
+  return snapshot.length
+}
+
+/** 将当前对话的整理记忆与近期原文衔接填入新对话草稿并切换至新对话（0 费用，原对话完整保留） */
+export const startHandoffSession = (sessionId: string): boolean => {
+  if (get().importingHistory) {
+    return false
+  }
+  const session = get().sessionCache[sessionId]
+  if (!session) {
+    return false
+  }
+  const visible = getVisibleMessages(session)
+  const handoffText = buildSessionHandoffText(visible, session.compactions)
+  if (!handoffText) {
+    return false
+  }
+  setDraftText(null, handoffText)
+  set({ activeId: null })
+  trimSessionCache()
+  return true
 }
 
 /** 设置当前会话是否开启发送前自动上下文压缩（默认关闭；显式开启时同步打开全局允许开关） */
@@ -2675,12 +2988,18 @@ export const clearAllHistoryCompactions = async (): Promise<number> => {
   for (const controller of compactionControllers.values()) {
     controller.abort()
   }
+  const now = Date.now()
   set((state) => {
     let changed = false
     const nextCache: Record<string, Session> = {}
     for (const [id, session] of Object.entries(state.sessionCache)) {
       if (session.autoCompact || session.compactions?.length) {
-        nextCache[id] = { ...session, autoCompact: false, compactions: undefined }
+        nextCache[id] = {
+          ...session,
+          autoCompact: false,
+          compactions: undefined,
+          ...(session.compactions?.length ? { compactionsUpdatedAt: now } : {}),
+        }
         changed = true
       } else {
         nextCache[id] = session
@@ -2690,7 +3009,12 @@ export const clearAllHistoryCompactions = async (): Promise<number> => {
   })
   const updatedIds = await db.bulkUpdateSessions((session) =>
     session.autoCompact || session.compactions?.length
-      ? { ...session, autoCompact: false, compactions: undefined }
+      ? {
+          ...session,
+          autoCompact: false,
+          compactions: undefined,
+          ...(session.compactions?.length ? { compactionsUpdatedAt: now } : {}),
+        }
       : null
   )
   return updatedIds.length

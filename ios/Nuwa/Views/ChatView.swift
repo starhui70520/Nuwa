@@ -668,7 +668,8 @@ struct ChatView: View {
                 guard let session = chatStore.activeSession, let timeline = chatStore.activeTimeline else { return nil }
                 return ContextCompaction.inspectContextStats(
                     visibleMessages: timeline.messages,
-                    compactions: session.compactions
+                    compactions: session.compactions,
+                    compactionsUpdatedAt: session.compactionsUpdatedAt
                 )
             }()
             let compactProgress = chatStore.activeSessionId.flatMap { chatStore.compactingProgress[$0] }

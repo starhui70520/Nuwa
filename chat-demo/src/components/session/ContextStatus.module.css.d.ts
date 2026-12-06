@@ -68,5 +68,10 @@ declare const styles: {
   readonly roundPreview: string
   readonly roundReplyPreview: string
   readonly exportFooterBtns: string
+  readonly quickActions: string
+  readonly btnDanger: string
+  readonly undoBanner: string
+  readonly undoBannerText: string
+  readonly confirmBody: string
 }
 export = styles

@@ -7,6 +7,7 @@ import {
 } from '../../services/chat/backup.js'
 import { getVisibleMessages } from '../../services/chat/branches.js'
 import {
+  buildSessionHandoffText,
   inspectContextStats,
   PROTECTED_TAIL_ROUNDS,
 } from '../../services/chat/compaction.js'
@@ -16,13 +17,16 @@ import {
   compactSession,
   deleteCompactionSpan,
   setSessionAutoCompact,
+  startHandoffSession,
   stopCompaction,
+  undoClearSessionCompactions,
   updateCompactionSummary,
   useChatStore,
 } from '../../services/chat/store.js'
 import type { CompactionSpan, Session } from '../../services/chat/types.js'
 import { setTtsMuted, useSettings } from '../../services/settings.js'
 import { stopReadAloud, useReadAloud } from '../../services/speech/readAloud.js'
+import { copyText } from '../../utils/clipboard.js'
 import {
   IconCheckMark12,
   IconDownloadOutline16,
@@ -66,7 +70,7 @@ const getPressureLevel = (pressure: number): ContextPressureLevel => {
 /** 计算指定会话的上下文压力档位（供移动端顶栏状态点使用） */
 export const getSessionPressureLevel = (session: Session): ContextPressureLevel => {
   const visible = getVisibleMessages(session)
-  const base = inspectContextStats(visible, session.compactions)
+  const base = inspectContextStats(visible, session.compactions, session.compactionsUpdatedAt)
   const pressure = Math.min(1, base.effectiveTokens / DISPLAY_CONTEXT_WINDOW_TOKENS)
   return getPressureLevel(pressure)
 }
@@ -206,7 +210,7 @@ export const ContextStatus = memo(function ContextStatus({
 
   const stats = useMemo(() => {
     const visible = getVisibleMessages(session)
-    const base = inspectContextStats(visible, session.compactions)
+    const base = inspectContextStats(visible, session.compactions, session.compactionsUpdatedAt)
     const pressure = Math.min(1, base.effectiveTokens / DISPLAY_CONTEXT_WINDOW_TOKENS)
     return {
       ...base,
@@ -307,17 +311,21 @@ export const SessionSettingsModal = ({
   const compactProgress = useChatStore((state) =>
     session ? state.compacting[session.id] : undefined
   )
+  const restorableSpans = useChatStore((state) =>
+    session ? state.restorableCompactions[session.id] : undefined
+  )
   const compacting = Boolean(compactProgress)
   const importingHistory = useChatStore((state) => state.importingHistory)
   const autoCompact = globalAutoCompact && session?.autoCompact === true
   const [selectiveExportOpen, setSelectiveExportOpen] = useState(false)
+  const [confirmRestoreAllOpen, setConfirmRestoreAllOpen] = useState(false)
 
   const stats = useMemo(() => {
     if (!session) {
       return null
     }
     const visible = getVisibleMessages(session)
-    const base = inspectContextStats(visible, session.compactions)
+    const base = inspectContextStats(visible, session.compactions, session.compactionsUpdatedAt)
     const compactedRounds = base.activeCompactions.reduce(
       (sum, item) => sum + item.span.coveredRounds,
       0
@@ -387,8 +395,40 @@ export const SessionSettingsModal = ({
                 className={clsx(styles.btn, styles.btnPrimary)}
                 disabled={streaming || importingHistory || !stats.canManualCompact}
                 onClick={() => {
-                  void compactSession(session.id, 'manual').then((ok) => {
-                    showToast({ key: ok ? 'compactMemorySuccess' : 'compactMemoryEmpty' })
+                  void compactSession(session.id, 'manual').then((outcome) => {
+                    if (outcome.status === 'busy') {
+                      return
+                    }
+                    if (outcome.status === 'success') {
+                      showToast({ key: 'compactMemorySuccess' })
+                    } else if (outcome.status === 'empty') {
+                      showToast({ key: 'compactMemoryEmpty' })
+                    } else if (outcome.status === 'aborted') {
+                      if (outcome.succeeded > 0) {
+                        showToast({
+                          key: 'compactMemoryStoppedPartial',
+                          params: { succeeded: outcome.succeeded },
+                        })
+                      } else {
+                        showToast({ key: 'compactMemoryAborted' })
+                      }
+                    } else if (outcome.status === 'partial') {
+                      showToast({
+                        key: 'compactMemoryPartial',
+                        params: {
+                          succeeded: outcome.succeeded,
+                          total: outcome.total,
+                          reason: outcome.errorMessage || t('compactMemoryFailed'),
+                        },
+                        type: 'error',
+                      })
+                    } else {
+                      showToast({
+                        key: 'compactMemoryFailedDetail',
+                        params: { reason: outcome.errorMessage || t('compactMemoryFailed') },
+                        type: 'error',
+                      })
+                    }
                   })
                 }}
               >
@@ -490,6 +530,56 @@ export const SessionSettingsModal = ({
 
           <div className={styles.divider} />
 
+          <div className={styles.quickRow}>
+            <div className={styles.quickInfo}>
+              <span className={styles.quickTitle}>{t('handoffLabel')}</span>
+              <span className={styles.quickDesc}>
+                {stats.activeCompactions.length > 0
+                  ? t('handoffDescWithMemory', { count: stats.activeCompactions.length })
+                  : t('handoffDescNoMemory')}
+              </span>
+            </div>
+            <div className={styles.quickActions}>
+              <button
+                type="button"
+                className={styles.btn}
+                disabled={streaming || importingHistory || stats.totalRounds === 0}
+                onClick={() => {
+                  const text = buildSessionHandoffText(
+                    getVisibleMessages(session),
+                    session.compactions
+                  )
+                  if (!text) {
+                    return
+                  }
+                  void copyText(text).then((copied) => {
+                    showToast({
+                      key: copied ? 'handoffCopiedToast' : 'handoffCopyFailedToast',
+                      ...(copied ? {} : { type: 'error' as const }),
+                    })
+                  })
+                }}
+              >
+                {t('handoffCopyBtn')}
+              </button>
+              <button
+                type="button"
+                className={clsx(styles.btn, styles.btnPrimary)}
+                disabled={streaming || importingHistory || stats.totalRounds === 0}
+                onClick={() => {
+                  if (startHandoffSession(session.id)) {
+                    onClose()
+                    showToast({ key: 'handoffNewChatToast' })
+                  }
+                }}
+              >
+                {t('handoffNewChatBtn')}
+              </button>
+            </div>
+          </div>
+
+          <div className={styles.divider} />
+
           <div className={styles.sectionHeaderRow}>
             <div className={styles.sectionTitle}>
               {t('contextStatusMemoryListTitle', { count: stats.activeCompactions.length })}
@@ -499,10 +589,7 @@ export const SessionSettingsModal = ({
                 type="button"
                 className={clsx(styles.btn, styles.btnGhostDanger)}
                 disabled={streaming || importingHistory}
-                onClick={() => {
-                  clearSessionCompactions(session.id)
-                  showToast({ key: 'compactMemoryRestoreAllToast' })
-                }}
+                onClick={() => setConfirmRestoreAllOpen(true)}
               >
                 {t('compactMemoryRestoreAll')}
               </button>
@@ -510,9 +597,34 @@ export const SessionSettingsModal = ({
           </div>
 
           {stats.activeCompactions.length === 0 ? (
-            <div className={styles.emptyState}>
-              {autoCompact ? t('contextStatusMemoryEmpty') : t('contextStatusMemoryEmptyManual')}
-            </div>
+            <>
+              {restorableSpans && restorableSpans.length > 0 ? (
+                <div className={styles.undoBanner}>
+                  <span className={styles.undoBannerText}>
+                    {t('compactMemoryUndoRestoreHint', { count: restorableSpans.length })}
+                  </span>
+                  <button
+                    type="button"
+                    className={clsx(styles.btn, styles.btnPrimary)}
+                    disabled={streaming || importingHistory || compacting}
+                    onClick={() => {
+                      const count = undoClearSessionCompactions(session.id)
+                      if (count > 0) {
+                        showToast({
+                          key: 'compactMemoryUndoRestoreToast',
+                          params: { count },
+                        })
+                      }
+                    }}
+                  >
+                    {t('compactMemoryUndoRestoreBtn', { count: restorableSpans.length })}
+                  </button>
+                </div>
+              ) : null}
+              <div className={styles.emptyState}>
+                {autoCompact ? t('contextStatusMemoryEmpty') : t('contextStatusMemoryEmptyManual')}
+              </div>
+            </>
           ) : (
             <div className={styles.memoryList}>
               {stats.activeCompactions.map(({ span }) => (
@@ -531,6 +643,45 @@ export const SessionSettingsModal = ({
           session={session}
           onClose={() => setSelectiveExportOpen(false)}
         />
+      ) : null}
+      {confirmRestoreAllOpen && session && stats ? (
+        <Modal
+          title={t('compactMemoryRestoreAllConfirmTitle')}
+          closable
+          className={styles.modal}
+          onClose={() => setConfirmRestoreAllOpen(false)}
+          footer={
+            <div className={styles.exportFooterBtns}>
+              <button
+                type="button"
+                className={styles.btn}
+                onClick={() => setConfirmRestoreAllOpen(false)}
+              >
+                {t('compactMemoryCancel')}
+              </button>
+              <button
+                type="button"
+                className={clsx(styles.btn, styles.btnDanger)}
+                onClick={() => {
+                  const count = clearSessionCompactions(session.id)
+                  setConfirmRestoreAllOpen(false)
+                  if (count > 0) {
+                    showToast({ key: 'compactMemoryRestoreAllToastUndoHint' })
+                  }
+                }}
+              >
+                {t('compactMemoryRestoreAllConfirmBtn')}
+              </button>
+            </div>
+          }
+        >
+          <p className={styles.confirmBody}>
+            {t('compactMemoryRestoreAllConfirmDesc', {
+              spans: stats.activeCompactions.length,
+              rounds: stats.compactedRounds,
+            })}
+          </p>
+        </Modal>
       ) : null}
     </Modal>
   )

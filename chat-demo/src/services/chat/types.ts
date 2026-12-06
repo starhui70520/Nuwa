@@ -154,6 +154,8 @@ export type Session = {
   messages: Message[]
   /** 非破坏性上下文压缩块列表；按分支路径锚定，不影响原消息展示与导出。 */
   compactions?: CompactionSpan[]
+  /** 最近一次变更压缩记忆（新增/编辑/单条撤销/全部还原/撤销还原）的时间戳，用于避免沿用还原前的旧服务端 usage */
+  compactionsUpdatedAt?: number
   /** 是否允许发送前自动压缩上下文；缺省或 false 表示默认不自动压缩。 */
   autoCompact?: boolean
   /** undefined 表示线性消息列表；null 表示空会话。 */

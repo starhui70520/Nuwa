@@ -484,6 +484,7 @@ struct ChatSession: Identifiable, Codable, Equatable {
     var rootMessageId: UUID?
     var messages: [ChatMessage]
     var compactions: [CompactionSpan]?
+    var compactionsUpdatedAt: Date?
     var autoCompact: Bool?
     var createdAt: Date
     var updatedAt: Date
@@ -492,13 +493,14 @@ struct ChatSession: Identifiable, Codable, Equatable {
     private(set) var hasLoadedMessages = true
 
     private enum CodingKeys: String, CodingKey {
-        case id, title, rootMessageId, messages, compactions, autoCompact, createdAt, updatedAt, isPinned, pinnedAt
+        case id, title, rootMessageId, messages, compactions, compactionsUpdatedAt, autoCompact, createdAt, updatedAt, isPinned, pinnedAt
     }
 
     var metadataOnly: ChatSession {
         var result = self
         result.messages = []
         result.compactions = nil
+        result.compactionsUpdatedAt = nil
         result.autoCompact = nil
         result.hasLoadedMessages = false
         return result
@@ -517,6 +519,7 @@ struct ChatSession: Identifiable, Codable, Equatable {
         rootMessageId: UUID? = nil,
         messages: [ChatMessage] = [],
         compactions: [CompactionSpan]? = nil,
+        compactionsUpdatedAt: Date? = nil,
         autoCompact: Bool? = nil,
         createdAt: Date = Date(),
         updatedAt: Date = Date(),
@@ -528,6 +531,7 @@ struct ChatSession: Identifiable, Codable, Equatable {
         self.rootMessageId = rootMessageId
         self.messages = messages
         self.compactions = compactions
+        self.compactionsUpdatedAt = compactionsUpdatedAt
         self.autoCompact = autoCompact
         self.createdAt = createdAt
         self.updatedAt = updatedAt

@@ -31,6 +31,32 @@ const BATCH_MAX_TOKENS_PER_SPAN = 75_000
 const MANUAL_MIN_TAIL_ROUNDS = 2
 /** 手动触发最少可折叠轮数 */
 const MANUAL_MIN_COMPACTABLE_ROUNDS = 2
+/** 传递给压缩提示词的既有记忆条数上限，避免超长对话几十段摘要把请求撑爆 */
+const MAX_PREVIOUS_SUMMARIES_IN_PROMPT = 3
+/** 交接记忆总字数上限，防止超长会话撑卡输入框或超窗 */
+const MAX_HANDOFF_CHARS = 36_000
+/** 交接记忆保留的近期原文轮数 */
+const HANDOFF_TAIL_ROUNDS_WITH_MEMORY = 4
+const HANDOFF_TAIL_ROUNDS_NO_MEMORY = 6
+/** 服务端历史 usage 远低于本地还原后投影估算时的失效阈值（兼容旧版本已还原会话） */
+const STALE_USAGE_RATIO_THRESHOLD = 0.3
+
+export type CompactionOutcomeStatus =
+  | 'success'
+  | 'partial'
+  | 'empty'
+  | 'busy'
+  | 'aborted'
+  | 'failed'
+
+export type CompactionOutcome = {
+  status: CompactionOutcomeStatus
+  succeeded: number
+  failed: number
+  total: number
+  errorCode?: number
+  errorMessage?: string
+}
 
 type ConversationScene = 'creative' | 'general'
 
@@ -224,12 +250,66 @@ export type CompactionTarget = {
   previousSummaries: CompactionSpan[]
 }
 
+type UncoveredRange = {
+  start: number
+  end: number
+}
+
+/**
+ * 扫描 [0, limitExclusive) 区间内所有尚未被活跃压缩块覆盖的连续轮次区间。
+ * 彻底消除「前面块失败或被撤销、后面块已压缩」导致的空洞永久跳过死锁。
+ */
+const collectUncoveredRanges = (
+  totalRounds: number,
+  active: ResolvedCompaction[],
+  limitExclusive: number
+): UncoveredRange[] => {
+  const limit = Math.max(0, Math.min(totalRounds, limitExclusive))
+  if (limit === 0) {
+    return []
+  }
+  const ranges: UncoveredRange[] = []
+  let cursor = 0
+  for (const item of active) {
+    if (item.startRoundIndex >= limit) {
+      break
+    }
+    if (item.startRoundIndex > cursor) {
+      ranges.push({ start: cursor, end: Math.min(item.startRoundIndex - 1, limit - 1) })
+    }
+    cursor = Math.max(cursor, item.endRoundIndex + 1)
+    if (cursor >= limit) {
+      break
+    }
+  }
+  if (cursor < limit) {
+    ranges.push({ start: cursor, end: limit - 1 })
+  }
+  return ranges
+}
+
+const getManualTailKeep = (uncompactedCount: number): number =>
+  uncompactedCount >= PROTECTED_TAIL_ROUNDS + MANUAL_MIN_COMPACTABLE_ROUNDS
+    ? PROTECTED_TAIL_ROUNDS
+    : MANUAL_MIN_TAIL_ROUNDS
+
+const getRecentPreviousSummaries = (
+  active: ResolvedCompaction[],
+  beforeRoundIndex: number
+): CompactionSpan[] => {
+  const preceding = active
+    .filter((item) => item.endRoundIndex < beforeRoundIndex)
+    .map((item) => item.span)
+  return preceding.slice(-MAX_PREVIOUS_SUMMARIES_IN_PROMPT)
+}
+
 /**
  * 估算当前活跃分支的上下文状态，供 UI 展示或判断是否需要自动压缩。
  */
 export const inspectContextStats = (
   visibleMessages: Message[],
-  compactions?: CompactionSpan[]
+  compactions?: CompactionSpan[],
+  compactionsUpdatedAt?: number
 ) => {
   const rounds = getContextRounds(visibleMessages)
   const active = resolveActiveCompactions(rounds, compactions)
@@ -257,8 +337,11 @@ export const inspectContextStats = (
     }
   }
 
-  // 只有当最后一次服务端真实 usage 晚于最新一次压缩时间时，才直接采用服务端 usage；
-  // 否则（刚压缩完或正在批量压缩中）实时采用投影后的 estimatedProjectedTokens，确保进度条与数字实时下降。
+  const estimatedProjectedTokens = summaryTokens + uncompactedTokens
+  const compactionCutoff = Math.max(latestCompactionTime, compactionsUpdatedAt ?? 0)
+
+  // 只有当最后一次服务端真实 usage 晚于最新一次压缩/还原变更时间，且未明显低于当前投影估算时，
+  // 才采用服务端 usage；否则实时采用投影后的 estimatedProjectedTokens，避免还原原文后仍误显旧的低水位。
   let latestUsageInput: number | undefined
   for (let i = rounds.length - 1; i >= 0; i--) {
     const reply = rounds[i][1]
@@ -269,15 +352,25 @@ export const inspectContextStats = (
         (usage.cache_read_input_tokens || 0)
       : 0
     if (tokens > 0) {
-      if (latestCompactionTime === 0 || reply.createdAt > latestCompactionTime) {
+      const newerThanMutation = compactionCutoff === 0 || reply.createdAt > compactionCutoff
+      const consistentWithProjection =
+        estimatedProjectedTokens === 0 ||
+        tokens >= estimatedProjectedTokens * STALE_USAGE_RATIO_THRESHOLD
+      if (newerThanMutation && consistentWithProjection) {
         latestUsageInput = tokens
       }
       break
     }
   }
 
-  const estimatedProjectedTokens = summaryTokens + uncompactedTokens
   const effectiveTokens = latestUsageInput ?? estimatedProjectedTokens
+
+  // 与 selectBatchCompactionTargets 使用完全一致的判定逻辑，保证按钮可用状态与实际可整理区块 100% 一致
+  const tailKeep = getManualTailKeep(uncompactedCount)
+  const protectedStart = Math.max(0, rounds.length - tailKeep)
+  const canManualCompact = collectUncoveredRanges(rounds.length, active, protectedStart).some(
+    (range) => range.end - range.start + 1 >= MANUAL_MIN_COMPACTABLE_ROUNDS
+  )
 
   return {
     totalRounds: rounds.length,
@@ -285,50 +378,60 @@ export const inspectContextStats = (
     uncompactedCount,
     effectiveTokens,
     estimatedProjectedTokens,
-    canManualCompact:
-      uncompactedCount >= MANUAL_MIN_COMPACTABLE_ROUNDS + MANUAL_MIN_TAIL_ROUNDS,
+    canManualCompact,
   }
 }
 
 /**
  * 选取下一个待压缩的连续对话区块：
- * - 自动模式：严格保护最近 PROTECTED_TAIL_ROUNDS 轮原文，仅在达到轮数或 Token 阈值时一次性折叠一块，最大化 Prefix Cache 命中率；
- * - 手动模式：对话较长时保留 PROTECTED_TAIL_ROUNDS 轮，对话较短时至少保留 MANUAL_MIN_TAIL_ROUNDS 轮，方便用户随时整理。
+ * - 自动模式：严格保护最近 PROTECTED_TAIL_ROUNDS 轮原文，扫描所有未覆盖空洞区间，仅在达到轮数或 Token 阈值时折叠一块；
+ * - 手动模式：对话较长时保留 PROTECTED_TAIL_ROUNDS 轮，对话较短时至少保留 MANUAL_MIN_TAIL_ROUNDS 轮，优先补齐最早的未覆盖区间。
  */
 export const selectCompactionTarget = (
   visibleMessages: Message[],
   compactions: CompactionSpan[] | undefined,
-  source: CompactionSource
+  source: CompactionSource,
+  compactionsUpdatedAt?: number
 ): CompactionTarget | null => {
   const rounds = getContextRounds(visibleMessages)
   const active = resolveActiveCompactions(rounds, compactions)
-  const startOffset = active.length > 0 ? active[active.length - 1].endRoundIndex + 1 : 0
-  const uncompacted = rounds.slice(startOffset)
+  const stats = inspectContextStats(visibleMessages, compactions, compactionsUpdatedAt)
 
   if (source === 'auto') {
-    const stats = inspectContextStats(visibleMessages, compactions)
-    const hitRoundThreshold = uncompacted.length >= AUTO_COMPACT_UNCOMPACTED_ROUNDS
+    const hitRoundThreshold = stats.uncompactedCount >= AUTO_COMPACT_UNCOMPACTED_ROUNDS
     const hitTokenThreshold = stats.effectiveTokens >= AUTO_COMPACT_TOKEN_THRESHOLD
     if (!hitRoundThreshold && !hitTokenThreshold) {
       return null
     }
-    const compactCount = uncompacted.length - PROTECTED_TAIL_ROUNDS
-    if (compactCount < AUTO_MIN_COMPACTABLE_ROUNDS) {
+    const protectedStart = Math.max(0, rounds.length - PROTECTED_TAIL_ROUNDS)
+    const ranges = collectUncoveredRanges(rounds.length, active, protectedStart).filter(
+      (range) => range.end - range.start + 1 >= MANUAL_MIN_COMPACTABLE_ROUNDS
+    )
+    const compactableCount = ranges.reduce((sum, r) => sum + (r.end - r.start + 1), 0)
+    if (ranges.length === 0 || compactableCount < AUTO_MIN_COMPACTABLE_ROUNDS) {
       return null
     }
-    return buildTarget(uncompacted.slice(0, compactCount), startOffset, active.map((a) => a.span))
+    const first = ranges[0]
+    return buildTarget(
+      rounds.slice(first.start, first.end + 1),
+      first.start,
+      getRecentPreviousSummaries(active, first.start)
+    )
   }
 
-  // manual：优先保护 8 轮；如果当前未压缩轮次不足 10 轮但 >= 4 轮，则降级保护最近 2 轮
-  const tailKeep =
-    uncompacted.length >= PROTECTED_TAIL_ROUNDS + MANUAL_MIN_COMPACTABLE_ROUNDS
-      ? PROTECTED_TAIL_ROUNDS
-      : MANUAL_MIN_TAIL_ROUNDS
-  const compactCount = uncompacted.length - tailKeep
-  if (compactCount < MANUAL_MIN_COMPACTABLE_ROUNDS) {
+  const tailKeep = getManualTailKeep(stats.uncompactedCount)
+  const protectedStart = Math.max(0, rounds.length - tailKeep)
+  const first = collectUncoveredRanges(rounds.length, active, protectedStart).find(
+    (range) => range.end - range.start + 1 >= MANUAL_MIN_COMPACTABLE_ROUNDS
+  )
+  if (!first) {
     return null
   }
-  return buildTarget(uncompacted.slice(0, compactCount), startOffset, active.map((a) => a.span))
+  return buildTarget(
+    rounds.slice(first.start, first.end + 1),
+    first.start,
+    getRecentPreviousSummaries(active, first.start)
+  )
 }
 
 const capCompactionSlice = (
@@ -381,8 +484,8 @@ const buildTarget = (
 }
 
 /**
- * 为手动「一键整理」生成全部待压缩区块列表：
- * - 普通对话只返回 1 块；
+ * 为手动「一键整理」与自动追赶生成全部待压缩区块列表：
+ * - 全量扫描保护尾部之前的所有未覆盖连续区间（包括此前失败或被撤销留下的前部空洞）；
  * - 导入的几百/上千轮超长历史自动按 80 轮 / 75K tokens 切分成多块，供并发批量追赶整理。
  */
 export const selectBatchCompactionTargets = (
@@ -391,39 +494,185 @@ export const selectBatchCompactionTargets = (
 ): CompactionTarget[] => {
   const rounds = getContextRounds(visibleMessages)
   const active = resolveActiveCompactions(rounds, compactions)
-  const startOffset = active.length > 0 ? active[active.length - 1].endRoundIndex + 1 : 0
-  const uncompacted = rounds.slice(startOffset)
-
-  const tailKeep =
-    uncompacted.length >= PROTECTED_TAIL_ROUNDS + MANUAL_MIN_COMPACTABLE_ROUNDS
-      ? PROTECTED_TAIL_ROUNDS
-      : MANUAL_MIN_TAIL_ROUNDS
-  const compactableTotal = uncompacted.length - tailKeep
-  if (compactableTotal < MANUAL_MIN_COMPACTABLE_ROUNDS) {
+  const coveredCount = active.reduce((sum, item) => sum + (item.endRoundIndex - item.startRoundIndex + 1), 0)
+  const uncompactedCount = Math.max(0, rounds.length - coveredCount)
+  const tailKeep = getManualTailKeep(uncompactedCount)
+  const protectedStart = Math.max(0, rounds.length - tailKeep)
+  const ranges = collectUncoveredRanges(rounds.length, active, protectedStart)
+  if (ranges.length === 0) {
     return []
   }
 
-  const allCompactable = uncompacted.slice(0, compactableTotal)
-  const previousSummaries = active.map((item) => item.span)
   const targets: CompactionTarget[] = []
-  let cursor = 0
-  while (cursor < allCompactable.length) {
-    const remaining = allCompactable.slice(cursor)
-    // 尾部若只剩 1 轮不足最小成块要求，并入前一块末尾或留作保护尾部
-    if (remaining.length < MANUAL_MIN_COMPACTABLE_ROUNDS) {
-      break
+  for (const range of ranges) {
+    const rangeSlice = rounds.slice(range.start, range.end + 1)
+    if (rangeSlice.length < MANUAL_MIN_COMPACTABLE_ROUNDS) {
+      continue
     }
-    const target = buildTarget(
-      remaining,
-      startOffset + cursor,
-      cursor === 0 ? previousSummaries : [],
-      BATCH_MAX_ROUNDS_PER_SPAN,
-      BATCH_MAX_TOKENS_PER_SPAN
-    )
-    targets.push(target)
-    cursor += target.rounds.length
+    const priorSummaries = getRecentPreviousSummaries(active, range.start)
+    let cursor = 0
+    while (cursor < rangeSlice.length) {
+      const remaining = rangeSlice.slice(cursor)
+      if (remaining.length < MANUAL_MIN_COMPACTABLE_ROUNDS) {
+        break
+      }
+      let target = buildTarget(
+        remaining,
+        range.start + cursor,
+        cursor === 0 ? priorSummaries : [],
+        BATCH_MAX_ROUNDS_PER_SPAN,
+        BATCH_MAX_TOKENS_PER_SPAN
+      )
+      // 避免区间末尾恰好余下 1 轮孤立轮次无法成块：若当前块 > 2 轮且剩余恰好 1 轮，让出 1 轮凑成 2 轮尾块
+      const leftover = remaining.length - target.rounds.length
+      if (leftover === 1 && target.rounds.length > MANUAL_MIN_COMPACTABLE_ROUNDS) {
+        target = buildTarget(
+          remaining.slice(0, target.rounds.length - 1),
+          range.start + cursor,
+          cursor === 0 ? priorSummaries : [],
+          target.rounds.length - 1,
+          BATCH_MAX_TOKENS_PER_SPAN
+        )
+      }
+      targets.push(target)
+      cursor += target.rounds.length
+    }
   }
   return targets
+}
+
+/** 单块摘要请求命中 HTTP 400 / 413 时，自动对半拆分为两个合规子块，避免单块超窗卡死 */
+export const splitCompactionTarget = (
+  target: CompactionTarget
+): [CompactionTarget, CompactionTarget] | null => {
+  if (target.rounds.length < MANUAL_MIN_COMPACTABLE_ROUNDS * 2) {
+    return null
+  }
+  const mid = Math.floor(target.rounds.length / 2)
+  const startOffset = target.startRoundNumber - 1
+  const left = buildTarget(
+    target.rounds.slice(0, mid),
+    startOffset,
+    target.previousSummaries,
+    mid,
+    Number.MAX_SAFE_INTEGER
+  )
+  const right = buildTarget(
+    target.rounds.slice(mid),
+    startOffset + mid,
+    [],
+    target.rounds.length - mid,
+    Number.MAX_SAFE_INTEGER
+  )
+  return [left, right]
+}
+
+const truncateForHandoff = (text: string, maxChars: number): string => {
+  const cleaned = text.trim()
+  if (cleaned.length <= maxChars) {
+    return cleaned
+  }
+  const headLen = Math.floor(maxChars * 0.45)
+  const tailLen = maxChars - headLen - 16
+  return `${cleaned.slice(0, headLen)}\n…（中间省略）…\n${cleaned.slice(-Math.max(100, tailLen))}`
+}
+
+/**
+ * 纯本地 0 费用拼装「交接记忆提示词」：
+ * - 将所有已整理记忆（超长时优先保留首段核心设定 + 最近阶段记忆）与最后几轮近期原文拼接；
+ * - 用户可一键复制或带入全新对话输入框，原对话即使超 1M 上限或离线也能随时无痛续聊。
+ */
+export const buildSessionHandoffText = (
+  visibleMessages: Message[],
+  compactions?: CompactionSpan[]
+): string => {
+  const rounds = getContextRounds(visibleMessages)
+  const active = resolveActiveCompactions(rounds, compactions)
+  if (rounds.length === 0 && active.length === 0) {
+    return ''
+  }
+
+  const scene = detectConversationScene(rounds.slice(-6))
+  const intro =
+    scene === 'creative'
+      ? '以下是我从上一个对话整理带过来的核心记忆与近期剧情衔接，请先阅读并严格继承其中的人设、世界观、关系状态与约定，不要编造未发生的内容；确认接收后请简短回应，我们从这里继续：'
+      : '以下是我从上一个对话整理带过来的阶段记忆与近期上下文，请先阅读并继承其中的背景、已定结论、约束条件与偏好；确认接收后请简短回应，我们从这里继续：'
+
+  const sections: string[] = [intro]
+  let remainingBudget = MAX_HANDOFF_CHARS - intro.length
+
+  // 先预留近期原文衔接预算，确保最贴近当前场景的几轮永远完整保留
+  const coveredSet = new Set<number>()
+  for (const item of active) {
+    for (let i = item.startRoundIndex; i <= item.endRoundIndex; i++) {
+      coveredSet.add(i)
+    }
+  }
+  const uncompactedIndices: number[] = []
+  for (let i = 0; i < rounds.length; i++) {
+    if (!coveredSet.has(i)) {
+      uncompactedIndices.push(i)
+    }
+  }
+  const tailLimit =
+    active.length > 0 ? HANDOFF_TAIL_ROUNDS_WITH_MEMORY : HANDOFF_TAIL_ROUNDS_NO_MEMORY
+  const tailIndices =
+    uncompactedIndices.length > 0
+      ? uncompactedIndices.slice(-tailLimit)
+      : rounds.map((_, idx) => idx).slice(-tailLimit)
+  const maxMsgChars = active.length > 0 ? 1_200 : 1_500
+
+  let tailSection = ''
+  if (tailIndices.length > 0) {
+    const tailBody = tailIndices
+      .map((idx) => {
+        const [user, reply] = rounds[idx]
+        const userText = truncateForHandoff(user.content || '（附件消息）', maxMsgChars)
+        const replyText = truncateForHandoff(getReplyText(reply), maxMsgChars)
+        return `--- 第 ${idx + 1} 轮 ---\n【用户】${userText}\n【助手】${replyText}`
+      })
+      .join('\n\n')
+    tailSection = `## 近期原文衔接\n${tailBody}`
+    remainingBudget = Math.max(4_000, remainingBudget - tailSection.length - 64)
+  }
+
+  if (active.length > 0) {
+    const formattedSpans = active.map(
+      (item) => `### ${item.span.title}\n${item.span.summary.trim()}`
+    )
+    const totalChars = formattedSpans.reduce((sum, block) => sum + block.length + 2, 0)
+    let memoryBody: string
+    if (totalChars <= remainingBudget) {
+      memoryBody = formattedSpans.join('\n\n')
+    } else {
+      // 超长历史优先保留第 1 段（开篇核心设定/背景）与最新的若干段记忆
+      const pickedTail: string[] = []
+      const firstBlock = formattedSpans[0]
+      let used = firstBlock.length + 64
+      for (let i = formattedSpans.length - 1; i >= 1; i--) {
+        const block = formattedSpans[i]
+        if (used + block.length + 2 > remainingBudget && pickedTail.length > 0) {
+          break
+        }
+        pickedTail.unshift(block)
+        used += block.length + 2
+      }
+      const omittedCount = Math.max(0, formattedSpans.length - 1 - pickedTail.length)
+      const parts = [firstBlock]
+      if (omittedCount > 0) {
+        parts.push(`（中间已省略 ${omittedCount} 段较早阶段记忆，如需完整细节可随时回原对话查阅）`)
+      }
+      parts.push(...pickedTail)
+      memoryBody = parts.join('\n\n')
+    }
+    sections.push(`## 已整理阶段记忆（共 ${active.length} 段）\n${memoryBody}`)
+  }
+
+  if (tailSection) {
+    sections.push(tailSection)
+  }
+
+  return sections.join('\n\n')
 }
 
 const formatTranscriptForCompaction = (target: CompactionTarget): string => {
@@ -782,7 +1031,7 @@ export const upsertCompactionSpan = (session: Session, span: CompactionSpan): Se
     index >= 0
       ? existing.map((item, i) => (i === index ? span : item))
       : [...existing, span]
-  return { ...session, compactions: next }
+  return { ...session, compactions: next, compactionsUpdatedAt: Date.now() }
 }
 
 export const removeCompactionSpan = (session: Session, spanId: string): Session => {
@@ -791,5 +1040,9 @@ export const removeCompactionSpan = (session: Session, spanId: string): Session 
     return session
   }
   const next = existing.filter((item) => item.id !== spanId)
-  return { ...session, compactions: next.length > 0 ? next : undefined }
+  return {
+    ...session,
+    compactions: next.length > 0 ? next : undefined,
+    compactionsUpdatedAt: Date.now(),
+  }
 }
