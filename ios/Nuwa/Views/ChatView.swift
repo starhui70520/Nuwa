@@ -183,7 +183,7 @@ struct ChatView: View {
                                     closeDrawer()
                                 } else {
                                     dismissKeyboardAndPanels()
-                                    withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.88)) {
+                                    withAnimation(reduceMotion ? nil : .interpolatingSpring(mass: 1.0, stiffness: 340, damping: 37)) {
                                         drawerOpen = true
                                     }
                                 }
@@ -1387,7 +1387,7 @@ struct ChatView: View {
         }
         sidebarSearchFocus.isFocused = false
         dismissKeyboard()
-        withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.88)) {
+        withAnimation(reduceMotion ? nil : .interpolatingSpring(mass: 1.0, stiffness: 340, damping: 37)) {
             drawerOpen = false
         }
     }
@@ -1485,8 +1485,12 @@ private struct ChatDrawerLayout<Sidebar: View, Surface: View>: View {
     @State private var keepSidebarMounted = false
     @State private var unmountSidebarTask: Task<Void, Never>?
 
-    private var spring: Animation? {
-        reduceMotion ? nil : .spring(response: 0.30, dampingFraction: 0.84)
+    private func drawerSpring(initialVelocity: Double = 0) -> Animation? {
+        guard !reduceMotion else { return nil }
+        let clamped = max(-18, min(18, initialVelocity))
+        // Critically damped (2 * sqrt(340) ≈ 36.9) with continuous finger velocity handoff:
+        // glides seamlessly from finger release with zero mid-air braking and zero left-bezel overshoot.
+        return .interpolatingSpring(mass: 1.0, stiffness: 340, damping: 37, initialVelocity: clamped)
     }
 
     var body: some View {
@@ -1530,7 +1534,7 @@ private struct ChatDrawerLayout<Sidebar: View, Surface: View>: View {
     private func scheduleSidebarUnmount() {
         unmountSidebarTask?.cancel()
         unmountSidebarTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 340_000_000)
+            try? await Task.sleep(nanoseconds: 420_000_000)
             guard !Task.isCancelled, !compactOpen, dragOffset == nil else { return }
             var tx = Transaction(animation: nil)
             tx.disablesAnimations = true
@@ -1548,28 +1552,29 @@ private struct ChatDrawerLayout<Sidebar: View, Surface: View>: View {
         let offset = wide ? inset : dragOffset ?? (compactOpen ? drawerWidth : 0)
         let progress: CGFloat = wide ? 0 : (drawerWidth > 0 ? min(1, max(0, offset / drawerWidth)) : 0)
         let isSmooth = visualTier == .smooth
+        let parallax: CGFloat = isSmooth ? 16 : 24
         let cardScale: CGFloat = (wide || isSmooth) ? 1 : (1 - 0.055 * progress)
         let cornerRadius: CGFloat = (wide || isSmooth) ? 0 : 28 * progress
         let cardShape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-        let anim = wide || dragOffset != nil ? nil : spring
+        let borderOpacity = wide ? 0 : min(1, Double(progress) * 6)
+        let scrimOpacity = wide ? 0 : (colorScheme == .dark ? 0.34 : 0.14) * Double(progress)
 
         return ZStack(alignment: .leading) {
             if shouldRenderSidebar {
                 sidebar
                     .frame(width: drawerWidth, height: size.height)
-                    .offset(x: wide ? 0 : (progress - 1) * (isSmooth ? 16 : 24))
-                    .opacity(wide ? 1 : (isSmooth ? 1 : (0.35 + 0.65 * progress)))
+                    .offset(x: wide ? 0 : (progress - 1) * parallax)
+                    .opacity(wide ? 1 : (isSmooth ? 1 : (0.35 + 0.65 * Double(progress))))
                     .allowsHitTesting(open)
                     .accessibilityHidden(!open)
                     .transition(
                         wide
                             ? .identity
                             : .asymmetric(
-                                insertion: .offset(x: -20).combined(with: .opacity),
+                                insertion: .offset(x: -parallax),
                                 removal: .identity
                             )
                     )
-                    .animation(anim, value: compactOpen)
             }
 
             if isSmooth {
@@ -1577,22 +1582,18 @@ private struct ChatDrawerLayout<Sidebar: View, Surface: View>: View {
                     .frame(width: surfaceWidth, height: size.height)
                     .background(Color.nuwaChatBackground)
                     .overlay(alignment: .leading) {
-                        if progress > 0.005 {
-                            Rectangle()
-                                .fill(Color.nuwaControlBorder)
-                                .frame(width: 0.75)
-                                .allowsHitTesting(false)
-                        }
+                        Rectangle()
+                            .fill(Color.nuwaControlBorder)
+                            .frame(width: 0.75)
+                            .opacity(borderOpacity)
+                            .allowsHitTesting(false)
                     }
                     .overlay {
-                        if progress > 0.005 {
-                            Color.black
-                                .opacity((colorScheme == .dark ? 0.34 : 0.14) * progress)
-                                .allowsHitTesting(false)
-                        }
+                        Color.black
+                            .opacity(scrimOpacity)
+                            .allowsHitTesting(false)
                     }
                     .position(x: offset + surfaceWidth / 2, y: size.height / 2)
-                    .animation(anim, value: compactOpen)
             } else {
                 surface
                     .frame(width: surfaceWidth, height: size.height)
@@ -1602,28 +1603,28 @@ private struct ChatDrawerLayout<Sidebar: View, Surface: View>: View {
                         cardShape
                             .strokeBorder(
                                 colorScheme == .dark
-                                    ? Color.white.opacity(0.08 * progress)
-                                    : Color.black.opacity(0.06 * progress),
-                                lineWidth: progress > 0.005 ? 0.75 : 0
+                                    ? Color.white.opacity(0.08 * Double(progress))
+                                    : Color.black.opacity(0.06 * Double(progress)),
+                                lineWidth: 0.75
                             )
+                            .opacity(borderOpacity)
                             .allowsHitTesting(false)
                     }
                     .background {
-                        if progress > 0.005 {
-                            cardShape
-                                .fill(Color.nuwaChatBackground)
-                                .shadow(
-                                    color: Color.black.opacity((colorScheme == .dark ? 0.42 : 0.10) * progress),
-                                    radius: 18,
-                                    x: -6 * progress,
-                                    y: 0
-                                )
-                        }
+                        cardShape
+                            .fill(Color.nuwaChatBackground)
+                            .shadow(
+                                color: Color.black.opacity(wide ? 0 : (colorScheme == .dark ? 0.42 : 0.10) * Double(progress)),
+                                radius: 18 * progress,
+                                x: -6 * progress,
+                                y: 0
+                            )
+                            .opacity(borderOpacity)
+                            .allowsHitTesting(false)
                     }
                     .scaleEffect(cardScale, anchor: .leading)
                     .nuwaGeometryGroup()
                     .position(x: offset + surfaceWidth / 2, y: size.height / 2)
-                    .animation(anim, value: compactOpen)
             }
         }
         .frame(width: size.width, height: size.height)
@@ -1663,7 +1664,7 @@ private struct ChatDrawerLayout<Sidebar: View, Surface: View>: View {
     }
 
     private func finishDrag(_ translation: CGFloat, _ predictedTranslation: CGFloat) {
-        guard dragOffset != nil, drawerWidth > 0 else { return }
+        guard let activeDrag = dragOffset, drawerWidth > 0 else { return }
         dismissedKeyboardForDrag = false
         let start = compactOpen ? 1.0 : 0
         let current = start + translation / drawerWidth
@@ -1672,7 +1673,11 @@ private struct ChatDrawerLayout<Sidebar: View, Surface: View>: View {
             ? !(current < 0.72 || (current < 0.86 && predicted < 0.55))
             : current > 0.28 || (current > 0.14 && predicted > 0.45)
         if open != compactOpen { dismissKeyboard() }
-        withAnimation(spring) {
+        let targetOffset: CGFloat = open ? drawerWidth : 0
+        let distance = targetOffset - activeDrag
+        let vx = (predictedTranslation - translation) / 0.2
+        let unitVelocity = abs(distance) > 1 ? Double(vx / distance) : 0
+        withAnimation(drawerSpring(initialVelocity: unitVelocity)) {
             compactOpen = open
             dragOffset = nil
         }
@@ -1684,7 +1689,7 @@ private struct ChatDrawerLayout<Sidebar: View, Surface: View>: View {
     private func cancelDrag() {
         dismissedKeyboardForDrag = false
         guard dragOffset != nil else { return }
-        withAnimation(spring) { dragOffset = nil }
+        withAnimation(drawerSpring()) { dragOffset = nil }
         if !compactOpen {
             scheduleSidebarUnmount()
         }
@@ -1870,7 +1875,7 @@ private final class LegacyDrawerPanHostProbeView: UIView, UIGestureRecognizerDel
         simultaneousScrollPans.removeAll { $0.recognizer == nil }
         var view = touch.view
         while let current = view {
-            if current is UIControl || current is UITextField || (current as? UITextView)?.isEditable == true {
+            if current is UIControl || current is UITextField || ((current as? UITextView)?.isEditable == true && current.isFirstResponder) {
                 return false
             }
             if let scroll = current as? UIScrollView, scroll.isScrollEnabled {
