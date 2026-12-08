@@ -202,6 +202,25 @@ private struct TimelineCollection<Row: View>: UIViewRepresentable {
                 guard let self, let view else { return }
                 self.publish(following, from: view)
             }
+            view.onLegacyReconfigureNeeded = { [weak self, weak view] indexPaths in
+                guard let self, let view, let dataSource = self.dataSource, !self.isApplyingSnapshot else { return }
+                var snapshot = dataSource.snapshot()
+                let ids = indexPaths
+                    .compactMap { dataSource.itemIdentifier(for: $0) }
+                    .filter { snapshot.indexOfItem($0) != nil }
+                guard !ids.isEmpty else { return }
+                snapshot.reconfigureItems(ids)
+                self.isApplyingSnapshot = true
+                defer { self.isApplyingSnapshot = false }
+                UIView.performWithoutAnimation {
+                    CATransaction.begin()
+                    CATransaction.setDisableActions(true)
+                    dataSource.apply(snapshot, animatingDifferences: false)
+                    view.setNeedsLayout()
+                    view.layoutIfNeeded()
+                    CATransaction.commit()
+                }
+            }
             let registration = UICollectionView.CellRegistration<TimelineCell<Row>, UUID> { [weak self] cell, _, id in
                 self?.configure(cell, id: id)
             }
@@ -286,18 +305,43 @@ private struct TimelineCollection<Row: View>: UIViewRepresentable {
 
             if disclosureToggled {
                 UIView.performWithoutAnimation {
+                    CATransaction.begin()
+                    CATransaction.setDisableActions(true)
+                    var changedIPs: [IndexPath] = []
                     for case let cell as TimelineCell<Row> in view.visibleCells {
-                        if let id = cell.key?.message.id { configure(cell, id: id) }
+                        if let id = cell.key?.message.id, configure(cell, id: id), let ip = view.indexPath(for: cell) {
+                            changedIPs.append(ip)
+                        }
                     }
-                    view.setNeedsLayout()
-                    view.layoutIfNeeded()
+                    if #available(iOS 16.0, *) {
+                        view.setNeedsLayout()
+                        view.layoutIfNeeded()
+                    } else if !changedIPs.isEmpty {
+                        view.invalidateLegacyCellSizes(at: changedIPs)
+                    } else {
+                        view.setNeedsLayout()
+                        view.layoutIfNeeded()
+                    }
+                    CATransaction.commit()
                 }
                 if !view.isNearBottom {
                     publish(false, from: view)
                 }
             } else if !reloadedFromEmpty && (messagesChanged || appearanceChanged || colorSchemeChanged) {
+                var reconfiguredIPs: [IndexPath] = []
                 for case let cell as TimelineCell<Row> in view.visibleCells {
-                    if let id = cell.key?.message.id { configure(cell, id: id) }
+                    if let id = cell.key?.message.id, configure(cell, id: id), let ip = view.indexPath(for: cell) {
+                        reconfiguredIPs.append(ip)
+                    }
+                }
+                if #available(iOS 16.0, *) {} else if !reconfiguredIPs.isEmpty {
+                    UIView.performWithoutAnimation {
+                        CATransaction.begin()
+                        CATransaction.setDisableActions(true)
+                        view.invalidateLegacyCellSizes(at: reconfiguredIPs)
+                        view.syncBottomOffsetAfterLegacyResizeIfNeeded()
+                        CATransaction.commit()
+                    }
                 }
             }
 
@@ -314,8 +358,9 @@ private struct TimelineCollection<Row: View>: UIViewRepresentable {
             configure(cell, id: id)
         }
 
-        private func configure(_ cell: TimelineCell<Row>, id: UUID) {
-            guard let index = indices[id] else { return }
+        @discardableResult
+        private func configure(_ cell: TimelineCell<Row>, id: UUID) -> Bool {
+            guard let index = indices[id] else { return false }
             let message = renderedMessages[index]
             let appearance = input.appearance
             let isLast = input.messages.last?.id == id
@@ -334,8 +379,9 @@ private struct TimelineCollection<Row: View>: UIViewRepresentable {
                 compactingProgress: (isLast && appearance.isGenerating) ? appearance.compactingProgress : nil,
                 colorScheme: input.colorScheme
             )
-            guard cell.key != key else { return }
+            guard cell.key != key else { return false }
             cell.update(key: key, row: input.row(message))
+            return true
         }
 
         func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
@@ -421,19 +467,120 @@ private struct TimelineCellKey: Equatable {
 
 @MainActor
 private protocol LegacySelfSizingTimelineCell: AnyObject {
+    func flushLegacyHostLayout()
     func needsLegacyHeightInvalidation(for width: CGFloat) -> Bool
+}
+
+/// Neutralizes window/scene safe-area insets on orphan iOS 15 `UIHostingController` instances
+/// without using `.ignoresSafeArea()` (which distorts `UIHostingController.sizeThatFits` height).
+private final class LegacyCellHostingController<Content: View>: UIHostingController<Content> {
+    var onDidLayout: (() -> Void)?
+    private var isAdjustingSafeArea = false
+
+    override func viewSafeAreaInsetsDidChange() {
+        super.viewSafeAreaInsetsDidChange()
+        guard !isAdjustingSafeArea else { return }
+        let current = view.safeAreaInsets
+        guard abs(current.top) > 0.01 || abs(current.left) > 0.01 || abs(current.bottom) > 0.01 || abs(current.right) > 0.01 else {
+            return
+        }
+        isAdjustingSafeArea = true
+        additionalSafeAreaInsets = UIEdgeInsets(
+            top: additionalSafeAreaInsets.top - current.top,
+            left: additionalSafeAreaInsets.left - current.left,
+            bottom: additionalSafeAreaInsets.bottom - current.bottom,
+            right: additionalSafeAreaInsets.right - current.right
+        )
+        isAdjustingSafeArea = false
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        onDidLayout?()
+    }
 }
 
 private final class TimelineCell<Row: View>: UICollectionViewCell, LegacySelfSizingTimelineCell {
     private(set) var key: TimelineCellKey?
 
-    private var legacyHost: UIHostingController<AnyView>?
+    private var legacyHost: LegacyCellHostingController<AnyView>?
+    private var isMeasuringLegacy = false
+    private var pendingLegacyInvalidation = false
+    private var lastInvalidatedLegacyHeight: CGFloat = 0
+
+    override var safeAreaInsets: UIEdgeInsets { .zero }
+
+    private var enclosingTimelineView: TimelineCollectionView? {
+        var cursor = superview
+        while let current = cursor {
+            if let cv = current as? TimelineCollectionView { return cv }
+            cursor = current.superview
+        }
+        return nil
+    }
+
+    func flushLegacyHostLayout() {
+        guard let host = legacyHost else { return }
+        isMeasuringLegacy = true
+        defer { isMeasuringLegacy = false }
+        host.view.invalidateIntrinsicContentSize()
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+    }
+
+    private func measureLegacyHeight(for width: CGFloat, flushLayout: Bool) -> CGFloat? {
+        guard let host = legacyHost, width > 1 else { return nil }
+        if flushLayout {
+            flushLegacyHostLayout()
+        }
+        isMeasuringLegacy = true
+        defer { isMeasuringLegacy = false }
+        let measured = host.sizeThatFits(in: CGSize(width: width, height: .infinity))
+        guard measured.height.isFinite, measured.height > 0 else { return nil }
+        return max(1, ceil(measured.height))
+    }
 
     func needsLegacyHeightInvalidation(for width: CGFloat) -> Bool {
-        guard let host = legacyHost, width > 1 else { return false }
-        host.view.invalidateIntrinsicContentSize()
-        let measured = max(1, ceil(host.sizeThatFits(in: CGSize(width: width, height: CGFloat.greatestFiniteMagnitude)).height))
-        return abs(measured - bounds.height) > 1.0
+        guard let targetHeight = measureLegacyHeight(for: width, flushLayout: true) else { return false }
+        if abs(targetHeight - bounds.height) > 0.5 {
+            lastInvalidatedLegacyHeight = targetHeight
+            return true
+        }
+        return false
+    }
+
+    private func checkLegacyHeightDriftIfNeeded() {
+        guard !isMeasuringLegacy,
+              !pendingLegacyInvalidation,
+              key != nil,
+              bounds.width > 1,
+              bounds.height > 1,
+              window != nil,
+              let measured = measureLegacyHeight(for: bounds.width, flushLayout: false),
+              abs(measured - bounds.height) > 1.0,
+              abs(measured - lastInvalidatedLegacyHeight) > 0.5
+        else { return }
+
+        lastInvalidatedLegacyHeight = measured
+        pendingLegacyInvalidation = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.pendingLegacyInvalidation = false
+            guard self.key != nil,
+                  self.window != nil,
+                  let cv = self.enclosingTimelineView,
+                  let ip = cv.indexPath(for: self),
+                  let latest = self.measureLegacyHeight(for: self.bounds.width, flushLayout: false),
+                  abs(latest - self.bounds.height) > 1.0
+            else { return }
+            UIView.performWithoutAnimation {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                cv.invalidateLegacyCellSizes(at: [ip])
+                cv.syncBottomOffsetAfterLegacyResizeIfNeeded()
+                CATransaction.commit()
+            }
+        }
     }
 
     override func preferredLayoutAttributesFitting(
@@ -450,14 +597,15 @@ private final class TimelineCell<Row: View>: UICollectionViewCell, LegacySelfSiz
             }
             return fitted
         } else {
-            let fitted = super.preferredLayoutAttributesFitting(layoutAttributes)
-            if let host = legacyHost {
-                let targetWidth = layoutAttributes.size.width
-                if targetWidth > 1 {
-                    let measured = host.sizeThatFits(in: CGSize(width: targetWidth, height: CGFloat.greatestFiniteMagnitude))
-                    fitted.size.width = targetWidth
-                    fitted.size.height = max(1, ceil(measured.height))
-                }
+            let targetWidth = layoutAttributes.size.width
+            let fitted: UICollectionViewLayoutAttributes
+            if targetWidth > 1,
+               let measuredHeight = measureLegacyHeight(for: targetWidth, flushLayout: false),
+               let copied = layoutAttributes.copy() as? UICollectionViewLayoutAttributes {
+                copied.size = CGSize(width: targetWidth, height: measuredHeight)
+                fitted = copied
+            } else {
+                fitted = super.preferredLayoutAttributesFitting(layoutAttributes)
             }
             let scale = max(1, traitCollection.displayScale)
             let deltaInPixels = abs(fitted.size.height - proposedHeight) * scale
@@ -471,6 +619,7 @@ private final class TimelineCell<Row: View>: UICollectionViewCell, LegacySelfSiz
     override func prepareForReuse() {
         super.prepareForReuse()
         key = nil
+        lastInvalidatedLegacyHeight = 0
         if #available(iOS 16.0, *) {
             contentConfiguration = nil
         } else {
@@ -480,6 +629,7 @@ private final class TimelineCell<Row: View>: UICollectionViewCell, LegacySelfSiz
 
     func update(key: TimelineCellKey, row: Row) {
         self.key = key
+        lastInvalidatedLegacyHeight = 0
         contentView.clipsToBounds = false
         let wrapped = row
             .environment(\.colorScheme, key.colorScheme)
@@ -491,22 +641,28 @@ private final class TimelineCell<Row: View>: UICollectionViewCell, LegacySelfSiz
             }
             .margins(.all, 0)
         } else {
-            // Prevent UIHostingController on iOS 15 from injecting window/keyboard safe-area padding
-            // inside individual collection view cells as they scroll near screen edges.
-            let root = AnyView(wrapped.ignoresSafeArea())
+            let root = AnyView(wrapped.fixedSize(horizontal: false, vertical: true))
             if let host = legacyHost {
                 host.rootView = root
                 host.view.invalidateIntrinsicContentSize()
+                host.view.setNeedsLayout()
             } else {
-                let host = UIHostingController(rootView: root)
+                let host = LegacyCellHostingController(rootView: root)
                 host.view.backgroundColor = .clear
                 host.view.translatesAutoresizingMaskIntoConstraints = false
+                host.view.setContentCompressionResistancePriority(.required, for: .vertical)
+                host.view.setContentHuggingPriority(.defaultLow, for: .vertical)
+                host.onDidLayout = { [weak self] in
+                    self?.checkLegacyHeightDriftIfNeeded()
+                }
                 contentView.addSubview(host.view)
+                let bottomConstraint = host.view.bottomAnchor.constraint(equalTo: contentView.bottomAnchor)
+                bottomConstraint.priority = .defaultHigh
                 NSLayoutConstraint.activate([
                     host.view.topAnchor.constraint(equalTo: contentView.topAnchor),
                     host.view.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
                     host.view.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
-                    host.view.bottomAnchor.constraint(equalTo: contentView.bottomAnchor),
+                    bottomConstraint,
                 ])
                 legacyHost = host
             }
@@ -520,6 +676,7 @@ private final class TimelineCollectionView: UICollectionView {
     var followsLatest = true
     var usesSystemSafeAreaBars = false
     var onDisclosureSettled: ((Bool) -> Void)?
+    var onLegacyReconfigureNeeded: (([IndexPath]) -> Void)?
     private var isStreaming = false
     private var lastItemIndex = -1
     private var isSyncingStreaming = false
@@ -634,9 +791,7 @@ private final class TimelineCollectionView: UICollectionView {
                     heightChanged = cell.needsLegacyHeightInvalidation(for: bounds.width)
                 }
                 if heightChanged {
-                    collectionViewLayout.invalidateLayout()
-                    setNeedsLayout()
-                    layoutIfNeeded()
+                    invalidateLegacyCellSizes(at: [lastIP])
                 }
                 if followsLatest && !animatingBoundary {
                     setOffsetImmediate(bottomOffset)
@@ -644,6 +799,77 @@ private final class TimelineCollectionView: UICollectionView {
                 CATransaction.commit()
             }
         }
+    }
+
+    /// Explicitly feeds updated self-sized cell heights into `UICollectionViewCompositionalLayout`'s
+    /// preferred-sizes solver on iOS 15, falling back to `reconfigureItems` if any item height remains stale.
+    @discardableResult
+    func invalidateLegacyCellSizes(at indexPaths: [IndexPath]) -> Bool {
+        guard bounds.width > 1, !indexPaths.isEmpty else { return false }
+        let uniqueSorted = Array(Set(indexPaths)).filter { isValidIndexPath($0) }.sorted()
+        guard !uniqueSorted.isEmpty else { return false }
+
+        var invalidatedAny = false
+        var expectedHeights: [(IndexPath, CGFloat)] = []
+
+        for ip in uniqueSorted {
+            guard let cell = cellForItem(at: ip),
+                  let original = collectionViewLayout.layoutAttributesForItem(at: ip)
+            else { continue }
+
+            if let legacyCell = cell as? LegacySelfSizingTimelineCell {
+                legacyCell.flushLegacyHostLayout()
+            }
+            guard let originalCopy = original.copy() as? UICollectionViewLayoutAttributes else { continue }
+            if originalCopy.size.width <= 1 {
+                originalCopy.size.width = bounds.width
+            }
+            let preferred = cell.preferredLayoutAttributesFitting(originalCopy)
+            expectedHeights.append((ip, preferred.size.height))
+
+            if abs(preferred.size.height - original.size.height) > 0.5 {
+                if collectionViewLayout.shouldInvalidateLayout(
+                    forPreferredLayoutAttributes: preferred,
+                    withOriginalAttributes: original
+                ) {
+                    let context = collectionViewLayout.invalidationContext(
+                        forPreferredLayoutAttributes: preferred,
+                        withOriginalAttributes: original
+                    )
+                    collectionViewLayout.invalidateLayout(with: context)
+                }
+                invalidatedAny = true
+            }
+        }
+
+        if invalidatedAny {
+            setNeedsLayout()
+            layoutIfNeeded()
+        }
+
+        var unresolved: [IndexPath] = []
+        for (ip, targetHeight) in expectedHeights {
+            let solvedHeight = collectionViewLayout.layoutAttributesForItem(at: ip)?.size.height ?? 0
+            if abs(solvedHeight - targetHeight) > 1.0 {
+                unresolved.append(ip)
+            }
+        }
+        if !unresolved.isEmpty {
+            onLegacyReconfigureNeeded?(unresolved)
+            invalidatedAny = true
+        }
+        return invalidatedAny
+    }
+
+    func syncBottomOffsetAfterLegacyResizeIfNeeded() {
+        guard disclosureAnchor == nil,
+              followsLatest,
+              !animatingBoundary,
+              !isDragging,
+              !isTracking,
+              !isDecelerating
+        else { return }
+        setOffsetImmediate(bottomOffset)
     }
 
     func applyInsets(top: CGFloat, bottom: CGFloat, hardwareTop: CGFloat, hardwareBottom: CGFloat) {

@@ -1310,6 +1310,7 @@ struct ChatView: View {
                 }
             }
         }
+        .fixedSize(horizontal: false, vertical: true)
     }
 
     private func dismissKeyboardAndPanels() {

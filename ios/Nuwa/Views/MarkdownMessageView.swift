@@ -762,6 +762,7 @@ struct MarkdownMessageView: View, Equatable {
                         }
                     }
                 }
+                .fixedSize(horizontal: false, vertical: true)
                 .padding(.top, 2)
             }
         }
@@ -830,6 +831,7 @@ private struct MarkdownBlockRowView: View, Equatable {
                     .modifier(ConditionalTextSelection(enabled: selectionEnabled))
                     .fixedSize(horizontal: false, vertical: true)
             }
+            .fixedSize(horizontal: false, vertical: true)
             .padding(.vertical, 4)
 
         case .code(let language, let code):
@@ -881,6 +883,7 @@ private struct MarkdownTableView: View {
                     .strokeBorder(Color.primary.opacity(0.1), lineWidth: 0.75)
             )
         }
+        .fixedSize(horizontal: false, vertical: true)
     }
 
     @available(iOS 16.0, *)
@@ -1003,6 +1006,7 @@ private struct CodeBlockView: View {
                     .padding(12)
                     .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
             }
+            .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
