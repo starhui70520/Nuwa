@@ -413,7 +413,11 @@ enum RankChordAccountService {
 
     @discardableResult
     static func uploadAvatar(settings: SettingsStore, image: UIImage) async throws -> RankChordAccountUser {
-        let prepared = prepareAvatarJPEG(image)
+        let prepared: Data? = await Task.detached(priority: .userInitiated) {
+            autoreleasepool {
+                prepareAvatarJPEG(image)
+            }
+        }.value
         guard let imageData = prepared, imageData.count <= 2 * 1024 * 1024 else {
             throw RankChordApiError(status: 413, code: "avatar_too_large", message: "头像图片不能超过 2 MB")
         }
@@ -430,13 +434,18 @@ enum RankChordAccountService {
     }
 
     private static func prepareAvatarJPEG(_ image: UIImage) -> Data? {
-        let side = min(512, min(image.size.width, image.size.height))
-        let targetSize = CGSize(width: max(1, side), height: max(1, side))
-        let renderer = UIGraphicsImageRenderer(size: targetSize)
+        let pixelW = image.size.width * image.scale
+        let pixelH = image.size.height * image.scale
+        let side = min(512, min(pixelW, pixelH))
+        let targetSize = CGSize(width: max(1, floor(side)), height: max(1, floor(side)))
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(size: targetSize, format: format)
         let rendered = renderer.image { _ in
-            let scale = max(targetSize.width / max(1, image.size.width), targetSize.height / max(1, image.size.height))
-            let drawW = image.size.width * scale
-            let drawH = image.size.height * scale
+            let scale = max(targetSize.width / max(1, pixelW), targetSize.height / max(1, pixelH))
+            let drawW = pixelW * scale
+            let drawH = pixelH * scale
             let rect = CGRect(
                 x: (targetSize.width - drawW) / 2,
                 y: (targetSize.height - drawH) / 2,
@@ -515,13 +524,20 @@ enum RankChordAccountService {
         }
     }
 
-    static func beijingDateString(for date: Date = Date()) -> String {
+    private static let beijingDateLock = NSLock()
+    private static let beijingDateFormatter: DateFormatter = {
         let df = DateFormatter()
         df.calendar = Calendar(identifier: .gregorian)
         df.locale = Locale(identifier: "en_US_POSIX")
         df.timeZone = TimeZone(secondsFromGMT: 8 * 3600)
         df.dateFormat = "yyyy-MM-dd"
-        return df.string(from: date)
+        return df
+    }()
+
+    static func beijingDateString(for date: Date = Date()) -> String {
+        beijingDateLock.lock()
+        defer { beijingDateLock.unlock() }
+        return beijingDateFormatter.string(from: date)
     }
 
     /// 每日首次打开签到（POST /v1/user/checkin）。仅在服务端开启 daily_random 且实际获赠时返回 toast 文案，限时免费期完全静默隐藏。

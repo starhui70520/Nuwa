@@ -2,7 +2,8 @@ import SwiftUI
 import UIKit
 
 enum ChatMemoryBudget {
-    static let isConstrainedDevice = ProcessInfo.processInfo.physicalMemory <= 4 * 1024 * 1024 * 1024
+    /// Treats ≤4GB unified-RAM iOS/iPadOS devices (<5 GiB physical memory) as memory-constrained.
+    static let isConstrainedDevice = ProcessInfo.processInfo.physicalMemory < 5 * 1024 * 1024 * 1024
 }
 
 @main
@@ -34,6 +35,7 @@ struct NuwaApp: App {
                 }
             }
             .environment(\.nuwaFontScale, CGFloat(settings.chatFontSize / 16.0))
+            .environment(\.nuwaVisualTier, settings.effectiveVisualTier)
             .preferredColorScheme(settings.themePreference.colorScheme)
             .tint(Color.nuwaBrand)
             .task {

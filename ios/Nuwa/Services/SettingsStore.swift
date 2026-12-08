@@ -33,6 +33,27 @@ enum TtsVoiceOption: String, Codable, CaseIterable, Identifiable {
     }
 }
 
+private final class SettingsNotificationObserverBag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var tokens: [NSObjectProtocol] = []
+
+    func store(_ newTokens: [NSObjectProtocol]) {
+        lock.lock()
+        tokens.append(contentsOf: newTokens)
+        lock.unlock()
+    }
+
+    deinit {
+        lock.lock()
+        let current = tokens
+        tokens.removeAll()
+        lock.unlock()
+        for token in current {
+            NotificationCenter.default.removeObserver(token)
+        }
+    }
+}
+
 @MainActor
 final class SettingsStore: ObservableObject {
     private enum Keys {
@@ -65,6 +86,7 @@ final class SettingsStore: ObservableObject {
         static let location = "nuwa.location"
         static let locale = "nuwa.locale"
         static let themePreference = "nuwa.themePreference"
+        static let visualEffectMode = "nuwa.visualEffectMode"
         static let chatFontSize = "nuwa.chatFontSize"
         static let systemPrompt = "nuwa.systemPrompt"
         static let cachedBalance = "nuwa.cachedBalance"
@@ -208,6 +230,27 @@ final class SettingsStore: ObservableObject {
         didSet { UserDefaults.standard.set(themePreference.rawValue, forKey: Keys.themePreference) }
     }
 
+    @Published var visualEffectMode: VisualEffectMode {
+        didSet { UserDefaults.standard.set(visualEffectMode.rawValue, forKey: Keys.visualEffectMode) }
+    }
+
+    @Published private(set) var isLowPowerMode: Bool = ProcessInfo.processInfo.isLowPowerModeEnabled
+    @Published private(set) var isReduceTransparency: Bool = UIAccessibility.isReduceTransparencyEnabled
+
+    var effectiveVisualTier: NuwaVisualTier {
+        switch visualEffectMode {
+        case .smooth:
+            return .smooth
+        case .visual:
+            return .visual
+        case .auto:
+            if ChatMemoryBudget.isConstrainedDevice || isLowPowerMode || isReduceTransparency {
+                return .smooth
+            }
+            return .visual
+        }
+    }
+
     @Published var chatFontSize: Double {
         didSet { UserDefaults.standard.set(chatFontSize, forKey: Keys.chatFontSize) }
     }
@@ -220,6 +263,7 @@ final class SettingsStore: ObservableObject {
     @Published var isLoadingBalance = false
 
     private var lastBalanceRefreshAt: Date?
+    private let notificationBag = SettingsNotificationObserverBag()
 
     init() {
         let defaults = UserDefaults.standard
@@ -309,6 +353,7 @@ final class SettingsStore: ObservableObject {
         }
         locale = AppLocale(rawValue: defaults.string(forKey: Keys.locale) ?? "") ?? .zhCN
         themePreference = ThemePreference(rawValue: defaults.string(forKey: Keys.themePreference) ?? "") ?? .system
+        visualEffectMode = VisualEffectMode(rawValue: defaults.string(forKey: Keys.visualEffectMode) ?? "") ?? .auto
         let storedSize = defaults.double(forKey: Keys.chatFontSize)
         chatFontSize = storedSize >= 12 && storedSize <= 22 ? storedSize : 16
         systemPrompt = defaults.string(forKey: Keys.systemPrompt) ?? ""
@@ -321,6 +366,32 @@ final class SettingsStore: ObservableObject {
         if hasActiveCredential && !migrationPromptHandled {
             showMigrationPrompt = true
         }
+
+        let powerToken = NotificationCenter.default.addObserver(
+            forName: .NSProcessInfoPowerStateDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            let lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+            Task { @MainActor [weak self] in
+                if self?.isLowPowerMode != lowPower {
+                    self?.isLowPowerMode = lowPower
+                }
+            }
+        }
+        let reduceToken = NotificationCenter.default.addObserver(
+            forName: UIAccessibility.reduceTransparencyStatusDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            let reduced = UIAccessibility.isReduceTransparencyEnabled
+            Task { @MainActor [weak self] in
+                if self?.isReduceTransparency != reduced {
+                    self?.isReduceTransparency = reduced
+                }
+            }
+        }
+        notificationBag.store([powerToken, reduceToken])
     }
 
     var deepSeekBalanceText: String? { accountBalance?.formatted }

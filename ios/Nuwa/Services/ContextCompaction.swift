@@ -838,10 +838,24 @@ enum ContextCompaction {
 
     // MARK: - V1 Pure-Local Zero-Latency Memory Recall (Nuwa E2 Append-Only Dedup)
 
-    private static func extractRecallTerms(_ text: String) -> [String] {
+    private static let maxRecallQuerySampleChars = 800
+    private static let maxRecallTerms = 96
+
+    private static func sampleQueryForRecall(_ text: String) -> String {
+        guard text.count > maxRecallQuerySampleChars else { return text }
+        let headCount = 500
+        let tailCount = maxRecallQuerySampleChars - headCount
+        let head = text.prefix(headCount)
+        let tail = text.suffix(tailCount)
+        return "\(head)\n\(tail)"
+    }
+
+    private static func extractRecallTerms(_ rawText: String) -> [String] {
+        let text = sampleQueryForRecall(rawText)
         var terms = Set<String>()
         var ordered: [String] = []
         func insert(_ term: String) {
+            guard ordered.count < maxRecallTerms else { return }
             if terms.insert(term).inserted {
                 ordered.append(term)
             }
@@ -849,16 +863,9 @@ enum ContextCompaction {
 
         let nsRange = NSRange(text.startIndex..., in: text)
 
-        if let regex = asciiTermRegex {
-            for match in regex.matches(in: text, options: [], range: nsRange) {
-                if let range = Range(match.range, in: text) {
-                    insert(String(text[range]).lowercased())
-                }
-            }
-        }
-
         if let regex = quotedTermRegex {
             for match in regex.matches(in: text, options: [], range: nsRange) {
+                if ordered.count >= maxRecallTerms { break }
                 if match.numberOfRanges >= 2, let range = Range(match.range(at: 1), in: text) {
                     let phrase = String(text[range]).trimmingCharacters(in: .whitespacesAndNewlines)
                     if !phrase.isEmpty && !recallStopWords.contains(phrase) {
@@ -868,12 +875,23 @@ enum ContextCompaction {
             }
         }
 
+        if let regex = asciiTermRegex {
+            for match in regex.matches(in: text, options: [], range: nsRange) {
+                if ordered.count >= maxRecallTerms { break }
+                if let range = Range(match.range, in: text) {
+                    insert(String(text[range]).lowercased())
+                }
+            }
+        }
+
         if let regex = cjkSegmentRegex {
             for match in regex.matches(in: text, options: [], range: nsRange) {
+                if ordered.count >= maxRecallTerms { break }
                 if let range = Range(match.range, in: text) {
                     let chars = Array(text[range])
-                    for n in 2...3 where chars.count >= n {
+                    for n in [3, 2] where chars.count >= n {
                         for i in 0...(chars.count - n) {
+                            if ordered.count >= maxRecallTerms { break }
                             let gram = String(chars[i..<(i + n)])
                             if !recallStopWords.contains(gram) {
                                 insert(gram)

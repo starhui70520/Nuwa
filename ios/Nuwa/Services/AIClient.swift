@@ -615,6 +615,30 @@ enum AIClient {
         baseUrl: String,
         apiProtocol: ApiProtocol = .anthropic
     ) async throws -> String {
+        try await uploadFile(
+            fileURL: nil,
+            fallbackData: data,
+            fileName: fileName,
+            mimeType: mimeType,
+            purpose: purpose,
+            secret: secret,
+            useAccount: useAccount,
+            baseUrl: baseUrl,
+            apiProtocol: apiProtocol
+        )
+    }
+
+    static func uploadFile(
+        fileURL: URL?,
+        fallbackData: Data? = nil,
+        fileName: String,
+        mimeType: String,
+        purpose: String?,
+        secret: String,
+        useAccount: Bool,
+        baseUrl: String,
+        apiProtocol: ApiProtocol = .anthropic
+    ) async throws -> String {
         let isOpenAI = !useAccount && apiProtocol == .openai
         let resolvedURL: URL? = isOpenAI
             ? resolveOpenAIEndpoint(baseUrl, endpoint: "files")
@@ -623,22 +647,54 @@ enum AIClient {
             throw AIClientError.invalidURL
         }
         let boundary = "Boundary-\(UUID().uuidString)"
-        var body = Data()
+        let tempMultipartURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nuwa_upload_\(UUID().uuidString).multipart")
+        defer { try? FileManager.default.removeItem(at: tempMultipartURL) }
 
-        // DeepSeek OpenAI Files API 要求 purpose 必填且必须排在 file 字段之前（图片使用 user_data）
         let effectivePurpose: String? = isOpenAI ? (purpose ?? "user_data") : purpose
-        if let effectivePurpose {
-            body.append("--\(boundary)\r\n".data(using: .utf8)!)
-            body.append("Content-Disposition: form-data; name=\"purpose\"\r\n\r\n".data(using: .utf8)!)
-            body.append("\(effectivePurpose)\r\n".data(using: .utf8)!)
-        }
-
         let safeMime = mimeType.isEmpty ? "application/octet-stream" : mimeType
-        body.append("--\(boundary)\r\n".data(using: .utf8)!)
-        body.append("Content-Disposition: form-data; name=\"file\"; filename=\"\(fileName)\"\r\n".data(using: .utf8)!)
-        body.append("Content-Type: \(safeMime)\r\n\r\n".data(using: .utf8)!)
-        body.append(data)
-        body.append("\r\n--\(boundary)--\r\n".data(using: .utf8)!)
+
+        try await Task.detached(priority: .userInitiated) {
+            FileManager.default.createFile(atPath: tempMultipartURL.path, contents: nil)
+            let writer = try FileHandle(forWritingTo: tempMultipartURL)
+            defer { try? writer.close() }
+
+            var preamble = ""
+            if let effectivePurpose {
+                preamble += "--\(boundary)\r\n"
+                preamble += "Content-Disposition: form-data; name=\"purpose\"\r\n\r\n"
+                preamble += "\(effectivePurpose)\r\n"
+            }
+            preamble += "--\(boundary)\r\n"
+            preamble += "Content-Disposition: form-data; name=\"file\"; filename=\"\(fileName)\"\r\n"
+            preamble += "Content-Type: \(safeMime)\r\n\r\n"
+            if let preambleData = preamble.data(using: .utf8) {
+                try writer.write(contentsOf: preambleData)
+            }
+
+            if let fileURL, FileManager.default.fileExists(atPath: fileURL.path) {
+                let reader = try FileHandle(forReadingFrom: fileURL)
+                defer { try? reader.close() }
+                while true {
+                    let shouldContinue: Bool = try autoreleasepool {
+                        guard let chunk = try reader.read(upToCount: 256 * 1024), !chunk.isEmpty else {
+                            return false
+                        }
+                        try writer.write(contentsOf: chunk)
+                        return true
+                    }
+                    if !shouldContinue { break }
+                }
+            } else if let fallbackData {
+                try writer.write(contentsOf: fallbackData)
+            } else {
+                throw AIClientError.uploadFailed("本地附件文件不存在")
+            }
+
+            if let epilogueData = "\r\n--\(boundary)--\r\n".data(using: .utf8) {
+                try writer.write(contentsOf: epilogueData)
+            }
+        }.value
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
@@ -656,12 +712,11 @@ enum AIClient {
                 request.setValue(secret, forHTTPHeaderField: "x-api-key")
             }
         }
-        request.httpBody = body
 
         let respData: Data
         let response: URLResponse
         do {
-            (respData, response) = try await URLSession.shared.data(for: request)
+            (respData, response) = try await URLSession.shared.upload(for: request, fromFile: tempMultipartURL)
         } catch {
             if error is CancellationError || (error as? URLError)?.code == .cancelled {
                 throw error
@@ -1593,25 +1648,57 @@ enum AIClient {
         }
     }
 
-    private static let maxOpenAIInlineImages = 16
+    private static var maxOpenAIInlineImages: Int {
+        ChatMemoryBudget.isConstrainedDevice ? 8 : 16
+    }
     private static let maxOpenAIInlineImageBytes = 20 * 1024 * 1024
+
+    /// Serializes JSON request payloads inside an `autoreleasepool` and streams bodies >512KB from a
+    /// temporary file via `httpBodyStream` so multimodal base64 payloads aren't duplicated in URLSession RAM.
+    private static func attachStreamingJSONBody(_ jsonObject: [String: Any], to request: inout URLRequest) throws -> URL? {
+        var tempURL: URL?
+        var inlineData: Data?
+        var serializedCount = 0
+        try autoreleasepool {
+            let encoded = try JSONSerialization.data(withJSONObject: jsonObject)
+            serializedCount = encoded.count
+            if encoded.count > 512 * 1024 {
+                let spill = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("nuwa_req_\(UUID().uuidString).json")
+                try encoded.write(to: spill, options: [.atomic])
+                tempURL = spill
+            } else {
+                inlineData = encoded
+            }
+        }
+        if let spill = tempURL, let stream = InputStream(url: spill) {
+            request.httpBodyStream = stream
+            request.setValue(String(serializedCount), forHTTPHeaderField: "Content-Length")
+            return spill
+        }
+        request.httpBody = inlineData
+        return nil
+    }
 
     private static func buildOpenAIImagePart(for file: FileAttachment) -> [String: Any]? {
         guard file.isImage,
-              let url = AttachmentStore.localURL(for: file),
-              let rawData = try? Data(contentsOf: url),
-              !rawData.isEmpty
+              let url = AttachmentStore.localURL(for: file)
         else { return nil }
-        let normalized = AttachmentStore.normalizeImageForUpload(data: rawData, fileName: file.name)
-        guard !normalized.data.isEmpty, normalized.data.count <= maxOpenAIInlineImageBytes else {
-            return nil
+        return autoreleasepool {
+            guard let rawData = try? Data(contentsOf: url, options: [.mappedIfSafe]),
+                  !rawData.isEmpty
+            else { return nil }
+            let normalized = AttachmentStore.normalizeImageForUpload(data: rawData, fileName: file.name)
+            guard !normalized.data.isEmpty, normalized.data.count <= maxOpenAIInlineImageBytes else {
+                return nil
+            }
+            let mime = normalized.mimeType.isEmpty ? "image/jpeg" : normalized.mimeType
+            let dataUrl = "data:\(mime);base64,\(normalized.data.base64EncodedString())"
+            return [
+                "type": "image_url",
+                "image_url": ["url": dataUrl],
+            ]
         }
-        let mime = normalized.mimeType.isEmpty ? "image/jpeg" : normalized.mimeType
-        let dataUrl = "data:\(mime);base64,\(normalized.data.base64EncodedString())"
-        return [
-            "type": "image_url",
-            "image_url": ["url": dataUrl],
-        ]
     }
 
     private static func makeOpenAIFilePart(fileId: String, style: OpenAIFileBlockStyle) -> [String: Any] {
@@ -1814,7 +1901,12 @@ enum AIClient {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("Bearer \(params.secret)", forHTTPHeaderField: "Authorization")
         request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
-        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        let bodySpillURL = try attachStreamingJSONBody(body, to: &request)
+        defer {
+            if let bodySpillURL {
+                try? FileManager.default.removeItem(at: bodySpillURL)
+            }
+        }
 
         let (bytes, response) = try await streamSession.bytes(for: request)
         guard let http = response as? HTTPURLResponse else {
@@ -2071,28 +2163,35 @@ enum AIClient {
     }
 
     private static func buildGeminiInlinePart(for file: FileAttachment, remainingBytes: inout Int) -> [String: Any]? {
-        guard let url = AttachmentStore.localURL(for: file),
-              let rawData = try? Data(contentsOf: url),
-              !rawData.isEmpty
-        else { return nil }
-        let finalData: Data
-        let mime: String
-        if file.isImage {
-            let normalized = AttachmentStore.normalizeImageForUpload(data: rawData, fileName: file.name)
-            finalData = normalized.data
-            mime = inferGeminiMimeType(mimeType: normalized.mimeType, fileName: normalized.fileName)
-        } else {
-            finalData = rawData
-            mime = inferGeminiMimeType(mimeType: file.mimeType, fileName: file.name)
+        guard let url = AttachmentStore.localURL(for: file) else { return nil }
+        var consumedBytes = 0
+        let part: [String: Any]? = autoreleasepool {
+            guard let rawData = try? Data(contentsOf: url, options: [.mappedIfSafe]),
+                  !rawData.isEmpty
+            else { return nil }
+            let finalData: Data
+            let mime: String
+            if file.isImage {
+                let normalized = AttachmentStore.normalizeImageForUpload(data: rawData, fileName: file.name)
+                finalData = normalized.data
+                mime = inferGeminiMimeType(mimeType: normalized.mimeType, fileName: normalized.fileName)
+            } else {
+                finalData = rawData
+                mime = inferGeminiMimeType(mimeType: file.mimeType, fileName: file.name)
+            }
+            guard !finalData.isEmpty, finalData.count <= remainingBytes else { return nil }
+            consumedBytes = finalData.count
+            return [
+                "inlineData": [
+                    "mimeType": mime,
+                    "data": finalData.base64EncodedString(),
+                ],
+            ]
         }
-        guard !finalData.isEmpty, finalData.count <= remainingBytes else { return nil }
-        remainingBytes -= finalData.count
-        return [
-            "inlineData": [
-                "mimeType": mime,
-                "data": finalData.base64EncodedString(),
-            ],
-        ]
+        if part != nil {
+            remainingBytes -= consumedBytes
+        }
+        return part
     }
 
     private static func buildGeminiUserParts(
@@ -2269,7 +2368,12 @@ enum AIClient {
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.setValue(params.secret, forHTTPHeaderField: "x-goog-api-key")
             request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
-            request.httpBody = try JSONSerialization.data(withJSONObject: body)
+            let bodySpillURL = try attachStreamingJSONBody(body, to: &request)
+            defer {
+                if let bodySpillURL {
+                    try? FileManager.default.removeItem(at: bodySpillURL)
+                }
+            }
 
             let (bytes, response) = try await streamSession.bytes(for: request)
             guard let http = response as? HTTPURLResponse else {

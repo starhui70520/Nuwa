@@ -2,6 +2,27 @@ import AVFoundation
 import Foundation
 import Speech
 
+private final class AudioNotificationObserverBag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var tokens: [NSObjectProtocol] = []
+
+    func store(_ newTokens: [NSObjectProtocol]) {
+        lock.lock()
+        tokens.append(contentsOf: newTokens)
+        lock.unlock()
+    }
+
+    deinit {
+        lock.lock()
+        let current = tokens
+        tokens.removeAll()
+        lock.unlock()
+        for token in current {
+            NotificationCenter.default.removeObserver(token)
+        }
+    }
+}
+
 @MainActor
 final class SpeechMeterStore: ObservableObject {
     @Published var recordingSeconds: Int = 0
@@ -72,6 +93,12 @@ final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelega
     private var ttsTask: Task<Void, Never>?
     private var pcmEngine: AVAudioEngine?
     private var pcmPlayerNode: AVAudioPlayerNode?
+    private var speechGeneration: UInt64 = 0
+    private weak var activeUtterance: AVSpeechUtterance?
+    private var isStartingRecording = false
+    private var tapInstalled = false
+    private var capturedSampleRate: Int = 16000
+    private let audioObserverBag = AudioNotificationObserverBag()
 
     // For cloud ASR fallback (records mono PCM WAV off main thread)
     private let cloudCapture = CloudAudioCaptureState()
@@ -83,6 +110,47 @@ final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelega
     override init() {
         super.init()
         synthesizer.delegate = self
+        registerAudioSessionObservers()
+    }
+
+    private func registerAudioSessionObservers() {
+        let nc = NotificationCenter.default
+        let interruptionToken = nc.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            let rawType = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if rawType == AVAudioSession.InterruptionType.began.rawValue {
+                    if self.isRecording {
+                        self.finishRecording()
+                    }
+                    if self.isSpeaking {
+                        self.stopSpeaking()
+                    }
+                }
+            }
+        }
+        let resetToken = nc.addObserver(
+            forName: AVAudioSession.mediaServicesWereResetNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.stopSpeaking()
+                self.cancelRecording()
+                self.audioEngine = AVAudioEngine()
+            }
+        }
+        audioObserverBag.store([interruptionToken, resetToken])
+    }
+
+    private func deactivateAudioSessionIfIdle() {
+        guard !isSpeaking && !isRecording && !isStartingRecording else { return }
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 
     // MARK: - Read Aloud (Native + Cloud DeepSeek TTS /v1/tools/tts)
@@ -130,6 +198,8 @@ final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelega
             utterance.voice = AVSpeechSynthesisVoice(language: lang)
         }
         utterance.rate = AVSpeechUtteranceDefaultSpeechRate
+        speechGeneration &+= 1
+        activeUtterance = utterance
         speakingMessageId = messageId
         isSpeaking = true
         synthesizer.speak(utterance)
@@ -161,6 +231,8 @@ final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelega
     }
 
     private func speakCloud(messageId: UUID, text: String, settings: SettingsStore) {
+        speechGeneration &+= 1
+        let gen = speechGeneration
         speakingMessageId = messageId
         isSpeaking = true
         let key = settings.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -169,6 +241,7 @@ final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelega
 
         ttsTask = Task {
             guard let url = URL(string: "\(origin)/v1/tools/tts") else {
+                guard self.speechGeneration == gen else { return }
                 speakNative(messageId: messageId, text: text, voiceOption: settings.ttsVoice)
                 return
             }
@@ -187,20 +260,25 @@ final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelega
             do {
                 let (data, response) = try await URLSession.shared.data(for: request)
                 try Task.checkCancellation()
+                guard self.speechGeneration == gen else { return }
                 guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode), !data.isEmpty else {
                     speakNative(messageId: messageId, text: text, voiceOption: settings.ttsVoice)
                     return
                 }
-                playPCM24kHz(data: data)
+                playPCM24kHz(data: data, generation: gen)
             } catch is CancellationError {
-                stopSpeaking()
+                if self.speechGeneration == gen {
+                    stopSpeaking()
+                }
             } catch {
-                speakNative(messageId: messageId, text: text, voiceOption: settings.ttsVoice)
+                if self.speechGeneration == gen {
+                    speakNative(messageId: messageId, text: text, voiceOption: settings.ttsVoice)
+                }
             }
         }
     }
 
-    private func playPCM24kHz(data: Data) {
+    private func playPCM24kHz(data: Data, generation: UInt64) {
         do {
             let session = AVAudioSession.sharedInstance()
             try session.setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
@@ -218,7 +296,8 @@ final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelega
             try engine.start()
 
             let frameCount = UInt32(data.count / 2)
-            guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount) else {
+            guard frameCount > 0,
+                  let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount) else {
                 stopSpeaking()
                 return
             }
@@ -233,17 +312,22 @@ final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelega
             pcmEngine = engine
             pcmPlayerNode = player
             player.scheduleBuffer(buffer) { [weak self] in
-                Task { @MainActor in
-                    self?.stopSpeaking()
+                Task { @MainActor [weak self] in
+                    guard let self, self.speechGeneration == generation else { return }
+                    self.stopSpeaking()
                 }
             }
             player.play()
         } catch {
-            stopSpeaking()
+            if speechGeneration == generation {
+                stopSpeaking()
+            }
         }
     }
 
     func stopSpeaking() {
+        speechGeneration &+= 1
+        activeUtterance = nil
         ttsTask?.cancel()
         ttsTask = nil
         pcmPlayerNode?.stop()
@@ -255,19 +339,26 @@ final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelega
         }
         isSpeaking = false
         speakingMessageId = nil
+        deactivateAudioSessionIfIdle()
     }
 
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
-        Task { @MainActor in
+        Task { @MainActor [weak self] in
+            guard let self, self.activeUtterance === utterance else { return }
+            self.activeUtterance = nil
             self.isSpeaking = false
             self.speakingMessageId = nil
+            self.deactivateAudioSessionIfIdle()
         }
     }
 
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
-        Task { @MainActor in
+        Task { @MainActor [weak self] in
+            guard let self, self.activeUtterance === utterance else { return }
+            self.activeUtterance = nil
             self.isSpeaking = false
             self.speakingMessageId = nil
+            self.deactivateAudioSessionIfIdle()
         }
     }
 
@@ -278,12 +369,16 @@ final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelega
             finishRecording()
             return
         }
+        guard !isStartingRecording else { return }
         Task {
             await startRecording(settings: settings, onTranscript: onTranscript)
         }
     }
 
     private func startRecording(settings: SettingsStore, onTranscript: @escaping @MainActor (String) -> Void) async {
+        guard !isStartingRecording && !isRecording else { return }
+        isStartingRecording = true
+        defer { isStartingRecording = false }
         errorMessage = nil
         let hasDeepSeekKey = !settings.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && settings.isDeepSeekOfficial
         let canCloud = settings.speechEngine == .cloud && !settings.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -331,13 +426,30 @@ final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelega
             cloudBaseUrl = settings.isUsingRankAIFree ? settings.apiBaseUrl : settings.effectiveBaseUrl
 
             let inputNode = audioEngine.inputNode
+            if tapInstalled {
+                inputNode.removeTap(onBus: 0)
+                tapInstalled = false
+            } else {
+                inputNode.removeTap(onBus: 0)
+            }
             let recordingFormat = inputNode.outputFormat(forBus: 0)
-            inputNode.removeTap(onBus: 0)
+            // Validate hardware bus format before `installTap` — `0 Hz / 0 ch` during call/Siri/Bluetooth
+            // route transitions otherwise throws an uncatchable Objective-C `NSException` crash!
+            guard recordingFormat.sampleRate > 0, recordingFormat.channelCount > 0 else {
+                throw NSError(
+                    domain: "NuwaSpeech",
+                    code: -10,
+                    userInfo: [NSLocalizedDescriptionKey: "音频输入设备暂不可用，请检查通话或蓝牙耳机状态后重试"]
+                )
+            }
+            let rawRate = Int(recordingFormat.sampleRate)
+            let decimation = rawRate >= 44100 ? 3 : (rawRate >= 32000 ? 2 : 1)
+            capturedSampleRate = max(8000, rawRate / decimation)
             let capture = cloudCapture
 
             if canCloud {
                 inputNode.installTap(onBus: 0, bufferSize: 1024, format: recordingFormat) { [weak self] buffer, _ in
-                    let samples = Self.extractInt16Samples(buffer)
+                    let samples = Self.extractInt16Samples(buffer, strideStep: decimation)
                     let now = ProcessInfo.processInfo.systemUptime
                     guard capture.append(samples, now: now) else { return }
                     let level = Self.computeRMS(buffer)
@@ -346,6 +458,7 @@ final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelega
                         self.meter.audioLevel = level
                     }
                 }
+                tapInstalled = true
             } else {
                 let request = SFSpeechAudioBufferRecognitionRequest()
                 request.shouldReportPartialResults = true
@@ -361,6 +474,7 @@ final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelega
                         self.meter.audioLevel = level
                     }
                 }
+                tapInstalled = true
 
                 let recognizerLocale = settings.locale == .enUS ? Locale(identifier: "en-US") : Locale(identifier: "zh-CN")
                 speechRecognizer = SFSpeechRecognizer(locale: recognizerLocale)
@@ -402,12 +516,12 @@ final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelega
     func finishRecording() {
         let wasCloud = usingCloudAsr
         let samples = cloudCapture.drainSamples()
-        let sampleRate = Int(audioEngine.inputNode.outputFormat(forBus: 0).sampleRate)
+        let sampleRate = capturedSampleRate
         let callback = onCloudTranscript
         cleanupAudioEngine()
 
         if wasCloud && !samples.isEmpty {
-            let wav = Self.encodeWav(samples: samples, sampleRate: max(sampleRate, 16000))
+            let wav = Self.encodeWav(samples: samples, sampleRate: max(sampleRate, 8000))
             isTranscribing = true
             Task {
                 defer { isTranscribing = false }
@@ -433,13 +547,18 @@ final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelega
         recordTimer = nil
         if audioEngine.isRunning {
             audioEngine.stop()
+        }
+        // Always remove tap even if iOS externally stopped `audioEngine` during an interruption!
+        if tapInstalled {
             audioEngine.inputNode.removeTap(onBus: 0)
+            tapInstalled = false
         }
         recognitionRequest?.endAudio()
         recognitionRequest = nil
         recognitionTask = nil
         isRecording = false
         meter.audioLevel = 0
+        deactivateAudioSessionIfIdle()
     }
 
     private func uploadCloudASR(wavData: Data) async throws -> String {
@@ -474,28 +593,50 @@ final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelega
     }
 
     private static func computeRMS(_ buffer: AVAudioPCMBuffer) -> Float {
-        guard let data = buffer.floatChannelData?[0] else { return 0 }
         let frameCount = Int(buffer.frameLength)
         guard frameCount > 0 else { return 0 }
-        var sum: Float = 0
-        for i in 0..<frameCount {
-            let v = data[i]
-            sum += v * v
+        if let data = buffer.floatChannelData?[0] {
+            var sum: Float = 0
+            for i in 0..<frameCount {
+                let v = data[i]
+                sum += v * v
+            }
+            let rms = sqrt(sum / Float(frameCount))
+            return min(1.0, max(0.0, rms * 6.0))
         }
-        let rms = sqrt(sum / Float(frameCount))
-        return min(1.0, max(0.0, rms * 6.0))
+        if let int16Data = buffer.int16ChannelData?[0] {
+            var sum: Float = 0
+            let scale = 1.0 / Float(Int16.max)
+            for i in 0..<frameCount {
+                let v = Float(int16Data[i]) * scale
+                sum += v * v
+            }
+            let rms = sqrt(sum / Float(frameCount))
+            return min(1.0, max(0.0, rms * 6.0))
+        }
+        return 0
     }
 
-    private static func extractInt16Samples(_ buffer: AVAudioPCMBuffer) -> [Int16] {
-        guard let data = buffer.floatChannelData?[0] else { return [] }
+    private static func extractInt16Samples(_ buffer: AVAudioPCMBuffer, strideStep: Int = 1) -> [Int16] {
         let count = Int(buffer.frameLength)
+        guard count > 0 else { return [] }
+        let step = max(1, strideStep)
         var out = [Int16]()
-        out.reserveCapacity(count)
-        for i in 0..<count {
-            let clamped = max(-1.0, min(1.0, data[i]))
-            out.append(Int16(clamped * Float(Int16.max)))
+        out.reserveCapacity((count + step - 1) / step)
+        if let data = buffer.floatChannelData?[0] {
+            for i in stride(from: 0, to: count, by: step) {
+                let clamped = max(-1.0, min(1.0, data[i]))
+                out.append(Int16(clamped * Float(Int16.max)))
+            }
+            return out
         }
-        return out
+        if let int16Data = buffer.int16ChannelData?[0] {
+            for i in stride(from: 0, to: count, by: step) {
+                out.append(int16Data[i])
+            }
+            return out
+        }
+        return []
     }
 
     private static func encodeWav(samples: [Int16], sampleRate: Int) -> Data {

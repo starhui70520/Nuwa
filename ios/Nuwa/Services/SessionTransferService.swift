@@ -82,7 +82,10 @@ struct IncomingFileRequest: Identifiable, Equatable {
     let extractableFileCount: Int
 
     func cleanup() {
-        try? FileManager.default.removeItem(at: tempDirectory)
+        let dir = tempDirectory
+        DispatchQueue.global(qos: .utility).async {
+            try? FileManager.default.removeItem(at: dir)
+        }
     }
 }
 
@@ -543,7 +546,7 @@ struct IncomingFileActionSheet: View {
                     .frame(minHeight: 42)
                     .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(NuwaTactileButtonStyle())
         }
         .padding(.horizontal, 20)
         .padding(.top, 14)

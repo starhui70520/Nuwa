@@ -57,6 +57,27 @@ enum ThemePreference: String, Codable, CaseIterable, Identifiable {
     }
 }
 
+enum VisualEffectMode: String, Codable, CaseIterable, Identifiable {
+    case auto
+    case smooth
+    case visual
+
+    var id: String { rawValue }
+
+    func displayName(locale: AppLocale = .zhCN) -> String {
+        switch self {
+        case .auto: return L10n.t("visualModeAuto", locale: locale)
+        case .smooth: return L10n.t("visualModeSmooth", locale: locale)
+        case .visual: return L10n.t("visualModeVisual", locale: locale)
+        }
+    }
+}
+
+enum NuwaVisualTier: Equatable {
+    case smooth
+    case visual
+}
+
 struct GrantedCreditLot: Codable, Equatable, Identifiable {
     let id: String
     let remainingBalance: String

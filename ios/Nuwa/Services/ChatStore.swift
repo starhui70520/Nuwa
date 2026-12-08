@@ -80,7 +80,10 @@ final class DraftStore: ObservableObject {
 
         Task.detached(priority: .userInitiated) {
             do {
-                let (file, normalizedData) = try AttachmentStore.saveLocally(data: data, originalName: fileName, isImage: isImage)
+                let file: FileAttachment = try autoreleasepool {
+                    let (saved, _) = try AttachmentStore.saveLocally(data: data, originalName: fileName, isImage: isImage)
+                    return saved
+                }
                 await MainActor.run {
                     var current = self.drafts[k] ?? DraftEntry()
                     if let assetId = sourcePhotoAssetId,
@@ -100,7 +103,7 @@ final class DraftStore: ObservableObject {
                     } else {
                         current.attachments.append(DraftAttachment(id: file.id, file: file, status: .uploading, sourcePhotoAssetId: sourcePhotoAssetId))
                         self.drafts[k] = current
-                        self.uploadAttachment(fileId: file.id, data: normalizedData, file: file, draftKey: k, settings: settings, onToast: onToast)
+                        self.uploadAttachment(fileId: file.id, file: file, draftKey: k, settings: settings, onToast: onToast)
                     }
                 }
             } catch {
@@ -136,11 +139,11 @@ final class DraftStore: ObservableObject {
             }
         }
         guard let url = AttachmentStore.localURL(for: file),
-              let data = try? Data(contentsOf: url)
+              FileManager.default.fileExists(atPath: url.path)
         else { return }
         entry.attachments[idx].status = .uploading
         drafts[k] = entry
-        uploadAttachment(fileId: fileId, data: data, file: file, draftKey: k, settings: settings, onToast: onToast)
+        uploadAttachment(fileId: fileId, file: file, draftKey: k, settings: settings, onToast: onToast)
     }
 
     func removeAttachment(fileId: String, for sessionId: UUID?) {
@@ -152,7 +155,6 @@ final class DraftStore: ObservableObject {
 
     private func uploadAttachment(
         fileId: String,
-        data: Data,
         file: FileAttachment,
         draftKey k: String,
         settings: SettingsStore,
@@ -165,11 +167,12 @@ final class DraftStore: ObservableObject {
         let baseUrl = settings.effectiveBaseUrl
         let purpose = AttachmentStore.uploadPurpose(fileName: file.name, isImage: file.isImage)
         let scope = AIClient.providerScope(apiProtocol: apiProtocol, useAccount: useAccount, baseUrl: baseUrl, secret: secret)
+        let localURL = AttachmentStore.localURL(for: file)
 
         Task {
             do {
                 let serverId = try await AIClient.uploadFile(
-                    data: data,
+                    fileURL: localURL,
                     fileName: file.name,
                     mimeType: file.mimeType,
                     purpose: purpose,
@@ -1330,15 +1333,43 @@ final class ChatStore: ObservableObject {
                     var draft = sessions[initSIdx].messages[initMIdx]
                     var pendingTitle: String?
                     var blockIndexMap: [Int: Int] = [:]
+                    var liveBlockTexts: [Int: String] = [:]
+                    var liveContentBuffer = draft.content
+                    var liveReasoningBuffer = draft.reasoning
                     var lastThinkingElapsedUptime: TimeInterval = 0
                     var pendingFlush: Task<Void, Never>?
                     defer { pendingFlush?.cancel() }
 
                     @MainActor
+                    func materializeDraft() -> ChatMessage {
+                        draft.content = liveContentBuffer
+                        draft.reasoning = liveReasoningBuffer
+                        for (localIdx, bufferedText) in liveBlockTexts where localIdx < draft.blocks.count {
+                            switch draft.blocks[localIdx] {
+                            case .text(let id, _, let cites, let isTemplate):
+                                draft.blocks[localIdx] = .text(id: id, text: bufferedText, citations: cites, isTemplate: isTemplate)
+                            case .thinking(let id, _, let sig, let start, let end, let elapsed):
+                                draft.blocks[localIdx] = .thinking(
+                                    id: id,
+                                    text: bufferedText,
+                                    signature: sig,
+                                    startedAt: start,
+                                    endedAt: end,
+                                    elapsedSeconds: elapsed
+                                )
+                            default:
+                                break
+                            }
+                        }
+                        return draft
+                    }
+
+                    @MainActor
                     func publishDraft() {
                         guard generationID == generation else { return }
+                        let snapshot = materializeDraft()
                         liveReply.revision &+= 1
-                        liveReply.message = draft
+                        liveReply.message = snapshot
                     }
 
                     do {
@@ -1349,8 +1380,17 @@ final class ChatStore: ObservableObject {
                             switch event {
                             case .blockStart(let streamIdx, let block):
                                 receivedContent = true
-                                blockIndexMap[streamIdx] = draft.blocks.count
+                                let localIdx = draft.blocks.count
+                                blockIndexMap[streamIdx] = localIdx
                                 draft.blocks.append(block)
+                                switch block {
+                                case .text(_, let initialText, _, _):
+                                    liveBlockTexts[localIdx] = initialText
+                                case .thinking(_, let initialText, _, _, _, _):
+                                    liveBlockTexts[localIdx] = initialText
+                                default:
+                                    break
+                                }
 
                             case .textDelta(let streamIdx, let delta):
                                 receivedContent = true
@@ -1363,60 +1403,80 @@ final class ChatStore: ObservableObject {
                                         lastReplyHaptic = now
                                     }
                                 }
-                                if let localIdx = blockIndexMap[streamIdx],
-                                   localIdx < draft.blocks.count,
-                                   case .text(let id, var existing, let cites, let isTemplate) = draft.blocks[localIdx] {
-                                    // Clear enum slot first so `existing` has refcount == 1 (true O(1) in-place append)
-                                    draft.blocks[localIdx] = .text(id: id, text: "", citations: [], isTemplate: isTemplate)
-                                    existing += delta
-                                    draft.blocks[localIdx] = .text(id: id, text: existing, citations: cites, isTemplate: isTemplate)
+                                if let localIdx = blockIndexMap[streamIdx], localIdx < draft.blocks.count {
+                                    // Uniquely-owned buffer (refcount == 1) guarantees O(1) amortized append without CoW copies!
+                                    liveBlockTexts[localIdx, default: ""] += delta
                                 }
-                                draft.content += delta
+                                liveContentBuffer += delta
 
                             case .thinkingDelta(let streamIdx, let delta):
                                 receivedContent = true
-                                if let localIdx = blockIndexMap[streamIdx],
-                                   localIdx < draft.blocks.count,
-                                   case .thinking(let id, var existing, let sig, let start, let end, var elapsed) = draft.blocks[localIdx] {
-                                    draft.blocks[localIdx] = .thinking(id: id, text: "", signature: nil, startedAt: start, endedAt: end, elapsedSeconds: elapsed)
-                                    existing += delta
+                                if let localIdx = blockIndexMap[streamIdx], localIdx < draft.blocks.count {
+                                    liveBlockTexts[localIdx, default: ""] += delta
                                     let nowUptime = ProcessInfo.processInfo.systemUptime
-                                    if nowUptime - lastThinkingElapsedUptime >= 0.25 {
+                                    if nowUptime - lastThinkingElapsedUptime >= 0.25,
+                                       case .thinking(let id, _, let sig, let start, let end, _) = draft.blocks[localIdx] {
                                         lastThinkingElapsedUptime = nowUptime
-                                        elapsed = start.map { Date().timeIntervalSince($0) }
+                                        let elapsed = start.map { Date().timeIntervalSince($0) }
                                         draft.thinkingSeconds = elapsed
+                                        draft.blocks[localIdx] = .thinking(
+                                            id: id,
+                                            text: "",
+                                            signature: sig,
+                                            startedAt: start,
+                                            endedAt: end,
+                                            elapsedSeconds: elapsed
+                                        )
                                     }
-                                    draft.blocks[localIdx] = .thinking(id: id, text: existing, signature: sig, startedAt: start, endedAt: end, elapsedSeconds: elapsed)
                                 }
-                                draft.reasoning += delta
+                                liveReasoningBuffer += delta
 
                             case .signatureDelta(let streamIdx, let sigDelta):
                                 if let localIdx = blockIndexMap[streamIdx],
                                    localIdx < draft.blocks.count,
-                                   case .thinking(let id, let existing, let sig, let start, let end, let elapsed) = draft.blocks[localIdx] {
+                                   case .thinking(let id, _, let sig, let start, let end, let elapsed) = draft.blocks[localIdx] {
                                     var updatedSig = sig ?? ""
                                     draft.blocks[localIdx] = .thinking(id: id, text: "", signature: nil, startedAt: start, endedAt: end, elapsedSeconds: elapsed)
                                     updatedSig += sigDelta
-                                    draft.blocks[localIdx] = .thinking(id: id, text: existing, signature: updatedSig, startedAt: start, endedAt: end, elapsedSeconds: elapsed)
+                                    draft.blocks[localIdx] = .thinking(id: id, text: "", signature: updatedSig, startedAt: start, endedAt: end, elapsedSeconds: elapsed)
                                 }
 
                             case .citationDelta(let streamIdx, let citation):
                                 if let localIdx = blockIndexMap[streamIdx],
                                    localIdx < draft.blocks.count,
-                                   case .text(let id, let existing, var cites, let isTemplate) = draft.blocks[localIdx] {
+                                   case .text(let id, _, var cites, let isTemplate) = draft.blocks[localIdx] {
                                     draft.blocks[localIdx] = .text(id: id, text: "", citations: [], isTemplate: isTemplate)
                                     cites.append(citation)
-                                    draft.blocks[localIdx] = .text(id: id, text: existing, citations: cites, isTemplate: isTemplate)
+                                    draft.blocks[localIdx] = .text(id: id, text: "", citations: cites, isTemplate: isTemplate)
                                 }
 
                             case .blockStop(let streamIdx):
                                 if let localIdx = blockIndexMap.removeValue(forKey: streamIdx),
-                                   localIdx < draft.blocks.count,
-                                   case .thinking(let id, let existing, let sig, let start, _, _) = draft.blocks[localIdx] {
-                                    let now = Date()
-                                    let elapsed = start.map { now.timeIntervalSince($0) }
-                                    draft.blocks[localIdx] = .thinking(id: id, text: existing, signature: sig, startedAt: start, endedAt: now, elapsedSeconds: elapsed)
-                                    draft.thinkingSeconds = elapsed
+                                   localIdx < draft.blocks.count {
+                                    let finalBlockText = liveBlockTexts.removeValue(forKey: localIdx)
+                                    switch draft.blocks[localIdx] {
+                                    case .thinking(let id, let existing, let sig, let start, _, _):
+                                        let now = Date()
+                                        let elapsed = start.map { now.timeIntervalSince($0) }
+                                        draft.blocks[localIdx] = .thinking(
+                                            id: id,
+                                            text: finalBlockText ?? existing,
+                                            signature: sig,
+                                            startedAt: start,
+                                            endedAt: now,
+                                            elapsedSeconds: elapsed
+                                        )
+                                        draft.thinkingSeconds = elapsed
+                                    case .text(let id, let existing, let cites, let isTemplate):
+                                        draft.blocks[localIdx] = .text(
+                                            id: id,
+                                            text: finalBlockText ?? existing,
+                                            citations: cites,
+                                            isTemplate: isTemplate
+                                        )
+                                    default:
+                                        break
+                                    }
                                 }
 
                             case .messageDelta(let stopReason, let autoTitle):
@@ -1440,11 +1500,12 @@ final class ChatStore: ObservableObject {
                             if liveReply.message == nil {
                                 publishDraft()
                             } else if pendingFlush == nil {
-                                let charCount = draft.content.count + draft.reasoning.count
+                                // O(1) UTF-8 byte count instead of O(N) Unicode grapheme cluster scan on every token!
+                                let byteCount = liveContentBuffer.utf8.count + liveReasoningBuffer.utf8.count
                                 let flushNs: UInt64
-                                if charCount > 6_000 {
+                                if byteCount > 14_000 {
                                     flushNs = ChatMemoryBudget.isConstrainedDevice ? 200_000_000 : 140_000_000
-                                } else if charCount > 2_500 {
+                                } else if byteCount > 5_500 {
                                     flushNs = ChatMemoryBudget.isConstrainedDevice ? 130_000_000 : 95_000_000
                                 } else {
                                     flushNs = ChatMemoryBudget.isConstrainedDevice ? 85_000_000 : 60_000_000
@@ -1458,11 +1519,13 @@ final class ChatStore: ObservableObject {
                             }
                         }
                     } catch {
-                        working = draft
+                        working = materializeDraft()
                         throw error
                     }
 
                     guard generationID == generation else { return }
+                    _ = materializeDraft()
+                    liveBlockTexts.removeAll(keepingCapacity: false)
                     if draft.stopReason == "refusal" {
                         draft.blocks.removeAll { block in
                             switch block {
@@ -2770,10 +2833,12 @@ final class ChatStore: ObservableObject {
                 let outcome = try await commitImportedSessions([session])
                 activeSessionId = outcome.focusSessionId ?? session.id
                 return .share(session)
-            case .archiveData(let data, _):
+            case .archiveFile(let archiveURL, _):
+                defer { try? FileManager.default.removeItem(at: archiveURL) }
                 importProgress = ImportProgress(phase: .reading, sessions: 0, images: 0)
                 let parsed: [ChatSession] = try await Task.detached(priority: .userInitiated) { [weak self] in
-                    try DeepSeekZipImporter.parseZipData(data) { sessionsCount, imagesCount in
+                    let mappedData = try Data(contentsOf: archiveURL, options: [.mappedIfSafe])
+                    return try DeepSeekZipImporter.parseZipData(mappedData) { sessionsCount, imagesCount in
                         Task { @MainActor [weak self] in
                             self?.importProgress = ImportProgress(phase: .reading, sessions: sessionsCount, images: imagesCount)
                         }

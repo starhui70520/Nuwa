@@ -8,12 +8,36 @@ enum AppLogLevel: String, Codable {
 }
 
 struct AppLogEntry: Identifiable, Codable, Equatable {
-    var id: String { "\(ts)-\(source)-\(message.prefix(24))" }
+    let uid: UUID
+    var id: UUID { uid }
     let ts: String
     let level: AppLogLevel
     let source: String
     let message: String
     let detail: String?
+
+    enum CodingKeys: String, CodingKey {
+        case uid, ts, level, source, message, detail
+    }
+
+    init(uid: UUID = UUID(), ts: String, level: AppLogLevel, source: String, message: String, detail: String?) {
+        self.uid = uid
+        self.ts = ts
+        self.level = level
+        self.source = source
+        self.message = message
+        self.detail = detail
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.uid = (try? container.decodeIfPresent(UUID.self, forKey: .uid)) ?? UUID()
+        self.ts = try container.decode(String.self, forKey: .ts)
+        self.level = try container.decode(AppLogLevel.self, forKey: .level)
+        self.source = try container.decode(String.self, forKey: .source)
+        self.message = try container.decode(String.self, forKey: .message)
+        self.detail = try container.decodeIfPresent(String.self, forKey: .detail)
+    }
 }
 
 struct AppDeviceInfo: Codable {
@@ -62,6 +86,7 @@ final class AppLogStore: ObservableObject {
     }
 
     @Published private(set) var logs: [AppLogEntry] = []
+    private var pendingSaveTask: Task<Void, Never>?
 
     private init() {
         load()
@@ -88,8 +113,12 @@ final class AppLogStore: ObservableObject {
     }
 
     func collectDeviceInfo(settings: SettingsStore) -> AppDeviceInfo {
-        let bounds = UIScreen.main.bounds
-        let scale = UIScreen.main.scale
+        let activeScreen: UIScreen? = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .first(where: { $0.activationState == .foregroundActive })?.screen
+            ?? UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first?.screen
+        let bounds = activeScreen?.bounds ?? CGRect(x: 0, y: 0, width: 390, height: 844)
+        let scale = activeScreen?.scale ?? 3.0
         let screenStr = "\(Int(bounds.width))x\(Int(bounds.height))@\(String(format: "%.2f", scale))"
         let device = UIDevice.current
         let ua = "Nuwa-iOS/\(AppUpdateService.currentVersion) (\(device.model); iOS \(device.systemVersion))"
@@ -153,7 +182,9 @@ final class AppLogStore: ObservableObject {
     }
 
     static func sanitize(_ input: String, maxLen: Int) -> String {
-        var result = input
+        // Pre-cap input before running regexes so giant stack traces / HTML bodies never freeze `@MainActor`.
+        let preCap = max(maxLen + 256, maxLen * 2)
+        var result = input.count > preCap ? String(input.prefix(preCap)) : input
         for (regex, replacement) in sanitizeRules {
             let range = NSRange(result.startIndex..., in: result)
             result = regex.stringByReplacingMatches(in: result, range: range, withTemplate: replacement)
@@ -172,8 +203,15 @@ final class AppLogStore: ObservableObject {
     }
 
     private func save() {
-        if let data = try? JSONEncoder().encode(Array(logs.suffix(maxLogs))) {
-            UserDefaults.standard.set(data, forKey: storageKey)
+        pendingSaveTask?.cancel()
+        let snapshot = Array(logs.suffix(maxLogs))
+        let key = storageKey
+        pendingSaveTask = Task.detached(priority: .utility) {
+            try? await Task.sleep(nanoseconds: 400_000_000)
+            guard !Task.isCancelled else { return }
+            if let data = try? JSONEncoder().encode(snapshot) {
+                UserDefaults.standard.set(data, forKey: key)
+            }
         }
     }
 }

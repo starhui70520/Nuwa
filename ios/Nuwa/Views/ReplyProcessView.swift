@@ -32,7 +32,7 @@ struct ReplyProcessView: View {
                     .frame(minHeight: 34)
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.97))
                 .accessibilityValue(expanded ? (locale == .enUS ? "Expanded" : "已展开") : (locale == .enUS ? "Collapsed" : "已收起"))
             }
             if !reply.hasDisclosure || expanded {
@@ -92,23 +92,43 @@ private struct ActivityText: View {
     let title: String
     let active: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.nuwaVisualTier) private var visualTier
+    @State private var pulsing = false
 
     var body: some View {
-        Text(title)
-            .foregroundStyle(Color.nuwaLabelSecondary)
-            .overlay {
-                if active && !reduceMotion {
-                    TimelineView(.animation(minimumInterval: 1 / 24)) { tick in
-                        let phase = tick.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 2) / 2
-                        LinearGradient(colors: [.clear, .nuwaLabelPrimary, .clear],
-                                       startPoint: UnitPoint(x: phase * 2 - 0.65, y: 0.5),
-                                       endPoint: UnitPoint(x: phase * 2, y: 0.5))
-                    }
-                    .mask(Text(title))
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
+        if visualTier == .smooth {
+            Text(title)
+                .foregroundStyle(active ? Color.nuwaLabelPrimary : Color.nuwaLabelSecondary)
+                .opacity(active && !reduceMotion && pulsing ? 0.52 : 1.0)
+                .animation(
+                    active && !reduceMotion
+                        ? .easeInOut(duration: 0.85).repeatForever(autoreverses: true)
+                        : .default,
+                    value: pulsing
+                )
+                .onAppear {
+                    if active && !reduceMotion { pulsing = true }
                 }
-            }
+                .nuwaOnChange(of: active) { isNowActive in
+                    pulsing = isNowActive && !reduceMotion
+                }
+        } else {
+            Text(title)
+                .foregroundStyle(Color.nuwaLabelSecondary)
+                .overlay {
+                    if active && !reduceMotion {
+                        TimelineView(.animation(minimumInterval: 1 / 24)) { tick in
+                            let phase = tick.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 2) / 2
+                            LinearGradient(colors: [.clear, .nuwaLabelPrimary, .clear],
+                                           startPoint: UnitPoint(x: phase * 2 - 0.65, y: 0.5),
+                                           endPoint: UnitPoint(x: phase * 2, y: 0.5))
+                        }
+                        .mask(Text(title))
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                    }
+                }
+        }
     }
 }
 
@@ -143,7 +163,7 @@ private struct SearchStepRow: View {
                     .frame(minHeight: 34)
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.97))
             }
         }
         .font(.system(size: fontSize))
@@ -286,7 +306,7 @@ struct SearchSourcesButton: View {
             .frame(minHeight: 32)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.96))
     }
 }
 
@@ -304,15 +324,18 @@ struct SearchSourcesPanel: View {
                     .accessibilityAddTraits(.isHeader)
                 Spacer()
                 Button(action: dismiss) {
-                    Image(systemName: "xmark").frame(width: 44, height: 44)
+                    Image(systemName: "xmark")
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                 }
+                .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.88))
                 .accessibilityLabel(L10n.t("close", locale: locale))
             }
             .padding(.leading, 20).padding(.trailing, 8)
             Divider()
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 6) {
-                    ForEach(Array(items.enumerated()), id: \.offset) { index, item in
+                    ForEach(Array(items.enumerated()), id: \.element.url) { index, item in
                         if let url = webURL(item.url) {
                             Link(destination: url) {
                                 VStack(alignment: .leading, spacing: 5) {
@@ -342,7 +365,7 @@ struct SearchSourcesPanel: View {
                 .padding(8)
             }
         }
-        .buttonStyle(.plain)
+        .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.99, showHighlightFill: true))
         .foregroundStyle(Color.nuwaLabelPrimary)
         .background(Color.nuwaChatBackground.ignoresSafeArea())
         .accessibilityAction(.escape, dismiss)

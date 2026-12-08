@@ -34,13 +34,37 @@ struct CameraPickerView: UIViewControllerRepresentable {
             didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]
         ) {
             let image = (info[.editedImage] ?? info[.originalImage]) as? UIImage
+            let onCapture = parent.onCapture
             parent.dismiss()
-            guard let image else { return }
+            guard let capturedImage = image else { return }
+            let maxSideLimit = CGFloat(ChatMemoryBudget.isConstrainedDevice ? 3072 : AttachmentStore.maxImageDimension)
             Task.detached(priority: .userInitiated) {
-                guard let data = image.jpegData(compressionQuality: 0.92), !data.isEmpty else { return }
+                let encoded: Data? = autoreleasepool {
+                    let pixelW = capturedImage.size.width * capturedImage.scale
+                    let pixelH = capturedImage.size.height * capturedImage.scale
+                    let maxSide = max(pixelW, pixelH)
+                    let targetSize: CGSize
+                    if maxSide > maxSideLimit, maxSide > 0 {
+                        let ratio = maxSideLimit / maxSide
+                        targetSize = CGSize(
+                            width: max(1, floor(pixelW * ratio)),
+                            height: max(1, floor(pixelH * ratio))
+                        )
+                    } else {
+                        targetSize = CGSize(width: max(1, floor(pixelW)), height: max(1, floor(pixelH)))
+                    }
+                    let format = UIGraphicsImageRendererFormat()
+                    format.scale = 1
+                    format.opaque = true
+                    let downscaled = UIGraphicsImageRenderer(size: targetSize, format: format).image { _ in
+                        capturedImage.draw(in: CGRect(origin: .zero, size: targetSize))
+                    }
+                    return downscaled.jpegData(compressionQuality: 0.88)
+                }
+                guard let data = encoded, !data.isEmpty else { return }
                 let fileName = "camera_\(Int(Date().timeIntervalSince1970)).jpg"
                 await MainActor.run {
-                    self.parent.onCapture(NuwaLegacyPickedImage(data: data, fileName: fileName))
+                    onCapture(NuwaLegacyPickedImage(data: data, fileName: fileName))
                 }
             }
         }

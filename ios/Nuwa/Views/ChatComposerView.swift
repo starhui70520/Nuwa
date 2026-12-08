@@ -36,6 +36,7 @@ struct ChatComposerView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.nuwaFontScale) private var fontScale
+    @Environment(\.nuwaVisualTier) private var visualTier
     @State private var showPhotoPicker = false
     @State private var showCameraPicker = false
     @StateObject private var recentPhotos = RecentPhotosStore()
@@ -74,13 +75,15 @@ struct ChatComposerView: View {
                         .padding(.horizontal, 6)
                         .padding(.top, 4)
                         .background {
-                            ComposerTouchProbeOverlay(
-                                isEnabled: allowPressEffect,
-                                onPressChange: { pressing = $0 },
-                                onTapFocus: {
-                                    if !isFocused { isFocused = true }
-                                }
-                            )
+                            if visualTier == .visual {
+                                ComposerTouchProbeOverlay(
+                                    isEnabled: allowPressEffect,
+                                    onPressChange: { pressing = $0 },
+                                    onTapFocus: {
+                                        if !isFocused { isFocused = true }
+                                    }
+                                )
+                            }
                         }
                 } else {
                     NuwaLegacyMultilineTextField(
@@ -94,15 +97,6 @@ struct ChatComposerView: View {
                     .frame(minHeight: max(38, 22 + 16 * fontScale), alignment: .topLeading)
                     .padding(.horizontal, 6)
                     .padding(.top, 4)
-                    .background {
-                        ComposerTouchProbeOverlay(
-                            isEnabled: allowPressEffect,
-                            onPressChange: { pressing = $0 },
-                            onTapFocus: {
-                                if !legacyFocused { legacyFocused = true }
-                            }
-                        )
-                    }
                 }
 
                 // Bottom action row — lightweight crisp native controls inside ONE Liquid Glass card
@@ -156,10 +150,9 @@ struct ChatComposerView: View {
                 // Keep the text editor's hit area and selection geometry stationary.
                 Color.clear
                     .nuwaGlassCard(cornerRadius: 28, tint: colorScheme == .dark ? .white.opacity(0.08) : nil)
-                    .brightness(pressing ? (colorScheme == .dark ? 0.035 : -0.015) : 0)
-                    .scaleEffect(pressing && !reduceMotion ? 0.96 : 1)
+                    .scaleEffect(visualTier == .visual && pressing && !reduceMotion ? 0.975 : 1)
                     .animation(
-                        pressing ? .easeOut(duration: 0.065) : .spring(response: 0.34, dampingFraction: 0.66),
+                        pressing ? .easeOut(duration: 0.065) : .spring(response: 0.30, dampingFraction: 0.72),
                         value: pressing
                     )
                     .allowsHitTesting(false)
@@ -199,9 +192,7 @@ struct ChatComposerView: View {
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
-            if !isAttachmentPanelOpen {
-                recentPhotos.purgeThumbnails()
-            }
+            recentPhotos.purgeThumbnails()
         }
         .modifier(ComposerPhotoPickerModifier(isPresented: $showPhotoPicker, onPicked: onPickPhotos))
         .fullScreenCover(isPresented: $showCameraPicker) {
@@ -258,8 +249,10 @@ struct ChatComposerView: View {
                                 Image(systemName: "arrow.clockwise.circle.fill")
                                     .font(.system(size: 20))
                                     .foregroundStyle(.white)
+                                    .frame(width: 32, height: 32)
+                                    .contentShape(Circle())
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.88))
                         }
                 }
             }
@@ -270,9 +263,11 @@ struct ChatComposerView: View {
                 Image(systemName: "xmark.circle.fill")
                     .font(.system(size: 16))
                     .foregroundStyle(.white, Color.black.opacity(0.65))
+                    .frame(width: 26, height: 26)
+                    .contentShape(Circle())
             }
-            .buttonStyle(.plain)
-            .offset(x: 4, y: -4)
+            .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.86))
+            .offset(x: 6, y: -6)
         }
         .padding(.top, 4)
         .padding(.trailing, 4)
@@ -600,7 +595,8 @@ private struct VoiceSpectrumBar: View {
                     let factor = max(0.18, min(1.0, Double(level) * (0.55 + 0.45 * abs(wave))))
                     Capsule()
                         .fill(Color.nuwaBrand)
-                        .frame(width: 3, height: CGFloat(6 + factor * 22))
+                        .frame(width: 3, height: 26)
+                        .scaleEffect(x: 1, y: CGFloat(0.22 + 0.78 * factor), anchor: .center)
                         .animation(.easeOut(duration: 0.12), value: level)
                 }
             }
@@ -675,8 +671,8 @@ private final class ComposerTouchProbeView: UIView {
     override func didMoveToWindow() {
         super.didMoveToWindow()
         detachRecognizer()
-        if let window {
-            window.addGestureRecognizer(recognizer)
+        if window != nil, let host = superview {
+            host.addGestureRecognizer(recognizer)
         }
     }
 }
@@ -831,17 +827,15 @@ private struct ModernPhotoPickerModifier: ViewModifier {
                 guard !items.isEmpty else { return }
                 let batch = items
                 selectedPhotoItems = []
-                Task {
-                    var loaded: [NuwaLegacyPickedImage] = []
+                Task(priority: .userInitiated) {
                     for (idx, item) in batch.enumerated() {
                         if let data = try? await item.loadTransferable(type: Data.self) {
                             let ext = item.supportedContentTypes.first?.preferredFilenameExtension ?? "jpg"
                             let name = "photo_\(Int(Date().timeIntervalSince1970))_\(idx).\(ext)"
-                            loaded.append(NuwaLegacyPickedImage(data: data, fileName: name))
+                            let single = NuwaLegacyPickedImage(data: data, fileName: name)
+                            await MainActor.run { onPicked([single]) }
+                            await Task.yield()
                         }
-                    }
-                    if !loaded.isEmpty {
-                        await MainActor.run { onPicked(loaded) }
                     }
                 }
             }

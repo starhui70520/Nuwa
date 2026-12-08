@@ -1,6 +1,168 @@
 import UIKit
 import WebKit
 
+private final class WeakMigrationScriptMessageHandler: NSObject, WKScriptMessageHandler {
+    weak var delegate: WKScriptMessageHandler?
+
+    init(_ delegate: WKScriptMessageHandler) {
+        self.delegate = delegate
+    }
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        delegate?.userContentController(userContentController, didReceive: message)
+    }
+}
+
+private final class MigrationBlobStreamWriter: @unchecked Sendable {
+    enum EndOutcome {
+        case success(URL, String)
+        case invalidZip
+        case failed(String)
+    }
+
+    private let ioQueue = DispatchQueue(label: "com.rankchord.nuwa.migration.blob", qos: .utility)
+    private var handle: FileHandle?
+    private var partURL: URL?
+    private var targetFileName = "deepseek_data.zip"
+    private var writeFailed = false
+
+    deinit {
+        try? handle?.close()
+    }
+
+    func validateArchive(at url: URL, completion: @escaping @Sendable (Bool) -> Void) {
+        ioQueue.async {
+            let valid = Self.isValidZipArchive(at: url)
+            completion(valid)
+        }
+    }
+
+    func startStream(fileName: String) {
+        ioQueue.async {
+            try? self.handle?.close()
+            self.handle = nil
+            let part = FileManager.default.temporaryDirectory.appendingPathComponent("pending_migration.zip.part")
+            try? FileManager.default.removeItem(at: part)
+            FileManager.default.createFile(atPath: part.path, contents: nil)
+            self.partURL = part
+            self.targetFileName = fileName
+            self.writeFailed = false
+            self.handle = try? FileHandle(forWritingTo: part)
+            if self.handle == nil {
+                self.writeFailed = true
+            }
+        }
+    }
+
+    func appendBase64Chunk(_ base64: String) {
+        ioQueue.async {
+            guard !self.writeFailed, let handle = self.handle else { return }
+            autoreleasepool {
+                guard let chunk = Data(base64Encoded: base64) else {
+                    self.writeFailed = true
+                    return
+                }
+                do {
+                    try handle.write(contentsOf: chunk)
+                } catch {
+                    self.writeFailed = true
+                }
+            }
+        }
+    }
+
+    func finishStream(completion: @escaping @Sendable (EndOutcome) -> Void) {
+        ioQueue.async {
+            try? self.handle?.close()
+            self.handle = nil
+            let part = self.partURL
+            self.partURL = nil
+            let fileName = self.targetFileName
+            let failed = self.writeFailed
+            let dest = FileManager.default.temporaryDirectory.appendingPathComponent("pending_migration.zip")
+
+            guard !failed, let part else {
+                if let part { try? FileManager.default.removeItem(at: part) }
+                completion(.failed("Streamed blob chunk write/decode failed"))
+                return
+            }
+
+            try? FileManager.default.removeItem(at: dest)
+            do {
+                try FileManager.default.moveItem(at: part, to: dest)
+                guard Self.isValidZipArchive(at: dest) else {
+                    try? FileManager.default.removeItem(at: dest)
+                    completion(.invalidZip)
+                    return
+                }
+                completion(.success(dest, fileName))
+            } catch {
+                try? FileManager.default.removeItem(at: part)
+                completion(.failed(error.localizedDescription))
+            }
+        }
+    }
+
+    func writeSingleBase64(_ base64: String, fileName: String, completion: @escaping @Sendable (EndOutcome) -> Void) {
+        let dest = FileManager.default.temporaryDirectory.appendingPathComponent("pending_migration.zip")
+        ioQueue.async {
+            var outcome: EndOutcome = .failed("Invalid base64 payload")
+            autoreleasepool {
+                if let data = Data(base64Encoded: base64) {
+                    do {
+                        try data.write(to: dest, options: [.atomic])
+                        if Self.isValidZipArchive(at: dest) {
+                            outcome = .success(dest, fileName)
+                        } else {
+                            try? FileManager.default.removeItem(at: dest)
+                            outcome = .invalidZip
+                        }
+                    } catch {
+                        outcome = .failed(error.localizedDescription)
+                    }
+                }
+            }
+            completion(outcome)
+        }
+    }
+
+    func cancel() {
+        ioQueue.async {
+            try? self.handle?.close()
+            self.handle = nil
+            if let part = self.partURL {
+                try? FileManager.default.removeItem(at: part)
+                self.partURL = nil
+            }
+        }
+    }
+
+    static func isValidZipArchive(at url: URL) -> Bool {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return false }
+        defer { try? handle.close() }
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let fileSize = attrs[.size] as? Int,
+              fileSize >= 22
+        else { return false }
+        guard let header = try? handle.read(upToCount: 4),
+              header.count == 4,
+              header[0] == 0x50, header[1] == 0x4B, header[2] == 0x03, header[3] == 0x04
+        else { return false }
+        let tailLen = min(fileSize, 65557)
+        let seekOffset = UInt64(fileSize - tailLen)
+        guard (try? handle.seek(toOffset: seekOffset)) != nil,
+              let tail = try? handle.read(upToCount: tailLen),
+              tail.count >= 22
+        else { return false }
+        for i in stride(from: tail.count - 22, through: 0, by: -1) {
+            if tail[i] == 0x50 && tail[i + 1] == 0x4B && tail[i + 2] == 0x05 && tail[i + 3] == 0x06 {
+                return true
+            }
+        }
+        return false
+    }
+}
+
 /// DeepSeek 官方历史一键迁移页，对齐 Android 端 MigrationWebViewActivity (v0.1.31)。
 /// 支持：
 /// - clearSession：清理 deepseek.com Cookies / LocalStorage / IndexedDB 切换账号
@@ -25,9 +187,12 @@ final class MigrationWebViewController: UIViewController, WKNavigationDelegate, 
     private var pendingStorageClear = false
     private var needsInPageStorageClear = false
     private var downloadProgressObs: NSKeyValueObservation?
+    private var lastProgressLabelUpdateAt: CFTimeInterval = 0
     private var downloadRetryCount = 0
     private var downloadSuggestedName = "deepseek_data.zip"
     private let maxDownloadRetries = 3
+    private var didReportResult = false
+    private let blobWriter = MigrationBlobStreamWriter()
 
     override var preferredStatusBarStyle: UIStatusBarStyle { .lightContent }
 
@@ -77,7 +242,7 @@ final class MigrationWebViewController: UIViewController, WKNavigationDelegate, 
         bannerContent.addSubview(closeButton)
 
         let config = WKWebViewConfiguration()
-        config.userContentController.add(self, name: "iOSMigrationBridge")
+        config.userContentController.add(WeakMigrationScriptMessageHandler(self), name: "iOSMigrationBridge")
         let clickHook = WKUserScript(
             source: MigrationWebViewController.blobClickHookJs,
             injectionTime: .atDocumentStart,
@@ -87,10 +252,6 @@ final class MigrationWebViewController: UIViewController, WKNavigationDelegate, 
 
         let wv = WKWebView(frame: .zero, configuration: config)
         if #available(iOS 16.4, *) { wv.isInspectable = true }
-        if let base = wv.value(forKey: "userAgent") as? String ?? wv.customUserAgent {
-            wv.customUserAgent = base.replacingOccurrences(of: "; wv)", with: ")")
-                .replacingOccurrences(of: "; wv", with: "")
-        }
         wv.navigationDelegate = self
         wv.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(wv)
@@ -124,14 +285,32 @@ final class MigrationWebViewController: UIViewController, WKNavigationDelegate, 
             wv.bottomAnchor.constraint(equalTo: view.bottomAnchor),
         ])
 
-        if clearSessionOnStart {
-            clearDeepSeekSessionAndReload()
-        } else if let url = URL(string: Self.targetUrl) {
-            wv.load(URLRequest(url: url))
+        wv.evaluateJavaScript("navigator.userAgent") { [weak self, weak wv] uaValue, _ in
+            guard let self, let wv, !self.completed else { return }
+            if let base = uaValue as? String, !base.isEmpty {
+                let cleaned = base
+                    .replacingOccurrences(of: "; wv)", with: ")")
+                    .replacingOccurrences(of: "; wv", with: "")
+                if cleaned != base {
+                    wv.customUserAgent = cleaned
+                }
+            }
+            if self.clearSessionOnStart {
+                self.clearDeepSeekSessionAndReload()
+            } else if let url = URL(string: Self.targetUrl) {
+                wv.load(URLRequest(url: url))
+            }
         }
 
         loginPollTimer = Timer.scheduledTimer(withTimeInterval: 1.2, repeats: true) { [weak self] _ in
             self?.checkLoginState()
+        }
+    }
+
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        if isBeingDismissed || parent?.isBeingDismissed == true || navigationController?.isBeingDismissed == true {
+            handleExternalDismissIfNeeded()
         }
     }
 
@@ -154,7 +333,6 @@ final class MigrationWebViewController: UIViewController, WKNavigationDelegate, 
         needsInPageStorageClear = true
         guideLabel.text = "正在清除当前登录态，请稍候..."
 
-        URLCache.shared.removeAllCachedResponses()
         if let sharedCookies = HTTPCookieStorage.shared.cookies {
             for cookie in sharedCookies where cookie.domain.lowercased().contains("deepseek") {
                 HTTPCookieStorage.shared.deleteCookie(cookie)
@@ -172,8 +350,7 @@ final class MigrationWebViewController: UIViewController, WKNavigationDelegate, 
             group.notify(queue: .main) {
                 store.fetchDataRecords(ofTypes: dataTypes) { [weak self] records in
                     let deepSeekRecords = records.filter { $0.displayName.lowercased().contains("deepseek") }
-                    let targets = deepSeekRecords.isEmpty ? records : deepSeekRecords
-                    store.removeData(ofTypes: dataTypes, for: targets) {
+                    let reloadTarget = {
                         DispatchQueue.main.async {
                             guard let self else { return }
                             self.guideLabel.text = "已清除登录态，请登录目标 DeepSeek 账号"
@@ -185,6 +362,13 @@ final class MigrationWebViewController: UIViewController, WKNavigationDelegate, 
                                 self.pendingStorageClear = false
                                 self.needsInPageStorageClear = false
                             }
+                        }
+                    }
+                    if deepSeekRecords.isEmpty {
+                        reloadTarget()
+                    } else {
+                        store.removeData(ofTypes: dataTypes, for: deepSeekRecords) {
+                            reloadTarget()
                         }
                     }
                 }
@@ -386,7 +570,7 @@ final class MigrationWebViewController: UIViewController, WKNavigationDelegate, 
         webView?.evaluateJavaScript(js, completionHandler: nil)
     }
 
-    // MARK: - blob 下载接管
+    // MARK: - blob 下载接管（512KB 分片流式落盘，避免整包 Base64 撑爆 4GB 设备内存）
 
     private static let blobClickHookJs = """
     (function(){
@@ -394,6 +578,39 @@ final class MigrationWebViewController: UIViewController, WKNavigationDelegate, 
         window.__dsappBlobHookInstalled = true;
         var bridge = function(payload) {
             try { window.webkit.messageHandlers.iOSMigrationBridge.postMessage(payload); } catch (e) {}
+        };
+        window.__dsappStreamBlob = function(blob, name) {
+            var total = blob.size || 0;
+            var chunkSize = 512 * 1024;
+            var offset = 0;
+            var reader = new FileReader();
+            bridge({event:'onBlobStart', name: name, total: total});
+            var readNext = function() {
+                if (offset >= total) {
+                    bridge({event:'onBlobEnd', name: name, total: total});
+                    return;
+                }
+                var end = Math.min(offset + chunkSize, total);
+                var slice = blob.slice(offset, end);
+                offset = end;
+                reader.onloadend = function() {
+                    if (reader.error) {
+                        bridge({event:'onBlobError', error: String(reader.error)});
+                        return;
+                    }
+                    var s = reader.result || '';
+                    var comma = s.indexOf(',');
+                    bridge({
+                        event: 'onBlobChunk',
+                        data: comma >= 0 ? s.slice(comma + 1) : s,
+                        loaded: offset,
+                        total: total
+                    });
+                    setTimeout(readNext, 0);
+                };
+                reader.readAsDataURL(slice);
+            };
+            readNext();
         };
         document.addEventListener('click', function(e) {
             try {
@@ -406,13 +623,7 @@ final class MigrationWebViewController: UIViewController, WKNavigationDelegate, 
                 e.stopPropagation();
                 var name = (a.getAttribute('download') || 'deepseek_data.zip');
                 fetch(href).then(function(r){ return r.blob(); }).then(function(b){
-                    var rd = new FileReader();
-                    rd.onloadend = function(){
-                        var s = rd.result || '';
-                        var i = s.indexOf(',');
-                        bridge({event:'onBlobDownloaded', data: i >= 0 ? s.slice(i+1) : s, name: name});
-                    };
-                    rd.readAsDataURL(b);
+                    window.__dsappStreamBlob(b, name);
                 }).catch(function(err){ bridge({event:'onBlobError', error: String(err)}); });
             } catch (err) {}
         }, true);
@@ -420,22 +631,22 @@ final class MigrationWebViewController: UIViewController, WKNavigationDelegate, 
     """
 
     private func fetchBlobUrl(_ urlString: String, suggestedName: String) {
-        guard let encoded = urlString.addingPercentEncoding(withAllowedCharacters: .alphanumerics) else { return }
+        guard let encodedUrl = urlString.addingPercentEncoding(withAllowedCharacters: .alphanumerics),
+              let encodedName = suggestedName.addingPercentEncoding(withAllowedCharacters: .alphanumerics)
+        else { return }
         let js = """
         (function(){
             var bridge = function(payload) {
                 try { window.webkit.messageHandlers.iOSMigrationBridge.postMessage(payload); } catch (e) {}
             };
-            fetch(decodeURIComponent('\(encoded)'))
+            fetch(decodeURIComponent('\(encodedUrl)'))
             .then(function(r){ return r.blob(); })
             .then(function(b){
-                var rd = new FileReader();
-                rd.onloadend = function(){
-                    var s = rd.result || '';
-                    var i = s.indexOf(',');
-                    bridge({event:'onBlobDownloaded', data: i >= 0 ? s.slice(i+1) : s, name: '\(suggestedName)'});
-                };
-                rd.readAsDataURL(b);
+                if (window.__dsappStreamBlob) {
+                    window.__dsappStreamBlob(b, decodeURIComponent('\(encodedName)'));
+                } else {
+                    bridge({event:'onBlobError', error: 'Stream bridge unavailable'});
+                }
             })
             .catch(function(e){ bridge({event:'onBlobError', error: String(e)}); });
         })();
@@ -519,11 +730,15 @@ final class MigrationWebViewController: UIViewController, WKNavigationDelegate, 
     private func observeDownload(_ download: WKDownload) {
         download.delegate = self
         downloadProgressObs?.invalidate()
+        lastProgressLabelUpdateAt = 0
         downloadProgressObs = download.progress.observe(\.fractionCompleted, options: [.new]) { [weak self] progress, _ in
             let completedBytes = progress.completedUnitCount
             let totalBytes = progress.totalUnitCount
             DispatchQueue.main.async {
                 guard let self, !self.completed else { return }
+                let now = CACurrentMediaTime()
+                guard now - self.lastProgressLabelUpdateAt >= 0.12 else { return }
+                self.lastProgressLabelUpdateAt = now
                 let curMB = Double(completedBytes) / (1024.0 * 1024.0)
                 if totalBytes > 0 {
                     let totMB = Double(totalBytes) / (1024.0 * 1024.0)
@@ -551,15 +766,19 @@ final class MigrationWebViewController: UIViewController, WKNavigationDelegate, 
         downloadProgressObs?.invalidate()
         downloadProgressObs = nil
         let dest = FileManager.default.temporaryDirectory.appendingPathComponent("pending_migration.zip")
-        guard Self.isValidZipArchive(at: dest) else {
-            try? FileManager.default.removeItem(at: dest)
+        let suggested = downloadSuggestedName
+        blobWriter.validateArchive(at: dest) { [weak self] valid in
             Task { @MainActor [weak self] in
-                self?.guideLabel.text = "下载到的不是有效 ZIP 导出包，请重新点击页面上的「下载」"
-                AppLogStore.shared.record(.error, source: "migration.download", message: "Downloaded file failed ZIP magic/EOCD check")
+                guard let self else { return }
+                guard valid else {
+                    try? FileManager.default.removeItem(at: dest)
+                    self.guideLabel.text = "下载到的不是有效 ZIP 导出包，请重新点击页面上的「下载」"
+                    AppLogStore.shared.record(.error, source: "migration.download", message: "Downloaded file failed ZIP magic/EOCD check")
+                    return
+                }
+                self.finishWithFile(dest, fileName: suggested)
             }
-            return
         }
-        finishWithFile(dest, fileName: downloadSuggestedName)
     }
 
     func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
@@ -589,31 +808,6 @@ final class MigrationWebViewController: UIViewController, WKNavigationDelegate, 
         }
     }
 
-    private static func isValidZipArchive(at url: URL) -> Bool {
-        guard let handle = try? FileHandle(forReadingFrom: url) else { return false }
-        defer { try? handle.close() }
-        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
-              let fileSize = attrs[.size] as? Int,
-              fileSize >= 22
-        else { return false }
-        guard let header = try? handle.read(upToCount: 4),
-              header.count == 4,
-              header[0] == 0x50, header[1] == 0x4B, header[2] == 0x03, header[3] == 0x04
-        else { return false }
-        let tailLen = min(fileSize, 65557)
-        let seekOffset = UInt64(fileSize - tailLen)
-        guard (try? handle.seek(toOffset: seekOffset)) != nil,
-              let tail = try? handle.read(upToCount: tailLen),
-              tail.count >= 22
-        else { return false }
-        for i in stride(from: tail.count - 22, through: 0, by: -1) {
-            if tail[i] == 0x50 && tail[i + 1] == 0x4B && tail[i + 2] == 0x05 && tail[i + 3] == 0x06 {
-                return true
-            }
-        }
-        return false
-    }
-
     // MARK: - JS 桥回调
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
@@ -623,14 +817,14 @@ final class MigrationWebViewController: UIViewController, WKNavigationDelegate, 
         case "onLoggedIn":
             if autoExportTriggered || completed { return }
             autoExportTriggered = true
-            DispatchQueue.main.async { [weak self] in
+            Task { @MainActor [weak self] in
                 self?.guideLabel.text = "已检测到登录，正在自动打开设置并导出..."
                 self?.runAutoExportScript(manualTrigger: false)
             }
         case "onStep":
             break
         case "onWaitingExport":
-            DispatchQueue.main.async { [weak self] in
+            Task { @MainActor [weak self] in
                 self?.guideLabel.text = "已触发官方导出，正在等待生成导出包（约需 1-3 分钟，生成后将自动下载）..."
             }
         case "onAutoExportTimeout":
@@ -638,29 +832,66 @@ final class MigrationWebViewController: UIViewController, WKNavigationDelegate, 
                 self?.guideLabel.text = "未定位到按钮，请手动点「设置 → 数据管理 → 导出/下载」"
                 AppLogStore.shared.record(.warn, source: "migration.autoExport", message: "Auto export timed out")
             }
+        case "onBlobStart":
+            let rawName = (body["name"] as? String) ?? "deepseek_data.zip"
+            let cleanName = rawName.lowercased().hasSuffix(".zip") ? rawName : "deepseek_data.zip"
+            guideLabel.text = "正在流式接收导出包..."
+            lastProgressLabelUpdateAt = 0
+            blobWriter.startStream(fileName: cleanName)
+        case "onBlobChunk":
+            guard let base64 = body["data"] as? String else { return }
+            let loaded = (body["loaded"] as? NSNumber)?.int64Value ?? 0
+            let total = (body["total"] as? NSNumber)?.int64Value ?? 0
+            let now = CACurrentMediaTime()
+            if now - lastProgressLabelUpdateAt >= 0.14 {
+                lastProgressLabelUpdateAt = now
+                let curMB = Double(loaded) / (1024.0 * 1024.0)
+                if total > 0 {
+                    let totMB = Double(total) / (1024.0 * 1024.0)
+                    let pct = min(99, Int((Double(loaded) * 100.0) / Double(total)))
+                    guideLabel.text = String(format: "正在接收导出包 %d%% (%.1f/%.1f MB)...", pct, curMB, totMB)
+                } else {
+                    guideLabel.text = String(format: "正在接收导出包 (%.1f MB)...", curMB)
+                }
+            }
+            blobWriter.appendBase64Chunk(base64)
+        case "onBlobEnd":
+            blobWriter.finishStream { [weak self] outcome in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    switch outcome {
+                    case .success(let dest, let fileName):
+                        self.finishWithFile(dest, fileName: fileName)
+                    case .invalidZip:
+                        self.guideLabel.text = "下载到的不是有效 ZIP 导出包，请重试"
+                        AppLogStore.shared.record(.error, source: "migration.blob", message: "Streamed blob payload failed ZIP magic/EOCD check")
+                    case .failed(let reason):
+                        self.guideLabel.text = "解析导出包失败"
+                        AppLogStore.shared.record(.error, source: "migration.blob", message: reason)
+                    }
+                }
+            }
         case "onBlobDownloaded":
-            guard let base64 = body["data"] as? String,
-                  let data = Data(base64Encoded: base64) else {
+            guard let base64 = body["data"] as? String else {
                 guideLabel.text = "解析导出包失败"
-                AppLogStore.shared.record(.error, source: "migration.blob", message: "Invalid base64 payload from blob download")
                 return
             }
-            let fileName = (body["name"] as? String)?.lowercased().hasSuffix(".zip") == true
-                ? body["name"] as! String
-                : "deepseek_data.zip"
-            let dest = FileManager.default.temporaryDirectory.appendingPathComponent("pending_migration.zip")
-            do {
-                try data.write(to: dest, options: [.atomic])
-                guard Self.isValidZipArchive(at: dest) else {
-                    try? FileManager.default.removeItem(at: dest)
-                    guideLabel.text = "下载到的不是有效 ZIP 导出包，请重试"
-                    AppLogStore.shared.record(.error, source: "migration.blob", message: "Blob payload failed ZIP magic/EOCD check (\(data.count) bytes)")
-                    return
+            let rawName = (body["name"] as? String) ?? "deepseek_data.zip"
+            let fileName = rawName.lowercased().hasSuffix(".zip") ? rawName : "deepseek_data.zip"
+            blobWriter.writeSingleBase64(base64, fileName: fileName) { [weak self] outcome in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    switch outcome {
+                    case .success(let dest, let name):
+                        self.finishWithFile(dest, fileName: name)
+                    case .invalidZip:
+                        self.guideLabel.text = "下载到的不是有效 ZIP 导出包，请重试"
+                        AppLogStore.shared.record(.error, source: "migration.blob", message: "Blob payload failed ZIP check")
+                    case .failed(let reason):
+                        self.guideLabel.text = "解析导出包失败"
+                        AppLogStore.shared.record(.error, source: "migration.blob", message: reason)
+                    }
                 }
-                finishWithFile(dest, fileName: fileName)
-            } catch {
-                guideLabel.text = "解析导出包失败"
-                AppLogStore.shared.record(.error, source: "migration.blob", message: error.localizedDescription)
             }
         case "onBlobError":
             let err = body["error"] as? String ?? ""
@@ -671,7 +902,39 @@ final class MigrationWebViewController: UIViewController, WKNavigationDelegate, 
         }
     }
 
-    // MARK: - 收尾
+    // MARK: - 收尾与资源彻底释放
+
+    func teardownResources() {
+        completed = true
+        downloadProgressObs?.invalidate()
+        downloadProgressObs = nil
+        loginPollTimer?.invalidate()
+        loginPollTimer = nil
+        if let wv = webView {
+            wv.evaluateJavaScript(
+                "if (window.__dsappAutoExportTimer) { clearInterval(window.__dsappAutoExportTimer); window.__dsappAutoExportTimer = null; } window.__dsappAutoExportRunning = false;",
+                completionHandler: nil
+            )
+            wv.stopLoading()
+            wv.navigationDelegate = nil
+            wv.configuration.userContentController.removeScriptMessageHandler(forName: "iOSMigrationBridge")
+            wv.configuration.userContentController.removeAllUserScripts()
+            wv.removeFromSuperview()
+            webView = nil
+        }
+        blobWriter.cancel()
+    }
+
+    func handleExternalDismissIfNeeded() {
+        let shouldNotify = !didReportResult
+        didReportResult = true
+        teardownResources()
+        if shouldNotify {
+            let callback = onResult
+            onResult = nil
+            callback?(nil, nil)
+        }
+    }
 
     private func finishWithFile(_ file: URL, fileName: String) {
         if completed { return }
@@ -682,17 +945,15 @@ final class MigrationWebViewController: UIViewController, WKNavigationDelegate, 
     }
 
     private func finish(filePath: String?, fileName: String?) {
-        downloadProgressObs?.invalidate()
-        downloadProgressObs = nil
-        loginPollTimer?.invalidate()
-        loginPollTimer = nil
-        dismiss(animated: true) { [weak self] in
-            self?.onResult?(filePath, fileName)
+        let shouldNotify = !didReportResult
+        didReportResult = true
+        teardownResources()
+        let callback = onResult
+        onResult = nil
+        dismiss(animated: true) {
+            if shouldNotify {
+                callback?(filePath, fileName)
+            }
         }
-    }
-
-    deinit {
-        downloadProgressObs?.invalidate()
-        loginPollTimer?.invalidate()
     }
 }

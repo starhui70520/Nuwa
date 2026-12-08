@@ -21,6 +21,9 @@ final class PlatformAuthViewController: UIViewController, WKNavigationDelegate {
     private var authorizeId: String?
     private var exchanging = false
     private var completed = false
+    private var didReportResult = false
+    private var didSendCancel = false
+    private var authTask: Task<Void, Never>?
 
     private static func wireLocale() -> String {
         let lang: String
@@ -103,11 +106,6 @@ final class PlatformAuthViewController: UIViewController, WKNavigationDelegate {
 
         let config = WKWebViewConfiguration()
         let wv = WKWebView(frame: .zero, configuration: config)
-        // 去掉 WebView "; wv" 标记，避免第三方 OAuth 登录被拦截
-        if let base = wv.value(forKey: "userAgent") as? String ?? wv.customUserAgent {
-            wv.customUserAgent = base.replacingOccurrences(of: "; wv)", with: ")")
-                .replacingOccurrences(of: "; wv", with: "")
-        }
         wv.navigationDelegate = self
         wv.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(wv)
@@ -133,7 +131,26 @@ final class PlatformAuthViewController: UIViewController, WKNavigationDelegate {
             wv.bottomAnchor.constraint(equalTo: view.bottomAnchor),
         ])
 
-        startPkceInit()
+        // 去掉 WebView "; wv" 标记（通过标准异步 JS 读取，避免私有 KVC 在 iOS 26–27 触发 NSUndefinedKeyException）
+        wv.evaluateJavaScript("navigator.userAgent") { [weak self, weak wv] uaValue, _ in
+            guard let self, !self.completed else { return }
+            if let wv, let base = uaValue as? String, !base.isEmpty {
+                let cleaned = base
+                    .replacingOccurrences(of: "; wv)", with: ")")
+                    .replacingOccurrences(of: "; wv", with: "")
+                if cleaned != base {
+                    wv.customUserAgent = cleaned
+                }
+            }
+            self.startPkceInit()
+        }
+    }
+
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        if isBeingDismissed || parent?.isBeingDismissed == true || navigationController?.isBeingDismissed == true {
+            handleExternalDismissIfNeeded()
+        }
     }
 
     @objc private func closeTapped() {
@@ -159,25 +176,31 @@ final class PlatformAuthViewController: UIViewController, WKNavigationDelegate {
             "login_source": "web",
         ]
 
-        Task {
+        authTask?.cancel()
+        authTask = Task { [weak self] in
+            guard let self, !self.completed else { return }
             do {
-                let bizData = try await postPlatform("auth_init", body: body)
+                let bizData = try await self.postPlatform("auth_init", body: body)
+                guard !Task.isCancelled, !self.completed else { return }
                 guard let authUrl = bizData["authorize_url"] as? String,
                       authUrl.hasPrefix("\(Self.platformOrigin)/dsh/authorize") else {
                     throw NSError(domain: "PlatformAuth", code: -1, userInfo: [NSLocalizedDescriptionKey: "Unexpected authorize_url"])
                 }
-                authorizeId = bizData["authorize_id"] as? String
-                await MainActor.run {
-                    statusLabel.text = "请登录并授权 Nuwa 使用你的 DeepSeek API 账号"
+                await MainActor.run { [weak self] in
+                    guard let self, !self.completed else { return }
+                    self.authorizeId = bizData["authorize_id"] as? String
+                    self.statusLabel.text = "请登录并授权 Nuwa 使用你的 DeepSeek API 账号"
                     if let url = URL(string: authUrl) {
-                        webView?.load(URLRequest(url: url))
+                        self.webView?.load(URLRequest(url: url))
                     }
                 }
             } catch {
-                await MainActor.run {
-                    statusLabel.text = "连接开放平台失败，请检查网络后重试"
+                guard !Task.isCancelled else { return }
+                await MainActor.run { [weak self] in
+                    guard let self, !self.completed else { return }
+                    self.statusLabel.text = "连接开放平台失败，请检查网络后重试"
+                    self.finish(token: nil, label: nil, error: error.localizedDescription)
                 }
-                finish(token: nil, label: nil, error: error.localizedDescription)
             }
         }
     }
@@ -205,10 +228,14 @@ final class PlatformAuthViewController: UIViewController, WKNavigationDelegate {
         }
         exchanging = true
         statusLabel.text = "授权成功，正在获取账号令牌..."
-        Task { await exchange(code) }
+        authTask?.cancel()
+        authTask = Task { [weak self] in
+            await self?.exchange(code)
+        }
     }
 
     private func exchange(_ code: String) async {
+        guard !completed else { return }
         do {
             let body: [String: Any] = [
                 "code": code,
@@ -219,18 +246,25 @@ final class PlatformAuthViewController: UIViewController, WKNavigationDelegate {
                 "os_version": "iOS \(UIDevice.current.systemVersion)",
             ]
             let bizData = try await postPlatform("auth_exchange", body: body)
+            guard !Task.isCancelled, !completed else { return }
             guard let token = bizData["token"] as? String, !token.isEmpty else {
                 throw NSError(domain: "PlatformAuth", code: -1, userInfo: [NSLocalizedDescriptionKey: "empty token"])
             }
             let label = extractLabel(bizData["user"] as? [String: Any])
-            completed = true
-            finish(token: token, label: label)
-        } catch {
-            exchanging = false
-            await MainActor.run {
-                statusLabel.text = "换取账号令牌失败，正在刷新授权页面..."
+            await MainActor.run { [weak self] in
+                guard let self, !self.completed else { return }
+                self.completed = true
+                self.didSendCancel = true
+                self.finish(token: token, label: label)
             }
-            await MainActor.run { startPkceInit() }
+        } catch {
+            guard !Task.isCancelled else { return }
+            await MainActor.run { [weak self] in
+                guard let self, !self.completed else { return }
+                self.exchanging = false
+                self.statusLabel.text = "换取账号令牌失败，正在刷新授权页面..."
+                self.startPkceInit()
+            }
         }
     }
 
@@ -249,7 +283,10 @@ final class PlatformAuthViewController: UIViewController, WKNavigationDelegate {
     }
 
     private func postPlatform(_ method: String, body: [String: Any]) async throws -> [String: Any] {
-        var request = URLRequest(url: URL(string: "\(Self.platformOrigin)/auth-api/v0/dsh/\(method)")!)
+        guard let endpointURL = URL(string: "\(Self.platformOrigin)/auth-api/v0/dsh/\(method)") else {
+            throw NSError(domain: "PlatformAuth", code: -1, userInfo: [NSLocalizedDescriptionKey: "无效接口地址"])
+        }
+        var request = URLRequest(url: endpointURL)
         request.httpMethod = "POST"
         request.timeoutInterval = 15
         Self.clientHeaders().forEach { request.setValue($1, forHTTPHeaderField: $0) }
@@ -267,9 +304,10 @@ final class PlatformAuthViewController: UIViewController, WKNavigationDelegate {
             AppLogStore.shared.record(.error, source: "platformAuth.\(method)", message: "HTTP \(http.statusCode)")
             throw NSError(domain: "PlatformAuth", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: "开放平台授权失败（HTTP \(http.statusCode)）"])
         }
-        guard let envelope = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+        let parsedEnvelope = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        guard let envelope = parsedEnvelope,
               (envelope["code"] as? Int) == 0 else {
-            let msg = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["msg"] as? String
+            let msg = parsedEnvelope?["msg"] as? String
             AppLogStore.shared.record(.error, source: "platformAuth.\(method)", message: msg ?? "envelope error")
             throw NSError(domain: "PlatformAuth", code: -2, userInfo: [NSLocalizedDescriptionKey: msg ?? "开放平台授权失败"])
         }
@@ -286,14 +324,57 @@ final class PlatformAuthViewController: UIViewController, WKNavigationDelegate {
         statusLabel.text = text
     }
 
-    private func finish(token: String?, label: String?, error: String? = nil) {
-        // 中途退出时对齐 Android：通知平台取消本次授权
-        if !completed, let cancelId = authorizeId, let verifier {
+    func teardownResources(sendCancelIfNeeded: Bool) {
+        if sendCancelIfNeeded && !completed && !didSendCancel,
+           let cancelId = authorizeId, let verifier {
+            didSendCancel = true
             let body: [String: Any] = ["authorize_id": cancelId, "code_verifier": verifier]
-            Task.detached { try? await self.postPlatform("auth_cancel", body: body) }
+            let headers = Self.clientHeaders()
+            let origin = Self.platformOrigin
+            Task.detached(priority: .utility) {
+                guard let url = URL(string: "\(origin)/auth-api/v0/dsh/auth_cancel"),
+                      let httpBody = try? JSONSerialization.data(withJSONObject: body)
+                else { return }
+                var req = URLRequest(url: url)
+                req.httpMethod = "POST"
+                req.timeoutInterval = 10
+                headers.forEach { req.setValue($1, forHTTPHeaderField: $0) }
+                req.httpBody = httpBody
+                _ = try? await URLSession.shared.data(for: req)
+            }
         }
-        dismiss(animated: true) { [weak self] in
-            self?.onResult?(token, label, error)
+        completed = true
+        authTask?.cancel()
+        authTask = nil
+        if let wv = webView {
+            wv.stopLoading()
+            wv.navigationDelegate = nil
+            wv.removeFromSuperview()
+            webView = nil
+        }
+    }
+
+    func handleExternalDismissIfNeeded() {
+        let shouldNotify = !didReportResult
+        didReportResult = true
+        teardownResources(sendCancelIfNeeded: true)
+        if shouldNotify {
+            let callback = onResult
+            onResult = nil
+            callback?(nil, nil, nil)
+        }
+    }
+
+    private func finish(token: String?, label: String?, error: String? = nil) {
+        let shouldNotify = !didReportResult
+        didReportResult = true
+        teardownResources(sendCancelIfNeeded: token == nil)
+        let callback = onResult
+        onResult = nil
+        dismiss(animated: true) {
+            if shouldNotify {
+                callback?(token, label, error)
+            }
         }
     }
 }

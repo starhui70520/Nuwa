@@ -21,8 +21,8 @@ private enum RankAIPdfRange: String, CaseIterable, Identifiable {
 /// Native in-app RankAI balance, subscriptions, journal, invocations, model pricing & PDF statement center (iOS 15.0+).
 struct RankAIBalanceView: View {
     @ObservedObject var settings: SettingsStore
-    @ObservedObject var chatStore: ChatStore
     let cardBg: Color
+    var onToast: (String) -> Void = { _ in }
 
     @Environment(\.openURL) private var openURL
     @Environment(\.colorScheme) private var colorScheme
@@ -126,8 +126,9 @@ struct RankAIBalanceView: View {
                                     : Color.clear,
                                 in: RoundedRectangle(cornerRadius: 10, style: .continuous)
                             )
+                            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.96))
                 }
             }
             .padding(4)
@@ -177,8 +178,9 @@ struct RankAIBalanceView: View {
                         .padding(.horizontal, 10)
                         .padding(.vertical, 4)
                         .background(Color.white.opacity(0.18), in: Capsule())
+                        .contentShape(Capsule())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(NuwaTactileButtonStyle())
                 .disabled(walletLoading)
             }
 
@@ -322,8 +324,9 @@ struct RankAIBalanceView: View {
                                         lineWidth: 0.75
                                     )
                                 )
+                                .contentShape(Capsule())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.96))
                     }
                 }
 
@@ -425,7 +428,7 @@ struct RankAIBalanceView: View {
             } else if subsLoading && subs == nil {
                 emptyRow("...")
             } else if let list = subs, !list.isEmpty {
-                VStack(spacing: 10) {
+                LazyVStack(spacing: 10) {
                     ForEach(list) { sub in
                         subscriptionCard(sub)
                     }
@@ -515,7 +518,7 @@ struct RankAIBalanceView: View {
             } else if journalLoading && journal == nil {
                 emptyRow("...")
             } else if let list = journal, !list.isEmpty {
-                VStack(spacing: 0) {
+                LazyVStack(spacing: 0) {
                     ForEach(Array(list.enumerated()), id: \.element.id) { idx, entry in
                         if idx > 0 { rowDivider }
                         let delta = Double(entry.deltaCredits) ?? 0
@@ -598,7 +601,7 @@ struct RankAIBalanceView: View {
             } else if invLoading && invItems == nil {
                 emptyRow("...")
             } else if let list = invItems, !list.isEmpty {
-                VStack(spacing: 0) {
+                LazyVStack(spacing: 0) {
                     ForEach(Array(list.enumerated()), id: \.element.id) { idx, item in
                         if idx > 0 { rowDivider }
                         let isOk = item.status == "succeeded" || item.status == "completed"
@@ -645,8 +648,9 @@ struct RankAIBalanceView: View {
                                 .frame(maxWidth: .infinity)
                                 .frame(height: 36)
                                 .background(Color.nuwaControlFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.97))
                         .disabled(invLoadingMore)
                         .padding(.top, 10)
                     }
@@ -683,15 +687,16 @@ struct RankAIBalanceView: View {
                     .frame(height: 36)
                     .background(Color.nuwaControlFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
 
+                let matches = filteredPrices
                 if let err = pricesError {
                     errorBanner(err) { Task { await loadPrices() } }
                 } else if pricesLoading && prices == nil {
                     emptyRow("...")
-                } else if filteredPrices.isEmpty {
+                } else if matches.isEmpty {
                     emptyRow(isEn ? "No authorized model pricing available" : "当前账号暂无已授权模型价目")
                 } else {
-                    VStack(spacing: 10) {
-                        ForEach(filteredPrices) { model in
+                    LazyVStack(spacing: 10) {
+                        ForEach(matches) { model in
                             modelPriceCard(model)
                         }
                     }
@@ -759,8 +764,7 @@ struct RankAIBalanceView: View {
                         .font(NuwaFont.badge(fontScale))
                         .foregroundStyle(Color.nuwaLabelPrimary)
                     ForEach(model.timePricingRules) { rule in
-                        let mult = String(format: "%.2f", Double(rule.multiplierBps) / 10000.0)
-                            .replacingOccurrences(of: #"(\.?0+)$"#, with: "", options: .regularExpression)
+                        let mult = Self.formatMultiplierBps(rule.multiplierBps)
                         Text("\(rule.label.isEmpty ? "" : "\(rule.label) ")\(rule.startTime)-\(rule.endTime) · \(mult)x")
                             .font(NuwaFont.badge(fontScale).monospacedDigit())
                             .foregroundStyle(Color.nuwaBrandText)
@@ -933,13 +937,24 @@ struct RankAIBalanceView: View {
 
     // MARK: - Async Loaders
 
+    private static func formatMultiplierBps(_ bps: Int) -> String {
+        var s = String(format: "%.2f", Double(bps) / 10000.0)
+        while s.hasSuffix("0") {
+            s.removeLast()
+        }
+        if s.hasSuffix(".") {
+            s.removeLast()
+        }
+        return s
+    }
+
     private func loadWallet() async {
         walletLoading = true
         walletError = nil
         do {
             let loaded = try await RankAIBalanceService.fetchWallet(settings: settings)
             wallet = loaded
-            Task { await settings.refreshBalance(force: true) }
+            Task { await settings.refreshBalance(force: false) }
         } catch {
             walletError = error.localizedDescription
         }
@@ -953,10 +968,10 @@ struct RankAIBalanceView: View {
         checkingIn = false
         checkedInToday = true
         if let toast {
-            chatStore.showToast(toast)
+            onToast(toast)
             await loadWallet()
         } else {
-            chatStore.showToast(isEn ? "Checked in for today" : "今日已完成签到")
+            onToast(isEn ? "Checked in for today" : "今日已完成签到")
         }
     }
 
@@ -989,12 +1004,15 @@ struct RankAIBalanceView: View {
                 settings: settings
             )
             ExportPresenter.present(fileURL: url, destination: destination) { completed in
+                Task.detached(priority: .utility) {
+                    try? FileManager.default.removeItem(at: url)
+                }
                 if completed {
-                    chatStore.showToast(isEn ? "PDF usage statement exported" : "已导出 PDF 用量明细单")
+                    onToast(isEn ? "PDF usage statement exported" : "已导出 PDF 用量明细单")
                 }
             }
         } catch {
-            chatStore.showToast(isEn ? "Export failed: \(error.localizedDescription)" : "导出失败：\(error.localizedDescription)")
+            onToast(isEn ? "Export failed: \(error.localizedDescription)" : "导出失败：\(error.localizedDescription)")
         }
     }
 
@@ -1016,13 +1034,13 @@ struct RankAIBalanceView: View {
         do {
             let res = try await RankAIBalanceService.redeemSubscription(code: code, settings: settings)
             redeemCode = ""
-            chatStore.showToast(res.replayed
+            onToast(res.replayed
                 ? (isEn ? "This code was already activated" : "该激活码此前已在当前账号生效")
                 : (isEn ? "Subscription activated" : "套餐兑换成功"))
             await loadSubscriptions()
             await loadWallet()
         } catch {
-            chatStore.showToast(error.localizedDescription)
+            onToast(error.localizedDescription)
         }
         redeeming = false
     }
@@ -1036,9 +1054,9 @@ struct RankAIBalanceView: View {
                 settings: settings
             )
             wallet?.planAllowOverage = confirmed
-            chatStore.showToast(isEn ? "Overage setting updated" : "超额顺延设置已更新")
+            onToast(isEn ? "Overage setting updated" : "超额顺延设置已更新")
         } catch {
-            chatStore.showToast(error.localizedDescription)
+            onToast(error.localizedDescription)
         }
         togglingOverage = false
     }
@@ -1076,7 +1094,7 @@ struct RankAIBalanceView: View {
             invItems = (invItems ?? []) + page.items
             invNextCursor = page.nextCursor
         } catch {
-            chatStore.showToast(error.localizedDescription)
+            onToast(error.localizedDescription)
         }
         invLoadingMore = false
     }

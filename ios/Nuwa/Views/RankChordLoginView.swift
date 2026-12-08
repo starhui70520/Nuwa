@@ -37,8 +37,8 @@ private enum RankChordAuthTab {
 /// Reusable direct-API RankChord Account login / register / 2FA form (iOS 15.0+).
 struct RankChordAuthFormView: View {
     @ObservedObject var settings: SettingsStore
-    @ObservedObject var chatStore: ChatStore
     var activate: Bool = true
+    var onToast: ((String) -> Void)? = nil
     var onSuccess: (() -> Void)? = nil
 
     @Environment(\.openURL) private var openURL
@@ -113,8 +113,9 @@ struct RankChordAuthFormView: View {
                 .frame(maxWidth: .infinity)
                 .frame(height: 34)
                 .background(active ? Color.nuwaBgBase : Color.clear, in: Capsule())
+                .contentShape(Capsule())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.96))
     }
 
     private var emailLoginSection: some View {
@@ -148,8 +149,10 @@ struct RankChordAuthFormView: View {
                          : L10n.t("rcAccountSendCode", locale: loc))
                         .font(NuwaFont.captionMedium(fontScale))
                         .foregroundStyle(canSend ? Color.nuwaBrandText : Color.nuwaLabelTertiary)
+                        .padding(.vertical, 6)
+                        .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.94))
                 .disabled(sendingCode || cooldown > 0 || !email.trimmingCharacters(in: .whitespacesAndNewlines).contains("@"))
             }
             .padding(.horizontal, 16)
@@ -176,8 +179,9 @@ struct RankChordAuthFormView: View {
                 .frame(maxWidth: .infinity)
                 .frame(minHeight: max(48, 32 + 16 * fontScale))
                 .background(disabled ? Color.nuwaBrand.opacity(0.4) : Color.nuwaBrand, in: Capsule())
+                .contentShape(Capsule())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.97))
             .disabled(disabled)
         }
     }
@@ -220,8 +224,9 @@ struct RankChordAuthFormView: View {
                 .frame(maxWidth: .infinity)
                 .frame(minHeight: max(48, 32 + 16 * fontScale))
                 .background(disabled ? Color.nuwaBrand.opacity(0.4) : Color.nuwaBrand, in: Capsule())
+                .contentShape(Capsule())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.97))
             .disabled(disabled)
         }
     }
@@ -233,13 +238,17 @@ struct RankChordAuthFormView: View {
                     .font(NuwaFont.controlMedium(fontScale))
                     .foregroundStyle(Color.nuwaLabelPrimary)
                 Spacer()
-                Button(loc == .enUS ? "Back" : "返回") {
+                Button {
                     mfaChallenge = nil
                     errorText = nil
+                } label: {
+                    Text(loc == .enUS ? "Back" : "返回")
+                        .font(NuwaFont.captionMedium(fontScale))
+                        .foregroundStyle(Color.nuwaBrandText)
+                        .padding(.vertical, 4)
+                        .contentShape(Rectangle())
                 }
-                .font(NuwaFont.captionMedium(fontScale))
-                .foregroundStyle(Color.nuwaBrandText)
-                .buttonStyle(.plain)
+                .buttonStyle(NuwaTactileButtonStyle())
             }
 
             if challenge.methods.count > 1 {
@@ -283,8 +292,10 @@ struct RankChordAuthFormView: View {
                              : L10n.t("rcAccountSendCode", locale: loc))
                             .font(NuwaFont.captionMedium(fontScale))
                             .foregroundStyle((sendingCode || mfaCooldown > 0) ? Color.nuwaLabelTertiary : Color.nuwaBrandText)
+                            .padding(.vertical, 6)
+                            .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.94))
                     .disabled(sendingCode || mfaCooldown > 0)
                 }
             }
@@ -312,8 +323,9 @@ struct RankChordAuthFormView: View {
                 .frame(maxWidth: .infinity)
                 .frame(minHeight: max(48, 32 + 16 * fontScale))
                 .background(disabled ? Color.nuwaBrand.opacity(0.4) : Color.nuwaBrand, in: Capsule())
+                .contentShape(Capsule())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.97))
             .disabled(disabled)
         }
     }
@@ -326,14 +338,14 @@ struct RankChordAuthFormView: View {
                 openURL(termsURL)
             }
             .foregroundStyle(Color.nuwaBrandText)
-            .buttonStyle(.plain)
+            .buttonStyle(NuwaTactileButtonStyle())
             Text(loc == .enUS ? "&" : "与")
                 .foregroundStyle(Color.nuwaLabelTertiary)
             Button(L10n.t("privacyPolicy", locale: loc)) {
                 openURL(privacyURL)
             }
             .foregroundStyle(Color.nuwaBrandText)
-            .buttonStyle(.plain)
+            .buttonStyle(NuwaTactileButtonStyle())
         }
         .font(NuwaFont.badge(fontScale))
         .frame(maxWidth: .infinity, alignment: .center)
@@ -347,7 +359,7 @@ struct RankChordAuthFormView: View {
         do {
             let res = try await RankChordAccountService.sendEmailOtp(email: email)
             cooldown = max(1, res.cooldownSeconds)
-            chatStore.showToast(L10n.t("rcAccountCodeSentToast", locale: loc))
+            onToast?(L10n.t("rcAccountCodeSentToast", locale: loc))
         } catch {
             errorText = error.localizedDescription
         }
@@ -357,6 +369,7 @@ struct RankChordAuthFormView: View {
         submitting = true
         errorText = nil
         defer { submitting = false }
+        let toastHandler = onToast
         do {
             let outcome = try await RankChordAccountService.verifyEmailOtp(
                 email: email,
@@ -364,11 +377,11 @@ struct RankChordAuthFormView: View {
                 settings: settings,
                 activate: activate
             )
-            chatStore.showToast(L10n.t(outcome.isNewUser ? "rcAccountRegisterSuccess" : "rcAccountLoginSuccess", locale: loc))
+            toastHandler?(L10n.t(outcome.isNewUser ? "rcAccountRegisterSuccess" : "rcAccountLoginSuccess", locale: loc))
             onSuccess?()
             Task {
                 await RankChordAccountService.postLoginBootstrap(settings: settings) { giftToast in
-                    chatStore.showToast(giftToast)
+                    toastHandler?(giftToast)
                 }
             }
         } catch {
@@ -380,6 +393,7 @@ struct RankChordAuthFormView: View {
         submitting = true
         errorText = nil
         defer { submitting = false }
+        let toastHandler = onToast
         do {
             let res = try await RankChordAccountService.loginWithPassword(
                 identifier: identifier,
@@ -389,11 +403,11 @@ struct RankChordAuthFormView: View {
             )
             switch res {
             case .authenticated:
-                chatStore.showToast(L10n.t("rcAccountLoginSuccess", locale: loc))
+                toastHandler?(L10n.t("rcAccountLoginSuccess", locale: loc))
                 onSuccess?()
                 Task {
                     await RankChordAccountService.postLoginBootstrap(settings: settings) { giftToast in
-                        chatStore.showToast(giftToast)
+                        toastHandler?(giftToast)
                     }
                 }
             case .mfaRequired(let challenge):
@@ -418,7 +432,7 @@ struct RankChordAuthFormView: View {
         do {
             let cd = try await RankChordAccountService.sendMfaEmailCode(mfaToken: token)
             mfaCooldown = max(1, cd)
-            chatStore.showToast(L10n.t("rcAccountCodeSentToast", locale: loc))
+            onToast?(L10n.t("rcAccountCodeSentToast", locale: loc))
         } catch {
             errorText = error.localizedDescription
         }
@@ -428,6 +442,7 @@ struct RankChordAuthFormView: View {
         submitting = true
         errorText = nil
         defer { submitting = false }
+        let toastHandler = onToast
         do {
             _ = try await RankChordAccountService.verifyMfa(
                 mfaToken: token,
@@ -436,11 +451,11 @@ struct RankChordAuthFormView: View {
                 settings: settings,
                 activate: activate
             )
-            chatStore.showToast(L10n.t("rcAccountLoginSuccess", locale: loc))
+            toastHandler?(L10n.t("rcAccountLoginSuccess", locale: loc))
             onSuccess?()
             Task {
                 await RankChordAccountService.postLoginBootstrap(settings: settings) { giftToast in
-                    chatStore.showToast(giftToast)
+                    toastHandler?(giftToast)
                 }
             }
         } catch {
@@ -456,9 +471,22 @@ struct RankChordAuthFormView: View {
 /// Modal sheet wrapper for RankChord login inside SettingsView.
 struct RankChordLoginSheetView: View {
     @ObservedObject var settings: SettingsStore
-    @ObservedObject var chatStore: ChatStore
+    var onToast: ((String) -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
     @Environment(\.nuwaFontScale) private var fontScale
+    @State private var sheetToast: String?
+    @State private var sheetToastTask: Task<Void, Never>?
+
+    private func emitToast(_ text: String) {
+        onToast?(text)
+        sheetToastTask?.cancel()
+        withAnimation(.easeOut(duration: 0.16)) { sheetToast = text }
+        sheetToastTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 2_200_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.16)) { sheetToast = nil }
+        }
+    }
 
     var body: some View {
         NavigationView {
@@ -471,7 +499,11 @@ struct RankChordLoginSheetView: View {
                         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                         .padding(.top, 8)
 
-                    RankChordAuthFormView(settings: settings, chatStore: chatStore, activate: true) {
+                    RankChordAuthFormView(
+                        settings: settings,
+                        activate: true,
+                        onToast: emitToast
+                    ) {
                         dismiss()
                     }
                 }
@@ -488,13 +520,25 @@ struct RankChordLoginSheetView: View {
             }
         }
         .navigationViewStyle(.stack)
+        .overlay(alignment: .top) {
+            if let toast = sheetToast {
+                Text(toast)
+                    .font(NuwaFont.pill(fontScale))
+                    .foregroundStyle(Color.nuwaLabelPrimary)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 9)
+                    .nuwaGlass(in: Capsule())
+                    .padding(.top, 12)
+                    .allowsHitTesting(false)
+            }
+        }
     }
 }
 
 /// Profile editor sheet for RankChord Account (nickname + raw-binary avatar upload + account web center link).
 struct RankChordProfileSheetView: View {
     @ObservedObject var settings: SettingsStore
-    @ObservedObject var chatStore: ChatStore
+    var onToast: ((String) -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
     @Environment(\.nuwaFontScale) private var fontScale
@@ -504,9 +548,22 @@ struct RankChordProfileSheetView: View {
     @State private var uploadingAvatar = false
     @State private var errorText: String?
     @State private var showPhotoPicker = false
+    @State private var sheetToast: String?
+    @State private var sheetToastTask: Task<Void, Never>?
 
     private let accountCenterURL = URL(string: SettingsStore.rankChordAccountOrigin)!
     private var loc: AppLocale { settings.locale }
+
+    private func emitToast(_ text: String) {
+        onToast?(text)
+        sheetToastTask?.cancel()
+        withAnimation(.easeOut(duration: 0.16)) { sheetToast = text }
+        sheetToastTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 2_200_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.16)) { sheetToast = nil }
+        }
+    }
 
     var body: some View {
         NavigationView {
@@ -563,8 +620,10 @@ struct RankChordProfileSheetView: View {
                         Text("\(L10n.t("rcAccountManageSecurity", locale: loc)) →")
                             .font(NuwaFont.captionMedium(fontScale))
                             .foregroundStyle(Color.nuwaBrandText)
+                            .padding(.vertical, 4)
+                            .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(NuwaTactileButtonStyle())
                 }
                 .padding(20)
             }
@@ -596,6 +655,18 @@ struct RankChordProfileSheetView: View {
             }
         }
         .navigationViewStyle(.stack)
+        .overlay(alignment: .top) {
+            if let toast = sheetToast {
+                Text(toast)
+                    .font(NuwaFont.pill(fontScale))
+                    .foregroundStyle(Color.nuwaLabelPrimary)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 9)
+                    .nuwaGlass(in: Capsule())
+                    .padding(.top, 12)
+                    .allowsHitTesting(false)
+            }
+        }
     }
 
     private func saveNickname() async {
@@ -604,7 +675,7 @@ struct RankChordProfileSheetView: View {
         defer { saving = false }
         do {
             _ = try await RankChordAccountService.updateProfile(settings: settings, nickname: nickname)
-            chatStore.showToast(L10n.t("rcAccountProfileSaved", locale: loc))
+            onToast?(L10n.t("rcAccountProfileSaved", locale: loc))
             dismiss()
         } catch {
             errorText = error.localizedDescription
@@ -617,7 +688,7 @@ struct RankChordProfileSheetView: View {
         defer { uploadingAvatar = false }
         do {
             _ = try await RankChordAccountService.uploadAvatar(settings: settings, image: image)
-            chatStore.showToast(L10n.t("rcAccountAvatarUpdated", locale: loc))
+            emitToast(L10n.t("rcAccountAvatarUpdated", locale: loc))
         } catch {
             errorText = error.localizedDescription
         }

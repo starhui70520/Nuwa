@@ -12,6 +12,10 @@ struct DeepSeekAuthSheet: UIViewControllerRepresentable {
     }
 
     func updateUIViewController(_ uiViewController: PlatformAuthViewController, context: Context) {}
+
+    static func dismantleUIViewController(_ uiViewController: PlatformAuthViewController, coordinator: ()) {
+        uiViewController.handleExternalDismissIfNeeded()
+    }
 }
 
 struct MigrationLaunchOptions: Identifiable, Equatable {
@@ -37,4 +41,8 @@ struct DeepSeekMigrationSheet: UIViewControllerRepresentable {
     }
 
     func updateUIViewController(_ uiViewController: MigrationWebViewController, context: Context) {}
+
+    static func dismantleUIViewController(_ uiViewController: MigrationWebViewController, coordinator: ()) {
+        uiViewController.handleExternalDismissIfNeeded()
+    }
 }

@@ -67,6 +67,8 @@ enum DeepSeekZipImporter {
         let entries = normalizeBackupRootPrefix(rawEntries)
         var hasValidManifest = false
         if let manifestEntry = entries.first(where: { $0.path == "manifest.json" }),
+           manifestEntry.uncompressedSize > 0,
+           manifestEntry.uncompressedSize <= 64 * 1024,
            let mData = try? extractEntry(manifestEntry, from: data),
            let obj = try? JSONSerialization.jsonObject(with: mData) as? [String: Any] {
             if (obj["export_format_version"] as? Int) == 3 || (obj["format_version"] as? Int) == 2 {
@@ -399,9 +401,21 @@ enum DeepSeekZipImporter {
         return entries
     }
 
+    /// Hard per-entry decompression ceiling preventing ZIP64 `0xFFFFFFFF` (4.29 GB) headers or zip bombs
+    /// from causing instant Jetsam OOM crashes on 4GB devices.
+    private static var maxSingleEntryUncompressedBytes: Int {
+        ChatMemoryBudget.isConstrainedDevice ? 160 * 1024 * 1024 : 320 * 1024 * 1024
+    }
+
     private static func extractEntry(_ entry: ZipEntry, from data: Data) throws -> Data {
         let base = entry.localHeaderOffset
-        guard base + 30 <= data.count, readUInt32(data, at: base) == 0x04034b50 else {
+        guard base >= 0,
+              entry.compressedSize >= 0,
+              entry.uncompressedSize >= 0,
+              entry.uncompressedSize <= maxSingleEntryUncompressedBytes,
+              base + 30 <= data.count,
+              readUInt32(data, at: base) == 0x04034b50
+        else {
             throw DeepSeekZipError.invalidArchive
         }
         let nameLen = Int(readUInt16(data, at: base + 26))
@@ -412,7 +426,9 @@ enum DeepSeekZipImporter {
         else { throw DeepSeekZipError.invalidArchive }
         let payloadStart = base + 30 + nameLen + extraLen
         let payloadEnd = payloadStart + entry.compressedSize
-        guard payloadEnd <= data.count else { throw DeepSeekZipError.invalidArchive }
+        guard payloadStart >= 0, payloadEnd >= payloadStart, payloadEnd <= data.count else {
+            throw DeepSeekZipError.invalidArchive
+        }
         if entry.uncompressedSize == 0 {
             guard entry.crc32 == 0 else { throw DeepSeekZipError.invalidArchive }
             return Data()
@@ -434,29 +450,44 @@ enum DeepSeekZipImporter {
     }
 
     private static func inflateRawDeflate(_ compressed: Data, expectedSize: Int) throws -> Data {
-        var capacity = max(expectedSize + 1024, compressed.count * 4)
-        for _ in 0..<5 {
-            var output = Data(count: capacity)
-            let decodedSize = output.withUnsafeMutableBytes { dstPtr in
-                compressed.withUnsafeBytes { srcPtr -> Int in
-                    guard let dst = dstPtr.bindMemory(to: UInt8.self).baseAddress,
-                          let src = srcPtr.bindMemory(to: UInt8.self).baseAddress
-                    else { return 0 }
-                    return compression_decode_buffer(
-                        dst,
-                        capacity,
-                        src,
-                        compressed.count,
-                        nil,
-                        COMPRESSION_ZLIB
-                    )
+        let hardLimit = maxSingleEntryUncompressedBytes
+        guard expectedSize > 0, expectedSize <= hardLimit, !compressed.isEmpty else {
+            throw DeepSeekZipError.invalidArchive
+        }
+        // Cap initial buffer to a reasonable multiple of compressed.count so corrupt headers can't pre-allocate hundreds of MB.
+        let safeInitial = min(hardLimit, max(4096, min(expectedSize + 1024, max(compressed.count * 8 + 4096, 64 * 1024))))
+        var capacity = safeInitial
+        for _ in 0..<8 {
+            let attemptResult: Data? = autoreleasepool {
+                var output = Data(count: capacity)
+                let decodedSize = output.withUnsafeMutableBytes { dstPtr in
+                    compressed.withUnsafeBytes { srcPtr -> Int in
+                        guard let dst = dstPtr.bindMemory(to: UInt8.self).baseAddress,
+                              let src = srcPtr.bindMemory(to: UInt8.self).baseAddress
+                        else { return 0 }
+                        return compression_decode_buffer(
+                            dst,
+                            capacity,
+                            src,
+                            compressed.count,
+                            nil,
+                            COMPRESSION_ZLIB
+                        )
+                    }
                 }
+                if decodedSize > 0 && decodedSize < capacity {
+                    output.count = decodedSize
+                    return output
+                }
+                return nil
             }
-            if decodedSize > 0 && decodedSize < capacity {
-                output.count = decodedSize
-                return output
+            if let decoded = attemptResult {
+                return decoded
             }
-            capacity *= 2
+            if capacity >= hardLimit {
+                break
+            }
+            capacity = min(hardLimit, max(capacity * 2, min(expectedSize + 1024, hardLimit)))
         }
         throw DeepSeekZipError.invalidArchive
     }

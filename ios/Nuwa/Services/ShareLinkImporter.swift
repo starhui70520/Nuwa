@@ -25,11 +25,18 @@ enum ShareLinkImportError: LocalizedError {
 
 enum LinkImportPayload {
     case share(ChatSession)
-    case archiveData(Data, fileName: String)
+    case archiveFile(URL, fileName: String)
 }
 
 /// 1:1 port of chat-demo/src/services/chat/history/importShareLink.ts (including v0.1.34 DeepSeek export ZIP & redirect links).
 enum ShareLinkImporter {
+    private static let dateFormatterLock = NSLock()
+    private static let isoFractionalFormatter: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+    private static let isoStandardFormatter = ISO8601DateFormatter()
     static func extractShareId(from input: String) -> String? {
         let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
@@ -88,7 +95,17 @@ enum ShareLinkImporter {
             forHTTPHeaderField: "User-Agent"
         )
 
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (downloadedURL, response) = try await URLSession.shared.download(for: request)
+        var keepTempArchive = false
+        let stagedArchiveURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nuwa_link_import_\(UUID().uuidString).zip")
+        defer {
+            try? FileManager.default.removeItem(at: downloadedURL)
+            if !keepTempArchive {
+                try? FileManager.default.removeItem(at: stagedArchiveURL)
+            }
+        }
+
         let finalUrl = response.url?.absoluteString ?? remoteURL.absoluteString
         if let redirectedShareId = extractShareId(from: finalUrl) {
             await onStage?("正在拉取分享对话…")
@@ -104,17 +121,31 @@ enum ShareLinkImporter {
             throw ShareLinkImportError.networkError("链接下载失败（HTTP \(status > 0 ? "\(status)" : "网络错误")）")
         }
 
-        let isZip = DeepSeekZipImporter.isZipData(data) || (
-            data.count >= 4 && data[0] == 0x50 && data[1] == 0x4B && (data[2] == 0x03 || data[2] == 0x05)
+        try? FileManager.default.removeItem(at: stagedArchiveURL)
+        try FileManager.default.moveItem(at: downloadedURL, to: stagedArchiveURL)
+
+        let headerBytes: Data = {
+            guard let handle = try? FileHandle(forReadingFrom: stagedArchiveURL) else { return Data() }
+            defer { try? handle.close() }
+            return (try? handle.read(upToCount: 8)) ?? Data()
+        }()
+        let isZip = DeepSeekZipImporter.isZipData(headerBytes) || (
+            headerBytes.count >= 4
+                && headerBytes[0] == 0x50
+                && headerBytes[1] == 0x4B
+                && (headerBytes[2] == 0x03 || headerBytes[2] == 0x05)
         )
         if isZip {
             await onStage?("正在导入对话记录…")
             let name = response.suggestedFilename?.trimmingCharacters(in: .whitespacesAndNewlines)
-            return .archiveData(data, fileName: (name?.isEmpty == false ? name! : "deepseek_export.zip"))
+            keepTempArchive = true
+            return .archiveFile(stagedArchiveURL, fileName: (name?.isEmpty == false ? name! : "deepseek_export.zip"))
         }
 
-        if !data.isEmpty && data.count <= 512 * 1024,
-           let bodyText = String(data: data, encoding: .utf8),
+        let fileSize = (try? stagedArchiveURL.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+        if fileSize > 0 && fileSize <= 512 * 1024,
+           let smallData = try? Data(contentsOf: stagedArchiveURL),
+           let bodyText = String(data: smallData, encoding: .utf8),
            let embeddedShareId = extractShareId(from: bodyText) {
             await onStage?("正在拉取分享对话…")
             let session = try await fetchSharedSession(shareId: embeddedShareId)
@@ -250,9 +281,14 @@ enum ShareLinkImporter {
             throw ShareLinkImportError.emptyConversation
         }
 
+        var indexById: [UUID: Int] = [:]
+        indexById.reserveCapacity(messages.count)
+        for idx in messages.indices {
+            indexById[messages[idx].id] = idx
+        }
         for idx in messages.indices {
             if let pid = messages[idx].parentId,
-               let pIdx = messages.firstIndex(where: { $0.id == pid }) {
+               let pIdx = indexById[pid] {
                 messages[pIdx].selectedChildId = messages[idx].id
             }
         }
@@ -289,10 +325,10 @@ enum ShareLinkImporter {
             return Date(timeIntervalSince1970: d > 1e12 ? d / 1000.0 : d)
         }
         if let str = raw as? String {
-            let f1 = ISO8601DateFormatter()
-            f1.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-            if let d = f1.date(from: str) { return d }
-            if let d = ISO8601DateFormatter().date(from: str) { return d }
+            dateFormatterLock.lock()
+            defer { dateFormatterLock.unlock() }
+            if let d = isoFractionalFormatter.date(from: str) { return d }
+            if let d = isoStandardFormatter.date(from: str) { return d }
         }
         return fallback
     }

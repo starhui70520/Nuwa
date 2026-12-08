@@ -1,4 +1,5 @@
 import Foundation
+import ImageIO
 import Intents
 import SwiftUI
 import UIKit
@@ -76,7 +77,6 @@ final class ShareViewController: UIViewController {
             return
         }
 
-        NuwaShareGroup.cleanupStaleInboxEntries()
         let token = UUID().uuidString
         guard let folder = NuwaShareGroup.folderURL(forToken: token) else {
             showFailureAndClose("无法访问共享容器")
@@ -90,6 +90,9 @@ final class ShareViewController: UIViewController {
         }
 
         Task {
+            await Task.detached(priority: .utility) {
+                NuwaShareGroup.cleanupStaleInboxEntries()
+            }.value
             let extracted = await Self.extractProviders(providers, into: folder)
             await MainActor.run { [weak self] in
                 guard let self else { return }
@@ -175,11 +178,23 @@ final class ShareViewController: UIViewController {
             return
         }
 
+        var finalFileNames = stagedFileNames
+        var inlineText = stagedText
+        // Spill oversized shared text (>64 KB) into a standalone `.txt` file so JSONEncoder never triples it inside the 120MB extension ceiling.
+        if let text = inlineText, text.utf8.count > 64 * 1024 {
+            let spillName = "shared_text_\(Int(Date().timeIntervalSince1970)).txt"
+            let spillURL = folder.appendingPathComponent(spillName)
+            if (try? text.data(using: .utf8)?.write(to: spillURL, options: [.atomic])) != nil {
+                finalFileNames.append(spillName)
+                inlineText = nil
+            }
+        }
+
         let manifest = NuwaShareGroup.HandoffManifest(
             token: token,
             mode: mode,
-            fileNames: stagedFileNames,
-            text: stagedText,
+            fileNames: finalFileNames,
+            text: inlineText,
             createdAt: Date().timeIntervalSince1970
         )
         do {
@@ -274,19 +289,24 @@ final class ShareViewController: UIViewController {
         return ExtractedPayload(fileNames: fileNames, text: combinedText)
     }
 
+    private static let maxSharedRegularFileBytes = 64 * 1024 * 1024
+    private static let maxSharedArchiveFileBytes = 512 * 1024 * 1024
+
     private static func copyFileAttachment(
         from provider: NSItemProvider,
         into folder: URL,
         usedNames: inout Set<String>
     ) async -> String? {
+        // Check `fileURL` before `image` so high-res camera/gallery files copy directly via FileManager
+        // without triggering NSItemProvider UIImage bitmap materialization inside the ~120MB Share Extension limit.
         let preferredTypes: [String] = [
             "com.rankchord.nuwa.session",
             UTType.zip.identifier,
             "com.pkware.zip-archive",
             UTType.json.identifier,
             UTType.pdf.identifier,
-            UTType.image.identifier,
             UTType.fileURL.identifier,
+            UTType.image.identifier,
             UTType.data.identifier,
             UTType.item.identifier,
         ]
@@ -337,7 +357,17 @@ final class ShareViewController: UIViewController {
                     return
                 }
                 let rawName = resolveFileName(tempURL: tempURL, suggestedName: suggested, typeIdentifier: typeIdentifier)
+                guard isAllowedSharedFileSize(at: tempURL, fileName: rawName) else {
+                    continuation.resume(returning: nil)
+                    return
+                }
                 let staging = folder.appendingPathComponent(".tmp_\(UUID().uuidString)")
+                if downsampleSharedImageIfNeeded(sourceURL: tempURL, rawName: rawName, destURL: staging) {
+                    let stem = (rawName as NSString).deletingPathExtension
+                    let jpgName = stem.isEmpty ? "\(rawName).jpg" : "\(stem).jpg"
+                    continuation.resume(returning: (staging, jpgName))
+                    return
+                }
                 do {
                     try FileManager.default.copyItem(at: tempURL, to: staging)
                     continuation.resume(returning: (staging, rawName))
@@ -381,7 +411,17 @@ final class ShareViewController: UIViewController {
                 let accessed = sourceURL.startAccessingSecurityScopedResource()
                 defer { if accessed { sourceURL.stopAccessingSecurityScopedResource() } }
                 let rawName = resolveFileName(tempURL: sourceURL, suggestedName: suggested, typeIdentifier: UTType.fileURL.identifier)
+                guard isAllowedSharedFileSize(at: sourceURL, fileName: rawName) else {
+                    continuation.resume(returning: nil)
+                    return
+                }
                 let staging = folder.appendingPathComponent(".tmp_\(UUID().uuidString)")
+                if downsampleSharedImageIfNeeded(sourceURL: sourceURL, rawName: rawName, destURL: staging) {
+                    let stem = (rawName as NSString).deletingPathExtension
+                    let jpgName = stem.isEmpty ? "\(rawName).jpg" : "\(stem).jpg"
+                    continuation.resume(returning: (staging, jpgName))
+                    return
+                }
                 do {
                     try FileManager.default.copyItem(at: sourceURL, to: staging)
                     continuation.resume(returning: (staging, rawName))
@@ -402,6 +442,50 @@ final class ShareViewController: UIViewController {
         }
     }
 
+    private static func isAllowedSharedFileSize(at url: URL, fileName: String) -> Bool {
+        guard let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize else {
+            return true
+        }
+        let ext = (fileName as NSString).pathExtension.lowercased()
+        let limit = (ext == "zip" || ext == "json" || ext == "nuwa")
+            ? maxSharedArchiveFileBytes
+            : maxSharedRegularFileBytes
+        return size <= limit
+    }
+
+    /// Streams HEIC/48MP shared images directly via ImageIO to a <=3072px JPEG on disk so neither the
+    /// Share Extension (~120MB Jetsam limit) nor the host app ever decodes full-sensor RGBA bitmaps.
+    private static func downsampleSharedImageIfNeeded(sourceURL: URL, rawName: String, destURL: URL) -> Bool {
+        let ext = (rawName as NSString).pathExtension.lowercased()
+        let imageExts: Set<String> = ["heic", "heif", "avif", "tif", "tiff", "bmp", "jpg", "jpeg", "png", "webp"]
+        guard imageExts.contains(ext) else { return false }
+        return autoreleasepool {
+            guard let source = CGImageSourceCreateWithURL(sourceURL as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
+                  let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+                  let w = props[kCGImagePropertyPixelWidth] as? Int,
+                  let h = props[kCGImagePropertyPixelHeight] as? Int,
+                  w > 0, h > 0
+            else { return false }
+
+            let isNonWebFormat = ["heic", "heif", "avif", "tif", "tiff", "bmp"].contains(ext)
+            let exceedsCap = max(w, h) > 3072
+            guard isNonWebFormat || exceedsCap else { return false }
+
+            let targetMax = min(3072, max(w, h))
+            guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceThumbnailMaxPixelSize: targetMax
+            ] as CFDictionary),
+            let dest = CGImageDestinationCreateWithURL(destURL as CFURL, UTType.jpeg.identifier as CFString, 1, nil)
+            else { return false }
+
+            CGImageDestinationAddImage(dest, cgImage, [kCGImageDestinationLossyCompressionQuality: 0.88] as CFDictionary)
+            return CGImageDestinationFinalize(dest)
+        }
+    }
+
     private static func loadTextOrURL(from provider: NSItemProvider) async -> String? {
         if provider.hasItemConformingToTypeIdentifier(UTType.url.identifier) {
             let urlText: String? = await withCheckedContinuation { continuation in
@@ -409,6 +493,8 @@ final class ShareViewController: UIViewController {
                     if let url = item as? URL, !url.isFileURL {
                         continuation.resume(returning: url.absoluteString)
                     } else if let str = item as? String {
+                        continuation.resume(returning: str)
+                    } else if let data = item as? Data, let str = String(data: data, encoding: .utf8) {
                         continuation.resume(returning: str)
                     } else {
                         continuation.resume(returning: nil)
@@ -420,7 +506,21 @@ final class ShareViewController: UIViewController {
         if provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier) {
             return await withCheckedContinuation { continuation in
                 provider.loadItem(forTypeIdentifier: UTType.plainText.identifier, options: nil) { item, _ in
-                    continuation.resume(returning: item as? String)
+                    if let str = item as? String {
+                        continuation.resume(returning: str)
+                    } else if let attr = item as? NSAttributedString {
+                        continuation.resume(returning: attr.string)
+                    } else if let data = item as? Data, data.count <= 8 * 1024 * 1024,
+                              let str = String(data: data, encoding: .utf8) {
+                        continuation.resume(returning: str)
+                    } else if let url = item as? URL, url.isFileURL,
+                              let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize,
+                              size <= 8 * 1024 * 1024,
+                              let str = try? String(contentsOf: url, encoding: .utf8) {
+                        continuation.resume(returning: str)
+                    } else {
+                        continuation.resume(returning: nil)
+                    }
                 }
             }
         }
@@ -517,8 +617,9 @@ private struct ShareModeChooserView: View {
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity)
                     .frame(minHeight: 40)
+                    .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(ShareTactileButtonStyle())
 
             Spacer(minLength: 0)
         }
@@ -559,7 +660,17 @@ private struct ShareModeChooserView: View {
             .padding(.vertical, 12)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(ShareTactileButtonStyle())
+    }
+}
+
+private struct ShareTactileButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.97 : 1.0)
+            .opacity(configuration.isPressed ? 0.75 : 1.0)
+            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
     }
 }

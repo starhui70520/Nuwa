@@ -1,3 +1,4 @@
+import Compression
 import Foundation
 import zlib
 
@@ -43,40 +44,51 @@ enum DeepSeekZipExporter {
         func writeEntry(path: String, data: Data) throws {
             let nameData = Data(path.utf8)
             let crc = Self.crc32(data)
-            let size = UInt32(truncatingIfNeeded: data.count)
+            let uncompressedSize = UInt32(truncatingIfNeeded: data.count)
             let localOffset = UInt32(truncatingIfNeeded: offset)
+
+            // Deflate-compress JSON entries >256B so iCloud Drive backups shrink 5–8x (avoiding `bird` daemon I/O thrash),
+            // while keeping pre-compressed media files in zero-overhead Store mode.
+            let shouldAttemptDeflate = data.count > 256 && path.lowercased().hasSuffix(".json")
+            var method: UInt16 = 0
+            var payloadToWrite = data
+            if shouldAttemptDeflate, let deflated = Self.deflateRaw(data), deflated.count < data.count {
+                method = 8
+                payloadToWrite = deflated
+            }
+            let compressedSize = UInt32(truncatingIfNeeded: payloadToWrite.count)
 
             var header = Data(capacity: 30 + nameData.count)
             Self.appendUInt32(&header, 0x04034B50)
             Self.appendUInt16(&header, 20)
             Self.appendUInt16(&header, 0x0800)
-            Self.appendUInt16(&header, 0)
+            Self.appendUInt16(&header, method)
             Self.appendUInt16(&header, 0)
             Self.appendUInt16(&header, 0)
             Self.appendUInt32(&header, crc)
-            Self.appendUInt32(&header, size)
-            Self.appendUInt32(&header, size)
+            Self.appendUInt32(&header, compressedSize)
+            Self.appendUInt32(&header, uncompressedSize)
             Self.appendUInt16(&header, UInt16(truncatingIfNeeded: nameData.count))
             Self.appendUInt16(&header, 0)
             header.append(nameData)
 
             try handle.write(contentsOf: header)
-            if !data.isEmpty {
-                try handle.write(contentsOf: data)
+            if !payloadToWrite.isEmpty {
+                try handle.write(contentsOf: payloadToWrite)
             }
-            offset += UInt64(header.count) + UInt64(data.count)
+            offset += UInt64(header.count) + UInt64(payloadToWrite.count)
             entryCount += 1
 
             Self.appendUInt32(&centralDirectory, 0x02014B50)
             Self.appendUInt16(&centralDirectory, 20)
             Self.appendUInt16(&centralDirectory, 20)
             Self.appendUInt16(&centralDirectory, 0x0800)
-            Self.appendUInt16(&centralDirectory, 0)
+            Self.appendUInt16(&centralDirectory, method)
             Self.appendUInt16(&centralDirectory, 0)
             Self.appendUInt16(&centralDirectory, 0)
             Self.appendUInt32(&centralDirectory, crc)
-            Self.appendUInt32(&centralDirectory, size)
-            Self.appendUInt32(&centralDirectory, size)
+            Self.appendUInt32(&centralDirectory, compressedSize)
+            Self.appendUInt32(&centralDirectory, uncompressedSize)
             Self.appendUInt16(&centralDirectory, UInt16(truncatingIfNeeded: nameData.count))
             Self.appendUInt16(&centralDirectory, 0)
             Self.appendUInt16(&centralDirectory, 0)
@@ -85,6 +97,31 @@ enum DeepSeekZipExporter {
             Self.appendUInt32(&centralDirectory, 0)
             Self.appendUInt32(&centralDirectory, localOffset)
             centralDirectory.append(nameData)
+        }
+
+        private static func deflateRaw(_ data: Data) -> Data? {
+            guard !data.isEmpty else { return nil }
+            return autoreleasepool {
+                var dstBuffer = Data(count: data.count)
+                let written = dstBuffer.withUnsafeMutableBytes { dstPtr in
+                    data.withUnsafeBytes { srcPtr -> Int in
+                        guard let dst = dstPtr.bindMemory(to: UInt8.self).baseAddress,
+                              let src = srcPtr.bindMemory(to: UInt8.self).baseAddress
+                        else { return 0 }
+                        return compression_encode_buffer(
+                            dst,
+                            data.count,
+                            src,
+                            data.count,
+                            nil,
+                            COMPRESSION_ZLIB
+                        )
+                    }
+                }
+                guard written > 0 && written < data.count else { return nil }
+                dstBuffer.count = written
+                return dstBuffer
+            }
         }
 
         func finish() throws {
@@ -456,10 +493,23 @@ enum DeepSeekZipExporter {
         return fragments
     }
 
-    static func defaultFileName(date: Date = Date()) -> String {
+    private static let exportDateFormatterLock = NSLock()
+    private static let exportDateFormatter: DateFormatter = {
         let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.calendar = Calendar(identifier: .gregorian)
         df.dateFormat = "yyyy-MM-dd"
-        return "deepseek_data-\(df.string(from: date)).zip"
+        return df
+    }()
+
+    private static func formatExportDate(_ date: Date) -> String {
+        exportDateFormatterLock.lock()
+        defer { exportDateFormatterLock.unlock() }
+        return exportDateFormatter.string(from: date)
+    }
+
+    static func defaultFileName(date: Date = Date()) -> String {
+        "deepseek_data-\(formatExportDate(date)).zip"
     }
 
     static func singleSessionFileName(title: String, date: Date = Date()) -> String {
@@ -470,9 +520,7 @@ enum DeepSeekZipExporter {
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: #"\s+"#, with: "_", options: .regularExpression)
         let safeTitle = cleaned.isEmpty ? "session" : String(cleaned.prefix(32))
-        let df = DateFormatter()
-        df.dateFormat = "yyyy-MM-dd"
-        return "nuwa-\(safeTitle)-\(df.string(from: date)).zip"
+        return "nuwa-\(safeTitle)-\(formatExportDate(date)).zip"
     }
 
     static func writeTemporaryZip(data: Data, fileName: String) throws -> URL {

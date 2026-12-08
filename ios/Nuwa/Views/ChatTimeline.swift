@@ -19,6 +19,7 @@ struct ChatTimelineAppearance: Equatable {
 }
 
 struct ChatTimeline<Row: View>: View {
+    let sessionId: UUID
     @Binding var isAtBottom: Bool
     let timelineVersion: UInt64
     let messages: [ChatMessage]
@@ -42,6 +43,7 @@ struct ChatTimeline<Row: View>: View {
     @State private var latestCommand = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.nuwaVisualTier) private var visualTier
 
     var body: some View {
         ZStack(alignment: .bottomTrailing) {
@@ -56,10 +58,11 @@ struct ChatTimeline<Row: View>: View {
                     Image(systemName: "arrow.down")
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(Color.nuwaLabelPrimary)
-                        .frame(width: 36, height: 36)
+                        .frame(width: 38, height: 38)
                         .nuwaGlass(in: Circle(), interactive: true)
+                        .contentShape(Circle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.88))
                 .accessibilityLabel(latestLabel)
                 .padding(.trailing, 16)
                 .padding(.bottom, usesSystemSafeAreaBars ? 12 : bottomSafeInset + bottomInset + 12)
@@ -69,13 +72,15 @@ struct ChatTimeline<Row: View>: View {
 
     @ViewBuilder
     private var collectionView: some View {
-        let base = TimelineCollection(
+        TimelineCollection(
+            sessionId: sessionId,
             isAtBottom: $isAtBottom,
             timelineVersion: timelineVersion,
             messages: messages,
             versions: versions,
             appearance: appearance,
             colorScheme: colorScheme,
+            visualTier: visualTier,
             topInset: topInset,
             bottomInset: bottomInset,
             topSafeInset: topSafeInset,
@@ -91,25 +96,18 @@ struct ChatTimeline<Row: View>: View {
             onBeginDragging: onBeginDragging,
             row: row
         )
-        #if compiler(>=6.2)
-        if #available(iOS 26.0, *), usesSystemSafeAreaBars {
-            base.scrollEdgeEffectStyle(.soft, for: .vertical)
-        } else {
-            base
-        }
-        #else
-        base
-        #endif
     }
 }
 
 private struct TimelineCollection<Row: View>: UIViewRepresentable {
+    let sessionId: UUID
     @Binding var isAtBottom: Bool
     let timelineVersion: UInt64
     let messages: [ChatMessage]
     let versions: [UUID: MessageVersionInfo]
     let appearance: ChatTimelineAppearance
     let colorScheme: ColorScheme
+    let visualTier: NuwaVisualTier
     let topInset: CGFloat
     let bottomInset: CGFloat
     let topSafeInset: CGFloat
@@ -147,19 +145,24 @@ private struct TimelineCollection<Row: View>: UIViewRepresentable {
         view.allowsSelection = false
         view.usesSystemSafeAreaBars = usesSystemSafeAreaBars
 
-        if #available(iOS 26, *), usesSystemSafeAreaBars {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *), usesSystemSafeAreaBars {
             view.contentInsetAdjustmentBehavior = .scrollableAxes
-            view.topEdgeEffect.isHidden = false
-            view.topEdgeEffect.style = .soft
-            view.bottomEdgeEffect.isHidden = false
-            view.bottomEdgeEffect.style = .soft
+            let useSoftEdge = visualTier == .visual
+            view.topEdgeEffect.isHidden = !useSoftEdge
+            view.topEdgeEffect.style = useSoftEdge ? .soft : .hard
+            view.bottomEdgeEffect.isHidden = !useSoftEdge
+            view.bottomEdgeEffect.style = useSoftEdge ? .soft : .hard
         } else {
             view.contentInsetAdjustmentBehavior = .never
-            if #available(iOS 26, *) {
+            if #available(iOS 26.0, *) {
                 view.topEdgeEffect.isHidden = true
                 view.bottomEdgeEffect.isHidden = true
             }
         }
+        #else
+        view.contentInsetAdjustmentBehavior = .never
+        #endif
         view.applyInsets(top: topInset, bottom: bottomInset, hardwareTop: topSafeInset, hardwareBottom: bottomSafeInset)
 
         streamingCoordinator.onLiveRowUpdated = { [weak view] in
@@ -179,9 +182,11 @@ private struct TimelineCollection<Row: View>: UIViewRepresentable {
     @MainActor
     final class Coordinator: NSObject, UICollectionViewDelegate, UIGestureRecognizerDelegate {
         private var input: TimelineCollection
+        private var renderedSessionId: UUID?
         private var renderedVersion: UInt64 = .max
         private var renderedAppearance: ChatTimelineAppearance?
         private var renderedColorScheme: ColorScheme?
+        private var renderedVisualTier: NuwaVisualTier?
         private var renderedMessages: [ChatMessage] = []
         private var indices: [UUID: Int] = [:]
         private var itemIDs: [UUID] = []
@@ -196,6 +201,8 @@ private struct TimelineCollection<Row: View>: UIViewRepresentable {
             view.delegate = self
             let backgroundTap = UITapGestureRecognizer(target: self, action: #selector(didTapBackground))
             backgroundTap.cancelsTouchesInView = false
+            backgroundTap.delaysTouchesBegan = false
+            backgroundTap.delaysTouchesEnded = false
             backgroundTap.delegate = self
             view.addGestureRecognizer(backgroundTap)
             view.onDisclosureSettled = { [weak self, weak view] following in
@@ -235,17 +242,54 @@ private struct TimelineCollection<Row: View>: UIViewRepresentable {
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
             var hitView = touch.view
-            while let view = hitView, view !== gestureRecognizer.view {
-                if view is UICollectionViewCell { return false }
-                hitView = view.superview
+            while let current = hitView, current !== gestureRecognizer.view {
+                if current is UIControl || current is UITextField || current is UITextView {
+                    return false
+                }
+                if let cell = current as? UICollectionViewCell,
+                   let cv = gestureRecognizer.view as? UICollectionView,
+                   let ip = cv.indexPath(for: cell),
+                   let id = dataSource?.itemIdentifier(for: ip),
+                   id == input.appearance.editingMessageID {
+                    return false
+                }
+                hitView = current.superview
             }
             return true
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            true
         }
 
         func update(_ updated: TimelineCollection, view: TimelineCollectionView) {
             let previous = input
             input = updated
             guard let dataSource, !isApplyingSnapshot else { return }
+
+            #if compiler(>=6.2)
+            if #available(iOS 26.0, *), updated.usesSystemSafeAreaBars, renderedVisualTier != updated.visualTier {
+                renderedVisualTier = updated.visualTier
+                let useSoftEdge = updated.visualTier == .visual
+                view.topEdgeEffect.isHidden = !useSoftEdge
+                view.topEdgeEffect.style = useSoftEdge ? .soft : .hard
+                view.bottomEdgeEffect.isHidden = !useSoftEdge
+                view.bottomEdgeEffect.style = useSoftEdge ? .soft : .hard
+            } else {
+                renderedVisualTier = updated.visualTier
+            }
+            #else
+            renderedVisualTier = updated.visualTier
+            #endif
+
+            let sessionSwitched = renderedSessionId != updated.sessionId
+            if sessionSwitched {
+                renderedSessionId = updated.sessionId
+                view.resetForSessionSwitch()
+            }
 
             view.applyInsets(
                 top: updated.topInset,
@@ -258,7 +302,7 @@ private struct TimelineCollection<Row: View>: UIViewRepresentable {
             view.setStreamingState(active: isStreamingReply, lastIndex: updated.messages.count - 1)
 
             // When user taps a disclosure (已思考), pin that cell's top edge BEFORE reconfiguring so it NEVER jumps!
-            let disclosureToggled = previous.disclosureAnchorToken != updated.disclosureAnchorToken
+            let disclosureToggled = !sessionSwitched && previous.disclosureAnchorToken != updated.disclosureAnchorToken
             if disclosureToggled,
                let anchorID = updated.disclosureAnchorID,
                let anchorIP = dataSource.indexPath(for: anchorID) {
@@ -266,7 +310,8 @@ private struct TimelineCollection<Row: View>: UIViewRepresentable {
             }
 
             var reloadedFromEmpty = false
-            let messagesChanged = renderedVersion != updated.timelineVersion
+            let messagesChanged = sessionSwitched
+                || renderedVersion != updated.timelineVersion
                 || renderedMessages.count != updated.messages.count
                 || renderedMessages.last?.id != updated.messages.last?.id
             if messagesChanged {
@@ -280,17 +325,22 @@ private struct TimelineCollection<Row: View>: UIViewRepresentable {
                 renderedVersion = updated.timelineVersion
                 renderedMessages = updated.messages
                 indices = nextIndices
-                if itemIDs != uniqueIds {
-                    let wasEmpty = itemIDs.isEmpty
+                if sessionSwitched || itemIDs != uniqueIds {
+                    let forceReload = sessionSwitched || itemIDs.isEmpty
                     itemIDs = uniqueIds
                     var snapshot = NSDiffableDataSourceSnapshot<Int, UUID>()
                     snapshot.appendSections([0])
                     snapshot.appendItems(uniqueIds)
                     isApplyingSnapshot = true
                     defer { isApplyingSnapshot = false }
-                    if wasEmpty {
+                    if forceReload {
                         reloadedFromEmpty = true
                         dataSource.applySnapshotUsingReloadData(snapshot)
+                        if sessionSwitched {
+                            view.setNeedsLayout()
+                            view.layoutIfNeeded()
+                            view.jump(toBottom: true, animated: false)
+                        }
                     } else {
                         dataSource.apply(snapshot, animatingDifferences: false)
                     }
@@ -365,14 +415,16 @@ private struct TimelineCollection<Row: View>: UIViewRepresentable {
             let appearance = input.appearance
             let isLast = input.messages.last?.id == id
             let compactionSpan = appearance.compactionAfterMessage[id]
+            let isEditing = appearance.editingMessageID == id
+            let cellDependsOnGenerating = isLast || isEditing || message.role == .user || message.errorMessage != nil
             let key = TimelineCellKey(
                 message: message,
                 version: input.versions[id],
                 fontSize: appearance.fontSize,
                 locale: appearance.locale,
-                isGenerating: appearance.isGenerating,
+                isGenerating: cellDependsOnGenerating ? appearance.isGenerating : false,
                 isLast: isLast,
-                isEditing: appearance.editingMessageID == id,
+                isEditing: isEditing,
                 disclosureExpanded: appearance.disclosureOverrides[id],
                 compactionSpan: compactionSpan,
                 compactionExpanded: compactionSpan.map { appearance.compactionExpandedIDs.contains($0.id) } ?? false,
@@ -519,6 +571,44 @@ private final class TimelineCell<Row: View>: UICollectionViewCell, LegacySelfSiz
         return nil
     }
 
+    private func findParentViewController() -> UIViewController? {
+        var responder: UIResponder? = superview
+        while let next = responder {
+            if let vc = next as? UIViewController { return vc }
+            responder = next.next
+        }
+        return nil
+    }
+
+    private func syncLegacyHostParent() {
+        guard let host = legacyHost else { return }
+        guard window != nil, let parentVC = findParentViewController() else {
+            if host.parent != nil {
+                host.willMove(toParent: nil)
+                host.removeFromParent()
+            }
+            return
+        }
+        if host.parent !== parentVC {
+            if host.parent != nil {
+                host.willMove(toParent: nil)
+                host.removeFromParent()
+            }
+            parentVC.addChild(host)
+            if host.view.superview !== contentView {
+                contentView.addSubview(host.view)
+            }
+            host.didMove(toParent: parentVC)
+        }
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if #available(iOS 16.0, *) {} else {
+            syncLegacyHostParent()
+        }
+    }
+
     func flushLegacyHostLayout() {
         guard let host = legacyHost else { return }
         isMeasuringLegacy = true
@@ -556,8 +646,11 @@ private final class TimelineCell<Row: View>: UICollectionViewCell, LegacySelfSiz
               bounds.width > 1,
               bounds.height > 1,
               window != nil,
+              let cv = enclosingTimelineView,
+              !cv.isTracking,
+              !cv.isDragging,
               let measured = measureLegacyHeight(for: bounds.width, flushLayout: false),
-              abs(measured - bounds.height) > 1.0,
+              abs(measured - bounds.height) > 1.5,
               abs(measured - lastInvalidatedLegacyHeight) > 0.5
         else { return }
 
@@ -569,9 +662,11 @@ private final class TimelineCell<Row: View>: UICollectionViewCell, LegacySelfSiz
             guard self.key != nil,
                   self.window != nil,
                   let cv = self.enclosingTimelineView,
+                  !cv.isTracking,
+                  !cv.isDragging,
                   let ip = cv.indexPath(for: self),
                   let latest = self.measureLegacyHeight(for: self.bounds.width, flushLayout: false),
-                  abs(latest - self.bounds.height) > 1.0
+                  abs(latest - self.bounds.height) > 1.5
             else { return }
             UIView.performWithoutAnimation {
                 CATransaction.begin()
@@ -665,6 +760,7 @@ private final class TimelineCell<Row: View>: UICollectionViewCell, LegacySelfSiz
                     bottomConstraint,
                 ])
                 legacyHost = host
+                syncLegacyHostParent()
             }
         }
     }
@@ -854,11 +950,20 @@ private final class TimelineCollectionView: UICollectionView {
                 unresolved.append(ip)
             }
         }
-        if !unresolved.isEmpty {
+        if !unresolved.isEmpty && !isTracking && !isDragging {
             onLegacyReconfigureNeeded?(unresolved)
             invalidatedAny = true
         }
         return invalidatedAny
+    }
+
+    func resetForSessionSwitch() {
+        followsLatest = true
+        pinnedToTop = false
+        animatingBoundary = false
+        disclosureAnchor = nil
+        disclosureAnchorGeneration += 1
+        clearFocusAnchor()
     }
 
     func syncBottomOffsetAfterLegacyResizeIfNeeded() {
@@ -907,14 +1012,18 @@ private final class TimelineCollectionView: UICollectionView {
 
         let next: UIEdgeInsets
         if usesSystemSafeAreaBars {
-            let requiredTop = hardwareTopInset + chromeTopInset
-            let requiredBottom = hardwareBottomInset + chromeBottomInset
-            next = UIEdgeInsets(
-                top: max(0, requiredTop - safeAreaInsets.top),
-                left: 0,
-                bottom: max(0, requiredBottom - safeAreaInsets.bottom),
-                right: 0
-            )
+            if safeAreaInsets.top > hardwareTopInset + 10 || safeAreaInsets.bottom > hardwareBottomInset + 10 {
+                next = .zero
+            } else {
+                let requiredTop = hardwareTopInset + chromeTopInset
+                let requiredBottom = hardwareBottomInset + chromeBottomInset
+                next = UIEdgeInsets(
+                    top: max(0, requiredTop - safeAreaInsets.top),
+                    left: 0,
+                    bottom: max(0, requiredBottom - safeAreaInsets.bottom),
+                    right: 0
+                )
+            }
         } else {
             next = UIEdgeInsets(
                 top: max(safeAreaInsets.top, hardwareTopInset) + chromeTopInset,

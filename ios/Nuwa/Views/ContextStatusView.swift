@@ -38,6 +38,7 @@ struct ContextStatusTriggerButton: View {
 
     @State private var spinning = false
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var isCompacting: Bool { compactProgress != nil }
 
@@ -61,25 +62,24 @@ struct ContextStatusTriggerButton: View {
                         style: StrokeStyle(lineWidth: 2.3, lineCap: .round)
                     )
                     .frame(width: 17, height: 17)
-                    .animation(.easeOut(duration: 0.25), value: trimFraction)
-                    .rotationEffect(.degrees(spinning ? 270 : -90))
+                    .rotationEffect(.degrees(spinning && !reduceMotion ? 270 : -90))
                     .animation(
-                        spinning
+                        spinning && !reduceMotion
                             ? .linear(duration: 0.95).repeatForever(autoreverses: false)
                             : .default,
                         value: spinning
                     )
             }
-            .frame(width: 34, height: 34)
+            .frame(width: 36, height: 36)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.88))
         .accessibilityLabel(L10n.t("contextStatusModalTitle", locale: locale))
         .onAppear {
-            if isCompacting { spinning = true }
+            spinning = isCompacting && !reduceMotion
         }
         .nuwaOnChange(of: isCompacting) { active in
-            spinning = active
+            spinning = active && !reduceMotion
         }
     }
 }
@@ -153,8 +153,9 @@ struct ContextMemorySheetView: View {
                             .foregroundStyle(Color.nuwaLabelPrimary)
                             .frame(width: 36, height: 36)
                             .nuwaGlass(in: Circle(), interactive: true)
+                            .contentShape(Circle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.9))
                     .accessibilityLabel(L10n.t("close", locale: loc))
                 }
                 .padding(.horizontal, 16)
@@ -369,7 +370,7 @@ struct ContextMemorySheetView: View {
                                 .frame(maxWidth: .infinity)
                                 .background(cardBg, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                         } else {
-                            VStack(spacing: 10) {
+                            LazyVStack(spacing: 10) {
                                 ForEach(stats.activeCompactions, id: \.span.id) { item in
                                     MemoryListItemCard(
                                         span: item.span,
@@ -613,7 +614,7 @@ private struct MemoryListItemCard: View {
                 .padding(.vertical, 12)
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.99, showHighlightFill: true))
 
             if expanded {
                 Rectangle()

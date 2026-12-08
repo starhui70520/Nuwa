@@ -80,12 +80,22 @@ enum LocationCatalog {
         return location.region
     }
 
-    static func createLatestReminder(locale: AppLocale, location: UserLocation?, now: Date = Date()) -> String {
+    private static let reminderDateLock = NSLock()
+    private static let isoDateFormatter: DateFormatter = {
         let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.calendar = Calendar(identifier: .gregorian)
         df.dateFormat = "yyyy-MM-dd"
-        let dateStr = df.string(from: now)
+        return df
+    }()
+
+    static func createLatestReminder(locale: AppLocale, location: UserLocation?, now: Date = Date()) -> String {
+        reminderDateLock.lock()
+        let dateStr = isoDateFormatter.string(from: now)
+        reminderDateLock.unlock()
 
         let wf = DateFormatter()
+        wf.calendar = Calendar(identifier: .gregorian)
         wf.locale = Locale(identifier: locale.rawValue)
         wf.dateFormat = "EEEE"
         let weekday = wf.string(from: now)

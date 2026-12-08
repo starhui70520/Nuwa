@@ -14,6 +14,7 @@ struct ChatView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.nuwaFontScale) private var fontScale
+    @Environment(\.nuwaVisualTier) private var visualTier
 
     @State private var drawerOpen = false
     @SceneStorage("chat.sidebarVisible") private var sidebarVisible = true
@@ -192,7 +193,6 @@ struct ChatView: View {
                         if settings.showMigrationPrompt {
                             MigrationPromptModalView(
                                 settings: settings,
-                                chatStore: chatStore,
                                 onStartOneClickMigration: {
                                     settings.hasUsedOneClickMigration = true
                                     showMigrationWeb = true
@@ -308,14 +308,20 @@ struct ChatView: View {
             get: { searchPanelResults != nil },
             set: { if !$0 { searchPanelResults = nil } }
         )
+        let visualTierValue = settings.effectiveVisualTier
         return content
             .sheet(isPresented: $showSettings) {
                 SettingsView(settings: settings, chatStore: chatStore, initialPage: settingsInitialPage)
                     .environment(\.nuwaFontScale, fontScale)
+                    .environment(\.nuwaVisualTier, visualTierValue)
             }
             .sheet(isPresented: $showRankChordUpgradeLogin) {
-                RankChordLoginSheetView(settings: settings, chatStore: chatStore)
-                    .environment(\.nuwaFontScale, fontScale)
+                RankChordLoginSheetView(
+                    settings: settings,
+                    onToast: { chatStore.showToast($0) }
+                )
+                .environment(\.nuwaFontScale, fontScale)
+                .environment(\.nuwaVisualTier, visualTierValue)
             }
             .alert(
                 L10n.t("legacyFreeUpgradeTitle", locale: settings.locale),
@@ -343,6 +349,7 @@ struct ChatView: View {
                         onRequireCredential: { showSettings = true }
                     )
                     .environment(\.nuwaFontScale, fontScale)
+                    .environment(\.nuwaVisualTier, visualTierValue)
                 }
             }
             .sheet(item: $exportingSessionTarget) { target in
@@ -359,8 +366,7 @@ struct ChatView: View {
                                 let fileURL = try await chatStore.exportSingleSessionZipURL(target.id)
                                 sessionExportBusyMode = nil
                                 exportingSessionTarget = nil
-                                try? await Task.sleep(nanoseconds: 280_000_000)
-                                ExportPresenter.present(fileURL: fileURL, destination: destination) { completed in
+                                ExportPresenter.presentAfterSheetDismissal(fileURL: fileURL, destination: destination) { completed in
                                     if completed {
                                         chatStore.showToast(L10n.t("sessionExported", locale: settings.locale))
                                     }
@@ -379,6 +385,7 @@ struct ChatView: View {
                     }
                 )
                 .environment(\.nuwaFontScale, fontScale)
+                .environment(\.nuwaVisualTier, visualTierValue)
             }
             .sheet(item: incomingBinding) { request in
                 IncomingFileActionSheet(
@@ -389,6 +396,7 @@ struct ChatView: View {
                     onCancel: { chatStore.dismissPendingIncomingFile() }
                 )
                 .environment(\.nuwaFontScale, fontScale)
+                .environment(\.nuwaVisualTier, visualTierValue)
             }
             .sheet(isPresented: $showMigrationWeb) {
                 DeepSeekMigrationSheet { filePath, _ in
@@ -405,22 +413,35 @@ struct ChatView: View {
                         searchPanelResults = nil
                     }
                     .environment(\.nuwaFontScale, fontScale)
+                    .environment(\.nuwaVisualTier, visualTierValue)
                     .nuwaPresentationDragIndicatorVisible()
                     .padding(.top, 12)
                 }
             }
-            .fileImporter(
-                isPresented: $showZipImporter,
-                allowedContentTypes: [.zip, .json, NuwaShareTypes.sessionUTType],
-                allowsMultipleSelection: false,
-                onCompletion: handleZipImportResult
-            )
-            .fileImporter(
-                isPresented: $showAttachmentFilePicker,
-                allowedContentTypes: [.item],
-                allowsMultipleSelection: true,
-                onCompletion: handleAttachmentPickResult
-            )
+            .background {
+                // Separate anchor views avoid the iOS 15 SwiftUI bug where chaining multiple `.fileImporter`
+                // modifiers on the same View node causes the inner file picker button to silently do nothing.
+                ZStack {
+                    Color.clear
+                        .frame(width: 0, height: 0)
+                        .fileImporter(
+                            isPresented: $showZipImporter,
+                            allowedContentTypes: [.zip, .json, NuwaShareTypes.sessionUTType],
+                            allowsMultipleSelection: false,
+                            onCompletion: handleZipImportResult
+                        )
+                    Color.clear
+                        .frame(width: 0, height: 0)
+                        .fileImporter(
+                            isPresented: $showAttachmentFilePicker,
+                            allowedContentTypes: [.item],
+                            allowsMultipleSelection: true,
+                            onCompletion: handleAttachmentPickResult
+                        )
+                }
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+            }
     }
 
     private func resetOverlaysForIncomingShare() {
@@ -454,6 +475,7 @@ struct ChatView: View {
         switch result {
         case .success(let urls):
             let targetSession = chatStore.activeSessionId
+            var regularFileURLs: [URL] = []
             for url in urls {
                 let name = url.lastPathComponent
                 let ext = (name as NSString).pathExtension.lowercased()
@@ -465,10 +487,26 @@ struct ChatView: View {
                     chatStore.handlePickedAttachmentZipURL(url, settings: settings)
                     continue
                 }
-                let accessed = url.startAccessingSecurityScopedResource()
-                Task.detached(priority: .userInitiated) {
+                regularFileURLs.append(url)
+            }
+            guard !regularFileURLs.isEmpty else { return }
+            // Read picked files sequentially with an upfront size check to prevent concurrent OOM spikes on 4GB devices.
+            Task.detached(priority: .userInitiated) {
+                for url in regularFileURLs {
+                    let name = url.lastPathComponent
+                    let accessed = url.startAccessingSecurityScopedResource()
                     defer { if accessed { url.stopAccessingSecurityScopedResource() } }
-                    if let data = try? Data(contentsOf: url) {
+                    if let fileSize = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize,
+                       fileSize > AttachmentStore.maxFileBytes {
+                        await MainActor.run {
+                            chatStore.showToast("文件过大（上限 64MB）：\(name)")
+                        }
+                        continue
+                    }
+                    let loadedData: Data? = autoreleasepool {
+                        try? Data(contentsOf: url, options: [.mappedIfSafe])
+                    }
+                    if let data = loadedData {
                         await MainActor.run {
                             draftStore.addFile(
                                 data: data,
@@ -479,6 +517,7 @@ struct ChatView: View {
                                 onToast: { chatStore.showToast($0) }
                             )
                         }
+                        await Task.yield()
                     }
                 }
             }
@@ -513,7 +552,6 @@ struct ChatView: View {
                 bottomSafe: bottomSafe,
                 onToggleSidebar: onToggleSidebar
             )
-            .scrollEdgeEffectStyle(.soft, for: .vertical)
             .overlay(alignment: .top) {
                 if let toast = chatStore.toastMessage {
                     toastPill(toast)
@@ -527,11 +565,6 @@ struct ChatView: View {
                     drawerModal: drawerModal,
                     onToggleSidebar: onToggleSidebar
                 )
-                .background(heightReader { height in
-                    if height > 0, abs(headerHeight - height) > 0.5 {
-                        headerHeight = height
-                    }
-                })
             }
             .safeAreaBar(edge: .bottom, spacing: 0) {
                 bottomComposerBar(
@@ -539,11 +572,6 @@ struct ChatView: View {
                     allowComposerPress: allowComposerPress,
                     onToggleSidebar: onToggleSidebar
                 )
-                .background(heightReader { height in
-                    if height > 0, abs(composerHeight - height) > 0.5 {
-                        composerHeight = height
-                    }
-                })
             }
             .safeAreaPadding(.top, topSafe)
             .safeAreaPadding(.bottom, bottomSafe)
@@ -620,8 +648,7 @@ struct ChatView: View {
                 ProgressView()
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let session, let timeline, hasMessages {
-                messageList(timeline, topSafe: topSafe, bottomSafe: bottomSafe)
-                    .id(session.id)
+                messageList(timeline, sessionId: session.id, topSafe: topSafe, bottomSafe: bottomSafe)
             } else {
                 welcomeView(topSafe: topSafe, bottomSafe: bottomSafe)
             }
@@ -877,7 +904,7 @@ struct ChatView: View {
         .onTapGesture(perform: dismissKeyboardAndPanels)
     }
 
-    private func messageList(_ timeline: ChatStore.ActiveTimeline, topSafe: CGFloat, bottomSafe: CGFloat) -> some View {
+    private func messageList(_ timeline: ChatStore.ActiveTimeline, sessionId: UUID, topSafe: CGFloat, bottomSafe: CGFloat) -> some View {
         let messages = timeline.messages
         let versions = timeline.versions
         let last = messages.last
@@ -885,6 +912,7 @@ struct ChatView: View {
         let compactionAfterMessage = timeline.compactionAfterMessage
         let compactingProgress = session.flatMap { chatStore.compactingProgress[$0.id] }
         return ChatTimeline(
+            sessionId: sessionId,
             isAtBottom: $isAtBottom,
             timelineVersion: timeline.version,
             messages: messages,
@@ -945,12 +973,6 @@ struct ChatView: View {
             .frame(maxWidth: 748)
             .frame(maxWidth: .infinity)
             .padding(.horizontal, 24)
-            .background {
-                Color.clear
-                    .contentShape(Rectangle())
-                    .onTapGesture(perform: dismissKeyboardAndPanels)
-                    .accessibilityHidden(true)
-            }
         }
     }
 
@@ -1128,21 +1150,40 @@ struct ChatView: View {
                             .foregroundStyle(.red)
                         HStack(spacing: 12) {
                             if error.contains("API Key") || error.contains("401") {
-                                Button("更换 API Key") { showSettings = true }
-                                    .font(NuwaFont.sized(12, weight: .semibold, scale: fontScale))
-                                    .foregroundStyle(Color.nuwaBrandText)
+                                Button {
+                                    showSettings = true
+                                } label: {
+                                    Text("更换 API Key")
+                                        .font(NuwaFont.sized(12, weight: .semibold, scale: fontScale))
+                                        .foregroundStyle(Color.nuwaBrandText)
+                                        .padding(.vertical, 4)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(NuwaTactileButtonStyle())
                             }
                             if error.contains("余额不足") || error.contains("402") {
-                                Button("前往充值") { openURL(topUpURL) }
-                                    .font(NuwaFont.sized(12, weight: .semibold, scale: fontScale))
-                                    .foregroundStyle(Color.nuwaBrandText)
+                                Button {
+                                    openURL(topUpURL)
+                                } label: {
+                                    Text("前往充值")
+                                        .font(NuwaFont.sized(12, weight: .semibold, scale: fontScale))
+                                        .foregroundStyle(Color.nuwaBrandText)
+                                        .padding(.vertical, 4)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(NuwaTactileButtonStyle())
                             }
                             if !chatStore.isGenerating {
-                                Button("重试") {
+                                Button {
                                     chatStore.regenerateReply(messageId: message.id, settings: settings)
+                                } label: {
+                                    Text("重试")
+                                        .font(NuwaFont.sized(12, weight: .semibold, scale: fontScale))
+                                        .foregroundStyle(Color.nuwaBrandText)
+                                        .padding(.vertical, 4)
+                                        .contentShape(Rectangle())
                                 }
-                                .font(NuwaFont.sized(12, weight: .semibold, scale: fontScale))
-                                .foregroundStyle(Color.nuwaBrandText)
+                                .buttonStyle(NuwaTactileButtonStyle())
                             }
                         }
                     }
@@ -1438,15 +1479,17 @@ private struct ChatDrawerLayout<Sidebar: View, Surface: View>: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
-    @GestureState private var legacyTracking = false
-    @State private var legacyRejectedDrag = false
+    @Environment(\.nuwaVisualTier) private var visualTier
     @State private var dragOffset: CGFloat?
     @State private var dismissedKeyboardForDrag = false
     @State private var keepSidebarMounted = false
     @State private var unmountSidebarTask: Task<Void, Never>?
 
     private var spring: Animation? {
-        reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.88)
+        if reduceMotion { return nil }
+        return visualTier == .smooth
+            ? .easeOut(duration: 0.22)
+            : .spring(response: 0.28, dampingFraction: 0.88)
     }
 
     var body: some View {
@@ -1462,13 +1505,16 @@ private struct ChatDrawerLayout<Sidebar: View, Surface: View>: View {
                     )
                 )
             } else {
-                layers
-                    .simultaneousGesture(legacyPan, including: wide || !gestureEnabled ? .none : .all)
-                    .nuwaOnChange(of: legacyTracking) { active in
-                        guard !active else { return }
-                        legacyRejectedDrag = false
-                        cancelDrag()
-                    }
+                layers.background(
+                    LegacyDrawerPanInstaller(
+                        enabled: !wide && gestureEnabled,
+                        canBegin: { canBeginDrag(at: $0, moving: $1) },
+                        onChange: updateDrag,
+                        onEnd: finishDrag,
+                        onCancel: cancelDrag
+                    )
+                    .allowsHitTesting(false)
+                )
             }
         }
         .nuwaOnChange(of: compactOpen) { isOpen in
@@ -1504,8 +1550,9 @@ private struct ChatDrawerLayout<Sidebar: View, Surface: View>: View {
         let surfaceWidth = max(0, size.width - inset)
         let offset = wide ? inset : dragOffset ?? (compactOpen ? drawerWidth : 0)
         let progress: CGFloat = wide ? 0 : (drawerWidth > 0 ? min(1, max(0, offset / drawerWidth)) : 0)
-        let cardScale: CGFloat = wide ? 1 : (1 - 0.055 * progress)
-        let cornerRadius: CGFloat = wide ? 0 : 28 * progress
+        let isSmooth = visualTier == .smooth
+        let cardScale: CGFloat = (wide || isSmooth) ? 1 : (1 - 0.055 * progress)
+        let cornerRadius: CGFloat = (wide || isSmooth) ? 0 : 28 * progress
         let cardShape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         let anim = wide || dragOffset != nil ? nil : spring
 
@@ -1513,49 +1560,74 @@ private struct ChatDrawerLayout<Sidebar: View, Surface: View>: View {
             if shouldRenderSidebar {
                 sidebar
                     .frame(width: drawerWidth, height: size.height)
-                    .offset(x: wide ? 0 : (progress - 1) * 24)
-                    .opacity(wide ? 1 : (0.35 + 0.65 * progress))
+                    .offset(x: wide ? 0 : (progress - 1) * (isSmooth ? 16 : 24))
+                    .opacity(wide ? 1 : (isSmooth ? 1 : (0.35 + 0.65 * progress)))
                     .allowsHitTesting(open)
                     .accessibilityHidden(!open)
                     .transition(
                         wide
                             ? .identity
                             : .asymmetric(
-                                insertion: .offset(x: -24).combined(with: .opacity),
+                                insertion: .offset(x: -20).combined(with: .opacity),
                                 removal: .identity
                             )
                     )
                     .animation(anim, value: compactOpen)
             }
 
-            surface
-                .frame(width: surfaceWidth, height: size.height)
-                .background(Color.nuwaChatBackground)
-                .clipShape(cardShape)
-                .overlay {
-                    cardShape
-                        .strokeBorder(
-                            colorScheme == .dark
-                                ? Color.white.opacity(0.08 * progress)
-                                : Color.black.opacity(0.06 * progress),
-                            lineWidth: progress > 0.005 ? 0.75 : 0
-                        )
-                        .allowsHitTesting(false)
-                }
-                .background {
-                    cardShape
-                        .fill(Color.nuwaChatBackground)
-                        .shadow(
-                            color: Color.black.opacity((colorScheme == .dark ? 0.45 : 0.10) * progress),
-                            radius: 24 * progress,
-                            x: -8 * progress,
-                            y: 0
-                        )
-                }
-                .scaleEffect(cardScale, anchor: .leading)
-                .nuwaGeometryGroup()
-                .position(x: offset + surfaceWidth / 2, y: size.height / 2)
-                .animation(anim, value: compactOpen)
+            if isSmooth {
+                surface
+                    .frame(width: surfaceWidth, height: size.height)
+                    .background(Color.nuwaChatBackground)
+                    .overlay(alignment: .leading) {
+                        if progress > 0.005 {
+                            Rectangle()
+                                .fill(Color.nuwaControlBorder)
+                                .frame(width: 0.75)
+                                .allowsHitTesting(false)
+                        }
+                    }
+                    .overlay {
+                        if progress > 0.005 {
+                            Color.black
+                                .opacity((colorScheme == .dark ? 0.34 : 0.14) * progress)
+                                .allowsHitTesting(false)
+                        }
+                    }
+                    .position(x: offset + surfaceWidth / 2, y: size.height / 2)
+                    .animation(anim, value: compactOpen)
+            } else {
+                surface
+                    .frame(width: surfaceWidth, height: size.height)
+                    .background(Color.nuwaChatBackground)
+                    .clipShape(cardShape)
+                    .overlay {
+                        cardShape
+                            .strokeBorder(
+                                colorScheme == .dark
+                                    ? Color.white.opacity(0.08 * progress)
+                                    : Color.black.opacity(0.06 * progress),
+                                lineWidth: progress > 0.005 ? 0.75 : 0
+                            )
+                            .allowsHitTesting(false)
+                    }
+                    .background {
+                        if progress > 0.005 {
+                            cardShape
+                                .fill(Color.nuwaChatBackground)
+                                .shadow(
+                                    color: Color.black.opacity((colorScheme == .dark ? 0.42 : 0.10) * progress),
+                                    radius: 18,
+                                    x: -6 * progress,
+                                    y: 0
+                                )
+                        }
+                    }
+                    .scaleEffect(cardScale, anchor: .leading)
+                    .nuwaGeometryGroup()
+                    .position(x: offset + surfaceWidth / 2, y: size.height / 2)
+                    .animation(anim, value: compactOpen)
+            }
         }
         .frame(width: size.width, height: size.height)
         .nuwaOnChange(of: wide) { _ in dragOffset = nil }
@@ -1620,22 +1692,177 @@ private struct ChatDrawerLayout<Sidebar: View, Surface: View>: View {
             scheduleSidebarUnmount()
         }
     }
+}
 
-    private var legacyPan: some Gesture {
-        DragGesture(minimumDistance: 8)
-            .updating($legacyTracking) { _, active, _ in active = true }
-            .onChanged { value in
-                guard !legacyRejectedDrag else { return }
-                let direction = CGPoint(x: value.translation.width, y: value.translation.height)
-                if dragOffset == nil && !canBeginDrag(at: value.startLocation, moving: direction, edgeOnly: true) {
-                    legacyRejectedDrag = true
-                    return
+/// UIKit `UIPanGestureRecognizer` bridge for iOS 15–17 that fails synchronously in `gestureRecognizerShouldBegin`
+/// for taps and vertical scrolls, completely preventing the SwiftUI `DragGesture` button-tap cancellation bug on iOS 15.
+private struct LegacyDrawerPanInstaller: UIViewRepresentable {
+    let enabled: Bool
+    let canBegin: (CGPoint, CGPoint) -> Bool
+    let onChange: (CGFloat) -> Void
+    let onEnd: (CGFloat, CGFloat) -> Void
+    let onCancel: () -> Void
+
+    func makeUIView(context: Context) -> LegacyDrawerPanHostProbeView {
+        let view = LegacyDrawerPanHostProbeView()
+        view.backgroundColor = .clear
+        view.isUserInteractionEnabled = false
+        view.configure(
+            enabled: enabled,
+            canBegin: canBegin,
+            onChange: onChange,
+            onEnd: onEnd,
+            onCancel: onCancel
+        )
+        return view
+    }
+
+    func updateUIView(_ uiView: LegacyDrawerPanHostProbeView, context: Context) {
+        uiView.configure(
+            enabled: enabled,
+            canBegin: canBegin,
+            onChange: onChange,
+            onEnd: onEnd,
+            onCancel: onCancel
+        )
+    }
+
+    static func dismantleUIView(_ uiView: LegacyDrawerPanHostProbeView, coordinator: ()) {
+        uiView.detachPan()
+    }
+}
+
+private final class LegacyDrawerPanHostProbeView: UIView, UIGestureRecognizerDelegate {
+    private lazy var pan: UIPanGestureRecognizer = {
+        let recognizer = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
+        recognizer.maximumNumberOfTouches = 1
+        recognizer.delaysTouchesBegan = false
+        recognizer.delaysTouchesEnded = false
+        recognizer.delegate = self
+        return recognizer
+    }()
+
+    private weak var attachedHost: UIView?
+    private var isPanEnabled = true
+    private var canBegin: ((CGPoint, CGPoint) -> Bool)?
+    private var onChange: ((CGFloat) -> Void)?
+    private var onEnd: ((CGFloat, CGFloat) -> Void)?
+    private var onCancel: (() -> Void)?
+
+    func configure(
+        enabled: Bool,
+        canBegin: @escaping (CGPoint, CGPoint) -> Bool,
+        onChange: @escaping (CGFloat) -> Void,
+        onEnd: @escaping (CGFloat, CGFloat) -> Void,
+        onCancel: @escaping () -> Void
+    ) {
+        self.isPanEnabled = enabled
+        self.canBegin = canBegin
+        self.onChange = onChange
+        self.onEnd = onEnd
+        self.onCancel = onCancel
+        pan.isEnabled = enabled
+        attachPanIfNeeded()
+    }
+
+    override func didMoveToSuperview() {
+        super.didMoveToSuperview()
+        attachPanIfNeeded()
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window == nil {
+            detachPan()
+        } else {
+            attachPanIfNeeded()
+        }
+    }
+
+    private func resolveInteractiveContainer() -> UIView? {
+        var candidate = superview
+        var best: UIView?
+        while let current = candidate {
+            if current.isUserInteractionEnabled {
+                best = current
+                if current.bounds.width >= 200 && current.bounds.height >= 200 {
+                    return current
                 }
-                updateDrag(direction.x)
             }
-            .onEnded { value in
-                finishDrag(value.translation.width, value.predictedEndTranslation.width)
+            if current is UIWindow { break }
+            candidate = current.superview
+        }
+        return best
+    }
+
+    private func attachPanIfNeeded() {
+        guard window != nil, let target = resolveInteractiveContainer() else { return }
+        if attachedHost !== target {
+            detachPan()
+            target.addGestureRecognizer(pan)
+            attachedHost = target
+        }
+        pan.isEnabled = isPanEnabled
+    }
+
+    func detachPan() {
+        pan.view?.removeGestureRecognizer(pan)
+        attachedHost = nil
+    }
+
+    @objc private func handlePan(_ recognizer: UIPanGestureRecognizer) {
+        guard let host = recognizer.view else { return }
+        let dx = recognizer.translation(in: host).x
+        switch recognizer.state {
+        case .began, .changed:
+            onChange?(dx)
+        case .ended:
+            let vx = recognizer.velocity(in: host).x
+            onEnd?(dx, dx + vx * 0.2)
+        case .cancelled, .failed:
+            onCancel?()
+        default:
+            break
+        }
+    }
+
+    func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        guard isPanEnabled,
+              let pan = gestureRecognizer as? UIPanGestureRecognizer,
+              let host = pan.view,
+              let canBegin
+        else { return false }
+        let translation = pan.translation(in: host)
+        let location = pan.location(in: host)
+        let start = CGPoint(x: location.x - translation.x, y: location.y - translation.y)
+        return canBegin(start, translation)
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        guard isPanEnabled else { return false }
+        var view = touch.view
+        while let current = view {
+            if current is UIControl || current is UITextField || (current as? UITextView)?.isEditable == true {
+                return false
             }
+            if let scroll = current as? UIScrollView, scroll.isScrollEnabled {
+                let horizontalInsets = scroll.adjustedContentInset.left + scroll.adjustedContentInset.right
+                if scroll.alwaysBounceHorizontal ||
+                    scroll.contentSize.width + horizontalInsets > scroll.bounds.width + 1 {
+                    return false
+                }
+            }
+            if current === gestureRecognizer.view { break }
+            view = current.superview
+        }
+        return true
+    }
+
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+    ) -> Bool {
+        otherGestureRecognizer is UIPanGestureRecognizer && otherGestureRecognizer.view is UIScrollView
     }
 }
 
@@ -1697,7 +1924,7 @@ private struct ChatDrawerPan: UIGestureRecognizerRepresentable {
         func gestureRecognizer(_ gesture: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
             var view = touch.view
             while let current = view {
-                if current is UITextField || (current as? UITextView)?.isEditable == true {
+                if current is UIControl || current is UITextField || (current as? UITextView)?.isEditable == true {
                     return false
                 }
                 if let scroll = current as? UIScrollView, scroll.isScrollEnabled {
@@ -1768,7 +1995,7 @@ private struct ChatHeaderView: View {
                 .nuwaGlass(in: Circle(), interactive: true)
                 .contentShape(Circle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.90))
             .accessibilityLabel(settings.locale == .enUS
                 ? (sidebarShown ? "Hide sidebar" : "Show sidebar")
                 : (sidebarShown ? "隐藏边栏" : "打开边栏"))
@@ -1812,20 +2039,20 @@ private struct ChatHeaderView: View {
                     Image(systemName: (speech.isSpeaking || !settings.ttsMuted) ? "speaker.wave.2" : "speaker.slash")
                         .font(.system(size: 16, weight: .medium))
                         .foregroundStyle(Color.nuwaLabelPrimary)
-                        .frame(width: 34, height: 34)
+                        .frame(width: 36, height: 36)
                         .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.88))
                 .accessibilityLabel("朗读开关")
 
                 Button(action: onCreateNewSession) {
                     Image(systemName: "plus.bubble")
                         .font(.system(size: 16, weight: .medium))
                         .foregroundStyle(Color.nuwaLabelPrimary)
-                        .frame(width: 34, height: 34)
+                        .frame(width: 36, height: 36)
                         .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.88))
                 .keyboardShortcut("n", modifiers: .command)
                 .accessibilityLabel("开启新对话")
             }

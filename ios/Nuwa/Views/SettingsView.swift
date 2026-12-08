@@ -55,7 +55,7 @@ private struct SettingsSelectTrigger<Label: View>: View {
             label()
                 .background(CoordinateAnchorProbe(box: anchorBox))
         }
-        .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.99))
+        .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.985, showHighlightFill: true, highlightCornerRadius: 12))
     }
 }
 
@@ -185,8 +185,9 @@ struct SettingsView: View {
                                         .foregroundStyle(Color.nuwaLabelPrimary)
                                         .frame(width: 36, height: 36)
                                         .nuwaGlass(in: Circle(), interactive: true)
+                                        .contentShape(Circle())
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.88))
                             }
 
                             Text(pageTitle)
@@ -202,8 +203,9 @@ struct SettingsView: View {
                                     .foregroundStyle(Color.nuwaLabelPrimary)
                                     .frame(width: 36, height: 36)
                                     .nuwaGlass(in: Circle(), interactive: true)
+                                    .contentShape(Circle())
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.88))
                         }
                         .padding(.horizontal, 16)
                         .padding(.top, 16)
@@ -214,7 +216,7 @@ struct SettingsView: View {
                                 switch page {
                                 case .root: rootPage
                                 case .account: accountPage
-                                case .balance: RankAIBalanceView(settings: settings, chatStore: chatStore, cardBg: cardBg)
+                                case .balance: RankAIBalanceView(settings: settings, cardBg: cardBg, onToast: { chatStore.showToast($0) })
                                 case .data: dataPage
                                 case .location: locationPage
                                 case .changelog: changelogPage
@@ -246,6 +248,7 @@ struct SettingsView: View {
             }
         }
         .environment(\.nuwaFontScale, fontScale)
+        .environment(\.nuwaVisualTier, settings.effectiveVisualTier)
         .nuwaOnChange(of: page) { _ in
             activeDropdown = nil
         }
@@ -266,12 +269,14 @@ struct SettingsView: View {
             .ignoresSafeArea()
         }
         .sheet(isPresented: $showRankChordAuth) {
-            RankChordLoginSheetView(settings: settings, chatStore: chatStore)
+            RankChordLoginSheetView(settings: settings, onToast: { chatStore.showToast($0) })
                 .environment(\.nuwaFontScale, fontScale)
+                .environment(\.nuwaVisualTier, settings.effectiveVisualTier)
         }
         .sheet(isPresented: $showRankChordProfile) {
-            RankChordProfileSheetView(settings: settings, chatStore: chatStore)
+            RankChordProfileSheetView(settings: settings, onToast: { chatStore.showToast($0) })
                 .environment(\.nuwaFontScale, fontScale)
+                .environment(\.nuwaVisualTier, settings.effectiveVisualTier)
         }
         .sheet(item: $migrationOptions) { opts in
             DeepSeekMigrationSheet(clearSession: opts.clearSession, forceReExport: opts.forceReExport) { filePath, _ in
@@ -299,8 +304,7 @@ struct SettingsView: View {
                             let fileURL = try await chatStore.exportAllSessionsZipURL()
                             exportBusyMode = nil
                             showExportSheet = false
-                            try? await Task.sleep(nanoseconds: 280_000_000)
-                            ExportPresenter.present(fileURL: fileURL, destination: destination) { completed in
+                            ExportPresenter.presentAfterSheetDismissal(fileURL: fileURL, destination: destination) { completed in
                                 if completed {
                                     chatStore.showToast(
                                         settings.locale == .enUS ? "Exported chat history ZIP" : "已导出历史对话 ZIP"
@@ -506,6 +510,8 @@ struct SettingsView: View {
                 }
             )
             rowDivider
+            visualEffectSwitchRow(locale: loc)
+            rowDivider
             selectRow(
                 icon: "textformat.size",
                 label: L10n.t("fontSize", locale: loc),
@@ -659,7 +665,7 @@ struct SettingsView: View {
                 .frame(minHeight: max(52, 36 + 16 * fontScale))
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.99, showHighlightFill: true))
         }
         .padding(.top, 16)
 
@@ -672,8 +678,11 @@ struct SettingsView: View {
                 Text("粤ICP备2026010599号-2A")
                     .font(NuwaFont.badge(fontScale))
                     .foregroundStyle(Color.nuwaLabelTertiary)
+                    .padding(.vertical, 4)
+                    .padding(.horizontal, 8)
+                    .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.97))
 
             Text(loc == .enUS
                  ? "AI-generated content. Please verify carefully and use lawfully."
@@ -720,14 +729,18 @@ struct SettingsView: View {
                         }
                         Spacer()
                         if settings.dshToken.isEmpty {
-                            Button("账号登录") {
+                            Button {
                                 showDeepSeekAuth = true
+                            } label: {
+                                Text("账号登录")
+                                    .font(NuwaFont.sized(13, weight: .semibold, scale: fontScale))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 8)
+                                    .background(Color.nuwaBrand, in: Capsule())
+                                    .contentShape(Capsule())
                             }
-                            .font(NuwaFont.sized(13, weight: .semibold, scale: fontScale))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 8)
-                            .background(Color.nuwaBrand, in: Capsule())
+                            .buttonStyle(NuwaTactileButtonStyle())
                         } else {
                             HStack(spacing: 8) {
                                 if !settings.isUsingDeepSeekAccount {
@@ -878,10 +891,13 @@ struct SettingsView: View {
                         } label: {
                             Image(systemName: showApiKey ? "eye.slash" : "eye")
                                 .foregroundStyle(Color.nuwaLabelTertiary)
+                                .frame(width: 32, height: 32)
+                                .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.9))
                     }
-                    .padding(.horizontal, 12)
+                    .padding(.leading, 12)
+                    .padding(.trailing, 6)
                     .frame(minHeight: max(42, 28 + 14 * fontScale))
                     .background(sheetBg, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 }
@@ -911,8 +927,9 @@ struct SettingsView: View {
                             : Color.nuwaBrand,
                         in: Capsule()
                     )
+                    .contentShape(Capsule())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.98))
                 .disabled(verifyingKey || apiKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
                 if !settings.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && settings.authMode != .apiKey {
@@ -1076,26 +1093,40 @@ struct SettingsView: View {
         .padding(16)
     }
 
+    private static let lotFormatterLock = NSLock()
+    private static let lotIsoFractionalParser: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+    private static let lotIsoStandardParser: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        return f
+    }()
+    private static let lotDisplayFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.calendar = Calendar(identifier: .gregorian)
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.timeZone = TimeZone(secondsFromGMT: 8 * 3600)
+        df.dateFormat = "MM-dd HH:mm"
+        return df
+    }()
+
     private func formatLotExpiry(_ iso: String?, locale: AppLocale) -> String? {
         guard let iso, !iso.isEmpty else { return nil }
-        let parser = ISO8601DateFormatter()
-        parser.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        var date = parser.date(from: iso)
-        if date == nil {
-            parser.formatOptions = [.withInternetDateTime]
-            date = parser.date(from: iso)
-        }
-        guard let expDate = date else { return nil }
+        Self.lotFormatterLock.lock()
+        let parsedDate = Self.lotIsoFractionalParser.date(from: iso) ?? Self.lotIsoStandardParser.date(from: iso)
+        Self.lotFormatterLock.unlock()
+        guard let expDate = parsedDate else { return nil }
         let todayCst = RankChordAccountService.beijingDateString()
         let lotCst = RankChordAccountService.beijingDateString(for: expDate)
         if lotCst == todayCst {
             return locale == .enUS ? "today 24:00 CST" : "今日 24:00"
         }
-        let df = DateFormatter()
-        df.calendar = Calendar(identifier: .gregorian)
-        df.timeZone = TimeZone(secondsFromGMT: 8 * 3600)
-        df.dateFormat = "MM-dd HH:mm"
-        return df.string(from: expDate)
+        Self.lotFormatterLock.lock()
+        defer { Self.lotFormatterLock.unlock() }
+        return Self.lotDisplayFormatter.string(from: expDate)
     }
 
     // MARK: - Subpage: 数据管理
@@ -1371,7 +1402,7 @@ struct SettingsView: View {
             .frame(maxWidth: .infinity)
             .padding(.vertical, 40)
         } else {
-            VStack(spacing: 10) {
+            LazyVStack(spacing: 10) {
                 ForEach(changelogItems) { item in
                     groupCard {
                         VStack(alignment: .leading, spacing: 6) {
@@ -1453,7 +1484,86 @@ struct SettingsView: View {
             .frame(minHeight: max(52, 36 + 16 * fontScale))
             .contentShape(Rectangle())
         }
-        .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.99))
+        .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.985, showHighlightFill: true, highlightCornerRadius: 12))
+    }
+
+    @ViewBuilder
+    private func visualEffectSwitchRow(locale: AppLocale) -> some View {
+        let hintKey: String = {
+            switch settings.visualEffectMode {
+            case .auto: return "visualModeHintAuto"
+            case .smooth: return "visualModeHintSmooth"
+            case .visual: return "visualModeHintVisual"
+            }
+        }()
+        let activeBadge: String? = {
+            guard settings.visualEffectMode == .auto else { return nil }
+            let activeName = settings.effectiveVisualTier == .smooth
+                ? L10n.t("visualModeSmooth", locale: locale)
+                : L10n.t("visualModeVisual", locale: locale)
+            return locale == .enUS ? "Active: \(activeName)" : "当前：\(activeName)"
+        }()
+
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                Image(systemName: "wand.and.stars")
+                    .font(NuwaFont.sized(16, scale: fontScale))
+                    .foregroundStyle(Color.nuwaLabelSecondary)
+                    .frame(width: 22)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(L10n.t("visualEffectMode", locale: locale))
+                        .font(NuwaFont.rowTitle(fontScale))
+                        .foregroundStyle(Color.nuwaLabelPrimary)
+                    if let activeBadge {
+                        Text(activeBadge)
+                            .font(NuwaFont.badge(fontScale))
+                            .foregroundStyle(Color.nuwaBrandText)
+                    }
+                }
+
+                Spacer(minLength: 6)
+
+                HStack(spacing: 3) {
+                    ForEach(VisualEffectMode.allCases) { mode in
+                        let selected = settings.visualEffectMode == mode
+                        Button {
+                            if settings.visualEffectMode != mode {
+                                withAnimation(.easeOut(duration: 0.16)) {
+                                    settings.visualEffectMode = mode
+                                }
+                            }
+                        } label: {
+                            Text(mode.displayName(locale: locale))
+                                .font(selected ? NuwaFont.captionMedium(fontScale) : NuwaFont.caption(fontScale))
+                                .foregroundStyle(selected ? .white : Color.nuwaLabelSecondary)
+                                .padding(.horizontal, 10)
+                                .frame(minHeight: 30)
+                                .background(
+                                    selected ? Color.nuwaBrand : Color.clear,
+                                    in: Capsule()
+                                )
+                                .contentShape(Capsule())
+                        }
+                        .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.92))
+                    }
+                }
+                .padding(3)
+                .background(Color.nuwaControlFill, in: Capsule())
+                .overlay(
+                    Capsule()
+                        .strokeBorder(Color.nuwaControlBorder, lineWidth: 0.75)
+                )
+            }
+
+            Text(L10n.t(hintKey, locale: locale))
+                .font(NuwaFont.badge(fontScale))
+                .foregroundStyle(Color.nuwaLabelTertiary)
+                .padding(.leading, 34)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
     }
 
     private func fontSizeLabel(_ size: Double, locale: AppLocale) -> String {
@@ -1579,7 +1689,7 @@ struct SettingsView: View {
 
             ScrollViewReader { proxy in
                 ScrollView(showsIndicators: contentHeight > maxHeight) {
-                    VStack(spacing: 0) {
+                    LazyVStack(spacing: 0) {
                         ForEach(Array(dropdown.options.enumerated()), id: \.element.id) { idx, opt in
                             if idx > 0 {
                                 Rectangle()
@@ -1607,7 +1717,7 @@ struct SettingsView: View {
                                 .frame(minHeight: rowHeight)
                                 .contentShape(Rectangle())
                             }
-                            .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.99))
+                            .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.985, showHighlightFill: true, highlightCornerRadius: 10))
                             .id(opt.id)
                         }
                     }

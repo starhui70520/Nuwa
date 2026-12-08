@@ -7,6 +7,7 @@ import UniformTypeIdentifiers
 /// Local file storage + HEIC normalization + memory-cached thumbnail loader (zero main-thread disk I/O jank).
 enum AttachmentStore {
     static let maxSizeMB = 64
+    static let maxFileBytes = maxSizeMB * 1024 * 1024
     static let maxUserDataSizeMB = 32
     static let maxCount = 50
     static let maxImageDimension = 4096
@@ -99,12 +100,22 @@ enum AttachmentStore {
     }
 
     static func localURL(for attachment: FileAttachment) -> URL? {
-        guard let fileName = attachment.localFileName else { return nil }
+        guard let rawName = attachment.localFileName else { return nil }
+        let fileName = (rawName as NSString).lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !fileName.isEmpty, fileName != ".", fileName != ".." else { return nil }
         return filesDirectory.appendingPathComponent(fileName)
     }
 
+    static func cachedThumbnail(for attachment: FileAttachment, maxPixels: Int) -> UIImage? {
+        guard attachment.isImage, let rawName = attachment.localFileName else { return nil }
+        let fileName = (rawName as NSString).lastPathComponent
+        let key = "\(fileName)@\(maxPixels)" as NSString
+        return thumbnailCache.object(forKey: key)
+    }
+
     private static func loadThumbnail(for attachment: FileAttachment, maxPixels: Int) -> UIImage? {
-        guard attachment.isImage, let fileName = attachment.localFileName else { return nil }
+        guard attachment.isImage, let rawName = attachment.localFileName else { return nil }
+        let fileName = (rawName as NSString).lastPathComponent
         let key = "\(fileName)@\(maxPixels)" as NSString
         if let cached = thumbnailCache.object(forKey: key) {
             return cached
@@ -134,17 +145,18 @@ enum AttachmentStore {
     static func loadLocalImage(for attachment: FileAttachment, maxPixels: Int? = nil) -> UIImage? {
         guard attachment.isImage, let url = localURL(for: attachment) else { return nil }
         let limit = maxPixels ?? (ChatMemoryBudget.isConstrainedDevice ? 2048 : 3072)
-        if let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
-           let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, [
-               kCGImageSourceCreateThumbnailFromImageAlways: true,
-               kCGImageSourceCreateThumbnailWithTransform: true,
-               kCGImageSourceShouldCacheImmediately: true,
-               kCGImageSourceThumbnailMaxPixelSize: limit
-           ] as CFDictionary) {
-            return UIImage(cgImage: cgImage)
+        return autoreleasepool {
+            if let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
+               let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                   kCGImageSourceCreateThumbnailFromImageAlways: true,
+                   kCGImageSourceCreateThumbnailWithTransform: true,
+                   kCGImageSourceShouldCacheImmediately: true,
+                   kCGImageSourceThumbnailMaxPixelSize: limit
+               ] as CFDictionary) {
+                return UIImage(cgImage: cgImage)
+            }
+            return nil
         }
-        guard let data = try? Data(contentsOf: url) else { return nil }
-        return UIImage(data: data)
     }
 
     /// Sniffs actual file magic bytes for DeepSeek Messages API natively supported image formats
@@ -210,43 +222,42 @@ enum AttachmentStore {
             return stem.isEmpty ? "\(fileName).jpg" : "\(stem).jpg"
         }()
 
-        if needsResize,
-           let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
-           let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, [
-               kCGImageSourceCreateThumbnailFromImageAlways: true,
-               kCGImageSourceCreateThumbnailWithTransform: true,
-               kCGImageSourceShouldCacheImmediately: true,
-               kCGImageSourceThumbnailMaxPixelSize: maxImageDimension
-           ] as CFDictionary),
-           let jpeg = UIImage(cgImage: cgImage).jpegData(compressionQuality: 0.92),
-           !jpeg.isEmpty {
-            return (jpeg, jpegName, "image/jpeg")
+        // Always transcode/downscale via ImageIO (`CGImageSource` + `CGImageDestination`) inside an
+        // `autoreleasepool` — including ≤4096px HEIC/HEIF photos where `supportedMime == nil` —
+        // so 12MP–48MP photos never fall through to `UIImage(data:)` full-bitmap RGBA decoding on 4GB devices.
+        let targetMaxPixel = max(
+            1,
+            min(maxImageDimension, dims.map { max($0.width, $0.height) } ?? maxImageDimension)
+        )
+        if let transcoded: Data = autoreleasepool(invoking: {
+            guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
+                  let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                      kCGImageSourceCreateThumbnailFromImageAlways: true,
+                      kCGImageSourceCreateThumbnailWithTransform: true,
+                      kCGImageSourceShouldCacheImmediately: true,
+                      kCGImageSourceThumbnailMaxPixelSize: targetMaxPixel
+                  ] as CFDictionary)
+            else { return nil }
+            let outData = NSMutableData()
+            guard let dest = CGImageDestinationCreateWithData(
+                outData,
+                UTType.jpeg.identifier as CFString,
+                1,
+                nil
+            ) else {
+                return UIImage(cgImage: cgImage).jpegData(compressionQuality: 0.90)
+            }
+            CGImageDestinationAddImage(
+                dest,
+                cgImage,
+                [kCGImageDestinationLossyCompressionQuality: 0.90] as CFDictionary
+            )
+            guard CGImageDestinationFinalize(dest), outData.length > 0 else { return nil }
+            return outData as Data
+        }), !transcoded.isEmpty {
+            return (transcoded, jpegName, "image/jpeg")
         }
 
-        if let uiImage = UIImage(data: data) {
-            let pixelW = uiImage.size.width * uiImage.scale
-            let pixelH = uiImage.size.height * uiImage.scale
-            let maxSide = max(pixelW, pixelH)
-            let outputImage: UIImage
-            if maxSide > CGFloat(maxImageDimension), maxSide > 0 {
-                let scale = CGFloat(maxImageDimension) / maxSide
-                let targetSize = CGSize(
-                    width: max(1, floor(pixelW * scale)),
-                    height: max(1, floor(pixelH * scale))
-                )
-                let format = UIGraphicsImageRendererFormat()
-                format.scale = 1
-                format.opaque = true
-                outputImage = UIGraphicsImageRenderer(size: targetSize, format: format).image { _ in
-                    uiImage.draw(in: CGRect(origin: .zero, size: targetSize))
-                }
-            } else {
-                outputImage = uiImage
-            }
-            if let jpeg = outputImage.jpegData(compressionQuality: 0.92), !jpeg.isEmpty {
-                return (jpeg, jpegName, "image/jpeg")
-            }
-        }
         return (data, fileName, supportedMime ?? inferMimeType(fileName: fileName, isImage: true))
     }
 
@@ -298,9 +309,11 @@ enum AttachmentStore {
     static func deleteAllLocalFiles() {
         thumbnailCache.removeAllObjects()
         let dir = filesDirectory
-        if let items = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
-            for url in items {
-                try? FileManager.default.removeItem(at: url)
+        DispatchQueue.global(qos: .utility).async {
+            if let items = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
+                for url in items {
+                    try? FileManager.default.removeItem(at: url)
+                }
             }
         }
     }
@@ -316,9 +329,11 @@ struct AttachmentThumbnail<Content: View>: View {
     var body: some View {
         let maxPixels = max(1, Int((pointSize * displayScale).rounded(.up)))
         let key = "\(file.localFileName ?? file.id)@\(maxPixels)"
-        content(loaded?.key == key ? loaded?.image : nil)
+        let immediate = (loaded?.key == key ? loaded?.image : nil)
+            ?? AttachmentStore.cachedThumbnail(for: file, maxPixels: maxPixels)
+        content(immediate)
             .task(id: key) {
-                guard file.isImage, file.localFileName != nil else { return }
+                guard immediate == nil, file.isImage, file.localFileName != nil else { return }
                 let image = await AttachmentStore.thumbnail(for: file, maxPixels: maxPixels)
                 if !Task.isCancelled { loaded = (key, image) }
             }

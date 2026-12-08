@@ -1087,10 +1087,16 @@ private struct ParserState {
 
 // MARK: - SwiftUI Renderer View
 
-struct LatexRendererView: View {
+struct LatexRendererView: View, Equatable {
     let formula: String
     let baseFontSize: Double
     let isStreaming: Bool
+
+    static func == (lhs: LatexRendererView, rhs: LatexRendererView) -> Bool {
+        lhs.formula == rhs.formula
+            && lhs.baseFontSize == rhs.baseFontSize
+            && lhs.isStreaming == rhs.isStreaming
+    }
 
     @Environment(\.colorScheme) private var colorScheme
 

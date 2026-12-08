@@ -122,11 +122,21 @@ private struct NuwaFontScaleKey: EnvironmentKey {
     static let defaultValue: CGFloat = 1.0
 }
 
+private struct NuwaVisualTierKey: EnvironmentKey {
+    static let defaultValue: NuwaVisualTier = ChatMemoryBudget.isConstrainedDevice ? .smooth : .visual
+}
+
 extension EnvironmentValues {
     /// Global app typography scale (`settings.chatFontSize / 16.0`), matching Android's root `rem` scaling (`e4ee844`).
     var nuwaFontScale: CGFloat {
         get { self[NuwaFontScaleKey.self] }
         set { self[NuwaFontScaleKey.self] = newValue }
+    }
+
+    /// Resolved rendering & motion tier (`自动` -> `.smooth` on ≤4GB/LowPower or `.visual` on ≥6GB; `流畅` -> `.smooth`; `视效` -> `.visual`).
+    var nuwaVisualTier: NuwaVisualTier {
+        get { self[NuwaVisualTierKey.self] }
+        set { self[NuwaVisualTierKey.self] = newValue }
     }
 }
 
@@ -161,42 +171,109 @@ enum NuwaFont {
     static func badge(_ scale: CGFloat = 1.0) -> Font { .system(size: 12 * clampedScale(scale), weight: .medium) }
 }
 
-/// Crisp, zero-latency tactile press button style that never conflicts with Liquid Glass or ScrollViews.
+/// Crisp, zero-latency tactile press button style that reliably renders press feedback even on
+/// sub-80ms quick taps inside `ScrollView` / `UICollectionView` on iOS 15–27.
 struct NuwaTactileButtonStyle: ButtonStyle {
-    var pressedScale: CGFloat = 0.96
+    var pressedScale: CGFloat = 0.95
+    var pressedOpacity: Double = 0.72
+    var showHighlightFill: Bool = false
+    var highlightCornerRadius: CGFloat = 12
 
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .scaleEffect(configuration.isPressed ? pressedScale : 1.0)
-            .opacity(configuration.isPressed ? 0.78 : 1.0)
-            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
+        TactileButtonBody(
+            configuration: configuration,
+            pressedScale: pressedScale,
+            pressedOpacity: pressedOpacity,
+            showHighlightFill: showHighlightFill,
+            highlightCornerRadius: highlightCornerRadius
+        )
+    }
+
+    private struct TactileButtonBody: View {
+        let configuration: Configuration
+        let pressedScale: CGFloat
+        let pressedOpacity: Double
+        let showHighlightFill: Bool
+        let highlightCornerRadius: CGFloat
+
+        @Environment(\.accessibilityReduceMotion) private var reduceMotion
+        @Environment(\.nuwaVisualTier) private var visualTier
+        @State private var latchedPressed = false
+        @State private var pressBeganAt: CFTimeInterval = 0
+        @State private var releaseGeneration: UInt64 = 0
+
+        private var activePressed: Bool {
+            configuration.isPressed || latchedPressed
+        }
+
+        var body: some View {
+            configuration.label
+                .background {
+                    if showHighlightFill && activePressed {
+                        RoundedRectangle(cornerRadius: highlightCornerRadius, style: .continuous)
+                            .fill(Color.primary.opacity(0.06))
+                            .allowsHitTesting(false)
+                    }
+                }
+                .scaleEffect(activePressed && !reduceMotion ? pressedScale : 1.0)
+                .opacity(activePressed ? pressedOpacity : 1.0)
+                .animation(
+                    reduceMotion
+                        ? nil
+                        : (activePressed
+                            ? .easeOut(duration: 0.08)
+                            : (visualTier == .smooth
+                                ? .easeOut(duration: 0.14)
+                                : .spring(response: 0.24, dampingFraction: 0.74))),
+                    value: activePressed
+                )
+                .nuwaOnChange(of: configuration.isPressed) { isPressed in
+                    if isPressed {
+                        releaseGeneration &+= 1
+                        pressBeganAt = CACurrentMediaTime()
+                        if !latchedPressed {
+                            latchedPressed = true
+                        }
+                    } else {
+                        let gen = releaseGeneration
+                        let elapsed = CACurrentMediaTime() - pressBeganAt
+                        let remaining = max(0.016, 0.095 - elapsed)
+                        DispatchQueue.main.asyncAfter(deadline: .now() + remaining) {
+                            if releaseGeneration == gen {
+                                latchedPressed = false
+                            }
+                        }
+                    }
+                }
+        }
     }
 }
 
-/// Applies native iOS 26 Liquid Glass strictly on top-level floating chrome (header, composer container,
-/// floating scroll-to-bottom button, toast), with a lightweight fallback on iOS 17-18.
-/// NEVER nest `.nuwaGlass` inside another `.nuwaGlass` or place it inside scrolling message lists.
+/// Applies native iOS 26 Liquid Glass in `.visual` tier, or zero-offscreen high-FPS elevated surfaces in `.smooth` tier,
+/// while keeping background/overlay strictly non-hit-testable so child controls on iOS 15 never lose touches.
 struct NuwaGlassModifier<S: InsettableShape>: ViewModifier {
     let shape: S
     let tint: Color?
     let interactive: Bool
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.nuwaVisualTier) private var visualTier
 
     func body(content: Content) -> some View {
-        #if compiler(>=6.2)
-        if #available(iOS 26.0, *) {
-            content
-                .contentShape(shape)
-                .glassEffect(glassStyle, in: shape)
+        if visualTier == .smooth {
+            smoothView(content: content)
         } else {
+            #if compiler(>=6.2)
+            if #available(iOS 26.0, *) {
+                content
+                    .glassEffect(glassStyle, in: shape)
+            } else {
+                fallbackView(content: content)
+            }
+            #else
             fallbackView(content: content)
-                .contentShape(shape)
+            #endif
         }
-        #else
-        fallbackView(content: content)
-            .contentShape(shape)
-        #endif
     }
 
     #if compiler(>=6.2)
@@ -214,6 +291,30 @@ struct NuwaGlassModifier<S: InsettableShape>: ViewModifier {
     #endif
 
     @ViewBuilder
+    private func smoothView(content: Content) -> some View {
+        let baseFill = colorScheme == .dark
+            ? Color(red: 36 / 255, green: 37 / 255, blue: 42 / 255).opacity(0.96)
+            : Color(red: 250 / 255, green: 251 / 255, blue: 253 / 255).opacity(0.96)
+        content
+            .background {
+                ZStack {
+                    shape.fill(baseFill)
+                    if let tint {
+                        shape.fill(tint.opacity(colorScheme == .dark ? 0.20 : 0.12))
+                    }
+                }
+                .allowsHitTesting(false)
+            }
+            .overlay {
+                shape.strokeBorder(
+                    Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.09),
+                    lineWidth: 0.75
+                )
+                .allowsHitTesting(false)
+            }
+    }
+
+    @ViewBuilder
     private func fallbackView(content: Content) -> some View {
         content
             .background {
@@ -223,12 +324,14 @@ struct NuwaGlassModifier<S: InsettableShape>: ViewModifier {
                         shape.fill(tint.opacity(colorScheme == .dark ? 0.22 : 0.14))
                     }
                 }
+                .allowsHitTesting(false)
             }
             .overlay {
                 shape.strokeBorder(
                     Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.08),
                     lineWidth: 0.75
                 )
+                .allowsHitTesting(false)
             }
             .shadow(
                 color: Color.black.opacity(colorScheme == .dark ? 0.22 : 0.05),
@@ -311,10 +414,11 @@ extension View {
     }
 }
 
-/// Groups adjacent floating Liquid Glass chrome buttons on iOS 26.
+/// Groups adjacent floating Liquid Glass chrome buttons on iOS 26 when `.visual` tier is active.
 struct NuwaGlassGroup<Content: View>: View {
     let spacing: CGFloat
     @ViewBuilder let content: () -> Content
+    @Environment(\.nuwaVisualTier) private var visualTier
 
     init(spacing: CGFloat = 8, @ViewBuilder content: @escaping () -> Content) {
         self.spacing = spacing
@@ -322,23 +426,26 @@ struct NuwaGlassGroup<Content: View>: View {
     }
 
     var body: some View {
-        #if compiler(>=6.2)
-        if #available(iOS 26.0, *) {
-            GlassEffectContainer(spacing: spacing) {
+        if visualTier == .smooth {
+            content()
+        } else {
+            #if compiler(>=6.2)
+            if #available(iOS 26.0, *) {
+                GlassEffectContainer(spacing: spacing) {
+                    content()
+                }
+            } else {
                 content()
             }
-        } else {
+            #else
             content()
+            #endif
         }
-        #else
-        content()
-        #endif
     }
 }
 
-/// Smooth progressive frosted blur + soft background fade for chat top & bottom edges (iOS 17-18 fallback;
-/// iOS 26+ uses native `.safeAreaBar` + `UIScrollEdgeEffect.Style.soft`).
-/// Uses native SwiftUI Materials (never masked `UIVisualEffectView`, which breaks backdrop blur on iOS).
+/// Smooth progressive frosted blur + soft background fade for chat top & bottom edges (iOS 15-25;
+/// in `.smooth` tier uses a zero-offscreen pure gradient fade without backdrop blur).
 struct ProgressiveEdgeBlur: View {
     enum EdgePosition {
         case top
@@ -348,28 +455,49 @@ struct ProgressiveEdgeBlur: View {
     let edge: EdgePosition
     let baseColor: Color
 
+    @Environment(\.nuwaVisualTier) private var visualTier
+
     private var startPoint: UnitPoint { edge == .top ? .top : .bottom }
     private var endPoint: UnitPoint { edge == .top ? .bottom : .top }
 
     var body: some View {
-        ZStack {
-            Rectangle()
-                .fill(.ultraThinMaterial)
-                .mask {
+        Group {
+            if visualTier == .smooth {
+                LinearGradient(
+                    stops: smoothFadeStops,
+                    startPoint: startPoint,
+                    endPoint: endPoint
+                )
+            } else {
+                ZStack {
+                    Rectangle()
+                        .fill(.ultraThinMaterial)
+                        .mask {
+                            LinearGradient(
+                                stops: outerBlurMaskStops,
+                                startPoint: startPoint,
+                                endPoint: endPoint
+                            )
+                        }
+
                     LinearGradient(
-                        stops: outerBlurMaskStops,
+                        stops: tintFadeStops,
                         startPoint: startPoint,
                         endPoint: endPoint
                     )
                 }
-
-            LinearGradient(
-                stops: tintFadeStops,
-                startPoint: startPoint,
-                endPoint: endPoint
-            )
+            }
         }
         .allowsHitTesting(false)
+    }
+
+    private var smoothFadeStops: [Gradient.Stop] {
+        [
+            .init(color: baseColor.opacity(0.95), location: 0.0),
+            .init(color: baseColor.opacity(0.72), location: 0.45),
+            .init(color: baseColor.opacity(0.22), location: 0.80),
+            .init(color: baseColor.opacity(0.0), location: 1.0),
+        ]
     }
 
     private var outerBlurMaskStops: [Gradient.Stop] {

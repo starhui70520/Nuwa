@@ -428,46 +428,66 @@ struct NuwaLegacyPhotoPicker: UIViewControllerRepresentable {
         }
 
         func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
+            let onPicked = parent.onPicked
             parent.dismiss()
             guard !results.isEmpty else { return }
 
-            let group = DispatchGroup()
-            let lock = NSLock()
-            var loaded: [(Int, NuwaLegacyPickedImage)] = []
-
-            for (index, result) in results.enumerated() {
-                let provider = result.itemProvider
-                let suggested = provider.suggestedName ?? "photo_\(Int(Date().timeIntervalSince1970))_\(index)"
-                if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
-                    group.enter()
-                    provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { data, _ in
-                        defer { group.leave() }
-                        guard let data, !data.isEmpty else { return }
-                        let ext = Self.guessExtension(data)
-                        let fileName = suggested.contains(".") ? suggested : "\(suggested).\(ext)"
-                        lock.lock()
-                        loaded.append((index, NuwaLegacyPickedImage(data: data, fileName: fileName)))
-                        lock.unlock()
+            // Stream and normalize picked photos sequentially from disk representations so 9 selected
+            // camera photos never sit simultaneously as uncompressed Data/UIImage buffers in 4GB RAM.
+            Task.detached(priority: .userInitiated) {
+                for (index, result) in results.enumerated() {
+                    let provider = result.itemProvider
+                    let suggested = provider.suggestedName ?? "photo_\(Int(Date().timeIntervalSince1970))_\(index)"
+                    if let single = await Self.loadSingleNormalizedImage(from: provider, suggested: suggested) {
+                        await MainActor.run {
+                            onPicked([single])
+                        }
+                        await Task.yield()
                     }
-                } else if provider.canLoadObject(ofClass: UIImage.self) {
-                    group.enter()
+                }
+            }
+        }
+
+        private static func loadSingleNormalizedImage(
+            from provider: NSItemProvider,
+            suggested: String
+        ) async -> NuwaLegacyPickedImage? {
+            if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
+                return await withCheckedContinuation { continuation in
+                    provider.loadFileRepresentation(forTypeIdentifier: UTType.image.identifier) { tempURL, _ in
+                        guard let tempURL else {
+                            continuation.resume(returning: nil)
+                            return
+                        }
+                        let picked: NuwaLegacyPickedImage? = autoreleasepool {
+                            guard let rawData = try? Data(contentsOf: tempURL, options: [.mappedIfSafe]),
+                                  !rawData.isEmpty
+                            else { return nil }
+                            let ext = guessExtension(rawData)
+                            let rawName = suggested.contains(".") ? suggested : "\(suggested).\(ext)"
+                            let normalized = AttachmentStore.normalizeImageForUpload(data: rawData, fileName: rawName)
+                            return NuwaLegacyPickedImage(data: normalized.data, fileName: normalized.fileName)
+                        }
+                        continuation.resume(returning: picked)
+                    }
+                }
+            }
+            if provider.canLoadObject(ofClass: UIImage.self) {
+                return await withCheckedContinuation { continuation in
                     provider.loadObject(ofClass: UIImage.self) { obj, _ in
-                        defer { group.leave() }
-                        guard let image = obj as? UIImage,
-                              let data = image.jpegData(compressionQuality: 0.9) else { return }
-                        lock.lock()
-                        loaded.append((index, NuwaLegacyPickedImage(data: data, fileName: "\(suggested).jpg")))
-                        lock.unlock()
+                        let picked: NuwaLegacyPickedImage? = autoreleasepool {
+                            guard let image = obj as? UIImage,
+                                  let jpeg = image.jpegData(compressionQuality: 0.88),
+                                  !jpeg.isEmpty
+                            else { return nil }
+                            let normalized = AttachmentStore.normalizeImageForUpload(data: jpeg, fileName: "\(suggested).jpg")
+                            return NuwaLegacyPickedImage(data: normalized.data, fileName: normalized.fileName)
+                        }
+                        continuation.resume(returning: picked)
                     }
                 }
             }
-
-            group.notify(queue: .main) {
-                let ordered = loaded.sorted { $0.0 < $1.0 }.map(\.1)
-                if !ordered.isEmpty {
-                    self.parent.onPicked(ordered)
-                }
-            }
+            return nil
         }
 
         private static func guessExtension(_ data: Data) -> String {

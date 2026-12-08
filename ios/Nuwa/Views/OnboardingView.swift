@@ -18,6 +18,9 @@ struct OnboardingScreenView: View {
     @Environment(\.nuwaFontScale) private var fontScale
 
     @State private var step: OnboardingStep = .home
+    @State private var protocolDraft: ApiProtocol = .anthropic
+    @State private var baseUrlDraft: String = "https://api.deepseek.com"
+    @State private var modelDraft: String = "deepseek-flash"
     @State private var keyDraft = ""
     @State private var verifying = false
     @State private var errorText: String?
@@ -54,8 +57,9 @@ struct OnboardingScreenView: View {
                                     .padding(.horizontal, 12)
                                     .padding(.vertical, 7)
                                     .nuwaGlass(in: Capsule(), interactive: true)
+                                    .contentShape(Capsule())
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.93))
                             }
 
                             Spacer()
@@ -69,8 +73,9 @@ struct OnboardingScreenView: View {
                                     .padding(.horizontal, 14)
                                     .padding(.vertical, 7)
                                     .nuwaGlass(in: Capsule(), interactive: true)
+                                    .contentShape(Capsule())
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.93))
                         }
                         .padding(.horizontal, 18)
                         .padding(.top, 10)
@@ -107,8 +112,9 @@ struct OnboardingScreenView: View {
                                         .frame(maxWidth: .infinity)
                                         .frame(minHeight: max(50, 34 + 16 * fontScale))
                                         .background(Color.nuwaBrand, in: Capsule())
+                                        .contentShape(Capsule())
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.97))
 
                                 Button {
                                     showDeepSeekAuth = true
@@ -119,14 +125,15 @@ struct OnboardingScreenView: View {
                                         .frame(maxWidth: .infinity)
                                         .frame(minHeight: max(50, 34 + 16 * fontScale))
                                         .nuwaGlass(in: Capsule(), interactive: true)
+                                        .contentShape(Capsule())
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.97))
 
                                 Button {
-                                    // Exact match to OnboardingScreen.tsx lines 37-42
-                                    settings.apiProtocol = .anthropic
-                                    settings.apiBaseUrl = "https://api.deepseek.com"
-                                    settings.apiModel = "deepseek-flash"
+                                    // Stage drafts locally without writing UserDefaults until verified
+                                    protocolDraft = .anthropic
+                                    baseUrlDraft = "https://api.deepseek.com"
+                                    modelDraft = "deepseek-flash"
                                     keyDraft = settings.apiKey
                                     errorText = nil
                                     withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
@@ -139,10 +146,14 @@ struct OnboardingScreenView: View {
                                         .frame(maxWidth: .infinity)
                                         .frame(minHeight: max(50, 34 + 16 * fontScale))
                                         .nuwaGlass(in: Capsule(), interactive: true)
+                                        .contentShape(Capsule())
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.97))
 
                                 Button {
+                                    protocolDraft = settings.apiProtocol
+                                    baseUrlDraft = settings.apiBaseUrl
+                                    modelDraft = settings.apiModel
                                     keyDraft = settings.apiKey
                                     errorText = nil
                                     withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
@@ -155,10 +166,15 @@ struct OnboardingScreenView: View {
                                         .frame(maxWidth: .infinity)
                                         .frame(minHeight: max(50, 34 + 16 * fontScale))
                                         .nuwaGlass(in: Capsule(), interactive: true)
+                                        .contentShape(Capsule())
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.97))
                             } else if step == .rankchordAccount {
-                                RankChordAuthFormView(settings: settings, chatStore: chatStore, activate: true)
+                                RankChordAuthFormView(
+                                    settings: settings,
+                                    activate: true,
+                                    onToast: { chatStore.showToast($0) }
+                                )
                             } else {
                                 VStack(alignment: .leading, spacing: 12) {
                                     if step == .thirdParty {
@@ -169,22 +185,22 @@ struct OnboardingScreenView: View {
                                             ScrollView(.horizontal, showsIndicators: false) {
                                                 HStack(spacing: 6) {
                                                     ForEach(ApiProtocol.allCases) { p in
-                                                        let selected = settings.apiProtocol == p
+                                                        let selected = protocolDraft == p
                                                         Button {
-                                                            settings.apiProtocol = p
-                                                            let base = settings.apiBaseUrl.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                                                            let model = settings.apiModel.trimmingCharacters(in: .whitespacesAndNewlines)
+                                                            protocolDraft = p
+                                                            let base = baseUrlDraft.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                                                            let model = modelDraft.trimmingCharacters(in: .whitespacesAndNewlines)
                                                             if p == .gemini {
                                                                 if base.isEmpty || base.contains("api.deepseek.com") || base.contains("api.openai.com") || base.contains("api.anthropic.com") {
-                                                                    settings.apiBaseUrl = AIClient.defaultGeminiBaseUrl
+                                                                    baseUrlDraft = AIClient.defaultGeminiBaseUrl
                                                                 }
                                                                 if model.isEmpty || model.lowercased().hasPrefix("deepseek-") || model.lowercased().hasPrefix("gpt-") || model.lowercased().hasPrefix("claude-") {
-                                                                    settings.apiModel = AIClient.defaultGeminiModel
+                                                                    modelDraft = AIClient.defaultGeminiModel
                                                                 }
                                                             } else if base.contains("generativelanguage.googleapis.com") {
-                                                                settings.apiBaseUrl = "https://api.deepseek.com"
+                                                                baseUrlDraft = "https://api.deepseek.com"
                                                                 if model.lowercased().hasPrefix("gemini-") {
-                                                                    settings.apiModel = p == .anthropic ? "deepseek-flash" : "deepseek-chat"
+                                                                    modelDraft = p == .anthropic ? "deepseek-flash" : "deepseek-chat"
                                                                 }
                                                             }
                                                         } label: {
@@ -203,15 +219,15 @@ struct OnboardingScreenView: View {
 
                                         inputField(
                                             label: "API 地址 (Base URL)",
-                                            placeholder: settings.apiProtocol == .gemini ? AIClient.defaultGeminiBaseUrl : "https://api.deepseek.com",
-                                            text: $settings.apiBaseUrl,
+                                            placeholder: protocolDraft == .gemini ? AIClient.defaultGeminiBaseUrl : "https://api.deepseek.com",
+                                            text: $baseUrlDraft,
                                             secure: false
                                         )
 
                                         inputField(
                                             label: "模型名称",
-                                            placeholder: settings.apiProtocol == .gemini ? AIClient.defaultGeminiModel : "deepseek-chat",
-                                            text: $settings.apiModel,
+                                            placeholder: protocolDraft == .gemini ? AIClient.defaultGeminiModel : "deepseek-chat",
+                                            text: $modelDraft,
                                             secure: false
                                         )
                                     }
@@ -248,8 +264,9 @@ struct OnboardingScreenView: View {
                                                 : Color.nuwaBrand,
                                             in: Capsule()
                                         )
+                                        .contentShape(Capsule())
                                     }
-                                    .buttonStyle(.plain)
+                                    .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.97))
                                     .disabled(verifying || keyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
                                     if step == .deepseekKey {
@@ -260,9 +277,10 @@ struct OnboardingScreenView: View {
                                                 .font(NuwaFont.captionMedium(fontScale))
                                                 .foregroundStyle(Color.nuwaBrandText)
                                                 .frame(maxWidth: .infinity)
-                                                .padding(.top, 2)
+                                                .padding(.vertical, 4)
+                                                .contentShape(Rectangle())
                                         }
-                                        .buttonStyle(.plain)
+                                        .buttonStyle(NuwaTactileButtonStyle())
                                     }
                                 }
                             }
@@ -278,7 +296,7 @@ struct OnboardingScreenView: View {
                                     Text(L10n.t("privacyPolicy", locale: settings.locale))
                                         .foregroundStyle(Color.nuwaBrandText)
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(NuwaTactileButtonStyle())
                             }
                             .font(NuwaFont.badge(fontScale))
                             .padding(.top, 6)
@@ -391,9 +409,12 @@ struct OnboardingScreenView: View {
         do {
             try await AIClient.verifyApiKey(
                 apiKey: trimmed,
-                apiProtocol: settings.apiProtocol,
-                baseUrl: settings.apiBaseUrl
+                apiProtocol: protocolDraft,
+                baseUrl: baseUrlDraft
             )
+            settings.apiProtocol = protocolDraft
+            settings.apiBaseUrl = baseUrlDraft
+            settings.apiModel = modelDraft
             settings.apiKey = trimmed
             settings.authMode = .apiKey
             settings.completeAuthentication()
@@ -406,7 +427,6 @@ struct OnboardingScreenView: View {
 /// Exact 1:1 recreation of chat-demo/src/components/onboarding/MigrationPromptModal.tsx
 struct MigrationPromptModalView: View {
     @ObservedObject var settings: SettingsStore
-    @ObservedObject var chatStore: ChatStore
     let onStartOneClickMigration: () -> Void
     let onStartZipImport: () -> Void
 
@@ -464,8 +484,9 @@ struct MigrationPromptModalView: View {
                             .frame(maxWidth: .infinity)
                             .frame(minHeight: max(46, 30 + 16 * fontScale))
                             .background(Color.nuwaBrand, in: Capsule())
+                            .contentShape(Capsule())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.97))
 
                     Button {
                         settings.dismissMigrationPrompt()

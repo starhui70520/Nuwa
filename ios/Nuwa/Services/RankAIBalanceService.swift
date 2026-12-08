@@ -205,27 +205,50 @@ enum RankAIBalanceService {
         return String(count)
     }
 
+    private static let dateFormatLock = NSLock()
+    private static let beijingTimeZone = TimeZone(secondsFromGMT: 8 * 3600) ?? .current
+    private static let beijingCalendar: Calendar = {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = beijingTimeZone
+        return cal
+    }()
+    private static let isoFractionalParser: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+    private static let isoStandardParser: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        return f
+    }()
+    private static let shortCurrentYearFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.calendar = beijingCalendar
+        df.timeZone = beijingTimeZone
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.dateFormat = "MM-dd HH:mm"
+        return df
+    }()
+    private static let shortFullYearFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.calendar = beijingCalendar
+        df.timeZone = beijingTimeZone
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.dateFormat = "yyyy-MM-dd HH:mm"
+        return df
+    }()
+
     static func formatDateShort(_ iso: String?) -> String {
         guard let iso, !iso.isEmpty else { return "" }
-        let parser = ISO8601DateFormatter()
-        parser.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let parsedDate = parser.date(from: iso) ?? {
-            let fallback = ISO8601DateFormatter()
-            fallback.formatOptions = [.withInternetDateTime]
-            return fallback.date(from: iso)
-        }()
-        guard let date = parsedDate else { return iso }
-        let tz = TimeZone(secondsFromGMT: 8 * 3600) ?? .current
-        var cal = Calendar(identifier: .gregorian)
-        cal.timeZone = tz
-        let curYear = cal.component(.year, from: Date())
-        let year = cal.component(.year, from: date)
-        let df = DateFormatter()
-        df.calendar = cal
-        df.timeZone = tz
-        df.locale = Locale(identifier: "en_US_POSIX")
-        df.dateFormat = (year == curYear) ? "MM-dd HH:mm" : "yyyy-MM-dd HH:mm"
-        return df.string(from: date)
+        dateFormatLock.lock()
+        defer { dateFormatLock.unlock() }
+        guard let date = isoFractionalParser.date(from: iso) ?? isoStandardParser.date(from: iso) else {
+            return iso
+        }
+        let curYear = beijingCalendar.component(.year, from: Date())
+        let year = beijingCalendar.component(.year, from: date)
+        return (year == curYear ? shortCurrentYearFormatter : shortFullYearFormatter).string(from: date)
     }
 
     // MARK: - Managed Key Authenticated Helper

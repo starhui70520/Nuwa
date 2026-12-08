@@ -60,7 +60,7 @@ struct ExportActionSheetView: View {
                     .frame(minHeight: 42)
                     .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(NuwaTactileButtonStyle())
             .disabled(isBusy)
         }
         .padding(.horizontal, 20)
@@ -138,12 +138,43 @@ struct ExportActionSheetView: View {
 enum ExportPresenter {
     private static var activeDocumentDelegate: DocumentExportDelegate?
 
+    /// Waits until any currently-dismissing SwiftUI modal sheet finishes transitioning before presenting
+    /// `UIActivityViewController` or `UIDocumentPickerViewController`, preventing silent drop races on 4GB devices.
+    static func presentAfterSheetDismissal(
+        fileURL: URL,
+        destination: ExportDestination,
+        onFinished: @escaping (_ completed: Bool) -> Void
+    ) {
+        Task { @MainActor in
+            for _ in 0..<30 {
+                try? await Task.sleep(nanoseconds: 45_000_000)
+                if let top = topMostViewController(skipDismissing: false),
+                   !top.isBeingDismissed,
+                   !top.isBeingPresented,
+                   top.transitionCoordinator == nil {
+                    break
+                }
+            }
+            present(fileURL: fileURL, destination: destination, onFinished: onFinished)
+        }
+    }
+
     static func present(
         fileURL: URL,
         destination: ExportDestination,
         onFinished: @escaping (_ completed: Bool) -> Void
     ) {
-        guard let presenter = topMostViewController() else {
+        let cleanupTempFile = {
+            let tempRoot = FileManager.default.temporaryDirectory.standardizedFileURL.path
+            let filePath = fileURL.standardizedFileURL.path
+            if filePath.hasPrefix(tempRoot) {
+                DispatchQueue.global(qos: .utility).async {
+                    try? FileManager.default.removeItem(at: fileURL)
+                }
+            }
+        }
+        guard let presenter = topMostViewController(skipDismissing: true) else {
+            cleanupTempFile()
             onFinished(false)
             return
         }
@@ -151,6 +182,7 @@ enum ExportPresenter {
         case .share:
             let activityVC = UIActivityViewController(activityItems: [fileURL], applicationActivities: nil)
             activityVC.completionWithItemsHandler = { _, completed, _, _ in
+                cleanupTempFile()
                 onFinished(completed)
             }
             if let popover = activityVC.popoverPresentationController {
@@ -169,6 +201,7 @@ enum ExportPresenter {
             let picker = UIDocumentPickerViewController(forExporting: [fileURL], asCopy: true)
             let delegate = DocumentExportDelegate { completed in
                 activeDocumentDelegate = nil
+                cleanupTempFile()
                 onFinished(completed)
             }
             activeDocumentDelegate = delegate
@@ -184,10 +217,13 @@ enum ExportPresenter {
                 popover.permittedArrowDirections = []
             }
             presenter.present(picker, animated: true)
+            if picker.presentingViewController == nil && presenter.presentedViewController == nil {
+                activeDocumentDelegate = nil
+            }
         }
     }
 
-    private static func topMostViewController() -> UIViewController? {
+    private static func topMostViewController(skipDismissing: Bool = true) -> UIViewController? {
         let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
         let keyWindow = scenes
             .flatMap(\.windows)
@@ -195,6 +231,9 @@ enum ExportPresenter {
             ?? scenes.first?.windows.first
         var cursor = keyWindow?.rootViewController
         while let presented = cursor?.presentedViewController {
+            if skipDismissing && presented.isBeingDismissed {
+                break
+            }
             cursor = presented
         }
         return cursor

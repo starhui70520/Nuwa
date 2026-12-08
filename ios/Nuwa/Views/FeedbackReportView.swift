@@ -62,7 +62,7 @@ struct FeedbackReportView: View {
                                 .padding(.vertical, 10)
                                 .background(Color.nuwaBrand, in: Capsule())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(NuwaTactileButtonStyle())
 
                         Button {
                             self.reportCode = nil
@@ -168,8 +168,10 @@ struct FeedbackReportView: View {
                                     .font(.caption2)
                                     .foregroundStyle(Color.nuwaBrandText)
                             }
+                            .padding(.vertical, 4)
+                            .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.99))
 
                         if showLogPreview {
                             VStack(alignment: .leading, spacing: 4) {
@@ -212,7 +214,7 @@ struct FeedbackReportView: View {
                             in: Capsule()
                         )
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.98))
                     .disabled(submitting || descriptionText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
                 .padding(16)
@@ -249,7 +251,7 @@ struct FeedbackReportView: View {
                         .padding(.vertical, 8)
                         .background(Color.nuwaBrand, in: Capsule())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(NuwaTactileButtonStyle())
 
                 Button {
                     copyQQGroupNumber(notInstalledFallback: false)

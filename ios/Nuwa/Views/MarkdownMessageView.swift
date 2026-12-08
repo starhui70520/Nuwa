@@ -88,24 +88,104 @@ private enum MarkdownParseCache {
         return "\(prefix):\(text.utf8.count):\(String(h1, radix: 16)):\(String(h2, radix: 16))" as NSString
     }
 
+    private struct StreamingPrefixEntry {
+        let darkMode: Bool
+        let prefixUTF8Count: Int
+        let prefix: String
+        let blocks: [MarkdownBlock]
+    }
+
+    private static let streamPrefixLock = NSLock()
+    private static var streamPrefixSlots: [StreamingPrefixEntry] = []
+
+    static func purgeStreamingPrefixCache() {
+        streamPrefixLock.lock()
+        streamPrefixSlots.removeAll(keepingCapacity: false)
+        streamPrefixLock.unlock()
+    }
+
     static func parse(_ rawInput: String, isStreaming: Bool, darkMode: Bool) -> [MarkdownBlock] {
         let prefix = darkMode ? "D" : "L"
         if isStreaming {
-            // Completed paragraphs/blocks above the actively typing tail still hit & populate inlineCache,
-            // turning streaming re-parses from O(N^2) into O(1) per tick on long replies!
-            return parseBlocks(cleanCitationTags(rawInput), isStreaming: true, darkMode: darkMode)
+            return parseStreaming(rawInput, darkMode: darkMode)
         }
         let key = compactKey(prefix: prefix, text: rawInput)
         if let hit = cache.object(forKey: key) {
             return hit.blocks
         }
-        let cleaned = cleanCitationTags(rawInput)
-        let parsed = parseBlocks(cleaned, isStreaming: false, darkMode: darkMode)
+        let parsed = parseBlocks(rawInput, isStreaming: false, darkMode: darkMode, startId: 0).blocks
         cache.setObject(CachedMarkdownBlocks(parsed), forKey: key, cost: max(256, rawInput.utf8.count * 10))
         return parsed
     }
 
-    static func inlineAttributed(_ raw: String, cacheable: Bool = true, darkMode: Bool = false) -> AttributedString {
+    private static func parseStreaming(_ rawInput: String, darkMode: Bool) -> [MarkdownBlock] {
+        let normalized = rawInput.contains("\r")
+            ? rawInput.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+            : rawInput
+
+        streamPrefixLock.lock()
+        let matchedIndex = streamPrefixSlots.firstIndex { slot in
+            slot.darkMode == darkMode
+                && normalized.utf8.count >= slot.prefixUTF8Count
+                && normalized.hasPrefix(slot.prefix)
+        }
+        let matchedSlot = matchedIndex.map { streamPrefixSlots[$0] }
+        streamPrefixLock.unlock()
+
+        if let slot = matchedSlot {
+            let splitIdx = normalized.utf8.index(normalized.utf8.startIndex, offsetBy: slot.prefixUTF8Count)
+            let tail = String(normalized[splitIdx...])
+            let tailParsed = parseBlocks(tail, isStreaming: true, darkMode: darkMode, startId: slot.blocks.count)
+            var combined = slot.blocks
+            combined.reserveCapacity(slot.blocks.count + tailParsed.blocks.count)
+            combined.append(contentsOf: tailParsed.blocks)
+
+            if tailParsed.checkpointBlockCount > 0 && tailParsed.checkpointUTF8Offset > 0 {
+                let advanceIdx = tail.utf8.index(tail.utf8.startIndex, offsetBy: tailParsed.checkpointUTF8Offset)
+                let newPrefix = slot.prefix + String(tail[..<advanceIdx])
+                let totalFrozenCount = slot.blocks.count + tailParsed.checkpointBlockCount
+                let updatedEntry = StreamingPrefixEntry(
+                    darkMode: darkMode,
+                    prefixUTF8Count: newPrefix.utf8.count,
+                    prefix: newPrefix,
+                    blocks: Array(combined.prefix(totalFrozenCount))
+                )
+                storeStreamingSlot(updatedEntry, replacingPrefix: slot.prefix)
+            }
+            return combined
+        }
+
+        let fullParsed = parseBlocks(normalized, isStreaming: true, darkMode: darkMode, startId: 0)
+        if fullParsed.checkpointBlockCount > 0 && fullParsed.checkpointUTF8Offset > 0 {
+            let splitIdx = normalized.utf8.index(normalized.utf8.startIndex, offsetBy: fullParsed.checkpointUTF8Offset)
+            let frozenPrefix = String(normalized[..<splitIdx])
+            let entry = StreamingPrefixEntry(
+                darkMode: darkMode,
+                prefixUTF8Count: frozenPrefix.utf8.count,
+                prefix: frozenPrefix,
+                blocks: Array(fullParsed.blocks.prefix(fullParsed.checkpointBlockCount))
+            )
+            storeStreamingSlot(entry, replacingPrefix: nil)
+        }
+        return fullParsed.blocks
+    }
+
+    private static func storeStreamingSlot(_ entry: StreamingPrefixEntry, replacingPrefix: String?) {
+        streamPrefixLock.lock()
+        defer { streamPrefixLock.unlock() }
+        if let replacingPrefix,
+           let idx = streamPrefixSlots.firstIndex(where: { $0.darkMode == entry.darkMode && $0.prefix == replacingPrefix }) {
+            streamPrefixSlots[idx] = entry
+            return
+        }
+        streamPrefixSlots.insert(entry, at: 0)
+        if streamPrefixSlots.count > 2 {
+            streamPrefixSlots.removeLast()
+        }
+    }
+
+    static func inlineAttributed(_ rawInput: String, cacheable: Bool = true, darkMode: Bool = false) -> AttributedString {
+        let raw = cleanCitationTags(rawInput)
         let key = compactKey(prefix: darkMode ? "D" : "L", text: raw)
         if let cached = inlineCache.object(forKey: key) { return cached.value }
 
@@ -322,14 +402,36 @@ private enum MarkdownParseCache {
         return blockLatexEnvs.contains(env) ? env : nil
     }
 
-    private static func parseBlocks(_ input: String, isStreaming: Bool, darkMode: Bool) -> [MarkdownBlock] {
+    private struct ParsedBlockBatch {
+        let blocks: [MarkdownBlock]
+        let checkpointUTF8Offset: Int
+        let checkpointBlockCount: Int
+    }
+
+    private static func parseBlocks(
+        _ input: String,
+        isStreaming: Bool,
+        darkMode: Bool,
+        startId: Int = 0
+    ) -> ParsedBlockBatch {
         var result: [MarkdownBlock] = []
         let normalized = input.contains("\r")
             ? input.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
             : input
         let lines = normalized.components(separatedBy: "\n")
+        var lineStartUTF8 = [Int](repeating: 0, count: lines.count + 1)
+        if isStreaming {
+            var cursorUTF8 = 0
+            for i in 0..<lines.count {
+                lineStartUTF8[i] = cursorUTF8
+                cursorUTF8 += lines[i].utf8.count + 1
+            }
+            lineStartUTF8[lines.count] = normalized.utf8.count
+        }
+        var checkpointUTF8 = 0
+        var checkpointBlocks = 0
         var idx = 0
-        var nextId = 0
+        var nextId = startId
         var paraBuf: [String] = []
 
         func flushParagraph(closed: Bool = true) {
@@ -513,6 +615,10 @@ private enum MarkdownParseCache {
 
             if trimmed.isEmpty {
                 flushParagraph()
+                if isStreaming && idx + 1 < lines.count && !result.isEmpty {
+                    checkpointUTF8 = lineStartUTF8[idx + 1]
+                    checkpointBlocks = result.count
+                }
                 idx += 1
                 continue
             }
@@ -608,7 +714,11 @@ private enum MarkdownParseCache {
         }
 
         flushParagraph(closed: !isStreaming)
-        return result
+        return ParsedBlockBatch(
+            blocks: result,
+            checkpointUTF8Offset: checkpointUTF8,
+            checkpointBlockCount: checkpointBlocks
+        )
     }
 
     private static func isTableSeparator(_ line: String) -> Bool {
@@ -691,6 +801,7 @@ struct MarkdownMessageView: View, Equatable {
     static func purgeRenderCaches() {
         MarkdownParseCache.cache.removeAllObjects()
         MarkdownParseCache.inlineCache.removeAllObjects()
+        MarkdownParseCache.purgeStreamingPrefixCache()
         CodeSyntaxHighlighter.purgeCache()
     }
 
@@ -1039,10 +1150,10 @@ struct BranchSwitcherView: View {
                     Image(systemName: "chevron.left")
                         .font(NuwaFont.sized(11, weight: .semibold, scale: fontScale))
                         .foregroundStyle(versionInfo.index > 0 ? Color.nuwaLabelSecondary : Color.nuwaLabelTertiary.opacity(0.4))
-                        .frame(width: 24, height: 24)
+                        .frame(width: 28, height: 28)
                         .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.86))
                 .disabled(versionInfo.index == 0)
 
                 Text("\(versionInfo.index + 1)/\(versionInfo.count)")
@@ -1057,10 +1168,10 @@ struct BranchSwitcherView: View {
                     Image(systemName: "chevron.right")
                         .font(NuwaFont.sized(11, weight: .semibold, scale: fontScale))
                         .foregroundStyle(versionInfo.index + 1 < versionInfo.count ? Color.nuwaLabelSecondary : Color.nuwaLabelTertiary.opacity(0.4))
-                        .frame(width: 24, height: 24)
+                        .frame(width: 28, height: 28)
                         .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.86))
                 .disabled(versionInfo.index + 1 >= versionInfo.count)
             }
             .padding(.horizontal, 6)
@@ -1189,8 +1300,9 @@ struct ImageLightboxOverlay: View {
                                 .foregroundStyle(.white)
                                 .frame(width: 40, height: 40)
                                 .nuwaGlass(in: Circle(), interactive: true)
+                                .contentShape(Circle())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.88))
                     }
                     .padding(.top, 14)
                     .padding(.trailing, 18)
@@ -1205,8 +1317,9 @@ struct ImageLightboxOverlay: View {
                                 .padding(.horizontal, 16)
                                 .padding(.vertical, 9)
                                 .nuwaGlass(in: Capsule(), interactive: true)
+                                .contentShape(Capsule())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.94))
 
                         Button(action: onDismiss) {
                             Text("关闭")
@@ -1215,8 +1328,9 @@ struct ImageLightboxOverlay: View {
                                 .padding(.horizontal, 16)
                                 .padding(.vertical, 9)
                                 .nuwaGlass(in: Capsule(), interactive: true)
+                                .contentShape(Capsule())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.94))
                     }
                     .padding(.bottom, 24)
                 }

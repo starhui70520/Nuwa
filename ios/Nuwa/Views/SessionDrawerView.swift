@@ -51,7 +51,30 @@ struct SessionDrawerView: View {
 
     private struct SearchInput: Equatable {
         let query: String
-        let summaries: [SessionSummaryItem]
+        let summariesCount: Int
+        let topSessionId: UUID?
+        let topUpdatedAt: Date?
+    }
+
+    private struct SelectionStateSnapshot {
+        let validIds: Set<UUID>
+        let allPinned: Bool
+    }
+
+    private func computeSelectionSnapshot() -> SelectionStateSnapshot {
+        guard selectMode, !selectedIds.isEmpty else {
+            return SelectionStateSnapshot(validIds: [], allPinned: false)
+        }
+        var valid = Set<UUID>()
+        valid.reserveCapacity(selectedIds.count)
+        var allPinned = true
+        for item in listStore.summaries where selectedIds.contains(item.id) {
+            valid.insert(item.id)
+            if !item.isPinned {
+                allPinned = false
+            }
+        }
+        return SelectionStateSnapshot(validIds: valid, allPinned: !valid.isEmpty && allPinned)
     }
 
     private var groupedSessions: [SessionGroup] {
@@ -100,18 +123,6 @@ struct SessionDrawerView: View {
         return groups
     }
 
-    private var validSelectedIds: Set<UUID> {
-        guard !selectedIds.isEmpty else { return [] }
-        let existing = Set(listStore.summaries.map(\.id))
-        return selectedIds.intersection(existing)
-    }
-
-    private var allSelectedPinned: Bool {
-        guard !validSelectedIds.isEmpty else { return false }
-        let byId = Dictionary(listStore.summaries.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        return validSelectedIds.allSatisfy { byId[$0]?.isPinned == true }
-    }
-
     private func triggerLightHaptic() {
         guard UIDevice.current.userInterfaceIdiom == .phone && settings.hapticFeedbackEnabled else { return }
         Self.selectImpact.impactOccurred(intensity: 0.75)
@@ -132,7 +143,16 @@ struct SessionDrawerView: View {
 
     var body: some View {
         let groups = groupedSessions
-        let searchInput = SearchInput(query: isOpen ? query : "", summaries: isOpen && !query.isEmpty ? listStore.summaries : [])
+        let selection = computeSelectionSnapshot()
+        let validSelectedIds = selection.validIds
+        let allSelectedPinned = selection.allPinned
+        let topSummary = listStore.summaries.first
+        let searchInput = SearchInput(
+            query: isOpen ? query : "",
+            summariesCount: isOpen && !query.isEmpty ? listStore.summaries.count : 0,
+            topSessionId: isOpen && !query.isEmpty ? topSummary?.id : nil,
+            topUpdatedAt: isOpen && !query.isEmpty ? topSummary?.updatedAt : nil
+        )
         VStack(spacing: 0) {
             // Top Header: Multi-Select Header OR 44pt Search Pill (1:1 Android 0.1.31 mobile sider)
             if selectMode {
@@ -151,7 +171,7 @@ struct SessionDrawerView: View {
                             .nuwaGlass(in: Circle(), interactive: true)
                             .contentShape(Circle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.88))
                     .accessibilityLabel("退出多选")
                 }
                 .frame(minHeight: max(44, 28 + 16 * fontScale))
@@ -163,6 +183,11 @@ struct SessionDrawerView: View {
                     Image(systemName: "magnifyingglass")
                         .font(NuwaFont.sized(15.5, weight: .regular, scale: fontScale))
                         .foregroundStyle(Color.nuwaLabelTertiary)
+                        .onTapGesture {
+                            if !isSearchFocused && !suppressSearchFocus {
+                                isSearchFocused = true
+                            }
+                        }
                     TextField(L10n.t("searchPlaceholder", locale: loc), text: $searchText)
                         .focused($isSearchFocused)
                         .submitLabel(.search)
@@ -179,10 +204,10 @@ struct SessionDrawerView: View {
                             Image(systemName: "xmark.circle.fill")
                                 .font(.system(size: 15))
                                 .foregroundStyle(Color.nuwaLabelTertiary)
-                                .frame(width: 24, height: 24)
+                                .frame(width: 30, height: 30)
                                 .contentShape(Circle())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.88))
                     }
                     if isSearchFocused {
                         Button {
@@ -191,24 +216,15 @@ struct SessionDrawerView: View {
                             Text(L10n.t("cancel", locale: loc))
                                 .font(NuwaFont.captionMedium(fontScale))
                                 .foregroundStyle(Color.nuwaBrandText)
-                                .padding(.horizontal, 2)
-                                .frame(minHeight: 32)
+                                .padding(.horizontal, 4)
+                                .frame(minHeight: 34)
                                 .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.92))
                     }
                 }
                 .padding(.horizontal, 14)
                 .frame(minHeight: max(44, 28 + 16 * fontScale))
-                .background {
-                    Color.clear
-                        .contentShape(Capsule())
-                        .onTapGesture {
-                            if !isSearchFocused && !suppressSearchFocus {
-                                isSearchFocused = true
-                            }
-                        }
-                }
                 .nuwaGlass(
                     in: Capsule(),
                     tint: colorScheme == .dark ? .white.opacity(0.08) : nil,
@@ -471,7 +487,11 @@ struct SessionDrawerView: View {
         }
         .nuwaOnChange(of: isOpen) { open in
             if open {
-                Task { await settings.refreshBalance() }
+                Task {
+                    try? await Task.sleep(nanoseconds: 320_000_000)
+                    guard !Task.isCancelled else { return }
+                    await settings.refreshBalance()
+                }
             } else {
                 dismissSearchFocus()
                 exitSelectMode()
@@ -520,23 +540,49 @@ struct SessionDrawerView: View {
         let isActive = !selectMode && session.id == activeSessionId
         let isSelected = selectedIds.contains(session.id)
 
-        HStack(spacing: 10) {
-            if selectMode {
-                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                    .font(.system(size: 20))
-                    .foregroundStyle(isSelected ? Color.nuwaBrand : Color.nuwaLabelTertiary)
-            } else if session.isPinned {
-                Image(systemName: "pin.fill")
-                    .font(.system(size: 12))
-                    .foregroundStyle(Color.nuwaBrandText)
+        HStack(spacing: 4) {
+            Button {
+                dismissSearchFocus()
+                if selectMode {
+                    triggerLightHaptic()
+                    toggleSelected(session.id)
+                } else {
+                    onSelectSession(session.id)
+                    onClose()
+                }
+            } label: {
+                HStack(spacing: 10) {
+                    if selectMode {
+                        Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                            .font(.system(size: 20))
+                            .foregroundStyle(isSelected ? Color.nuwaBrand : Color.nuwaLabelTertiary)
+                    } else if session.isPinned {
+                        Image(systemName: "pin.fill")
+                            .font(.system(size: 12))
+                            .foregroundStyle(Color.nuwaBrandText)
+                    }
+
+                    Text(session.title.isEmpty ? L10n.t("untitledChat", locale: loc) : session.title)
+                        .font(isActive ? NuwaFont.rowTitleMedium(fontScale) : NuwaFont.rowTitle(fontScale))
+                        .foregroundStyle(isActive ? Color.nuwaBrandText : Color.nuwaLabelPrimary)
+                        .lineLimit(1)
+
+                    Spacer(minLength: 4)
+                }
+                .padding(.leading, 14)
+                .padding(.trailing, isActive && !selectMode ? 4 : 14)
+                .padding(.vertical, 6)
+                .frame(maxWidth: .infinity, minHeight: max(46, 30 + 16 * fontScale), alignment: .leading)
+                .contentShape(Rectangle())
             }
-
-            Text(session.title.isEmpty ? L10n.t("untitledChat", locale: loc) : session.title)
-                .font(isActive ? NuwaFont.rowTitleMedium(fontScale) : NuwaFont.rowTitle(fontScale))
-                .foregroundStyle(isActive ? Color.nuwaBrandText : Color.nuwaLabelPrimary)
-                .lineLimit(1)
-
-            Spacer(minLength: 4)
+            .buttonStyle(
+                NuwaTactileButtonStyle(
+                    pressedScale: 0.985,
+                    pressedOpacity: 0.78,
+                    showHighlightFill: !isActive,
+                    highlightCornerRadius: 16
+                )
+            )
 
             if isActive && !selectMode {
                 Menu {
@@ -545,29 +591,16 @@ struct SessionDrawerView: View {
                     Image(systemName: "ellipsis")
                         .font(.system(size: 15, weight: .medium))
                         .foregroundStyle(Color.nuwaBrandText.opacity(0.85))
-                        .frame(width: 30, height: 30)
+                        .frame(width: 34, height: 34)
                         .contentShape(Rectangle())
                 }
+                .padding(.trailing, 6)
             }
         }
-        .padding(.leading, 14)
-        .padding(.trailing, isActive && !selectMode ? 8 : 14)
-        .padding(.vertical, 6)
-        .frame(maxWidth: .infinity, minHeight: max(46, 30 + 16 * fontScale), alignment: .leading)
         .background(
             isActive ? Color.nuwaSidebarActive : (selectMode && isSelected ? Color.nuwaSidebarActive.opacity(0.65) : Color.clear),
             in: RoundedRectangle(cornerRadius: 16, style: .continuous)
         )
-        .contentShape(Rectangle())
-        .onTapGesture {
-            dismissSearchFocus()
-            if selectMode {
-                toggleSelected(session.id)
-            } else {
-                onSelectSession(session.id)
-                onClose()
-            }
-        }
         .contextMenu {
             if !selectMode {
                 sessionMenuItems(for: session)
