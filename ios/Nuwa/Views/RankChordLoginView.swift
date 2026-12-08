@@ -61,9 +61,9 @@ struct RankChordAuthFormView: View {
 
     private let termsURL = URL(string: "\(SettingsStore.rankChordAccountOrigin)/terms")!
     private let privacyURL = URL(string: "\(SettingsStore.rankChordAccountOrigin)/privacy")!
-    private let ticker = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
     private var loc: AppLocale { settings.locale }
+    private var hasActiveCooldown: Bool { cooldown > 0 || mfaCooldown > 0 }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -79,9 +79,14 @@ struct RankChordAuthFormView: View {
                 legalFooter
             }
         }
-        .onReceive(ticker) { _ in
-            if cooldown > 0 { cooldown -= 1 }
-            if mfaCooldown > 0 { mfaCooldown -= 1 }
+        .task(id: hasActiveCooldown) {
+            guard hasActiveCooldown else { return }
+            while !Task.isCancelled && (cooldown > 0 || mfaCooldown > 0) {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard !Task.isCancelled else { return }
+                if cooldown > 0 { cooldown -= 1 }
+                if mfaCooldown > 0 { mfaCooldown -= 1 }
+            }
         }
     }
 

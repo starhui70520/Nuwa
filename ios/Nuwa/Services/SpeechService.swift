@@ -3,14 +3,65 @@ import Foundation
 import Speech
 
 @MainActor
+final class SpeechMeterStore: ObservableObject {
+    @Published var recordingSeconds: Int = 0
+    @Published var audioLevel: Float = 0.0
+}
+
+private final class CloudAudioCaptureState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var samples: [Int16] = []
+    private var lastMeterUptime: TimeInterval = 0
+
+    func append(_ chunk: [Int16], now: TimeInterval) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        samples.append(contentsOf: chunk)
+        if now - lastMeterUptime >= 0.065 {
+            lastMeterUptime = now
+            return true
+        }
+        return false
+    }
+
+    func shouldPublishMeter(now: TimeInterval) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if now - lastMeterUptime >= 0.065 {
+            lastMeterUptime = now
+            return true
+        }
+        return false
+    }
+
+    func drainSamples() -> [Int16] {
+        lock.lock()
+        defer { lock.unlock() }
+        let out = samples
+        samples.removeAll(keepingCapacity: false)
+        lastMeterUptime = 0
+        return out
+    }
+
+    func reset() {
+        lock.lock()
+        samples.removeAll(keepingCapacity: false)
+        lastMeterUptime = 0
+        lock.unlock()
+    }
+}
+
+@MainActor
 final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     @Published var isRecording = false
     @Published var isTranscribing = false
-    @Published var recordingSeconds: Int = 0
-    @Published var audioLevel: Float = 0.0
     @Published var isSpeaking = false
     @Published var speakingMessageId: UUID?
     @Published var errorMessage: String?
+
+    /// Dedicated isolated audio meter store so 15Hz mic level & 1Hz timer updates
+    /// NEVER re-render ChatHeaderView, ChatComposerView controls, or visible timeline cells!
+    let meter = SpeechMeterStore()
 
     private let synthesizer = AVSpeechSynthesizer()
     private var audioEngine = AVAudioEngine()
@@ -22,8 +73,8 @@ final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelega
     private var pcmEngine: AVAudioEngine?
     private var pcmPlayerNode: AVAudioPlayerNode?
 
-    // For cloud ASR fallback (records 16kHz mono PCM WAV)
-    private var recordedSamples: [Int16] = []
+    // For cloud ASR fallback (records mono PCM WAV off main thread)
+    private let cloudCapture = CloudAudioCaptureState()
     private var usingCloudAsr = false
     private var onCloudTranscript: (@MainActor (String) -> Void)?
     private var cloudSecret: String = ""
@@ -84,26 +135,27 @@ final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelega
         synthesizer.speak(utterance)
     }
 
+    private static let ttsCleanupRules: [(NSRegularExpression, String)] = [
+        ("```[\\s\\S]*?```", " "),
+        ("\\[citation:\\d+\\]", ""),
+        ("!\\[([^\\]]*)\\]\\([^)]*\\)", "$1"),
+        ("\\[([^\\]]+)\\]\\([^)]*\\)", "$1"),
+        ("`([^`]*)`", "$1"),
+        ("(?m)^\\s{0,3}#{1,6}\\s+", ""),
+        ("(?m)^\\s{0,3}>\\s?", ""),
+        ("(?m)^\\s*[-*+]\\s+", ""),
+        ("(?m)^\\s*\\d+\\.\\s+", ""),
+        ("[*_~]+", ""),
+        ("\\s+", " "),
+    ].compactMap { pattern, replacement in
+        (try? NSRegularExpression(pattern: pattern)).map { ($0, replacement) }
+    }
+
     static func stripMarkdownForTts(_ raw: String) -> String {
         var s = raw
-        let rules: [(String, String)] = [
-            ("```[\\s\\S]*?```", " "),
-            ("\\[citation:\\d+\\]", ""),
-            ("!\\[([^\\]]*)\\]\\([^)]*\\)", "$1"),
-            ("\\[([^\\]]+)\\]\\([^)]*\\)", "$1"),
-            ("`([^`]*)`", "$1"),
-            ("(?m)^\\s{0,3}#{1,6}\\s+", ""),
-            ("(?m)^\\s{0,3}>\\s?", ""),
-            ("(?m)^\\s*[-*+]\\s+", ""),
-            ("(?m)^\\s*\\d+\\.\\s+", ""),
-            ("[*_~]+", ""),
-            ("\\s+", " "),
-        ]
-        for (pattern, replacement) in rules {
-            if let regex = try? NSRegularExpression(pattern: pattern) {
-                let range = NSRange(s.startIndex..., in: s)
-                s = regex.stringByReplacingMatches(in: s, range: range, withTemplate: replacement)
-            }
+        for (regex, replacement) in ttsCleanupRules {
+            let range = NSRange(s.startIndex..., in: s)
+            s = regex.stringByReplacingMatches(in: s, range: range, withTemplate: replacement)
         }
         return s.trimmingCharacters(in: .whitespacesAndNewlines)
     }
@@ -273,7 +325,7 @@ final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelega
             try session.setActive(true, options: .notifyOthersOnDeactivation)
 
             usingCloudAsr = canCloud
-            recordedSamples.removeAll()
+            cloudCapture.reset()
             onCloudTranscript = onTranscript
             cloudSecret = settings.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
             cloudBaseUrl = settings.isUsingRankAIFree ? settings.apiBaseUrl : settings.effectiveBaseUrl
@@ -281,15 +333,17 @@ final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelega
             let inputNode = audioEngine.inputNode
             let recordingFormat = inputNode.outputFormat(forBus: 0)
             inputNode.removeTap(onBus: 0)
+            let capture = cloudCapture
 
             if canCloud {
                 inputNode.installTap(onBus: 0, bufferSize: 1024, format: recordingFormat) { [weak self] buffer, _ in
-                    guard let self else { return }
-                    let level = Self.computeRMS(buffer)
                     let samples = Self.extractInt16Samples(buffer)
-                    Task { @MainActor in
-                        self.audioLevel = level
-                        self.recordedSamples.append(contentsOf: samples)
+                    let now = ProcessInfo.processInfo.systemUptime
+                    guard capture.append(samples, now: now) else { return }
+                    let level = Self.computeRMS(buffer)
+                    Task { @MainActor [weak self] in
+                        guard let self, abs(self.meter.audioLevel - level) >= 0.02 else { return }
+                        self.meter.audioLevel = level
                     }
                 }
             } else {
@@ -299,9 +353,12 @@ final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelega
 
                 inputNode.installTap(onBus: 0, bufferSize: 1024, format: recordingFormat) { [weak self] buffer, _ in
                     request.append(buffer)
+                    let now = ProcessInfo.processInfo.systemUptime
+                    guard capture.shouldPublishMeter(now: now) else { return }
                     let level = Self.computeRMS(buffer)
-                    Task { @MainActor in
-                        self?.audioLevel = level
+                    Task { @MainActor [weak self] in
+                        guard let self, abs(self.meter.audioLevel - level) >= 0.02 else { return }
+                        self.meter.audioLevel = level
                     }
                 }
 
@@ -325,13 +382,13 @@ final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelega
             audioEngine.prepare()
             try audioEngine.start()
             isRecording = true
-            recordingSeconds = 0
+            meter.recordingSeconds = 0
             recordTimer?.invalidate()
             recordTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
                 Task { @MainActor in
                     guard let self else { return }
-                    self.recordingSeconds += 1
-                    if self.recordingSeconds >= 120 {
+                    self.meter.recordingSeconds += 1
+                    if self.meter.recordingSeconds >= 120 {
                         self.finishRecording()
                     }
                 }
@@ -344,7 +401,7 @@ final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelega
 
     func finishRecording() {
         let wasCloud = usingCloudAsr
-        let samples = recordedSamples
+        let samples = cloudCapture.drainSamples()
         let sampleRate = Int(audioEngine.inputNode.outputFormat(forBus: 0).sampleRate)
         let callback = onCloudTranscript
         cleanupAudioEngine()
@@ -367,7 +424,7 @@ final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelega
     func cancelRecording() {
         recognitionTask?.cancel()
         cleanupAudioEngine()
-        recordedSamples.removeAll()
+        cloudCapture.reset()
         isTranscribing = false
     }
 
@@ -382,7 +439,7 @@ final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelega
         recognitionRequest = nil
         recognitionTask = nil
         isRecording = false
-        audioLevel = 0
+        meter.audioLevel = 0
     }
 
     private func uploadCloudASR(wavData: Data) async throws -> String {

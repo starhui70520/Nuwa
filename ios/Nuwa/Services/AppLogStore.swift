@@ -51,6 +51,15 @@ final class AppLogStore: ObservableObject {
     private let storageKey = "nuwa:error-logs-v1"
     private let maxLogs = 150
     private let reportAPIURL = URL(string: "https://dl.rankchord.com/api/reports")!
+    private static let isoFormatter = ISO8601DateFormatter()
+    private static let sanitizeRules: [(NSRegularExpression, String)] = [
+        ("sk-[a-zA-Z0-9_-]{8,}", "sk-***"),
+        ("chd_[a-zA-Z0-9_-]{8,}", "chd_***"),
+        ("(?i)Bearer\\s+[a-zA-Z0-9._-]{8,}", "Bearer ***"),
+        ("(?i)(x-api-key|x-dsh-auth-token|apiKey|dshToken)\\s*[:=]\\s*[\"']?[^\\s\"',}]+", "$1: ***"),
+    ].compactMap { pattern, replacement in
+        (try? NSRegularExpression(pattern: pattern)).map { ($0, replacement) }
+    }
 
     @Published private(set) var logs: [AppLogEntry] = []
 
@@ -60,7 +69,7 @@ final class AppLogStore: ObservableObject {
 
     func record(_ level: AppLogLevel, source: String, message: String, detail: String? = nil) {
         let entry = AppLogEntry(
-            ts: ISO8601DateFormatter().string(from: Date()),
+            ts: Self.isoFormatter.string(from: Date()),
             level: level,
             source: Self.sanitize(source, maxLen: 80),
             message: Self.sanitize(message, maxLen: 800),
@@ -145,17 +154,9 @@ final class AppLogStore: ObservableObject {
 
     static func sanitize(_ input: String, maxLen: Int) -> String {
         var result = input
-        let patterns: [(String, String)] = [
-            ("sk-[a-zA-Z0-9_-]{8,}", "sk-***"),
-            ("chd_[a-zA-Z0-9_-]{8,}", "chd_***"),
-            ("(?i)Bearer\\s+[a-zA-Z0-9._-]{8,}", "Bearer ***"),
-            ("(?i)(x-api-key|x-dsh-auth-token|apiKey|dshToken)\\s*[:=]\\s*[\"']?[^\\s\"',}]+", "$1: ***"),
-        ]
-        for (pattern, replacement) in patterns {
-            if let regex = try? NSRegularExpression(pattern: pattern) {
-                let range = NSRange(result.startIndex..., in: result)
-                result = regex.stringByReplacingMatches(in: result, range: range, withTemplate: replacement)
-            }
+        for (regex, replacement) in sanitizeRules {
+            let range = NSRange(result.startIndex..., in: result)
+            result = regex.stringByReplacingMatches(in: result, range: range, withTemplate: replacement)
         }
         if result.count > maxLen {
             return String(result.prefix(maxLen)) + "…"

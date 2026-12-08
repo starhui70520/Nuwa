@@ -31,7 +31,6 @@ struct ChatView: View {
     @State private var sessionExportBusyMode: ExportDestination?
 
     @State private var editingMessageId: UUID?
-    @State private var editDraftText = ""
     @State private var searchPanelResults: [WebSearchResultItem]?
     @State private var previewImage: UIImage?
 
@@ -65,9 +64,10 @@ struct ChatView: View {
     }
 
     private var proximityShareKey: String {
+        let session = chatStore.activeSession
         let sid = chatStore.activeSessionId?.uuidString ?? ""
-        let count = chatStore.activeSession?.messages.count ?? 0
-        let title = chatStore.activeSession?.title ?? ""
+        let count = session?.messages.count ?? 0
+        let title = session?.title ?? ""
         return "\(sid)|\(count)|\(title)|\(chatStore.isGenerating)|\(chatStore.importingHistory)|\(drawerOpen)|\(showSettings)|\(showContextMemory)|\(exportingSessionTarget != nil)|\(settings.showMigrationPrompt)|\(previewImage != nil)|\(chatStore.pendingIncomingFile != nil)"
     }
 
@@ -182,7 +182,9 @@ struct ChatView: View {
                                     closeDrawer()
                                 } else {
                                     dismissKeyboardAndPanels()
-                                    drawerOpen = true
+                                    withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.88)) {
+                                        drawerOpen = true
+                                    }
                                 }
                             }
                         }
@@ -280,7 +282,10 @@ struct ChatView: View {
                 syncProximityShare()
             }
             .onDisappear {
-                proximityShareCoordinator.update(session: nil, eligible: false)
+                proximityShareCoordinator.purgeCachedConfiguration()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+                proximityShareCoordinator.purgeCachedConfiguration()
             }
             .nuwaOnChange(of: proximityShareKey) { _ in
                 syncProximityShare()
@@ -671,14 +676,7 @@ struct ChatView: View {
                 .background(Color.nuwaBrand)
             }
 
-            let contextStats: ContextStats? = {
-                guard let session = chatStore.activeSession, let timeline = chatStore.activeTimeline else { return nil }
-                return ContextCompaction.inspectContextStats(
-                    visibleMessages: timeline.messages,
-                    compactions: session.compactions,
-                    compactionsUpdatedAt: session.compactionsUpdatedAt
-                )
-            }()
+            let contextStats: ContextStats? = chatStore.activeTimeline?.contextStats
             let compactProgress = chatStore.activeSessionId.flatMap { chatStore.compactingProgress[$0] }
             let autoCompactEnabled = chatStore.activeSession?.autoCompact == true
 
@@ -884,17 +882,11 @@ struct ChatView: View {
         let versions = timeline.versions
         let last = messages.last
         let session = chatStore.activeSession
-        let activeCompactions = ContextCompaction.resolveActiveCompactions(
-            rounds: AIClient.contextRounds(messages),
-            compactions: session?.compactions
-        )
-        let compactionAfterMessage: [UUID: CompactionSpan] = Dictionary(
-            activeCompactions.map { ($0.span.endMessageId, $0.span) },
-            uniquingKeysWith: { first, _ in first }
-        )
+        let compactionAfterMessage = timeline.compactionAfterMessage
         let compactingProgress = session.flatMap { chatStore.compactingProgress[$0.id] }
         return ChatTimeline(
             isAtBottom: $isAtBottom,
+            timelineVersion: timeline.version,
             messages: messages,
             versions: versions,
             appearance: ChatTimelineAppearance(
@@ -902,7 +894,6 @@ struct ChatView: View {
                 locale: settings.locale,
                 isGenerating: chatStore.isGenerating,
                 editingMessageID: editingMessageId,
-                editDraft: editDraftText,
                 disclosureOverrides: disclosureOverrides,
                 compactionAfterMessage: compactionAfterMessage,
                 compactionExpandedIDs: compactionExpandedIDs,
@@ -981,59 +972,21 @@ struct ChatView: View {
                 }
 
                 if isEditing {
-                    VStack(alignment: .trailing, spacing: 10) {
-                        if #available(iOS 16.0, *) {
-                            TextField("修改提问内容", text: $editDraftText, axis: .vertical)
-                                .lineLimit(1...8)
-                                .font(.system(size: settings.chatFontSize))
-                                .foregroundStyle(Color.nuwaLabelPrimary)
-                                .padding(12)
-                                .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                        } else {
-                            NuwaLegacyMultilineTextField(
-                                placeholder: "修改提问内容",
-                                text: $editDraftText,
-                                uiFont: UIFont.systemFont(ofSize: settings.chatFontSize),
-                                minLines: 1,
-                                maxLines: 8
-                            )
-                            .padding(12)
-                            .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    InlineUserMessageEditor(
+                        initialText: message.content,
+                        hasFiles: !message.files.isEmpty,
+                        fontSize: settings.chatFontSize,
+                        locale: settings.locale,
+                        isGenerating: chatStore.isGenerating,
+                        onCancel: {
+                            editingMessageId = nil
+                        },
+                        onSubmit: { updatedText in
+                            speech.stopSpeaking()
+                            chatStore.editUserMessage(messageId: message.id, newContent: updatedText, settings: settings)
+                            editingMessageId = nil
                         }
-
-                        HStack(spacing: 8) {
-                            Button {
-                                editingMessageId = nil
-                            } label: {
-                                Text(L10n.t("cancel", locale: settings.locale))
-                                    .font(NuwaFont.captionMedium(fontScale))
-                                    .foregroundStyle(Color.nuwaLabelSecondary)
-                                    .padding(.horizontal, 14)
-                                    .padding(.vertical, 7)
-                                    .nuwaPillSurface()
-                            }
-                            .buttonStyle(NuwaTactileButtonStyle())
-
-                            let canSaveEdit = !chatStore.isGenerating && (!editDraftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !message.files.isEmpty)
-                            Button {
-                                speech.stopSpeaking()
-                                chatStore.editUserMessage(messageId: message.id, newContent: editDraftText, settings: settings)
-                                editingMessageId = nil
-                            } label: {
-                                Text("发送")
-                                    .font(NuwaFont.sized(13, weight: .semibold, scale: fontScale))
-                                    .foregroundStyle(.white)
-                                    .padding(.horizontal, 16)
-                                    .padding(.vertical, 7)
-                                    .background(canSaveEdit ? Color.nuwaBrand : Color.nuwaBrand.opacity(0.4), in: Capsule())
-                            }
-                            .buttonStyle(NuwaTactileButtonStyle())
-                            .disabled(!canSaveEdit)
-                        }
-                    }
-                    .padding(12)
-                    .background(Color.nuwaDrawerCardFill, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(Color.nuwaControlBorder, lineWidth: 0.75))
+                    )
                 } else {
                     if !message.content.isEmpty {
                         HStack {
@@ -1075,7 +1028,6 @@ struct ChatView: View {
 
                         if !chatStore.isGenerating {
                             Button {
-                                editDraftText = message.content
                                 editingMessageId = message.id
                             } label: {
                                 Image(systemName: "pencil")
@@ -1393,7 +1345,9 @@ struct ChatView: View {
         }
         sidebarSearchFocus.isFocused = false
         dismissKeyboard()
-        drawerOpen = false
+        withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.88)) {
+            drawerOpen = false
+        }
     }
 
     private func openSettingsFromDrawer(initialPage: SettingsSubpage = .root) {
@@ -1426,7 +1380,19 @@ struct ChatView: View {
             && !chatStore.importingHistory
             && !chatStore.activeSessionIsLoading
             && !chatStore.activeSessionLoadFailed
-        proximityShareCoordinator.update(session: chatStore.activeSession, eligible: eligible)
+        let descriptor: ShareableSessionDescriptor? = chatStore.activeSession.flatMap { session in
+            guard session.hasLoadedMessages, !session.messages.isEmpty else { return nil }
+            return ShareableSessionDescriptor(
+                id: session.id,
+                title: session.title,
+                messageCount: session.messages.count,
+                updatedAtTs: session.updatedAt.timeIntervalSince1970
+            )
+        }
+        let store = chatStore
+        proximityShareCoordinator.update(descriptor: descriptor, eligible: eligible) { id in
+            try await store.sessionForSharing(id)
+        }
     }
 
     private func sendMessage() {
@@ -1475,6 +1441,8 @@ private struct ChatDrawerLayout<Sidebar: View, Surface: View>: View {
     @State private var legacyRejectedDrag = false
     @State private var dragOffset: CGFloat?
     @State private var dismissedKeyboardForDrag = false
+    @State private var keepSidebarMounted = false
+    @State private var unmountSidebarTask: Task<Void, Never>?
 
     private var spring: Animation? {
         reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.88)
@@ -1502,14 +1470,35 @@ private struct ChatDrawerLayout<Sidebar: View, Surface: View>: View {
                     }
             }
         }
-        .nuwaOnChange(of: compactOpen) { _ in
+        .nuwaOnChange(of: compactOpen) { isOpen in
+            if isOpen {
+                unmountSidebarTask?.cancel()
+                unmountSidebarTask = nil
+                if !keepSidebarMounted { keepSidebarMounted = true }
+            } else if dragOffset == nil {
+                scheduleSidebarUnmount()
+            }
             guard !wide, hapticEnabled else { return }
             DrawerHaptics.impact.impactOccurred(intensity: 0.85)
         }
     }
 
+    private func scheduleSidebarUnmount() {
+        unmountSidebarTask?.cancel()
+        unmountSidebarTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 340_000_000)
+            guard !Task.isCancelled, !compactOpen, dragOffset == nil else { return }
+            var tx = Transaction(animation: nil)
+            tx.disablesAnimations = true
+            withTransaction(tx) {
+                keepSidebarMounted = false
+            }
+        }
+    }
+
     private var layers: some View {
         let open = wide ? wideOpen : compactOpen
+        let shouldRenderSidebar = wide ? open : (open || dragOffset != nil || keepSidebarMounted)
         let inset = wide && open ? drawerWidth : 0
         let surfaceWidth = max(0, size.width - inset)
         let offset = wide ? inset : dragOffset ?? (compactOpen ? drawerWidth : 0)
@@ -1520,13 +1509,21 @@ private struct ChatDrawerLayout<Sidebar: View, Surface: View>: View {
         let anim = wide || dragOffset != nil ? nil : spring
 
         return ZStack(alignment: .leading) {
-            if !wide || open {
+            if shouldRenderSidebar {
                 sidebar
                     .frame(width: drawerWidth, height: size.height)
                     .offset(x: wide ? 0 : (progress - 1) * 24)
                     .opacity(wide ? 1 : (0.35 + 0.65 * progress))
                     .allowsHitTesting(open)
                     .accessibilityHidden(!open)
+                    .transition(
+                        wide
+                            ? .identity
+                            : .asymmetric(
+                                insertion: .offset(x: -24).combined(with: .opacity),
+                                removal: .identity
+                            )
+                    )
                     .animation(anim, value: compactOpen)
             }
 
@@ -1576,6 +1573,9 @@ private struct ChatDrawerLayout<Sidebar: View, Surface: View>: View {
     private func updateDrag(_ translation: CGFloat) {
         if dragOffset == nil {
             dismissedKeyboardForDrag = false
+            unmountSidebarTask?.cancel()
+            unmountSidebarTask = nil
+            if !keepSidebarMounted { keepSidebarMounted = true }
             if hapticEnabled {
                 DrawerHaptics.impact.prepare()
             }
@@ -1606,12 +1606,18 @@ private struct ChatDrawerLayout<Sidebar: View, Surface: View>: View {
             compactOpen = open
             dragOffset = nil
         }
+        if !open {
+            scheduleSidebarUnmount()
+        }
     }
 
     private func cancelDrag() {
         dismissedKeyboardForDrag = false
         guard dragOffset != nil else { return }
         withAnimation(spring) { dragOffset = nil }
+        if !compactOpen {
+            scheduleSidebarUnmount()
+        }
     }
 
     private var legacyPan: some Gesture {
@@ -1874,8 +1880,7 @@ private struct ChatComposerContainer: View {
             isGenerating: isGenerating,
             isRecording: speech.isRecording,
             isTranscribing: speech.isTranscribing,
-            recordingSeconds: speech.recordingSeconds,
-            audioLevel: speech.audioLevel,
+            speechMeter: speech.meter,
             hapticFeedbackEnabled: UIDevice.current.userInterfaceIdiom == .phone && settings.hapticFeedbackEnabled,
             allowPressEffect: allowPressEffect,
             onSend: onSend,
@@ -1934,6 +1939,102 @@ private struct ChatComposerContainer: View {
                 settings: settings,
                 onToast: onToast
             )
+        }
+    }
+}
+
+// MARK: - Isolated Inline User Message Editor (Zero ChatView / UIHostingConfiguration Rebuilds While Typing!)
+
+private struct InlineUserMessageEditor: View {
+    let initialText: String
+    let hasFiles: Bool
+    let fontSize: Double
+    let locale: AppLocale
+    let isGenerating: Bool
+    let onCancel: () -> Void
+    let onSubmit: (String) -> Void
+
+    @State private var draftText: String
+    @FocusState private var isFocused: Bool
+    @State private var legacyFocused = false
+    @Environment(\.nuwaFontScale) private var fontScale
+
+    init(
+        initialText: String,
+        hasFiles: Bool,
+        fontSize: Double,
+        locale: AppLocale,
+        isGenerating: Bool,
+        onCancel: @escaping () -> Void,
+        onSubmit: @escaping (String) -> Void
+    ) {
+        self.initialText = initialText
+        self.hasFiles = hasFiles
+        self.fontSize = fontSize
+        self.locale = locale
+        self.isGenerating = isGenerating
+        self.onCancel = onCancel
+        self.onSubmit = onSubmit
+        _draftText = State(initialValue: initialText)
+    }
+
+    var body: some View {
+        let canSaveEdit = !isGenerating && (!draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || hasFiles)
+        VStack(alignment: .trailing, spacing: 10) {
+            if #available(iOS 16.0, *) {
+                TextField("修改提问内容", text: $draftText, axis: .vertical)
+                    .focused($isFocused)
+                    .lineLimit(1...8)
+                    .font(.system(size: fontSize))
+                    .foregroundStyle(Color.nuwaLabelPrimary)
+                    .padding(12)
+                    .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            } else {
+                NuwaLegacyMultilineTextField(
+                    placeholder: "修改提问内容",
+                    text: $draftText,
+                    uiFont: UIFont.systemFont(ofSize: CGFloat(fontSize)),
+                    minLines: 1,
+                    maxLines: 8,
+                    isFocused: $legacyFocused
+                )
+                .padding(12)
+                .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            }
+
+            HStack(spacing: 8) {
+                Button(action: onCancel) {
+                    Text(L10n.t("cancel", locale: locale))
+                        .font(NuwaFont.captionMedium(fontScale))
+                        .foregroundStyle(Color.nuwaLabelSecondary)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 7)
+                        .nuwaPillSurface()
+                }
+                .buttonStyle(NuwaTactileButtonStyle())
+
+                Button {
+                    onSubmit(draftText)
+                } label: {
+                    Text(locale == .enUS ? "Send" : "发送")
+                        .font(NuwaFont.sized(13, weight: .semibold, scale: fontScale))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 7)
+                        .background(canSaveEdit ? Color.nuwaBrand : Color.nuwaBrand.opacity(0.4), in: Capsule())
+                }
+                .buttonStyle(NuwaTactileButtonStyle())
+                .disabled(!canSaveEdit)
+            }
+        }
+        .padding(12)
+        .background(Color.nuwaDrawerCardFill, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(Color.nuwaControlBorder, lineWidth: 0.75))
+        .onAppear {
+            DispatchQueue.main.async {
+                isFocused = true
+                legacyFocused = true
+            }
         }
     }
 }

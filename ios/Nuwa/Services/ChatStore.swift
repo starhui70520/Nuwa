@@ -277,17 +277,11 @@ struct SessionImportOutcome: Equatable {
 
 @MainActor
 final class ChatStore: ObservableObject {
-    @Published private(set) var sessions: [ChatSession] = [] {
-        didSet {
-            if let activeSessionId,
-               oldValue.first(where: { $0.id == activeSessionId }) != activeSession {
-                activeTimelineCache = nil
-            }
-        }
-    }
+    @Published private(set) var sessions: [ChatSession] = []
     @Published private(set) var activeSessionId: UUID? {
         didSet {
             guard oldValue != activeSessionId else { return }
+            cachedActiveIndex = nil
             activeTimelineCache = nil
             loadActiveSessionIfNeeded()
         }
@@ -327,6 +321,10 @@ final class ChatStore: ObservableObject {
     private var committingImport = false
     private var saveDeferredByImport = false
     private var activeTimelineCache: ActiveTimeline?
+    private var cachedActiveIndex: Int?
+    private var sessionRevisions: [UUID: UInt64] = [:]
+    private var persistedRevisions: [UUID: UInt64] = [:]
+    private var nextRevision: UInt64 = 1
     private var sessionLoadTask: Task<Void, Never>?
     private var activeKeepAliveCount = 0
     private var backgroundTaskId: UIBackgroundTaskIdentifier = .invalid
@@ -420,9 +418,29 @@ final class ChatStore: ObservableObject {
         return true
     }
 
-    var activeSession: ChatSession? {
+    private var activeSessionIndex: Int? {
         guard let activeSessionId else { return nil }
-        return sessions.first { $0.id == activeSessionId }
+        if let idx = cachedActiveIndex,
+           sessions.indices.contains(idx),
+           sessions[idx].id == activeSessionId {
+            return idx
+        }
+        let found = sessions.firstIndex { $0.id == activeSessionId }
+        cachedActiveIndex = found
+        return found
+    }
+
+    var activeSession: ChatSession? {
+        guard let idx = activeSessionIndex else { return nil }
+        return sessions[idx]
+    }
+
+    private func currentVisibleMessages(for sessionIndex: Int) -> [ChatMessage] {
+        let session = sessions[sessionIndex]
+        if session.id == activeSessionId, let timeline = activeTimeline {
+            return timeline.messages
+        }
+        return session.visibleMessages()
     }
 
     var activeSessionIsLoading: Bool {
@@ -442,15 +460,78 @@ final class ChatStore: ObservableObject {
         }.value
     }
 
+    @discardableResult
+    private func bumpSessionRevision(_ id: UUID) -> UInt64 {
+        let rev = nextRevision
+        nextRevision &+= 1
+        sessionRevisions[id] = rev
+        if activeSessionId == id {
+            activeTimelineCache = nil
+        }
+        return rev
+    }
+
+    func handleMemoryWarning() {
+        evictCleanNonActiveSessions()
+        if activeSessionId == nil {
+            activeTimelineCache = nil
+        }
+    }
+
+    private func evictCleanNonActiveSessions() {
+        var next = sessions
+        var evicted = false
+        for index in next.indices where next[index].hasLoadedMessages && next[index].id != activeSessionId {
+            let id = next[index].id
+            let curRev = sessionRevisions[id] ?? 0
+            if curRev > 0 && persistedRevisions[id] == curRev {
+                next[index] = next[index].metadataOnly
+                evicted = true
+            }
+        }
+        if evicted { sessions = next }
+    }
+
     struct ActiveTimeline {
+        let sessionId: UUID
+        let version: UInt64
         let messages: [ChatMessage]
         let versions: [UUID: MessageVersionInfo]
+        let contextStats: ContextStats
+        let compactionAfterMessage: [UUID: CompactionSpan]
+    }
+
+    nonisolated static func buildTimeline(for session: ChatSession, version: UInt64) -> ActiveTimeline {
+        let messages = session.visibleMessages()
+        let versions = session.messageVersions()
+        let stats = ContextCompaction.inspectContextStats(
+            visibleMessages: messages,
+            compactions: session.compactions,
+            compactionsUpdatedAt: session.compactionsUpdatedAt
+        )
+        let compactionAfter = Dictionary(
+            stats.activeCompactions.map { ($0.span.endMessageId, $0.span) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        return ActiveTimeline(
+            sessionId: session.id,
+            version: version,
+            messages: messages,
+            versions: versions,
+            contextStats: stats,
+            compactionAfterMessage: compactionAfter
+        )
     }
 
     var activeTimeline: ActiveTimeline? {
-        if let activeTimelineCache { return activeTimelineCache }
         guard let session = activeSession, session.hasLoadedMessages else { return nil }
-        let timeline = ActiveTimeline(messages: session.visibleMessages(), versions: session.messageVersions())
+        let rev = sessionRevisions[session.id] ?? 0
+        if let cached = activeTimelineCache,
+           cached.sessionId == session.id,
+           cached.version == rev {
+            return cached
+        }
+        let timeline = Self.buildTimeline(for: session, version: rev)
         activeTimelineCache = timeline
         return timeline
     }
@@ -461,21 +542,30 @@ final class ChatStore: ObservableObject {
         let url = Self.storageURL
         let lookup = Task.detached(priority: .userInitiated) {
             var matches = Set<UUID>()
-            try? ChatHistoryPersistence.withSessionLoader(legacyURL: url) { read in
-                for record in snapshot {
-                    if Task.isCancelled { break }
-                    if record.title.localizedCaseInsensitiveContains(query) {
-                        matches.insert(record.id)
-                        continue
-                    }
-                    if let session = record.hasLoadedMessages ? record : try? read(record.id),
-                       session.messages.contains(where: {
-                           $0.content.localizedCaseInsensitiveContains(query)
-                               || $0.reasoning.localizedCaseInsensitiveContains(query)
-                       }) {
+            var diskCandidateIDs: [UUID] = []
+            for record in snapshot {
+                if Task.isCancelled { return matches }
+                if record.title.localizedCaseInsensitiveContains(query) {
+                    matches.insert(record.id)
+                } else if record.hasLoadedMessages {
+                    if record.messages.contains(where: {
+                        $0.content.localizedCaseInsensitiveContains(query)
+                            || $0.reasoning.localizedCaseInsensitiveContains(query)
+                    }) {
                         matches.insert(record.id)
                     }
+                } else {
+                    diskCandidateIDs.append(record.id)
                 }
+            }
+            if !Task.isCancelled && !diskCandidateIDs.isEmpty {
+                matches.formUnion(
+                    ChatHistoryPersistence.searchDiskSessions(
+                        query: query,
+                        candidateIDs: diskCandidateIDs,
+                        legacyURL: url
+                    )
+                )
             }
             return matches
         }
@@ -570,6 +660,7 @@ final class ChatStore: ObservableObject {
                 branchSuffix: L10n.t("sessionBranchSuffix", locale: locale)
             )
             stopGenerating()
+            bumpSessionRevision(branched.id)
             sessions.insert(branched, at: 0)
             activeSessionId = branched.id
             listStore.sync(from: sessions)
@@ -594,6 +685,8 @@ final class ChatStore: ObservableObject {
             activeSessionId = nil
         }
         sessions.removeAll { $0.id == id }
+        sessionRevisions.removeValue(forKey: id)
+        persistedRevisions.removeValue(forKey: id)
         draftStore.removeDraft(for: id)
         listStore.sync(from: sessions)
         scheduleSave()
@@ -608,6 +701,8 @@ final class ChatStore: ObservableObject {
         }
         sessions.removeAll { ids.contains($0.id) }
         for id in ids {
+            sessionRevisions.removeValue(forKey: id)
+            persistedRevisions.removeValue(forKey: id)
             draftStore.removeDraft(for: id)
         }
         listStore.sync(from: sessions)
@@ -619,6 +714,9 @@ final class ChatStore: ObservableObject {
         for id in Array(compactionTasks.keys) { stopCompaction(id) }
         stopGenerating()
         sessions.removeAll()
+        sessionRevisions.removeAll()
+        persistedRevisions.removeAll()
+        activeTimelineCache = nil
         draftStore.clearAll()
         activeSessionId = nil
         listStore.sync(from: sessions)
@@ -648,6 +746,7 @@ final class ChatStore: ObservableObject {
             }
             if !streamingIndices.isEmpty {
                 session.updatedAt = Date()
+                bumpSessionRevision(session.id)
                 sessions[sIdx] = session
                 listStore.sync(from: sessions)
                 scheduleSave(immediate: true)
@@ -675,7 +774,7 @@ final class ChatStore: ObservableObject {
               let sIdx = sessions.firstIndex(where: { $0.id == sessionId })
         else { return }
 
-        let visible = sessions[sIdx].visibleMessages()
+        let visible = currentVisibleMessages(for: sIdx)
         let userMsg = ChatMessage(role: .user, content: trimmed, files: files)
         let assistantMsg = ChatMessage(
             role: .assistant,
@@ -688,6 +787,7 @@ final class ChatStore: ObservableObject {
 
         sessions[sIdx].appendBranch(parentId: visible.last?.id, newMessages: [userMsg, assistantMsg])
         sessions[sIdx].updatedAt = Date()
+        bumpSessionRevision(sessionId)
         listStore.sync(from: sessions)
         scheduleSave()
         ShareSuggestionDonor.donateUsage(mode: .chat)
@@ -710,7 +810,7 @@ final class ChatStore: ObservableObject {
               let sIdx = sessions.firstIndex(where: { $0.id == sessionId })
         else { return }
 
-        let path = sessions[sIdx].visibleMessages()
+        let path = currentVisibleMessages(for: sIdx)
         guard let idx = path.firstIndex(where: { $0.id == messageId && $0.role == .user }) else { return }
         let original = path[idx]
         guard !trimmed.isEmpty || !original.files.isEmpty else { return }
@@ -726,8 +826,10 @@ final class ChatStore: ObservableObject {
             latestReminder: LocationCatalog.createLatestReminder(locale: settings.locale, location: settings.location)
         )
 
-        sessions[sIdx].appendBranch(parentId: original.parentId, newMessages: [editedUser, assistantMsg])
+        let targetParentId: UUID? = idx == 0 ? nil : path[idx - 1].id
+        sessions[sIdx].appendBranch(parentId: targetParentId, newMessages: [editedUser, assistantMsg])
         sessions[sIdx].updatedAt = Date()
+        bumpSessionRevision(sessionId)
         listStore.sync(from: sessions)
         scheduleSave()
 
@@ -748,7 +850,7 @@ final class ChatStore: ObservableObject {
               let sIdx = sessions.firstIndex(where: { $0.id == sessionId })
         else { return }
 
-        let path = sessions[sIdx].visibleMessages()
+        let path = currentVisibleMessages(for: sIdx)
         let targetIdx: Int
         if let messageId {
             guard let found = path.firstIndex(where: { $0.id == messageId }) else { return }
@@ -774,6 +876,7 @@ final class ChatStore: ObservableObject {
 
         sessions[sIdx].appendBranch(parentId: question.id, newMessages: [assistantMsg])
         sessions[sIdx].updatedAt = Date()
+        bumpSessionRevision(sessionId)
         listStore.sync(from: sessions)
         scheduleSave()
 
@@ -794,7 +897,7 @@ final class ChatStore: ObservableObject {
               let sIdx = sessions.firstIndex(where: { $0.id == sessionId })
         else { return }
 
-        let path = sessions[sIdx].visibleMessages()
+        let path = currentVisibleMessages(for: sIdx)
         guard let idx = path.firstIndex(where: { $0.id == messageId }),
               idx == path.count - 1,
               idx >= 1,
@@ -810,6 +913,7 @@ final class ChatStore: ObservableObject {
             sessions[sIdx].messages[mIdx].status = .streaming
             sessions[sIdx].messages[mIdx].stopReason = nil
             sessions[sIdx].messages[mIdx].errorMessage = nil
+            bumpSessionRevision(sessionId)
         }
         scheduleSave()
 
@@ -830,6 +934,7 @@ final class ChatStore: ObservableObject {
               let sIdx = sessions.firstIndex(where: { $0.id == sessionId })
         else { return }
         sessions[sIdx].selectVersion(messageId: messageId)
+        bumpSessionRevision(sessionId)
         scheduleSave()
     }
 
@@ -848,7 +953,25 @@ final class ChatStore: ObservableObject {
                 }
             }
         }
+        bumpSessionRevision(sessionId)
         scheduleSave()
+    }
+
+    private nonisolated static func loadAndNormalizeUploadData(
+        for file: FileAttachment
+    ) async -> (data: Data, fileName: String, mimeType: String)? {
+        await Task.detached(priority: .userInitiated) {
+            autoreleasepool {
+                guard let url = AttachmentStore.localURL(for: file),
+                      let rawData = try? Data(contentsOf: url, options: .mappedIfSafe),
+                      !rawData.isEmpty
+                else { return nil }
+                if file.isImage {
+                    return AttachmentStore.normalizeImageForUpload(data: rawData, fileName: file.name)
+                }
+                return (data: rawData, fileName: file.name, mimeType: file.mimeType)
+            }
+        }.value
     }
 
     private func prepareFilesForRequest(
@@ -896,12 +1019,7 @@ final class ChatStore: ObservableObject {
                 continue
             }
             try Task.checkCancellation()
-            guard let url = AttachmentStore.localURL(for: file),
-                  let rawData = try? Data(contentsOf: url)
-            else { continue }
-            let normalized = file.isImage
-                ? AttachmentStore.normalizeImageForUpload(data: rawData, fileName: file.name)
-                : (data: rawData, fileName: file.name, mimeType: file.mimeType)
+            guard let normalized = await Self.loadAndNormalizeUploadData(for: file) else { continue }
             let purpose = AttachmentStore.uploadPurpose(fileName: normalized.fileName, isImage: file.isImage)
             do {
                 let serverId = try await AIClient.uploadFile(
@@ -955,12 +1073,7 @@ final class ChatStore: ObservableObject {
                           uploadedMap[file.id] == nil
                     else { continue }
                     try Task.checkCancellation()
-                    guard let url = AttachmentStore.localURL(for: file),
-                          let rawData = try? Data(contentsOf: url)
-                    else { continue }
-                    let normalized = file.isImage
-                        ? AttachmentStore.normalizeImageForUpload(data: rawData, fileName: file.name)
-                        : (data: rawData, fileName: file.name, mimeType: file.mimeType)
+                    guard let normalized = await Self.loadAndNormalizeUploadData(for: file) else { continue }
                     let purpose = AttachmentStore.uploadPurpose(fileName: normalized.fileName, isImage: file.isImage)
                     do {
                         let serverId = try await AIClient.uploadFile(
@@ -1009,7 +1122,10 @@ final class ChatStore: ObservableObject {
                 }
             }
         }
-        if clearedAny { scheduleSave() }
+        if clearedAny {
+            bumpSessionRevision(sessionId)
+            scheduleSave()
+        }
         return clearedAny
     }
 
@@ -1128,11 +1244,17 @@ final class ChatStore: ObservableObject {
                             }
                             let latestSession = sessions.first(where: { $0.id == sessionId })
                             let latestCompactions = latestSession?.compactions
-                            if let recalled = ContextCompaction.recallRelevantHistory(
-                                queryText: prepared.question.content,
-                                history: prepared.history,
-                                compactions: latestCompactions
-                            ) {
+                            let queryText = prepared.question.content
+                            let historySnapshot = prepared.history
+                            let recalled = await Task.detached(priority: .userInitiated) {
+                                ContextCompaction.recallRelevantHistory(
+                                    queryText: queryText,
+                                    history: historySnapshot,
+                                    compactions: latestCompactions
+                                )
+                            }.value
+                            guard generationID == generation else { return }
+                            if let recalled {
                                 cachedRecalled = recalled
                                 if let sIdx = sessions.firstIndex(where: { $0.id == sessionId }),
                                    let mIdx = sessions[sIdx].messages.firstIndex(where: { $0.id == assistantId }) {
@@ -1141,6 +1263,7 @@ final class ChatStore: ObservableObject {
                                         spanTitles: recalled.spanTitles,
                                         blockText: recalled.blockText
                                     )
+                                    bumpSessionRevision(sessionId)
                                     scheduleSave()
                                 }
                             }
@@ -1159,11 +1282,16 @@ final class ChatStore: ObservableObject {
                     if !omitExtendedFor1M && !searchEnabled {
                         let hasUrlInQuestion = prepared.question.content.range(of: "https?://", options: [.regularExpression, .caseInsensitive]) != nil
                         if !hasUrlInQuestion {
-                            let estimatedTokens = ContextCompaction.inspectContextStats(
-                                visibleMessages: prepared.history,
-                                compactions: sessionCompactions,
-                                compactionsUpdatedAt: latestSessionForStats?.compactionsUpdatedAt
-                            ).effectiveTokens
+                            let historySnapshot = prepared.history
+                            let compactionsUpdatedAt = latestSessionForStats?.compactionsUpdatedAt
+                            let estimatedTokens = await Task.detached(priority: .userInitiated) {
+                                ContextCompaction.inspectContextStats(
+                                    visibleMessages: historySnapshot,
+                                    compactions: sessionCompactions,
+                                    compactionsUpdatedAt: compactionsUpdatedAt
+                                ).effectiveTokens
+                            }.value
+                            guard generationID == generation else { return }
                             if estimatedTokens >= 28_000 {
                                 omitExtendedFor1M = true
                                 sessionsRequiring1M.insert(sessionId)
@@ -1202,6 +1330,7 @@ final class ChatStore: ObservableObject {
                     var draft = sessions[initSIdx].messages[initMIdx]
                     var pendingTitle: String?
                     var blockIndexMap: [Int: Int] = [:]
+                    var lastThinkingElapsedUptime: TimeInterval = 0
                     var pendingFlush: Task<Void, Never>?
                     defer { pendingFlush?.cancel() }
 
@@ -1236,8 +1365,11 @@ final class ChatStore: ObservableObject {
                                 }
                                 if let localIdx = blockIndexMap[streamIdx],
                                    localIdx < draft.blocks.count,
-                                   case .text(let id, let existing, let cites, let isTemplate) = draft.blocks[localIdx] {
-                                    draft.blocks[localIdx] = .text(id: id, text: existing + delta, citations: cites, isTemplate: isTemplate)
+                                   case .text(let id, var existing, let cites, let isTemplate) = draft.blocks[localIdx] {
+                                    // Clear enum slot first so `existing` has refcount == 1 (true O(1) in-place append)
+                                    draft.blocks[localIdx] = .text(id: id, text: "", citations: [], isTemplate: isTemplate)
+                                    existing += delta
+                                    draft.blocks[localIdx] = .text(id: id, text: existing, citations: cites, isTemplate: isTemplate)
                                 }
                                 draft.content += delta
 
@@ -1245,10 +1377,16 @@ final class ChatStore: ObservableObject {
                                 receivedContent = true
                                 if let localIdx = blockIndexMap[streamIdx],
                                    localIdx < draft.blocks.count,
-                                   case .thinking(let id, let existing, let sig, let start, let end, _) = draft.blocks[localIdx] {
-                                    let elapsed = start.map { Date().timeIntervalSince($0) }
-                                    draft.blocks[localIdx] = .thinking(id: id, text: existing + delta, signature: sig, startedAt: start, endedAt: end, elapsedSeconds: elapsed)
-                                    draft.thinkingSeconds = elapsed
+                                   case .thinking(let id, var existing, let sig, let start, let end, var elapsed) = draft.blocks[localIdx] {
+                                    draft.blocks[localIdx] = .thinking(id: id, text: "", signature: nil, startedAt: start, endedAt: end, elapsedSeconds: elapsed)
+                                    existing += delta
+                                    let nowUptime = ProcessInfo.processInfo.systemUptime
+                                    if nowUptime - lastThinkingElapsedUptime >= 0.25 {
+                                        lastThinkingElapsedUptime = nowUptime
+                                        elapsed = start.map { Date().timeIntervalSince($0) }
+                                        draft.thinkingSeconds = elapsed
+                                    }
+                                    draft.blocks[localIdx] = .thinking(id: id, text: existing, signature: sig, startedAt: start, endedAt: end, elapsedSeconds: elapsed)
                                 }
                                 draft.reasoning += delta
 
@@ -1256,13 +1394,17 @@ final class ChatStore: ObservableObject {
                                 if let localIdx = blockIndexMap[streamIdx],
                                    localIdx < draft.blocks.count,
                                    case .thinking(let id, let existing, let sig, let start, let end, let elapsed) = draft.blocks[localIdx] {
-                                    draft.blocks[localIdx] = .thinking(id: id, text: existing, signature: (sig ?? "") + sigDelta, startedAt: start, endedAt: end, elapsedSeconds: elapsed)
+                                    var updatedSig = sig ?? ""
+                                    draft.blocks[localIdx] = .thinking(id: id, text: "", signature: nil, startedAt: start, endedAt: end, elapsedSeconds: elapsed)
+                                    updatedSig += sigDelta
+                                    draft.blocks[localIdx] = .thinking(id: id, text: existing, signature: updatedSig, startedAt: start, endedAt: end, elapsedSeconds: elapsed)
                                 }
 
                             case .citationDelta(let streamIdx, let citation):
                                 if let localIdx = blockIndexMap[streamIdx],
                                    localIdx < draft.blocks.count,
                                    case .text(let id, let existing, var cites, let isTemplate) = draft.blocks[localIdx] {
+                                    draft.blocks[localIdx] = .text(id: id, text: "", citations: [], isTemplate: isTemplate)
                                     cites.append(citation)
                                     draft.blocks[localIdx] = .text(id: id, text: existing, citations: cites, isTemplate: isTemplate)
                                 }
@@ -1298,8 +1440,17 @@ final class ChatStore: ObservableObject {
                             if liveReply.message == nil {
                                 publishDraft()
                             } else if pendingFlush == nil {
+                                let charCount = draft.content.count + draft.reasoning.count
+                                let flushNs: UInt64
+                                if charCount > 6_000 {
+                                    flushNs = ChatMemoryBudget.isConstrainedDevice ? 200_000_000 : 140_000_000
+                                } else if charCount > 2_500 {
+                                    flushNs = ChatMemoryBudget.isConstrainedDevice ? 130_000_000 : 95_000_000
+                                } else {
+                                    flushNs = ChatMemoryBudget.isConstrainedDevice ? 85_000_000 : 60_000_000
+                                }
                                 pendingFlush = Task { @MainActor in
-                                    try? await Task.sleep(nanoseconds: 60_000_000)
+                                    try? await Task.sleep(nanoseconds: flushNs)
                                     guard !Task.isCancelled else { return }
                                     pendingFlush = nil
                                     publishDraft()
@@ -1443,6 +1594,7 @@ final class ChatStore: ObservableObject {
             session.title = title
         }
         sessions[sIdx] = session
+        bumpSessionRevision(sessionId)
     }
 
     private func setStreamError(sessionId: UUID, assistantId: UUID, message: String) {
@@ -1450,6 +1602,7 @@ final class ChatStore: ObservableObject {
            let mIdx = sessions[sIdx].messages.firstIndex(where: { $0.id == assistantId }) {
             sessions[sIdx].messages[mIdx].status = .error
             sessions[sIdx].messages[mIdx].errorMessage = message
+            bumpSessionRevision(sessionId)
         }
     }
 
@@ -1703,6 +1856,7 @@ final class ChatStore: ObservableObject {
                                 purgeDisabled: doPurge
                             )
                             self.sessions[sIdx].compactionsUpdatedAt = Date()
+                            self.bumpSessionRevision(sessionId)
                             self.scheduleSave(immediate: true)
                             succeeded += 1
                         }
@@ -1814,6 +1968,7 @@ final class ChatStore: ObservableObject {
         list[spanIdx].updatedAt = now
         sessions[sIdx].compactions = list
         sessions[sIdx].compactionsUpdatedAt = now
+        bumpSessionRevision(sessionId)
         scheduleSave(immediate: true)
     }
 
@@ -1823,6 +1978,7 @@ final class ChatStore: ObservableObject {
         guard res.changed else { return }
         sessions[sIdx].compactions = res.spans
         sessions[sIdx].compactionsUpdatedAt = Date()
+        bumpSessionRevision(sessionId)
         scheduleSave(immediate: true)
     }
 
@@ -1835,6 +1991,7 @@ final class ChatStore: ObservableObject {
         sessions[sIdx].compactions = res.spans
         sessions[sIdx].autoCompact = false
         sessions[sIdx].compactionsUpdatedAt = Date()
+        bumpSessionRevision(sessionId)
         scheduleSave(immediate: true)
         return res.disabledCount
     }
@@ -1847,6 +2004,7 @@ final class ChatStore: ObservableObject {
         stopCompaction(sessionId)
         sessions[sIdx].compactions = res.spans
         sessions[sIdx].compactionsUpdatedAt = Date()
+        bumpSessionRevision(sessionId)
         scheduleSave(immediate: true)
         return res.enabledCount
     }
@@ -1854,12 +2012,12 @@ final class ChatStore: ObservableObject {
     @discardableResult
     func startHandoffSession(_ sessionId: UUID) -> Bool {
         guard !committingImport, !importingHistory,
-              let session = sessions.first(where: { $0.id == sessionId }),
-              session.hasLoadedMessages
+              let sIdx = sessions.firstIndex(where: { $0.id == sessionId }),
+              sessions[sIdx].hasLoadedMessages
         else { return false }
         let handoffText = ContextCompaction.buildSessionHandoffText(
-            visibleMessages: session.visibleMessages(),
-            compactions: session.compactions
+            visibleMessages: currentVisibleMessages(for: sIdx),
+            compactions: sessions[sIdx].compactions
         )
         guard !handoffText.isEmpty else { return false }
         stopGenerating()
@@ -1877,6 +2035,7 @@ final class ChatStore: ObservableObject {
         else { return }
         if (sessions[sIdx].autoCompact == true) == enabled { return }
         sessions[sIdx].autoCompact = enabled
+        bumpSessionRevision(sessionId)
         scheduleSave(immediate: true)
     }
 
@@ -1885,6 +2044,7 @@ final class ChatStore: ObservableObject {
         for id in Array(compactionTasks.keys) { stopCompaction(id) }
         for idx in sessions.indices where sessions[idx].autoCompact == true {
             sessions[idx].autoCompact = false
+            bumpSessionRevision(sessions[idx].id)
         }
         let legacyURL = Self.storageURL
         Self.persistenceQueue.async {
@@ -1906,6 +2066,7 @@ final class ChatStore: ObservableObject {
                     sessions[idx].compactions = res.spans
                     sessions[idx].compactionsUpdatedAt = now
                 }
+                bumpSessionRevision(sessions[idx].id)
                 memChanged += 1
             }
         }
@@ -1971,16 +2132,24 @@ final class ChatStore: ObservableObject {
         let session = try await sessionForSharing(id)
         let fileName = DeepSeekZipExporter.singleSessionFileName(title: session.title)
         return try await Task.detached(priority: .userInitiated) {
-            let zipData = try DeepSeekZipExporter.exportSessionsToZip([session])
-            return try DeepSeekZipExporter.writeTemporaryZip(data: zipData, fileName: fileName)
+            try DeepSeekZipExporter.writeTemporaryZipFile(fileName: fileName, sessions: [session])
         }.value
     }
 
     func exportAllSessionsZipURL() async throws -> URL {
-        let data = try await exportDeepSeekZipDataAsync()
+        guard historyLoaded else { throw HistoryUnavailable() }
+        let snapshot = sessions
+        let url = Self.storageURL
         let fileName = DeepSeekZipExporter.defaultFileName()
         return try await Task.detached(priority: .userInitiated) {
-            try DeepSeekZipExporter.writeTemporaryZip(data: data, fileName: fileName)
+            try ChatHistoryPersistence.withSessionLoader(legacyURL: url, consistentSnapshot: true) { read in
+                try DeepSeekZipExporter.writeTemporaryZipFile(fileName: fileName, sessions: snapshot) { record in
+                    guard !record.hasLoadedMessages else { return record }
+                    var session = try read(record.id)
+                    session.applyMetadata(from: record)
+                    return session
+                }
+            }
         }.value
     }
 
@@ -2089,7 +2258,7 @@ final class ChatStore: ObservableObject {
         let sorted = entries.sorted { lhs, rhs in
             let d1 = (try? lhs.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast
             let d2 = (try? rhs.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast
-            return d1 < d2
+            return d1.timeIntervalSinceReferenceDate < d2.timeIntervalSinceReferenceDate
         }
         for folder in sorted {
             let manifestURL = NuwaShareGroup.manifestURL(in: folder)
@@ -2652,8 +2821,13 @@ final class ChatStore: ObservableObject {
         let url = Self.storageURL
         lastIcloudBackupAt = Date()
         Task.detached(priority: .utility) {
-            if let zip = try? Self.exportSnapshot(snapshot, legacyURL: url) {
-                _ = DeepSeekZipExporter.writeIcloudSnapshot(zipData: zip)
+            _ = try? ChatHistoryPersistence.withSessionLoader(legacyURL: url, consistentSnapshot: true) { read in
+                DeepSeekZipExporter.writeIcloudSnapshotFile(sessions: snapshot) { record in
+                    guard !record.hasLoadedMessages else { return record }
+                    var session = try read(record.id)
+                    session.applyMetadata(from: record)
+                    return session
+                }
             }
         }
     }
@@ -2668,6 +2842,9 @@ final class ChatStore: ObservableObject {
         let targetURL = Self.storageURL
         let snapshot = sessions
         let selected = activeSessionId
+        let baseRevisions = sessionRevisions
+        let importRevBase = nextRevision
+        nextRevision &+= UInt64(max(1, incoming.count + snapshot.count + 4))
         defer {
             committingImport = false
             if saveDeferredByImport {
@@ -2676,20 +2853,31 @@ final class ChatStore: ObservableObject {
             }
         }
         do {
-            let (changes, outcome) = try await withCheckedThrowingContinuation {
-                (continuation: CheckedContinuation<([ChatSession], SessionImportOutcome), Error>) in
+            let (changes, outcome, savedRevMap) = try await withCheckedThrowingContinuation {
+                (continuation: CheckedContinuation<([ChatSession], SessionImportOutcome, [UUID: UInt64]), Error>) in
                 Self.persistenceQueue.async {
                     continuation.resume(with: Result {
                         let merged = try ChatHistoryPersistence.withSessionLoader(legacyURL: targetURL) { read in
                             try Self.mergeSessions(incoming, into: snapshot, read: read)
                         }
-                        try Self.persistence.save(merged.sessions, legacyURL: targetURL)
-                        Self.persistence.retainSavedPayload(for: selected)
+                        var nextRevs = baseRevisions
+                        var revCursor = importRevBase
+                        for id in merged.changed {
+                            nextRevs[id] = revCursor
+                            revCursor &+= 1
+                        }
+                        try Self.persistence.save(
+                            merged.sessions,
+                            revisions: nextRevs,
+                            forcedDirtyIDs: merged.changed,
+                            legacyURL: targetURL
+                        )
+                        Self.persistence.retainSavedRevision(for: selected)
                         let changes = merged.sessions.compactMap { record -> ChatSession? in
                             guard merged.changed.contains(record.id) else { return nil }
                             return record.id == selected ? record : record.metadataOnly
                         }
-                        return (changes, merged.outcome)
+                        return (changes, merged.outcome, nextRevs)
                     })
                 }
             }
@@ -2702,11 +2890,24 @@ final class ChatStore: ObservableObject {
                 } else {
                     current.append(record)
                 }
+                if let rev = savedRevMap[record.id] {
+                    sessionRevisions[record.id] = rev
+                    persistedRevisions[record.id] = rev
+                }
+                if record.id == activeSessionId {
+                    activeTimelineCache = nil
+                }
             }
             sessions = current
             listStore.sync(from: sessions)
             let changedIDs = Set(changes.map(\.id))
-            evictSavedSessions(from: snapshot.filter { !changedIDs.contains($0.id) })
+            let cleanRevs = baseRevisions.filter { !changedIDs.contains($0.key) }
+            for s in snapshot where s.hasLoadedMessages && !changedIDs.contains(s.id) {
+                if let rev = cleanRevs[s.id] {
+                    persistedRevisions[s.id] = rev
+                }
+            }
+            evictSavedSessions(savedRevisions: cleanRevs)
             if activeSession?.hasLoadedMessages == false { loadActiveSessionIfNeeded() }
             if !changes.isEmpty { ShareSuggestionDonor.donateUsage(mode: .import) }
             return outcome
@@ -2843,73 +3044,77 @@ final class ChatStore: ObservableObject {
         var changed = Set<UUID>()
 
         for item in incoming {
-            guard let idx = existingById[item.id] else {
-                existingById[item.id] = merged.count
-                merged.append(item)
-                addedCount += 1
-                focusSessionId = item.id
-                changed.insert(item.id)
-                continue
-            }
-
-            let existing = try materialize(merged[idx])
-            let localPaths = Self.buildSessionPathSignatures(existing)
-            let incomingPaths = Self.buildSessionPathSignatures(item)
-            let localHasExtra = localPaths.contains { !incomingPaths.contains($0) }
-            let incomingHasExtra = incomingPaths.contains { !localPaths.contains($0) }
-
-            if !incomingHasExtra {
-                // Rules 1 & 2: Local is identical to or newer than imported data -> skip without overwriting.
-                skippedCount += 1
-                focusSessionId = focusSessionId ?? existing.id
-                continue
-            }
-
-            if !localHasExtra {
-                // Rule 3: Local is behind imported data -> update with incoming messages (preserving local attachments & pin).
-                let nextTitle = item.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? existing.title : item.title
-                merged[idx] = existing
-                merged[idx].title = nextTitle
-                merged[idx].rootMessageId = item.rootMessageId
-                merged[idx].messages = Self.carryOverLocalAttachments(from: existing, into: item.messages)
-                merged[idx].updatedAt = max(existing.updatedAt, item.updatedAt)
-                if existing.isPinned || item.isPinned {
-                    merged[idx].isPinned = true
-                    merged[idx].pinnedAt = existing.pinnedAt ?? item.pinnedAt ?? item.updatedAt
+            try autoreleasepool {
+                guard let idx = existingById[item.id] else {
+                    existingById[item.id] = merged.count
+                    merged.append(item)
+                    addedCount += 1
+                    focusSessionId = item.id
+                    changed.insert(item.id)
+                    return
                 }
-                updatedCount += 1
-                focusSessionId = existing.id
+
+                let existing = try materialize(merged[idx])
+                let localPaths = Self.buildSessionPathSignatures(existing)
+                let incomingPaths = Self.buildSessionPathSignatures(item)
+                let localHasExtra = localPaths.contains { !incomingPaths.contains($0) }
+                let incomingHasExtra = incomingPaths.contains { !localPaths.contains($0) }
+
+                if !incomingHasExtra {
+                    // Rules 1 & 2: Local is identical to or newer than imported data -> skip without overwriting.
+                    skippedCount += 1
+                    focusSessionId = focusSessionId ?? existing.id
+                    return
+                }
+
+                if !localHasExtra {
+                    // Rule 3: Local is behind imported data -> update with incoming messages (preserving local attachments & pin).
+                    let nextTitle = item.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? existing.title : item.title
+                    merged[idx] = existing
+                    merged[idx].title = nextTitle
+                    merged[idx].rootMessageId = item.rootMessageId
+                    merged[idx].messages = Self.carryOverLocalAttachments(from: existing, into: item.messages)
+                    merged[idx].updatedAt = existing.updatedAt.timeIntervalSinceReferenceDate >= item.updatedAt.timeIntervalSinceReferenceDate
+                        ? existing.updatedAt
+                        : item.updatedAt
+                    if existing.isPinned || item.isPinned {
+                        merged[idx].isPinned = true
+                        merged[idx].pinnedAt = existing.pinnedAt ?? item.pinnedAt ?? item.updatedAt
+                    }
+                    updatedCount += 1
+                    focusSessionId = existing.id
+                    changed.insert(existing.id)
+                    return
+                }
+
+                // Rule 4: Both sides diverged -> do NOT merge; preserve local (`N分支·`) and incoming (`D分支·`) as 2 branches.
+                // Guard against accidental duplicate re-import of the exact same already-branched `D分支·` conversation.
+                if let existingDuplicateBranch = try merged.first(where: {
+                    try $0.title.hasPrefix("D分支·") && Self.buildSessionPathSignatures(materialize($0)) == incomingPaths
+                }) {
+                    skippedCount += 1
+                    focusSessionId = focusSessionId ?? existingDuplicateBranch.id
+                    return
+                }
+
+                merged[idx].title = Self.withBranchPrefix(existing.title, prefix: "N分支·")
+                let incomingBranched = ChatSession(
+                    id: UUID(),
+                    title: Self.withBranchPrefix(item.title, prefix: "D分支·"),
+                    rootMessageId: item.rootMessageId,
+                    messages: item.messages,
+                    createdAt: item.createdAt,
+                    updatedAt: item.updatedAt,
+                    isPinned: item.isPinned,
+                    pinnedAt: item.pinnedAt
+                )
+                existingById[incomingBranched.id] = merged.count
+                merged.append(incomingBranched)
+                branchedCount += 1
+                focusSessionId = incomingBranched.id
                 changed.insert(existing.id)
-                continue
+                changed.insert(incomingBranched.id)
             }
-
-            // Rule 4: Both sides diverged -> do NOT merge; preserve local (`N分支·`) and incoming (`D分支·`) as 2 branches.
-            // Guard against accidental duplicate re-import of the exact same already-branched `D分支·` conversation.
-            if let existingDuplicateBranch = try merged.first(where: {
-                try $0.title.hasPrefix("D分支·") && Self.buildSessionPathSignatures(materialize($0)) == incomingPaths
-            }) {
-                skippedCount += 1
-                focusSessionId = focusSessionId ?? existingDuplicateBranch.id
-                continue
-            }
-
-            merged[idx].title = Self.withBranchPrefix(existing.title, prefix: "N分支·")
-            let incomingBranched = ChatSession(
-                id: UUID(),
-                title: Self.withBranchPrefix(item.title, prefix: "D分支·"),
-                rootMessageId: item.rootMessageId,
-                messages: item.messages,
-                createdAt: item.createdAt,
-                updatedAt: item.updatedAt,
-                isPinned: item.isPinned,
-                pinnedAt: item.pinnedAt
-            )
-            existingById[incomingBranched.id] = merged.count
-            merged.append(incomingBranched)
-            branchedCount += 1
-            focusSessionId = incomingBranched.id
-            changed.insert(existing.id)
-            changed.insert(incomingBranched.id)
         }
         let outcome = SessionImportOutcome(
             addedCount: addedCount,
@@ -2935,20 +3140,34 @@ final class ChatStore: ObservableObject {
         }
         saveWorkItem?.cancel()
         var sessionsToSave = sessions
+        var revisionsToSave = sessionRevisions
+        var forcedDirty = Set<UUID>()
         if checkpoint, let reply = liveReply.message, let activeSessionId,
            let sIdx = sessionsToSave.firstIndex(where: { $0.id == activeSessionId }),
            let mIdx = sessionsToSave[sIdx].messages.firstIndex(where: { $0.id == reply.id }) {
             sessionsToSave[sIdx].messages[mIdx] = reply
+            forcedDirty.insert(activeSessionId)
+        }
+        for s in sessionsToSave where s.hasLoadedMessages && revisionsToSave[s.id] == nil {
+            let rev = bumpSessionRevision(s.id)
+            revisionsToSave[s.id] = rev
         }
         let snapshot = sessionsToSave
+        let revSnapshot = revisionsToSave
+        let dirtySnapshot = forcedDirty
         let targetURL = Self.storageURL
         let selected = activeSessionId
         let token = UUID()
         saveToken = token
         let work = DispatchWorkItem { [weak self] in
             let result = Result {
-                try Self.persistence.save(snapshot, legacyURL: targetURL)
-                Self.persistence.retainSavedPayload(for: selected)
+                try Self.persistence.save(
+                    snapshot,
+                    revisions: revSnapshot,
+                    forcedDirtyIDs: dirtySnapshot,
+                    legacyURL: targetURL
+                )
+                Self.persistence.retainSavedRevision(for: selected)
             }
             Task { @MainActor [weak self] in
                 if self?.saveToken == token {
@@ -2957,7 +3176,11 @@ final class ChatStore: ObservableObject {
                 }
                 switch result {
                 case .success:
-                    self?.evictSavedSessions(from: snapshot)
+                    self?.markPersistedAndEvict(
+                        snapshot: snapshot,
+                        savedRevisions: revSnapshot,
+                        checkpointedIDs: dirtySnapshot
+                    )
                 case .failure(let error):
                     AppLogStore.shared.record(.error, source: "chatStore.save", message: error.localizedDescription)
                 }
@@ -2971,13 +3194,28 @@ final class ChatStore: ObservableObject {
         }
     }
 
-    private func evictSavedSessions(from snapshot: [ChatSession]) {
-        let persisted = Dictionary(snapshot.lazy.filter(\.hasLoadedMessages).map { ($0.id, $0) },
-                                   uniquingKeysWith: { _, last in last })
+    private func markPersistedAndEvict(
+        snapshot: [ChatSession],
+        savedRevisions: [UUID: UInt64],
+        checkpointedIDs: Set<UUID> = []
+    ) {
+        for s in snapshot where s.hasLoadedMessages && !checkpointedIDs.contains(s.id) {
+            if let rev = savedRevisions[s.id] {
+                persistedRevisions[s.id] = rev
+            }
+        }
+        let evictable = checkpointedIDs.isEmpty
+            ? savedRevisions
+            : savedRevisions.filter { !checkpointedIDs.contains($0.key) }
+        evictSavedSessions(savedRevisions: evictable)
+    }
+
+    private func evictSavedSessions(savedRevisions: [UUID: UInt64]) {
         var next = sessions
         var evicted = false
         for index in next.indices where next[index].hasLoadedMessages && next[index].id != activeSessionId {
-            if persisted[next[index].id] == next[index] {
+            let id = next[index].id
+            if let savedRev = savedRevisions[id], (sessionRevisions[id] ?? 0) == savedRev {
                 next[index] = next[index].metadataOnly
                 evicted = true
             }
@@ -2988,19 +3226,31 @@ final class ChatStore: ObservableObject {
     private func loadActiveSessionIfNeeded() {
         sessionLoadTask?.cancel()
         activeSessionLoadFailed = false
-        if sessions.contains(where: { $0.id != activeSessionId && $0.hasLoadedMessages }) {
+
+        // Immediately evict clean non-active sessions BEFORE loading the next one so switching
+        // through long conversations never holds 2 giant histories in RAM or queues a redundant write.
+        evictCleanNonActiveSessions()
+
+        let hasDirtyNonActive = sessions.contains { s in
+            guard s.id != activeSessionId && s.hasLoadedMessages else { return false }
+            let curRev = sessionRevisions[s.id] ?? 0
+            return curRev == 0 || persistedRevisions[s.id] != curRev
+        }
+        if hasDirtyNonActive {
             scheduleSave(immediate: true)
         }
         guard let record = activeSession, !record.hasLoadedMessages else { return }
         let url = Self.storageURL
+        let loadRev = nextRevision
+        nextRevision &+= 1
         sessionLoadTask = Task { [weak self] in
             guard !Task.isCancelled else { return }
             let result = await withCheckedContinuation {
                 (continuation: CheckedContinuation<Result<(ChatSession, ActiveTimeline), Error>, Never>) in
                 Self.persistenceQueue.async {
                     let loaded = Result<(ChatSession, ActiveTimeline), Error> {
-                        let session = try Self.persistence.loadSession(record.id, legacyURL: url)
-                        return (session, ActiveTimeline(messages: session.visibleMessages(), versions: session.messageVersions()))
+                        let session = try Self.persistence.loadSession(record.id, revision: loadRev, legacyURL: url)
+                        return (session, Self.buildTimeline(for: session, version: loadRev))
                     }
                     continuation.resume(returning: loaded)
                 }
@@ -3011,6 +3261,8 @@ final class ChatStore: ObservableObject {
             switch result {
             case .success((var session, let timeline)):
                 session.applyMetadata(from: self.sessions[index])
+                self.sessionRevisions[record.id] = loadRev
+                self.persistedRevisions[record.id] = loadRev
                 self.sessions[index] = session
                 self.activeTimelineCache = timeline
             case .failure(let error):

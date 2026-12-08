@@ -1,168 +1,335 @@
 import Foundation
+import zlib
 
 /// Pure Swift Store-mode ZIP exporter producing DeepSeek/Nuwa v3 compatible archives
 /// (`deepseek_data-YYYY-MM-DD.zip`) with 1:1 parity to chat-demo/src/services/chat/history/toArchive.ts:
 /// - manifest.json first (export_format_version: 3)
-/// - Topological parent-first message numbering (parent_id < id guaranteed)
+/// - Iterative topological parent-first message numbering (parent_id < id guaranteed, zero stack overflow)
+/// - Streaming FileHandle ZIP writer using zlib crc32_z (zero OOM on 4GB devices)
 /// - All fragments exported: REQUEST, FILE (w/ export_path), THINK, RESPONSE, TEMPLATE_RESPONSE,
 ///   TOOL_SEARCH, TOOL_OPEN, TOOL_FIND, READ_LINK
 /// - Embedded local image files written to `chat_sessions/<sessionId>_files/<fileName>`
 /// - chat_session_index.json with message_count & pinned flags
 enum DeepSeekZipExporter {
-    struct Entry {
-        let path: String
-        let data: Data
+    private struct PendingImageRef {
+        let zipPath: String
+        let localURL: URL
+    }
+
+    private final class StreamingZipWriter {
+        private let handle: FileHandle
+        private var isClosed = false
+        private var offset: UInt64 = 0
+        private var entryCount: UInt64 = 0
+        private var centralDirectory = Data()
+
+        init(url: URL) throws {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if FileManager.default.fileExists(atPath: url.path) {
+                try FileManager.default.removeItem(at: url)
+            }
+            guard FileManager.default.createFile(atPath: url.path, contents: nil) else {
+                throw CocoaError(.fileWriteUnknown)
+            }
+            handle = try FileHandle(forWritingTo: url)
+        }
+
+        deinit {
+            if !isClosed {
+                try? handle.close()
+            }
+        }
+
+        func writeEntry(path: String, data: Data) throws {
+            let nameData = Data(path.utf8)
+            let crc = Self.crc32(data)
+            let size = UInt32(truncatingIfNeeded: data.count)
+            let localOffset = UInt32(truncatingIfNeeded: offset)
+
+            var header = Data(capacity: 30 + nameData.count)
+            Self.appendUInt32(&header, 0x04034B50)
+            Self.appendUInt16(&header, 20)
+            Self.appendUInt16(&header, 0x0800)
+            Self.appendUInt16(&header, 0)
+            Self.appendUInt16(&header, 0)
+            Self.appendUInt16(&header, 0)
+            Self.appendUInt32(&header, crc)
+            Self.appendUInt32(&header, size)
+            Self.appendUInt32(&header, size)
+            Self.appendUInt16(&header, UInt16(truncatingIfNeeded: nameData.count))
+            Self.appendUInt16(&header, 0)
+            header.append(nameData)
+
+            try handle.write(contentsOf: header)
+            if !data.isEmpty {
+                try handle.write(contentsOf: data)
+            }
+            offset += UInt64(header.count) + UInt64(data.count)
+            entryCount += 1
+
+            Self.appendUInt32(&centralDirectory, 0x02014B50)
+            Self.appendUInt16(&centralDirectory, 20)
+            Self.appendUInt16(&centralDirectory, 20)
+            Self.appendUInt16(&centralDirectory, 0x0800)
+            Self.appendUInt16(&centralDirectory, 0)
+            Self.appendUInt16(&centralDirectory, 0)
+            Self.appendUInt16(&centralDirectory, 0)
+            Self.appendUInt32(&centralDirectory, crc)
+            Self.appendUInt32(&centralDirectory, size)
+            Self.appendUInt32(&centralDirectory, size)
+            Self.appendUInt16(&centralDirectory, UInt16(truncatingIfNeeded: nameData.count))
+            Self.appendUInt16(&centralDirectory, 0)
+            Self.appendUInt16(&centralDirectory, 0)
+            Self.appendUInt16(&centralDirectory, 0)
+            Self.appendUInt16(&centralDirectory, 0)
+            Self.appendUInt32(&centralDirectory, 0)
+            Self.appendUInt32(&centralDirectory, localOffset)
+            centralDirectory.append(nameData)
+        }
+
+        func finish() throws {
+            let cdOffset = UInt32(truncatingIfNeeded: offset)
+            let cdSize = UInt32(truncatingIfNeeded: centralDirectory.count)
+            if !centralDirectory.isEmpty {
+                try handle.write(contentsOf: centralDirectory)
+            }
+
+            var eocd = Data(capacity: 22)
+            Self.appendUInt32(&eocd, 0x06054B50)
+            Self.appendUInt16(&eocd, 0)
+            Self.appendUInt16(&eocd, 0)
+            Self.appendUInt16(&eocd, UInt16(truncatingIfNeeded: entryCount))
+            Self.appendUInt16(&eocd, UInt16(truncatingIfNeeded: entryCount))
+            Self.appendUInt32(&eocd, cdSize)
+            Self.appendUInt32(&eocd, cdOffset)
+            Self.appendUInt16(&eocd, 0)
+            try handle.write(contentsOf: eocd)
+            isClosed = true
+            try handle.close()
+        }
+
+        private static func crc32(_ data: Data) -> UInt32 {
+            guard !data.isEmpty else { return 0 }
+            let raw = data.withUnsafeBytes { bytes -> UInt in
+                guard let base = bytes.bindMemory(to: UInt8.self).baseAddress else { return 0 }
+                return crc32_z(0, base, bytes.count)
+            }
+            return UInt32(truncatingIfNeeded: raw)
+        }
+
+        private static func appendUInt16(_ data: inout Data, _ v: UInt16) {
+            var le = v.littleEndian
+            withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+        }
+
+        private static func appendUInt32(_ data: inout Data, _ v: UInt32) {
+            var le = v.littleEndian
+            withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+        }
+    }
+
+    /// Streams a full DeepSeek/Nuwa v3 ZIP archive directly to `destinationURL` with O(1) session RAM.
+    static func exportSessionsToZipFile(
+        at destinationURL: URL,
+        sessions: [ChatSession],
+        loadSession: (ChatSession) throws -> ChatSession = { $0 }
+    ) throws {
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+
+        let writer = try StreamingZipWriter(url: destinationURL)
+        var imageRefs: [PendingImageRef] = []
+        var addedImagePaths = Set<String>()
+
+        // 1. manifest.json (must be first entry per checkArchiveFormat in importArchive.ts)
+        let manifestObj = ["export_format_version": 3]
+        let manifestData = try JSONSerialization.data(withJSONObject: manifestObj, options: [.prettyPrinted])
+        try writer.writeEntry(path: "manifest.json", data: manifestData)
+
+        // 2. chat_sessions/<id>.json (streamed one session at a time inside autoreleasepool)
+        var indexList: [[String: Any]] = []
+        indexList.reserveCapacity(sessions.count)
+
+        for record in sessions {
+            try autoreleasepool {
+                var session = try loadSession(record)
+                session.ensureTreeNormalized()
+                let sessionIdStr = session.id.uuidString.lowercased()
+                let insertedStr = iso.string(from: session.createdAt)
+                let updatedStr = iso.string(from: session.updatedAt)
+
+                // Iterative topological parent-first ordering so parent_id < id always holds without stack overflow
+                let (ordered, numIdByUUID) = numberMessages(session.messages)
+
+                var exportedMessages: [[String: Any]] = []
+                exportedMessages.reserveCapacity(ordered.count)
+                for msg in ordered {
+                    guard let numId = numIdByUUID[msg.id] else { continue }
+                    let parentNum: Any = msg.parentId.flatMap { numIdByUUID[$0] } ?? NSNull()
+                    let msgTimeStr = iso.string(from: msg.createdAt)
+                    var fragments: [[String: Any]] = []
+
+                    if msg.role == .user {
+                        if !msg.files.isEmpty {
+                            let fileObjs: [[String: Any]] = msg.files.map { f in
+                                var exportPath: Any = NSNull()
+                                if f.isImage,
+                                   let localURL = AttachmentStore.localURL(for: f),
+                                   let attrs = try? FileManager.default.attributesOfItem(atPath: localURL.path),
+                                   let fileSize = attrs[.size] as? NSNumber,
+                                   fileSize.intValue > 0 {
+                                    let safeName = "\(f.id)_\(f.name)".replacingOccurrences(of: "/", with: "_")
+                                    let zipPath = "chat_sessions/\(sessionIdStr)_files/\(safeName)"
+                                    exportPath = zipPath
+                                    if addedImagePaths.insert(zipPath).inserted {
+                                        imageRefs.append(PendingImageRef(zipPath: zipPath, localURL: localURL))
+                                    }
+                                }
+                                return [
+                                    "id": f.id,
+                                    "file_name": f.name,
+                                    "file_size": f.size,
+                                    "token_usage": NSNull(),
+                                    "inserted_at": msgTimeStr,
+                                    "export_path": exportPath,
+                                    "is_image": f.isImage,
+                                    "width": NSNull(),
+                                    "height": NSNull(),
+                                ]
+                            }
+                            fragments.append(["type": "FILE", "files": fileObjs])
+                        }
+                        fragments.append(["type": "REQUEST", "content": msg.content])
+                    } else {
+                        fragments = exportAssistantFragments(msg)
+                    }
+
+                    let statusStr: String
+                    if msg.role == .user {
+                        statusStr = "FINISHED"
+                    } else if msg.stopReason == "refusal" {
+                        statusStr = "CONTENT_FILTER"
+                    } else {
+                        switch msg.status {
+                        case .error: statusStr = "FAILED"
+                        case .stopped: statusStr = "INCOMPLETE"
+                        case .done: statusStr = msg.stopReason == "max_tokens" ? "INCOMPLETE" : "FINISHED"
+                        default: statusStr = "WIP"
+                        }
+                    }
+
+                    exportedMessages.append([
+                        "id": numId,
+                        "parent_id": parentNum,
+                        "role": msg.role == .user ? "USER" : "ASSISTANT",
+                        "status": statusStr,
+                        "thinking_enabled": msg.thinkingEnabled,
+                        "search_enabled": msg.searchEnabled,
+                        "accumulated_token_usage": 0,
+                        "inserted_at": msgTimeStr,
+                        "fragments": fragments,
+                    ])
+                }
+
+                let visible = session.visibleMessages()
+                let currentId = visible.last.flatMap { numIdByUUID[$0.id] } ?? 0
+
+                var sessionObj: [String: Any] = [
+                    "id": sessionIdStr,
+                    "title": session.title.isEmpty ? NSNull() : session.title,
+                    "pinned": session.isPinned,
+                    "inserted_at": insertedStr,
+                    "updated_at": updatedStr,
+                    "current_message_id": currentId,
+                    "messages": exportedMessages,
+                ]
+                if let pinnedAt = session.pinnedAt {
+                    sessionObj["pinned_at"] = iso.string(from: pinnedAt)
+                }
+                let sData = try JSONSerialization.data(withJSONObject: sessionObj)
+                try writer.writeEntry(path: "chat_sessions/\(sessionIdStr).json", data: sData)
+
+                indexList.append([
+                    "id": sessionIdStr,
+                    "title": session.title.isEmpty ? NSNull() : session.title,
+                    "pinned": session.isPinned,
+                    "message_count": exportedMessages.count,
+                    "inserted_at": insertedStr,
+                    "updated_at": updatedStr,
+                ])
+            }
+        }
+
+        // 3. chat_session_index.json
+        let indexData = try JSONSerialization.data(withJSONObject: indexList)
+        try writer.writeEntry(path: "chat_session_index.json", data: indexData)
+
+        // 4. Embedded session image files (streamed one image at a time after index)
+        for ref in imageRefs {
+            try autoreleasepool {
+                if let imgData = try? Data(contentsOf: ref.localURL, options: .mappedIfSafe), !imgData.isEmpty {
+                    try writer.writeEntry(path: ref.zipPath, data: imgData)
+                }
+            }
+        }
+
+        try writer.finish()
     }
 
     static func exportSessionsToZip(
         _ sessions: [ChatSession],
         loadSession: (ChatSession) throws -> ChatSession = { $0 }
     ) throws -> Data {
-        let iso = ISO8601DateFormatter()
-        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-
-        var entries: [Entry] = []
-        var imageEntries: [Entry] = []
-        var addedImagePaths = Set<String>()
-
-        // 1. manifest.json (must be first entry per checkArchiveFormat in importArchive.ts)
-        let manifestObj = ["export_format_version": 3]
-        entries.append(Entry(path: "manifest.json", data: try JSONSerialization.data(withJSONObject: manifestObj, options: [.prettyPrinted])))
-
-        // 2. chat_sessions/<id>.json
-        var indexList: [[String: Any]] = []
-        for record in sessions {
-            var session = try loadSession(record)
-            session.ensureTreeNormalized()
-            let sessionIdStr = session.id.uuidString.lowercased()
-            let insertedStr = iso.string(from: session.createdAt)
-            let updatedStr = iso.string(from: session.updatedAt)
-
-            // Topological parent-first ordering so parent_id < id always holds (1:1 toArchive.ts numberMessages)
-            let (ordered, numIdByUUID) = numberMessages(session.messages)
-
-            var exportedMessages: [[String: Any]] = []
-            for msg in ordered {
-                guard let numId = numIdByUUID[msg.id] else { continue }
-                let parentNum: Any = msg.parentId.flatMap { numIdByUUID[$0] } ?? NSNull()
-                let msgTimeStr = iso.string(from: msg.createdAt)
-                var fragments: [[String: Any]] = []
-
-                if msg.role == .user {
-                    if !msg.files.isEmpty {
-                        let fileObjs: [[String: Any]] = msg.files.map { f in
-                            var exportPath: Any = NSNull()
-                            if f.isImage,
-                               let localURL = AttachmentStore.localURL(for: f),
-                               let imgData = try? Data(contentsOf: localURL),
-                               !imgData.isEmpty {
-                                let safeName = "\(f.id)_\(f.name)".replacingOccurrences(of: "/", with: "_")
-                                let zipPath = "chat_sessions/\(sessionIdStr)_files/\(safeName)"
-                                exportPath = zipPath
-                                if !addedImagePaths.contains(zipPath) {
-                                    addedImagePaths.insert(zipPath)
-                                    imageEntries.append(Entry(path: zipPath, data: imgData))
-                                }
-                            }
-                            return [
-                                "id": f.id,
-                                "file_name": f.name,
-                                "file_size": f.size,
-                                "token_usage": NSNull(),
-                                "inserted_at": msgTimeStr,
-                                "export_path": exportPath,
-                                "is_image": f.isImage,
-                                "width": NSNull(),
-                                "height": NSNull(),
-                            ]
-                        }
-                        fragments.append(["type": "FILE", "files": fileObjs])
-                    }
-                    fragments.append(["type": "REQUEST", "content": msg.content])
-                } else {
-                    fragments = exportAssistantFragments(msg)
-                }
-
-                let statusStr: String
-                if msg.role == .user {
-                    statusStr = "FINISHED"
-                } else if msg.stopReason == "refusal" {
-                    statusStr = "CONTENT_FILTER"
-                } else {
-                    switch msg.status {
-                    case .error: statusStr = "FAILED"
-                    case .stopped: statusStr = "INCOMPLETE"
-                    case .done: statusStr = msg.stopReason == "max_tokens" ? "INCOMPLETE" : "FINISHED"
-                    default: statusStr = "WIP"
-                    }
-                }
-
-                exportedMessages.append([
-                    "id": numId,
-                    "parent_id": parentNum,
-                    "role": msg.role == .user ? "USER" : "ASSISTANT",
-                    "status": statusStr,
-                    "thinking_enabled": msg.thinkingEnabled,
-                    "search_enabled": msg.searchEnabled,
-                    "accumulated_token_usage": 0,
-                    "inserted_at": msgTimeStr,
-                    "fragments": fragments,
-                ])
-            }
-
-            let visible = session.visibleMessages()
-            let currentId = visible.last.flatMap { numIdByUUID[$0.id] } ?? 0
-
-            var sessionObj: [String: Any] = [
-                "id": sessionIdStr,
-                "title": session.title.isEmpty ? NSNull() : session.title,
-                "pinned": session.isPinned,
-                "inserted_at": insertedStr,
-                "updated_at": updatedStr,
-                "current_message_id": currentId,
-                "messages": exportedMessages,
-            ]
-            if let pinnedAt = session.pinnedAt {
-                sessionObj["pinned_at"] = iso.string(from: pinnedAt)
-            }
-            let sData = try JSONSerialization.data(withJSONObject: sessionObj)
-            entries.append(Entry(path: "chat_sessions/\(sessionIdStr).json", data: sData))
-
-            indexList.append([
-                "id": sessionIdStr,
-                "title": session.title.isEmpty ? NSNull() : session.title,
-                "pinned": session.isPinned,
-                "message_count": exportedMessages.count,
-                "inserted_at": insertedStr,
-                "updated_at": updatedStr,
-            ])
-        }
-
-        // 3. chat_session_index.json
-        entries.append(Entry(path: "chat_session_index.json", data: try JSONSerialization.data(withJSONObject: indexList)))
-
-        // 4. Embedded session image files (after index per importArchive.ts streaming order)
-        entries.append(contentsOf: imageEntries)
-
-        return buildZipArchive(entries: entries)
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nuwa-export-\(UUID().uuidString).zip")
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+        try exportSessionsToZipFile(at: tempURL, sessions: sessions, loadSession: loadSession)
+        return try Data(contentsOf: tempURL, options: .mappedIfSafe)
     }
 
-    private static func numberMessages(_ messages: [ChatMessage]) -> ([ChatMessage], [UUID: Int]) {
-        let byId = Dictionary(uniqueKeysWithValues: messages.map { ($0.id, $0) })
-        var ids: [UUID: Int] = [:]
-        var ordered: [ChatMessage] = []
-
-        func visit(_ message: ChatMessage, depth: Int) {
-            if ids[message.id] != nil { return }
-            if let pid = message.parentId, let parent = byId[pid], depth < messages.count {
-                visit(parent, depth: depth + 1)
-            }
-            ordered.append(message)
-            ids[message.id] = ordered.count
+    static func writeTemporaryZipFile(
+        fileName: String,
+        sessions: [ChatSession],
+        loadSession: (ChatSession) throws -> ChatSession = { $0 }
+    ) throws -> URL {
+        let folder = NuwaShareTypes.shareTempRoot.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let url = folder.appendingPathComponent(fileName)
+        do {
+            try exportSessionsToZipFile(at: url, sessions: sessions, loadSession: loadSession)
+            return url
+        } catch {
+            try? FileManager.default.removeItem(at: folder)
+            throw error
         }
+    }
 
-        for msg in messages {
-            visit(msg, depth: 0)
+    /// Iterative topological parent-first numbering: guaranteed parent_id < id and immune to
+    /// 512KB background-thread stack overflows or duplicate UUID crashes on 10,000+ message chats.
+    private static func numberMessages(_ messages: [ChatMessage]) -> ([ChatMessage], [UUID: Int]) {
+        var indexById = [UUID: Int](minimumCapacity: messages.count)
+        for (idx, msg) in messages.enumerated() where indexById[msg.id] == nil {
+            indexById[msg.id] = idx
+        }
+        var ids = [UUID: Int](minimumCapacity: messages.count)
+        var ordered: [ChatMessage] = []
+        ordered.reserveCapacity(messages.count)
+
+        for start in messages {
+            if ids[start.id] != nil { continue }
+            var chain: [ChatMessage] = []
+            var visiting = Set<UUID>()
+            var cur: ChatMessage? = start
+            while let node = cur, ids[node.id] == nil, visiting.insert(node.id).inserted {
+                chain.append(node)
+                cur = node.parentId.flatMap { indexById[$0] }.map { messages[$0] }
+            }
+            for node in chain.reversed() {
+                if ids[node.id] == nil {
+                    ordered.append(node)
+                    ids[node.id] = ordered.count
+                }
+            }
         }
         return (ordered, ids)
     }
@@ -337,94 +504,32 @@ enum DeepSeekZipExporter {
         }
     }
 
-    // MARK: - Minimal Store-Mode ZIP Writer with Standard IEEE CRC32
-
-    private static let crcTable: [UInt32] = {
-        (0..<256).map { i -> UInt32 in
-            var c = UInt32(i)
-            for _ in 0..<8 {
-                c = (c & 1) != 0 ? (0xEDB88320 ^ (c >> 1)) : (c >> 1)
+    /// Streams the iCloud auto-backup archive to a local temp file and moves it into iCloud Documents,
+    /// avoiding holding the entire archive in RAM during foreground auto-backup on 4GB iPhones.
+    @discardableResult
+    static func writeIcloudSnapshotFile(
+        sessions: [ChatSession],
+        loadSession: (ChatSession) throws -> ChatSession
+    ) -> Bool {
+        guard let container = FileManager.default.url(forUbiquityContainerIdentifier: nil) else {
+            return false
+        }
+        let docs = container.appendingPathComponent("Documents", isDirectory: true)
+        try? FileManager.default.createDirectory(at: docs, withIntermediateDirectories: true)
+        let target = docs.appendingPathComponent("deepseek_data-latest.zip")
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nuwa-icloud-\(UUID().uuidString).zip")
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+        do {
+            try exportSessionsToZipFile(at: tempURL, sessions: sessions, loadSession: loadSession)
+            if FileManager.default.fileExists(atPath: target.path) {
+                _ = try FileManager.default.replaceItemAt(target, withItemAt: tempURL)
+            } else {
+                try FileManager.default.moveItem(at: tempURL, to: target)
             }
-            return c
+            return true
+        } catch {
+            return false
         }
-    }()
-
-    private static func crc32(_ data: Data) -> UInt32 {
-        var crc: UInt32 = 0xFFFFFFFF
-        for byte in data {
-            let idx = Int((crc ^ UInt32(byte)) & 0xFF)
-            crc = crcTable[idx] ^ (crc >> 8)
-        }
-        return crc ^ 0xFFFFFFFF
-    }
-
-    private static func buildZipArchive(entries: [Entry]) -> Data {
-        var archive = Data()
-        var centralDirectory = Data()
-
-        for entry in entries {
-            let nameData = Data(entry.path.utf8)
-            let crc = crc32(entry.data)
-            let size = UInt32(entry.data.count)
-            let localOffset = UInt32(archive.count)
-
-            appendUInt32(&archive, 0x04034B50)
-            appendUInt16(&archive, 20)
-            appendUInt16(&archive, 0x0800)
-            appendUInt16(&archive, 0)
-            appendUInt16(&archive, 0)
-            appendUInt16(&archive, 0)
-            appendUInt32(&archive, crc)
-            appendUInt32(&archive, size)
-            appendUInt32(&archive, size)
-            appendUInt16(&archive, UInt16(nameData.count))
-            appendUInt16(&archive, 0)
-            archive.append(nameData)
-            archive.append(entry.data)
-
-            appendUInt32(&centralDirectory, 0x02014B50)
-            appendUInt16(&centralDirectory, 20)
-            appendUInt16(&centralDirectory, 20)
-            appendUInt16(&centralDirectory, 0x0800)
-            appendUInt16(&centralDirectory, 0)
-            appendUInt16(&centralDirectory, 0)
-            appendUInt16(&centralDirectory, 0)
-            appendUInt32(&centralDirectory, crc)
-            appendUInt32(&centralDirectory, size)
-            appendUInt32(&centralDirectory, size)
-            appendUInt16(&centralDirectory, UInt16(nameData.count))
-            appendUInt16(&centralDirectory, 0)
-            appendUInt16(&centralDirectory, 0)
-            appendUInt16(&centralDirectory, 0)
-            appendUInt16(&centralDirectory, 0)
-            appendUInt32(&centralDirectory, 0)
-            appendUInt32(&centralDirectory, localOffset)
-            centralDirectory.append(nameData)
-        }
-
-        let cdOffset = UInt32(archive.count)
-        let cdSize = UInt32(centralDirectory.count)
-        archive.append(centralDirectory)
-
-        appendUInt32(&archive, 0x06054B50)
-        appendUInt16(&archive, 0)
-        appendUInt16(&archive, 0)
-        appendUInt16(&archive, UInt16(entries.count))
-        appendUInt16(&archive, UInt16(entries.count))
-        appendUInt32(&archive, cdSize)
-        appendUInt32(&archive, cdOffset)
-        appendUInt16(&archive, 0)
-
-        return archive
-    }
-
-    private static func appendUInt16(_ data: inout Data, _ v: UInt16) {
-        var le = v.littleEndian
-        withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
-    }
-
-    private static func appendUInt32(_ data: inout Data, _ v: UInt32) {
-        var le = v.littleEndian
-        withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
     }
 }

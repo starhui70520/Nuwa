@@ -130,11 +130,20 @@ enum AttachmentStore {
         }.value
     }
 
-    /// Full-resolution image for Lightbox preview only.
-    static func loadLocalImage(for attachment: FileAttachment) -> UIImage? {
-        guard attachment.isImage, let url = localURL(for: attachment),
-              let data = try? Data(contentsOf: url)
-        else { return nil }
+    /// Display-capped image for Lightbox preview so 48MP photos never allocate 192MB RGBA bitmaps on 4GB devices.
+    static func loadLocalImage(for attachment: FileAttachment, maxPixels: Int? = nil) -> UIImage? {
+        guard attachment.isImage, let url = localURL(for: attachment) else { return nil }
+        let limit = maxPixels ?? (ChatMemoryBudget.isConstrainedDevice ? 2048 : 3072)
+        if let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
+           let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+               kCGImageSourceCreateThumbnailFromImageAlways: true,
+               kCGImageSourceCreateThumbnailWithTransform: true,
+               kCGImageSourceShouldCacheImmediately: true,
+               kCGImageSourceThumbnailMaxPixelSize: limit
+           ] as CFDictionary) {
+            return UIImage(cgImage: cgImage)
+        }
+        guard let data = try? Data(contentsOf: url) else { return nil }
         return UIImage(data: data)
     }
 

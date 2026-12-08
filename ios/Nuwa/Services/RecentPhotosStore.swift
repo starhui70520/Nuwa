@@ -18,6 +18,11 @@ final class RecentPhotosStore: ObservableObject {
     private var assetsById: [String: PHAsset] = [:]
     private var loadGeneration = 0
 
+    func purgeThumbnails() {
+        loadGeneration += 1
+        thumbnails.removeAll(keepingCapacity: false)
+    }
+
     func loadRecentPhotos(limit: Int = 16) {
         loadGeneration += 1
         let gen = loadGeneration

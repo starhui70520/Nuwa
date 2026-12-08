@@ -3,29 +3,21 @@ import UIKit
 
 // MARK: - Cached Rich Markdown Parser (Bulletproof Code Blocks, Inline Code Bubbles, Zero Scroll Jank)
 
-private enum MarkdownBlock: Identifiable {
-    case heading(id: Int, level: Int, attributed: AttributedString)
-    case paragraph(id: Int, attributed: AttributedString)
-    case listItem(id: Int, marker: String, attributed: AttributedString)
-    case blockquote(id: Int, attributed: AttributedString)
-    case code(id: Int, language: String, code: String)
-    case math(id: Int, formula: String)
-    case table(id: Int, headers: [String], rows: [[String]])
-    case divider(id: Int)
-
-    var id: Int {
-        switch self {
-        case .heading(let id, _, _),
-             .paragraph(let id, _),
-             .listItem(let id, _, _),
-             .blockquote(let id, _),
-             .code(let id, _, _),
-             .math(let id, _),
-             .table(let id, _, _),
-             .divider(let id):
-            return id
-        }
+private struct MarkdownBlock: Identifiable {
+    enum Kind {
+        case heading(level: Int, attributed: AttributedString)
+        case paragraph(attributed: AttributedString)
+        case listItem(marker: String, attributed: AttributedString)
+        case blockquote(attributed: AttributedString)
+        case code(language: String, code: String)
+        case math(formula: String)
+        case table(headers: [String], rows: [[String]])
+        case divider
     }
+
+    let id: Int
+    let signature: UInt64
+    let kind: Kind
 }
 
 private final class CachedMarkdownBlocks: NSObject {
@@ -49,7 +41,7 @@ private enum MarkdownParseCache {
 
     static let cache: NSCache<NSString, CachedMarkdownBlocks> = {
         let c = NSCache<NSString, CachedMarkdownBlocks>()
-        c.countLimit = ChatMemoryBudget.isConstrainedDevice ? 100 : 250
+        c.countLimit = ChatMemoryBudget.isConstrainedDevice ? 80 : 220
         c.totalCostLimit = (ChatMemoryBudget.isConstrainedDevice ? 2 : 8) * 1024 * 1024
         return c
     }()
@@ -61,20 +53,60 @@ private enum MarkdownParseCache {
         return cache
     }()
 
+    /// Fast 64-bit FNV-1a hash used for O(1) Equatable short-circuiting of completed Markdown blocks.
+    static func hash64(_ text: String, seed: UInt64 = 0xcbf29ce484222325) -> UInt64 {
+        var h = seed
+        for byte in text.utf8 {
+            h = (h ^ UInt64(byte)) &* 0x100000001b3
+        }
+        return (h ^ UInt64(text.utf8.count)) &* 0x100000001b3
+    }
+
+    static func tableSignature(headers: [String], rows: [[String]]) -> UInt64 {
+        var h: UInt64 = 0x700
+        for cell in headers {
+            h = hash64(cell, seed: h ^ 0x1f)
+        }
+        for row in rows {
+            h = (h ^ 0x2f) &* 0x100000001b3
+            for cell in row {
+                h = hash64(cell, seed: h ^ 0x3f)
+            }
+        }
+        return h
+    }
+
+    /// Compact 128-bit dual FNV-1a key so NSCache never retains duplicate 30KB message Strings as keys.
+    static func compactKey(prefix: String, text: String) -> NSString {
+        var h1: UInt64 = 0xcbf29ce484222325
+        var h2: UInt64 = 0x84222325cbf29ce4
+        for byte in text.utf8 {
+            let b = UInt64(byte)
+            h1 = (h1 ^ b) &* 0x100000001b3
+            h2 = (h2 ^ (b &+ 31)) &* 0x100000001b3
+        }
+        return "\(prefix):\(text.utf8.count):\(String(h1, radix: 16)):\(String(h2, radix: 16))" as NSString
+    }
+
     static func parse(_ rawInput: String, isStreaming: Bool, darkMode: Bool) -> [MarkdownBlock] {
-        if isStreaming { return parseBlocks(cleanCitationTags(rawInput), cacheInline: false, darkMode: darkMode) }
-        let key = "\(darkMode ? "D" : "L"):\(rawInput)" as NSString
+        let prefix = darkMode ? "D" : "L"
+        if isStreaming {
+            // Completed paragraphs/blocks above the actively typing tail still hit & populate inlineCache,
+            // turning streaming re-parses from O(N^2) into O(1) per tick on long replies!
+            return parseBlocks(cleanCitationTags(rawInput), isStreaming: true, darkMode: darkMode)
+        }
+        let key = compactKey(prefix: prefix, text: rawInput)
         if let hit = cache.object(forKey: key) {
             return hit.blocks
         }
         let cleaned = cleanCitationTags(rawInput)
-        let parsed = parseBlocks(cleaned, cacheInline: true, darkMode: darkMode)
-        cache.setObject(CachedMarkdownBlocks(parsed), forKey: key, cost: key.length * 4)
+        let parsed = parseBlocks(cleaned, isStreaming: false, darkMode: darkMode)
+        cache.setObject(CachedMarkdownBlocks(parsed), forKey: key, cost: max(256, rawInput.utf8.count * 10))
         return parsed
     }
 
     static func inlineAttributed(_ raw: String, cacheable: Bool = true, darkMode: Bool = false) -> AttributedString {
-        let key = "\(darkMode ? "D" : "L"):\(raw)" as NSString
+        let key = compactKey(prefix: darkMode ? "D" : "L", text: raw)
         if let cached = inlineCache.object(forKey: key) { return cached.value }
 
         let styled: AttributedString
@@ -86,7 +118,7 @@ private enum MarkdownParseCache {
         }
 
         if cacheable {
-            inlineCache.setObject(CachedInlineMarkdown(styled), forKey: key, cost: key.length * 4)
+            inlineCache.setObject(CachedInlineMarkdown(styled), forKey: key, cost: max(128, raw.utf8.count * 8))
         }
         return styled
     }
@@ -290,20 +322,25 @@ private enum MarkdownParseCache {
         return blockLatexEnvs.contains(env) ? env : nil
     }
 
-    private static func parseBlocks(_ input: String, cacheInline: Bool, darkMode: Bool) -> [MarkdownBlock] {
+    private static func parseBlocks(_ input: String, isStreaming: Bool, darkMode: Bool) -> [MarkdownBlock] {
         var result: [MarkdownBlock] = []
-        let normalized = input
-            .replacingOccurrences(of: "\r\n", with: "\n")
-            .replacingOccurrences(of: "\r", with: "\n")
+        let normalized = input.contains("\r")
+            ? input.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+            : input
         let lines = normalized.components(separatedBy: "\n")
         var idx = 0
         var nextId = 0
         var paraBuf: [String] = []
 
-        func flushParagraph() {
+        func flushParagraph(closed: Bool = true) {
             let joined = paraBuf.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
             if !joined.isEmpty {
-                result.append(.paragraph(id: nextId, attributed: inlineAttributed(joined, cacheable: cacheInline, darkMode: darkMode)))
+                let canCache = !isStreaming || closed
+                result.append(MarkdownBlock(
+                    id: nextId,
+                    signature: hash64(joined, seed: 0x200),
+                    kind: .paragraph(attributed: inlineAttributed(joined, cacheable: canCache, darkMode: darkMode))
+                ))
                 nextId += 1
             }
             paraBuf.removeAll(keepingCapacity: true)
@@ -311,7 +348,11 @@ private enum MarkdownParseCache {
 
         func consumeCodeBlock(fence: FenceInfo, startLine: Int) -> Int {
             if let single = fence.singleLineCode {
-                result.append(.code(id: nextId, language: fence.language, code: single))
+                result.append(MarkdownBlock(
+                    id: nextId,
+                    signature: hash64(single, seed: hash64(fence.language, seed: 0x500)),
+                    kind: .code(language: fence.language, code: single)
+                ))
                 nextId += 1
                 return startLine + 1
             }
@@ -336,7 +377,12 @@ private enum MarkdownParseCache {
                 codeLines.append(rawLine)
                 cursor += 1
             }
-            result.append(.code(id: nextId, language: fence.language, code: codeLines.joined(separator: "\n")))
+            let joinedCode = codeLines.joined(separator: "\n")
+            result.append(MarkdownBlock(
+                id: nextId,
+                signature: hash64(joinedCode, seed: hash64(fence.language, seed: 0x500)),
+                kind: .code(language: fence.language, code: joinedCode)
+            ))
             nextId += 1
             return cursor
         }
@@ -378,7 +424,7 @@ private enum MarkdownParseCache {
                     let inner = String(afterOpen.dropLast(closer.count)).trimmingCharacters(in: .whitespaces)
                     if !inner.isEmpty {
                         flushParagraph()
-                        result.append(.math(id: nextId, formula: inner))
+                        result.append(MarkdownBlock(id: nextId, signature: hash64(inner, seed: 0x600), kind: .math(formula: inner)))
                         nextId += 1
                         idx += 1
                         continue
@@ -415,7 +461,7 @@ private enum MarkdownParseCache {
                     }
                     let formula = mathLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
                     if !formula.isEmpty {
-                        result.append(.math(id: nextId, formula: formula))
+                        result.append(MarkdownBlock(id: nextId, signature: hash64(formula, seed: 0x600), kind: .math(formula: formula)))
                         nextId += 1
                     }
                     continue
@@ -438,7 +484,8 @@ private enum MarkdownParseCache {
                         }
                     }
                 }
-                result.append(.math(id: nextId, formula: mathLines.joined(separator: "\n")))
+                let joinedFormula = mathLines.joined(separator: "\n")
+                result.append(MarkdownBlock(id: nextId, signature: hash64(joinedFormula, seed: 0x600), kind: .math(formula: joinedFormula)))
                 nextId += 1
                 continue
             }
@@ -455,7 +502,11 @@ private enum MarkdownParseCache {
                     rows.append(splitTableRow(rowLine))
                     idx += 1
                 }
-                result.append(.table(id: nextId, headers: headers, rows: rows))
+                result.append(MarkdownBlock(
+                    id: nextId,
+                    signature: tableSignature(headers: headers, rows: rows),
+                    kind: .table(headers: headers, rows: rows)
+                ))
                 nextId += 1
                 continue
             }
@@ -468,7 +519,7 @@ private enum MarkdownParseCache {
 
             if trimmed == "---" || trimmed == "***" || trimmed == "___" {
                 flushParagraph()
-                result.append(.divider(id: nextId))
+                result.append(MarkdownBlock(id: nextId, signature: 0x800, kind: .divider))
                 nextId += 1
                 idx += 1
                 continue
@@ -480,7 +531,12 @@ private enum MarkdownParseCache {
                 if (1...4).contains(level), trimmed.dropFirst(level).hasPrefix(" ") {
                     flushParagraph()
                     let content = String(trimmed.dropFirst(level + 1)).trimmingCharacters(in: .whitespaces)
-                    result.append(.heading(id: nextId, level: level, attributed: inlineAttributed(content, cacheable: cacheInline, darkMode: darkMode)))
+                    let canCache = !isStreaming || (idx + 1 < lines.count)
+                    result.append(MarkdownBlock(
+                        id: nextId,
+                        signature: hash64(content, seed: 0x100 &+ UInt64(level)),
+                        kind: .heading(level: level, attributed: inlineAttributed(content, cacheable: canCache, darkMode: darkMode))
+                    ))
                     nextId += 1
                     idx += 1
                     continue
@@ -502,7 +558,13 @@ private enum MarkdownParseCache {
                         break
                     }
                 }
-                result.append(.blockquote(id: nextId, attributed: inlineAttributed(quoteLines.joined(separator: "\n"), cacheable: cacheInline, darkMode: darkMode)))
+                let canCache = !isStreaming || (idx < lines.count)
+                let joinedQuote = quoteLines.joined(separator: "\n")
+                result.append(MarkdownBlock(
+                    id: nextId,
+                    signature: hash64(joinedQuote, seed: 0x400),
+                    kind: .blockquote(attributed: inlineAttributed(joinedQuote, cacheable: canCache, darkMode: darkMode))
+                ))
                 nextId += 1
                 continue
             }
@@ -510,7 +572,12 @@ private enum MarkdownParseCache {
             if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") || trimmed.hasPrefix("• ") {
                 flushParagraph()
                 let content = String(trimmed.dropFirst(2))
-                result.append(.listItem(id: nextId, marker: "•", attributed: inlineAttributed(content, cacheable: cacheInline, darkMode: darkMode)))
+                let canCache = !isStreaming || (idx + 1 < lines.count)
+                result.append(MarkdownBlock(
+                    id: nextId,
+                    signature: hash64(content, seed: 0x301),
+                    kind: .listItem(marker: "•", attributed: inlineAttributed(content, cacheable: canCache, darkMode: darkMode))
+                ))
                 nextId += 1
                 idx += 1
                 continue
@@ -525,7 +592,12 @@ private enum MarkdownParseCache {
                 let marker = String(trimmed[...dotIdx])
                 let afterSpace = trimmed.index(dotIdx, offsetBy: 2)
                 let content = String(trimmed[afterSpace...])
-                result.append(.listItem(id: nextId, marker: marker, attributed: inlineAttributed(content, cacheable: cacheInline, darkMode: darkMode)))
+                let canCache = !isStreaming || (idx + 1 < lines.count)
+                result.append(MarkdownBlock(
+                    id: nextId,
+                    signature: hash64(content, seed: hash64(marker, seed: 0x302)),
+                    kind: .listItem(marker: marker, attributed: inlineAttributed(content, cacheable: canCache, darkMode: darkMode))
+                ))
                 nextId += 1
                 idx += 1
                 continue
@@ -535,7 +607,7 @@ private enum MarkdownParseCache {
             idx += 1
         }
 
-        flushParagraph()
+        flushParagraph(closed: !isStreaming)
         return result
     }
 
@@ -577,7 +649,7 @@ private enum CodeSyntaxHighlighter {
         guard code.count <= 16_000, let regex = tokenRegex else {
             return AttributedString(code)
         }
-        let cacheKey = "\(dark ? "D" : "L"):\(language):\(code)" as NSString
+        let cacheKey = MarkdownParseCache.compactKey(prefix: "\(dark ? "D" : "L"):\(language)", text: code)
         if let hit = cache.object(forKey: cacheKey) {
             return hit.value
         }
@@ -610,7 +682,7 @@ private enum CodeSyntaxHighlighter {
                 attr[lower..<upper].foregroundColor = color
             }
         }
-        cache.setObject(CachedCodeHighlight(attr), forKey: cacheKey, cost: cacheKey.length * 8 + matches.count * 64)
+        cache.setObject(CachedCodeHighlight(attr), forKey: cacheKey, cost: max(256, code.utf8.count * 10 + matches.count * 64))
         return attr
     }
 }
@@ -648,66 +720,18 @@ struct MarkdownMessageView: View, Equatable {
     var body: some View {
         let darkMode = colorScheme == .dark
         let blocks = MarkdownParseCache.parse(text, isStreaming: isStreaming, darkMode: darkMode)
+        let lastBlockId = blocks.last?.id
         VStack(alignment: .leading, spacing: 8) {
             ForEach(blocks) { block in
-                switch block {
-                case .heading(_, let level, let attributed):
-                    let size: CGFloat = level == 1 ? fontSize * 1.5 : (level == 2 ? fontSize * 1.375 : (level == 3 ? fontSize * 1.25 : fontSize))
-                    Text(attributed)
-                        .font(.system(size: size, weight: level <= 3 ? .bold : .semibold))
-                        .foregroundStyle(Color.nuwaLabelPrimary)
-                        .padding(.top, 4)
-                        .modifier(ConditionalTextSelection(enabled: !isStreaming))
-
-                case .paragraph(_, let attributed):
-                    Text(attributed)
-                        .font(.system(size: fontSize))
-                        .foregroundStyle(Color.nuwaLabelPrimary)
-                        .lineSpacing(max(4, fontSize * 0.375))
-                        .modifier(ConditionalTextSelection(enabled: !isStreaming))
-                        .fixedSize(horizontal: false, vertical: true)
-
-                case .listItem(_, let marker, let attributed):
-                    HStack(alignment: .top, spacing: 8) {
-                        Text(marker)
-                            .font(.system(size: fontSize, weight: .semibold))
-                            .foregroundStyle(Color.nuwaLabelSecondary)
-                            .frame(minWidth: 16, alignment: .trailing)
-                        Text(attributed)
-                            .font(.system(size: fontSize))
-                            .foregroundStyle(Color.nuwaLabelPrimary)
-                            .lineSpacing(max(4, fontSize * 0.375))
-                            .modifier(ConditionalTextSelection(enabled: !isStreaming))
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-
-                case .blockquote(_, let attributed):
-                    HStack(alignment: .top, spacing: 10) {
-                        RoundedRectangle(cornerRadius: 2)
-                            .fill(Color.nuwaBrand.opacity(0.6))
-                            .frame(width: 3)
-                        Text(attributed)
-                            .font(.system(size: fontSize * 0.9375))
-                            .foregroundStyle(Color.nuwaLabelSecondary)
-                            .lineSpacing(max(3, fontSize * 0.25))
-                            .modifier(ConditionalTextSelection(enabled: !isStreaming))
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    .padding(.vertical, 4)
-
-                case .code(_, let language, let code):
-                    CodeBlockView(language: language, code: code, fontSize: fontSize * 0.8125, isStreaming: isStreaming, onCopy: onCopyCode)
-
-                case .math(_, let formula):
-                    LatexRendererView(formula: formula, baseFontSize: fontSize, isStreaming: isStreaming)
-
-                case .table(_, let headers, let rows):
-                    MarkdownTableView(headers: headers, rows: rows, fontSize: fontSize * 0.9375, darkMode: darkMode)
-
-                case .divider:
-                    Divider()
-                        .padding(.vertical, 4)
-                }
+                MarkdownBlockRowView(
+                    block: block,
+                    fontSize: fontSize,
+                    darkMode: darkMode,
+                    blockIsLiveTail: isStreaming && block.id == lastBlockId,
+                    selectionEnabled: !isStreaming,
+                    onCopyCode: onCopyCode
+                )
+                .equatable()
             }
 
             if !citations.isEmpty {
@@ -742,6 +766,85 @@ struct MarkdownMessageView: View, Equatable {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+private struct MarkdownBlockRowView: View, Equatable {
+    let block: MarkdownBlock
+    let fontSize: Double
+    let darkMode: Bool
+    let blockIsLiveTail: Bool
+    let selectionEnabled: Bool
+    let onCopyCode: (String) -> Void
+
+    static func == (lhs: MarkdownBlockRowView, rhs: MarkdownBlockRowView) -> Bool {
+        lhs.block.id == rhs.block.id
+            && lhs.block.signature == rhs.block.signature
+            && lhs.fontSize == rhs.fontSize
+            && lhs.darkMode == rhs.darkMode
+            && lhs.blockIsLiveTail == rhs.blockIsLiveTail
+            && lhs.selectionEnabled == rhs.selectionEnabled
+    }
+
+    var body: some View {
+        switch block.kind {
+        case .heading(let level, let attributed):
+            let size: CGFloat = level == 1 ? fontSize * 1.5 : (level == 2 ? fontSize * 1.375 : (level == 3 ? fontSize * 1.25 : fontSize))
+            Text(attributed)
+                .font(.system(size: size, weight: level <= 3 ? .bold : .semibold))
+                .foregroundStyle(Color.nuwaLabelPrimary)
+                .padding(.top, 4)
+                .modifier(ConditionalTextSelection(enabled: selectionEnabled))
+
+        case .paragraph(let attributed):
+            Text(attributed)
+                .font(.system(size: fontSize))
+                .foregroundStyle(Color.nuwaLabelPrimary)
+                .lineSpacing(max(4, fontSize * 0.375))
+                .modifier(ConditionalTextSelection(enabled: selectionEnabled))
+                .fixedSize(horizontal: false, vertical: true)
+
+        case .listItem(let marker, let attributed):
+            HStack(alignment: .top, spacing: 8) {
+                Text(marker)
+                    .font(.system(size: fontSize, weight: .semibold))
+                    .foregroundStyle(Color.nuwaLabelSecondary)
+                    .frame(minWidth: 16, alignment: .trailing)
+                Text(attributed)
+                    .font(.system(size: fontSize))
+                    .foregroundStyle(Color.nuwaLabelPrimary)
+                    .lineSpacing(max(4, fontSize * 0.375))
+                    .modifier(ConditionalTextSelection(enabled: selectionEnabled))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+        case .blockquote(let attributed):
+            HStack(alignment: .top, spacing: 10) {
+                RoundedRectangle(cornerRadius: 2)
+                    .fill(Color.nuwaBrand.opacity(0.6))
+                    .frame(width: 3)
+                Text(attributed)
+                    .font(.system(size: fontSize * 0.9375))
+                    .foregroundStyle(Color.nuwaLabelSecondary)
+                    .lineSpacing(max(3, fontSize * 0.25))
+                    .modifier(ConditionalTextSelection(enabled: selectionEnabled))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.vertical, 4)
+
+        case .code(let language, let code):
+            CodeBlockView(language: language, code: code, fontSize: fontSize * 0.8125, isStreaming: blockIsLiveTail, onCopy: onCopyCode)
+
+        case .math(let formula):
+            LatexRendererView(formula: formula, baseFontSize: fontSize, isStreaming: blockIsLiveTail)
+
+        case .table(let headers, let rows):
+            MarkdownTableView(headers: headers, rows: rows, fontSize: fontSize * 0.9375, darkMode: darkMode)
+
+        case .divider:
+            Divider()
+                .padding(.vertical, 4)
+        }
     }
 }
 

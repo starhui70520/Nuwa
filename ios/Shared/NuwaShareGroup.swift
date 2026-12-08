@@ -59,10 +59,10 @@ enum NuwaShareGroup {
                 options: [.skipsHiddenFiles]
               )
         else { return }
-        let cutoff = Date().addingTimeInterval(-seconds)
+        let cutoffTs = Date().addingTimeInterval(-seconds).timeIntervalSinceReferenceDate
         for dir in entries {
             let created = (try? dir.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast
-            if created < cutoff {
+            if created.timeIntervalSinceReferenceDate < cutoffTs {
                 try? FileManager.default.removeItem(at: dir)
             }
         }

@@ -607,13 +607,18 @@ struct ChatSession: Identifiable, Codable, Equatable {
     mutating func appendBranch(parentId: UUID?, newMessages: [ChatMessage]) {
         ensureTreeNormalized()
         guard let first = newMessages.first else { return }
-        if parentId == nil {
-            rootMessageId = first.id
-        } else if let pIdx = messages.firstIndex(where: { $0.id == parentId }) {
+        let resolvedParentId: UUID?
+        if let parentId, let pIdx = messages.firstIndex(where: { $0.id == parentId }) {
             messages[pIdx].selectedChildId = first.id
+            resolvedParentId = parentId
+        } else {
+            // If parentId is nil or dangling (e.g. from a malformed imported tree), attach as root
+            // so the edited/new branch is NEVER silently orphaned out of visibleMessages().
+            rootMessageId = first.id
+            resolvedParentId = nil
         }
         for (offset, var msg) in newMessages.enumerated() {
-            msg.parentId = offset == 0 ? parentId : newMessages[offset - 1].id
+            msg.parentId = offset == 0 ? resolvedParentId : newMessages[offset - 1].id
             msg.selectedChildId = offset + 1 < newMessages.count ? newMessages[offset + 1].id : nil
             messages.append(msg)
         }

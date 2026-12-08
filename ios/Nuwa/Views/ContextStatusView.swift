@@ -119,12 +119,15 @@ struct ContextMemorySheetView: View {
 
     var body: some View {
         let session = chatStore.sessions.first(where: { $0.id == sessionId })
-        let visible = session?.hasLoadedMessages == true ? (session?.visibleMessages() ?? []) : []
-        let stats = ContextCompaction.inspectContextStats(
-            visibleMessages: visible,
-            compactions: session?.compactions,
-            compactionsUpdatedAt: session?.compactionsUpdatedAt
-        )
+        let cachedTimeline = (chatStore.activeSessionId == sessionId) ? chatStore.activeTimeline : nil
+        let visible: [ChatMessage] = cachedTimeline?.messages
+            ?? (session?.hasLoadedMessages == true ? (session?.visibleMessages() ?? []) : [])
+        let stats: ContextStats = cachedTimeline?.contextStats
+            ?? ContextCompaction.inspectContextStats(
+                visibleMessages: visible,
+                compactions: session?.compactions,
+                compactionsUpdatedAt: session?.compactionsUpdatedAt
+            )
         let autoCompactEnabled = settings.autoCompactEnabled && session?.autoCompact == true
         let compactProgress = chatStore.compactingProgress[sessionId]
         let compacting = compactProgress != nil

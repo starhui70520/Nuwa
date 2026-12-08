@@ -101,6 +101,7 @@ struct SessionDrawerView: View {
     }
 
     private var validSelectedIds: Set<UUID> {
+        guard !selectedIds.isEmpty else { return [] }
         let existing = Set(listStore.summaries.map(\.id))
         return selectedIds.intersection(existing)
     }

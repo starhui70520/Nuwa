@@ -198,7 +198,7 @@ final class PlatformAuthViewController: UIViewController, WKNavigationDelegate {
             return
         }
         let queryItems = URLComponents(string: urlString)?.queryItems ?? []
-        let query = Dictionary(uniqueKeysWithValues: queryItems.map { ($0.name, $0.value ?? "") })
+        let query = Dictionary(queryItems.map { ($0.name, $0.value ?? "") }, uniquingKeysWith: { _, latest in latest })
         guard query["state"] == state, let code = query["code"], !code.isEmpty else {
             showToast("授权回调校验失败，请重试")
             return

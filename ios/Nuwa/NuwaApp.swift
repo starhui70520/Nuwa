@@ -51,6 +51,8 @@ struct NuwaApp: App {
                 AttachmentStore.purgeThumbnailCache()
                 MarkdownMessageView.purgeRenderCaches()
                 LatexParser.purgeCache()
+                URLCache.shared.removeAllCachedResponses()
+                chatStore.handleMemoryWarning()
             }
             .nuwaOnChange(of: scenePhase) { phase in
                 if phase == .active {

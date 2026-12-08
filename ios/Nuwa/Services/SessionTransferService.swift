@@ -44,13 +44,12 @@ enum NuwaShareTypes {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let stem = sanitizedFileStem(for: session.title)
         let url = folder.appendingPathComponent("\(stem).\(sessionExtension)")
-        let zipData = try DeepSeekZipExporter.exportSessionsToZip([session])
-        try zipData.write(to: url, options: [.atomic])
+        try DeepSeekZipExporter.exportSessionsToZipFile(at: url, sessions: [session])
         return url
     }
 
     private static func cleanupStaleExports() {
-        let cutoff = Date().addingTimeInterval(-600)
+        let cutoffTs = Date().addingTimeInterval(-600).timeIntervalSinceReferenceDate
         guard let items = try? FileManager.default.contentsOfDirectory(
             at: shareTempRoot,
             includingPropertiesForKeys: [.creationDateKey],
@@ -58,7 +57,7 @@ enum NuwaShareTypes {
         ) else { return }
         for item in items {
             let created = (try? item.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast
-            if created < cutoff {
+            if created.timeIntervalSinceReferenceDate < cutoffTs {
                 try? FileManager.default.removeItem(at: item)
             }
         }
@@ -87,31 +86,38 @@ struct IncomingFileRequest: Identifiable, Equatable {
     }
 }
 
+struct ShareableSessionDescriptor: Equatable, Sendable {
+    let id: UUID
+    let title: String
+    let messageCount: Int
+    let updatedAtTs: TimeInterval
+}
+
 private final class SessionSnapshotBox: @unchecked Sendable {
     private let lock = NSLock()
-    private var session: ChatSession?
+    private var descriptor: ShareableSessionDescriptor?
     private var eligible = false
     private var configuration: UIActivityItemsConfiguration?
 
-    func update(session: ChatSession?, eligible: Bool, configuration: UIActivityItemsConfiguration?) {
+    func update(descriptor: ShareableSessionDescriptor?, eligible: Bool, configuration: UIActivityItemsConfiguration?) {
         lock.lock()
-        self.session = session
+        self.descriptor = eligible ? descriptor : nil
         self.eligible = eligible
-        self.configuration = configuration
+        self.configuration = eligible ? configuration : nil
         lock.unlock()
     }
 
-    func currentShareableSession() -> ChatSession? {
+    func currentDescriptor() -> ShareableSessionDescriptor? {
         lock.lock()
         defer { lock.unlock() }
-        guard eligible, let session, !session.messages.isEmpty else { return nil }
-        return session
+        guard eligible, let descriptor, descriptor.messageCount > 0 else { return nil }
+        return descriptor
     }
 
     func currentConfiguration() -> UIActivityItemsConfiguration? {
         lock.lock()
         defer { lock.unlock() }
-        guard eligible, let session, !session.messages.isEmpty else { return nil }
+        guard eligible, let descriptor, descriptor.messageCount > 0 else { return nil }
         return configuration
     }
 }
@@ -268,18 +274,31 @@ final class ProximitySessionShareCoordinator: NSObject, UIActivityItemsConfigura
         snapshotBox.currentConfiguration()
     }
 
-    func update(session: ChatSession?, eligible: Bool) {
-        let shareable = eligible ? session.flatMap { $0.messages.isEmpty ? nil : $0 } : nil
-        let nextKey = shareable.map { "\($0.id.uuidString):\($0.title):\($0.messages.count):\($0.updatedAt.timeIntervalSince1970)" }
+    func update(
+        descriptor: ShareableSessionDescriptor?,
+        eligible: Bool,
+        loadSession: @escaping @Sendable (UUID) async throws -> ChatSession
+    ) {
+        let shareable = eligible ? descriptor.flatMap { $0.messageCount > 0 ? $0 : nil } : nil
+        let nextKey = shareable.map { "\($0.id.uuidString):\($0.title):\($0.messageCount):\($0.updatedAtTs)" }
         if nextKey == cachedKey {
-            snapshotBox.update(session: session, eligible: eligible, configuration: cachedConfiguration)
-            attachToActiveScenes(configuration: cachedConfiguration)
+            snapshotBox.update(descriptor: shareable, eligible: eligible, configuration: cachedConfiguration)
+            attachToActiveScenes(configuration: eligible ? cachedConfiguration : nil)
             return
         }
         cachedKey = nextKey
-        cachedConfiguration = shareable.map { Self.makeConfiguration(for: $0, snapshotBox: snapshotBox) }
-        snapshotBox.update(session: session, eligible: eligible, configuration: cachedConfiguration)
+        cachedConfiguration = shareable.map {
+            Self.makeLazyConfiguration(descriptor: $0, snapshotBox: snapshotBox, loadSession: loadSession)
+        }
+        snapshotBox.update(descriptor: shareable, eligible: eligible, configuration: cachedConfiguration)
         attachToActiveScenes(configuration: cachedConfiguration)
+    }
+
+    func purgeCachedConfiguration() {
+        cachedKey = nil
+        cachedConfiguration = nil
+        snapshotBox.update(descriptor: nil, eligible: false, configuration: nil)
+        attachToActiveScenes(configuration: nil)
     }
 
     private func attachToActiveScenes(configuration: UIActivityItemsConfiguration?) {
@@ -292,15 +311,69 @@ final class ProximitySessionShareCoordinator: NSObject, UIActivityItemsConfigura
         }
     }
 
+    private static func makeLazyConfiguration(
+        descriptor: ShareableSessionDescriptor,
+        snapshotBox: SessionSnapshotBox,
+        loadSession: @escaping @Sendable (UUID) async throws -> ChatSession
+    ) -> UIActivityItemsConfiguration {
+        let displayTitle = descriptor.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "Nuwa 对话"
+            : descriptor.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let stem = NuwaShareTypes.sanitizedFileStem(for: displayTitle)
+        let fallbackId = descriptor.id
+
+        let provider = NSItemProvider()
+        provider.suggestedName = stem
+        provider.registerFileRepresentation(
+            forTypeIdentifier: NuwaShareTypes.sessionUTI,
+            fileOptions: [],
+            visibility: .all
+        ) { completion in
+            Task.detached(priority: .userInitiated) {
+                do {
+                    let targetId = snapshotBox.currentDescriptor()?.id ?? fallbackId
+                    let session = try await loadSession(targetId)
+                    let fileURL = try NuwaShareTypes.writeTemporarySessionArchive(for: session)
+                    completion(fileURL, false, nil)
+                } catch {
+                    completion(nil, false, error)
+                }
+            }
+            return nil
+        }
+
+        let config = UIActivityItemsConfiguration(itemProviders: [provider])
+        config.metadataProvider = { key in
+            switch key {
+            case .title:
+                return displayTitle
+            case .messageBody:
+                return "Nuwa 对话记录（\(descriptor.messageCount) 条消息）"
+            default:
+                return nil
+            }
+        }
+        let iconImage = UIImage(named: "NuwaLogo")
+        config.perItemMetadataProvider = { _, key in
+            guard key == .linkPresentationMetadata else { return nil }
+            let metadata = LPLinkMetadata()
+            metadata.title = displayTitle
+            metadata.originalURL = URL(fileURLWithPath: "/\(stem).\(NuwaShareTypes.sessionExtension)")
+            if let iconImage {
+                metadata.iconProvider = NSItemProvider(object: iconImage)
+            }
+            return metadata
+        }
+        return config
+    }
+
     private static func makeConfiguration(
-        for session: ChatSession,
-        snapshotBox: SessionSnapshotBox? = nil
+        for session: ChatSession
     ) -> UIActivityItemsConfiguration {
         let displayTitle = session.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? "Nuwa 对话"
             : session.title.trimmingCharacters(in: .whitespacesAndNewlines)
         let stem = NuwaShareTypes.sanitizedFileStem(for: displayTitle)
-        let fallbackSession = session
 
         let provider = NSItemProvider()
         provider.suggestedName = stem
@@ -311,8 +384,7 @@ final class ProximitySessionShareCoordinator: NSObject, UIActivityItemsConfigura
         ) { completion in
             DispatchQueue.global(qos: .userInitiated).async {
                 do {
-                    let target = snapshotBox?.currentShareableSession() ?? fallbackSession
-                    let fileURL = try NuwaShareTypes.writeTemporarySessionArchive(for: target)
+                    let fileURL = try NuwaShareTypes.writeTemporarySessionArchive(for: session)
                     completion(fileURL, false, nil)
                 } catch {
                     completion(nil, false, error)

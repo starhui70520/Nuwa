@@ -276,7 +276,7 @@ enum ShareLinkImporter {
             rootMessageId: rootId,
             messages: messages,
             createdAt: firstTs,
-            updatedAt: max(now, lastTs)
+            updatedAt: now.timeIntervalSinceReferenceDate >= lastTs.timeIntervalSinceReferenceDate ? now : lastTs
         )
     }
 

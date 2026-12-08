@@ -15,8 +15,7 @@ struct ChatComposerView: View {
     let isGenerating: Bool
     let isRecording: Bool
     let isTranscribing: Bool
-    let recordingSeconds: Int
-    let audioLevel: Float
+    let speechMeter: SpeechMeterStore
     let hapticFeedbackEnabled: Bool
     let allowPressEffect: Bool
     let onSend: () -> Void
@@ -62,7 +61,7 @@ struct ChatComposerView: View {
 
                 // Recording waveform spectrum OR TextField
                 if isRecording {
-                    VoiceSpectrumBar(level: audioLevel, seconds: recordingSeconds, onCancel: onCancelVoice)
+                    VoiceSpectrumBar(meter: speechMeter, onCancel: onCancelVoice)
                         .frame(minHeight: 40)
                 } else if #available(iOS 16.0, *) {
                     TextField(L10n.t("placeholder", locale: locale), text: $text, axis: .vertical)
@@ -187,6 +186,12 @@ struct ChatComposerView: View {
                 recentPhotos.loadRecentPhotos(limit: 16)
             } else {
                 pickingPhotoIds.removeAll()
+                recentPhotos.purgeThumbnails()
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+            if !isAttachmentPanelOpen {
+                recentPhotos.purgeThumbnails()
             }
         }
         .modifier(ComposerPhotoPickerModifier(isPresented: $showPhotoPicker, onPicked: onPickPhotos))
@@ -562,12 +567,13 @@ struct ChatComposerView: View {
 
 /// Live animated audio waveform bar matching chat-demo/src/components/chatInput/Spectrum.tsx
 private struct VoiceSpectrumBar: View {
-    let level: Float
-    let seconds: Int
+    @ObservedObject var meter: SpeechMeterStore
     let onCancel: () -> Void
     @Environment(\.nuwaFontScale) private var fontScale
 
     var body: some View {
+        let level = meter.audioLevel
+        let seconds = meter.recordingSeconds
         HStack(spacing: 12) {
             Button(action: onCancel) {
                 Image(systemName: "xmark")

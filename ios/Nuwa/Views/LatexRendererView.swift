@@ -103,6 +103,11 @@ private final class CachedLatexAST: NSObject {
     init(_ nodes: [LatexNode]) { self.nodes = nodes }
 }
 
+private final class CachedLatexInline: NSObject {
+    let value: AttributedString
+    init(_ value: AttributedString) { self.value = value }
+}
+
 // MARK: - Recursive-Descent LaTeX / KaTeX Parser
 
 enum LatexParser {
@@ -113,20 +118,39 @@ enum LatexParser {
         return c
     }()
 
+    private static let inlineCache: NSCache<NSString, CachedLatexInline> = {
+        let c = NSCache<NSString, CachedLatexInline>()
+        c.countLimit = ChatMemoryBudget.isConstrainedDevice ? 128 : 384
+        c.totalCostLimit = (ChatMemoryBudget.isConstrainedDevice ? 256 : 1024) * 1024
+        return c
+    }()
+
     static func purgeCache() {
         cache.removeAllObjects()
+        inlineCache.removeAllObjects()
+    }
+
+    private static func compactKey(prefix: String, text: String) -> NSString {
+        var h1: UInt64 = 0xcbf29ce484222325
+        var h2: UInt64 = 0x84222325cbf29ce4
+        for byte in text.utf8 {
+            let b = UInt64(byte)
+            h1 = (h1 ^ b) &* 0x100000001b3
+            h2 = (h2 ^ (b &+ 31)) &* 0x100000001b3
+        }
+        return "\(prefix):\(text.utf8.count):\(String(h1, radix: 16)):\(String(h2, radix: 16))" as NSString
     }
 
     fileprivate static func parse(_ source: String, cacheable: Bool = true) -> [LatexNode] {
         let cleaned = stripOuterDelimiters(source)
-        let key = cleaned as NSString
+        let key = compactKey(prefix: "AST", text: cleaned)
         if cacheable, let hit = cache.object(forKey: key) {
             return hit.nodes
         }
         var state = ParserState(cleaned)
         let nodes = state.parseSequence(stopAt: nil, depth: 0)
         if cacheable {
-            cache.setObject(CachedLatexAST(nodes), forKey: key, cost: key.length * 16)
+            cache.setObject(CachedLatexAST(nodes), forKey: key, cost: max(256, cleaned.utf8.count * 16))
         }
         return nodes
     }
@@ -148,9 +172,14 @@ enum LatexParser {
     /// Converts inline `$...$` / `\(...\)` expressions into styled AttributedString segments
     /// (colors, bubbles, bold/italic, Greek symbols, superscripts/subscripts) inside normal paragraphs.
     static func inlineAttributed(from formula: String, darkMode: Bool) -> AttributedString {
+        let key = compactKey(prefix: darkMode ? "ID" : "IL", text: formula)
+        if let hit = inlineCache.object(forKey: key) {
+            return hit.value
+        }
         let nodes = parse(formula, cacheable: false)
         var output = AttributedString()
         appendInline(nodes: nodes, style: LatexStyle(), darkMode: darkMode, into: &output)
+        inlineCache.setObject(CachedLatexInline(output), forKey: key, cost: max(128, formula.utf8.count * 12))
         return output
     }
 
@@ -273,7 +302,9 @@ enum LatexParser {
 private struct ParserState {
     let chars: [Character]
     var index: Int = 0
+    var emittedNodes: Int = 0
     private static let maxDepth = 24
+    private static let maxNodes = 1200
 
     init(_ input: String) {
         self.chars = Array(input)
@@ -362,7 +393,7 @@ private struct ParserState {
     }
 
     mutating func parseSequence(stopAt: Character?, depth: Int, stopAtEndEnv: String? = nil) -> [LatexNode] {
-        guard depth < Self.maxDepth else { return [] }
+        guard depth < Self.maxDepth, emittedNodes < Self.maxNodes else { return [] }
         var nodes: [LatexNode] = []
         var textBuf = ""
 
@@ -373,7 +404,7 @@ private struct ParserState {
             }
         }
 
-        while index < chars.count {
+        while index < chars.count && (emittedNodes + nodes.count) < Self.maxNodes {
             if let stopAt, chars[index] == stopAt {
                 index += 1
                 break
@@ -466,6 +497,7 @@ private struct ParserState {
                 flushText()
                 if let node = parseCommand(depth: depth + 1) {
                     nodes.append(node)
+                    emittedNodes += 1
                 }
                 continue
             }
@@ -475,6 +507,7 @@ private struct ParserState {
         }
 
         flushText()
+        emittedNodes += nodes.count
         return coalesceNodes(nodes)
     }
 
@@ -652,7 +685,7 @@ private struct ParserState {
             if delim == "." { return nil }
             if delim == "\\" {
                 let dCmd = readCommandName()
-                return .text(symbolMap[dCmd] ?? dCmd)
+                return .text(Self.symbolMap[dCmd] ?? dCmd)
             }
             return .text(String(delim))
 
@@ -665,7 +698,7 @@ private struct ParserState {
             return .lineBreak(extraSpacing: 0)
 
         default:
-            if let sym = symbolMap[cmd] {
+            if let sym = Self.symbolMap[cmd] {
                 return .text(sym)
             }
             return .text(cmd)
@@ -940,7 +973,7 @@ private struct ParserState {
         guard !s.isEmpty, s != "none", s != "transparent" else { return nil }
 
         // Named CSS / LaTeX colors
-        if let named = namedColors[s] {
+        if let named = Self.namedColors[s] {
             return named
         }
 
@@ -981,8 +1014,7 @@ private struct ParserState {
         }
     }
 
-    private var namedColors: [String: LatexColor] {
-        [
+    private static let namedColors: [String: LatexColor] = [
             "black": LatexColor(r: 0.08, g: 0.08, b: 0.09, a: 1),
             "white": LatexColor(r: 1, g: 1, b: 1, a: 1),
             "red": LatexColor(r: 0.90, g: 0.22, b: 0.22, a: 1),
@@ -1011,10 +1043,8 @@ private struct ParserState {
             "olive": LatexColor(r: 0.50, g: 0.52, b: 0.16, a: 1),
             "maroon": LatexColor(r: 0.52, g: 0.10, b: 0.14, a: 1),
         ]
-    }
 
-    private var symbolMap: [String: String] {
-        [
+    private static let symbolMap: [String: String] = [
             // Greek lowercase
             "alpha": "α", "beta": "β", "gamma": "γ", "delta": "δ", "epsilon": "ε", "varepsilon": "ε",
             "zeta": "ζ", "eta": "η", "theta": "θ", "vartheta": "ϑ", "iota": "ι", "kappa": "κ",
@@ -1053,7 +1083,6 @@ private struct ParserState {
             "sup": "sup", "inf": "inf", "det": "det", "gcd": "gcd", "arg": "arg", "deg": "deg",
             "mod": "mod", "bmod": "mod", "pmod": "mod",
         ]
-    }
 }
 
 // MARK: - SwiftUI Renderer View

@@ -7,12 +7,11 @@ final class TimelineStreamingCoordinator {
     var onLiveRowUpdated: (() -> Void)?
 }
 
-struct ChatTimelineAppearance {
+struct ChatTimelineAppearance: Equatable {
     let fontSize: Double
     let locale: AppLocale
     let isGenerating: Bool
     let editingMessageID: UUID?
-    let editDraft: String
     let disclosureOverrides: [UUID: Bool]
     let compactionAfterMessage: [UUID: CompactionSpan]
     let compactionExpandedIDs: Set<UUID>
@@ -21,6 +20,7 @@ struct ChatTimelineAppearance {
 
 struct ChatTimeline<Row: View>: View {
     @Binding var isAtBottom: Bool
+    let timelineVersion: UInt64
     let messages: [ChatMessage]
     let versions: [UUID: MessageVersionInfo]
     let appearance: ChatTimelineAppearance
@@ -71,6 +71,7 @@ struct ChatTimeline<Row: View>: View {
     private var collectionView: some View {
         let base = TimelineCollection(
             isAtBottom: $isAtBottom,
+            timelineVersion: timelineVersion,
             messages: messages,
             versions: versions,
             appearance: appearance,
@@ -104,6 +105,7 @@ struct ChatTimeline<Row: View>: View {
 
 private struct TimelineCollection<Row: View>: UIViewRepresentable {
     @Binding var isAtBottom: Bool
+    let timelineVersion: UInt64
     let messages: [ChatMessage]
     let versions: [UUID: MessageVersionInfo]
     let appearance: ChatTimelineAppearance
@@ -177,6 +179,9 @@ private struct TimelineCollection<Row: View>: UIViewRepresentable {
     @MainActor
     final class Coordinator: NSObject, UICollectionViewDelegate, UIGestureRecognizerDelegate {
         private var input: TimelineCollection
+        private var renderedVersion: UInt64 = .max
+        private var renderedAppearance: ChatTimelineAppearance?
+        private var renderedColorScheme: ColorScheme?
         private var renderedMessages: [ChatMessage] = []
         private var indices: [UUID: Int] = [:]
         private var itemIDs: [UUID] = []
@@ -242,7 +247,10 @@ private struct TimelineCollection<Row: View>: UIViewRepresentable {
             }
 
             var reloadedFromEmpty = false
-            if renderedMessages != updated.messages {
+            let messagesChanged = renderedVersion != updated.timelineVersion
+                || renderedMessages.count != updated.messages.count
+                || renderedMessages.last?.id != updated.messages.last?.id
+            if messagesChanged {
                 var uniqueIds: [UUID] = []
                 uniqueIds.reserveCapacity(updated.messages.count)
                 var nextIndices = [UUID: Int](minimumCapacity: updated.messages.count)
@@ -250,6 +258,7 @@ private struct TimelineCollection<Row: View>: UIViewRepresentable {
                     nextIndices[message.id] = index
                     uniqueIds.append(message.id)
                 }
+                renderedVersion = updated.timelineVersion
                 renderedMessages = updated.messages
                 indices = nextIndices
                 if itemIDs != uniqueIds {
@@ -270,6 +279,11 @@ private struct TimelineCollection<Row: View>: UIViewRepresentable {
                 view.setNeedsLayout()
             }
 
+            let appearanceChanged = renderedAppearance != updated.appearance
+            let colorSchemeChanged = renderedColorScheme != updated.colorScheme
+            renderedAppearance = updated.appearance
+            renderedColorScheme = updated.colorScheme
+
             if disclosureToggled {
                 UIView.performWithoutAnimation {
                     for case let cell as TimelineCell<Row> in view.visibleCells {
@@ -281,7 +295,7 @@ private struct TimelineCollection<Row: View>: UIViewRepresentable {
                 if !view.isNearBottom {
                     publish(false, from: view)
                 }
-            } else if !reloadedFromEmpty {
+            } else if !reloadedFromEmpty && (messagesChanged || appearanceChanged || colorSchemeChanged) {
                 for case let cell as TimelineCell<Row> in view.visibleCells {
                     if let id = cell.key?.message.id { configure(cell, id: id) }
                 }
@@ -313,7 +327,7 @@ private struct TimelineCollection<Row: View>: UIViewRepresentable {
                 locale: appearance.locale,
                 isGenerating: appearance.isGenerating,
                 isLast: isLast,
-                editDraft: appearance.editingMessageID == id ? appearance.editDraft : nil,
+                isEditing: appearance.editingMessageID == id,
                 disclosureExpanded: appearance.disclosureOverrides[id],
                 compactionSpan: compactionSpan,
                 compactionExpanded: compactionSpan.map { appearance.compactionExpandedIDs.contains($0.id) } ?? false,
@@ -397,7 +411,7 @@ private struct TimelineCellKey: Equatable {
     let locale: AppLocale
     let isGenerating: Bool
     let isLast: Bool
-    let editDraft: String?
+    let isEditing: Bool
     let disclosureExpanded: Bool?
     let compactionSpan: CompactionSpan?
     let compactionExpanded: Bool
@@ -495,6 +509,7 @@ private final class TimelineCollectionView: UICollectionView {
     private var isStreaming = false
     private var lastItemIndex = -1
     private var isSyncingStreaming = false
+    private var pendingStreamingSync = false
     private var isReconcilingInsets = false
     private var isInLayoutSubviews = false
     private var isAdjustingOffset = false
@@ -557,9 +572,23 @@ private final class TimelineCollectionView: UICollectionView {
         timelineLayout.lastItemIndex = lastIndex
     }
 
-    /// Synchronously resolves self-sizing + bottom offset in a single non-animated CATransaction
-    /// so live streaming text NEVER shakes or flashes up/down by half a line.
+    /// Coalesces live streaming self-sizing + bottom offset to the next runloop turn (never re-entering
+    /// layout synchronously mid-SwiftUI-update, preventing iOS 26 layout recursion and frame spikes).
     func syncStreamingLayout() {
+        guard !pendingStreamingSync,
+              disclosureAnchor == nil,
+              !isDragging, !isTracking, !isDecelerating,
+              bounds.width > 0, bounds.height > 0
+        else { return }
+        pendingStreamingSync = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.pendingStreamingSync = false
+            self.performCoalescedStreamingSync()
+        }
+    }
+
+    private func performCoalescedStreamingSync() {
         guard !isSyncingStreaming,
               !isInLayoutSubviews,
               disclosureAnchor == nil,
@@ -569,21 +598,33 @@ private final class TimelineCollectionView: UICollectionView {
         isSyncingStreaming = true
         defer { isSyncingStreaming = false }
 
-        UIView.performWithoutAnimation {
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            let lastIP = IndexPath(item: lastItemIndex, section: 0)
-            if lastItemIndex >= 0,
-               isValidIndexPath(lastIP),
-               let cell = cellForItem(at: lastIP) {
-                cell.invalidateIntrinsicContentSize()
-            }
+        if #available(iOS 16.0, *) {
+            // UIHostingConfiguration + selfSizingInvalidation = .enabled automatically invalidates
+            // cell sizing ONLY when line wrapping actually changes intrinsic height, and layoutSubviews()
+            // pins contentOffset to bottomOffset in the same CATransaction. Avoid forcing synchronous
+            // cell.invalidateIntrinsicContentSize() + layoutIfNeeded() on same-line token updates.
+            guard followsLatest && !animatingBoundary else { return }
             setNeedsLayout()
-            layoutIfNeeded()
-            if followsLatest && !animatingBoundary {
+            if abs(contentOffset.y - bottomOffset) > 0.5 {
                 setOffsetImmediate(bottomOffset)
             }
-            CATransaction.commit()
+        } else {
+            UIView.performWithoutAnimation {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                let lastIP = IndexPath(item: lastItemIndex, section: 0)
+                if lastItemIndex >= 0,
+                   isValidIndexPath(lastIP),
+                   let cell = cellForItem(at: lastIP) {
+                    cell.invalidateIntrinsicContentSize()
+                }
+                setNeedsLayout()
+                layoutIfNeeded()
+                if followsLatest && !animatingBoundary {
+                    setOffsetImmediate(bottomOffset)
+                }
+                CATransaction.commit()
+            }
         }
     }
 
