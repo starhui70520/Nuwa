@@ -735,6 +735,8 @@ struct SettingsView: View {
                                 Text("账号登录")
                                     .font(NuwaFont.sized(13, weight: .semibold, scale: fontScale))
                                     .foregroundStyle(.white)
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
                                     .padding(.horizontal, 14)
                                     .padding(.vertical, 8)
                                     .background(Color.nuwaBrand, in: Capsule())
@@ -750,6 +752,7 @@ struct SettingsView: View {
                                     }
                                     .font(NuwaFont.captionMedium(fontScale))
                                     .foregroundStyle(Color.nuwaBrandText)
+                                    .lineLimit(1)
                                     .padding(.horizontal, 12)
                                     .padding(.vertical, 7)
                                     .nuwaPillSurface(selected: true)
@@ -760,11 +763,13 @@ struct SettingsView: View {
                                 }
                                 .font(NuwaFont.captionMedium(fontScale))
                                 .foregroundStyle(.red)
+                                .lineLimit(1)
                                 .padding(.horizontal, 12)
                                 .padding(.vertical, 7)
                                 .nuwaPillSurface(destructive: true)
                                 .buttonStyle(NuwaTactileButtonStyle())
                             }
+                            .fixedSize(horizontal: true, vertical: false)
                         }
                     }
                 }
@@ -1073,11 +1078,13 @@ struct SettingsView: View {
                     }
                     .font(NuwaFont.captionMedium(fontScale))
                     .foregroundStyle(.red)
+                    .lineLimit(1)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 7)
                     .nuwaPillSurface(destructive: true)
                     .buttonStyle(NuwaTactileButtonStyle())
                 }
+                .fixedSize(horizontal: true, vertical: false)
             } else {
                 Button(L10n.t("rcAccountSignInButton", locale: loc)) {
                     showRankChordAuth = true
@@ -1505,7 +1512,7 @@ struct SettingsView: View {
         }()
 
         VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
                 Image(systemName: "wand.and.stars")
                     .font(NuwaFont.sized(16, scale: fontScale))
                     .foregroundStyle(Color.nuwaLabelSecondary)
@@ -1515,14 +1522,18 @@ struct SettingsView: View {
                     Text(L10n.t("visualEffectMode", locale: locale))
                         .font(NuwaFont.rowTitle(fontScale))
                         .foregroundStyle(Color.nuwaLabelPrimary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
                     if let activeBadge {
                         Text(activeBadge)
                             .font(NuwaFont.badge(fontScale))
                             .foregroundStyle(Color.nuwaBrandText)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
                     }
                 }
 
-                Spacer(minLength: 6)
+                Spacer(minLength: 4)
 
                 HStack(spacing: 3) {
                     ForEach(VisualEffectMode.allCases) { mode in
@@ -1537,6 +1548,8 @@ struct SettingsView: View {
                             Text(mode.displayName(locale: locale))
                                 .font(selected ? NuwaFont.captionMedium(fontScale) : NuwaFont.caption(fontScale))
                                 .foregroundStyle(selected ? .white : Color.nuwaLabelSecondary)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                                 .padding(.horizontal, 10)
                                 .frame(minHeight: 30)
                                 .background(
@@ -1548,6 +1561,8 @@ struct SettingsView: View {
                         .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.92))
                     }
                 }
+                .fixedSize(horizontal: true, vertical: false)
+                .layoutPriority(1)
                 .padding(3)
                 .background(Color.nuwaControlFill, in: Capsule())
                 .overlay(
@@ -1559,7 +1574,7 @@ struct SettingsView: View {
             Text(L10n.t(hintKey, locale: locale))
                 .font(NuwaFont.badge(fontScale))
                 .foregroundStyle(Color.nuwaLabelTertiary)
-                .padding(.leading, 34)
+                .padding(.leading, 30)
                 .fixedSize(horizontal: false, vertical: true)
         }
         .padding(.horizontal, 16)
@@ -1782,6 +1797,8 @@ struct SettingsView: View {
                 Text(buttonTitle)
                     .font(NuwaFont.pill(fontScale))
                     .foregroundStyle(primary ? .white : (destructive ? .red : Color.nuwaLabelPrimary))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
                     .padding(.horizontal, 14)
                     .padding(.vertical, 8)
                     .background {
