@@ -171,11 +171,73 @@ enum NuwaFont {
     static func badge(_ scale: CGFloat = 1.0) -> Font { .system(size: 12 * clampedScale(scale), weight: .medium) }
 }
 
-/// Crisp, zero-latency tactile press button style that reliably renders press feedback even on
-/// sub-80ms quick taps inside `ScrollView` / `UICollectionView` on iOS 15–27.
+@MainActor
+private final class TactilePressTracker: ObservableObject {
+    @Published private(set) var visualPressed = false
+
+    private var lastRawPressed = false
+    private var pressBeganAt: CFTimeInterval = 0
+    private var releaseGeneration: UInt64 = 0
+
+    func observe(isPressed: Bool, reduceMotion: Bool, isRow: Bool) {
+        guard isPressed != lastRawPressed else { return }
+        lastRawPressed = isPressed
+
+        if isPressed {
+            releaseGeneration &+= 1
+            pressBeganAt = CACurrentMediaTime()
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                if !self.visualPressed {
+                    var tx = Transaction(
+                        animation: reduceMotion
+                            ? nil
+                            : .spring(response: 0.16, dampingFraction: isRow ? 0.78 : 0.68, blendDuration: 0)
+                    )
+                    tx.disablesAnimations = false
+                    withTransaction(tx) {
+                        self.visualPressed = true
+                    }
+                }
+            }
+        } else {
+            let gen = releaseGeneration
+            let began = pressBeganAt
+            let elapsed = began > 0 ? (CACurrentMediaTime() - began) : 0
+            let remaining = max(0.085, 0.105 - elapsed)
+            DispatchQueue.main.asyncAfter(deadline: .now() + remaining) { [weak self] in
+                guard let self, self.releaseGeneration == gen else { return }
+                var tx = Transaction(
+                    animation: reduceMotion
+                        ? nil
+                        : .spring(
+                            response: isRow ? 0.28 : 0.34,
+                            dampingFraction: isRow ? 0.70 : 0.50,
+                            blendDuration: 0
+                        )
+                )
+                tx.disablesAnimations = false
+                withTransaction(tx) {
+                    self.visualPressed = false
+                }
+            }
+        }
+    }
+
+    func resetImmediate() {
+        releaseGeneration &+= 1
+        lastRawPressed = false
+        if visualPressed {
+            visualPressed = false
+        }
+    }
+}
+
+/// Crisp, zero-latency elastic spring button style that reliably renders press & rebound physics
+/// even on sub-50ms quick taps inside `ScrollView` / `UICollectionView` on iOS 15–27.
 struct NuwaTactileButtonStyle: ButtonStyle {
-    var pressedScale: CGFloat = 0.95
-    var pressedOpacity: Double = 0.72
+    var pressedScale: CGFloat = 0.90
+    var pressedOpacity: Double = 0.80
     var showHighlightFill: Bool = false
     var highlightCornerRadius: CGFloat = 12
 
@@ -197,53 +259,30 @@ struct NuwaTactileButtonStyle: ButtonStyle {
         let highlightCornerRadius: CGFloat
 
         @Environment(\.accessibilityReduceMotion) private var reduceMotion
-        @Environment(\.nuwaVisualTier) private var visualTier
-        @State private var latchedPressed = false
-        @State private var pressBeganAt: CFTimeInterval = 0
-        @State private var releaseGeneration: UInt64 = 0
+        @StateObject private var tracker = TactilePressTracker()
 
-        private var activePressed: Bool {
-            configuration.isPressed || latchedPressed
+        private var isRow: Bool { pressedScale >= 0.975 }
+
+        private var effectiveScale: CGFloat {
+            isRow ? pressedScale : min(pressedScale, 0.90)
         }
 
         var body: some View {
+            let _ = tracker.observe(isPressed: configuration.isPressed, reduceMotion: reduceMotion, isRow: isRow)
+            let activePressed = tracker.visualPressed
+
             configuration.label
                 .background {
                     if showHighlightFill && activePressed {
                         RoundedRectangle(cornerRadius: highlightCornerRadius, style: .continuous)
-                            .fill(Color.primary.opacity(0.06))
+                            .fill(Color.primary.opacity(0.065))
                             .allowsHitTesting(false)
                     }
                 }
-                .scaleEffect(activePressed && !reduceMotion ? pressedScale : 1.0)
+                .scaleEffect(activePressed && !reduceMotion ? effectiveScale : 1.0)
                 .opacity(activePressed ? pressedOpacity : 1.0)
-                .animation(
-                    reduceMotion
-                        ? nil
-                        : (activePressed
-                            ? .easeOut(duration: 0.08)
-                            : (visualTier == .smooth
-                                ? .easeOut(duration: 0.14)
-                                : .spring(response: 0.24, dampingFraction: 0.74))),
-                    value: activePressed
-                )
-                .nuwaOnChange(of: configuration.isPressed) { isPressed in
-                    if isPressed {
-                        releaseGeneration &+= 1
-                        pressBeganAt = CACurrentMediaTime()
-                        if !latchedPressed {
-                            latchedPressed = true
-                        }
-                    } else {
-                        let gen = releaseGeneration
-                        let elapsed = CACurrentMediaTime() - pressBeganAt
-                        let remaining = max(0.016, 0.095 - elapsed)
-                        DispatchQueue.main.asyncAfter(deadline: .now() + remaining) {
-                            if releaseGeneration == gen {
-                                latchedPressed = false
-                            }
-                        }
-                    }
+                .onDisappear {
+                    tracker.resetImmediate()
                 }
         }
     }

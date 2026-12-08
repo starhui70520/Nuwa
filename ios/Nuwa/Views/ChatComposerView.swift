@@ -36,7 +36,6 @@ struct ChatComposerView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.nuwaFontScale) private var fontScale
-    @Environment(\.nuwaVisualTier) private var visualTier
     @State private var showPhotoPicker = false
     @State private var showCameraPicker = false
     @StateObject private var recentPhotos = RecentPhotosStore()
@@ -75,15 +74,13 @@ struct ChatComposerView: View {
                         .padding(.horizontal, 6)
                         .padding(.top, 4)
                         .background {
-                            if visualTier == .visual {
-                                ComposerTouchProbeOverlay(
-                                    isEnabled: allowPressEffect,
-                                    onPressChange: { pressing = $0 },
-                                    onTapFocus: {
-                                        if !isFocused { isFocused = true }
-                                    }
-                                )
-                            }
+                            ComposerTouchProbeOverlay(
+                                isEnabled: allowPressEffect,
+                                onPressChange: { pressing = $0 },
+                                onTapFocus: {
+                                    if !isFocused { isFocused = true }
+                                }
+                            )
                         }
                 } else {
                     NuwaLegacyMultilineTextField(
@@ -97,6 +94,15 @@ struct ChatComposerView: View {
                     .frame(minHeight: max(38, 22 + 16 * fontScale), alignment: .topLeading)
                     .padding(.horizontal, 6)
                     .padding(.top, 4)
+                    .background {
+                        ComposerTouchProbeOverlay(
+                            isEnabled: allowPressEffect,
+                            onPressChange: { pressing = $0 },
+                            onTapFocus: {
+                                if !legacyFocused { legacyFocused = true }
+                            }
+                        )
+                    }
                 }
 
                 // Bottom action row — lightweight crisp native controls inside ONE Liquid Glass card
@@ -150,9 +156,11 @@ struct ChatComposerView: View {
                 // Keep the text editor's hit area and selection geometry stationary.
                 Color.clear
                     .nuwaGlassCard(cornerRadius: 28, tint: colorScheme == .dark ? .white.opacity(0.08) : nil)
-                    .scaleEffect(visualTier == .visual && pressing && !reduceMotion ? 0.975 : 1)
+                    .scaleEffect(pressing && !reduceMotion ? 0.968 : 1)
                     .animation(
-                        pressing ? .easeOut(duration: 0.065) : .spring(response: 0.30, dampingFraction: 0.72),
+                        pressing
+                            ? .spring(response: 0.16, dampingFraction: 0.72)
+                            : .spring(response: 0.32, dampingFraction: 0.58),
                         value: pressing
                     )
                     .allowsHitTesting(false)
@@ -668,11 +676,39 @@ private final class ComposerTouchProbeView: UIView {
         recognizer.view?.removeGestureRecognizer(recognizer)
     }
 
+    private func resolveHostingRootView() -> UIView? {
+        var responder: UIResponder? = superview
+        var topVC: UIViewController?
+        while let current = responder {
+            if let vc = current as? UIViewController, vc.view.window != nil {
+                topVC = vc
+            }
+            responder = current.next
+        }
+        return topVC?.view ?? window
+    }
+
+    private func attachRecognizerIfNeeded() {
+        guard window != nil, let host = resolveHostingRootView() else { return }
+        if recognizer.view !== host {
+            recognizer.view?.removeGestureRecognizer(recognizer)
+            host.addGestureRecognizer(recognizer)
+        }
+    }
+
     override func didMoveToWindow() {
         super.didMoveToWindow()
-        detachRecognizer()
-        if window != nil, let host = superview {
-            host.addGestureRecognizer(recognizer)
+        if window == nil {
+            detachRecognizer()
+        } else {
+            attachRecognizerIfNeeded()
+        }
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        if window != nil && recognizer.view == nil {
+            attachRecognizerIfNeeded()
         }
     }
 }

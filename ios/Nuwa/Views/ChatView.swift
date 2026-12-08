@@ -1486,10 +1486,7 @@ private struct ChatDrawerLayout<Sidebar: View, Surface: View>: View {
     @State private var unmountSidebarTask: Task<Void, Never>?
 
     private var spring: Animation? {
-        if reduceMotion { return nil }
-        return visualTier == .smooth
-            ? .easeOut(duration: 0.22)
-            : .spring(response: 0.28, dampingFraction: 0.88)
+        reduceMotion ? nil : .spring(response: 0.30, dampingFraction: 0.84)
     }
 
     var body: some View {
@@ -1638,9 +1635,9 @@ private struct ChatDrawerLayout<Sidebar: View, Surface: View>: View {
 
     private func canBeginDrag(at start: CGPoint, moving direction: CGPoint, edgeOnly: Bool = false) -> Bool {
         guard !wide, gestureEnabled, drawerWidth > 0,
-              abs(direction.x) > abs(direction.y) * 1.35 else { return false }
+              abs(direction.x) > abs(direction.y) * 1.25 else { return false }
         if compactOpen { return direction.x < 0 }
-        return direction.x > 0 && (edgeOnly ? (0..<32).contains(start.x) : start.x >= 12)
+        return direction.x > 0 && (edgeOnly ? (0..<36).contains(start.x) : start.x >= 0)
     }
 
     private func updateDrag(_ translation: CGFloat) {
@@ -1733,16 +1730,22 @@ private struct LegacyDrawerPanInstaller: UIViewRepresentable {
 }
 
 private final class LegacyDrawerPanHostProbeView: UIView, UIGestureRecognizerDelegate {
+    private struct WeakScrollPan {
+        weak var recognizer: UIPanGestureRecognizer?
+    }
+
     private lazy var pan: UIPanGestureRecognizer = {
         let recognizer = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
         recognizer.maximumNumberOfTouches = 1
         recognizer.delaysTouchesBegan = false
         recognizer.delaysTouchesEnded = false
+        recognizer.cancelsTouchesInView = true
         recognizer.delegate = self
         return recognizer
     }()
 
     private weak var attachedHost: UIView?
+    private var simultaneousScrollPans: [WeakScrollPan] = []
     private var isPanEnabled = true
     private var canBegin: ((CGPoint, CGPoint) -> Bool)?
     private var onChange: ((CGFloat) -> Void)?
@@ -1779,24 +1782,29 @@ private final class LegacyDrawerPanHostProbeView: UIView, UIGestureRecognizerDel
         }
     }
 
-    private func resolveInteractiveContainer() -> UIView? {
-        var candidate = superview
-        var best: UIView?
-        while let current = candidate {
-            if current.isUserInteractionEnabled {
-                best = current
-                if current.bounds.width >= 200 && current.bounds.height >= 200 {
-                    return current
-                }
-            }
-            if current is UIWindow { break }
-            candidate = current.superview
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        if window != nil && attachedHost == nil {
+            attachPanIfNeeded()
         }
-        return best
+    }
+
+    /// Walks up the responder chain to the root `UIHostingController.view` of `ChatView`
+    /// so `pan` sits in the true ancestor chain of every subview (timeline, welcome screen, and drawer).
+    private func resolveHostingRootView() -> UIView? {
+        var responder: UIResponder? = superview
+        var topVC: UIViewController?
+        while let current = responder {
+            if let vc = current as? UIViewController, vc.view.window != nil {
+                topVC = vc
+            }
+            responder = current.next
+        }
+        return topVC?.view ?? window
     }
 
     private func attachPanIfNeeded() {
-        guard window != nil, let target = resolveInteractiveContainer() else { return }
+        guard window != nil, let target = resolveHostingRootView() else { return }
         if attachedHost !== target {
             detachPan()
             target.addGestureRecognizer(pan)
@@ -1808,18 +1816,35 @@ private final class LegacyDrawerPanHostProbeView: UIView, UIGestureRecognizerDel
     func detachPan() {
         pan.view?.removeGestureRecognizer(pan)
         attachedHost = nil
+        simultaneousScrollPans.removeAll()
+    }
+
+    private func cancelSimultaneousScrollPans() {
+        for entry in simultaneousScrollPans {
+            guard let scrollPan = entry.recognizer,
+                  scrollPan.state == .began || scrollPan.state == .changed
+            else { continue }
+            scrollPan.isEnabled = false
+            scrollPan.isEnabled = true
+        }
+        simultaneousScrollPans.removeAll()
     }
 
     @objc private func handlePan(_ recognizer: UIPanGestureRecognizer) {
         guard let host = recognizer.view else { return }
         let dx = recognizer.translation(in: host).x
         switch recognizer.state {
-        case .began, .changed:
+        case .began:
+            cancelSimultaneousScrollPans()
+            onChange?(dx)
+        case .changed:
             onChange?(dx)
         case .ended:
+            simultaneousScrollPans.removeAll()
             let vx = recognizer.velocity(in: host).x
             onEnd?(dx, dx + vx * 0.2)
         case .cancelled, .failed:
+            simultaneousScrollPans.removeAll()
             onCancel?()
         default:
             break
@@ -1842,6 +1867,7 @@ private final class LegacyDrawerPanHostProbeView: UIView, UIGestureRecognizerDel
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
         guard isPanEnabled else { return false }
+        simultaneousScrollPans.removeAll { $0.recognizer == nil }
         var view = touch.view
         while let current = view {
             if current is UIControl || current is UITextField || (current as? UITextView)?.isEditable == true {
@@ -1849,8 +1875,7 @@ private final class LegacyDrawerPanHostProbeView: UIView, UIGestureRecognizerDel
             }
             if let scroll = current as? UIScrollView, scroll.isScrollEnabled {
                 let horizontalInsets = scroll.adjustedContentInset.left + scroll.adjustedContentInset.right
-                if scroll.alwaysBounceHorizontal ||
-                    scroll.contentSize.width + horizontalInsets > scroll.bounds.width + 1 {
+                if scroll.contentSize.width + horizontalInsets > scroll.bounds.width + 1 {
                     return false
                 }
             }
@@ -1864,7 +1889,18 @@ private final class LegacyDrawerPanHostProbeView: UIView, UIGestureRecognizerDel
         _ gestureRecognizer: UIGestureRecognizer,
         shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
     ) -> Bool {
-        otherGestureRecognizer is UIPanGestureRecognizer && otherGestureRecognizer.view is UIScrollView
+        if let scrollPan = otherGestureRecognizer as? UIPanGestureRecognizer, scrollPan.view is UIScrollView {
+            if !simultaneousScrollPans.contains(where: { $0.recognizer === scrollPan }) {
+                simultaneousScrollPans.append(WeakScrollPan(recognizer: scrollPan))
+            }
+            return true
+        }
+        // Allow SwiftUI's internal press/tap gesture recognizer on `_UIHostingView` to coexist during
+        // `touchesBegan` on iOS 15 so it cannot prematurely fail our horizontal drawer pan before movement.
+        if !(otherGestureRecognizer is UIPanGestureRecognizer) && !(otherGestureRecognizer is UILongPressGestureRecognizer) {
+            return true
+        }
+        return false
     }
 }
 

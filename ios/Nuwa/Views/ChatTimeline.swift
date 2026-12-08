@@ -138,6 +138,8 @@ private struct TimelineCollection<Row: View>: UIViewRepresentable {
         let view = TimelineCollectionView(frame: .zero, timelineLayout: layout)
         view.backgroundColor = .clear
         view.alwaysBounceVertical = true
+        view.delaysContentTouches = false
+        view.canCancelContentTouches = true
         view.keyboardDismissMode = .interactive
         if #available(iOS 16.0, *) {
             view.selfSizingInvalidation = .enabled
@@ -808,6 +810,10 @@ private final class TimelineCollectionView: UICollectionView {
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    override func touchesShouldCancel(in view: UIView) -> Bool {
+        true
     }
 
     private func isValidIndexPath(_ ip: IndexPath) -> Bool {
