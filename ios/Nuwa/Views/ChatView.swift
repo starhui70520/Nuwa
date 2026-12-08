@@ -1826,9 +1826,11 @@ private final class LegacyDrawerPanHostProbeView: UIView, UIGestureRecognizerDel
         }
     }
 
-    func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+    override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        guard gestureRecognizer === pan else {
+            return super.gestureRecognizerShouldBegin(gestureRecognizer)
+        }
         guard isPanEnabled,
-              let pan = gestureRecognizer as? UIPanGestureRecognizer,
               let host = pan.view,
               let canBegin
         else { return false }

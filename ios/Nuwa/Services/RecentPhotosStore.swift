@@ -67,7 +67,7 @@ final class RecentPhotosStore: ObservableObject {
         isLoading = true
         permissionDenied = false
 
-        Task {
+        Task { [self] in
             let status = await requestPhotoPermissionIfNeeded()
             guard gen == self.loadGeneration else { return }
             guard status == .authorized || status == .limited else {
