@@ -232,6 +232,27 @@ struct NuwaLegacyMultilineTextField: View {
     }
 }
 
+private final class NuwaAutoSizingUITextView: UITextView {
+    var onLayoutWidthChanged: (() -> Void)?
+    var onMovedToWindow: (() -> Void)?
+    private var lastLayoutWidth: CGFloat = 0
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        if abs(bounds.width - lastLayoutWidth) > 0.5 {
+            lastLayoutWidth = bounds.width
+            onLayoutWidthChanged?()
+        }
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window != nil {
+            onMovedToWindow?()
+        }
+    }
+}
+
 private struct NuwaLegacyTextViewRepresentable: UIViewRepresentable {
     @Binding var text: String
     @Binding var measuredHeight: CGFloat
@@ -241,9 +262,10 @@ private struct NuwaLegacyTextViewRepresentable: UIViewRepresentable {
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
-    func makeUIView(context: Context) -> UITextView {
-        let tv = UITextView()
-        tv.delegate = context.coordinator
+    func makeUIView(context: Context) -> NuwaAutoSizingUITextView {
+        let tv = NuwaAutoSizingUITextView()
+        let coordinator = context.coordinator
+        tv.delegate = coordinator
         tv.backgroundColor = .clear
         tv.font = uiFont
         tv.textColor = UIColor.label
@@ -251,37 +273,64 @@ private struct NuwaLegacyTextViewRepresentable: UIViewRepresentable {
         tv.textContainer.lineFragmentPadding = 0
         tv.isScrollEnabled = false
         tv.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        tv.onLayoutWidthChanged = { [weak tv, weak coordinator] in
+            guard let tv, let coordinator else { return }
+            coordinator.parent.recalcHeight(tv, coordinator: coordinator)
+        }
+        tv.onMovedToWindow = { [weak tv, weak coordinator] in
+            guard let tv, let coordinator else { return }
+            if coordinator.lastDrivenFocus && !tv.isFirstResponder && tv.window != nil {
+                DispatchQueue.main.async {
+                    if coordinator.lastDrivenFocus && !tv.isFirstResponder && tv.window != nil {
+                        tv.becomeFirstResponder()
+                    }
+                }
+            }
+        }
         return tv
     }
 
-    func updateUIView(_ uiView: UITextView, context: Context) {
-        context.coordinator.parent = self
+    func updateUIView(_ uiView: NuwaAutoSizingUITextView, context: Context) {
+        let coordinator = context.coordinator
+        coordinator.parent = self
         if uiView.font != uiFont {
             uiView.font = uiFont
         }
-        if uiView.text != text {
+        // Preserve active CJK marked-text composition while typing unless externally cleared.
+        if uiView.text != text && (uiView.markedTextRange == nil || text.isEmpty) {
             uiView.text = text
         }
         if let focusBinding = isFocused {
             let wantsFocus = focusBinding.wrappedValue
-            if wantsFocus && !uiView.isFirstResponder && uiView.window != nil {
-                DispatchQueue.main.async {
-                    if !uiView.isFirstResponder {
+            // Only drive UIKit responder changes when SwiftUI explicitly changed `isFocused`
+            // (`wantsFocus != coordinator.lastDrivenFocus`). Never counteract UIKit's own
+            // synchronous keyboard safe-area layout pass during user tap / endEditing!
+            if wantsFocus != coordinator.lastDrivenFocus {
+                coordinator.lastDrivenFocus = wantsFocus
+                if wantsFocus && !uiView.isFirstResponder {
+                    DispatchQueue.main.async { [weak uiView, weak coordinator] in
+                        guard let uiView, let coordinator,
+                              coordinator.lastDrivenFocus,
+                              !uiView.isFirstResponder,
+                              uiView.window != nil
+                        else { return }
                         uiView.becomeFirstResponder()
                     }
-                }
-            } else if !wantsFocus && uiView.isFirstResponder {
-                DispatchQueue.main.async {
-                    if uiView.isFirstResponder {
+                } else if !wantsFocus && uiView.isFirstResponder {
+                    DispatchQueue.main.async { [weak uiView, weak coordinator] in
+                        guard let uiView, let coordinator,
+                              !coordinator.lastDrivenFocus,
+                              uiView.isFirstResponder
+                        else { return }
                         uiView.resignFirstResponder()
                     }
                 }
             }
         }
-        recalcHeight(uiView)
+        recalcHeight(uiView, coordinator: coordinator)
     }
 
-    fileprivate func recalcHeight(_ tv: UITextView) {
+    fileprivate func recalcHeight(_ tv: UITextView, coordinator: Coordinator) {
         let width = tv.bounds.width
         guard width > 1 else { return }
         let fitted = tv.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height
@@ -290,18 +339,24 @@ private struct NuwaLegacyTextViewRepresentable: UIViewRepresentable {
         if tv.isScrollEnabled != shouldScroll {
             tv.isScrollEnabled = shouldScroll
         }
-        if abs(measuredHeight - clamped) > 0.5 {
+        if abs(measuredHeight - clamped) > 0.5 && abs(coordinator.lastReportedHeight - clamped) > 0.5 {
+            coordinator.lastReportedHeight = clamped
             DispatchQueue.main.async {
-                self.measuredHeight = clamped
+                if abs(self.measuredHeight - clamped) > 0.5 {
+                    self.measuredHeight = clamped
+                }
             }
         }
     }
 
     final class Coordinator: NSObject, UITextViewDelegate {
         var parent: NuwaLegacyTextViewRepresentable
+        var lastDrivenFocus: Bool
+        var lastReportedHeight: CGFloat = 0
 
         init(_ parent: NuwaLegacyTextViewRepresentable) {
             self.parent = parent
+            self.lastDrivenFocus = parent.isFocused?.wrappedValue ?? false
         }
 
         func textViewDidChange(_ textView: UITextView) {
@@ -309,18 +364,32 @@ private struct NuwaLegacyTextViewRepresentable: UIViewRepresentable {
             if parent.text != newText {
                 parent.text = newText
             }
-            parent.recalcHeight(textView)
+            parent.recalcHeight(textView, coordinator: self)
         }
 
         func textViewDidBeginEditing(_ textView: UITextView) {
+            lastDrivenFocus = true
             if let focus = parent.isFocused, !focus.wrappedValue {
-                DispatchQueue.main.async { focus.wrappedValue = true }
+                DispatchQueue.main.async { [weak self, weak textView] in
+                    guard let self, let textView, textView.isFirstResponder else { return }
+                    self.lastDrivenFocus = true
+                    if self.parent.isFocused?.wrappedValue == false {
+                        self.parent.isFocused?.wrappedValue = true
+                    }
+                }
             }
         }
 
         func textViewDidEndEditing(_ textView: UITextView) {
+            lastDrivenFocus = false
             if let focus = parent.isFocused, focus.wrappedValue {
-                DispatchQueue.main.async { focus.wrappedValue = false }
+                DispatchQueue.main.async { [weak self, weak textView] in
+                    guard let self, let textView, !textView.isFirstResponder else { return }
+                    self.lastDrivenFocus = false
+                    if self.parent.isFocused?.wrappedValue == true {
+                        self.parent.isFocused?.wrappedValue = false
+                    }
+                }
             }
         }
     }

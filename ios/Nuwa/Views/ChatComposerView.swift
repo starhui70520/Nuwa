@@ -94,6 +94,15 @@ struct ChatComposerView: View {
                     .frame(minHeight: max(38, 22 + 16 * fontScale), alignment: .topLeading)
                     .padding(.horizontal, 6)
                     .padding(.top, 4)
+                    .background {
+                        ComposerTouchProbeOverlay(
+                            isEnabled: allowPressEffect,
+                            onPressChange: { pressing = $0 },
+                            onTapFocus: {
+                                if !legacyFocused { legacyFocused = true }
+                            }
+                        )
+                    }
                 }
 
                 // Bottom action row — lightweight crisp native controls inside ONE Liquid Glass card

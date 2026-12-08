@@ -419,10 +419,22 @@ private struct TimelineCellKey: Equatable {
     let colorScheme: ColorScheme
 }
 
-private final class TimelineCell<Row: View>: UICollectionViewCell {
+@MainActor
+private protocol LegacySelfSizingTimelineCell: AnyObject {
+    func needsLegacyHeightInvalidation(for width: CGFloat) -> Bool
+}
+
+private final class TimelineCell<Row: View>: UICollectionViewCell, LegacySelfSizingTimelineCell {
     private(set) var key: TimelineCellKey?
 
     private var legacyHost: UIHostingController<AnyView>?
+
+    func needsLegacyHeightInvalidation(for width: CGFloat) -> Bool {
+        guard let host = legacyHost, width > 1 else { return false }
+        host.view.invalidateIntrinsicContentSize()
+        let measured = max(1, ceil(host.sizeThatFits(in: CGSize(width: width, height: CGFloat.greatestFiniteMagnitude)).height))
+        return abs(measured - bounds.height) > 1.0
+    }
 
     override func preferredLayoutAttributesFitting(
         _ layoutAttributes: UICollectionViewLayoutAttributes
@@ -479,7 +491,9 @@ private final class TimelineCell<Row: View>: UICollectionViewCell {
             }
             .margins(.all, 0)
         } else {
-            let root = AnyView(wrapped)
+            // Prevent UIHostingController on iOS 15 from injecting window/keyboard safe-area padding
+            // inside individual collection view cells as they scroll near screen edges.
+            let root = AnyView(wrapped.ignoresSafeArea())
             if let host = legacyHost {
                 host.rootView = root
                 host.view.invalidateIntrinsicContentSize()
@@ -613,13 +627,17 @@ private final class TimelineCollectionView: UICollectionView {
                 CATransaction.begin()
                 CATransaction.setDisableActions(true)
                 let lastIP = IndexPath(item: lastItemIndex, section: 0)
+                var heightChanged = false
                 if lastItemIndex >= 0,
                    isValidIndexPath(lastIP),
-                   let cell = cellForItem(at: lastIP) {
-                    cell.invalidateIntrinsicContentSize()
+                   let cell = cellForItem(at: lastIP) as? LegacySelfSizingTimelineCell {
+                    heightChanged = cell.needsLegacyHeightInvalidation(for: bounds.width)
                 }
-                setNeedsLayout()
-                layoutIfNeeded()
+                if heightChanged {
+                    collectionViewLayout.invalidateLayout()
+                    setNeedsLayout()
+                    layoutIfNeeded()
+                }
                 if followsLatest && !animatingBoundary {
                     setOffsetImmediate(bottomOffset)
                 }
