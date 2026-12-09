@@ -1,0 +1,2196 @@
+package com.rankchord.nuwa.nativeapp.viewmodel
+
+import android.app.Application
+import android.content.Intent
+import android.net.Uri
+import android.provider.OpenableColumns
+import androidx.core.content.FileProvider
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.rankchord.nuwa.nativeapp.data.AppLogLevel
+import com.rankchord.nuwa.nativeapp.data.AppLogStore
+import com.rankchord.nuwa.nativeapp.data.ChatDatabase
+import com.rankchord.nuwa.nativeapp.data.LocationCatalog
+import com.rankchord.nuwa.nativeapp.data.SettingsPrefs
+import com.rankchord.nuwa.nativeapp.i18n.L10n
+import com.rankchord.nuwa.nativeapp.model.ApiProtocol
+import com.rankchord.nuwa.nativeapp.model.AppSettings
+import com.rankchord.nuwa.nativeapp.model.AuthMode
+import com.rankchord.nuwa.nativeapp.model.ChatMessage
+import com.rankchord.nuwa.nativeapp.model.ChatSession
+import com.rankchord.nuwa.nativeapp.model.CompactionSource
+import com.rankchord.nuwa.nativeapp.model.CompactionSpan
+import com.rankchord.nuwa.nativeapp.model.DraftAttachment
+import com.rankchord.nuwa.nativeapp.model.DraftAttachmentStatus
+import com.rankchord.nuwa.nativeapp.model.FileAttachment
+import com.rankchord.nuwa.nativeapp.model.ImportProgress
+import com.rankchord.nuwa.nativeapp.model.IncomingFileRequest
+import com.rankchord.nuwa.nativeapp.model.MessageTokenUsage
+import com.rankchord.nuwa.nativeapp.model.MessageVersionInfo
+import com.rankchord.nuwa.nativeapp.model.NuwaDefaults
+import com.rankchord.nuwa.nativeapp.model.RankChordAccountUser
+import com.rankchord.nuwa.nativeapp.model.RecalledMemory
+import com.rankchord.nuwa.nativeapp.model.ReplyBlock
+import com.rankchord.nuwa.nativeapp.model.ReplyStatus
+import com.rankchord.nuwa.nativeapp.model.SessionImportOutcome
+import com.rankchord.nuwa.nativeapp.network.AiFailureKind
+import com.rankchord.nuwa.nativeapp.network.AiStreamClient
+import com.rankchord.nuwa.nativeapp.network.AiStreamException
+import com.rankchord.nuwa.nativeapp.network.AppUpdateInfo
+import com.rankchord.nuwa.nativeapp.network.AppUpdateService
+import com.rankchord.nuwa.nativeapp.network.OpenAIFileStyle
+import com.rankchord.nuwa.nativeapp.network.OpenAISearchMode
+import com.rankchord.nuwa.nativeapp.network.RankAIBalanceService
+import com.rankchord.nuwa.nativeapp.network.RankChordAccountService
+import com.rankchord.nuwa.nativeapp.network.RankChordAuthResult
+import com.rankchord.nuwa.nativeapp.network.StreamChatParams
+import com.rankchord.nuwa.nativeapp.network.StreamEvent
+import com.rankchord.nuwa.nativeapp.platform.StreamKeepAliveService
+import com.rankchord.nuwa.nativeapp.service.AttachmentStore
+import com.rankchord.nuwa.nativeapp.service.CompactionProgress
+import com.rankchord.nuwa.nativeapp.service.CompactionTarget
+import com.rankchord.nuwa.nativeapp.service.ContextCompaction
+import com.rankchord.nuwa.nativeapp.service.ContextRound
+import com.rankchord.nuwa.nativeapp.service.ContextStats
+import com.rankchord.nuwa.nativeapp.service.DeepSeekArchiveCodec
+import com.rankchord.nuwa.nativeapp.service.RecentPhotoItem
+import com.rankchord.nuwa.nativeapp.service.SpeechService
+import com.rankchord.nuwa.nativeapp.service.SpeechUiState
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.FileOutputStream
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+
+data class ActiveTimeline(
+    val sessionId: String,
+    val version: Long,
+    val messages: List<ChatMessage>,
+    val versions: Map<String, MessageVersionInfo>,
+    val contextStats: ContextStats,
+    val compactionAfterMessage: Map<String, CompactionSpan>,
+)
+
+data class ChatUiState(
+    val settings: AppSettings = AppSettings(),
+    val historyLoaded: Boolean = false,
+    val historyLoadFailed: Boolean = false,
+    val sessions: List<ChatSession> = emptyList(),
+    val activeSessionId: String? = null,
+    val activeSessionLoading: Boolean = false,
+    val activeSessionLoadFailed: Boolean = false,
+    val activeTimeline: ActiveTimeline? = null,
+    val composerText: String = "",
+    val draftAttachments: List<DraftAttachment> = emptyList(),
+    val isGenerating: Boolean = false,
+    val compactingProgress: Map<String, CompactionProgress> = emptyMap(),
+    val searchQuery: String = "",
+    val searchMatchedIds: Set<String>? = null,
+    val isSearching: Boolean = false,
+    val importingHistory: Boolean = false,
+    val importProgress: ImportProgress? = null,
+    val shareImportStage: String? = null,
+    val pendingIncomingFile: IncomingFileRequest? = null,
+    val showMigrationPrompt: Boolean = false,
+    val showLegacyFreeUpgrade: Boolean = false,
+    val pendingUpdate: AppUpdateInfo? = null,
+    val checkingUpdate: Boolean = false,
+    val downloadingUpdate: Boolean = false,
+    val updateDownloadProgress: Float = 0f,
+    val toastMessage: String? = null,
+    val toastTick: Long = 0L,
+) {
+    val activeSession: ChatSession?
+        get() = activeSessionId?.let { id -> sessions.firstOrNull { it.id == id } }
+
+    val canSend: Boolean
+        get() = !isGenerating &&
+            !importingHistory &&
+            draftAttachments.none { it.status == DraftAttachmentStatus.UPLOADING } &&
+            (composerText.trim().isNotEmpty() || draftAttachments.any { it.status == DraftAttachmentStatus.READY })
+}
+
+class ChatViewModel(application: Application) : AndroidViewModel(application) {
+    private val appContext = application.applicationContext
+    val db = ChatDatabase(appContext)
+    val prefs = SettingsPrefs(appContext)
+    val logStore = AppLogStore(appContext)
+    val attachmentStore = AttachmentStore(appContext)
+    val aiClient = AiStreamClient(attachmentStore)
+    val accountService = RankChordAccountService()
+    val balanceService = RankAIBalanceService()
+    val updateService = AppUpdateService(appContext)
+    val speechService = SpeechService(appContext)
+
+    private val _uiState = MutableStateFlow(ChatUiState(settings = prefs.load()))
+    val uiState: StateFlow<ChatUiState> = _uiState.asStateFlow()
+
+    /** Isolated high-frequency flow for the actively streaming assistant reply so list rows don't recompute on every delta. */
+    private val _liveReply = MutableStateFlow<ChatMessage?>(null)
+    val liveReply: StateFlow<ChatMessage?> = _liveReply.asStateFlow()
+
+    val speechState: StateFlow<SpeechUiState> = speechService.state
+
+    private val draftTextBySession = HashMap<String, String>()
+    private val draftFilesBySession = HashMap<String, List<DraftAttachment>>()
+    private val sessionsRequiring1M = HashSet<String>()
+    private val rejectedHistoryImages = LinkedHashSet<String>()
+    private val compactionJobs = HashMap<String, Job>()
+    private var streamJob: Job? = null
+    private var searchJob: Job? = null
+    private var loadSessionJob: Job? = null
+    private var toastJob: Job? = null
+    private var timelineVersionCounter = 1L
+    private var activeKeepAliveCount = 0
+    private var lastBalanceFetchMs = 0L
+    private var lastAutoUpdateCheckMs = 0L
+
+    init {
+        rejectedHistoryImages.addAll(prefs.loadRejectedHistoryImageIds())
+        val initial = _uiState.value.settings
+        if (initial.shouldShowLegacyFreeUpgrade) {
+            _uiState.update { it.copy(showLegacyFreeUpgrade = true) }
+        }
+        loadCatalogAsync()
+        viewModelScope.launch {
+            syncOnForeground(silentUpdate = true)
+        }
+    }
+
+    // MARK: - Lifecycle & Foreground Sync
+
+    fun onForeground() {
+        viewModelScope.launch {
+            syncOnForeground(silentUpdate = true)
+        }
+    }
+
+    private suspend fun syncOnForeground(silentUpdate: Boolean) {
+        val s = _uiState.value.settings
+        if (s.isRankChordSignedIn) {
+            if (!s.hasPersonalRankAIKey) {
+                exchangeRankAIManagedKey(force = false)
+            }
+            maybeRunDailyCheckin()
+            runCatching {
+                accountService.fetchMe(
+                    settingsProvider = { _uiState.value.settings },
+                    onRefreshed = { applyRefreshedAuth(it) },
+                    onAuthInvalid = { clearRankChordAuthLocal() },
+                    force = false,
+                )?.let { user ->
+                    updateSettings { it.copy(rcUser = user) }
+                }
+            }
+        }
+        if (_uiState.value.settings.hasActiveCredential) {
+            refreshBalance(force = false)
+        }
+        val now = System.currentTimeMillis()
+        if (silentUpdate && now - lastAutoUpdateCheckMs > 10 * 60_000L) {
+            lastAutoUpdateCheckMs = now
+            checkForUpdates(silent = true)
+        }
+    }
+
+    private fun acquireKeepAlive() {
+        activeKeepAliveCount += 1
+        if (activeKeepAliveCount == 1) {
+            StreamKeepAliveService.start(appContext)
+        }
+    }
+
+    private fun releaseKeepAlive() {
+        activeKeepAliveCount = maxOf(0, activeKeepAliveCount - 1)
+        if (activeKeepAliveCount == 0) {
+            StreamKeepAliveService.stop(appContext)
+        }
+    }
+
+    // MARK: - Startup & Lazy Session Loading
+
+    private fun loadCatalogAsync() {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val catalog = sortSessions(db.loadCatalog())
+                withContext(Dispatchers.Main) {
+                    _uiState.update {
+                        it.copy(
+                            sessions = catalog,
+                            historyLoaded = true,
+                            historyLoadFailed = false,
+                        )
+                    }
+                }
+            } catch (e: Exception) {
+                logStore.record(AppLogLevel.ERROR, "chatStore.load", e.message ?: "load failed")
+                withContext(Dispatchers.Main) {
+                    _uiState.update { it.copy(historyLoadFailed = true) }
+                }
+            }
+        }
+    }
+
+    fun selectSession(id: String) {
+        val st = _uiState.value
+        if (st.activeSessionId == id && !st.activeSessionLoadFailed) return
+        saveCurrentDraftToMemory()
+        stopGenerating()
+        speechService.stopSpeaking()
+
+        // Evict previous non-active sessions to metadataOnly to keep RAM lean
+        val evicted = st.sessions.map { s ->
+            if (s.id != id && s.hasLoadedMessages) s.metadataOnly() else s
+        }
+        val target = evicted.firstOrNull { it.id == id }
+        val nextTimeline = if (target != null && target.hasLoadedMessages) buildTimeline(target) else null
+
+        _uiState.update {
+            it.copy(
+                sessions = evicted,
+                activeSessionId = id,
+                activeSessionLoading = target != null && !target.hasLoadedMessages,
+                activeSessionLoadFailed = false,
+                activeTimeline = nextTimeline,
+                composerText = draftTextBySession[id].orEmpty(),
+                draftAttachments = draftFilesBySession[id].orEmpty(),
+            )
+        }
+
+        if (target != null && !target.hasLoadedMessages) {
+            loadSessionJob?.cancel()
+            loadSessionJob = viewModelScope.launch(Dispatchers.IO) {
+                try {
+                    val loaded = db.loadSession(id) ?: throw IllegalStateException("Session missing")
+                    val timeline = buildTimeline(loaded)
+                    withContext(Dispatchers.Main) {
+                        _uiState.update { cur ->
+                            if (cur.activeSessionId != id) return@update cur
+                            val updated = cur.sessions.map { if (it.id == id) loaded.applyMetadataFrom(it) else it }
+                            cur.copy(
+                                sessions = updated,
+                                activeSessionLoading = false,
+                                activeSessionLoadFailed = false,
+                                activeTimeline = timeline,
+                            )
+                        }
+                    }
+                } catch (e: Exception) {
+                    logStore.record(AppLogLevel.ERROR, "chatStore.loadSession", e.message ?: "load session failed")
+                    withContext(Dispatchers.Main) {
+                        _uiState.update { cur ->
+                            if (cur.activeSessionId != id) cur else cur.copy(activeSessionLoading = false, activeSessionLoadFailed = true)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fun retryLoadActiveSession() {
+        val id = _uiState.value.activeSessionId ?: return
+        _uiState.update { it.copy(activeSessionLoadFailed = false) }
+        selectSession(id)
+    }
+
+    fun newChat(silentIfAlreadyNew: Boolean = false) {
+        saveCurrentDraftToMemory()
+        stopGenerating()
+        speechService.stopSpeaking()
+        val cur = _uiState.value
+        val alreadyEmpty = cur.activeSessionId == null || (cur.activeSession?.hasLoadedMessages == true && cur.activeSession?.messages?.isEmpty() == true)
+        if (alreadyEmpty) {
+            if (!silentIfAlreadyNew) showToast("已在最新对话中")
+            _uiState.update {
+                it.copy(
+                    activeSessionId = null,
+                    activeTimeline = null,
+                    composerText = draftTextBySession[NEW_CHAT_DRAFT_KEY].orEmpty(),
+                    draftAttachments = draftFilesBySession[NEW_CHAT_DRAFT_KEY].orEmpty(),
+                )
+            }
+            return
+        }
+        val evicted = cur.sessions.map { if (it.hasLoadedMessages) it.metadataOnly() else it }
+        _uiState.update {
+            it.copy(
+                sessions = evicted,
+                activeSessionId = null,
+                activeTimeline = null,
+                activeSessionLoading = false,
+                activeSessionLoadFailed = false,
+                composerText = draftTextBySession[NEW_CHAT_DRAFT_KEY].orEmpty(),
+                draftAttachments = draftFilesBySession[NEW_CHAT_DRAFT_KEY].orEmpty(),
+            )
+        }
+    }
+
+    // MARK: - Drafts & Attachments
+
+    private fun currentDraftKey(): String = _uiState.value.activeSessionId ?: NEW_CHAT_DRAFT_KEY
+
+    private fun saveCurrentDraftToMemory() {
+        val key = currentDraftKey()
+        val st = _uiState.value
+        if (st.composerText.isEmpty()) draftTextBySession.remove(key) else draftTextBySession[key] = st.composerText
+        if (st.draftAttachments.isEmpty()) draftFilesBySession.remove(key) else draftFilesBySession[key] = st.draftAttachments
+    }
+
+    fun updateComposerText(text: String) {
+        _uiState.update { it.copy(composerText = text) }
+        val key = currentDraftKey()
+        if (text.isEmpty()) draftTextBySession.remove(key) else draftTextBySession[key] = text
+    }
+
+    fun appendTranscriptToComposer(transcript: String) {
+        val clean = transcript.trim()
+        if (clean.isEmpty()) return
+        val prev = _uiState.value.composerText
+        val next = if (prev.isBlank()) clean else "$prev $clean"
+        updateComposerText(next)
+    }
+
+    fun addAttachmentsFromUris(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        val draftKey = currentDraftKey()
+        viewModelScope.launch {
+            val currentCount = _uiState.value.draftAttachments.size
+            val slots = (AttachmentStore.MAX_COUNT - currentCount).coerceAtLeast(0)
+            if (slots <= 0) {
+                showToast("单次最多添加 ${AttachmentStore.MAX_COUNT} 个附件")
+                return@launch
+            }
+            for (uri in uris.take(slots)) {
+                try {
+                    val fileAtt = attachmentStore.importFromUri(uri)
+                    enqueueDraftAttachment(draftKey, fileAtt)
+                } catch (e: Exception) {
+                    showToast(e.message ?: "添加附件失败")
+                }
+            }
+        }
+    }
+
+    fun addRecentPhoto(item: RecentPhotoItem) {
+        addAttachmentsFromUris(listOf(item.contentUri))
+    }
+
+    fun addCameraPhoto(file: File) {
+        val draftKey = currentDraftKey()
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val bytes = file.readBytes()
+                val att = attachmentStore.saveBytes(bytes, "camera_${System.currentTimeMillis()}.jpg", "image/jpeg")
+                withContext(Dispatchers.Main) { enqueueDraftAttachment(draftKey, att) }
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) { showToast(e.message ?: "照片处理失败") }
+            } finally {
+                runCatching { file.delete() }
+            }
+        }
+    }
+
+    private fun enqueueDraftAttachment(draftKey: String, attachment: FileAttachment) {
+        val settings = _uiState.value.settings
+        val needsServerUpload = settings.hasActiveCredential && settings.effectiveProtocol != ApiProtocol.GEMINI
+        val draft = DraftAttachment(
+            id = attachment.id,
+            file = attachment,
+            status = if (needsServerUpload) DraftAttachmentStatus.UPLOADING else DraftAttachmentStatus.READY,
+        )
+        mutateDraftAttachments(draftKey) { it + draft }
+        if (needsServerUpload) {
+            uploadDraftAttachment(draftKey, draft.id)
+        }
+    }
+
+    fun retryDraftAttachment(id: String) {
+        uploadDraftAttachment(currentDraftKey(), id)
+    }
+
+    private fun uploadDraftAttachment(draftKey: String, attachmentId: String) {
+        val target = (draftFilesBySession[draftKey] ?: _uiState.value.draftAttachments).firstOrNull { it.id == attachmentId } ?: return
+        val localFile = attachmentStore.localFile(target.file) ?: return
+        val settings = _uiState.value.settings
+        mutateDraftAttachments(draftKey) { list ->
+            list.map { if (it.id == attachmentId) it.copy(status = DraftAttachmentStatus.UPLOADING, errorMessage = null) else it }
+        }
+        viewModelScope.launch {
+            try {
+                val serverId = aiClient.uploadFile(localFile, target.file, settings)
+                val scope = AiStreamClient.providerScope(
+                    settings.effectiveProtocol,
+                    settings.effectiveBaseUrl,
+                    settings.effectiveSecret,
+                    settings.isUsingDeepSeekAccount,
+                )
+                mutateDraftAttachments(draftKey) { list ->
+                    list.map {
+                        if (it.id == attachmentId) {
+                            it.copy(
+                                file = it.file.copy(serverId = serverId, serverIdScope = scope),
+                                status = DraftAttachmentStatus.READY,
+                                errorMessage = null,
+                            )
+                        } else it
+                    }
+                }
+            } catch (e: Exception) {
+                // On OpenAI relays without /files support, allow graceful local inline fallback!
+                val isOpenAIInlineable = !settings.isUsingDeepSeekAccount &&
+                    settings.effectiveProtocol == ApiProtocol.OPENAI &&
+                    (target.file.isImage || attachmentStore.readInlineTextFile(target.file) != null)
+                if (isOpenAIInlineable) {
+                    mutateDraftAttachments(draftKey) { list ->
+                        list.map { if (it.id == attachmentId) it.copy(status = DraftAttachmentStatus.READY, errorMessage = null) else it }
+                    }
+                } else {
+                    logStore.record(AppLogLevel.WARN, "attachment.upload", e.message ?: "upload failed")
+                    mutateDraftAttachments(draftKey) { list ->
+                        list.map { if (it.id == attachmentId) it.copy(status = DraftAttachmentStatus.FAILED, errorMessage = e.message) else it }
+                    }
+                }
+            }
+        }
+    }
+
+    fun removeDraftAttachment(id: String) {
+        val key = currentDraftKey()
+        val removed = _uiState.value.draftAttachments.firstOrNull { it.id == id }
+        mutateDraftAttachments(key) { list -> list.filterNot { it.id == id } }
+        removed?.file?.serverId?.let { sid ->
+            val s = _uiState.value.settings
+            viewModelScope.launch { aiClient.deleteFile(sid, s) }
+        }
+    }
+
+    private fun mutateDraftAttachments(draftKey: String, transform: (List<DraftAttachment>) -> List<DraftAttachment>) {
+        val prev = if (draftKey == currentDraftKey()) _uiState.value.draftAttachments else draftFilesBySession[draftKey].orEmpty()
+        val next = transform(prev)
+        if (next.isEmpty()) draftFilesBySession.remove(draftKey) else draftFilesBySession[draftKey] = next
+        if (draftKey == currentDraftKey()) {
+            _uiState.update { it.copy(draftAttachments = next) }
+        }
+    }
+
+    // MARK: - Branching Chat Actions (Send / Edit / Regenerate / Continue / Select Version)
+
+    fun sendCurrentDraft() {
+        val st = _uiState.value
+        if (!st.canSend) return
+        if (!st.settings.hasActiveCredential) {
+            showToast("请先登录账号或配置 API Key")
+            return
+        }
+        val text = st.composerText.trim()
+        val files = st.draftAttachments.filter { it.status == DraftAttachmentStatus.READY }.map { it.file }
+        if (text.isEmpty() && files.isEmpty()) return
+
+        speechService.stopSpeaking()
+        val draftKey = currentDraftKey()
+        draftTextBySession.remove(draftKey)
+        draftFilesBySession.remove(draftKey)
+        _uiState.update { it.copy(composerText = "", draftAttachments = emptyList()) }
+
+        var session = st.activeSession
+        val isBrandNew = session == null
+        if (session == null) {
+            session = ChatSession(
+                id = UUID.randomUUID().toString(),
+                title = "",
+                createdAt = System.currentTimeMillis(),
+                updatedAt = System.currentTimeMillis(),
+                hasLoadedMessages = true,
+            )
+        }
+        val visible = session.visibleMessages()
+        val settings = st.settings
+        val reminder = LocationCatalog.createLatestReminder(settings.locale, settings.location)
+        val userMsg = ChatMessage(
+            role = "user",
+            content = text,
+            files = files,
+            status = ReplyStatus.DONE,
+            createdAt = System.currentTimeMillis(),
+        )
+        val assistantMsg = ChatMessage(
+            role = "assistant",
+            content = "",
+            status = ReplyStatus.PENDING,
+            thinkingEnabled = settings.thinkingEnabled,
+            searchEnabled = settings.searchEnabled,
+            latestReminder = reminder,
+            createdAt = System.currentTimeMillis() + 1,
+        )
+        val updatedSession = session
+            .appendBranch(parentId = visible.lastOrNull()?.id, newMessages = listOf(userMsg, assistantMsg))
+            .copy(updatedAt = System.currentTimeMillis())
+
+        commitSessionUpdate(updatedSession, insertIfNew = isBrandNew, makeActive = true)
+        launchStreamReply(
+            sessionId = updatedSession.id,
+            assistantId = assistantMsg.id,
+            history = visible,
+            question = userMsg,
+            prefixReply = null,
+            latestReminder = reminder,
+            wantsTitle = updatedSession.title.isBlank() && visible.isEmpty(),
+        )
+    }
+
+    fun editUserMessage(messageId: String, newContent: String) {
+        val st = _uiState.value
+        if (st.isGenerating) return
+        val session = st.activeSession?.takeIf { it.hasLoadedMessages } ?: return
+        val path = session.visibleMessages()
+        val idx = path.indexOfFirst { it.id == messageId && it.role == "user" }
+        if (idx < 0) return
+        val original = path[idx]
+        val trimmed = newContent.trim()
+        if (trimmed.isEmpty() && original.files.isEmpty()) return
+
+        speechService.stopSpeaking()
+        val settings = st.settings
+        val reminder = LocationCatalog.createLatestReminder(settings.locale, settings.location)
+        val editedUser = ChatMessage(
+            role = "user",
+            content = trimmed,
+            files = original.files,
+            status = ReplyStatus.DONE,
+            createdAt = System.currentTimeMillis(),
+        )
+        val assistantMsg = ChatMessage(
+            role = "assistant",
+            content = "",
+            status = ReplyStatus.PENDING,
+            thinkingEnabled = settings.thinkingEnabled,
+            searchEnabled = settings.searchEnabled,
+            latestReminder = reminder,
+            createdAt = System.currentTimeMillis() + 1,
+        )
+        val targetParentId = if (idx == 0) null else path[idx - 1].id
+        val history = path.subList(0, idx)
+        val updatedSession = session
+            .appendBranch(parentId = targetParentId, newMessages = listOf(editedUser, assistantMsg))
+            .copy(updatedAt = System.currentTimeMillis())
+
+        commitSessionUpdate(updatedSession)
+        launchStreamReply(
+            sessionId = updatedSession.id,
+            assistantId = assistantMsg.id,
+            history = history,
+            question = editedUser,
+            prefixReply = null,
+            latestReminder = reminder,
+            wantsTitle = false,
+        )
+    }
+
+    fun regenerateReply(assistantMessageId: String? = null) {
+        val st = _uiState.value
+        if (st.isGenerating) return
+        val session = st.activeSession?.takeIf { it.hasLoadedMessages } ?: return
+        val path = session.visibleMessages()
+        val targetIdx = if (assistantMessageId != null) {
+            path.indexOfFirst { it.id == assistantMessageId }
+        } else {
+            path.indexOfLast { it.role == "assistant" }
+        }
+        if (targetIdx <= 0) return
+        val question = path[targetIdx - 1]
+        if (question.role != "user") return
+        val history = path.subList(0, targetIdx - 1)
+
+        speechService.stopSpeaking()
+        val settings = st.settings
+        val reminder = LocationCatalog.createLatestReminder(settings.locale, settings.location)
+        val assistantMsg = ChatMessage(
+            role = "assistant",
+            content = "",
+            status = ReplyStatus.PENDING,
+            thinkingEnabled = settings.thinkingEnabled,
+            searchEnabled = settings.searchEnabled,
+            latestReminder = reminder,
+            createdAt = System.currentTimeMillis(),
+        )
+        val updatedSession = session
+            .appendBranch(parentId = question.id, newMessages = listOf(assistantMsg))
+            .copy(updatedAt = System.currentTimeMillis())
+
+        commitSessionUpdate(updatedSession)
+        launchStreamReply(
+            sessionId = updatedSession.id,
+            assistantId = assistantMsg.id,
+            history = history,
+            question = question,
+            prefixReply = null,
+            latestReminder = reminder,
+            wantsTitle = false,
+        )
+    }
+
+    fun continueReply(assistantMessageId: String) {
+        val st = _uiState.value
+        if (st.isGenerating) return
+        val session = st.activeSession?.takeIf { it.hasLoadedMessages } ?: return
+        val path = session.visibleMessages()
+        val idx = path.indexOfFirst { it.id == assistantMessageId }
+        if (idx <= 0 || idx != path.lastIndex) return
+        val target = path[idx]
+        if (!target.canContinueReply) return
+        val question = path[idx - 1]
+        val history = path.subList(0, idx - 1)
+
+        val updatedMsgs = session.messages.map {
+            if (it.id == assistantMessageId) {
+                it.copy(status = ReplyStatus.STREAMING, stopReason = null, errorMessage = null)
+            } else it
+        }
+        val updatedSession = session.copy(messages = updatedMsgs, updatedAt = System.currentTimeMillis())
+        commitSessionUpdate(updatedSession)
+        launchStreamReply(
+            sessionId = updatedSession.id,
+            assistantId = assistantMessageId,
+            history = history,
+            question = question,
+            prefixReply = target,
+            latestReminder = target.latestReminder,
+            wantsTitle = false,
+        )
+    }
+
+    fun selectVersion(messageId: String) {
+        val st = _uiState.value
+        if (st.isGenerating) return
+        val session = st.activeSession?.takeIf { it.hasLoadedMessages } ?: return
+        val updated = session.selectVersion(messageId)
+        commitSessionUpdate(updated)
+    }
+
+    fun stopGenerating() {
+        streamJob?.cancel()
+        streamJob = null
+        val live = _liveReply.value
+        _liveReply.value = null
+        val activeId = _uiState.value.activeSessionId
+        if (activeId != null) {
+            val session = _uiState.value.sessions.firstOrNull { it.id == activeId && it.hasLoadedMessages }
+            if (session != null) {
+                var changed = false
+                val nextMsgs = session.messages.map { m ->
+                    if (live != null && m.id == live.id) {
+                        changed = true
+                        live.copy(status = ReplyStatus.STOPPED)
+                    } else if (m.isStreaming) {
+                        changed = true
+                        m.copy(status = ReplyStatus.STOPPED)
+                    } else m
+                }
+                if (changed) {
+                    commitSessionUpdate(session.copy(messages = nextMsgs, updatedAt = System.currentTimeMillis()))
+                }
+            }
+        }
+        if (_uiState.value.isGenerating) {
+            _uiState.update { it.copy(isGenerating = false) }
+            releaseKeepAlive()
+        }
+    }
+
+    // MARK: - Streaming Engine with 1M Context, Recall & Self-Healing Retries
+
+    private fun launchStreamReply(
+        sessionId: String,
+        assistantId: String,
+        history: List<ChatMessage>,
+        question: ChatMessage,
+        prefixReply: ChatMessage?,
+        latestReminder: String?,
+        wantsTitle: Boolean,
+    ) {
+        streamJob?.cancel()
+        _uiState.update { it.copy(isGenerating = true) }
+        acquireKeepAlive()
+
+        streamJob = viewModelScope.launch {
+            var currentHistory = history
+            var currentQuestion = question
+            var draft = prefixReply?.copy(status = ReplyStatus.STREAMING, stopReason = null, errorMessage = null)
+                ?: _uiState.value.sessions.firstOrNull { it.id == sessionId }?.messages?.firstOrNull { it.id == assistantId }
+                ?: ChatMessage(id = assistantId, role = "assistant", status = ReplyStatus.STREAMING)
+            var pendingTitle: String? = null
+
+            try {
+                // 1. Auto-compact check (when enabled both globally & per-session, and not continuing)
+                val curSession = _uiState.value.sessions.firstOrNull { it.id == sessionId }
+                val settingsNow = _uiState.value.settings
+                if (prefixReply == null && curSession != null && settingsNow.autoCompactEnabled && curSession.autoCompact == true) {
+                    val stats = ContextCompaction.inspectContextStats(currentHistory, curSession.compactions, curSession.compactionsUpdatedAt)
+                    if (stats.shouldAutoCompact) {
+                        runCompactionInternal(sessionId, isAuto = true, purgeDisabled = false)
+                    }
+                }
+
+                // 2. Pure-local 0ms historical detail recall over active compactions
+                val latestSession = _uiState.value.sessions.firstOrNull { it.id == sessionId }
+                if (prefixReply == null && latestSession != null && !latestSession.compactions.isNullOrEmpty()) {
+                    val recalled = ContextCompaction.recallRelevantHistory(
+                        query = currentQuestion.content,
+                        visibleMessages = currentHistory,
+                        compactions = latestSession.compactions,
+                    )
+                    if (recalled != null) {
+                        draft = draft.copy(
+                            recalledMemory = RecalledMemory(
+                                roundNumbers = recalled.roundNumbers,
+                                spanTitles = recalled.spanTitles,
+                                blockText = recalled.blockText,
+                            )
+                        )
+                        commitLiveReply(sessionId, draft, title = null)
+                    }
+                }
+
+                // 3. Ensure any pending file uploads for current provider scope
+                val settings = _uiState.value.settings
+                val protocol = settings.effectiveProtocol
+                val baseUrl = settings.effectiveBaseUrl
+                val secret = settings.effectiveSecret
+                val useAccount = settings.isUsingDeepSeekAccount
+                val model = settings.effectiveModel(settings.thinkingEnabled)
+                val currentScope = AiStreamClient.providerScope(protocol, baseUrl, secret, useAccount)
+
+                // Proactive 1M context switch
+                val refreshedSession = _uiState.value.sessions.firstOrNull { it.id == sessionId }
+                var omitExtendedFor1M = sessionId in sessionsRequiring1M
+                if (!omitExtendedFor1M && !settings.searchEnabled && !Regex("https?://", RegexOption.IGNORE_CASE).containsMatchIn(currentQuestion.content)) {
+                    val stats = ContextCompaction.inspectContextStats(currentHistory, refreshedSession?.compactions, refreshedSession?.compactionsUpdatedAt)
+                    if (stats.effectiveTokens >= ContextCompaction.AUTO_COMPACT_TOKEN_THRESHOLD) {
+                        omitExtendedFor1M = true
+                        sessionsRequiring1M.add(sessionId)
+                    }
+                }
+
+                var imageCap = AiStreamClient.MAX_REQUEST_IMAGES
+                var openAISearchOverride: OpenAISearchMode? = null
+                var openAIThinkingOverride: Boolean? = null
+                var openAIFileStyleOverride: OpenAIFileStyle? = null
+                var openAIFormatRetried = false
+                var openAIForceInline = false
+                var fileRetryCount = 0
+                var imageSkipCount = 0
+
+                // Self-healing retry loop (ONLY while !receivedContent; NEVER retries post-POST network drops)
+                for (attempt in 0 until 80) {
+                    var receivedContent = false
+                    val blockIndexMap = HashMap<Int, Int>()
+                    var lastPublishMs = 0L
+                    var localDraft = draft
+                    val qWithRecall = if (!localDraft.recalledMemory?.blockText.isNullOrBlank()) {
+                        val b = localDraft.recalledMemory!!.blockText!!
+                        currentQuestion.copy(content = if (currentQuestion.content.isBlank()) b else "$b\n\n${currentQuestion.content}")
+                    } else currentQuestion
+
+                    try {
+                        val params = StreamChatParams(
+                            protocol = protocol,
+                            baseUrl = baseUrl,
+                            secret = secret,
+                            useAccount = useAccount,
+                            model = model,
+                            systemPrompt = settings.systemPrompt,
+                            history = currentHistory,
+                            compactions = _uiState.value.sessions.firstOrNull { it.id == sessionId }?.compactions,
+                            question = qWithRecall,
+                            prefixReply = prefixReply,
+                            thinkingEnabled = settings.thinkingEnabled,
+                            searchEnabled = settings.searchEnabled,
+                            wantsTitle = wantsTitle,
+                            latestReminder = latestReminder,
+                            omitExtendedFor1M = omitExtendedFor1M,
+                            imageCap = imageCap,
+                            rejectedImageIds = rejectedHistoryImages.toSet(),
+                            openAISearchModeOverride = openAISearchOverride,
+                            openAIIncludeThinkingOverride = openAIThinkingOverride,
+                            openAIFileStyleOverride = openAIFileStyleOverride,
+                            openAIForceInlineFallback = openAIForceInline,
+                        )
+
+                        aiClient.streamChat(params).collect { event ->
+                            when (event) {
+                                is StreamEvent.BlockStart -> {
+                                    receivedContent = true
+                                    val blocks = localDraft.blocks.toMutableList()
+                                    blockIndexMap[event.index] = blocks.size
+                                    blocks.add(event.block)
+                                    localDraft = localDraft.copy(blocks = blocks, status = ReplyStatus.STREAMING)
+                                }
+                                is StreamEvent.TextDelta -> {
+                                    receivedContent = true
+                                    val blocks = localDraft.blocks.toMutableList()
+                                    val pos = blockIndexMap[event.index]
+                                    if (pos != null && pos < blocks.size && blocks[pos] is ReplyBlock.Text) {
+                                        val prev = blocks[pos] as ReplyBlock.Text
+                                        blocks[pos] = prev.copy(text = prev.text + event.text)
+                                    } else {
+                                        blockIndexMap[event.index] = blocks.size
+                                        blocks.add(ReplyBlock.Text(text = event.text))
+                                    }
+                                    localDraft = localDraft.copy(
+                                        content = blocks.filterIsInstance<ReplyBlock.Text>().joinToString("") { it.text },
+                                        blocks = blocks,
+                                        status = ReplyStatus.STREAMING,
+                                    )
+                                }
+                                is StreamEvent.ThinkingDelta -> {
+                                    receivedContent = true
+                                    val blocks = localDraft.blocks.toMutableList()
+                                    val pos = blockIndexMap[event.index]
+                                    if (pos != null && pos < blocks.size && blocks[pos] is ReplyBlock.Thinking) {
+                                        val prev = blocks[pos] as ReplyBlock.Thinking
+                                        blocks[pos] = prev.copy(text = prev.text + event.text)
+                                    } else {
+                                        blockIndexMap[event.index] = blocks.size
+                                        blocks.add(ReplyBlock.Thinking(text = event.text, startedAtMs = System.currentTimeMillis()))
+                                    }
+                                    localDraft = localDraft.copy(
+                                        reasoning = blocks.filterIsInstance<ReplyBlock.Thinking>().joinToString("\n") { it.text },
+                                        blocks = blocks,
+                                        status = ReplyStatus.STREAMING,
+                                    )
+                                }
+                                is StreamEvent.SignatureDelta -> {
+                                    val blocks = localDraft.blocks.toMutableList()
+                                    val pos = blockIndexMap[event.index]
+                                    if (pos != null && pos < blocks.size && blocks[pos] is ReplyBlock.Thinking) {
+                                        val prev = blocks[pos] as ReplyBlock.Thinking
+                                        blocks[pos] = prev.copy(signature = (prev.signature ?: "") + event.signature)
+                                        localDraft = localDraft.copy(blocks = blocks)
+                                    }
+                                }
+                                is StreamEvent.CitationDelta -> {
+                                    val blocks = localDraft.blocks.toMutableList()
+                                    val pos = blockIndexMap[event.index]
+                                    if (pos != null && pos < blocks.size && blocks[pos] is ReplyBlock.Text) {
+                                        val prev = blocks[pos] as ReplyBlock.Text
+                                        if (prev.citations.none { it.url == event.citation.url }) {
+                                            blocks[pos] = prev.copy(citations = prev.citations + event.citation)
+                                            localDraft = localDraft.copy(blocks = blocks)
+                                        }
+                                    }
+                                }
+                                is StreamEvent.BlockStop -> {
+                                    val blocks = localDraft.blocks.toMutableList()
+                                    val pos = blockIndexMap[event.index]
+                                    if (pos != null && pos < blocks.size && blocks[pos] is ReplyBlock.Thinking) {
+                                        val prev = blocks[pos] as ReplyBlock.Thinking
+                                        val endMs = System.currentTimeMillis()
+                                        val secs = prev.startedAtMs?.let { ((endMs - it) / 1000.0).coerceAtLeast(0.1) }
+                                        blocks[pos] = prev.copy(endedAtMs = endMs, elapsedSeconds = secs ?: prev.elapsedSeconds)
+                                        localDraft = localDraft.copy(
+                                            blocks = blocks,
+                                            thinkingSeconds = blocks.filterIsInstance<ReplyBlock.Thinking>().mapNotNull { it.elapsedSeconds }.sum().takeIf { it > 0.0 },
+                                        )
+                                    }
+                                }
+                                is StreamEvent.Usage -> {
+                                    val prev = localDraft.usage
+                                    localDraft = localDraft.copy(
+                                        usage = MessageTokenUsage(
+                                            inputTokens = event.inputTokens ?: prev?.inputTokens,
+                                            outputTokens = event.outputTokens ?: prev?.outputTokens,
+                                            cachedInputTokens = event.cachedInputTokens ?: prev?.cachedInputTokens,
+                                        )
+                                    )
+                                }
+                                is StreamEvent.Meta -> {
+                                    if (event.stopReason != null) localDraft = localDraft.copy(stopReason = event.stopReason)
+                                    if (!event.title.isNullOrBlank()) pendingTitle = event.title.trim()
+                                }
+                                is StreamEvent.DisablePrefix -> {
+                                    localDraft = localDraft.copy(prefixEnabled = false)
+                                }
+                            }
+
+                            val nowMs = System.currentTimeMillis()
+                            val charLen = localDraft.content.length + localDraft.reasoning.length
+                            val throttleMs = when {
+                                charLen > 6_000 -> 140L
+                                charLen > 2_500 -> 95L
+                                else -> 60L
+                            }
+                            if (_liveReply.value == null || nowMs - lastPublishMs >= throttleMs) {
+                                lastPublishMs = nowMs
+                                _liveReply.value = localDraft
+                            }
+                        }
+
+                        // Stream succeeded! Normalize refusal if needed
+                        if (localDraft.stopReason == "refusal") {
+                            val kept = localDraft.blocks.filter { it is ReplyBlock.Text && it.isTemplate }
+                            localDraft = localDraft.copy(
+                                content = "你好，这个问题我暂时无法回答，让我们换个话题再聊聊吧。",
+                                reasoning = "",
+                                blocks = kept + ReplyBlock.Text(text = "你好，这个问题我暂时无法回答，让我们换个话题再聊聊吧。"),
+                            )
+                        }
+                        val finalTitle = pendingTitle ?: if (wantsTitle) {
+                            currentQuestion.content.replace(Regex("""\s+"""), " ").trim().take(24).ifEmpty { "新对话" }
+                        } else null
+                        draft = localDraft.copy(status = ReplyStatus.DONE, errorMessage = null)
+                        _liveReply.value = null
+                        commitLiveReply(sessionId, draft, title = finalTitle)
+
+                        // Auto read-aloud if unmuted
+                        if (!_uiState.value.settings.ttsMuted && draft.stopReason != "refusal" && draft.fullTextContent.isNotBlank()) {
+                            speechService.toggleSpeak(draft.id, draft.fullTextContent, _uiState.value.settings) { showToast(it) }
+                        }
+                        // Post-reply balance refresh (2.5s and 12s)
+                        viewModelScope.launch {
+                            delay(2500)
+                            refreshBalance(force = true)
+                            delay(9500)
+                            refreshBalance(force = true)
+                        }
+                        break
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: AiStreamException) {
+                        if (!receivedContent) {
+                            when (val kind = e.kind) {
+                                is AiFailureKind.OpenAISearchRejected -> {
+                                    val curMode = openAISearchOverride ?: aiClient.openAISearchModeFor(baseUrl, model)
+                                    val next = aiClient.nextOpenAISearchFallback(baseUrl, curMode)
+                                    if (next != curMode) {
+                                        aiClient.cacheOpenAISearchMode(baseUrl, model, next)
+                                        openAISearchOverride = next
+                                        continue
+                                    }
+                                }
+                                is AiFailureKind.OpenAIThinkingRejected -> {
+                                    aiClient.markOpenAIThinkingUnsupported(baseUrl)
+                                    if (openAIThinkingOverride != false) {
+                                        openAIThinkingOverride = false
+                                        continue
+                                    }
+                                }
+                                is AiFailureKind.OpenAIFileBlockRejected -> {
+                                    val curStyle = openAIFileStyleOverride ?: aiClient.openAIFileStyleFor(baseUrl)
+                                    if (!openAIFormatRetried && curStyle == OpenAIFileStyle.DEEPSEEK_FLAT && !AiStreamClient.isDeepSeekHost(baseUrl)) {
+                                        openAIFormatRetried = true
+                                        openAIFileStyleOverride = OpenAIFileStyle.OPENAI_NESTED
+                                        continue
+                                    } else if (!openAIForceInline) {
+                                        aiClient.cacheOpenAIFileStyle(baseUrl, OpenAIFileStyle.UNSUPPORTED)
+                                        openAIForceInline = true
+                                        continue
+                                    }
+                                }
+                                is AiFailureKind.Input32kLimit -> {
+                                    if (!omitExtendedFor1M) {
+                                        omitExtendedFor1M = true
+                                        sessionsRequiring1M.add(sessionId)
+                                        continue
+                                    }
+                                }
+                                is AiFailureKind.TooManyImages -> {
+                                    if (kind.reportedCap < imageCap) {
+                                        imageCap = kind.reportedCap
+                                        continue
+                                    }
+                                }
+                                is AiFailureKind.UnsupportedImage -> {
+                                    if (imageSkipCount < 60) {
+                                        val candidate = currentHistory.asReversed()
+                                            .flatMap { it.files }
+                                            .firstOrNull { it.isImage && it.id !in rejectedHistoryImages }
+                                        if (candidate != null) {
+                                            rejectedHistoryImages.add(candidate.id)
+                                            prefs.saveRejectedHistoryImageIds(rejectedHistoryImages.toList())
+                                            imageSkipCount += 1
+                                            continue
+                                        }
+                                    }
+                                }
+                                is AiFailureKind.InvalidatedFiles -> {
+                                    if (fileRetryCount < 2) {
+                                        val reuploaded = reuploadInvalidatedFiles(sessionId, kind.fileIds, settings, currentScope)
+                                        if (reuploaded) {
+                                            fileRetryCount += 1
+                                            delay(fileRetryCount * 1000L)
+                                            val updatedSess = _uiState.value.sessions.firstOrNull { it.id == sessionId }
+                                            if (updatedSess != null) {
+                                                val vis = updatedSess.visibleMessages()
+                                                val qIdx = vis.indexOfFirst { it.id == currentQuestion.id }
+                                                if (qIdx >= 0) {
+                                                    currentQuestion = vis[qIdx]
+                                                    currentHistory = vis.subList(0, qIdx)
+                                                }
+                                            }
+                                            continue
+                                        }
+                                    }
+                                }
+                                else -> Unit
+                            }
+                        }
+                        logStore.record(AppLogLevel.ERROR, "chatStore.stream", e.message ?: "stream error")
+                        _liveReply.value = null
+                        val errDraft = localDraft.copy(
+                            status = ReplyStatus.ERROR,
+                            errorMessage = e.message ?: "生成失败，请重试",
+                        )
+                        commitLiveReply(sessionId, errDraft, title = null)
+                        break
+                    } catch (e: Exception) {
+                        logStore.record(AppLogLevel.ERROR, "chatStore.stream", e.message ?: "network error")
+                        _liveReply.value = null
+                        val errDraft = localDraft.copy(
+                            status = ReplyStatus.ERROR,
+                            errorMessage = e.message ?: "网络连接中断，请稍后重试",
+                        )
+                        commitLiveReply(sessionId, errDraft, title = null)
+                        break
+                    }
+                }
+            } catch (_: CancellationException) {
+                // Handled by stopGenerating
+            } finally {
+                if (_uiState.value.isGenerating) {
+                    _uiState.update { it.copy(isGenerating = false) }
+                    releaseKeepAlive()
+                }
+            }
+        }
+    }
+
+    private suspend fun reuploadInvalidatedFiles(
+        sessionId: String,
+        targetServerIds: Set<String>,
+        settings: AppSettings,
+        currentScope: String,
+    ): Boolean {
+        val session = _uiState.value.sessions.firstOrNull { it.id == sessionId && it.hasLoadedMessages } ?: return false
+        var anyReuploaded = false
+        val updatedMsgs = session.messages.map { m ->
+            if (m.role != "user" || m.files.isEmpty()) return@map m
+            val newFiles = m.files.map { f ->
+                val matches = f.serverId != null && (targetServerIds.isEmpty() || f.serverId in targetServerIds)
+                if (!matches) return@map f
+                val local = attachmentStore.localFile(f) ?: return@map f
+                val newSid = runCatching { aiClient.uploadFile(local, f, settings) }.getOrNull() ?: return@map f
+                anyReuploaded = true
+                f.copy(serverId = newSid, serverIdScope = currentScope)
+            }
+            m.copy(files = newFiles)
+        }
+        if (anyReuploaded) {
+            commitSessionUpdate(session.copy(messages = updatedMsgs))
+        }
+        return anyReuploaded
+    }
+
+    private fun commitLiveReply(sessionId: String, reply: ChatMessage, title: String?) {
+        val session = _uiState.value.sessions.firstOrNull { it.id == sessionId && it.hasLoadedMessages } ?: return
+        val updatedMsgs = session.messages.map { if (it.id == reply.id) reply else it }
+        val nextTitle = if (!title.isNullOrBlank() && session.title.isBlank()) title else session.title
+        commitSessionUpdate(session.copy(title = nextTitle, messages = updatedMsgs, updatedAt = System.currentTimeMillis()))
+    }
+
+    // MARK: - Context Compaction Actions
+
+    fun compactSession(sessionId: String, purgeDisabled: Boolean = false) {
+        if (compactionJobs[sessionId]?.isActive == true) return
+        compactionJobs[sessionId] = viewModelScope.launch {
+            runCompactionInternal(sessionId, isAuto = false, purgeDisabled = purgeDisabled)
+            compactionJobs.remove(sessionId)
+        }
+    }
+
+    fun stopCompaction(sessionId: String) {
+        compactionJobs.remove(sessionId)?.cancel()
+        _uiState.update { it.copy(compactingProgress = it.compactingProgress - sessionId) }
+        showToast(L10n.t("compactMemoryAborted", _uiState.value.settings.locale))
+    }
+
+    private suspend fun runCompactionInternal(sessionId: String, isAuto: Boolean, purgeDisabled: Boolean) {
+        val session = _uiState.value.sessions.firstOrNull { it.id == sessionId && it.hasLoadedMessages } ?: return
+        val visible = session.visibleMessages()
+        val existingCompactions = if (purgeDisabled) session.compactions?.filterNot { it.disabled == true } else session.compactions
+        val targets = ContextCompaction.selectBatchCompactionTargets(visible, existingCompactions, isAuto)
+        val locale = _uiState.value.settings.locale
+        if (targets.isEmpty()) {
+            if (!isAuto) showToast(L10n.t("compactMemoryEmpty", locale))
+            return
+        }
+
+        val scene = ContextCompaction.detectScene(ContextCompaction.contextRounds(visible))
+        val sysPrompt = ContextCompaction.compactionSystemPrompt(scene)
+        acquireKeepAlive()
+        val total = targets.size
+        val doneCount = AtomicInteger(0)
+        val succeededCount = AtomicInteger(0)
+        val circuitBroken = AtomicBoolean(false)
+        var pendingPurge = purgeDisabled
+        var lastError: String? = null
+
+        _uiState.update { it.copy(compactingProgress = it.compactingProgress + (sessionId to CompactionProgress(0, total))) }
+
+        try {
+            val semaphore = Semaphore(ContextCompaction.BATCH_COMPACT_CONCURRENCY)
+            coroutineScope {
+                targets.map { target ->
+                    async(Dispatchers.IO) {
+                        semaphore.withPermit {
+                            if (circuitBroken.get()) return@withPermit
+                            val subTargets = listOf(target)
+                            val queue = ArrayDeque(subTargets)
+                            while (queue.isNotEmpty() && !circuitBroken.get()) {
+                                val cur = queue.removeFirst()
+                                try {
+                                    val rawSummary = generateCompactionSummaryWithRetries(scene, sysPrompt, cur, circuitBroken)
+                                    val (cleanSummary, keywords) = ContextCompaction.extractSummaryAndKeywords(rawSummary)
+                                    val start1 = cur.startRoundIndex + 1
+                                    val end1 = cur.endRoundIndex + 1
+                                    val span = CompactionSpan(
+                                        startMessageId = cur.rounds.first().question.id,
+                                        endMessageId = cur.rounds.last().reply.id,
+                                        title = ContextCompaction.makeSpanTitle(scene, start1, end1),
+                                        summary = cleanSummary,
+                                        keywords = keywords.ifEmpty { null },
+                                        source = if (isAuto) CompactionSource.AUTO else CompactionSource.MANUAL,
+                                        coveredRounds = cur.rounds.size,
+                                        originalTokensEstimate = cur.originalTokensEstimate,
+                                        summaryTokensEstimate = ContextCompaction.estimateTextTokens(cleanSummary),
+                                        model = NuwaDefaults.RANKAI_MODEL,
+                                    )
+                                    withContext(Dispatchers.Main) {
+                                        val doPurge = pendingPurge
+                                        pendingPurge = false
+                                        val latest = _uiState.value.sessions.firstOrNull { it.id == sessionId && it.hasLoadedMessages }
+                                        if (latest != null) {
+                                            val updatedSpans = ContextCompaction.upsertSpan(span, latest.compactions, purgeDisabled = doPurge)
+                                            commitSessionUpdate(latest.copy(compactions = updatedSpans, compactionsUpdatedAt = System.currentTimeMillis()))
+                                        }
+                                        succeededCount.incrementAndGet()
+                                    }
+                                } catch (e: AiStreamException) {
+                                    if (e.httpStatus == 400 || e.httpStatus == 413) {
+                                        val split = ContextCompaction.splitCompactionTarget(cur)
+                                        if (split != null) {
+                                            queue.addFirst(split.second)
+                                            queue.addFirst(split.first)
+                                            continue
+                                        }
+                                    }
+                                    lastError = e.message
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (e: Exception) {
+                                    lastError = e.message
+                                }
+                            }
+                            val done = doneCount.incrementAndGet()
+                            withContext(Dispatchers.Main) {
+                                _uiState.update { it.copy(compactingProgress = it.compactingProgress + (sessionId to CompactionProgress(done, total))) }
+                            }
+                        }
+                    }
+                }.awaitAll()
+            }
+
+            if (!isAuto) {
+                val ok = succeededCount.get()
+                when {
+                    ok == total -> showToast(L10n.t("compactMemorySuccess", locale))
+                    ok > 0 -> showToast(
+                        L10n.t("compactMemoryPartial", locale)
+                            .replace("{succeeded}", ok.toString())
+                            .replace("{total}", total.toString())
+                            .replace("{reason}", lastError ?: "未知错误")
+                    )
+                    else -> showToast(
+                        L10n.t("compactMemoryFailedDetail", locale)
+                            .replace("{reason}", lastError ?: "请稍后再试")
+                    )
+                }
+            }
+        } catch (_: CancellationException) {
+            // Cancelled cleanly
+        } finally {
+            _uiState.update { it.copy(compactingProgress = it.compactingProgress - sessionId) }
+            releaseKeepAlive()
+        }
+    }
+
+    private suspend fun generateCompactionSummaryWithRetries(
+        scene: com.rankchord.nuwa.nativeapp.service.CompactionScene,
+        systemPrompt: String,
+        target: CompactionTarget,
+        circuitBroken: AtomicBoolean,
+    ): String {
+        val userPrompt = ContextCompaction.buildCompactionUserPrompt(scene, target)
+        val q = ChatMessage(role = "user", content = userPrompt)
+        var lastEx: Exception? = null
+        for (attempt in 0 until 3) {
+            try {
+                val buf = StringBuilder()
+                val params = StreamChatParams(
+                    protocol = ApiProtocol.OPENAI,
+                    baseUrl = NuwaDefaults.RANKAI_BASE_URL,
+                    secret = NuwaDefaults.RANKAI_FALLBACK_KEY,
+                    useAccount = false,
+                    model = NuwaDefaults.RANKAI_MODEL,
+                    systemPrompt = systemPrompt,
+                    history = emptyList(),
+                    compactions = null,
+                    question = q,
+                    thinkingEnabled = false,
+                    searchEnabled = false,
+                    wantsTitle = false,
+                    omitExtendedFor1M = true,
+                    imageCap = 0,
+                )
+                aiClient.streamChat(params).collect { ev ->
+                    if (ev is StreamEvent.TextDelta) buf.append(ev.text)
+                }
+                val text = buf.toString().trim()
+                if (text.isNotEmpty()) return text
+                throw AiStreamException("整理返回内容为空")
+            } catch (e: AiStreamException) {
+                lastEx = e
+                if (e.httpStatus == 401 || e.httpStatus == 402) {
+                    circuitBroken.set(true)
+                    throw e
+                }
+                if (e.httpStatus == 400 || e.httpStatus == 413) throw e
+                if (attempt < 2) {
+                    delay(if (e.httpStatus == 429) (if (attempt == 0) 2500L else 5000L) else (if (attempt == 0) 1500L else 3500L))
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                lastEx = e
+                if (attempt < 2) delay(if (attempt == 0) 1500L else 3500L)
+            }
+        }
+        throw lastEx ?: AiStreamException("整理失败")
+    }
+
+    fun updateCompactionSummary(sessionId: String, spanId: String, newSummary: String) {
+        val session = _uiState.value.sessions.firstOrNull { it.id == sessionId && it.hasLoadedMessages } ?: return
+        val clean = newSummary.trim()
+        if (clean.isEmpty()) return
+        val now = System.currentTimeMillis()
+        val nextSpans = session.compactions.orEmpty().map { sp ->
+            if (sp.id == spanId) {
+                sp.copy(
+                    summary = clean,
+                    editedByUser = true,
+                    summaryTokensEstimate = ContextCompaction.estimateTextTokens(clean),
+                    updatedAt = now,
+                )
+            } else sp
+        }
+        commitSessionUpdate(session.copy(compactions = nextSpans, compactionsUpdatedAt = now))
+        showToast(L10n.t("compactMemorySavedToast", _uiState.value.settings.locale))
+    }
+
+    fun disableCompactionSpan(sessionId: String, spanId: String) {
+        val session = _uiState.value.sessions.firstOrNull { it.id == sessionId && it.hasLoadedMessages } ?: return
+        val (next, changed) = ContextCompaction.disableSpan(spanId, session.compactions)
+        if (!changed) return
+        commitSessionUpdate(session.copy(compactions = next, compactionsUpdatedAt = System.currentTimeMillis()))
+        showToast(L10n.t("compactMemoryRestoredToast", _uiState.value.settings.locale))
+    }
+
+    fun disableAllCompactions(sessionId: String) {
+        val session = _uiState.value.sessions.firstOrNull { it.id == sessionId && it.hasLoadedMessages } ?: return
+        val (next, count) = ContextCompaction.disableAllSpans(session.compactions)
+        if (count <= 0) return
+        commitSessionUpdate(session.copy(compactions = next, autoCompact = false, compactionsUpdatedAt = System.currentTimeMillis()))
+        showToast(L10n.t("compactMemoryRestoreAllToastUndoHint", _uiState.value.settings.locale))
+    }
+
+    fun enableDisabledCompactions(sessionId: String) {
+        val session = _uiState.value.sessions.firstOrNull { it.id == sessionId && it.hasLoadedMessages } ?: return
+        val (next, count) = ContextCompaction.enableDisabledSpans(session.compactions)
+        if (count <= 0) return
+        stopCompaction(sessionId)
+        commitSessionUpdate(session.copy(compactions = next, compactionsUpdatedAt = System.currentTimeMillis()))
+        showToast(L10n.t("compactMemoryUndoRestoreToast", _uiState.value.settings.locale).replace("{count}", count.toString()))
+    }
+
+    fun setSessionAutoCompact(sessionId: String, enabled: Boolean) {
+        val session = _uiState.value.sessions.firstOrNull { it.id == sessionId && it.hasLoadedMessages } ?: return
+        if (enabled && !_uiState.value.settings.autoCompactEnabled) {
+            updateSettings { it.copy(autoCompactEnabled = true) }
+        }
+        commitSessionUpdate(session.copy(autoCompact = enabled))
+        val locale = _uiState.value.settings.locale
+        showToast(L10n.t(if (enabled) "contextStatusAutoCompactOnToast" else "contextStatusAutoCompactOffToast", locale))
+    }
+
+    fun setGlobalAutoCompact(enabled: Boolean) {
+        updateSettings { it.copy(autoCompactEnabled = enabled) }
+        if (!enabled) {
+            compactionJobs.keys.toList().forEach { compactionJobs.remove(it)?.cancel() }
+            _uiState.update { cur ->
+                cur.copy(
+                    compactingProgress = emptyMap(),
+                    sessions = cur.sessions.map { if (it.autoCompact == true) it.copy(autoCompact = false) else it },
+                )
+            }
+            viewModelScope.launch(Dispatchers.IO) { db.disableAllCompactions(disableSpans = false) }
+            showToast("已全局关闭所有对话的自动压缩")
+        }
+    }
+
+    fun disableAllCompactionsGlobally() {
+        updateSettings { it.copy(autoCompactEnabled = false) }
+        compactionJobs.keys.toList().forEach { compactionJobs.remove(it)?.cancel() }
+        val now = System.currentTimeMillis()
+        _uiState.update { cur ->
+            val nextSessions = cur.sessions.map { s ->
+                val (spans, _) = ContextCompaction.disableAllSpans(s.compactions)
+                s.copy(
+                    autoCompact = false,
+                    compactions = if (s.hasLoadedMessages) spans else s.compactions,
+                    compactionsUpdatedAt = if (s.hasLoadedMessages) now else s.compactionsUpdatedAt,
+                )
+            }
+            val nextActive = cur.activeSessionId?.let { id -> nextSessions.firstOrNull { it.id == id && it.hasLoadedMessages } }
+            cur.copy(
+                compactingProgress = emptyMap(),
+                sessions = nextSessions,
+                activeTimeline = nextActive?.let { buildTimeline(it) } ?: cur.activeTimeline,
+            )
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val count = db.disableAllCompactions(disableSpans = true)
+            withContext(Dispatchers.Main) {
+                showToast(if (count > 0) "已停用 $count 个对话的压缩记忆并还原原文" else "当前没有需要还原的压缩记忆")
+            }
+        }
+    }
+
+    fun buildHandoffText(sessionId: String): String? {
+        val session = _uiState.value.sessions.firstOrNull { it.id == sessionId && it.hasLoadedMessages } ?: return null
+        return ContextCompaction.buildHandoffPrompt(session.title, session.visibleMessages(), session.compactions)
+    }
+
+    fun handoffToNewChat(sessionId: String) {
+        val prompt = buildHandoffText(sessionId) ?: return
+        newChat(silentIfAlreadyNew = true)
+        updateComposerText(prompt)
+        showToast(L10n.t("handoffNewChatToast", _uiState.value.settings.locale))
+    }
+
+    // MARK: - Session Management & Drawer Search
+
+    fun updateSearchQuery(query: String) {
+        _uiState.update { it.copy(searchQuery = query) }
+        searchJob?.cancel()
+        val trimmed = query.trim()
+        if (trimmed.isEmpty()) {
+            _uiState.update { it.copy(searchMatchedIds = null, isSearching = false) }
+            return
+        }
+        _uiState.update { it.copy(isSearching = true) }
+        searchJob = viewModelScope.launch {
+            delay(180)
+            val ids = withContext(Dispatchers.IO) { db.searchSessionIds(trimmed) }
+            _uiState.update { it.copy(searchMatchedIds = ids, isSearching = false) }
+        }
+    }
+
+    fun togglePin(id: String) {
+        val target = _uiState.value.sessions.firstOrNull { it.id == id } ?: return
+        val nextPinned = !target.isPinned
+        val updated = target.copy(isPinned = nextPinned, pinnedAt = if (nextPinned) System.currentTimeMillis() else null)
+        commitSessionUpdate(updated)
+    }
+
+    fun setSessionsPinned(ids: Set<String>, pinned: Boolean) {
+        val now = System.currentTimeMillis()
+        val changed = mutableListOf<ChatSession>()
+        val nextList = _uiState.value.sessions.map { s ->
+            if (s.id in ids && s.isPinned != pinned) {
+                val u = s.copy(isPinned = pinned, pinnedAt = if (pinned) now else null)
+                changed.add(u)
+                u
+            } else s
+        }
+        if (changed.isEmpty()) return
+        _uiState.update { it.copy(sessions = sortSessions(nextList)) }
+        viewModelScope.launch(Dispatchers.IO) { db.saveSessionsBatch(changed) }
+    }
+
+    fun renameSession(id: String, newTitle: String) {
+        val clean = newTitle.trim()
+        if (clean.isEmpty()) return
+        val target = _uiState.value.sessions.firstOrNull { it.id == id } ?: return
+        commitSessionUpdate(target.copy(title = clean, updatedAt = System.currentTimeMillis()))
+    }
+
+    fun branchSession(id: String) {
+        viewModelScope.launch {
+            val locale = _uiState.value.settings.locale
+            val source = loadFullSession(id)
+            if (source == null) {
+                showToast(L10n.t("sessionBranchFailedToast", locale))
+                return@launch
+            }
+            val live = _liveReply.value
+            val prepared = if (_uiState.value.isGenerating && _uiState.value.activeSessionId == id && live != null) {
+                source.copy(messages = source.messages.map { if (it.id == live.id) live else it })
+            } else source
+            stopGenerating()
+            val existingTitles = _uiState.value.sessions.map { it.title }.toSet()
+            val branched = prepared.clonedAsBranch(
+                existingTitles = existingTitles,
+                untitledFallback = L10n.t("untitledChat", locale),
+                branchSuffix = L10n.t("sessionBranchSuffix", locale),
+            )
+            commitSessionUpdate(branched, insertIfNew = true, makeActive = true)
+            showToast(L10n.t("sessionBranchedToast", locale).replace("{title}", branched.title))
+        }
+    }
+
+    fun deleteSession(id: String) {
+        if (_uiState.value.activeSessionId == id) {
+            stopGenerating()
+            speechService.stopSpeaking()
+        }
+        compactionJobs.remove(id)?.cancel()
+        draftTextBySession.remove(id)
+        draftFilesBySession.remove(id)
+        _uiState.update { cur ->
+            val next = cur.sessions.filterNot { it.id == id }
+            val clearedActive = cur.activeSessionId == id
+            cur.copy(
+                sessions = next,
+                activeSessionId = if (clearedActive) null else cur.activeSessionId,
+                activeTimeline = if (clearedActive) null else cur.activeTimeline,
+                composerText = if (clearedActive) "" else cur.composerText,
+                draftAttachments = if (clearedActive) emptyList() else cur.draftAttachments,
+            )
+        }
+        viewModelScope.launch(Dispatchers.IO) { db.deleteSession(id) }
+    }
+
+    fun deleteSessions(ids: Set<String>) {
+        if (ids.isEmpty()) return
+        if (_uiState.value.activeSessionId in ids) {
+            stopGenerating()
+            speechService.stopSpeaking()
+        }
+        ids.forEach {
+            compactionJobs.remove(it)?.cancel()
+            draftTextBySession.remove(it)
+            draftFilesBySession.remove(it)
+        }
+        _uiState.update { cur ->
+            val next = cur.sessions.filterNot { it.id in ids }
+            val clearedActive = cur.activeSessionId in ids
+            cur.copy(
+                sessions = next,
+                activeSessionId = if (clearedActive) null else cur.activeSessionId,
+                activeTimeline = if (clearedActive) null else cur.activeTimeline,
+            )
+        }
+        viewModelScope.launch(Dispatchers.IO) { db.deleteSessions(ids) }
+    }
+
+    fun clearAllSessions() {
+        stopGenerating()
+        speechService.stopSpeaking()
+        compactionJobs.values.forEach { it.cancel() }
+        compactionJobs.clear()
+        draftTextBySession.clear()
+        draftFilesBySession.clear()
+        _uiState.update {
+            it.copy(
+                sessions = emptyList(),
+                activeSessionId = null,
+                activeTimeline = null,
+                composerText = "",
+                draftAttachments = emptyList(),
+                compactingProgress = emptyMap(),
+            )
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            db.clearAll()
+            attachmentStore.clearAllFiles()
+        }
+        showToast("已清空所有历史对话")
+    }
+
+    // MARK: - Import / Export / Migration / Share Links / Incoming Files
+
+    fun importFromLocalFile(file: File, fromOneClickMigration: Boolean = false) {
+        if (_uiState.value.importingHistory) return
+        _uiState.update { it.copy(importingHistory = true, importProgress = ImportProgress("reading")) }
+        viewModelScope.launch {
+            try {
+                val incoming = withContext(Dispatchers.IO) {
+                    if (file.name.lowercase().endsWith(".json")) {
+                        DeepSeekArchiveCodec.importFromJsonBytes(file.readBytes())
+                    } else {
+                        DeepSeekArchiveCodec.importFromZipFile(file, attachmentStore) { sessCount, attCount ->
+                            _uiState.update { it.copy(importProgress = ImportProgress("reading", sessCount, attCount)) }
+                        }
+                    }
+                }
+                if (fromOneClickMigration) {
+                    updateSettings { it.copy(oneClickMigrationUsed = true, migrationPromptHandled = true) }
+                }
+                commitImportedSessions(incoming)
+            } catch (e: Exception) {
+                logStore.record(AppLogLevel.ERROR, "import.file", e.message ?: "import failed")
+                showToast(e.message ?: "导入失败，请确认文件为 DeepSeek / Nuwa 导出包")
+            } finally {
+                _uiState.update { it.copy(importingHistory = false, importProgress = null) }
+            }
+        }
+    }
+
+    fun importFromUri(uri: Uri) {
+        viewModelScope.launch {
+            try {
+                val tmp = copyUriToTempFile(uri)
+                importFromLocalFile(tmp)
+            } catch (e: Exception) {
+                showToast(e.message ?: "无法读取所选导入文件")
+            }
+        }
+    }
+
+    fun importFromShareLink(rawInput: String, onFinished: (Boolean, String?) -> Unit) {
+        if (_uiState.value.importingHistory) return
+        _uiState.update { it.copy(importingHistory = true, shareImportStage = "正在解析链接...") }
+        viewModelScope.launch {
+            try {
+                val incoming = DeepSeekArchiveCodec.importFromShareInput(rawInput, attachmentStore) { stage ->
+                    _uiState.update { it.copy(shareImportStage = stage) }
+                }
+                commitImportedSessions(incoming)
+                onFinished(true, null)
+            } catch (e: Exception) {
+                logStore.record(AppLogLevel.ERROR, "import.link", e.message ?: "link import failed")
+                onFinished(false, e.message ?: "通过链接导入失败")
+            } finally {
+                _uiState.update { it.copy(importingHistory = false, shareImportStage = null) }
+            }
+        }
+    }
+
+    fun handleIncomingExternalUri(uri: Uri) {
+        viewModelScope.launch {
+            try {
+                val cr = appContext.contentResolver
+                var name = "shared_file"
+                var size = 0L
+                cr.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { c ->
+                    if (c.moveToFirst()) {
+                        c.getString(0)?.takeIf { it.isNotBlank() }?.let { name = it }
+                        size = c.getLong(1)
+                    }
+                }
+                val mime = cr.getType(uri) ?: AttachmentStore.mimeFromExtension(name)
+                val lower = name.lowercase()
+                if (lower.endsWith(".zip") || lower.endsWith(".json") || lower.endsWith(".nuwa") || mime.contains("zip") || mime.contains("json")) {
+                    val tmp = copyUriToTempFile(uri, name)
+                    val (backupSessions, zipEntries) = withContext(Dispatchers.IO) { DeepSeekArchiveCodec.detectArchiveSessionsCount(tmp) }
+                    _uiState.update {
+                        it.copy(
+                            pendingIncomingFile = IncomingFileRequest(
+                                uriString = uri.toString(),
+                                fileName = name,
+                                fileSize = if (size > 0) size else tmp.length(),
+                                mimeType = mime,
+                                detectedBackupSessions = backupSessions,
+                                detectedZipEntryCount = zipEntries,
+                                localTempPath = tmp.absolutePath,
+                            )
+                        )
+                    }
+                } else {
+                    addAttachmentsFromUris(listOf(uri))
+                    showToast("已添加到当前对话输入框")
+                }
+            } catch (e: Exception) {
+                showToast(e.message ?: "处理外部文件失败")
+            }
+        }
+    }
+
+    fun dismissPendingIncomingFile() {
+        _uiState.value.pendingIncomingFile?.localTempPath?.let { runCatching { File(it).delete() } }
+        _uiState.update { it.copy(pendingIncomingFile = null) }
+    }
+
+    fun acceptPendingIncomingAsImport() {
+        val req = _uiState.value.pendingIncomingFile ?: return
+        _uiState.update { it.copy(pendingIncomingFile = null) }
+        val file = req.localTempPath?.let { File(it) } ?: return
+        importFromLocalFile(file)
+    }
+
+    fun acceptPendingIncomingAsChatAttachment() {
+        val req = _uiState.value.pendingIncomingFile ?: return
+        _uiState.update { it.copy(pendingIncomingFile = null) }
+        val file = req.localTempPath?.let { File(it) } ?: return
+        val draftKey = currentDraftKey()
+        viewModelScope.launch {
+            try {
+                if (file.name.lowercase().endsWith(".zip") || req.mimeType.contains("zip")) {
+                    val unpacked = attachmentStore.unpackZipToAttachments(file)
+                    if (unpacked.isEmpty()) {
+                        showToast("压缩包中没有可添加到对话的文件")
+                    } else {
+                        unpacked.forEach { enqueueDraftAttachment(draftKey, it) }
+                        showToast("已从压缩包解出 ${unpacked.size} 个文件到当前对话")
+                    }
+                } else {
+                    val att = withContext(Dispatchers.IO) {
+                        attachmentStore.saveBytes(file.readBytes(), req.fileName, req.mimeType)
+                    }
+                    enqueueDraftAttachment(draftKey, att)
+                    showToast("已添加到当前对话")
+                }
+            } catch (e: Exception) {
+                showToast(e.message ?: "添加文件失败")
+            } finally {
+                runCatching { file.delete() }
+            }
+        }
+    }
+
+    private suspend fun commitImportedSessions(incoming: List<ChatSession>) {
+        if (incoming.isEmpty()) {
+            showToast("未发现可导入的对话")
+            return
+        }
+        _uiState.update { it.copy(importProgress = ImportProgress("saving", incoming.size, 0)) }
+        val existingSnapshot = _uiState.value.sessions
+        val merge = withContext(Dispatchers.IO) {
+            val res = DeepSeekArchiveCodec.mergeSessions(
+                incoming = incoming,
+                existing = existingSnapshot,
+                loadExisting = { s -> db.loadSession(s.id) ?: s },
+            )
+            val toSave = res.mergedSessions.filter { it.id in res.changedIds }
+            db.saveSessionsBatch(toSave)
+            res
+        }
+        val activeId = _uiState.value.activeSessionId
+        val nextCatalog = sortSessions(
+            merge.mergedSessions.map { s ->
+                if (s.id == activeId || s.id == merge.outcome.focusSessionId) s else s.metadataOnly()
+            }
+        )
+        _uiState.update { cur ->
+            val curActive = cur.activeSessionId?.let { id -> nextCatalog.firstOrNull { it.id == id && it.hasLoadedMessages } }
+            cur.copy(
+                sessions = nextCatalog,
+                activeTimeline = curActive?.let { buildTimeline(it) } ?: cur.activeTimeline,
+                showMigrationPrompt = false,
+            )
+        }
+        val o = merge.outcome
+        val parts = mutableListOf<String>()
+        if (o.addedCount > 0) parts.add("新增 ${o.addedCount}")
+        if (o.updatedCount > 0) parts.add("更新 ${o.updatedCount}")
+        if (o.branchedCount > 0) parts.add("分叉保留 ${o.branchedCount}")
+        if (o.skippedCount > 0) parts.add("跳过已有 ${o.skippedCount}")
+        showToast("导入完成：" + parts.joinToString("，").ifEmpty { "已是最新" })
+        if (o.focusSessionId != null && o.totalChanged > 0) {
+            selectSession(o.focusSessionId)
+        }
+    }
+
+    suspend fun exportSessionsToTempZip(sessionIds: Set<String>? = null): Pair<String, File> = withContext(Dispatchers.IO) {
+        val all = _uiState.value.sessions
+        val targets = if (sessionIds == null) all else all.filter { it.id in sessionIds }
+        if (targets.isEmpty()) throw IllegalStateException("暂无可导出的对话")
+        val fileName = if (targets.size == 1) {
+            DeepSeekArchiveCodec.singleSessionFileName(targets.first().title)
+        } else {
+            DeepSeekArchiveCodec.defaultExportFileName()
+        }
+        val dir = File(appContext.cacheDir, "exports").apply { mkdirs() }
+        val outFile = File(dir, fileName)
+        FileOutputStream(outFile).use { fos ->
+            DeepSeekArchiveCodec.exportSessionsToZipStream(
+                output = fos,
+                sessions = targets,
+                attachmentStore = attachmentStore,
+                loadSession = { s -> if (s.hasLoadedMessages) s else (db.loadSession(s.id)?.applyMetadataFrom(s) ?: s) },
+            )
+        }
+        fileName to outFile
+    }
+
+    suspend fun exportSelectedRoundsToTempFile(
+        session: ChatSession,
+        rounds: List<ContextRound>,
+        asMarkdown: Boolean,
+    ): Pair<String, File> = withContext(Dispatchers.IO) {
+        val dir = File(appContext.cacheDir, "exports").apply { mkdirs() }
+        val safeTitle = session.title.replace(Regex("""[\\/:*?"<>|\r\n\t]"""), "_").take(24).ifEmpty { "chat" }
+        return@withContext if (asMarkdown) {
+            val md = DeepSeekArchiveCodec.exportSelectedRoundsToMarkdown(session.title, rounds)
+            val name = "nuwa-$safeTitle.md"
+            val f = File(dir, name)
+            f.writeText(md, Charsets.UTF_8)
+            name to f
+        } else {
+            val subset = DeepSeekArchiveCodec.exportSelectedRoundsToSession(session, rounds)
+            val name = DeepSeekArchiveCodec.singleSessionFileName(subset.title)
+            val f = File(dir, name)
+            FileOutputStream(f).use { fos ->
+                DeepSeekArchiveCodec.exportSessionsToZipStream(fos, listOf(subset), attachmentStore)
+            }
+            name to f
+        }
+    }
+
+    fun buildShareIntentForFile(file: File, mimeType: String): Intent {
+        val uri = FileProvider.getUriForFile(appContext, "${appContext.packageName}.fileprovider", file)
+        return Intent(Intent.ACTION_SEND).apply {
+            type = mimeType
+            putExtra(Intent.EXTRA_STREAM, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+    }
+
+    fun copyFileToUri(source: File, targetUri: Uri, onDone: (Boolean) -> Unit) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val ok = runCatching {
+                appContext.contentResolver.openOutputStream(targetUri)?.use { out ->
+                    source.inputStream().use { it.copyTo(out) }
+                } ?: error("无法打开目标文件")
+                true
+            }.getOrDefault(false)
+            withContext(Dispatchers.Main) { onDone(ok) }
+        }
+    }
+
+    private suspend fun copyUriToTempFile(uri: Uri, hintName: String? = null): File = withContext(Dispatchers.IO) {
+        var name = hintName ?: "import_${System.currentTimeMillis()}.zip"
+        if (hintName == null) {
+            appContext.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) c.getString(0)?.takeIf { it.isNotBlank() }?.let { name = it }
+            }
+        }
+        val dir = File(appContext.cacheDir, "imports").apply { mkdirs() }
+        val safeName = name.replace(Regex("""[\\/:*?"<>|]"""), "_")
+        val out = File(dir, "${System.currentTimeMillis()}_$safeName")
+        appContext.contentResolver.openInputStream(uri)?.use { input ->
+            FileOutputStream(out).use { output -> input.copyTo(output) }
+        } ?: throw IllegalStateException("无法读取所选文件")
+        out
+    }
+
+    // MARK: - Auth, Account, Balance & Updates
+
+    fun completeRankChordLogin(auth: RankChordAuthResult) {
+        val wasConfigured = _uiState.value.settings.hasActiveCredential
+        updateSettings {
+            it.copy(
+                authMode = AuthMode.RANKAI_FREE,
+                rcAccessToken = auth.accessToken,
+                rcRefreshToken = auth.refreshToken,
+                rcAccessExpiresAtSec = auth.expiresAtSec,
+                rcSessionId = auth.sessionId,
+                rcUser = auth.user,
+                legacyFreeNoticeDismissed = true,
+            )
+        }
+        _uiState.update {
+            it.copy(
+                showLegacyFreeUpgrade = false,
+                showMigrationPrompt = !wasConfigured && !it.settings.migrationPromptHandled && it.sessions.isEmpty(),
+            )
+        }
+        val locale = _uiState.value.settings.locale
+        showToast(L10n.t(if (auth.isNewUser) "rcAccountRegisterSuccess" else "rcAccountLoginSuccess", locale))
+        viewModelScope.launch {
+            exchangeRankAIManagedKey(force = true)
+            maybeRunDailyCheckin()
+            refreshBalance(force = true)
+        }
+    }
+
+    fun applyRefreshedAuth(auth: RankChordAuthResult) {
+        updateSettings {
+            it.copy(
+                rcAccessToken = auth.accessToken,
+                rcRefreshToken = auth.refreshToken,
+                rcAccessExpiresAtSec = auth.expiresAtSec,
+                rcSessionId = auth.sessionId.ifBlank { it.rcSessionId },
+                rcUser = auth.user,
+            )
+        }
+    }
+
+    fun clearRankChordAuthLocal() {
+        updateSettings { cur ->
+            val nextMode = when {
+                cur.dshToken.isNotBlank() -> AuthMode.DEEPSEEK_ACCOUNT
+                else -> AuthMode.API_KEY
+            }
+            cur.copy(
+                authMode = nextMode,
+                rcAccessToken = "",
+                rcRefreshToken = "",
+                rcAccessExpiresAtSec = 0L,
+                rcSessionId = "",
+                rcUser = null,
+                rcRankaiApiKey = "",
+                rcRankaiKeyId = "",
+                rcDailyQuotaMode = "unlimited",
+                cachedBalance = if (cur.authMode == AuthMode.RANKAI_FREE) null else cur.cachedBalance,
+            )
+        }
+    }
+
+    fun logoutRankChordAccount() {
+        val s = _uiState.value.settings
+        clearRankChordAuthLocal()
+        showToast(L10n.t("rcAccountLogoutSuccess", s.locale))
+        viewModelScope.launch {
+            accountService.logout(s.rcAccessToken, s.rcRefreshToken, s.rcRankaiApiKey)
+        }
+    }
+
+    suspend fun exchangeRankAIManagedKey(force: Boolean): String {
+        val res = accountService.exchangeManagedRankAIKey(
+            settingsProvider = { _uiState.value.settings },
+            onRefreshed = { applyRefreshedAuth(it) },
+            onAuthInvalid = { clearRankChordAuthLocal() },
+            force = force,
+        )
+        if (res != null) {
+            updateSettings {
+                it.copy(
+                    rcRankaiApiKey = res.apiKey,
+                    rcRankaiKeyId = res.keyId,
+                    rcDailyQuotaMode = res.dailyQuotaMode,
+                )
+            }
+            return res.apiKey
+        }
+        return _uiState.value.settings.rcRankaiApiKey.ifBlank { NuwaDefaults.RANKAI_FALLBACK_KEY }
+    }
+
+    suspend fun maybeRunDailyCheckin(forceToast: Boolean = false): Boolean {
+        val s = _uiState.value.settings
+        val userId = s.rcUser?.id ?: return false
+        if (!s.hasPersonalRankAIKey) return false
+        val today = RankChordAccountService.beijingDateString()
+        if (!forceToast && prefs.getLastCheckinDate(userId) == today) return false
+        val res = accountService.performDailyCheckin(s.rcRankaiApiKey) ?: return false
+        if (res.mode.isNotBlank()) {
+            updateSettings { it.copy(rcDailyQuotaMode = res.mode) }
+        }
+        if (res.granted || res.alreadyClaimed) {
+            prefs.setLastCheckinDate(userId, res.grantDate.ifBlank { today })
+        }
+        if (res.granted && res.mode in setOf("daily_grant", "daily_random")) {
+            val amt = res.grantedCredits.ifBlank { "1" }
+            showToast(L10n.t("rankaiCheckinGrantedToast", s.locale).replace("{amount}", amt))
+            refreshBalance(force = true)
+            return true
+        }
+        return res.granted
+    }
+
+    fun completeDeepSeekPlatformLogin(token: String, label: String) {
+        val wasConfigured = _uiState.value.settings.hasActiveCredential
+        updateSettings {
+            it.copy(
+                authMode = AuthMode.DEEPSEEK_ACCOUNT,
+                dshToken = token,
+                dshAccountLabel = label.ifBlank { "DeepSeek API 账号" },
+            )
+        }
+        _uiState.update {
+            it.copy(showMigrationPrompt = !wasConfigured && !it.settings.migrationPromptHandled && it.sessions.isEmpty())
+        }
+        showToast("已登录 DeepSeek API 账号")
+        viewModelScope.launch { refreshBalance(force = true) }
+    }
+
+    fun logoutDeepSeekAccount() {
+        val oldToken = _uiState.value.settings.dshToken
+        updateSettings { cur ->
+            val nextMode = when {
+                cur.isRankChordSignedIn -> AuthMode.RANKAI_FREE
+                else -> AuthMode.API_KEY
+            }
+            cur.copy(
+                authMode = nextMode,
+                dshToken = "",
+                dshAccountLabel = "",
+                cachedBalance = if (cur.authMode == AuthMode.DEEPSEEK_ACCOUNT) null else cur.cachedBalance,
+            )
+        }
+        showToast("已退出 DeepSeek API 账号")
+        viewModelScope.launch { accountService.logoutDeepSeekPlatform(oldToken) }
+    }
+
+    suspend fun saveAndVerifyApiKey(protocol: ApiProtocol, baseUrl: String, model: String, apiKey: String) {
+        aiClient.verifyApiKey(protocol, baseUrl, apiKey)
+        val wasConfigured = _uiState.value.settings.hasActiveCredential
+        updateSettings {
+            it.copy(
+                authMode = AuthMode.API_KEY,
+                apiProtocol = protocol,
+                apiBaseUrl = baseUrl.trim(),
+                apiModel = model.trim(),
+                apiKey = apiKey.trim(),
+                cachedBalance = null,
+            )
+        }
+        _uiState.update {
+            it.copy(showMigrationPrompt = !wasConfigured && !it.settings.migrationPromptHandled && it.sessions.isEmpty())
+        }
+        showToast("API 配置已验证并保存")
+        refreshBalance(force = true)
+    }
+
+    fun switchAuthMode(mode: AuthMode) {
+        updateSettings { it.copy(authMode = mode, cachedBalance = null) }
+        viewModelScope.launch { refreshBalance(force = true) }
+    }
+
+    fun signOutAllAccounts() {
+        val s = _uiState.value.settings
+        stopGenerating()
+        speechService.stopSpeaking()
+        updateSettings {
+            it.copy(
+                authMode = AuthMode.API_KEY,
+                apiKey = "",
+                dshToken = "",
+                dshAccountLabel = "",
+                rcAccessToken = "",
+                rcRefreshToken = "",
+                rcAccessExpiresAtSec = 0L,
+                rcSessionId = "",
+                rcUser = null,
+                rcRankaiApiKey = "",
+                rcRankaiKeyId = "",
+                rcDailyQuotaMode = "unlimited",
+                cachedBalance = null,
+            )
+        }
+        viewModelScope.launch {
+            accountService.logout(s.rcAccessToken, s.rcRefreshToken, s.rcRankaiApiKey)
+            accountService.logoutDeepSeekPlatform(s.dshToken)
+        }
+        showToast("已退出登录")
+    }
+
+    fun refreshBalance(force: Boolean = false) {
+        val now = System.currentTimeMillis()
+        if (!force && now - lastBalanceFetchMs < 15_000L) return
+        lastBalanceFetchMs = now
+        val s = _uiState.value.settings
+        viewModelScope.launch {
+            val bal = aiClient.fetchBalance(s)
+            if (bal != null) {
+                updateSettings { cur ->
+                    cur.copy(
+                        cachedBalance = bal,
+                        rcDailyQuotaMode = bal.dailyQuotaMode?.takeIf { it.isNotBlank() } ?: cur.rcDailyQuotaMode,
+                    )
+                }
+            }
+        }
+    }
+
+    fun dismissMigrationPrompt() {
+        updateSettings { it.copy(migrationPromptHandled = true) }
+        _uiState.update { it.copy(showMigrationPrompt = false) }
+    }
+
+    fun dismissLegacyFreeUpgrade() {
+        updateSettings { it.copy(legacyFreeNoticeDismissed = true) }
+        _uiState.update { it.copy(showLegacyFreeUpgrade = false) }
+    }
+
+    fun checkForUpdates(silent: Boolean) {
+        if (_uiState.value.checkingUpdate) return
+        _uiState.update { it.copy(checkingUpdate = true) }
+        viewModelScope.launch {
+            try {
+                val info = updateService.fetchLatestUpdate()
+                if (info.hasUpdate) {
+                    val dismissed = prefs.getDismissedUpdateVersion()
+                    val snoozed = silent && dismissed != null &&
+                        dismissed.first == info.latestVersion &&
+                        System.currentTimeMillis() - dismissed.second < 6 * 3600_000L
+                    if (!snoozed) {
+                        _uiState.update { it.copy(pendingUpdate = info) }
+                    }
+                } else if (!silent) {
+                    showToast("当前已是最新版本 v${info.currentVersion}")
+                }
+            } catch (e: Exception) {
+                if (!silent) showToast(e.message ?: "检查更新失败")
+            } finally {
+                _uiState.update { it.copy(checkingUpdate = false) }
+            }
+        }
+    }
+
+    fun dismissUpdateDialog() {
+        _uiState.value.pendingUpdate?.let { prefs.setDismissedUpdateVersion(it.latestVersion) }
+        _uiState.update { it.copy(pendingUpdate = null) }
+    }
+
+    fun installPendingUpdate() {
+        val info = _uiState.value.pendingUpdate ?: return
+        val apkUrl = info.apkUrl
+        if (apkUrl.isNullOrBlank()) {
+            showToast("请前往官网 dl.rankchord.com 下载最新版")
+            return
+        }
+        _uiState.update { it.copy(downloadingUpdate = true, updateDownloadProgress = 0f) }
+        viewModelScope.launch {
+            try {
+                updateService.downloadAndInstallApk(apkUrl, info.latestVersion) { p ->
+                    _uiState.update { it.copy(updateDownloadProgress = p) }
+                }
+                _uiState.update { it.copy(pendingUpdate = null) }
+            } catch (e: Exception) {
+                showToast(e.message ?: "下载安装包失败")
+            } finally {
+                _uiState.update { it.copy(downloadingUpdate = false) }
+            }
+        }
+    }
+
+    // MARK: - Settings Updates & Helpers
+
+    fun updateSettings(transform: (AppSettings) -> AppSettings) {
+        val updated = transform(_uiState.value.settings)
+        prefs.save(updated)
+        _uiState.update { it.copy(settings = updated) }
+    }
+
+    fun toggleThinking() = updateSettings { it.copy(thinkingEnabled = !it.thinkingEnabled) }
+    fun toggleSearch() = updateSettings { it.copy(searchEnabled = !it.searchEnabled) }
+
+    fun toggleTtsMuted() {
+        if (speechService.state.value.speakingMessageId != null) {
+            speechService.stopSpeaking()
+            updateSettings { it.copy(ttsMuted = true) }
+            showToast("已静音朗读")
+            return
+        }
+        val nextMuted = !_uiState.value.settings.ttsMuted
+        updateSettings { it.copy(ttsMuted = nextMuted) }
+        showToast(if (nextMuted) "已静音朗读" else "已取消朗读静音")
+    }
+
+    fun showToast(message: String) {
+        toastJob?.cancel()
+        val tick = System.currentTimeMillis()
+        _uiState.update { it.copy(toastMessage = message, toastTick = tick) }
+        toastJob = viewModelScope.launch {
+            delay(2400)
+            _uiState.update { if (it.toastTick == tick) it.copy(toastMessage = null) else it }
+        }
+    }
+
+    private suspend fun loadFullSession(id: String): ChatSession? {
+        val inMem = _uiState.value.sessions.firstOrNull { it.id == id }
+        if (inMem != null && inMem.hasLoadedMessages) return inMem
+        return withContext(Dispatchers.IO) {
+            db.loadSession(id)?.let { loaded -> inMem?.let { loaded.applyMetadataFrom(it) } ?: loaded }
+        }
+    }
+
+    private fun commitSessionUpdate(
+        updated: ChatSession,
+        insertIfNew: Boolean = false,
+        makeActive: Boolean = false,
+    ) {
+        val timeline = if (updated.hasLoadedMessages && (makeActive || _uiState.value.activeSessionId == updated.id)) {
+            buildTimeline(updated)
+        } else null
+
+        _uiState.update { cur ->
+            val exists = cur.sessions.any { it.id == updated.id }
+            val nextList = when {
+                exists -> cur.sessions.map { if (it.id == updated.id) updated else it }
+                insertIfNew -> listOf(updated) + cur.sessions
+                else -> cur.sessions
+            }
+            cur.copy(
+                sessions = sortSessions(nextList),
+                activeSessionId = if (makeActive) updated.id else cur.activeSessionId,
+                activeTimeline = timeline ?: cur.activeTimeline,
+            )
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            db.saveSession(updated)
+        }
+    }
+
+    private fun buildTimeline(session: ChatSession): ActiveTimeline {
+        val version = ++timelineVersionCounter
+        val messages = session.visibleMessages()
+        val versions = session.messageVersions()
+        val stats = ContextCompaction.inspectContextStats(messages, session.compactions, session.compactionsUpdatedAt)
+        val afterMap = LinkedHashMap<String, CompactionSpan>()
+        for (a in stats.activeCompactions) {
+            afterMap.putIfAbsent(a.span.endMessageId, a.span)
+        }
+        return ActiveTimeline(
+            sessionId = session.id,
+            version = version,
+            messages = messages,
+            versions = versions,
+            contextStats = stats,
+            compactionAfterMessage = afterMap,
+        )
+    }
+
+    private fun sortSessions(list: List<ChatSession>): List<ChatSession> =
+        list.sortedWith(
+            compareByDescending<ChatSession> { it.isPinned }
+                .thenByDescending { if (it.isPinned) (it.pinnedAt ?: it.updatedAt) else it.updatedAt }
+                .thenByDescending { it.updatedAt }
+        )
+
+    override fun onCleared() {
+        super.onCleared()
+        streamJob?.cancel()
+        speechService.release()
+        StreamKeepAliveService.stop(appContext)
+    }
+
+    companion object {
+        private const val NEW_CHAT_DRAFT_KEY = "__new__"
+    }
+}

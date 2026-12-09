@@ -1,0 +1,764 @@
+package com.rankchord.nuwa.nativeapp.ui.screens
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.rankchord.nuwa.nativeapp.model.NuwaDefaults
+import com.rankchord.nuwa.nativeapp.network.RankAICreditJournalItem
+import com.rankchord.nuwa.nativeapp.network.RankAIInvocationItem
+import com.rankchord.nuwa.nativeapp.network.RankAIInvocationSummary
+import com.rankchord.nuwa.nativeapp.network.RankAIModelPrice
+import com.rankchord.nuwa.nativeapp.network.RankAISubscription
+import com.rankchord.nuwa.nativeapp.network.RankAIWallet
+import com.rankchord.nuwa.nativeapp.network.StatementRange
+import com.rankchord.nuwa.nativeapp.ui.theme.LocalNuwaPalette
+import com.rankchord.nuwa.nativeapp.ui.theme.nuwaPillSurface
+import com.rankchord.nuwa.nativeapp.viewmodel.ChatViewModel
+import kotlinx.coroutines.launch
+import java.io.File
+import java.util.Locale
+
+private enum class BalanceTab(val label: String) {
+    OVERVIEW("概览"),
+    PLANS("套餐"),
+    BILLING("账单"),
+    USAGE("调用"),
+    PRICING("价格"),
+}
+
+@Composable
+fun RankAIBalanceSection(
+    viewModel: ChatViewModel,
+    onOpenUrl: (String) -> Unit,
+    onSharePdf: (String, ByteArray) -> Unit,
+    onSavePdf: (String, ByteArray) -> Unit,
+) {
+    val palette = LocalNuwaPalette.current
+    val scope = rememberCoroutineScope()
+
+    var activeTab by remember { mutableStateOf(BalanceTab.OVERVIEW) }
+    var loading by remember { mutableStateOf(false) }
+    var errorMsg by remember { mutableStateOf<String?>(null) }
+
+    var wallet by remember { mutableStateOf<RankAIWallet?>(null) }
+    var subscriptions by remember { mutableStateOf<List<RankAISubscription>>(emptyList()) }
+    var journal by remember { mutableStateOf<List<RankAICreditJournalItem>>(emptyList()) }
+    var invSummary by remember { mutableStateOf<RankAIInvocationSummary?>(null) }
+    var invocations by remember { mutableStateOf<List<RankAIInvocationItem>>(emptyList()) }
+    var invNextCursor by remember { mutableStateOf<String?>(null) }
+    var prices by remember { mutableStateOf<List<RankAIModelPrice>>(emptyList()) }
+
+    var redeemCode by remember { mutableStateOf("") }
+    var redeeming by remember { mutableStateOf(false) }
+    var priceQuery by remember { mutableStateOf("") }
+    var pdfRange by remember { mutableStateOf(StatementRange.DAYS_30) }
+    var exportingPdf by remember { mutableStateOf(false) }
+
+    val keyProvider: suspend (Boolean) -> String = { force ->
+        if (force || viewModel.uiState.value.settings.rcRankaiApiKey.isBlank()) {
+            viewModel.exchangeRankAIManagedKey(force = true)
+        } else {
+            viewModel.uiState.value.settings.rcRankaiApiKey
+        }
+    }
+
+    fun loadTab(tab: BalanceTab) {
+        loading = true
+        errorMsg = null
+        scope.launch {
+            try {
+                when (tab) {
+                    BalanceTab.OVERVIEW -> {
+                        val w = viewModel.balanceService.fetchWallet(keyProvider)
+                        wallet = w
+                        viewModel.updateSettings { it.copy(rcDailyQuotaMode = w.billingMode) }
+                    }
+                    BalanceTab.PLANS -> {
+                        if (wallet == null) wallet = runCatching { viewModel.balanceService.fetchWallet(keyProvider) }.getOrNull()
+                        subscriptions = viewModel.balanceService.fetchSubscriptions(keyProvider)
+                    }
+                    BalanceTab.BILLING -> {
+                        journal = viewModel.balanceService.fetchJournal(keyProvider)
+                    }
+                    BalanceTab.USAGE -> {
+                        val page = viewModel.balanceService.fetchInvocations(null, keyProvider)
+                        invSummary = page.summary
+                        invocations = page.items
+                        invNextCursor = page.nextCursor
+                    }
+                    BalanceTab.PRICING -> {
+                        prices = viewModel.balanceService.fetchModelPrices(keyProvider)
+                    }
+                }
+            } catch (e: Exception) {
+                errorMsg = e.message ?: "加载失败"
+            } finally {
+                loading = false
+            }
+        }
+    }
+
+    LaunchedEffect(activeTab) { loadTab(activeTab) }
+
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        // Segmented 5-tab bar
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
+                .background(if (palette.isDark) Color.White.copy(alpha = 0.06f) else Color.Black.copy(alpha = 0.045f))
+                .padding(4.dp),
+        ) {
+            for (tab in BalanceTab.entries) {
+                val sel = activeTab == tab
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(32.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(
+                            if (sel) (if (palette.isDark) Color.White.copy(alpha = 0.14f) else Color.White)
+                            else Color.Transparent
+                        )
+                        .clickable { activeTab = tab },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = tab.label,
+                        fontSize = 13.sp,
+                        fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal,
+                        color = if (sel) palette.labelPrimary else palette.labelSecondary,
+                    )
+                }
+            }
+        }
+
+        if (loading) {
+            Box(modifier = Modifier.fillMaxWidth().padding(vertical = 28.dp), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp, color = palette.brand)
+            }
+        }
+        errorMsg?.let { err ->
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(palette.error.copy(alpha = 0.08f))
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(err, fontSize = 13.sp, color = palette.error)
+                Text("点击重试", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = palette.brandText, modifier = Modifier.clickable { loadTab(activeTab) })
+            }
+        }
+
+        when (activeTab) {
+            BalanceTab.OVERVIEW -> {
+                val w = wallet
+                // Gradient Hero Card (#2563EB -> #4F46E5)
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(Brush.linearGradient(listOf(Color(0xFF2563EB), Color(0xFF4F46E5))))
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        val modeLabel = when (w?.billingMode) {
+                            "daily_grant", "daily_random" -> "每日签到赠金模式"
+                            "strict_billing" -> "按量计费模式"
+                            else -> "RankAI 账号余额"
+                        }
+                        Text(
+                            text = modeLabel,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = Color.White,
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(Color.White.copy(alpha = 0.18f))
+                                .padding(horizontal = 10.dp, vertical = 4.dp),
+                        )
+                        Text(
+                            text = "刷新",
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = Color.White,
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(Color.White.copy(alpha = 0.16f))
+                                .clickable { loadTab(BalanceTab.OVERVIEW) }
+                                .padding(horizontal = 12.dp, vertical = 4.dp),
+                        )
+                    }
+
+                    Text("总可用余额", fontSize = 12.5.sp, color = Color.White.copy(alpha = 0.85f))
+                    Text(
+                        text = if (w == null) "¥--" else "¥${formatCredits(w.availableCredits)}",
+                        fontSize = 30.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Color.White,
+                        style = TextStyle(fontFeatureSettings = "tnum"),
+                    )
+
+                    HorizontalDivider(thickness = 0.75.dp, color = Color.White.copy(alpha = 0.20f))
+
+                    Row(modifier = Modifier.fillMaxWidth()) {
+                        HeroMetric("充值余额", "¥${formatCredits(w?.cashAvailableCredits ?: "0")}", Modifier.weight(1f))
+                        HeroMetric("赠金余额", "¥${formatCredits(w?.giftAvailableCredits ?: "0")}", Modifier.weight(1f))
+                        HeroMetric("预扣中", "¥${formatCredits(w?.reservedCredits ?: "0")}", Modifier.weight(1f))
+                    }
+
+                    if (w?.billingMode in setOf("daily_grant", "daily_random")) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(38.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(Color.White)
+                                .clickable {
+                                    scope.launch {
+                                        val ok = viewModel.maybeRunDailyCheckin(forceToast = true)
+                                        if (!ok) viewModel.showToast("今日已领取过签到赠金")
+                                        loadTab(BalanceTab.OVERVIEW)
+                                    }
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text("立即签到领赠金", fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFF1D4ED8))
+                        }
+                    }
+                }
+
+                // Consumption Stat Tiles
+                if (w != null) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        w.todayConsumedCredits?.let { StatTile("今日消耗", "¥${formatCredits(it)}", Modifier.weight(1f)) }
+                        StatTile("本月消耗", "¥${formatCredits(w.monthConsumedCredits)}", Modifier.weight(1f))
+                        StatTile("累计消耗", "¥${formatCredits(w.lifetimeConsumedCredits)}", Modifier.weight(1f))
+                    }
+                }
+
+                // Active Grant Lots
+                if (!w?.giftLots.isNullOrEmpty()) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(palette.cardBg)
+                            .padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text("有效赠金批次", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = palette.labelPrimary)
+                        for (lot in w!!.giftLots) {
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                Column {
+                                    Text(lot.channelScope.ifBlank { "通用赠金" }, fontSize = 13.5.sp, color = palette.labelPrimary)
+                                    Text(lot.expiresAt?.take(16)?.replace('T', ' ')?.let { "$it 到期" } ?: "长期有效", fontSize = 11.5.sp, color = palette.labelTertiary)
+                                }
+                                Text("¥${formatCredits(lot.remainingBalance)}", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFF22C55E))
+                            }
+                        }
+                    }
+                }
+
+                // Export PDF Usage Statement Card
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(palette.cardBg)
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text("导出 PDF 用量明细单", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = palette.labelPrimary)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        for (r in StatementRange.entries) {
+                            Box(
+                                modifier = Modifier
+                                    .nuwaPillSurface(palette, selected = pdfRange == r)
+                                    .clickable { pdfRange = r }
+                                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                            ) {
+                                Text(r.zhLabel, fontSize = 12.5.sp, color = if (pdfRange == r) palette.brandText else palette.labelPrimary)
+                            }
+                        }
+                    }
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(38.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(palette.brand)
+                                .clickable(enabled = !exportingPdf) {
+                                    exportingPdf = true
+                                    scope.launch {
+                                        try {
+                                            val (name, bytes) = viewModel.balanceService.downloadUsageStatementPdf(pdfRange, keyProvider)
+                                            onSavePdf(name, bytes)
+                                        } catch (e: Exception) {
+                                            viewModel.showToast(e.message ?: "导出 PDF 失败")
+                                        } finally {
+                                            exportingPdf = false
+                                        }
+                                    }
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(if (exportingPdf) "导出中..." else "保存 PDF", fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
+                        }
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(38.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(palette.controlFill)
+                                .clickable(enabled = !exportingPdf) {
+                                    exportingPdf = true
+                                    scope.launch {
+                                        try {
+                                            val (name, bytes) = viewModel.balanceService.downloadUsageStatementPdf(pdfRange, keyProvider)
+                                            onSharePdf(name, bytes)
+                                        } catch (e: Exception) {
+                                            viewModel.showToast(e.message ?: "导出 PDF 失败")
+                                        } finally {
+                                            exportingPdf = false
+                                        }
+                                    }
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text("分享 PDF", fontSize = 13.5.sp, fontWeight = FontWeight.Medium, color = palette.labelPrimary)
+                        }
+                    }
+                }
+            }
+
+            BalanceTab.PLANS -> {
+                // Redeem Code Card
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(palette.cardBg)
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text("激活码兑换套餐", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = palette.labelPrimary)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        BasicTextField(
+                            value = redeemCode,
+                            onValueChange = { redeemCode = it.uppercase() },
+                            singleLine = true,
+                            textStyle = TextStyle(color = palette.labelPrimary, fontSize = 14.sp),
+                            cursorBrush = SolidColor(palette.brand),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(38.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(palette.sheetBg)
+                                .padding(horizontal = 12.dp, vertical = 9.dp),
+                            decorationBox = { inner ->
+                                if (redeemCode.isEmpty()) Text("输入激活码，如 RANK-XXXX", fontSize = 13.5.sp, color = palette.labelTertiary)
+                                inner()
+                            },
+                        )
+                        Box(
+                            modifier = Modifier
+                                .height(38.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(if (redeemCode.isNotBlank() && !redeeming) palette.brand else palette.brand.copy(alpha = 0.4f))
+                                .clickable(enabled = redeemCode.isNotBlank() && !redeeming) {
+                                    redeeming = true
+                                    scope.launch {
+                                        try {
+                                            val msg = viewModel.balanceService.redeemCode(redeemCode, keyProvider)
+                                            redeemCode = ""
+                                            viewModel.showToast(msg)
+                                            viewModel.refreshBalance(force = true)
+                                            loadTab(BalanceTab.PLANS)
+                                        } catch (e: Exception) {
+                                            viewModel.showToast(e.message ?: "兑换失败")
+                                        } finally {
+                                            redeeming = false
+                                        }
+                                    }
+                                }
+                                .padding(horizontal = 14.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(if (redeeming) "兑换中" else "立即兑换", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
+                        }
+                    }
+                }
+
+                // Overage Toggle Card
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(palette.cardBg)
+                        .padding(14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Text("套餐用尽后自动顺延扣余额", fontSize = 14.5.sp, fontWeight = FontWeight.Medium, color = palette.labelPrimary)
+                        Text("开启后当月套餐额度耗尽时自动改用钱包余额继续调用", fontSize = 12.sp, color = palette.labelTertiary)
+                    }
+                    Switch(
+                        checked = wallet?.planAllowOverage == true,
+                        onCheckedChange = { next ->
+                            scope.launch {
+                                try {
+                                    val updated = viewModel.balanceService.setPlanAllowOverage(next, keyProvider)
+                                    wallet = wallet?.copy(planAllowOverage = updated)
+                                } catch (e: Exception) {
+                                    viewModel.showToast(e.message ?: "设置更新失败")
+                                }
+                            }
+                        },
+                        colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = palette.brand),
+                    )
+                }
+
+                // Subscriptions List
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(palette.cardBg)
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text("我的订阅套餐", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = palette.labelPrimary)
+                    if (subscriptions.isEmpty()) {
+                        Text("暂无已生效的订阅套餐", fontSize = 13.sp, color = palette.labelTertiary)
+                    } else {
+                        for (sub in subscriptions) {
+                            val total = sub.monthlyCredits.toDoubleOrNull() ?: 0.0
+                            val remain = sub.remainingCredits.toDoubleOrNull() ?: 0.0
+                            val ratio = if (total > 0) (remain / total).toFloat().coerceIn(0f, 1f) else 0f
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(palette.controlFill)
+                                    .padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                        Text(sub.name, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = palette.labelPrimary)
+                                        if (sub.discountBps in 1..9999) {
+                                            Text(
+                                                text = "${String.format(Locale.US, "%.1f", sub.discountBps / 1000.0)} 折",
+                                                fontSize = 11.sp,
+                                                color = palette.brandText,
+                                            )
+                                        }
+                                    }
+                                    val (stLabel, stColor) = when (sub.status) {
+                                        "active" -> "生效中" to Color(0xFF22C55E)
+                                        "cancelled" -> "已取消" to palette.error
+                                        else -> "已过期" to palette.labelTertiary
+                                    }
+                                    Text(stLabel, fontSize = 11.5.sp, fontWeight = FontWeight.Medium, color = stColor)
+                                }
+                                if (sub.quotaDisplayMode != "hidden" && total > 0) {
+                                    Text("剩余 ¥${formatCredits(sub.remainingCredits)} / ¥${formatCredits(sub.monthlyCredits)}", fontSize = 12.sp, color = palette.labelSecondary)
+                                    Box(modifier = Modifier.fillMaxWidth().height(6.dp).clip(CircleShape).background(palette.controlBorder)) {
+                                        Box(modifier = Modifier.fillMaxWidth(ratio).fillMaxHeight().clip(CircleShape).background(palette.brand))
+                                    }
+                                }
+                                val endInfo = listOfNotNull(
+                                    sub.currentCycleEndsAt?.take(10)?.let { "周期重置：$it" },
+                                    sub.endsAt?.take(10)?.let { "到期：$it" },
+                                ).joinToString(" · ")
+                                if (endInfo.isNotEmpty()) Text(endInfo, fontSize = 11.5.sp, color = palette.labelTertiary)
+                            }
+                        }
+                    }
+                }
+            }
+
+            BalanceTab.BILLING -> {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(palette.cardBg)
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    if (journal.isEmpty()) {
+                        Text("暂无账单流水", fontSize = 13.5.sp, color = palette.labelTertiary)
+                    } else {
+                        journal.forEachIndexed { idx, item ->
+                            if (idx > 0) HorizontalDivider(thickness = 0.5.dp, color = palette.rowDivider)
+                            val deltaVal = item.deltaCredits.toDoubleOrNull() ?: 0.0
+                            val kindLabel = when (item.kind) {
+                                "grant" -> "赠金/充值"
+                                "reserve" -> "调用预扣"
+                                "settle" -> "调用扣费"
+                                "release" -> "预扣退还"
+                                "reversal" -> "退款冲正"
+                                "expire" -> "赠金过期"
+                                else -> "余额调整"
+                            }
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text(kindLabel, fontSize = 14.sp, fontWeight = FontWeight.Medium, color = palette.labelPrimary)
+                                    val sub = listOfNotNull(item.modelSlug.takeIf { it.isNotBlank() }, item.reason.takeIf { it.isNotBlank() }).joinToString(" · ")
+                                    if (sub.isNotEmpty()) Text(sub, fontSize = 12.sp, color = palette.labelSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text(item.createdAt.take(19).replace('T', ' '), fontSize = 11.sp, color = palette.labelTertiary)
+                                }
+                                Column(horizontalAlignment = Alignment.End) {
+                                    Text(
+                                        text = "${if (deltaVal >= 0) "+" else "-"}¥${formatCredits(kotlin.math.abs(deltaVal).toString())}",
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = if (deltaVal >= 0) Color(0xFF22C55E) else palette.labelPrimary,
+                                    )
+                                    Text("余额 ¥${formatCredits(item.balanceAfterCredits)}", fontSize = 11.sp, color = palette.labelTertiary)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            BalanceTab.USAGE -> {
+                invSummary?.let { s ->
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        StatTile("调用次数", s.invocationCount.toString(), Modifier.weight(1f))
+                        StatTile("实扣费用", "¥${formatCredits(s.settledCredits)}", Modifier.weight(1f))
+                    }
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        StatTile("总 Token", "${(s.inputTokens + s.outputTokens) / 1000}k", Modifier.weight(1f))
+                        StatTile("成功/失败", "${s.succeededCount} / ${s.failedCount}", Modifier.weight(1f))
+                    }
+                }
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(palette.cardBg)
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    if (invocations.isEmpty()) {
+                        Text("暂无调用记录", fontSize = 13.5.sp, color = palette.labelTertiary)
+                    } else {
+                        invocations.forEachIndexed { idx, inv ->
+                            if (idx > 0) HorizontalDivider(thickness = 0.5.dp, color = palette.rowDivider)
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                        Text(inv.modelDisplayName, fontSize = 13.5.sp, fontWeight = FontWeight.Medium, color = palette.labelPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        val ok = inv.status.equals("succeeded", true) || inv.status.equals("completed", true)
+                                        Text(if (ok) "成功" else inv.status, fontSize = 11.sp, color = if (ok) Color(0xFF22C55E) else palette.error)
+                                    }
+                                    val sec = String.format(Locale.US, "%.1fs", inv.durationMs / 1000.0)
+                                    Text("In ${inv.inputTokens} · Out ${inv.outputTokens} · Cache ${inv.cachedInputTokens} · $sec", fontSize = 11.5.sp, color = palette.labelSecondary)
+                                    Text(listOfNotNull(inv.startedAt.take(19).replace('T', ' '), inv.errorCode).joinToString(" · "), fontSize = 11.sp, color = palette.labelTertiary)
+                                }
+                                Text("¥${formatCredits(inv.settledCredits)}", fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = palette.labelPrimary)
+                            }
+                        }
+                        if (invNextCursor != null) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .nuwaPillSurface(palette)
+                                    .clickable {
+                                        val c = invNextCursor ?: return@clickable
+                                        scope.launch {
+                                            runCatching { viewModel.balanceService.fetchInvocations(c, keyProvider) }.getOrNull()?.let { page ->
+                                                invocations = invocations + page.items
+                                                invNextCursor = page.nextCursor
+                                            }
+                                        }
+                                    }
+                                    .padding(vertical = 8.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text("加载更多", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = palette.brandText)
+                            }
+                        }
+                    }
+                }
+            }
+
+            BalanceTab.PRICING -> {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(38.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(palette.cardBg)
+                        .padding(horizontal = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(Icons.Rounded.Search, contentDescription = null, tint = palette.labelTertiary, modifier = Modifier.size(16.dp))
+                    BasicTextField(
+                        value = priceQuery,
+                        onValueChange = { priceQuery = it },
+                        singleLine = true,
+                        textStyle = TextStyle(color = palette.labelPrimary, fontSize = 14.sp),
+                        cursorBrush = SolidColor(palette.brand),
+                        modifier = Modifier.weight(1f),
+                        decorationBox = { inner ->
+                            if (priceQuery.isEmpty()) Text("搜索模型名称或标识...", fontSize = 13.5.sp, color = palette.labelTertiary)
+                            inner()
+                        },
+                    )
+                }
+
+                val filtered = remember(prices, priceQuery) {
+                    val q = priceQuery.trim().lowercase()
+                    if (q.isEmpty()) prices else prices.filter {
+                        it.publicName.lowercase().contains(q) || it.slug.lowercase().contains(q)
+                    }
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    for (p in filtered) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(palette.cardBg)
+                                .padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                Text(p.publicName, fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold, color = palette.labelPrimary)
+                                if (p.kind.isNotBlank()) Text(p.kind, fontSize = 11.sp, color = palette.brandText)
+                            }
+                            Text("${p.slug}${if (p.packageName.isNotBlank()) " · ${p.packageName}" else ""}", fontSize = 12.sp, color = palette.labelTertiary)
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                Text("输入 ¥${p.inputTokenCredits}/1M", fontSize = 12.sp, color = palette.labelSecondary, modifier = Modifier.weight(1f))
+                                Text("输出 ¥${p.outputTokenCredits}/1M", fontSize = 12.sp, color = palette.labelSecondary, modifier = Modifier.weight(1f))
+                            }
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                Text("缓存命中 ¥${p.cachedInputTokenCredits}/1M", fontSize = 12.sp, color = palette.labelSecondary, modifier = Modifier.weight(1f))
+                                Text("思考 ¥${p.reasoningTokenCredits}/1M", fontSize = 12.sp, color = palette.labelSecondary, modifier = Modifier.weight(1f))
+                            }
+                            if (p.timePricingRules.isNotEmpty()) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(palette.brand.copy(alpha = 0.08f))
+                                        .padding(8.dp),
+                                ) {
+                                    Text("时段 / 节假日折扣", fontSize = 11.5.sp, fontWeight = FontWeight.Medium, color = palette.brandText)
+                                    for (rule in p.timePricingRules) {
+                                        Text("${rule.label} (${rule.startTime}-${rule.endTime}) ×${rule.multiplierBps / 10000.0}", fontSize = 11.5.sp, color = palette.labelSecondary)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Persistent Footer Card
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(16.dp))
+                .background(palette.cardBg)
+                .clickable { onOpenUrl(NuwaDefaults.RANKAI_CONSOLE_URL) }
+                .padding(14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text("更多功能", fontSize = 14.5.sp, fontWeight = FontWeight.Medium, color = palette.labelPrimary)
+                Text("前往 RankAI 网页控制台进行充值、发票或高级管理", fontSize = 12.sp, color = palette.labelTertiary)
+            }
+            Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = null, tint = palette.labelTertiary)
+        }
+    }
+}
+
+@Composable
+private fun HeroMetric(label: String, value: String, modifier: Modifier) {
+    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text(label, fontSize = 11.5.sp, color = Color.White.copy(alpha = 0.78f))
+        Text(value, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = Color.White, style = TextStyle(fontFeatureSettings = "tnum"))
+    }
+}
+
+@Composable
+private fun StatTile(label: String, value: String, modifier: Modifier) {
+    val palette = LocalNuwaPalette.current
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(14.dp))
+            .background(palette.cardBg)
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Text(label, fontSize = 12.sp, color = palette.labelTertiary)
+        Text(value, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = palette.labelPrimary, style = TextStyle(fontFeatureSettings = "tnum"))
+    }
+}
+
+private fun formatCredits(raw: String): String {
+    val v = raw.toDoubleOrNull() ?: return raw
+    return if (v != 0.0 && kotlin.math.abs(v) < 0.01) {
+        String.format(Locale.US, "%.4f", v).trimEnd('0').trimEnd('.')
+    } else {
+        String.format(Locale.US, "%.2f", v)
+    }
+}

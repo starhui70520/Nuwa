@@ -1,0 +1,2039 @@
+package com.rankchord.nuwa.nativeapp.ui.screens
+
+import android.content.Intent
+import android.net.Uri
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.rounded.Logout
+import androidx.compose.material.icons.automirrored.rounded.MenuBook
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.CreditCard
+import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.Feedback
+import androidx.compose.material.icons.rounded.FormatSize
+import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.Language
+import androidx.compose.material.icons.rounded.LightMode
+import androidx.compose.material.icons.rounded.Person
+import androidx.compose.material.icons.rounded.PrivacyTip
+import androidx.compose.material.icons.rounded.Storage
+import androidx.compose.material.icons.rounded.SystemUpdate
+import androidx.compose.material.icons.rounded.UnfoldMore
+import androidx.compose.material.icons.rounded.Vibration
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.util.VelocityTracker
+import androidx.compose.ui.unit.Velocity
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
+import androidx.core.view.WindowCompat
+import com.rankchord.nuwa.nativeapp.BuildConfig
+import com.rankchord.nuwa.nativeapp.R
+import com.rankchord.nuwa.nativeapp.data.AppLogStore
+import com.rankchord.nuwa.nativeapp.data.LocationCatalog
+import com.rankchord.nuwa.nativeapp.i18n.L10n
+import com.rankchord.nuwa.nativeapp.model.ApiProtocol
+import com.rankchord.nuwa.nativeapp.model.AppLocale
+import com.rankchord.nuwa.nativeapp.model.AuthMode
+import com.rankchord.nuwa.nativeapp.model.NuwaDefaults
+import com.rankchord.nuwa.nativeapp.model.ProviderPreset
+import com.rankchord.nuwa.nativeapp.model.SpeechEngine
+import com.rankchord.nuwa.nativeapp.model.ThemeMode
+import com.rankchord.nuwa.nativeapp.model.TtsVoice
+import com.rankchord.nuwa.nativeapp.model.UserLocation
+import com.rankchord.nuwa.nativeapp.network.ReleaseHistoryItem
+import com.rankchord.nuwa.nativeapp.ui.components.copyToClipboard
+import com.rankchord.nuwa.nativeapp.ui.theme.LocalNuwaPalette
+import com.rankchord.nuwa.nativeapp.ui.theme.NuwaProvideFontScale
+import com.rankchord.nuwa.nativeapp.ui.theme.nuwaGlassSurface
+import com.rankchord.nuwa.nativeapp.ui.theme.nuwaPillSurface
+import com.rankchord.nuwa.nativeapp.viewmodel.ChatViewModel
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+
+enum class SettingsPage {
+    ROOT,
+    ACCOUNT,
+    BALANCE,
+    DATA,
+    LOCATION,
+    CHANGELOG,
+    FEEDBACK,
+}
+
+@Composable
+fun SettingsScreenDialog(
+    viewModel: ChatViewModel,
+    initialPage: SettingsPage,
+    onDismiss: () -> Unit,
+    onOpenRankChordLogin: () -> Unit,
+    onOpenRankChordProfile: () -> Unit,
+    onLaunchDeepSeekOAuth: () -> Unit,
+    onLaunchOneClickMigration: (clearSession: Boolean, forceReExport: Boolean) -> Unit,
+    onPickImportFile: () -> Unit,
+    onRequestExportAll: () -> Unit,
+    onSharePdf: (String, ByteArray) -> Unit,
+    onSavePdf: (String, ByteArray) -> Unit,
+    onOpenUrl: (String) -> Unit,
+) {
+    val state by viewModel.uiState.collectAsState()
+    val palette = LocalNuwaPalette.current
+    val context = LocalContext.current
+    val density = LocalDensity.current
+    val scope = rememberCoroutineScope()
+    val locale = state.settings.locale
+
+    var page by remember(initialPage) { mutableStateOf(initialPage) }
+    var showAutoCompactCaution by remember { mutableStateOf(false) }
+    var showSignOutConfirm by remember { mutableStateOf(false) }
+    var showClearAllConfirm by remember { mutableStateOf(false) }
+    var showDisableAllCompactionsConfirm by remember { mutableStateOf(false) }
+    var showMigrationChooser by remember { mutableStateOf(false) }
+    var showShareLinkDialog by remember { mutableStateOf(false) }
+
+    val pageTitle = when (page) {
+        SettingsPage.ROOT -> L10n.t("settings", locale)
+        SettingsPage.ACCOUNT -> L10n.t("accountManage", locale)
+        SettingsPage.BALANCE -> L10n.t("balanceManage", locale)
+        SettingsPage.DATA -> L10n.t("dataManage", locale)
+        SettingsPage.LOCATION -> L10n.t("location", locale)
+        SettingsPage.CHANGELOG -> L10n.t("releaseNotes", locale)
+        SettingsPage.FEEDBACK -> L10n.t("feedbackReport", locale)
+    }
+
+    // Authentic iOS-style bottom sheet drawer progress (0f = fully open, 1f = dismissed off-bottom)
+    val sheetDismissProgress = remember { Animatable(1f) }
+    var closing by remember { mutableStateOf(false) }
+
+    LaunchedEffect(Unit) {
+        sheetDismissProgress.animateTo(
+            targetValue = 0f,
+            animationSpec = spring(
+                dampingRatio = Spring.DampingRatioNoBouncy,
+                stiffness = Spring.StiffnessMedium,
+            ),
+        )
+    }
+
+    fun dismissSmoothly(initialVelocity: Float = 0f) {
+        if (closing) return
+        closing = true
+        scope.launch {
+            sheetDismissProgress.animateTo(
+                targetValue = 1f,
+                animationSpec = spring(
+                    dampingRatio = Spring.DampingRatioNoBouncy,
+                    stiffness = Spring.StiffnessMedium,
+                ),
+                initialVelocity = initialVelocity,
+            )
+            onDismiss()
+        }
+    }
+
+    BackHandler(enabled = !closing) {
+        if (page != SettingsPage.ROOT) {
+            page = SettingsPage.ROOT
+        } else {
+            dismissSmoothly()
+        }
+    }
+
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val fullHeightPx = with(density) { maxHeight.toPx().coerceAtLeast(1f) }
+        val flingThresholdPxPerSec = with(density) { 420.dp.toPx() }
+        val sheetShape = remember { RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp) }
+
+        // iOS .sheet pull-down-to-dismiss NestedScrollConnection:
+        // Works seamlessly anywhere on the scrollable body whenever scrolled to the top!
+        val sheetNestedScroll = remember(fullHeightPx, flingThresholdPxPerSec) {
+            object : NestedScrollConnection {
+                override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                    if (closing || source != NestedScrollSource.UserInput) return Offset.Zero
+                    val cur = sheetDismissProgress.value
+                    // If sheet is currently pulled down and user drags back up, retract sheet first
+                    if (cur > 0f && available.y < 0f) {
+                        val next = ((cur * fullHeightPx + available.y) / fullHeightPx).coerceIn(0f, 1f)
+                        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                            sheetDismissProgress.snapTo(next)
+                        }
+                        return Offset(0f, available.y)
+                    }
+                    return Offset.Zero
+                }
+
+                override fun onPostScroll(
+                    consumed: Offset,
+                    available: Offset,
+                    source: NestedScrollSource,
+                ): Offset {
+                    if (closing || source != NestedScrollSource.UserInput) return Offset.Zero
+                    // List reached top and user keeps pulling down -> drag sheet down 1:1
+                    if (available.y > 0f) {
+                        val next = ((sheetDismissProgress.value * fullHeightPx + available.y) / fullHeightPx).coerceIn(0f, 1f)
+                        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                            sheetDismissProgress.snapTo(next)
+                        }
+                        return Offset(0f, available.y)
+                    }
+                    return Offset.Zero
+                }
+
+                override suspend fun onPreFling(available: Velocity): Velocity {
+                    if (closing) return Velocity.Zero
+                    val cur = sheetDismissProgress.value
+                    if (cur > 0.001f) {
+                        val vy = available.y
+                        val vNorm = (vy / fullHeightPx).coerceIn(-12f, 12f)
+                        if (vy > flingThresholdPxPerSec || cur > 0.24f) {
+                            dismissSmoothly(vNorm)
+                        } else {
+                            scope.launch {
+                                sheetDismissProgress.animateTo(
+                                    0f,
+                                    spring(Spring.DampingRatioNoBouncy, Spring.StiffnessMedium),
+                                    initialVelocity = vNorm,
+                                )
+                            }
+                        }
+                        return available
+                    }
+                    return Velocity.Zero
+                }
+
+                override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
+                    if (closing) return Velocity.Zero
+                    val cur = sheetDismissProgress.value
+                    if (cur > 0.001f || available.y > flingThresholdPxPerSec * 1.35f) {
+                        val vy = available.y
+                        val vNorm = (vy / fullHeightPx).coerceIn(-12f, 12f)
+                        if (vy > flingThresholdPxPerSec || cur > 0.24f) {
+                            dismissSmoothly(vNorm)
+                        } else {
+                            scope.launch {
+                                sheetDismissProgress.animateTo(
+                                    0f,
+                                    spring(Spring.DampingRatioNoBouncy, Spring.StiffnessMedium),
+                                    initialVelocity = vNorm,
+                                )
+                            }
+                        }
+                        return available
+                    }
+                    return Velocity.Zero
+                }
+            }
+        }
+
+        // Dimmed backdrop (tapping top strip smoothly dismisses the sheet drawer, matching iOS .sheet)
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .graphicsLayer { alpha = (1f - sheetDismissProgress.value).coerceIn(0f, 1f) }
+                .background(Color.Black.copy(alpha = if (palette.isDark) 0.52f else 0.34f))
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = { dismissSmoothly() },
+                ),
+        )
+
+        // Slide-up iOS Sheet Drawer Card
+        Box(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxSize()
+                .statusBarsPadding()
+                .padding(top = 14.dp)
+                .graphicsLayer {
+                    translationY = fullHeightPx * sheetDismissProgress.value
+                }
+                .shadow(
+                    elevation = 24.dp,
+                    shape = sheetShape,
+                    ambientColor = Color.Black.copy(alpha = 0.25f),
+                    spotColor = Color.Black.copy(alpha = 0.25f),
+                )
+                .clip(sheetShape)
+                .background(palette.sheetBg)
+                .border(0.75.dp, palette.glassBorder, sheetShape)
+                .nestedScroll(sheetNestedScroll)
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = {},
+                )
+                .navigationBarsPadding()
+                .imePadding(),
+        ) {
+            Column(modifier = Modifier.fillMaxSize()) {
+                // Draggable Top Handle + Sheet Navigation Header (swipe down to dismiss with inertia!)
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .pointerInput(fullHeightPx) {
+                            val tracker = VelocityTracker()
+                            var curProgress = 0f
+                            var cumY = 0f
+                            detectVerticalDragGestures(
+                                onDragStart = {
+                                    tracker.resetTracking()
+                                    curProgress = sheetDismissProgress.value
+                                    cumY = curProgress * fullHeightPx
+                                },
+                                onDragEnd = {
+                                    val vy = tracker.calculateVelocity().y
+                                    val vNorm = (vy / fullHeightPx).coerceIn(-12f, 12f)
+                                    if (vy > flingThresholdPxPerSec || curProgress > 0.26f) {
+                                        dismissSmoothly(vNorm)
+                                    } else {
+                                        scope.launch {
+                                            sheetDismissProgress.animateTo(
+                                                0f,
+                                                spring(Spring.DampingRatioNoBouncy, Spring.StiffnessMedium),
+                                                initialVelocity = vNorm,
+                                            )
+                                        }
+                                    }
+                                },
+                                onDragCancel = {
+                                    scope.launch {
+                                        sheetDismissProgress.animateTo(0f, spring(Spring.DampingRatioNoBouncy, Spring.StiffnessMedium))
+                                    }
+                                },
+                                onVerticalDrag = { change, dragAmount ->
+                                    if (closing) return@detectVerticalDragGestures
+                                    cumY = (cumY + dragAmount).coerceIn(0f, fullHeightPx)
+                                    curProgress = (cumY / fullHeightPx).coerceIn(0f, 1f)
+                                    val snap = curProgress
+                                    scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                                        sheetDismissProgress.snapTo(snap)
+                                    }
+                                    tracker.addPosition(change.uptimeMillis, Offset(0f, cumY))
+                                    change.consume()
+                                },
+                            )
+                        },
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    // iOS Sheet Grabber Capsule
+                    Box(
+                        modifier = Modifier
+                            .padding(top = 9.dp, bottom = 2.dp)
+                            .width(38.dp)
+                            .height(4.dp)
+                            .clip(CircleShape)
+                            .background(palette.labelPrimary.copy(alpha = 0.22f)),
+                    )
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp)
+                            .padding(top = 6.dp, bottom = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        if (page != SettingsPage.ROOT) {
+                            Box(
+                                modifier = Modifier
+                                    .size(36.dp)
+                                    .nuwaGlassSurface(palette, CircleShape, elevation = 4.dp)
+                                    .clickable { page = SettingsPage.ROOT },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "返回", tint = palette.labelPrimary, modifier = Modifier.size(18.dp))
+                            }
+                        } else {
+                            Spacer(modifier = Modifier.size(36.dp))
+                        }
+
+                        Text(
+                            text = pageTitle,
+                            fontSize = 17.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.labelPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+
+                        Box(
+                            modifier = Modifier
+                                .size(36.dp)
+                                .nuwaGlassSurface(palette, CircleShape, elevation = 4.dp)
+                                .clickable { dismissSmoothly() },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(Icons.Rounded.Close, contentDescription = "关闭", tint = palette.labelPrimary, modifier = Modifier.size(18.dp))
+                        }
+                    }
+                }
+
+                // Scrollable Page Body with smooth iOS Push/Pop horizontal slide transition
+                AnimatedContent(
+                    targetState = page,
+                    transitionSpec = {
+                        if (targetState != SettingsPage.ROOT) {
+                            (slideInHorizontally { it / 3 } + fadeIn()) togetherWith (slideOutHorizontally { -it / 4 } + fadeOut())
+                        } else {
+                            (slideInHorizontally { -it / 4 } + fadeIn()) togetherWith (slideOutHorizontally { it / 3 } + fadeOut())
+                        }
+                    },
+                    modifier = Modifier.weight(1f).fillMaxWidth(),
+                    label = "settingsPageTransition",
+                ) { activePage ->
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .verticalScroll(rememberScrollState())
+                            .padding(horizontal = 16.dp)
+                            .padding(bottom = 32.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        when (activePage) {
+                    SettingsPage.ROOT -> {
+                        val s = state.settings
+                        // Group 1: Account
+                        SettingsGroupTitle(L10n.t("groupAccount", locale))
+                        SettingsGroupCard {
+                            SettingsNavRow(
+                                icon = Icons.Rounded.Person,
+                                title = L10n.t("accountManage", locale),
+                                trailingValue = s.profileDisplayName,
+                                onClick = { page = SettingsPage.ACCOUNT },
+                            )
+                            SettingsRowDivider()
+                            val balDisplay = when {
+                                s.isUsingRankAIFree && !s.shouldShowRankAIGiftUi -> L10n.t("apiBalanceFree", locale)
+                                s.visibleBalanceText != null -> s.visibleBalanceText!!
+                                else -> L10n.t("topUp", locale)
+                            }
+                            val balColor = when {
+                                s.isUsingRankAIFree && !s.shouldShowRankAIGiftUi -> palette.brandText
+                                s.cachedBalance?.isLow == true -> palette.error
+                                s.visibleBalanceText != null -> palette.brandText
+                                else -> palette.labelSecondary
+                            }
+                            SettingsNavRow(
+                                icon = Icons.Rounded.CreditCard,
+                                title = L10n.t("apiBalance", locale),
+                                trailingValue = balDisplay,
+                                trailingColor = balColor,
+                                onClick = {
+                                    if (s.isUsingRankAIFree) page = SettingsPage.BALANCE
+                                    else onOpenUrl(NuwaDefaults.DEEPSEEK_TOP_UP_URL)
+                                },
+                            )
+                            SettingsRowDivider()
+                            SettingsNavRow(
+                                icon = Icons.Rounded.Storage,
+                                title = L10n.t("dataManage", locale),
+                                trailingValue = "${state.sessions.size} 条对话",
+                                onClick = { page = SettingsPage.DATA },
+                            )
+                        }
+
+                        // Group 2: App
+                        SettingsGroupTitle(L10n.t("groupApp", locale))
+                        SettingsGroupCard {
+                            SettingsDropdownRow(
+                                icon = Icons.Rounded.Language,
+                                title = L10n.t("language", locale),
+                                selectedLabel = s.locale.label,
+                                options = AppLocale.entries.map { it to it.label },
+                                onSelect = { loc -> viewModel.updateSettings { it.copy(locale = loc) } },
+                            )
+                            SettingsRowDivider()
+                            SettingsDropdownRow(
+                                icon = Icons.Rounded.LightMode,
+                                title = L10n.t("appearance", locale),
+                                selectedLabel = s.themeMode.label(locale),
+                                options = ThemeMode.entries.map { it to it.label(locale) },
+                                onSelect = { m -> viewModel.updateSettings { it.copy(themeMode = m) } },
+                            )
+                            SettingsRowDivider()
+                            SettingsDropdownRow(
+                                icon = Icons.Rounded.FormatSize,
+                                title = L10n.t("fontSize", locale),
+                                selectedLabel = if (s.followSystemFontScale) {
+                                    "跟随系统"
+                                } else {
+                                    val px = s.chatFontSize.toInt()
+                                    if (px == 16) "16px（默认）" else "${px}px"
+                                },
+                                options = listOf(-1f to "跟随系统字体大小") + NuwaDefaults.FONT_SIZE_OPTIONS.map { sz ->
+                                    val px = sz.toInt()
+                                    sz to (if (px == 16) "16px（默认）" else "${px}px")
+                                },
+                                onSelect = { chosen ->
+                                    if (chosen < 0f) {
+                                        viewModel.updateSettings { it.copy(followSystemFontScale = true) }
+                                    } else {
+                                        viewModel.updateSettings { it.copy(followSystemFontScale = false, chatFontSize = chosen) }
+                                    }
+                                },
+                            )
+                            SettingsRowDivider()
+                            SettingsSwitchRow(
+                                icon = Icons.Rounded.FormatSize,
+                                title = "传统 TextView 字体兼容",
+                                subtitle = "原生渲染已自动适配系统主题字体；仅在特殊 ROM 未生效时开启",
+                                checked = s.useClassicTextViewForThemeFont,
+                                onCheckedChange = { next -> viewModel.updateSettings { it.copy(useClassicTextViewForThemeFont = next) } },
+                            )
+                            SettingsRowDivider()
+                            SettingsNavRow(
+                                icon = Icons.Rounded.AutoAwesome,
+                                title = L10n.t("location", locale),
+                                trailingValue = LocationCatalog.displayName(s.location, locale),
+                                onClick = { page = SettingsPage.LOCATION },
+                            )
+                            SettingsRowDivider()
+                            SettingsSwitchRow(
+                                icon = Icons.Rounded.Vibration,
+                                title = if (locale == AppLocale.EN_US) "Haptic feedback" else "触感反馈",
+                                checked = s.hapticFeedbackEnabled,
+                                onCheckedChange = { next -> viewModel.updateSettings { it.copy(hapticFeedbackEnabled = next) } },
+                            )
+                            SettingsRowDivider()
+                            SettingsSwitchRow(
+                                icon = Icons.Rounded.Description,
+                                title = if (locale == AppLocale.EN_US) "Auto Context Compaction" else "自动上下文压缩",
+                                checked = s.autoCompactEnabled,
+                                onCheckedChange = { next ->
+                                    if (next) showAutoCompactCaution = true
+                                    else viewModel.setGlobalAutoCompact(false)
+                                },
+                            )
+                        }
+
+                        // Group 3: Voice
+                        SettingsGroupTitle(L10n.t("groupVoice", locale))
+                        SettingsGroupCard {
+                            SettingsDropdownRow(
+                                icon = Icons.AutoMirrored.Rounded.VolumeUp,
+                                title = L10n.t("ttsVoice", locale),
+                                selectedLabel = s.ttsVoice.label(locale),
+                                options = TtsVoice.entries.map { it to it.label(locale) },
+                                onSelect = { v -> viewModel.updateSettings { it.copy(ttsVoice = v) } },
+                            )
+                            SettingsRowDivider()
+                            SettingsDropdownRow(
+                                icon = Icons.Rounded.GraphicEq,
+                                title = L10n.t("speechEngine", locale),
+                                selectedLabel = s.speechEngine.label(locale),
+                                options = SpeechEngine.entries.map { it to it.label(locale) },
+                                onSelect = { eng -> viewModel.updateSettings { it.copy(speechEngine = eng) } },
+                            )
+                            SettingsRowDivider()
+                            SettingsNavRow(
+                                icon = Icons.AutoMirrored.Rounded.VolumeUp,
+                                title = "系统语音引擎",
+                                trailingValue = remember { viewModel.speechService.detectSystemSpeechEngineLabel() },
+                                onClick = {
+                                    runCatching {
+                                        context.startActivity(Intent("com.android.settings.TTS_SETTINGS").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                                    }
+                                },
+                            )
+                        }
+                        Text(
+                            text = "自动模式在配置 API Key 时优先云端朗读，否则无缝使用系统原生语音服务",
+                            fontSize = 12.sp,
+                            color = palette.labelTertiary,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                        )
+
+                        // Group 4: About
+                        SettingsGroupTitle(L10n.t("groupAbout", locale))
+                        SettingsGroupCard {
+                            SettingsNavRow(
+                                icon = Icons.Rounded.Info,
+                                title = L10n.t("version", locale),
+                                trailingValue = "v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
+                                showChevron = false,
+                                onClick = null,
+                            )
+                            SettingsRowDivider()
+                            SettingsNavRow(
+                                icon = Icons.Rounded.SystemUpdate,
+                                title = if (state.checkingUpdate) L10n.t("checkingUpdate", locale) else L10n.t("checkUpdate", locale),
+                                onClick = { viewModel.checkForUpdates(silent = false) },
+                            )
+                            SettingsRowDivider()
+                            SettingsNavRow(
+                                icon = Icons.Rounded.Description,
+                                title = L10n.t("releaseNotes", locale),
+                                onClick = { page = SettingsPage.CHANGELOG },
+                            )
+                            SettingsRowDivider()
+                            SettingsNavRow(
+                                icon = Icons.Rounded.Feedback,
+                                title = L10n.t("feedbackReport", locale),
+                                onClick = { page = SettingsPage.FEEDBACK },
+                            )
+                            SettingsRowDivider()
+                            SettingsNavRow(
+                                icon = Icons.AutoMirrored.Rounded.MenuBook,
+                                title = L10n.t("docs", locale),
+                                onClick = { onOpenUrl(NuwaDefaults.API_DOCS_URL) },
+                            )
+                            SettingsRowDivider()
+                            SettingsNavRow(
+                                icon = Icons.Rounded.PrivacyTip,
+                                title = L10n.t("privacyPolicy", locale),
+                                onClick = { onOpenUrl(NuwaDefaults.PRIVACY_POLICY_URL) },
+                            )
+                        }
+
+                        // Sign out standalone card
+                        Spacer(modifier = Modifier.height(14.dp))
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 52.dp)
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(palette.cardBg)
+                                .clickable { showSignOutConfirm = true }
+                                .padding(horizontal = 16.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Icon(Icons.AutoMirrored.Rounded.Logout, contentDescription = null, tint = palette.error, modifier = Modifier.size(22.dp))
+                            Text(L10n.t("signOut", locale), fontSize = 16.sp, fontWeight = FontWeight.Medium, color = palette.error)
+                        }
+
+                        // Compliance ICP Footer
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 18.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Text(
+                                text = NuwaDefaults.ICP_NUMBER,
+                                fontSize = 12.sp,
+                                color = palette.labelTertiary,
+                                modifier = Modifier.clickable { onOpenUrl(NuwaDefaults.ICP_URL) },
+                            )
+                            Text("内容由 AI 生成，请仔细甄别，并合法使用", fontSize = 12.sp, color = palette.labelTertiary)
+                        }
+                    }
+
+                    SettingsPage.ACCOUNT -> {
+                        AccountSettingsSubpage(
+                            viewModel = viewModel,
+                            onOpenRankChordLogin = onOpenRankChordLogin,
+                            onOpenRankChordProfile = onOpenRankChordProfile,
+                            onLaunchDeepSeekOAuth = onLaunchDeepSeekOAuth,
+                        )
+                    }
+
+                    SettingsPage.BALANCE -> {
+                        RankAIBalanceSection(
+                            viewModel = viewModel,
+                            onOpenUrl = onOpenUrl,
+                            onSharePdf = onSharePdf,
+                            onSavePdf = onSavePdf,
+                        )
+                    }
+
+                    SettingsPage.DATA -> {
+                        DataManagementSubpage(
+                            viewModel = viewModel,
+                            onTriggerMigration = {
+                                if (state.sessions.isNotEmpty() || state.settings.oneClickMigrationUsed) {
+                                    showMigrationChooser = true
+                                } else {
+                                    onLaunchOneClickMigration(false, false)
+                                }
+                            },
+                            onOpenShareLinkImport = { showShareLinkDialog = true },
+                            onPickImportFile = onPickImportFile,
+                            onRequestExportAll = onRequestExportAll,
+                            onRequestEnableAutoCompact = { showAutoCompactCaution = true },
+                            onRequestDisableAllCompactions = { showDisableAllCompactionsConfirm = true },
+                            onRequestClearAll = { showClearAllConfirm = true },
+                        )
+                    }
+
+                    SettingsPage.LOCATION -> {
+                        LocationSubpage(viewModel = viewModel)
+                    }
+
+                    SettingsPage.CHANGELOG -> {
+                        ChangelogSubpage(viewModel = viewModel)
+                    }
+
+                    SettingsPage.FEEDBACK -> {
+                        FeedbackReportSubpage(viewModel = viewModel, onOpenUrl = onOpenUrl)
+                    }
+                }
+                    }
+                }
+            }
+
+            // Floating Toast overlay inside Settings Sheet Drawer
+            state.toastMessage?.let { msg ->
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(top = 64.dp, start = 24.dp, end = 24.dp)
+                        .nuwaGlassSurface(palette, CircleShape, elevation = 10.dp)
+                        .padding(horizontal = 18.dp, vertical = 10.dp),
+                ) {
+                    Text(msg, fontSize = 13.5.sp, fontWeight = FontWeight.Medium, color = palette.labelPrimary)
+                }
+            }
+        }
+    }
+
+    if (showAutoCompactCaution) {
+        AlertDialog(
+            onDismissRequest = { showAutoCompactCaution = false },
+            title = { Text(L10n.t("autoCompactCautionTitle", locale)) },
+            text = { Text(L10n.t("autoCompactCautionDesc", locale)) },
+            confirmButton = {
+                TextButton(onClick = {
+                    showAutoCompactCaution = false
+                    viewModel.setGlobalAutoCompact(true)
+                }) { Text(L10n.t("autoCompactCautionConfirmBtn", locale)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showAutoCompactCaution = false }) { Text(L10n.t("cancel", locale)) }
+            },
+        )
+    }
+
+    if (showSignOutConfirm) {
+        AlertDialog(
+            onDismissRequest = { showSignOutConfirm = false },
+            title = { Text("确认退出登录？") },
+            text = { Text("将清除本地保存的 RankChord 账号、DeepSeek 账号与 API Key 凭据，历史对话仍保留在设备上。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    showSignOutConfirm = false
+                    viewModel.signOutAllAccounts()
+                    onDismiss()
+                }) { Text("退出登录", color = palette.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showSignOutConfirm = false }) { Text("取消") }
+            },
+        )
+    }
+
+    if (showClearAllConfirm) {
+        AlertDialog(
+            onDismissRequest = { showClearAllConfirm = false },
+            title = { Text("删除后，所有对话都将被清空且无法找回") },
+            text = { Text("本地保存的附件及未发送的草稿也将被删除，不会清除您的 API Key。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    showClearAllConfirm = false
+                    viewModel.clearAllSessions()
+                }) { Text("全部删除", color = palette.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearAllConfirm = false }) { Text("取消") }
+            },
+        )
+    }
+
+    if (showDisableAllCompactionsConfirm) {
+        AlertDialog(
+            onDismissRequest = { showDisableAllCompactionsConfirm = false },
+            title = { Text("停用全部压缩记忆并还原原文？") },
+            text = { Text("将全局关闭自动压缩并停用所有对话中的压缩记忆，原始对话重新参与上下文，不会删除历史记录。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    showDisableAllCompactionsConfirm = false
+                    viewModel.disableAllCompactionsGlobally()
+                }) { Text("确认还原") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDisableAllCompactionsConfirm = false }) { Text("取消") }
+            },
+        )
+    }
+
+    if (showMigrationChooser) {
+        AlertDialog(
+            onDismissRequest = { showMigrationChooser = false },
+            title = { Text("一键迁移 DeepSeek 历史") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("请选择迁移方式（已导入的对话将增量合并，不会覆盖本地新内容）：", fontSize = 13.5.sp, color = palette.labelSecondary)
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(palette.brand)
+                            .clickable {
+                                showMigrationChooser = false
+                                onLaunchOneClickMigration(false, true)
+                            }
+                            .padding(vertical = 12.dp, horizontal = 14.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text("重新导出并更新（推荐）", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
+                    }
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .nuwaPillSurface(palette, shape = RoundedCornerShape(14.dp))
+                            .clickable {
+                                showMigrationChooser = false
+                                onLaunchOneClickMigration(false, false)
+                            }
+                            .padding(vertical = 12.dp, horizontal = 14.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text("直接下载上次导出（当前账号）", fontSize = 14.sp, color = palette.labelPrimary)
+                    }
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .nuwaPillSurface(palette, shape = RoundedCornerShape(14.dp))
+                            .clickable {
+                                showMigrationChooser = false
+                                onLaunchOneClickMigration(true, false)
+                            }
+                            .padding(vertical = 12.dp, horizontal = 14.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text("切换其他账号", fontSize = 14.sp, color = palette.labelPrimary)
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = { showMigrationChooser = false }) { Text("取消") }
+            },
+        )
+    }
+
+    if (showShareLinkDialog) {
+        var linkText by remember { mutableStateOf("") }
+        var linkError by remember { mutableStateOf<String?>(null) }
+        AlertDialog(
+            onDismissRequest = { if (!state.importingHistory) showShareLinkDialog = false },
+            title = { Text(L10n.t("shareLinkImport", locale)) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("粘贴 DeepSeek 对话分享链接或官方导出 ZIP 下载链接：", fontSize = 13.sp, color = palette.labelSecondary)
+                    OutlinedTextField(
+                        value = linkText,
+                        onValueChange = { linkText = it; linkError = null },
+                        placeholder = { Text("https://chat.deepseek.com/share/...") },
+                        singleLine = false,
+                        maxLines = 4,
+                    )
+                    state.shareImportStage?.let { Text(it, fontSize = 12.5.sp, color = palette.brandText) }
+                    linkError?.let { Text(it, fontSize = 12.5.sp, color = palette.error) }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = !state.importingHistory && linkText.trim().isNotEmpty(),
+                    onClick = {
+                        viewModel.importFromShareLink(linkText) { ok, err ->
+                            if (ok) showShareLinkDialog = false else linkError = err
+                        }
+                    },
+                ) { Text(if (state.importingHistory) "导入中..." else "开始导入") }
+            },
+            dismissButton = {
+                TextButton(enabled = !state.importingHistory, onClick = { showShareLinkDialog = false }) { Text("取消") }
+            },
+        )
+    }
+}
+
+// MARK: - Subpage: Account Management
+
+@Composable
+private fun AccountSettingsSubpage(
+    viewModel: ChatViewModel,
+    onOpenRankChordLogin: () -> Unit,
+    onOpenRankChordProfile: () -> Unit,
+    onLaunchDeepSeekOAuth: () -> Unit,
+) {
+    val state by viewModel.uiState.collectAsState()
+    val palette = LocalNuwaPalette.current
+    val scope = rememberCoroutineScope()
+    val s = state.settings
+    val locale = s.locale
+
+    var protocol by remember(s.apiProtocol) { mutableStateOf(s.apiProtocol) }
+    var baseUrl by remember(s.apiBaseUrl) { mutableStateOf(s.apiBaseUrl) }
+    var model by remember(s.apiModel) { mutableStateOf(s.apiModel) }
+    var apiKey by remember(s.apiKey) { mutableStateOf(s.apiKey) }
+    var showKey by remember { mutableStateOf(false) }
+    var verifying by remember { mutableStateOf(false) }
+    var verifyError by remember { mutableStateOf<String?>(null) }
+    var presetMenuOpen by remember { mutableStateOf(false) }
+    var protoMenuOpen by remember { mutableStateOf(false) }
+
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        // Card 1: Platform Accounts (1:1 iOS compact horizontal HStack layout — text ellipsizes on left, buttons pinned on right)
+        SettingsGroupCard {
+            // RankChord Account Row
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(16.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        if (s.isRankChordSignedIn) {
+                            RankChordAvatarImage(urlString = s.rcUser?.avatarUrl, size = 22.dp)
+                        }
+                        Text(
+                            text = if (s.isRankChordSignedIn) s.rcUser?.displayName ?: L10n.t("rcAccountLabel", locale) else L10n.t("rcAccountLabel", locale),
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = palette.labelPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+
+                    if (!s.isRankChordSignedIn) {
+                        Text(
+                            text = L10n.t("rcAccountSignedOutDesc", locale),
+                            fontSize = 12.sp,
+                            color = palette.labelTertiary,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    } else {
+                        val activeTarget = s.rcUser?.primaryEmail?.trim()?.ifEmpty { null }
+                            ?: s.rcUser?.displayName
+                            ?: L10n.t("rcAccountLabel", locale)
+                        val sub = if (s.isUsingRankAIFree) {
+                            L10n.t("rcAccountActive", locale).replace("{name}", activeTarget)
+                        } else {
+                            L10n.t("rcAccountInactive", locale)
+                        }
+                        Text(
+                            text = sub,
+                            fontSize = 12.sp,
+                            color = palette.labelTertiary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+
+                        if (s.shouldShowRankAIGiftUi && s.isUsingRankAIFree && s.cachedBalance != null) {
+                            val b = s.cachedBalance
+                            val breakdown = L10n.t("rankaiBalanceBreakdown", locale)
+                                .replace("{granted}", b.grantedBalance ?: "0")
+                                .replace("{toppedUp}", b.toppedUpBalance ?: "0")
+                            Text(
+                                text = breakdown,
+                                fontSize = 12.sp,
+                                color = palette.labelTertiary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+
+                if (!s.isRankChordSignedIn) {
+                    Box(
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(palette.brand)
+                            .clickable(onClick = onOpenRankChordLogin)
+                            .padding(horizontal = 14.dp, vertical = 8.dp),
+                    ) {
+                        Text(
+                            text = L10n.t("rcAccountSignInButton", locale),
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color.White,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
+                } else {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (s.isUsingRankAIFree) {
+                            Box(
+                                modifier = Modifier
+                                    .nuwaPillSurface(palette)
+                                    .clickable(onClick = onOpenRankChordProfile)
+                                    .padding(horizontal = 12.dp, vertical = 7.dp),
+                            ) {
+                                Text(
+                                    text = L10n.t("rcAccountEditProfileButton", locale),
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = palette.labelPrimary,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
+                            }
+                        } else {
+                            Box(
+                                modifier = Modifier
+                                    .nuwaPillSurface(palette, selected = true)
+                                    .clickable { viewModel.switchAuthMode(AuthMode.RANKAI_FREE) }
+                                    .padding(horizontal = 12.dp, vertical = 7.dp),
+                            ) {
+                                Text(
+                                    text = "切换使用",
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = palette.brandText,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
+                            }
+                        }
+                        Box(
+                            modifier = Modifier
+                                .nuwaPillSurface(palette, destructive = true)
+                                .clickable { viewModel.logoutRankChordAccount() }
+                                .padding(horizontal = 12.dp, vertical = 7.dp),
+                        ) {
+                            Text(
+                                text = if (locale == AppLocale.EN_US) "Out" else "退出",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = palette.error,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
+                    }
+                }
+            }
+
+            SettingsRowDivider(startPadding = 16)
+
+            // DeepSeek API Account Row (1:1 iOS compact horizontal HStack layout)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(16.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        text = "DeepSeek API 账号",
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = palette.labelPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    val dshSub = if (s.dshToken.isBlank()) {
+                        "通过 DeepSeek 开放平台授权登录，免手动复制 API Key"
+                    } else if (s.isUsingDeepSeekAccount) {
+                        "当前生效：${s.dshAccountLabel.ifBlank { "DeepSeek API 账号" }}"
+                    } else if (s.isUsingRankAIFree) {
+                        "已登录（当前使用 RankChord 账号）"
+                    } else {
+                        "已登录（当前使用自定义 API Key）"
+                    }
+                    Text(
+                        text = dshSub,
+                        fontSize = 12.sp,
+                        color = palette.labelTertiary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+
+                if (s.dshToken.isBlank()) {
+                    Box(
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(palette.brand)
+                            .clickable(onClick = onLaunchDeepSeekOAuth)
+                            .padding(horizontal = 14.dp, vertical = 8.dp),
+                    ) {
+                        Text(
+                            text = "账号登录",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color.White,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
+                } else {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (!s.isUsingDeepSeekAccount) {
+                            Box(
+                                modifier = Modifier
+                                    .nuwaPillSurface(palette, selected = true)
+                                    .clickable { viewModel.switchAuthMode(AuthMode.DEEPSEEK_ACCOUNT) }
+                                    .padding(horizontal = 12.dp, vertical = 7.dp),
+                            ) {
+                                Text(
+                                    text = "切换使用",
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = palette.brandText,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
+                            }
+                        }
+                        Box(
+                            modifier = Modifier
+                                .nuwaPillSurface(palette, destructive = true)
+                                .clickable { viewModel.logoutDeepSeekAccount() }
+                                .padding(horizontal = 12.dp, vertical = 7.dp),
+                        ) {
+                            Text(
+                                text = "退出",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = palette.error,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Section Header + Provider Preset Dropdown (1:1 iOS style)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp)
+                .padding(top = 6.dp, bottom = 0.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text("自定义 API 配置", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = palette.labelTertiary)
+            Box {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                    modifier = Modifier
+                        .clickable { presetMenuOpen = true }
+                        .padding(vertical = 4.dp, horizontal = 4.dp),
+                ) {
+                    Text("填充模板", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = palette.brandText)
+                    Icon(Icons.Rounded.UnfoldMore, contentDescription = null, tint = palette.brandText, modifier = Modifier.size(14.dp))
+                }
+                DropdownMenu(expanded = presetMenuOpen, onDismissRequest = { presetMenuOpen = false }, containerColor = palette.cardBg) {
+                    NuwaProvideFontScale {
+                        for (preset in ProviderPreset.presets) {
+                            DropdownMenuItem(
+                                text = { Text(preset.label, color = palette.labelPrimary) },
+                                onClick = {
+                                    presetMenuOpen = false
+                                    protocol = preset.protocol
+                                    baseUrl = preset.baseUrl
+                                    model = preset.model
+                                    verifyError = null
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Card 2: Custom API Form (1:1 iOS flat protocol row + fields + verify/switch buttons)
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(16.dp))
+                .background(palette.cardBg)
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            // Flat iOS-style Protocol Picker Row (no extra nested pill box)
+            Box {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { protoMenuOpen = true }
+                        .padding(vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text("接口协议", fontSize = 14.5.sp, color = palette.labelPrimary)
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(protocol.label(locale), fontSize = 14.5.sp, color = palette.labelSecondary)
+                        Icon(Icons.Rounded.UnfoldMore, contentDescription = null, tint = palette.labelTertiary, modifier = Modifier.size(16.dp))
+                    }
+                }
+                DropdownMenu(expanded = protoMenuOpen, onDismissRequest = { protoMenuOpen = false }, containerColor = palette.cardBg) {
+                    NuwaProvideFontScale {
+                        for (p in ApiProtocol.entries) {
+                            DropdownMenuItem(
+                                text = { Text(p.label(locale), color = palette.labelPrimary) },
+                                onClick = {
+                                    protoMenuOpen = false
+                                    protocol = p
+                                    when (p) {
+                                        ApiProtocol.ANTHROPIC -> { baseUrl = NuwaDefaults.DEEPSEEK_ORIGIN; model = NuwaDefaults.DEFAULT_ANTHROPIC_MODEL }
+                                        ApiProtocol.OPENAI -> { baseUrl = NuwaDefaults.DEFAULT_OPENAI_BASE_URL; model = NuwaDefaults.DEFAULT_OPENAI_MODEL }
+                                        ApiProtocol.GEMINI -> { baseUrl = NuwaDefaults.DEFAULT_GEMINI_BASE_URL; model = NuwaDefaults.DEFAULT_GEMINI_MODEL }
+                                    }
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+
+            SettingsFormField("API 地址 (Base URL)", baseUrl, { baseUrl = it }, "https://api.deepseek.com")
+            SettingsFormField("模型名称", model, { model = it }, "deepseek-flash / gpt-4o / gemini-flash-latest")
+            SettingsFormField(
+                label = "API Key",
+                value = apiKey,
+                onValueChange = { apiKey = it; verifyError = null },
+                placeholder = "sk-...",
+                isSecret = !showKey,
+                trailing = {
+                    Icon(
+                        imageVector = if (showKey) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                        contentDescription = "切换显示",
+                        tint = palette.labelTertiary,
+                        modifier = Modifier.size(18.dp).clickable { showKey = !showKey },
+                    )
+                },
+            )
+
+            verifyError?.let { Text(it, fontSize = 12.5.sp, color = palette.error) }
+
+            PrimaryCapsuleButton(
+                label = if (verifying) "正在验证..." else "验证并保存 API Key",
+                enabled = !verifying && apiKey.trim().isNotEmpty(),
+                loading = verifying,
+                onClick = {
+                    verifying = true
+                    verifyError = null
+                    scope.launch {
+                        try {
+                            viewModel.saveAndVerifyApiKey(protocol, baseUrl, model, apiKey)
+                        } catch (e: Exception) {
+                            verifyError = e.message ?: "API Key 验证失败"
+                        } finally {
+                            verifying = false
+                        }
+                    }
+                },
+            )
+
+            if (s.apiKey.trim().isNotEmpty() && s.authMode != AuthMode.API_KEY) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 38.dp)
+                        .nuwaPillSurface(palette, selected = true)
+                        .clickable {
+                            viewModel.switchAuthMode(AuthMode.API_KEY)
+                            viewModel.showToast("已切换为自定义 API Key")
+                        }
+                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = "切换为已保存的 API Key",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = palette.brandText,
+                    )
+                }
+            }
+        }
+
+        Text(
+            text = "仅在点击「验证并保存 API Key」并通过校验后才会切换为自定义 API，查看或编辑草稿不会影响当前登录状态。",
+            fontSize = 12.sp,
+            color = palette.labelTertiary,
+            modifier = Modifier.padding(horizontal = 12.dp),
+        )
+        Text(
+            text = if (locale == AppLocale.EN_US) {
+                "Chat history is stored locally on this device. To move chats to another device, use Export / Import in Data Management."
+            } else {
+                "聊天记录仅保存在当前设备本地，换机或跨设备请前往「数据管理」导出并导入备份包。"
+            },
+            fontSize = 12.sp,
+            color = palette.labelTertiary,
+            modifier = Modifier.padding(horizontal = 12.dp),
+        )
+    }
+}
+
+// MARK: - Subpage: Data Management
+
+@Composable
+private fun DataManagementSubpage(
+    viewModel: ChatViewModel,
+    onTriggerMigration: () -> Unit,
+    onOpenShareLinkImport: () -> Unit,
+    onPickImportFile: () -> Unit,
+    onRequestExportAll: () -> Unit,
+    onRequestEnableAutoCompact: () -> Unit,
+    onRequestDisableAllCompactions: () -> Unit,
+    onRequestClearAll: () -> Unit,
+) {
+    val state by viewModel.uiState.collectAsState()
+    val palette = LocalNuwaPalette.current
+    val locale = state.settings.locale
+
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        SettingsGroupCard {
+            DataActionRow(
+                title = L10n.t("oneClickMigrate", locale),
+                subtitle = "登录 DeepSeek 网页自动拉取全部历史对话",
+                buttonLabel = "一键导入",
+                isPrimary = true,
+                onClick = onTriggerMigration,
+            )
+            SettingsRowDivider(startPadding = 16)
+            DataActionRow(
+                title = L10n.t("shareLinkImport", locale),
+                subtitle = "支持 DeepSeek 分享链接或导出包直链",
+                buttonLabel = "链接导入",
+                onClick = onOpenShareLinkImport,
+            )
+            SettingsRowDivider(startPadding = 16)
+            DataActionRow(
+                title = L10n.t("importHistory", locale),
+                subtitle = if (state.importingHistory) "正在导入中..." else "支持 .zip / .json / .nuwa 备份文件",
+                buttonLabel = if (state.importingHistory) "导入中…" else "导入",
+                enabled = !state.importingHistory,
+                onClick = onPickImportFile,
+            )
+            SettingsRowDivider(startPadding = 16)
+            DataActionRow(
+                title = L10n.t("exportHistory", locale),
+                subtitle = "生成标准 DeepSeek/Nuwa v3 ZIP 备份包",
+                buttonLabel = "导出",
+                enabled = state.sessions.isNotEmpty(),
+                onClick = onRequestExportAll,
+            )
+        }
+
+        // Card 2: Context Compaction Global Controls
+        SettingsGroupCard {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(16.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Text("自动上下文压缩", fontSize = 15.5.sp, fontWeight = FontWeight.Medium, color = palette.labelPrimary)
+                    Text(
+                        text = if (state.settings.autoCompactEnabled) "已允许按会话自动压缩（仅开启开关的对话会触发）" else "已全局关闭，所有对话均不会自动压缩记忆",
+                        fontSize = 12.5.sp,
+                        color = palette.labelTertiary,
+                    )
+                }
+                Switch(
+                    checked = state.settings.autoCompactEnabled,
+                    onCheckedChange = { next ->
+                        if (next) onRequestEnableAutoCompact() else viewModel.setGlobalAutoCompact(false)
+                    },
+                    colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = palette.brand),
+                )
+            }
+            SettingsRowDivider(startPadding = 16)
+            DataActionRow(
+                title = "停用全部压缩记忆（还原原文）",
+                subtitle = "关闭自动压缩并停用所有会话的压缩卡片",
+                buttonLabel = "一键还原",
+                onClick = onRequestDisableAllCompactions,
+            )
+        }
+
+        // Card 3: Danger Zone
+        SettingsGroupCard {
+            DataActionRow(
+                title = L10n.t("deleteAll", locale),
+                subtitle = "清空本地全部历史记录与附件",
+                buttonLabel = "删除",
+                isDestructive = true,
+                onClick = onRequestClearAll,
+            )
+        }
+    }
+}
+
+@Composable
+private fun DataActionRow(
+    title: String,
+    subtitle: String,
+    buttonLabel: String,
+    isPrimary: Boolean = false,
+    isDestructive: Boolean = false,
+    enabled: Boolean = true,
+    onClick: () -> Unit,
+) {
+    val palette = LocalNuwaPalette.current
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(16.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(title, fontSize = 15.5.sp, fontWeight = FontWeight.Medium, color = if (isDestructive) palette.error else palette.labelPrimary)
+            Text(subtitle, fontSize = 12.sp, color = palette.labelTertiary)
+        }
+        val mod = when {
+            isPrimary -> Modifier.clip(CircleShape).background(if (enabled) palette.brand else palette.brand.copy(alpha = 0.4f))
+            isDestructive -> Modifier.nuwaPillSurface(palette, destructive = true)
+            else -> Modifier.nuwaPillSurface(palette)
+        }
+        Box(
+            modifier = mod
+                .clickable(enabled = enabled, onClick = onClick)
+                .padding(horizontal = 14.dp, vertical = 7.dp),
+        ) {
+            Text(
+                text = buttonLabel,
+                fontSize = 13.sp,
+                fontWeight = if (isPrimary) FontWeight.SemiBold else FontWeight.Medium,
+                maxLines = 1,
+                softWrap = false,
+                color = when {
+                    isPrimary -> Color.White
+                    isDestructive -> palette.error
+                    else -> palette.labelPrimary
+                },
+            )
+        }
+    }
+}
+
+// MARK: - Subpage: Location Picker
+
+@Composable
+private fun LocationSubpage(viewModel: ChatViewModel) {
+    val state by viewModel.uiState.collectAsState()
+    val palette = LocalNuwaPalette.current
+    val locale = state.settings.locale
+    val loc = state.settings.location
+
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        SettingsGroupCard {
+            SettingsDropdownRow(
+                icon = Icons.Rounded.Language,
+                title = "国家 / 地区",
+                selectedLabel = loc?.let { l -> LocationCatalog.regions.firstOrNull { it.code == l.region }?.label(locale) ?: l.region } ?: "不设置",
+                options = listOf<Pair<String?, String>>(null to "不设置") + LocationCatalog.regions.map { it.code to it.label(locale) },
+                onSelect = { code ->
+                    val next = code?.let { UserLocation(region = it) }
+                    viewModel.updateSettings { it.copy(location = next) }
+                },
+            )
+            if (loc?.region == "CN") {
+                SettingsRowDivider()
+                val curProv = LocationCatalog.chinaProvinces.firstOrNull { it.name == loc.province }
+                SettingsDropdownRow(
+                    icon = Icons.Rounded.AutoAwesome,
+                    title = "省份 / 直辖市",
+                    selectedLabel = loc.province ?: "不设置",
+                    options = listOf<Pair<String?, String>>(null to "不设置") + LocationCatalog.chinaProvinces.map { it.name to it.name },
+                    onSelect = { provName ->
+                        val p = LocationCatalog.chinaProvinces.firstOrNull { it.name == provName }
+                        val singleCity = if (p != null && p.cities.size == 1) p.cities.first() else null
+                        viewModel.updateSettings { it.copy(location = UserLocation("CN", provName, singleCity)) }
+                    },
+                )
+                if (curProv != null && curProv.cities.size > 1) {
+                    SettingsRowDivider()
+                    SettingsDropdownRow(
+                        icon = Icons.Rounded.AutoAwesome,
+                        title = "城市",
+                        selectedLabel = loc.city ?: "不设置",
+                        options = listOf<Pair<String?, String>>(null to "不设置") + curProv.cities.map { it to it },
+                        onSelect = { city ->
+                            viewModel.updateSettings { it.copy(location = UserLocation("CN", curProv.name, city)) }
+                        },
+                    )
+                }
+            }
+        }
+        Text(
+            text = "位置信息仅在联网搜索与本地上下文提醒时随本轮请求发送，用于提供更准确的本地天气与资讯。",
+            fontSize = 12.sp,
+            color = palette.labelTertiary,
+            modifier = Modifier.padding(horizontal = 12.dp),
+        )
+    }
+}
+
+// MARK: - Subpage: Release Notes / Changelog
+
+@Composable
+private fun ChangelogSubpage(viewModel: ChatViewModel) {
+    val palette = LocalNuwaPalette.current
+    val scope = rememberCoroutineScope()
+    var items by remember { mutableStateOf<List<ReleaseHistoryItem>>(emptyList()) }
+    var loading by remember { mutableStateOf(true) }
+    var error by remember { mutableStateOf<String?>(null) }
+
+    fun load() {
+        loading = true; error = null
+        scope.launch {
+            try {
+                items = viewModel.updateService.fetchReleaseHistory()
+            } catch (e: Exception) {
+                error = e.message ?: "加载更新日志失败"
+            } finally {
+                loading = false
+            }
+        }
+    }
+
+    LaunchedEffect(Unit) { load() }
+
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        when {
+            loading -> Box(modifier = Modifier.fillMaxWidth().padding(32.dp), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp, color = palette.brand)
+            }
+            error != null -> Column(
+                modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(palette.cardBg).padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(error!!, fontSize = 13.5.sp, color = palette.error)
+                Text("点击重试", fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = palette.brandText, modifier = Modifier.clickable { load() })
+            }
+            items.isEmpty() -> Text("暂无发布记录", fontSize = 14.sp, color = palette.labelTertiary, modifier = Modifier.padding(16.dp))
+            else -> for (item in items) {
+                Column(
+                    modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(palette.cardBg).padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text("v${item.version}", fontSize = 15.5.sp, fontWeight = FontWeight.SemiBold, color = palette.labelPrimary)
+                        Text(item.createdAt.take(10), fontSize = 12.sp, color = palette.labelTertiary)
+                    }
+                    Text(item.changelog.ifBlank { "常规性能与稳定性优化" }, fontSize = 13.5.sp, lineHeight = 20.sp, color = palette.labelSecondary)
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Subpage: Feedback & Error Logs
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun FeedbackReportSubpage(
+    viewModel: ChatViewModel,
+    onOpenUrl: (String) -> Unit,
+) {
+    val state by viewModel.uiState.collectAsState()
+    val logs by viewModel.logStore.logs.collectAsState()
+    val palette = LocalNuwaPalette.current
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    var issueType by remember { mutableStateOf(AppLogStore.issueTypeOptions.first()) }
+    var description by remember { mutableStateOf("") }
+    var contact by remember { mutableStateOf("") }
+    var includeLogs by remember { mutableStateOf(true) }
+    var showLogPreview by remember { mutableStateOf(false) }
+    var submitting by remember { mutableStateOf(false) }
+    var submitError by remember { mutableStateOf<String?>(null) }
+    var reportCode by remember { mutableStateOf<String?>(null) }
+    var copiedCode by remember { mutableStateOf(false) }
+
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        val qqCard: @Composable () -> Unit = {
+            Column(
+                modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(palette.cardBg).padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text("官方反馈交流 QQ 群", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = palette.labelPrimary)
+                Text("群号：${NuwaDefaults.QQ_GROUP_NUMBER} · 欢迎进群反馈问题或交流使用", fontSize = 13.sp, color = palette.labelSecondary)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Box(
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(palette.brand)
+                            .clickable {
+                                val opened = runCatching {
+                                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(NuwaDefaults.QQ_GROUP_DEEP_LINK)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                                    true
+                                }.getOrDefault(false)
+                                if (!opened) {
+                                    copyToClipboard(context, NuwaDefaults.QQ_GROUP_NUMBER)
+                                    viewModel.showToast("未检测到 QQ，已复制群号 ${NuwaDefaults.QQ_GROUP_NUMBER}")
+                                }
+                            }
+                            .padding(horizontal = 14.dp, vertical = 7.dp),
+                    ) { Text("打开 QQ 加群", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Color.White) }
+
+                    Box(
+                        modifier = Modifier
+                            .nuwaPillSurface(palette)
+                            .clickable {
+                                copyToClipboard(context, NuwaDefaults.QQ_GROUP_NUMBER)
+                                viewModel.showToast("已复制群号 ${NuwaDefaults.QQ_GROUP_NUMBER}")
+                            }
+                            .padding(horizontal = 14.dp, vertical = 7.dp),
+                    ) { Text("复制群号", fontSize = 13.sp, color = palette.labelPrimary) }
+                }
+            }
+        }
+
+        if (reportCode != null) {
+            Column(
+                modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(palette.cardBg).padding(20.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text("日志上报成功", fontSize = 17.sp, fontWeight = FontWeight.SemiBold, color = palette.labelPrimary)
+                Text("请将下方记录码发给开发者，我们会根据记录码快速定位并修复您遇到的问题。", fontSize = 13.sp, color = palette.labelSecondary, textAlign = TextAlign.Center)
+                Box(
+                    modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(palette.sheetBg).padding(14.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(reportCode!!, fontSize = 22.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace, color = palette.labelPrimary)
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Box(
+                        modifier = Modifier.clip(CircleShape).background(palette.brand).clickable {
+                            copyToClipboard(context, reportCode!!)
+                            copiedCode = true
+                            scope.launch { delay(2000); copiedCode = false }
+                        }.padding(horizontal = 18.dp, vertical = 9.dp),
+                    ) { Text(if (copiedCode) "已复制记录码" else "复制记录码", fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = Color.White) }
+                    Box(
+                        modifier = Modifier.nuwaPillSurface(palette).clickable {
+                            reportCode = null; description = ""; submitError = null
+                        }.padding(horizontal = 16.dp, vertical = 9.dp),
+                    ) { Text("继续提交", fontSize = 13.5.sp, color = palette.labelPrimary) }
+                }
+            }
+            qqCard()
+        } else {
+            qqCard()
+            Column(
+                modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(palette.cardBg).padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text("遇到的问题", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = palette.labelSecondary)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    for (opt in AppLogStore.issueTypeOptions) {
+                        val sel = issueType == opt
+                        Box(
+                            modifier = Modifier
+                                .nuwaPillSurface(palette, selected = sel)
+                                .clickable { issueType = opt }
+                                .padding(horizontal = 11.dp, vertical = 7.dp),
+                        ) {
+                            Text(opt, fontSize = 12.sp, fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal, color = if (sel) palette.brandText else palette.labelPrimary)
+                        }
+                    }
+                }
+
+                SettingsFormField("详细描述", description, { description = it }, "请描述复现步骤或异常现象...", minLines = 3)
+                SettingsFormField("联系方式（可选）", contact, { contact = it }, "邮箱 / 微信 / GitHub ID")
+
+                Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("附带设备信息与最近运行日志（${logs.size} 条）", fontSize = 13.5.sp, color = palette.labelPrimary)
+                        Text("已自动脱敏 API Key 与令牌", fontSize = 11.5.sp, color = palette.labelTertiary)
+                    }
+                    Switch(
+                        checked = includeLogs,
+                        onCheckedChange = { includeLogs = it },
+                        colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = palette.brand),
+                    )
+                }
+
+                if (includeLogs && logs.isNotEmpty()) {
+                    Text(
+                        text = if (showLogPreview) "收起日志预览 ▴" else "查看即将上传的日志 ▾",
+                        fontSize = 12.sp,
+                        color = palette.brandText,
+                        modifier = Modifier.clickable { showLogPreview = !showLogPreview },
+                    )
+                    AnimatedVisibility(visible = showLogPreview) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(palette.sheetBg).padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            for (entry in logs.takeLast(15)) {
+                                Text(
+                                    text = "[${entry.level.key.uppercase()}] ${entry.source}: ${entry.message}",
+                                    fontSize = 11.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = palette.labelSecondary,
+                                    maxLines = 2,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                submitError?.let { Text(it, fontSize = 12.5.sp, color = palette.error) }
+
+                PrimaryCapsuleButton(
+                    label = if (submitting) "正在上报..." else "提交反馈并生成记录码",
+                    enabled = !submitting && (description.trim().isNotEmpty() || includeLogs),
+                    loading = submitting,
+                    onClick = {
+                        submitting = true
+                        submitError = null
+                        scope.launch {
+                            try {
+                                val res = viewModel.logStore.submitReport(issueType, description, contact, includeLogs, state.settings)
+                                reportCode = res.code
+                            } catch (e: Exception) {
+                                submitError = e.message ?: "提交失败"
+                            } finally {
+                                submitting = false
+                            }
+                        }
+                    },
+                )
+            }
+        }
+    }
+}
+
+// MARK: - Reusable Settings Chrome Helpers
+
+@Composable
+private fun SettingsGroupTitle(text: String) {
+    Text(
+        text = text,
+        fontSize = 13.sp,
+        fontWeight = FontWeight.Medium,
+        color = LocalNuwaPalette.current.labelTertiary,
+        modifier = Modifier.padding(start = 12.dp, top = 14.dp, bottom = 6.dp),
+    )
+}
+
+@Composable
+private fun SettingsGroupCard(content: @Composable () -> Unit) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .background(LocalNuwaPalette.current.cardBg),
+    ) {
+        content()
+    }
+}
+
+@Composable
+private fun SettingsRowDivider(startPadding: Int = 50) {
+    HorizontalDivider(
+        modifier = Modifier.padding(start = startPadding.dp),
+        thickness = 0.75.dp,
+        color = LocalNuwaPalette.current.rowDivider,
+    )
+}
+
+@Composable
+private fun SettingsNavRow(
+    icon: ImageVector,
+    title: String,
+    trailingValue: String? = null,
+    trailingColor: Color = LocalNuwaPalette.current.labelSecondary,
+    showChevron: Boolean = true,
+    onClick: (() -> Unit)?,
+) {
+    val palette = LocalNuwaPalette.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 52.dp)
+            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Icon(icon, contentDescription = null, tint = palette.labelSecondary, modifier = Modifier.size(21.dp))
+        Text(
+            text = title,
+            fontSize = 15.5.sp,
+            color = palette.labelPrimary,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis,
+        )
+        if (trailingValue != null) {
+            Text(
+                text = trailingValue,
+                fontSize = 14.5.sp,
+                color = trailingColor,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                textAlign = TextAlign.End,
+                modifier = Modifier.weight(1f),
+            )
+        } else {
+            Spacer(modifier = Modifier.weight(1f))
+        }
+        if (showChevron && onClick != null) {
+            Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = null, tint = palette.labelTertiary, modifier = Modifier.size(18.dp))
+        }
+    }
+}
+
+@Composable
+private fun <T> SettingsDropdownRow(
+    icon: ImageVector,
+    title: String,
+    selectedLabel: String,
+    options: List<Pair<T, String>>,
+    onSelect: (T) -> Unit,
+) {
+    val palette = LocalNuwaPalette.current
+    var expanded by remember { mutableStateOf(false) }
+
+    Box {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 52.dp)
+                .clickable { expanded = true }
+                .padding(horizontal = 16.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Icon(icon, contentDescription = null, tint = palette.labelSecondary, modifier = Modifier.size(21.dp))
+            Text(
+                text = title,
+                fontSize = 15.5.sp,
+                color = palette.labelPrimary,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = selectedLabel,
+                fontSize = 14.5.sp,
+                color = palette.labelSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                textAlign = TextAlign.End,
+                modifier = Modifier.weight(1f),
+            )
+            Icon(Icons.Rounded.UnfoldMore, contentDescription = null, tint = palette.labelTertiary, modifier = Modifier.size(16.dp))
+        }
+
+        DropdownMenu(
+            expanded = expanded,
+            onDismissRequest = { expanded = false },
+            containerColor = palette.cardBg,
+        ) {
+            NuwaProvideFontScale {
+                for ((value, label) in options) {
+                    DropdownMenuItem(
+                        text = {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text(label, fontSize = 15.sp, color = palette.labelPrimary, modifier = Modifier.weight(1f))
+                                if (label == selectedLabel) {
+                                    Icon(Icons.Rounded.Check, contentDescription = null, tint = palette.brandText, modifier = Modifier.size(16.dp))
+                                }
+                            }
+                        },
+                        onClick = {
+                            expanded = false
+                            onSelect(value)
+                        },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsSwitchRow(
+    icon: ImageVector,
+    title: String,
+    subtitle: String? = null,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    val palette = LocalNuwaPalette.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 52.dp)
+            .padding(horizontal = 16.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Icon(icon, contentDescription = null, tint = palette.labelSecondary, modifier = Modifier.size(21.dp))
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(title, fontSize = 15.5.sp, color = palette.labelPrimary)
+            if (subtitle != null) Text(subtitle, fontSize = 12.sp, color = palette.labelTertiary)
+        }
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = palette.brand),
+        )
+    }
+}
+
+@Composable
+private fun SettingsFormField(
+    label: String,
+    value: String,
+    onValueChange: (String) -> Unit,
+    placeholder: String,
+    isSecret: Boolean = false,
+    minLines: Int = 1,
+    trailing: (@Composable () -> Unit)? = null,
+) {
+    val palette = LocalNuwaPalette.current
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(label, fontSize = 13.sp, fontWeight = FontWeight.Medium, color = palette.labelSecondary)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = if (minLines > 1) 84.dp else 44.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .background(palette.sheetBg)
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = if (minLines > 1) Alignment.Top else Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            BasicTextField(
+                value = value,
+                onValueChange = onValueChange,
+                singleLine = minLines == 1,
+                visualTransformation = if (isSecret) PasswordVisualTransformation() else VisualTransformation.None,
+                textStyle = TextStyle(color = palette.labelPrimary, fontSize = 14.5.sp, lineHeight = 20.sp),
+                cursorBrush = SolidColor(palette.brand),
+                modifier = Modifier.weight(1f),
+                decorationBox = { inner ->
+                    if (value.isEmpty()) Text(placeholder, fontSize = 14.sp, color = palette.labelTertiary)
+                    inner()
+                },
+            )
+            trailing?.invoke()
+        }
+    }
+}

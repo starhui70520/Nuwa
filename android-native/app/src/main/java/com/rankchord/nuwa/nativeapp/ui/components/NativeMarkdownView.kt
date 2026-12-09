@@ -1,0 +1,1372 @@
+package com.rankchord.nuwa.nativeapp.ui.components
+
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.graphics.Typeface
+import android.text.SpannableStringBuilder
+import android.text.Spanned
+import android.text.style.BackgroundColorSpan
+import android.text.style.ForegroundColorSpan
+import android.text.style.RelativeSizeSpan
+import android.text.style.StrikethroughSpan
+import android.text.style.StyleSpan
+import android.text.style.SubscriptSpan
+import android.text.style.SuperscriptSpan
+import android.text.style.TypefaceSpan
+import android.text.style.UnderlineSpan
+import android.util.LruCache
+import android.util.TypedValue
+import android.widget.TextView
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.em
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import com.rankchord.nuwa.nativeapp.model.TextCitation
+import com.rankchord.nuwa.nativeapp.ui.theme.LocalNuwaFontScale
+import com.rankchord.nuwa.nativeapp.ui.theme.LocalNuwaPalette
+import com.rankchord.nuwa.nativeapp.ui.theme.LocalUseClassicTextView
+import com.rankchord.nuwa.nativeapp.ui.theme.NuwaPalette
+import com.rankchord.nuwa.nativeapp.ui.theme.NuwaProvideFontScale
+import com.rankchord.nuwa.nativeapp.ui.theme.NuwaSystemThemeFonts
+import com.rankchord.nuwa.nativeapp.ui.theme.nuwaGlassSurface
+import com.rankchord.nuwa.nativeapp.ui.theme.nuwaPillSurface
+import kotlinx.coroutines.delay
+import java.net.URI
+
+fun copyToClipboard(context: Context, text: String) {
+    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+    cm.setPrimaryClip(ClipData.newPlainText("Nuwa", text))
+}
+
+// MARK: - Preserved Legacy Exports for Unit Tests
+
+internal sealed class MdSegment {
+    data class Prose(val text: String) : MdSegment()
+    data class CodeBlock(val language: String, val code: String) : MdSegment()
+}
+
+internal sealed class InlinePart {
+    data class Plain(val text: String) : InlinePart()
+    data class Code(val text: String) : InlinePart()
+    data class BoldItalic(val text: String) : InlinePart()
+    data class Bold(val text: String) : InlinePart()
+    data class Italic(val text: String) : InlinePart()
+    data class Strike(val text: String) : InlinePart()
+    data class Link(val label: String, val url: String) : InlinePart()
+    data class Math(val formula: String) : InlinePart()
+}
+
+internal fun splitMarkdownSegments(raw: String): List<MdSegment> {
+    if (raw.isEmpty()) return emptyList()
+    val normalized = raw.replace("\r\n", "\n").replace('\r', '\n')
+    val segments = mutableListOf<MdSegment>()
+    val lines = normalized.split('\n')
+    val proseBuf = StringBuilder()
+    val codeBuf = StringBuilder()
+    var inCode = false
+    var codeLang = ""
+
+    fun flushProse() {
+        val text = proseBuf.toString().trim('\n')
+        if (text.isNotEmpty()) segments.add(MdSegment.Prose(text))
+        proseBuf.clear()
+    }
+
+    for (line in lines) {
+        val trimmed = line.trimStart()
+        if (trimmed.startsWith("```")) {
+            if (!inCode) {
+                flushProse()
+                inCode = true
+                codeLang = trimmed.removePrefix("```").trim()
+                codeBuf.clear()
+            } else {
+                segments.add(MdSegment.CodeBlock(codeLang, codeBuf.toString().trimEnd('\n')))
+                codeBuf.clear()
+                inCode = false
+                codeLang = ""
+            }
+        } else if (inCode) {
+            if (codeBuf.isNotEmpty()) codeBuf.append('\n')
+            codeBuf.append(line)
+        } else {
+            if (proseBuf.isNotEmpty()) proseBuf.append('\n')
+            proseBuf.append(line)
+        }
+    }
+    if (inCode) {
+        segments.add(MdSegment.CodeBlock(codeLang, codeBuf.toString().trimEnd('\n')))
+    } else {
+        flushProse()
+    }
+    return segments
+}
+
+// MARK: - Rich Block Markdown Parser (Headings, Lists, Blockquotes, Tables, Code, Block LaTeX, HR)
+
+@Immutable
+sealed class NuwaMdBlock {
+    abstract val typeTag: String
+
+    @Immutable
+    data class Heading(val level: Int, val text: String) : NuwaMdBlock() {
+        override val typeTag: String get() = "md_heading"
+    }
+
+    @Immutable
+    data class Paragraph(val text: String) : NuwaMdBlock() {
+        override val typeTag: String get() = "md_para"
+    }
+
+    @Immutable
+    data class Blockquote(val text: String) : NuwaMdBlock() {
+        override val typeTag: String get() = "md_quote"
+    }
+
+    @Immutable
+    data class ListItem(val marker: String, val text: String) : NuwaMdBlock() {
+        override val typeTag: String get() = "md_list"
+    }
+
+    @Immutable
+    data class Code(val language: String, val code: String) : NuwaMdBlock() {
+        override val typeTag: String get() = "md_code"
+    }
+
+    @Immutable
+    data class MathBlock(val formula: String) : NuwaMdBlock() {
+        override val typeTag: String get() = "md_math"
+    }
+
+    @Immutable
+    data class Table(val headers: List<String>, val rows: List<List<String>>) : NuwaMdBlock() {
+        override val typeTag: String get() = "md_table"
+    }
+
+    @Immutable
+    data object Divider : NuwaMdBlock() {
+        override val typeTag: String get() = "md_hr"
+    }
+}
+
+private val markdownBlocksCache = LruCache<String, List<NuwaMdBlock>>(256)
+private val inlineAnnotatedCache = LruCache<String, AnnotatedString>(1024)
+private val codeHighlightCache = LruCache<String, AnnotatedString>(128)
+
+fun parseMarkdownBlocksCached(rawInput: String): List<NuwaMdBlock> {
+    if (rawInput.isEmpty()) return emptyList()
+    if (rawInput.length <= 64_000) {
+        markdownBlocksCache.get(rawInput)?.let { return it }
+    }
+    val parsed = parseMarkdownBlocks(rawInput)
+    if (rawInput.length <= 64_000) {
+        markdownBlocksCache.put(rawInput, parsed)
+    }
+    return parsed
+}
+
+private val CITATION_TAG_REGEX = Regex("""\[citation:(\d+)\]""")
+private val ORDERED_LIST_REGEX = Regex("""^(\d+\.)\s+(.*)$""")
+private val TABLE_SEP_REGEX = Regex("""^\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?$""")
+private val HR_REGEX = Regex("""^(?:---+|___+|\*\*\*+)$""")
+
+internal fun cleanCitationTags(raw: String): String =
+    CITATION_TAG_REGEX.replace(raw) { m -> " [${m.groupValues[1]}]" }
+
+internal fun parseMarkdownBlocks(rawInput: String): List<NuwaMdBlock> {
+    if (rawInput.isEmpty()) return emptyList()
+    val cleaned = cleanCitationTags(rawInput).replace("\r\n", "\n").replace('\r', '\n')
+    val lines = cleaned.split('\n')
+    val result = mutableListOf<NuwaMdBlock>()
+    val paraBuf = mutableListOf<String>()
+
+    fun flushPara() {
+        val joined = paraBuf.joinToString("\n").trim()
+        if (joined.isNotEmpty()) result.add(NuwaMdBlock.Paragraph(joined))
+        paraBuf.clear()
+    }
+
+    var i = 0
+    while (i < lines.size) {
+        val line = lines[i]
+        val trimmed = line.trim()
+
+        if (trimmed.isEmpty()) {
+            flushPara()
+            i += 1
+            continue
+        }
+
+        // Fenced code block
+        if (trimmed.startsWith("```")) {
+            flushPara()
+            val lang = trimmed.removePrefix("```").trim()
+            val codeBuf = mutableListOf<String>()
+            i += 1
+            while (i < lines.size && !lines[i].trimStart().startsWith("```")) {
+                codeBuf.add(lines[i])
+                i += 1
+            }
+            if (i < lines.size) i += 1
+            result.add(NuwaMdBlock.Code(lang, codeBuf.joinToString("\n")))
+            continue
+        }
+
+        // Block math $$...$$ or \[...\]
+        if (trimmed.startsWith("$$") || trimmed.startsWith("\\[")) {
+            val isBracket = trimmed.startsWith("\\[")
+            val openTok = if (isBracket) "\\[" else "$$"
+            val closeTok = if (isBracket) "\\]" else "$$"
+            val rest = trimmed.removePrefix(openTok)
+            if (rest.contains(closeTok) && rest.trim().isNotEmpty()) {
+                flushPara()
+                val formula = rest.substringBefore(closeTok).trim()
+                result.add(NuwaMdBlock.MathBlock(formula))
+                i += 1
+                continue
+            } else {
+                flushPara()
+                val mathBuf = mutableListOf<String>()
+                if (rest.isNotBlank()) mathBuf.add(rest)
+                i += 1
+                while (i < lines.size) {
+                    val cur = lines[i]
+                    if (cur.trim().endsWith(closeTok)) {
+                        val before = cur.trim().removeSuffix(closeTok)
+                        if (before.isNotBlank()) mathBuf.add(before)
+                        i += 1
+                        break
+                    }
+                    mathBuf.add(cur)
+                    i += 1
+                }
+                result.add(NuwaMdBlock.MathBlock(mathBuf.joinToString("\n").trim()))
+                continue
+            }
+        }
+
+        // Horizontal rule
+        if (HR_REGEX.matches(trimmed)) {
+            flushPara()
+            result.add(NuwaMdBlock.Divider)
+            i += 1
+            continue
+        }
+
+        // ATX Heading (# to ####)
+        if (trimmed.startsWith("#")) {
+            val level = trimmed.takeWhile { it == '#' }.length
+            if (level in 1..4 && trimmed.length > level && trimmed[level] == ' ') {
+                flushPara()
+                result.add(NuwaMdBlock.Heading(level, trimmed.substring(level + 1).trim()))
+                i += 1
+                continue
+            }
+        }
+
+        // GFM Table
+        if (trimmed.contains('|') && i + 1 < lines.size && TABLE_SEP_REGEX.matches(lines[i + 1].trim())) {
+            flushPara()
+            val headers = splitTableRow(trimmed)
+            val rows = mutableListOf<List<String>>()
+            i += 2
+            while (i < lines.size && lines[i].trim().contains('|')) {
+                rows.add(splitTableRow(lines[i].trim()))
+                i += 1
+            }
+            result.add(NuwaMdBlock.Table(headers, rows))
+            continue
+        }
+
+        // Blockquote
+        if (trimmed.startsWith(">")) {
+            flushPara()
+            val quoteLines = mutableListOf<String>()
+            while (i < lines.size && lines[i].trimStart().startsWith(">")) {
+                quoteLines.add(lines[i].trimStart().removePrefix(">").removePrefix(" "))
+                i += 1
+            }
+            result.add(NuwaMdBlock.Blockquote(quoteLines.joinToString("\n")))
+            continue
+        }
+
+        // Bullet list
+        if (trimmed.startsWith("- ") || trimmed.startsWith("* ") || trimmed.startsWith("• ")) {
+            flushPara()
+            result.add(NuwaMdBlock.ListItem("•", trimmed.substring(2)))
+            i += 1
+            continue
+        }
+
+        // Ordered list
+        val orderedMatch = ORDERED_LIST_REGEX.matchEntire(trimmed)
+        if (orderedMatch != null) {
+            flushPara()
+            result.add(NuwaMdBlock.ListItem(orderedMatch.groupValues[1], orderedMatch.groupValues[2]))
+            i += 1
+            continue
+        }
+
+        paraBuf.add(line)
+        i += 1
+    }
+
+    flushPara()
+    return result
+}
+
+private fun splitTableRow(row: String): List<String> =
+    row.trim().removePrefix("|").removeSuffix("|").split('|').map { it.trim() }
+
+// MARK: - Inline Parser (Code, BoldItalic, Bold, Italic, Strike, Link, Inline LaTeX $...$ & \(...\))
+
+internal fun parseInlineParts(text: String): List<InlinePart> {
+    val out = mutableListOf<InlinePart>()
+    val plain = StringBuilder()
+    var i = 0
+    val n = text.length
+
+    fun flushPlain() {
+        if (plain.isNotEmpty()) {
+            out.add(InlinePart.Plain(plain.toString()))
+            plain.clear()
+        }
+    }
+
+    while (i < n) {
+        val c = text[i]
+        // Inline code
+        if (c == '`') {
+            val end = text.indexOf('`', i + 1)
+            if (end > i + 1) {
+                flushPlain()
+                out.add(InlinePart.Code(text.substring(i + 1, end)))
+                i = end + 1
+                continue
+            }
+        }
+        // Inline LaTeX \(...\)
+        if (c == '\\' && i + 1 < n && text[i + 1] == '(') {
+            val end = text.indexOf("\\)", i + 2)
+            if (end > i + 2) {
+                flushPlain()
+                out.add(InlinePart.Math(text.substring(i + 2, end)))
+                i = end + 2
+                continue
+            }
+        }
+        // Inline LaTeX $...$ (single dollar, non-currency heuristic)
+        if (c == '$' && (i + 1 < n && text[i + 1] != '$' && text[i + 1] != ' ')) {
+            val end = text.indexOf('$', i + 1)
+            if (end > i + 1 && text[end - 1] != ' ' && !text.substring(i + 1, end).contains('\n')) {
+                val inside = text.substring(i + 1, end)
+                val looksCurrency = inside.all { it.isDigit() || it == '.' || it == ',' }
+                if (!looksCurrency) {
+                    flushPlain()
+                    out.add(InlinePart.Math(inside))
+                    i = end + 1
+                    continue
+                }
+            }
+        }
+        // BoldItalic ***...***
+        if (text.startsWith("***", i)) {
+            val end = text.indexOf("***", i + 3)
+            if (end > i + 3) {
+                flushPlain()
+                out.add(InlinePart.BoldItalic(text.substring(i + 3, end)))
+                i = end + 3
+                continue
+            }
+        }
+        // Bold **...**
+        if (text.startsWith("**", i)) {
+            val end = text.indexOf("**", i + 2)
+            if (end > i + 2) {
+                flushPlain()
+                out.add(InlinePart.Bold(text.substring(i + 2, end)))
+                i = end + 2
+                continue
+            }
+        }
+        // Strike ~~...~~
+        if (text.startsWith("~~", i)) {
+            val end = text.indexOf("~~", i + 2)
+            if (end > i + 2) {
+                flushPlain()
+                out.add(InlinePart.Strike(text.substring(i + 2, end)))
+                i = end + 2
+                continue
+            }
+        }
+        // Link [label](url)
+        if (c == '[') {
+            val closeBracket = text.indexOf(']', i + 1)
+            if (closeBracket > i + 1 && closeBracket + 1 < n && text[closeBracket + 1] == '(') {
+                val closeParen = text.indexOf(')', closeBracket + 2)
+                if (closeParen > closeBracket + 2) {
+                    val label = text.substring(i + 1, closeBracket)
+                    val url = text.substring(closeBracket + 2, closeParen).trim()
+                    if (url.startsWith("http://") || url.startsWith("https://")) {
+                        flushPlain()
+                        out.add(InlinePart.Link(label, url))
+                        i = closeParen + 1
+                        continue
+                    }
+                }
+            }
+        }
+        // Italic *...*
+        if (c == '*' && (i + 1 < n && text[i + 1] != '*' && text[i + 1] != ' ')) {
+            val end = text.indexOf('*', i + 1)
+            if (end > i + 1 && text[end - 1] != ' ') {
+                flushPlain()
+                out.add(InlinePart.Italic(text.substring(i + 1, end)))
+                i = end + 1
+                continue
+            }
+        }
+        plain.append(c)
+        i += 1
+    }
+    flushPlain()
+    return out
+}
+
+// MARK: - Native LaTeX Pretty-Renderer (Greek, Operators, Fractions, Sqrt, Sup/Sub, Colorbox)
+
+object LatexFormatter {
+    private val SYMBOLS = mapOf(
+        "alpha" to "α", "beta" to "β", "gamma" to "γ", "delta" to "δ", "epsilon" to "ε", "varepsilon" to "ε",
+        "zeta" to "ζ", "eta" to "η", "theta" to "θ", "vartheta" to "ϑ", "iota" to "ι", "kappa" to "κ",
+        "lambda" to "λ", "mu" to "μ", "nu" to "ν", "xi" to "ξ", "pi" to "π", "rho" to "ρ", "sigma" to "σ",
+        "tau" to "τ", "upsilon" to "υ", "phi" to "φ", "varphi" to "ϕ", "chi" to "χ", "psi" to "ψ", "omega" to "ω",
+        "Gamma" to "Γ", "Delta" to "Δ", "Theta" to "Θ", "Lambda" to "Λ", "Xi" to "Ξ", "Pi" to "Π",
+        "Sigma" to "Σ", "Phi" to "Φ", "Psi" to "Ψ", "Omega" to "Ω",
+        "infty" to "∞", "pm" to "±", "mp" to "∓", "times" to "×", "div" to "÷", "cdot" to "·", "cdots" to "⋯",
+        "ldots" to "…", "dots" to "…", "leq" to "≤", "le" to "≤", "geq" to "≥", "ge" to "≥", "neq" to "≠", "ne" to "≠",
+        "approx" to "≈", "equiv" to "≡", "sim" to "∼", "propto" to "∝", "subset" to "⊂", "subseteq" to "⊆",
+        "supset" to "⊃", "supseteq" to "⊇", "in" to "∈", "notin" to "∉", "cup" to "∪", "cap" to "∩",
+        "emptyset" to "∅", "forall" to "∀", "exists" to "∃", "nabla" to "∇", "partial" to "∂",
+        "sum" to "∑", "prod" to "∏", "int" to "∫", "iint" to "∬", "oint" to "∮",
+        "rightarrow" to "→", "to" to "→", "leftarrow" to "←", "leftrightarrow" to "↔",
+        "Rightarrow" to "⇒", "Leftarrow" to "⇐", "Leftrightarrow" to "⇔", "iff" to "⇔", "mapsto" to "↦",
+        "quad" to "  ", "qquad" to "    ", "," to " ", ";" to " ", " " to " ",
+        "degree" to "°", "angle" to "∠", "perp" to "⊥", "parallel" to "∥", "therefore" to "∴", "because" to "∵",
+        "star" to "★", "bullet" to "•", "circ" to "∘", "oplus" to "⊕", "otimes" to "⊗",
+    )
+
+    private val SUPERSCRIPTS = mapOf(
+        '0' to '⁰', '1' to '¹', '2' to '²', '3' to '³', '4' to '⁴', '5' to '⁵', '6' to '⁶', '7' to '⁷', '8' to '⁸', '9' to '⁹',
+        '+' to '⁺', '-' to '⁻', '=' to '⁼', '(' to '⁽', ')' to '⁾', 'n' to 'ⁿ', 'i' to 'ⁱ', 'x' to 'ˣ',
+    )
+    private val SUBSCRIPTS = mapOf(
+        '0' to '₀', '1' to '₁', '2' to '₂', '3' to '₃', '4' to '₄', '5' to '₅', '6' to '₆', '7' to '₇', '8' to '₈', '9' to '₉',
+        '+' to '₊', '-' to '₋', '=' to '₌', '(' to '₍', ')' to '₎', 'a' to 'ₐ', 'e' to 'ₑ', 'i' to 'ᵢ', 'n' to 'ₙ', 'x' to 'ₓ',
+    )
+
+    fun toReadableMath(raw: String): String {
+        var s = raw.trim()
+            .removePrefix("$$").removeSuffix("$$")
+            .removePrefix("\\[").removeSuffix("\\]")
+            .replace(Regex("""\\begin\{(?:aligned|align\*?|equation\*?|gather\*?|cases|pmatrix|bmatrix|matrix|array)\}(?:\{[^}]*\})?"""), "")
+            .replace(Regex("""\\end\{(?:aligned|align\*?|equation\*?|gather\*?|cases|pmatrix|bmatrix|matrix|array)\}"""), "")
+            .replace("\\\\", "\n")
+            .replace("&", "  ")
+            .replace("\\left", "")
+            .replace("\\right", "")
+
+        // Unwrap \text{...}, \textbf{...}, \mathrm{...}, \mathbf{...}, \colorbox{c}{...}, \textcolor{c}{...}
+        s = Regex("""\\(?:colorbox|textcolor|fcolorbox)\{[^}]*\}(?:\{[^}]*\})?\{([^{}]*)\}""").replace(s) { it.groupValues[1] }
+        s = Regex("""\\(?:text|textbf|textit|mathrm|mathbf|mathit|mathbb|mathcal|operatorname|fbox)\{([^{}]*)\}""").replace(s) { it.groupValues[1] }
+        // Fractions \frac{a}{b} -> (a)/(b)
+        repeat(3) {
+            s = Regex("""\\(?:d|t)?frac\{([^{}]+)\}\{([^{}]+)\}""").replace(s) { m ->
+                val a = m.groupValues[1].trim()
+                val b = m.groupValues[2].trim()
+                val aWrap = if (a.length > 2 && !a.startsWith("(")) "($a)" else a
+                val bWrap = if (b.length > 2 && !b.startsWith("(")) "($b)" else b
+                "$aWrap/$bWrap"
+            }
+        }
+        // Sqrt \sqrt{x} -> √(x)
+        s = Regex("""\\sqrt(?:\[([^\]]+)\])?\{([^{}]+)\}""").replace(s) { m ->
+            val deg = m.groupValues[1]
+            val inner = m.groupValues[2]
+            val prefix = if (deg.isNotBlank()) "${toSup(deg)}√" else "√"
+            if (inner.length <= 2) "$prefix$inner" else "$prefix($inner)"
+        }
+        // Replace \command symbols
+        s = Regex("""\\([A-Za-z]+|[,; ])""").replace(s) { m ->
+            val cmd = m.groupValues[1]
+            SYMBOLS[cmd] ?: cmd
+        }
+        // Superscripts ^{...} or ^x
+        s = Regex("""\^\{([^{}]+)\}""").replace(s) { toSup(it.groupValues[1]) }
+        s = Regex("""\^([0-9n+-])""").replace(s) { toSup(it.groupValues[1]) }
+        // Subscripts _{...} or _x
+        s = Regex("""_\{([^{}]+)\}""").replace(s) { toSub(it.groupValues[1]) }
+        s = Regex("""_([0-9ainx+-])""").replace(s) { toSub(it.groupValues[1]) }
+
+        return s.replace("{", "").replace("}", "").trim()
+    }
+
+    private fun toSup(input: String): String =
+        if (input.all { it in SUPERSCRIPTS }) input.map { SUPERSCRIPTS[it]!! }.joinToString("") else "^($input)"
+
+    private fun toSub(input: String): String =
+        if (input.all { it in SUBSCRIPTS }) input.map { SUBSCRIPTS[it]!! }.joinToString("") else "_($input)"
+}
+
+// MARK: - Syntax Highlighting (Matching GlassModifier.swift & MarkdownMessageView.swift)
+
+private val CODE_TOKEN_REGEX = Regex(
+    """(//[^\n]*|#[^\n]*|/\*[\s\S]*?\*/)|("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)|\b(func|var|let|val|const|class|struct|enum|interface|protocol|extension|import|package|return|if|else|for|while|when|switch|case|break|continue|try|catch|throw|throws|async|await|suspend|public|private|internal|protected|override|open|sealed|data|object|companion|fun|def|from|as|in|is|not|and|or|true|false|null|nil|None|True|False|void|int|long|float|double|boolean|bool|string|String|Int|Boolean)\b|\b(\d+(?:\.\d+)?)\b"""
+)
+
+private fun highlightCode(code: String, palette: NuwaPalette): AnnotatedString {
+    if (code.length > 16_000) return AnnotatedString(code)
+    val cacheKey = "${palette.isDark}|$code"
+    codeHighlightCache.get(cacheKey)?.let { return it }
+    val result = buildAnnotatedString {
+        append(code)
+        for (m in CODE_TOKEN_REGEX.findAll(code)) {
+            val color = when {
+                m.groups[1] != null -> palette.syntaxComment
+                m.groups[2] != null -> palette.syntaxString
+                m.groups[3] != null -> palette.syntaxKeyword
+                m.groups[4] != null -> palette.syntaxNumber
+                else -> null
+            }
+            if (color != null) {
+                addStyle(SpanStyle(color = color), m.range.first, m.range.last + 1)
+            }
+        }
+    }
+    codeHighlightCache.put(cacheKey, result)
+    return result
+}
+
+// MARK: - Classic Android TextView Wrapper (Native Theme Font Support!)
+
+private class ClassicTextState(
+    var textRef: CharSequence? = null,
+    var argb: Int = 0,
+    var sizeDp: Float = -1f,
+    var lineSpacing: Float = -1f,
+    var bold: Boolean? = null,
+    var maxLines: Int = -1,
+    var selectable: Boolean? = null,
+)
+
+@Composable
+fun ClassicAndroidText(
+    text: CharSequence,
+    modifier: Modifier = Modifier,
+    baseTextSizeSp: Float = 16f,
+    color: Color = LocalNuwaPalette.current.labelPrimary,
+    bold: Boolean = false,
+    selectable: Boolean = false,
+    maxLines: Int = Int.MAX_VALUE,
+    lineSpacingMultiplier: Float = 1.42f,
+) {
+    val scale = LocalNuwaFontScale.current
+    val argb = color.toArgb()
+    val sizeDp = baseTextSizeSp * scale
+    AndroidView(
+        modifier = modifier,
+        factory = { ctx ->
+            TextView(ctx).apply {
+                setTypeface(Typeface.DEFAULT, if (bold) Typeface.BOLD else Typeface.NORMAL)
+                includeFontPadding = false
+                setLineSpacing(0f, lineSpacingMultiplier)
+                applySelectableMode(this, selectable)
+                if (maxLines < Int.MAX_VALUE) {
+                    this.maxLines = maxLines
+                    ellipsize = android.text.TextUtils.TruncateAt.END
+                }
+                tag = ClassicTextState(
+                    bold = bold,
+                    lineSpacing = lineSpacingMultiplier,
+                    maxLines = maxLines,
+                    selectable = selectable,
+                )
+            }
+        },
+        update = { tv ->
+            val st = (tv.tag as? ClassicTextState) ?: ClassicTextState().also { tv.tag = it }
+            if (st.bold != bold) {
+                st.bold = bold
+                tv.setTypeface(Typeface.DEFAULT, if (bold) Typeface.BOLD else Typeface.NORMAL)
+            }
+            if (st.argb != argb) {
+                st.argb = argb
+                tv.setTextColor(argb)
+            }
+            if (st.sizeDp != sizeDp) {
+                st.sizeDp = sizeDp
+                tv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, sizeDp)
+            }
+            if (st.lineSpacing != lineSpacingMultiplier) {
+                st.lineSpacing = lineSpacingMultiplier
+                tv.setLineSpacing(0f, lineSpacingMultiplier)
+            }
+            if (st.maxLines != maxLines) {
+                st.maxLines = maxLines
+                if (maxLines < Int.MAX_VALUE) {
+                    tv.maxLines = maxLines
+                    tv.ellipsize = android.text.TextUtils.TruncateAt.END
+                } else {
+                    tv.maxLines = Int.MAX_VALUE
+                    tv.ellipsize = null
+                }
+            }
+            if (st.selectable != selectable) {
+                st.selectable = selectable
+                applySelectableMode(tv, selectable)
+            }
+            if (st.textRef !== text && (text is Spanned || tv.text.toString() != text.toString())) {
+                st.textRef = text
+                tv.text = text
+            }
+        },
+    )
+}
+
+private fun applySelectableMode(tv: TextView, selectable: Boolean) {
+    tv.setTextIsSelectable(selectable)
+    if (!selectable) {
+        tv.isClickable = false
+        tv.isLongClickable = false
+        tv.isFocusable = false
+    }
+}
+
+@Composable
+fun AdaptiveNuwaText(
+    text: String,
+    useClassicTextView: Boolean = LocalUseClassicTextView.current,
+    modifier: Modifier = Modifier,
+    baseTextSizeSp: Float = 16f,
+    color: Color = LocalNuwaPalette.current.labelPrimary,
+    bold: Boolean = false,
+    selectable: Boolean = false,
+    maxLines: Int = Int.MAX_VALUE,
+    lineSpacingMultiplier: Float = 1.42f,
+) {
+    if (useClassicTextView) {
+        ClassicAndroidText(
+            text = text,
+            modifier = modifier,
+            baseTextSizeSp = baseTextSizeSp,
+            color = color,
+            bold = bold,
+            selectable = selectable,
+            maxLines = maxLines,
+            lineSpacingMultiplier = lineSpacingMultiplier,
+        )
+    } else {
+        val node: @Composable () -> Unit = {
+            Text(
+                text = text,
+                modifier = modifier,
+                color = color,
+                fontSize = baseTextSizeSp.sp,
+                lineHeight = (baseTextSizeSp * lineSpacingMultiplier).sp,
+                fontWeight = if (bold) FontWeight.SemiBold else FontWeight.Normal,
+                fontFamily = if (bold) NuwaSystemThemeFonts.semiBold else NuwaSystemThemeFonts.regular,
+                maxLines = maxLines,
+                overflow = if (maxLines < Int.MAX_VALUE) TextOverflow.Ellipsis else TextOverflow.Clip,
+            )
+        }
+        if (selectable) SelectionContainer { node() } else node()
+    }
+}
+
+// MARK: - Complete Nuwa Markdown Message View
+
+@Composable
+fun NativeMarkdownView(
+    markdown: String,
+    useClassicTextView: Boolean = LocalUseClassicTextView.current,
+    modifier: Modifier = Modifier,
+    baseTextSizeSp: Float = 16f,
+    textColor: Color = LocalNuwaPalette.current.labelPrimary,
+    selectable: Boolean = false,
+    citations: List<TextCitation> = emptyList(),
+    onOpenUrl: ((String) -> Unit)? = null,
+) {
+    val blocks = remember(markdown) { parseMarkdownBlocksCached(markdown) }
+
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        for (block in blocks) {
+            RenderNuwaMdBlock(
+                block = block,
+                useClassicTextView = useClassicTextView,
+                baseTextSizeSp = baseTextSizeSp,
+                textColor = textColor,
+                selectable = selectable,
+            )
+        }
+
+        if (citations.isNotEmpty()) {
+            CitationChipsStrip(
+                citations = citations.take(8),
+                onOpenUrl = onOpenUrl,
+            )
+        }
+    }
+}
+
+@Composable
+fun RenderNuwaMdBlock(
+    block: NuwaMdBlock,
+    useClassicTextView: Boolean = LocalUseClassicTextView.current,
+    baseTextSizeSp: Float = 16f,
+    textColor: Color = LocalNuwaPalette.current.labelPrimary,
+    selectable: Boolean = false,
+) {
+    val palette = LocalNuwaPalette.current
+    when (block) {
+        is NuwaMdBlock.Heading -> {
+            val mult = when (block.level) {
+                1 -> 1.5f
+                2 -> 1.375f
+                3 -> 1.25f
+                else -> 1.0f
+            }
+            InlineMarkdownText(
+                raw = block.text,
+                useClassicTextView = useClassicTextView,
+                baseTextSizeSp = baseTextSizeSp * mult,
+                textColor = textColor,
+                bold = true,
+                selectable = selectable,
+                modifier = Modifier.padding(top = 4.dp),
+            )
+        }
+
+        is NuwaMdBlock.Paragraph -> {
+            InlineMarkdownText(
+                raw = block.text,
+                useClassicTextView = useClassicTextView,
+                baseTextSizeSp = baseTextSizeSp,
+                textColor = textColor,
+                selectable = selectable,
+            )
+        }
+
+        is NuwaMdBlock.Blockquote -> {
+            val barColor = palette.brand.copy(alpha = 0.6f)
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 2.dp)
+                    .drawBehind {
+                        drawRoundRect(
+                            color = barColor,
+                            topLeft = Offset.Zero,
+                            size = Size(3.dp.toPx(), size.height),
+                            cornerRadius = CornerRadius(2.dp.toPx()),
+                        )
+                    }
+                    .padding(start = 13.dp),
+            ) {
+                InlineMarkdownText(
+                    raw = block.text,
+                    useClassicTextView = useClassicTextView,
+                    baseTextSizeSp = baseTextSizeSp * 0.9375f,
+                    textColor = palette.labelSecondary,
+                    selectable = selectable,
+                )
+            }
+        }
+
+        is NuwaMdBlock.ListItem -> {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.Top,
+            ) {
+                Text(
+                    text = block.marker,
+                    fontSize = baseTextSizeSp.sp,
+                    lineHeight = (baseTextSizeSp * 1.48f).sp,
+                    color = palette.labelSecondary,
+                    fontFamily = NuwaSystemThemeFonts.regular,
+                    modifier = Modifier.widthIn(min = 16.dp),
+                )
+                InlineMarkdownText(
+                    raw = block.text,
+                    useClassicTextView = useClassicTextView,
+                    baseTextSizeSp = baseTextSizeSp,
+                    textColor = textColor,
+                    selectable = selectable,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
+
+        is NuwaMdBlock.Code -> {
+            CodeBlockCard(
+                language = block.language,
+                code = block.code,
+                codeFontSizeSp = baseTextSizeSp * 0.8125f,
+                selectable = selectable,
+            )
+        }
+
+        is NuwaMdBlock.MathBlock -> {
+            LatexBlockCard(
+                formula = block.formula,
+                baseTextSizeSp = baseTextSizeSp,
+                selectable = selectable,
+            )
+        }
+
+        is NuwaMdBlock.Table -> {
+            MarkdownTableView(
+                headers = block.headers,
+                rows = block.rows,
+                fontSizeSp = baseTextSizeSp * 0.9375f,
+                useClassicTextView = useClassicTextView,
+                selectable = selectable,
+            )
+        }
+
+        is NuwaMdBlock.Divider -> {
+            HorizontalDivider(
+                modifier = Modifier.padding(vertical = 4.dp),
+                thickness = 0.75.dp,
+                color = palette.controlBorder,
+            )
+        }
+    }
+}
+
+@Composable
+private fun InlineMarkdownText(
+    raw: String,
+    useClassicTextView: Boolean,
+    baseTextSizeSp: Float,
+    textColor: Color,
+    bold: Boolean = false,
+    selectable: Boolean = false,
+    modifier: Modifier = Modifier,
+) {
+    val palette = LocalNuwaPalette.current
+    if (useClassicTextView) {
+        val spanned = remember(raw, palette.isDark, textColor, bold) {
+            buildInlineSpanned(raw, palette, textColor, bold)
+        }
+        ClassicAndroidText(
+            text = spanned,
+            modifier = modifier.fillMaxWidth(),
+            baseTextSizeSp = baseTextSizeSp,
+            color = textColor,
+            bold = bold,
+            selectable = selectable,
+        )
+    } else {
+        val annotated = remember(raw, palette.isDark, bold) {
+            buildInlineAnnotated(raw, palette, bold)
+        }
+        val textNode: @Composable () -> Unit = {
+            Text(
+                text = annotated,
+                modifier = modifier.fillMaxWidth(),
+                color = textColor,
+                fontSize = baseTextSizeSp.sp,
+                lineHeight = (baseTextSizeSp * 1.48f).sp,
+                fontWeight = if (bold) FontWeight.Bold else FontWeight.Normal,
+                fontFamily = if (bold) NuwaSystemThemeFonts.bold else NuwaSystemThemeFonts.regular,
+            )
+        }
+        if (selectable) SelectionContainer { textNode() } else textNode()
+    }
+}
+
+@Composable
+private fun CodeBlockCard(
+    language: String,
+    code: String,
+    codeFontSizeSp: Float,
+    selectable: Boolean = false,
+) {
+    val palette = LocalNuwaPalette.current
+    val context = LocalContext.current
+    var copied by remember(code) { mutableStateOf(false) }
+
+    LaunchedEffect(copied) {
+        if (copied) {
+            delay(1500)
+            copied = false
+        }
+    }
+
+    val highlighted = remember(code, palette.isDark) { highlightCode(code, palette) }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(palette.codeBlockFill)
+            .border(0.9.dp, palette.controlBorder, RoundedCornerShape(14.dp)),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(palette.codeBannerFill)
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(
+                text = language.ifBlank { "code" }.lowercase(),
+                fontSize = 12.5.sp,
+                fontFamily = FontFamily.Monospace,
+                color = palette.labelSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable {
+                        copyToClipboard(context, code)
+                        copied = true
+                    }
+                    .padding(horizontal = 6.dp, vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Icon(
+                    imageVector = if (copied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
+                    contentDescription = "复制代码",
+                    tint = if (copied) Color(0xFF22C55E) else palette.labelSecondary,
+                    modifier = Modifier.size(14.dp),
+                )
+                Text(
+                    text = if (copied) "已复制" else "复制",
+                    fontSize = 12.5.sp,
+                    color = if (copied) Color(0xFF22C55E) else palette.labelSecondary,
+                )
+            }
+        }
+        HorizontalDivider(thickness = 0.5.dp, color = palette.controlBorder)
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(12.dp),
+        ) {
+            val codeText: @Composable () -> Unit = {
+                Text(
+                    text = highlighted,
+                    fontSize = codeFontSizeSp.sp,
+                    lineHeight = (codeFontSizeSp * 1.45f).sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = palette.labelPrimary,
+                )
+            }
+            if (selectable) SelectionContainer { codeText() } else codeText()
+        }
+    }
+}
+
+@Composable
+private fun LatexBlockCard(formula: String, baseTextSizeSp: Float, selectable: Boolean = false) {
+    val palette = LocalNuwaPalette.current
+    val rendered = remember(formula) { LatexFormatter.toReadableMath(formula) }
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(palette.controlFill)
+            .border(0.75.dp, palette.controlBorder, RoundedCornerShape(12.dp))
+            .horizontalScroll(rememberScrollState())
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        contentAlignment = Alignment.CenterStart,
+    ) {
+        val mathText: @Composable () -> Unit = {
+            Text(
+                text = rendered,
+                fontSize = (baseTextSizeSp * 1.05f).sp,
+                lineHeight = (baseTextSizeSp * 1.55f).sp,
+                fontFamily = FontFamily.Serif,
+                color = palette.labelPrimary,
+            )
+        }
+        if (selectable) SelectionContainer { mathText() } else mathText()
+    }
+}
+
+@Composable
+private fun MarkdownTableView(
+    headers: List<String>,
+    rows: List<List<String>>,
+    fontSizeSp: Float,
+    useClassicTextView: Boolean,
+    selectable: Boolean = false,
+) {
+    val palette = LocalNuwaPalette.current
+    val colCount = maxOf(headers.size, rows.maxOfOrNull { it.size } ?: 0)
+    if (colCount == 0) return
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .border(0.75.dp, palette.labelPrimary.copy(alpha = 0.10f), RoundedCornerShape(12.dp))
+            .horizontalScroll(rememberScrollState()),
+    ) {
+        Column {
+            Row(
+                modifier = Modifier.background(palette.labelPrimary.copy(alpha = 0.05f)),
+            ) {
+                for (c in 0 until colCount) {
+                    Box(
+                        modifier = Modifier
+                            .widthIn(min = 96.dp, max = 240.dp)
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                    ) {
+                        InlineMarkdownText(
+                            raw = headers.getOrElse(c) { "" },
+                            useClassicTextView = useClassicTextView,
+                            baseTextSizeSp = fontSizeSp,
+                            textColor = palette.labelPrimary,
+                            bold = true,
+                            selectable = selectable,
+                        )
+                    }
+                }
+            }
+            rows.forEachIndexed { rIdx, row ->
+                HorizontalDivider(thickness = 0.5.dp, color = palette.labelPrimary.copy(alpha = 0.08f))
+                val rowBg = if (rIdx % 2 == 1) palette.labelPrimary.copy(alpha = 0.02f) else Color.Transparent
+                Row(modifier = Modifier.background(rowBg)) {
+                    for (c in 0 until colCount) {
+                        Box(
+                            modifier = Modifier
+                                .widthIn(min = 96.dp, max = 240.dp)
+                                .padding(horizontal = 10.dp, vertical = 7.dp),
+                        ) {
+                            InlineMarkdownText(
+                                raw = row.getOrElse(c) { "" },
+                                useClassicTextView = useClassicTextView,
+                                baseTextSizeSp = fontSizeSp,
+                                textColor = palette.labelPrimary,
+                                selectable = selectable,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun CitationChipsStrip(
+    citations: List<TextCitation>,
+    onOpenUrl: ((String) -> Unit)?,
+) {
+    val palette = LocalNuwaPalette.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState())
+            .padding(top = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        citations.forEachIndexed { idx, cit ->
+            val label = cit.title?.takeIf { it.isNotBlank() }
+                ?: runCatching { URI(cit.url).host?.removePrefix("www.") }.getOrNull()
+                ?: cit.url
+            Row(
+                modifier = Modifier
+                    .nuwaPillSurface(palette)
+                    .clickable { onOpenUrl?.invoke(cit.url) }
+                    .padding(horizontal = 8.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(16.dp)
+                        .clip(CircleShape)
+                        .background(palette.brand),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = (idx + 1).toString(),
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Color.White,
+                    )
+                }
+                Text(
+                    text = label,
+                    fontSize = 12.sp,
+                    color = palette.labelSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.widthIn(max = 180.dp),
+                )
+            }
+        }
+    }
+}
+
+private fun buildInlineSpanned(
+    raw: String,
+    palette: NuwaPalette,
+    textColor: Color,
+    isBoldBase: Boolean,
+): SpannableStringBuilder {
+    val sb = SpannableStringBuilder()
+    val inlineCodeBg = palette.inlineCodeFill.toArgb()
+    val brandArgb = palette.brandText.toArgb()
+    for (part in parseInlineParts(raw)) {
+        val start = sb.length
+        when (part) {
+            is InlinePart.Plain -> sb.append(part.text)
+            is InlinePart.Code -> {
+                sb.append("\u2009").append(part.text).append("\u2009")
+                sb.setSpan(TypefaceSpan("monospace"), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                sb.setSpan(BackgroundColorSpan(inlineCodeBg), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                sb.setSpan(RelativeSizeSpan(0.90f), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            }
+            is InlinePart.Math -> {
+                sb.append(LatexFormatter.toReadableMath(part.formula))
+                sb.setSpan(TypefaceSpan("serif"), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                sb.setSpan(StyleSpan(Typeface.ITALIC), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            }
+            is InlinePart.BoldItalic -> {
+                sb.append(part.text)
+                sb.setSpan(StyleSpan(Typeface.BOLD_ITALIC), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            }
+            is InlinePart.Bold -> {
+                sb.append(part.text)
+                sb.setSpan(StyleSpan(Typeface.BOLD), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            }
+            is InlinePart.Italic -> {
+                sb.append(part.text)
+                sb.setSpan(StyleSpan(Typeface.ITALIC), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            }
+            is InlinePart.Strike -> {
+                sb.append(part.text)
+                sb.setSpan(StrikethroughSpan(), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            }
+            is InlinePart.Link -> {
+                sb.append(part.label)
+                sb.setSpan(ForegroundColorSpan(brandArgb), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                sb.setSpan(UnderlineSpan(), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            }
+        }
+    }
+    if (isBoldBase && sb.isNotEmpty()) {
+        sb.setSpan(StyleSpan(Typeface.BOLD), 0, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+    }
+    return sb
+}
+
+private fun buildInlineAnnotated(
+    raw: String,
+    palette: NuwaPalette,
+    isBoldBase: Boolean,
+): AnnotatedString {
+    val cacheKey = "${palette.isDark}|$isBoldBase|$raw"
+    if (raw.length <= 4096) {
+        inlineAnnotatedCache.get(cacheKey)?.let { return it }
+    }
+    val built = buildAnnotatedString {
+        for (part in parseInlineParts(raw)) {
+            val start = length
+            when (part) {
+                is InlinePart.Plain -> append(part.text)
+                is InlinePart.Code -> {
+                    append("\u2009${part.text}\u2009")
+                    addStyle(
+                        SpanStyle(
+                            fontFamily = FontFamily.Monospace,
+                            background = palette.inlineCodeFill,
+                            fontSize = 0.90.em,
+                        ),
+                        start,
+                        length,
+                    )
+                }
+                is InlinePart.Math -> {
+                    append(LatexFormatter.toReadableMath(part.formula))
+                    addStyle(SpanStyle(fontFamily = FontFamily.Serif, fontStyle = FontStyle.Italic), start, length)
+                }
+                is InlinePart.BoldItalic -> {
+                    append(part.text)
+                    addStyle(SpanStyle(fontFamily = NuwaSystemThemeFonts.boldItalic, fontWeight = FontWeight.Bold, fontStyle = FontStyle.Italic), start, length)
+                }
+                is InlinePart.Bold -> {
+                    append(part.text)
+                    addStyle(SpanStyle(fontFamily = NuwaSystemThemeFonts.bold, fontWeight = FontWeight.Bold), start, length)
+                }
+                is InlinePart.Italic -> {
+                    append(part.text)
+                    addStyle(SpanStyle(fontFamily = NuwaSystemThemeFonts.italic, fontStyle = FontStyle.Italic), start, length)
+                }
+                is InlinePart.Strike -> {
+                    append(part.text)
+                    addStyle(SpanStyle(textDecoration = TextDecoration.LineThrough), start, length)
+                }
+                is InlinePart.Link -> {
+                    append(part.label)
+                    addStyle(SpanStyle(color = palette.brandText, textDecoration = TextDecoration.Underline), start, length)
+                }
+            }
+        }
+        if (isBoldBase && length > 0) {
+            addStyle(SpanStyle(fontFamily = NuwaSystemThemeFonts.bold, fontWeight = FontWeight.Bold), 0, length)
+        }
+    }
+    if (raw.length <= 4096) {
+        inlineAnnotatedCache.put(cacheKey, built)
+    }
+    return built
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun MessageTextSelectSheet(
+    text: String,
+    onDismiss: () -> Unit,
+    onCopyAll: () -> Unit,
+) {
+    val palette = LocalNuwaPalette.current
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = palette.sheetBg,
+        dragHandle = null,
+    ) {
+        NuwaProvideFontScale {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = 560.dp)
+                .navigationBarsPadding()
+                .padding(horizontal = 20.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text("自由选择文本", fontSize = 17.sp, fontWeight = FontWeight.SemiBold, color = palette.labelPrimary)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        modifier = Modifier
+                            .nuwaPillSurface(palette, selected = true)
+                            .clickable {
+                                onCopyAll()
+                                onDismiss()
+                            }
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                    ) {
+                        Text("复制全部", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = palette.brandText)
+                    }
+                    Box(
+                        modifier = Modifier
+                            .size(34.dp)
+                            .nuwaGlassSurface(palette, CircleShape, elevation = 4.dp)
+                            .clickable(onClick = onDismiss),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(Icons.Rounded.Close, contentDescription = "关闭", tint = palette.labelPrimary, modifier = Modifier.size(18.dp))
+                    }
+                }
+            }
+            Box(
+                modifier = Modifier
+                    .weight(1f, fill = false)
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(palette.cardBg)
+                    .verticalScroll(rememberScrollState())
+                    .padding(16.dp),
+            ) {
+                SelectionContainer {
+                    Text(
+                        text = text,
+                        fontSize = 16.sp,
+                        lineHeight = 25.sp,
+                        color = palette.labelPrimary,
+                        fontFamily = NuwaSystemThemeFonts.regular,
+                    )
+                }
+            }
+        }
+        }
+    }
+}
