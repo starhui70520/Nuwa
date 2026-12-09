@@ -2089,6 +2089,30 @@ final class ChatStore: ObservableObject {
         return true
     }
 
+    /// Lazily materializes an empty active session when the user configures per-session options
+    /// (such as Auto-Compact) inside Session Settings before sending the first message.
+    @discardableResult
+    func ensureActiveSessionForSettings() -> UUID {
+        if let existing = activeSessionId {
+            return existing
+        }
+        let created = ChatSession(
+            id: UUID(),
+            title: "",
+            messages: [],
+            createdAt: Date(),
+            updatedAt: Date(),
+            isPinned: false,
+            hasLoadedMessages: true
+        )
+        sessions.insert(created, at: 0)
+        bumpSessionRevision(created.id)
+        activeSessionId = created.id
+        listStore.sync(from: sessions)
+        scheduleSave(immediate: true)
+        return created.id
+    }
+
     func setSessionAutoCompact(_ sessionId: UUID, enabled: Bool, settings: SettingsStore? = nil) {
         if enabled, let settings, !settings.autoCompactEnabled {
             settings.autoCompactEnabled = true
@@ -2196,6 +2220,98 @@ final class ChatStore: ObservableObject {
         let fileName = DeepSeekZipExporter.singleSessionFileName(title: session.title)
         return try await Task.detached(priority: .userInitiated) {
             try DeepSeekZipExporter.writeTemporaryZipFile(fileName: fileName, sessions: [session])
+        }.value
+    }
+
+    func exportSelectedSessionsZipURL(_ ids: Set<UUID>) async throws -> URL {
+        guard historyLoaded else { throw HistoryUnavailable() }
+        if ids.count == 1, let single = ids.first {
+            return try await exportSingleSessionZipURL(single)
+        }
+        let selected = sessions.filter { ids.contains($0.id) }
+        guard !selected.isEmpty else { throw HistoryUnavailable() }
+        let url = Self.storageURL
+        let fileName = DeepSeekZipExporter.defaultFileName()
+        return try await Task.detached(priority: .userInitiated) {
+            try ChatHistoryPersistence.withSessionLoader(legacyURL: url, consistentSnapshot: true) { read in
+                try DeepSeekZipExporter.writeTemporaryZipFile(fileName: fileName, sessions: selected) { record in
+                    guard !record.hasLoadedMessages else { return record }
+                    var session = try read(record.id)
+                    session.applyMetadata(from: record)
+                    return session
+                }
+            }
+        }.value
+    }
+
+    func exportSelectedRoundsURL(
+        sessionId: UUID,
+        roundIndices: Set<Int>,
+        asMarkdown: Bool
+    ) async throws -> URL {
+        let session = try await sessionForSharing(sessionId)
+        let allRounds = ContextCompaction.contextRounds(in: session.visibleMessages())
+        let chosen = allRounds.enumerated().compactMap { idx, r in
+            roundIndices.contains(idx) ? r : nil
+        }
+        guard !chosen.isEmpty else { throw HistoryUnavailable() }
+        let cleanTitle = session.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let safeStem = (cleanTitle.isEmpty ? "精选对话" : cleanTitle)
+            .replacingOccurrences(of: #"[\\/:*?"<>|\r\n\t]+"#, with: "_", options: .regularExpression)
+            .prefix(32)
+
+        return try await Task.detached(priority: .userInitiated) {
+            if asMarkdown {
+                var md = "# \(cleanTitle.isEmpty ? "Nuwa 对话记录" : cleanTitle)\n\n"
+                for (i, r) in chosen.enumerated() {
+                    md += "## 第 \(i + 1) 轮\n\n"
+                    md += "**用户：**\n\n\(r.question.content.trimmingCharacters(in: .whitespacesAndNewlines))\n\n"
+                    let think = r.reply.fullThinkingContent.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !think.isEmpty {
+                        md += "<details><summary>深度思考</summary>\n\n\(think)\n\n</details>\n\n"
+                    }
+                    md += "**助手：**\n\n\(r.reply.fullTextContent.trimmingCharacters(in: .whitespacesAndNewlines))\n\n---\n\n"
+                }
+                let outURL = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("nuwa-\(safeStem)-\(chosen.count)rounds.md")
+                try? FileManager.default.removeItem(at: outURL)
+                try Data(md.utf8).write(to: outURL, options: [.atomic])
+                return outURL
+            } else {
+                var msgs: [ChatMessage] = []
+                var prevId: UUID? = nil
+                for r in chosen {
+                    let qId = UUID()
+                    let aId = UUID()
+                    var q = r.question
+                    q.id = qId
+                    q.parentId = prevId
+                    q.selectedChildId = aId
+                    var a = r.reply
+                    a.id = aId
+                    a.parentId = qId
+                    a.selectedChildId = nil
+                    msgs.append(q)
+                    msgs.append(a)
+                    prevId = aId
+                }
+                if msgs.count >= 2 {
+                    for idx in 0..<(msgs.count - 1) where msgs[idx].selectedChildId == nil {
+                        msgs[idx].selectedChildId = msgs[idx + 1].id
+                    }
+                }
+                let partial = ChatSession(
+                    id: UUID(),
+                    title: cleanTitle.isEmpty ? "精选对话" : cleanTitle,
+                    rootMessageId: msgs.first?.id,
+                    messages: msgs,
+                    createdAt: session.createdAt,
+                    updatedAt: Date(),
+                    hasLoadedMessages: true
+                )
+                let fileName = DeepSeekZipExporter.singleSessionFileName(title: partial.title)
+                return try DeepSeekZipExporter.writeTemporaryZipFile(fileName: fileName, sessions: [partial])
+            }
         }.value
     }
 

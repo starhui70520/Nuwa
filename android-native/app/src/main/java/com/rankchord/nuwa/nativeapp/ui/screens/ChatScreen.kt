@@ -17,6 +17,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -62,7 +63,6 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
-import androidx.compose.material.icons.rounded.AddComment
 import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Description
@@ -95,10 +95,15 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
@@ -128,13 +133,17 @@ import com.rankchord.nuwa.nativeapp.model.CompactionSpan
 import com.rankchord.nuwa.nativeapp.model.FileAttachment
 import com.rankchord.nuwa.nativeapp.model.MessageVersionInfo
 import com.rankchord.nuwa.nativeapp.model.NuwaDefaults
+import com.rankchord.nuwa.nativeapp.model.NuwaVisualTier
 import com.rankchord.nuwa.nativeapp.model.ReplyPresentation
 import com.rankchord.nuwa.nativeapp.model.WebSearchResultItem
 import com.rankchord.nuwa.nativeapp.service.AttachmentStore
 import com.rankchord.nuwa.nativeapp.service.CompactionProgress
 import com.rankchord.nuwa.nativeapp.ui.components.AdaptiveNuwaText
+import com.rankchord.nuwa.nativeapp.ui.theme.nuwaTactileClickable
+import com.rankchord.nuwa.nativeapp.ui.theme.nuwaTactilePress
 import com.rankchord.nuwa.nativeapp.ui.components.BranchSwitcherPill
 import com.rankchord.nuwa.nativeapp.ui.components.ChatComposer
+import com.rankchord.nuwa.nativeapp.ui.components.HoldToTalkAuroraOverlay
 import com.rankchord.nuwa.nativeapp.ui.components.CitationChipsStrip
 import com.rankchord.nuwa.nativeapp.ui.components.CompactionDividerCard
 import com.rankchord.nuwa.nativeapp.ui.components.ContextStatusRing
@@ -318,6 +327,7 @@ fun ChatScreen(
     onPickGallery: () -> Unit,
     onPickFiles: () -> Unit,
     onStartVoiceWithPermission: () -> Unit,
+    onStartHoldVoiceWithPermission: () -> Boolean = { false },
 ) {
     val state by viewModel.uiState.collectAsState()
     val speechState by viewModel.speechState.collectAsState()
@@ -330,7 +340,13 @@ fun ChatScreen(
     val locale = state.settings.locale
 
     var isAttachmentPanelOpen by remember { mutableStateOf(false) }
+    var isInlineCameraOpen by remember { mutableStateOf(false) }
     var editingMessageId by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(state.activeSessionId) {
+        isAttachmentPanelOpen = false
+        isInlineCameraOpen = false
+    }
     var searchSourcesToShow by remember { mutableStateOf<List<WebSearchResultItem>?>(null) }
     var previewBitmap by remember { mutableStateOf<Bitmap?>(null) }
     var renameTarget by remember { mutableStateOf<ChatSession?>(null) }
@@ -338,15 +354,37 @@ fun ChatScreen(
 
     // Interactive Nuwa drawer reveal progress (0f = closed, 1f = open).
     // IMPORTANT: Never read `drawerProgress.value` directly in ChatScreen's composition body!
+    val visualTier = com.rankchord.nuwa.nativeapp.ui.theme.LocalNuwaVisualTier.current
+    val haptics = androidx.compose.ui.platform.LocalHapticFeedback.current
     val drawerProgress = remember { Animatable(0f) }
     val drawerVisible by remember { derivedStateOf { drawerProgress.value > 0.002f } }
+    var keepDrawerMounted by remember { mutableStateOf(false) }
+    var wideSidebarOpen by remember { mutableStateOf(true) }
     var drawerAnimJob by remember { mutableStateOf<Job?>(null) }
 
+    LaunchedEffect(drawerVisible) {
+        if (drawerVisible) {
+            keepDrawerMounted = true
+        } else {
+            kotlinx.coroutines.delay(380L)
+            if (drawerProgress.value <= 0.002f) {
+                keepDrawerMounted = false
+            }
+        }
+    }
+
     fun animateDrawer(target: Float, initialVelocity: Float = 0f) {
-        if (target > 0.5f) {
+        val wasOpen = drawerProgress.value > 0.5f
+        val willOpen = target > 0.5f
+        if (willOpen) {
+            keepDrawerMounted = true
             focusManager.clearFocus(force = true)
             keyboard?.hide()
             isAttachmentPanelOpen = false
+            isInlineCameraOpen = false
+        }
+        if (wasOpen != willOpen && state.settings.hapticFeedbackEnabled) {
+            haptics.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.TextHandleMove)
         }
         drawerAnimJob?.cancel()
         drawerAnimJob = scope.launch {
@@ -436,8 +474,12 @@ fun ChatScreen(
 
         if (isWide) {
             Row(modifier = Modifier.fillMaxSize()) {
-                renderDrawer()
-                Box(modifier = Modifier.width(0.75.dp).fillMaxHeight().background(palette.controlBorder))
+                AnimatedVisibility(visible = wideSidebarOpen) {
+                    Row(modifier = Modifier.fillMaxHeight()) {
+                        renderDrawer()
+                        Box(modifier = Modifier.width(0.75.dp).fillMaxHeight().background(palette.controlBorder))
+                    }
+                }
                 ChatMainSurface(
                     viewModel = viewModel,
                     state = state,
@@ -447,11 +489,13 @@ fun ChatScreen(
                     drawerProgress = drawerProgress,
                     drawerWidthPx = drawerWidthPx,
                     isAttachmentPanelOpen = isAttachmentPanelOpen,
+                    isInlineCameraOpen = isInlineCameraOpen,
                     editingMessageId = editingMessageId,
                     onSetAttachmentPanelOpen = { isAttachmentPanelOpen = it },
+                    onSetInlineCameraOpen = { isInlineCameraOpen = it },
                     onSetEditingMessageId = { editingMessageId = it },
-                    onOpenDrawer = { openDrawer() },
-                    onCloseDrawer = { closeDrawer() },
+                    onOpenDrawer = { wideSidebarOpen = !wideSidebarOpen },
+                    onCloseDrawer = { wideSidebarOpen = false },
                     onOpenSettings = onOpenSettings,
                     onOpenContextSheet = onOpenContextSheet,
                     onOpenSources = { searchSourcesToShow = it },
@@ -462,10 +506,14 @@ fun ChatScreen(
                     onPickGallery = onPickGallery,
                     onPickFiles = onPickFiles,
                     onStartVoiceWithPermission = onStartVoiceWithPermission,
+                    onStartHoldVoiceWithPermission = onStartHoldVoiceWithPermission,
                     modifier = Modifier.weight(1f),
                 )
             }
         } else {
+            val swipeEnabled = editingMessageId == null && previewBitmap == null && textToSelect == null
+            val isSmooth = visualTier == NuwaVisualTier.SMOOTH
+            val effectiveParallaxPx = if (isSmooth) with(density) { 16.dp.toPx() } else parallaxPx
             // Stationary gesture container: handles full-screen right-swipe to open drawer AND
             // full-screen left-swipe (over sidebar or chat card) to close with real VelocityTracker inertia.
             // Uses child-first Main pass + strict vertical bailout so LazyColumn scrolling & code/table
@@ -473,7 +521,8 @@ fun ChatScreen(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .pointerInput(drawerWidthPx) {
+                    .pointerInput(drawerWidthPx, swipeEnabled) {
+                        if (!swipeEnabled) return@pointerInput
                         val touchSlop = viewConfiguration.touchSlop
                         val flingThresholdPxPerSec = 320f * this.density
                         val velocityTracker = VelocityTracker()
@@ -526,6 +575,7 @@ fun ChatScreen(
                                         drawerAnimJob?.cancel()
                                         keyboard?.hide()
                                         isAttachmentPanelOpen = false
+                                        isInlineCameraOpen = false
                                         currentProgress = (currentProgress + totalDx / drawerWidthPx).coerceIn(0f, 1f)
                                         val snapVal = currentProgress
                                         scope.launch(start = CoroutineStart.UNDISPATCHED) { drawerProgress.snapTo(snapVal) }
@@ -545,39 +595,46 @@ fun ChatScreen(
                         }
                     },
             ) {
-                // Only compose drawer when actually visible (0 background layout cost during chat scrolling!)
-                if (drawerVisible) {
+                // Keep drawer mounted for 380ms after closing so quick re-swipes never rebuild the drawer mid-gesture
+                if (drawerVisible || keepDrawerMounted) {
                     Box(
                         modifier = Modifier
                             .fillMaxHeight()
                             .graphicsLayer {
                                 val p = drawerProgress.value
-                                translationX = (p - 1f) * parallaxPx
-                                alpha = 0.35f + 0.65f * p
+                                translationX = (p - 1f) * effectiveParallaxPx
+                                alpha = if (isSmooth) 1f else (0.35f + 0.65f * p)
                             },
                     ) {
                         renderDrawer()
                     }
                 }
 
-                // Shifted, scaled, 28dp-rounded chat surface — ALL transforms strictly in draw phase!
+                // Shifted chat surface — Smooth tier skips full-screen scale, dynamic clip & shadow rasterization!
                 val surfaceModifier = Modifier
                     .fillMaxSize()
                     .graphicsLayer {
                         val p = drawerProgress.value
                         translationX = drawerWidthPx * p
-                        val scale = 1f - 0.055f * p
-                        scaleX = scale
-                        scaleY = scale
-                        transformOrigin = TransformOrigin(0f, 0.5f)
-                        if (p > 0.005f) {
-                            val cornerPx = (28f * p).dp.toPx()
-                            shape = RoundedCornerShape(cornerPx)
-                            clip = true
-                            shadowElevation = maxShadowPx * p
-                        } else {
+                        if (isSmooth) {
+                            scaleX = 1f
+                            scaleY = 1f
                             clip = false
                             shadowElevation = 0f
+                        } else {
+                            val scale = 1f - 0.055f * p
+                            scaleX = scale
+                            scaleY = scale
+                            transformOrigin = TransformOrigin(0f, 0.5f)
+                            if (p > 0.005f) {
+                                val cornerPx = (28f * p).dp.toPx()
+                                shape = RoundedCornerShape(cornerPx)
+                                clip = true
+                                shadowElevation = maxShadowPx * p
+                            } else {
+                                clip = false
+                                shadowElevation = 0f
+                            }
                         }
                     }
 
@@ -590,8 +647,10 @@ fun ChatScreen(
                     drawerProgress = drawerProgress,
                     drawerWidthPx = drawerWidthPx,
                     isAttachmentPanelOpen = isAttachmentPanelOpen,
+                    isInlineCameraOpen = isInlineCameraOpen,
                     editingMessageId = editingMessageId,
                     onSetAttachmentPanelOpen = { isAttachmentPanelOpen = it },
+                    onSetInlineCameraOpen = { isInlineCameraOpen = it },
                     onSetEditingMessageId = { editingMessageId = it },
                     onOpenDrawer = { openDrawer() },
                     onCloseDrawer = { closeDrawer() },
@@ -605,6 +664,7 @@ fun ChatScreen(
                     onPickGallery = onPickGallery,
                     onPickFiles = onPickFiles,
                     onStartVoiceWithPermission = onStartVoiceWithPermission,
+                    onStartHoldVoiceWithPermission = onStartHoldVoiceWithPermission,
                     modifier = surfaceModifier,
                 )
             }
@@ -693,8 +753,10 @@ private fun ChatMainSurface(
     drawerProgress: Animatable<Float, *>,
     drawerWidthPx: Float,
     isAttachmentPanelOpen: Boolean,
+    isInlineCameraOpen: Boolean,
     editingMessageId: String?,
     onSetAttachmentPanelOpen: (Boolean) -> Unit,
+    onSetInlineCameraOpen: (Boolean) -> Unit,
     onSetEditingMessageId: (String?) -> Unit,
     onOpenDrawer: () -> Unit,
     onCloseDrawer: () -> Unit,
@@ -708,6 +770,7 @@ private fun ChatMainSurface(
     onPickGallery: () -> Unit,
     onPickFiles: () -> Unit,
     onStartVoiceWithPermission: () -> Unit,
+    onStartHoldVoiceWithPermission: () -> Boolean,
     modifier: Modifier = Modifier,
 ) {
     val palette = LocalNuwaPalette.current
@@ -717,6 +780,7 @@ private fun ChatMainSurface(
     val density = LocalDensity.current
     val locale = state.settings.locale
     val isAttachmentPanelOpenState = rememberUpdatedState(isAttachmentPanelOpen)
+    val isInlineCameraOpenState = rememberUpdatedState(isInlineCameraOpen)
     val listState = rememberLazyListState()
     val timeline = state.activeTimeline
     val hasMessages = !timeline?.messages.isNullOrEmpty()
@@ -772,6 +836,9 @@ private fun ChatMainSurface(
                                     keyboard?.hide()
                                     if (isAttachmentPanelOpenState.value) {
                                         onSetAttachmentPanelOpen(false)
+                                    }
+                                    if (isInlineCameraOpenState.value) {
+                                        onSetInlineCameraOpen(false)
                                     }
                                 }
                                 return@awaitEachGesture
@@ -911,6 +978,7 @@ private fun ChatMainSurface(
                 isWide = isWide,
                 hasMessages = hasMessages,
                 sessionTitle = state.activeSession?.title?.ifBlank { L10n.t("untitledChat", locale) } ?: "",
+                autoCompactEnabled = state.activeSession?.autoCompact ?: state.settings.autoCompactEnabled,
                 locale = locale,
                 timeline = timeline,
                 compactProgress = compactProgress,
@@ -941,7 +1009,7 @@ private fun ChatMainSurface(
                 modifier = Modifier
                     .size(36.dp)
                     .nuwaGlassSurface(palette, CircleShape)
-                    .clickable {
+                    .nuwaTactileClickable(pressedScale = 0.88f) {
                         val lastIdx = (listState.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)
                         scope.launch { listState.animateScrollToItem(lastIdx) }
                     },
@@ -958,7 +1026,9 @@ private fun ChatMainSurface(
             thinkingEnabled = state.settings.thinkingEnabled,
             searchEnabled = state.settings.searchEnabled,
             isAttachmentPanelOpen = isAttachmentPanelOpen,
+            isInlineCameraOpen = isInlineCameraOpen,
             locale = locale,
+            hasActiveCredential = state.settings.hasActiveCredential,
             canSend = state.canSend,
             isGenerating = state.isGenerating,
             speechState = speechState,
@@ -969,8 +1039,29 @@ private fun ChatMainSurface(
             onStop = viewModel::stopGenerating,
             onToggleThinking = viewModel::toggleThinking,
             onToggleSearch = viewModel::toggleSearch,
-            onToggleAttachmentPanel = onSetAttachmentPanelOpen,
+            onToggleAttachmentPanel = { open ->
+                if (open && !state.settings.hasActiveCredential) {
+                    onOpenSettings(SettingsPage.ACCOUNT)
+                } else {
+                    if (open) onSetInlineCameraOpen(false)
+                    onSetAttachmentPanelOpen(open)
+                }
+            },
+            onToggleInlineCamera = { open ->
+                if (open && !state.settings.hasActiveCredential) {
+                    onOpenSettings(SettingsPage.ACCOUNT)
+                } else {
+                    if (open) onSetAttachmentPanelOpen(false)
+                    onSetInlineCameraOpen(open)
+                }
+            },
+            onPickInlineCameraBytes = { bytes, name ->
+                viewModel.addCameraPhotoBytes(bytes, name)
+            },
             onStartVoice = onStartVoiceWithPermission,
+            onStartHoldVoice = onStartHoldVoiceWithPermission,
+            onHoldCancelChange = { viewModel.speechService.setHoldCanceling(it) },
+            onReleaseHoldVoice = { viewModel.speechService.releaseHoldRecording() },
             onFinishVoice = { viewModel.speechService.finishRecording() },
             onCancelVoice = { viewModel.speechService.cancelRecording() },
             onPickCamera = {
@@ -985,12 +1076,19 @@ private fun ChatMainSurface(
                 onSetAttachmentPanelOpen(false)
                 onPickFiles()
             },
-            onPickRecentPhoto = viewModel::addRecentPhoto,
+            onPickRecentPhoto = viewModel::toggleRecentPhoto,
             onRetryAttachment = viewModel::retryDraftAttachment,
             onRemoveAttachment = viewModel::removeDraftAttachment,
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .onSizeChanged { if (it.height > 0) composerTotalHeightPx = it.height },
+        )
+
+        // Full-width bottom glowing blue aurora overlay for Hold-to-Talk ("松手发送，上滑取消" -> "识别中")
+        HoldToTalkAuroraOverlay(
+            speechState = speechState,
+            locale = locale,
+            modifier = Modifier.align(Alignment.BottomCenter),
         )
 
         // Floating Glass Toast Pill
@@ -1019,20 +1117,28 @@ private fun ChatMainSurface(
             }
         }
 
-        // Dimmed tap-to-close overlay ONLY when drawer is open on compact screens
-        // (Swipe-left-to-close with velocity inertia is handled seamlessly by the stationary parent container.)
+        // Dimmed tap-to-close overlay + crisp hairline border when drawer is open on compact screens
         if (!isWide && drawerVisible) {
+            val maxScrimAlpha = if (palette.isDark) 0.34f else 0.14f
             Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .graphicsLayer { alpha = drawerProgress.value }
-                    .background(Color.Black.copy(alpha = 0.08f))
+                    .background(Color.Black.copy(alpha = maxScrimAlpha))
                     .clickable(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null,
                         onClick = onCloseDrawer,
                     ),
-            )
+            ) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.CenterStart)
+                        .width(0.75.dp)
+                        .fillMaxHeight()
+                        .background(palette.controlBorder),
+                )
+            }
         }
     }
 }
@@ -1286,11 +1392,13 @@ private fun ChatTimelinePane(
 
 // MARK: - Authentic Nuwa Symmetric Floating Header Bar (Left Circle | Center Glass Capsule | Right Circle)
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun NuwaFloatingHeader(
     isWide: Boolean,
     hasMessages: Boolean,
     sessionTitle: String,
+    autoCompactEnabled: Boolean,
     locale: AppLocale,
     timeline: ActiveTimeline?,
     compactProgress: CompactionProgress?,
@@ -1309,13 +1417,6 @@ private fun NuwaFloatingHeader(
         if (locale == AppLocale.EN_US) "Chat Settings" else "会话设置"
     }
 
-    var pillPressed by remember { mutableStateOf(false) }
-    val pillScale by animateFloatAsState(
-        targetValue = if (pillPressed) 0.965f else 1f,
-        animationSpec = tween(durationMillis = 120),
-        label = "topCapsuleScale",
-    )
-
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -1324,66 +1425,48 @@ private fun NuwaFloatingHeader(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        // Left: 42dp Glass Circle Drawer Button (or symmetric 42dp spacer in wide layout)
-        if (!isWide) {
-            Box(
-                modifier = Modifier
-                    .size(42.dp)
-                    .nuwaGlassSurface(palette, CircleShape)
-                    .clickable(onClick = onOpenDrawer),
-                contentAlignment = Alignment.Center,
+        // Left: 42dp Glass Circle Drawer Button (works on both compact & wide/tablet screens to toggle sidebar!)
+        Box(
+            modifier = Modifier
+                .size(42.dp)
+                .nuwaGlassSurface(palette, CircleShape)
+                .nuwaTactileClickable(pressedScale = 0.90f, onClick = onOpenDrawer),
+            contentAlignment = Alignment.Center,
+        ) {
+            Column(
+                horizontalAlignment = Alignment.Start,
+                verticalArrangement = Arrangement.spacedBy(5.5.dp),
             ) {
-                Column(
-                    horizontalAlignment = Alignment.Start,
-                    verticalArrangement = Arrangement.spacedBy(5.5.dp),
-                ) {
-                    Box(modifier = Modifier.width(16.dp).height(1.8.dp).clip(CircleShape).background(palette.labelPrimary))
-                    Box(modifier = Modifier.width(10.dp).height(1.8.dp).clip(CircleShape).background(palette.labelPrimary))
-                }
+                Box(modifier = Modifier.width(16.dp).height(1.8.dp).clip(CircleShape).background(palette.labelPrimary))
+                Box(modifier = Modifier.width(10.dp).height(1.8.dp).clip(CircleShape).background(palette.labelPrimary))
             }
-        } else {
-            Spacer(modifier = Modifier.size(42.dp))
         }
 
-        // Center: Pure Floating Glass Capsule (Single-tap: Session Settings / Context Memory; Double-tap: Scroll to Top)
+        // Center: Pure Floating Glass Capsule (Instant 0ms single-tap: Session Settings; Long-press: Scroll to Top)
         Box(
             modifier = Modifier.weight(1f),
             contentAlignment = Alignment.Center,
         ) {
             Row(
                 modifier = Modifier
-                    .graphicsLayer {
-                        scaleX = pillScale
-                        scaleY = pillScale
-                    }
                     .height(42.dp)
                     .widthIn(min = 112.dp)
+                    .nuwaTactilePress(pressedScale = 0.95f)
                     .nuwaGlassSurface(palette, CircleShape)
-                    .pointerInput(hasMessages) {
-                        detectTapGestures(
-                            onPress = {
-                                pillPressed = true
-                                try {
-                                    tryAwaitRelease()
-                                } finally {
-                                    pillPressed = false
-                                }
-                            },
-                            onTap = { onOpenContextSheet() },
-                            onDoubleTap = if (hasMessages) {
-                                { onDoubleTapTitle() }
-                            } else {
-                                null
-                            },
-                        )
-                    }
+                    .combinedClickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = onOpenContextSheet,
+                        onLongClick = if (hasMessages) onDoubleTapTitle else null,
+                    )
                     .padding(horizontal = 16.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(7.dp, Alignment.CenterHorizontally),
             ) {
-                if (hasMessages && stats != null) {
+                if ((hasMessages && stats != null) || autoCompactEnabled) {
                     HeaderContextStatusDot(
-                        pressure = stats.pressure,
+                        pressure = stats?.pressure ?: 0.0,
+                        autoCompactEnabled = autoCompactEnabled,
                         compacting = compacting,
                     )
                 }
@@ -1408,21 +1491,64 @@ private fun NuwaFloatingHeader(
             }
         }
 
-        // Right: Symmetric 42dp Glass Circle New Chat Button
+        // Right: Symmetric 42dp Glass Circle New Chat Button (crisp outlined speech bubble + inner plus)
         Box(
             modifier = Modifier
                 .size(42.dp)
                 .nuwaGlassSurface(palette, CircleShape)
-                .clickable(onClick = onNewChat),
+                .nuwaTactileClickable(pressedScale = 0.90f, onClick = onNewChat),
             contentAlignment = Alignment.Center,
         ) {
-            Icon(
-                imageVector = Icons.Rounded.AddComment,
-                contentDescription = L10n.t("newChat", locale),
+            NuwaNewChatBubbleIcon(
                 tint = palette.labelPrimary,
                 modifier = Modifier.size(19.dp),
             )
         }
+    }
+}
+
+@Composable
+private fun NuwaNewChatBubbleIcon(
+    tint: Color,
+    modifier: Modifier = Modifier,
+) {
+    Canvas(modifier = modifier) {
+        val stroke = 1.65.dp.toPx()
+        val w = size.width
+        val h = size.height
+        val cx = w * 0.50f
+        val cy = h * 0.48f
+        val r = minOf(w, h) * 0.44f
+
+        // Outlined circular speech bubble with crisp bottom-left tail matching DeepSeek / iOS plus.bubble
+        val path = Path().apply {
+            val rect = androidx.compose.ui.geometry.Rect(cx - r, cy - r, cx + r, cy + r)
+            // Arc from bottom-left tail gap (148 deg) clockwise around to tail base (116 deg)
+            arcTo(rect, startAngleDegrees = 148f, sweepAngleDegrees = 326f, forceMoveTo = true)
+            lineTo(cx - r * 0.84f, cy + r * 0.95f)
+            close()
+        }
+        drawPath(
+            path = path,
+            color = tint,
+            style = Stroke(width = stroke, cap = StrokeCap.Round, join = StrokeJoin.Round),
+        )
+
+        val arm = r * 0.40f
+        drawLine(
+            color = tint,
+            start = Offset(cx - arm, cy),
+            end = Offset(cx + arm, cy),
+            strokeWidth = stroke,
+            cap = StrokeCap.Round,
+        )
+        drawLine(
+            color = tint,
+            start = Offset(cx, cy - arm),
+            end = Offset(cx, cy + arm),
+            strokeWidth = stroke,
+            cap = StrokeCap.Round,
+        )
     }
 }
 
@@ -1433,12 +1559,15 @@ private fun NuwaFloatingHeader(
 @Composable
 private fun HeaderContextStatusDot(
     pressure: Double,
+    autoCompactEnabled: Boolean,
     compacting: Boolean,
 ) {
+    val palette = LocalNuwaPalette.current
     val dotColor = when {
         pressure >= 0.90 -> Color(0xFFEF4444)
         pressure >= 0.75 -> Color(0xFFF97316)
         pressure >= 0.50 -> Color(0xFFF59E0B)
+        autoCompactEnabled -> palette.brand
         else -> Color(0xFF10B981)
     }
     if (compacting) {
@@ -1474,7 +1603,7 @@ private fun HeaderContextStatusDot(
     }
 }
 
-// MARK: - Authentic Nuwa Welcome Screen (52dp Rounded Logo + Greeting)
+// MARK: - Authentic Nuwa Welcome Screen (46dp Rounded Logo + Greeting)
 
 @Composable
 private fun AuthenticWelcomeView(
@@ -1489,19 +1618,19 @@ private fun AuthenticWelcomeView(
             .padding(top = topClearance, bottom = bottomClearance)
             .padding(horizontal = 24.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterVertically),
+        verticalArrangement = Arrangement.spacedBy(14.dp, Alignment.CenterVertically),
     ) {
         Image(
             painter = painterResource(R.drawable.nuwa_logo),
             contentDescription = "Nuwa",
             modifier = Modifier
-                .size(52.dp)
-                .shadow(10.dp, RoundedCornerShape(14.dp), ambientColor = Color.Black.copy(alpha = 0.08f))
-                .clip(RoundedCornerShape(14.dp)),
+                .size(46.dp)
+                .shadow(8.dp, RoundedCornerShape(12.dp), ambientColor = Color.Black.copy(alpha = 0.08f))
+                .clip(RoundedCornerShape(12.dp)),
         )
         AdaptiveNuwaText(
             text = L10n.t("welcome", locale),
-            baseTextSizeSp = 20f,
+            baseTextSizeSp = 19f,
             color = palette.labelPrimary,
             bold = true,
         )

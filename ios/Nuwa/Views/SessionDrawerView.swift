@@ -21,6 +21,7 @@ struct SessionDrawerView: View {
     let onSetSessionsPinned: (Set<UUID>, Bool) -> Void
     let onRenameSession: (UUID, String) -> Void
     let onExportSession: (UUID) -> Void
+    var onExportSessions: ((Set<UUID>) -> Void)? = nil
     let onShareSession: (UUID) -> Void
     let onDeleteSession: (UUID) -> Void
     let onDeleteSessions: (Set<UUID>) -> Void
@@ -43,6 +44,13 @@ struct SessionDrawerView: View {
     @State private var renameDraft = ""
 
     private static let selectImpact = UIImpactFeedbackGenerator(style: .light)
+    private static let monthBucketFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.calendar = Calendar(identifier: .gregorian)
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.dateFormat = "yyyy-MM"
+        return df
+    }()
     private let topUpURL = URL(string: "https://platform.deepseek.com/top_up")!
 
     private var loc: AppLocale { settings.locale }
@@ -92,7 +100,8 @@ struct SessionDrawerView: View {
         var yesterday: [SessionSummaryItem] = []
         var last7Days: [SessionSummaryItem] = []
         var last30Days: [SessionSummaryItem] = []
-        var earlier: [SessionSummaryItem] = []
+        var monthlyOrder: [String] = []
+        var monthlyBuckets: [String: [SessionSummaryItem]] = [:]
 
         let matches = searchResult?.query == query ? searchResult?.ids : nil
         for s in listStore.summaries where query.isEmpty || matches?.contains(s.id) == true {
@@ -108,7 +117,13 @@ struct SessionDrawerView: View {
             } else if updatedTs >= monthStartTs {
                 last30Days.append(s)
             } else {
-                earlier.append(s)
+                let ym = Self.monthBucketFormatter.string(from: s.updatedAt)
+                if monthlyBuckets[ym] == nil {
+                    monthlyOrder.append(ym)
+                    monthlyBuckets[ym] = [s]
+                } else {
+                    monthlyBuckets[ym]?.append(s)
+                }
             }
         }
 
@@ -119,7 +134,11 @@ struct SessionDrawerView: View {
         if !yesterday.isEmpty { groups.append(SessionGroup(id: "yesterday", title: isEn ? "Yesterday" : "昨天", sessions: yesterday)) }
         if !last7Days.isEmpty { groups.append(SessionGroup(id: "7days", title: isEn ? "Last 7 Days" : "7 天内", sessions: last7Days)) }
         if !last30Days.isEmpty { groups.append(SessionGroup(id: "30days", title: isEn ? "Last 30 Days" : "30 天内", sessions: last30Days)) }
-        if !earlier.isEmpty { groups.append(SessionGroup(id: "earlier", title: isEn ? "Earlier" : "更早", sessions: earlier)) }
+        for ym in monthlyOrder {
+            if let list = monthlyBuckets[ym], !list.isEmpty {
+                groups.append(SessionGroup(id: "month-\(ym)", title: ym, sessions: list))
+            }
+        }
         return groups
     }
 
@@ -235,231 +254,288 @@ struct SessionDrawerView: View {
                 .padding(.bottom, 12)
             }
 
-            // Session list / Empty state
-            if listStore.summaries.isEmpty {
-                VStack(spacing: 10) {
-                    Spacer()
-                    Text(L10n.t("emptyTitle", locale: loc))
-                        .font(NuwaFont.bodyMedium(fontScale))
-                        .foregroundStyle(Color.nuwaLabelPrimary)
-                    Text(L10n.t("emptySubtitle", locale: loc))
-                        .font(NuwaFont.sublabel(fontScale))
-                        .foregroundStyle(Color.nuwaLabelTertiary)
-                        .multilineTextAlignment(.center)
-                    Button {
-                        dismissSearchFocus()
-                        onCreateNewSession()
-                        onClose()
-                    } label: {
-                        Text(L10n.t("newChat", locale: loc))
-                            .font(NuwaFont.pill(fontScale))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 20)
-                            .frame(minHeight: max(40, 26 + 14 * fontScale))
-                            .background(Color.nuwaBrand, in: Capsule())
-                            .contentShape(Capsule())
-                    }
-                    .buttonStyle(NuwaTactileButtonStyle())
-                    .padding(.top, 6)
-                    Spacer()
-                }
-                .padding(.horizontal, 20)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    dismissSearchFocus()
-                }
-            } else if groups.isEmpty {
-                VStack {
-                    Spacer()
-                    if !query.isEmpty && searchResult?.query != query {
-                        ProgressView().controlSize(.small)
-                    } else {
-                        Text(L10n.t("emptySearch", locale: loc))
+            // Session list / Empty state + Overlaid Gradient-Transition Bottom Profile Bar
+            ZStack(alignment: .bottom) {
+                if listStore.summaries.isEmpty {
+                    VStack(spacing: 10) {
+                        Spacer()
+                        Text(L10n.t("emptyTitle", locale: loc))
+                            .font(NuwaFont.bodyMedium(fontScale))
+                            .foregroundStyle(Color.nuwaLabelPrimary)
+                        Text(L10n.t("emptySubtitle", locale: loc))
                             .font(NuwaFont.sublabel(fontScale))
                             .foregroundStyle(Color.nuwaLabelTertiary)
-                    }
-                    Spacer()
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    dismissSearchFocus()
-                }
-            } else {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 2) {
-                        ForEach(Array(groups.enumerated()), id: \.element.id) { groupIdx, group in
-                            HStack(alignment: .center) {
-                                Text(group.title)
-                                    .font(NuwaFont.sectionHeader(fontScale))
-                                    .foregroundStyle(Color.nuwaLabelTertiary)
-                                Spacer()
-                                if groupIdx == 0 && !selectMode {
-                                    Button {
-                                        dismissSearchFocus()
-                                        triggerLightHaptic()
-                                        enterSelectMode(initialId: nil)
-                                    } label: {
-                                        MultiSelectGlyph()
-                                            .foregroundStyle(Color.nuwaLabelTertiary)
-                                            .frame(width: 32, height: 28)
-                                            .contentShape(Rectangle())
-                                    }
-                                    .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.92))
-                                    .accessibilityLabel(L10n.t("multiSelect", locale: loc))
-                                }
-                            }
-                            .padding(.horizontal, 12)
-                            .padding(.top, groupIdx == 0 ? 4 : 20)
-                            .padding(.bottom, 6)
-                            .contentShape(Rectangle())
-                            .onTapGesture {
-                                if isSearchFocused {
-                                    dismissSearchFocus()
-                                }
-                            }
-
-                            ForEach(group.sessions) { session in
-                                sessionRow(session)
-                            }
-                        }
-
-                        Color.clear
-                            .frame(height: isSearchFocused ? 420 : 12)
-                            .contentShape(Rectangle())
-                            .onTapGesture {
-                                if isSearchFocused {
-                                    dismissSearchFocus()
-                                }
-                            }
-                    }
-                    .padding(.horizontal, 12)
-                }
-                .nuwaScrollDismissesKeyboardInteractively()
-                .nuwaNoScrollEdgeEffect()
-            }
-
-            // Bottom bar: Clean flat multi-select bar OR Borderless Android 0.1.31 profile row
-            if selectMode {
-                HStack(spacing: 0) {
-                    Button {
-                        onSetSessionsPinned(validSelectedIds, !allSelectedPinned)
-                        exitSelectMode()
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: allSelectedPinned ? "pin.slash" : "pin")
-                                .font(NuwaFont.sized(15, weight: .medium, scale: fontScale))
-                            Text(L10n.t(allSelectedPinned ? "unpin" : "pin", locale: loc))
-                                .font(NuwaFont.controlMedium(fontScale))
-                        }
-                        .foregroundStyle(validSelectedIds.isEmpty ? Color.nuwaLabelTertiary : Color.nuwaLabelPrimary)
-                        .frame(maxWidth: .infinity, minHeight: 44)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(NuwaTactileButtonStyle())
-                    .disabled(validSelectedIds.isEmpty)
-
-                    Rectangle()
-                        .fill(Color.nuwaControlBorder)
-                        .frame(width: 0.75, height: 18)
-
-                    Button {
-                        showBatchDeleteConfirm = true
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: "trash")
-                                .font(NuwaFont.sized(15, weight: .medium, scale: fontScale))
-                            Text(L10n.t("delete", locale: loc))
-                                .font(NuwaFont.controlMedium(fontScale))
-                        }
-                        .foregroundStyle(validSelectedIds.isEmpty ? Color.nuwaLabelTertiary : .red)
-                        .frame(maxWidth: .infinity, minHeight: 44)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(NuwaTactileButtonStyle())
-                    .disabled(validSelectedIds.isEmpty)
-                }
-                .padding(.horizontal, 14)
-                .padding(.top, 8)
-                .padding(.bottom, 12)
-            } else {
-                HStack(spacing: 8) {
-                    Button {
-                        dismissSearchFocus()
-                        onOpenSettings()
-                    } label: {
-                        HStack(spacing: 10) {
-                            RankChordAvatarImage(
-                                urlString: settings.isUsingRankAIFree ? settings.rcUser?.avatarUrl : nil,
-                                size: 34
-                            )
-
-                            Text(settings.profileDisplayName)
-                                .font(NuwaFont.sized(15.5, weight: .medium, scale: fontScale))
-                                .foregroundStyle(Color.nuwaLabelPrimary)
-                                .lineLimit(1)
-                                .truncationMode(.tail)
-                        }
-                        .frame(minHeight: 50, alignment: .leading)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.98))
-                    .layoutPriority(1)
-
-                    if let balance = settings.visibleBalanceText {
+                            .multilineTextAlignment(.center)
                         Button {
                             dismissSearchFocus()
-                            if settings.isUsingRankAIFree {
-                                if let onOpenBalance {
-                                    onOpenBalance()
-                                } else {
-                                    onOpenSettings()
-                                }
-                            } else {
-                                openURL(topUpURL)
-                            }
+                            onCreateNewSession()
+                            onClose()
                         } label: {
-                            Text(balance)
-                                .font(NuwaFont.badge(fontScale).monospacedDigit())
-                                .foregroundStyle(settings.isBalanceLow ? .red : Color.nuwaBrandText)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3)
-                                .background(
-                                    (settings.isBalanceLow ? Color.red : Color.nuwaBrand).opacity(0.14),
-                                    in: Capsule()
-                                )
-                                .lineLimit(1)
+                            Text(L10n.t("newChat", locale: loc))
+                                .font(NuwaFont.pill(fontScale))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 20)
+                                .frame(minHeight: max(40, 26 + 14 * fontScale))
+                                .background(Color.nuwaBrand, in: Capsule())
                                 .contentShape(Capsule())
                         }
-                        .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.95))
-                        .fixedSize()
-                        .layoutPriority(2)
-                        .accessibilityLabel(L10n.t("topUp", locale: loc))
+                        .buttonStyle(NuwaTactileButtonStyle())
+                        .padding(.top, 6)
+                        Spacer()
                     }
-
-                    Button {
+                    .padding(.horizontal, 20)
+                    .padding(.bottom, 68)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
                         dismissSearchFocus()
-                        onOpenSettings()
-                    } label: {
-                        HStack(spacing: 0) {
-                            Spacer(minLength: 4)
-                            Image(systemName: "ellipsis")
-                                .font(.system(size: 16, weight: .medium))
-                                .foregroundStyle(Color.nuwaLabelTertiary)
-                                .fixedSize()
-                        }
-                        .frame(maxWidth: .infinity, minHeight: 50)
-                        .contentShape(Rectangle())
                     }
-                    .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.98))
-                    .layoutPriority(-1)
-                    .accessibilityLabel(L10n.t("settings", locale: loc))
+                } else if groups.isEmpty {
+                    VStack {
+                        Spacer()
+                        if !query.isEmpty && searchResult?.query != query {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Text(L10n.t("emptySearch", locale: loc))
+                                .font(NuwaFont.sublabel(fontScale))
+                                .foregroundStyle(Color.nuwaLabelTertiary)
+                        }
+                        Spacer()
+                    }
+                    .padding(.bottom, 68)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        dismissSearchFocus()
+                    }
+                } else {
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 2) {
+                            ForEach(Array(groups.enumerated()), id: \.element.id) { groupIdx, group in
+                                HStack(alignment: .center) {
+                                    Text(group.title)
+                                        .font(NuwaFont.sectionHeader(fontScale))
+                                        .foregroundStyle(Color.nuwaLabelTertiary)
+                                    Spacer()
+                                    if groupIdx == 0 && !selectMode {
+                                        Button {
+                                            dismissSearchFocus()
+                                            triggerLightHaptic()
+                                            enterSelectMode(initialId: nil)
+                                        } label: {
+                                            MultiSelectGlyph()
+                                                .foregroundStyle(Color.nuwaLabelTertiary)
+                                                .frame(width: 32, height: 28)
+                                                .contentShape(Rectangle())
+                                        }
+                                        .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.92))
+                                        .accessibilityLabel(L10n.t("multiSelect", locale: loc))
+                                    }
+                                }
+                                .padding(.horizontal, 12)
+                                .padding(.top, groupIdx == 0 ? 4 : 20)
+                                .padding(.bottom, 6)
+                                .contentShape(Rectangle())
+                                .onTapGesture {
+                                    if isSearchFocused {
+                                        dismissSearchFocus()
+                                    }
+                                }
+
+                                ForEach(group.sessions) { session in
+                                    sessionRow(session)
+                                }
+                            }
+
+                            Color.clear
+                                .frame(height: isSearchFocused ? 420 : 82)
+                                .contentShape(Rectangle())
+                                .onTapGesture {
+                                    if isSearchFocused {
+                                        dismissSearchFocus()
+                                    }
+                                }
+                        }
+                        .padding(.horizontal, 12)
+                    }
+                    .nuwaScrollDismissesKeyboardInteractively()
+                    .nuwaNoScrollEdgeEffect()
+                    .overlay(alignment: .top) {
+                        LinearGradient(
+                            stops: [
+                                .init(color: Color.nuwaSidebarFill, location: 0.0),
+                                .init(color: Color.nuwaSidebarFill.opacity(0.45), location: 0.55),
+                                .init(color: Color.nuwaSidebarFill.opacity(0.0), location: 1.0),
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                        .frame(height: 14)
+                        .allowsHitTesting(false)
+                    }
                 }
-                .padding(.horizontal, 16)
-                .padding(.top, 6)
-                .padding(.bottom, 10)
+
+                // Bottom bar: Smooth vertical gradient transition over scrolling session list
+                Group {
+                    if selectMode {
+                        HStack(spacing: 0) {
+                            Button {
+                                onSetSessionsPinned(validSelectedIds, !allSelectedPinned)
+                                exitSelectMode()
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: allSelectedPinned ? "pin.slash" : "pin")
+                                        .font(NuwaFont.sized(15, weight: .medium, scale: fontScale))
+                                    Text(L10n.t(allSelectedPinned ? "unpin" : "pin", locale: loc))
+                                        .font(NuwaFont.controlMedium(fontScale))
+                                }
+                                .foregroundStyle(validSelectedIds.isEmpty ? Color.nuwaLabelTertiary : Color.nuwaLabelPrimary)
+                                .frame(maxWidth: .infinity, minHeight: 44)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(NuwaTactileButtonStyle())
+                            .disabled(validSelectedIds.isEmpty)
+
+                            Rectangle()
+                                .fill(Color.nuwaControlBorder)
+                                .frame(width: 0.75, height: 18)
+
+                            if let onExportSessions {
+                                Button {
+                                    let ids = validSelectedIds
+                                    exitSelectMode()
+                                    onExportSessions(ids)
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        Image(systemName: "square.and.arrow.down")
+                                            .font(NuwaFont.sized(15, weight: .medium, scale: fontScale))
+                                        Text(loc == .enUS ? "Export" : "导出")
+                                            .font(NuwaFont.controlMedium(fontScale))
+                                    }
+                                    .foregroundStyle(validSelectedIds.isEmpty ? Color.nuwaLabelTertiary : Color.nuwaLabelPrimary)
+                                    .frame(maxWidth: .infinity, minHeight: 44)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(NuwaTactileButtonStyle())
+                                .disabled(validSelectedIds.isEmpty)
+
+                                Rectangle()
+                                    .fill(Color.nuwaControlBorder)
+                                    .frame(width: 0.75, height: 18)
+                            }
+
+                            Button {
+                                showBatchDeleteConfirm = true
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "trash")
+                                        .font(NuwaFont.sized(15, weight: .medium, scale: fontScale))
+                                    Text(L10n.t("delete", locale: loc))
+                                        .font(NuwaFont.controlMedium(fontScale))
+                                }
+                                .foregroundStyle(validSelectedIds.isEmpty ? Color.nuwaLabelTertiary : .red)
+                                .frame(maxWidth: .infinity, minHeight: 44)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(NuwaTactileButtonStyle())
+                            .disabled(validSelectedIds.isEmpty)
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.bottom, 12)
+                    } else {
+                        HStack(spacing: 8) {
+                            Button {
+                                dismissSearchFocus()
+                                onOpenSettings()
+                            } label: {
+                                HStack(spacing: 10) {
+                                    RankChordAvatarImage(
+                                        urlString: settings.isUsingRankAIFree ? settings.rcUser?.avatarUrl : nil,
+                                        size: 34
+                                    )
+
+                                    Text(settings.profileDisplayName)
+                                        .font(NuwaFont.sized(15.5, weight: .medium, scale: fontScale))
+                                        .foregroundStyle(Color.nuwaLabelPrimary)
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
+                                }
+                                .frame(minHeight: 50, alignment: .leading)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.98))
+                            .layoutPriority(1)
+
+                            if let balance = settings.visibleBalanceText {
+                                Button {
+                                    dismissSearchFocus()
+                                    if settings.isUsingRankAIFree {
+                                        if let onOpenBalance {
+                                            onOpenBalance()
+                                        } else {
+                                            onOpenSettings()
+                                        }
+                                    } else {
+                                        openURL(topUpURL)
+                                    }
+                                } label: {
+                                    Text(balance)
+                                        .font(NuwaFont.badge(fontScale).monospacedDigit())
+                                        .foregroundStyle(settings.isBalanceLow ? .red : Color.nuwaBrandText)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 3)
+                                        .background(
+                                            (settings.isBalanceLow ? Color.red : Color.nuwaBrand).opacity(0.14),
+                                            in: Capsule()
+                                        )
+                                        .lineLimit(1)
+                                        .contentShape(Capsule())
+                                }
+                                .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.95))
+                                .fixedSize()
+                                .layoutPriority(2)
+                                .accessibilityLabel(L10n.t("topUp", locale: loc))
+                            }
+
+                            Button {
+                                dismissSearchFocus()
+                                onOpenSettings()
+                            } label: {
+                                HStack(spacing: 0) {
+                                    Spacer(minLength: 4)
+                                    Image(systemName: "ellipsis")
+                                        .font(.system(size: 16, weight: .medium))
+                                        .foregroundStyle(Color.nuwaLabelTertiary)
+                                        .fixedSize()
+                                }
+                                .frame(maxWidth: .infinity, minHeight: 50)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.98))
+                            .layoutPriority(-1)
+                            .accessibilityLabel(L10n.t("settings", locale: loc))
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 10)
+                    }
+                }
+                .padding(.top, 26)
+                .background {
+                    LinearGradient(
+                        stops: [
+                            .init(color: Color.nuwaSidebarFill.opacity(0.0), location: 0.0),
+                            .init(color: Color.nuwaSidebarFill.opacity(0.52), location: 0.22),
+                            .init(color: Color.nuwaSidebarFill.opacity(0.90), location: 0.44),
+                            .init(color: Color.nuwaSidebarFill, location: 0.64),
+                            .init(color: Color.nuwaSidebarFill, location: 1.0),
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    .allowsHitTesting(false)
+                }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .task(id: searchInput) {
             guard isOpen else { return }

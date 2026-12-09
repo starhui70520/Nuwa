@@ -76,6 +76,8 @@ private final class CloudAudioCaptureState: @unchecked Sendable {
 final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     @Published var isRecording = false
     @Published var isTranscribing = false
+    @Published var isHoldToTalk = false
+    @Published var isHoldCanceling = false
     @Published var isSpeaking = false
     @Published var speakingMessageId: UUID?
     @Published var errorMessage: String?
@@ -106,6 +108,11 @@ final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelega
     private var onCloudTranscript: (@MainActor (String) -> Void)?
     private var cloudSecret: String = ""
     private var cloudBaseUrl: String = ""
+    private var latestNativeHoldPartial: String = ""
+    private var holdFingerDown = false
+    private var holdReleasedEarly = false
+    private var holdCancelEarly = false
+    private var holdFinalizeWorkItem: DispatchWorkItem?
 
     override init() {
         super.init()
@@ -186,23 +193,64 @@ final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelega
             try session.setActive(true)
         } catch {}
 
-        let utterance = AVSpeechUtterance(string: spokenText)
+        let chunks = Self.chunkTextForTts(spokenText, maxLen: 1800)
+        guard !chunks.isEmpty else {
+            stopSpeaking()
+            return
+        }
         let hasChinese = spokenText.range(of: "\\p{Han}", options: .regularExpression) != nil
         let lang = hasChinese ? "zh-CN" : "en-US"
         let voices = AVSpeechSynthesisVoice.speechVoices().filter { $0.language.hasPrefix(hasChinese ? "zh" : "en") }
-        if voiceOption == .tide, let male = voices.first(where: { $0.gender == .male }) {
-            utterance.voice = male
-        } else if voiceOption == .stella, let female = voices.first(where: { $0.gender == .female }) {
-            utterance.voice = female
-        } else {
-            utterance.voice = AVSpeechSynthesisVoice(language: lang)
+        let chosenVoice: AVSpeechSynthesisVoice? = {
+            if voiceOption == .tide, let male = voices.first(where: { $0.gender == .male }) {
+                return male
+            } else if voiceOption == .stella, let female = voices.first(where: { $0.gender == .female }) {
+                return female
+            } else {
+                return AVSpeechSynthesisVoice(language: lang)
+            }
+        }()
+
+        let utterances: [AVSpeechUtterance] = chunks.map { piece in
+            let u = AVSpeechUtterance(string: piece)
+            u.voice = chosenVoice
+            u.rate = AVSpeechUtteranceDefaultSpeechRate
+            return u
         }
-        utterance.rate = AVSpeechUtteranceDefaultSpeechRate
         speechGeneration &+= 1
-        activeUtterance = utterance
+        activeUtterance = utterances.last
         speakingMessageId = messageId
         isSpeaking = true
-        synthesizer.speak(utterance)
+        for u in utterances {
+            synthesizer.speak(u)
+        }
+    }
+
+    private static func chunkTextForTts(_ text: String, maxLen: Int) -> [String] {
+        guard text.count > maxLen else { return [text] }
+        let separators: Set<Character> = ["。", "！", "？", "；", ".", "!", "?", "\n"]
+        var result: [String] = []
+        var remaining = Substring(text)
+        while !remaining.isEmpty {
+            if remaining.count <= maxLen {
+                let tail = remaining.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !tail.isEmpty { result.append(tail) }
+                break
+            }
+            let windowEnd = remaining.index(remaining.startIndex, offsetBy: maxLen)
+            let window = remaining[..<windowEnd]
+            let splitIndex: Substring.Index
+            if let lastPunct = window.lastIndex(where: { separators.contains($0) }),
+               remaining.distance(from: remaining.startIndex, to: lastPunct) >= maxLen / 4 {
+                splitIndex = remaining.index(after: lastPunct)
+            } else {
+                splitIndex = windowEnd
+            }
+            let chunk = remaining[..<splitIndex].trimmingCharacters(in: .whitespacesAndNewlines)
+            if !chunk.isEmpty { result.append(chunk) }
+            remaining = remaining[splitIndex...]
+        }
+        return result
     }
 
     private static let ttsCleanupRules: [(NSRegularExpression, String)] = [
@@ -369,13 +417,64 @@ final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelega
             finishRecording()
             return
         }
-        guard !isStartingRecording else { return }
+        guard !isStartingRecording && !isTranscribing else { return }
+        isHoldToTalk = false
+        isHoldCanceling = false
+        holdFingerDown = false
         Task {
-            await startRecording(settings: settings, onTranscript: onTranscript)
+            await startRecording(settings: settings, holdMode: false, onTranscript: onTranscript)
         }
     }
 
-    private func startRecording(settings: SettingsStore, onTranscript: @escaping @MainActor (String) -> Void) async {
+    func startHoldRecording(settings: SettingsStore, onFinalTranscript: @escaping @MainActor (String) -> Void) {
+        guard !isRecording && !isStartingRecording && !isTranscribing else { return }
+        holdFinalizeWorkItem?.cancel()
+        holdFinalizeWorkItem = nil
+        latestNativeHoldPartial = ""
+        holdFingerDown = true
+        holdReleasedEarly = false
+        holdCancelEarly = false
+        isHoldToTalk = true
+        isHoldCanceling = false
+        Task {
+            await startRecording(settings: settings, holdMode: true, onTranscript: onFinalTranscript)
+        }
+    }
+
+    func setHoldCanceling(_ canceling: Bool) {
+        guard isHoldToTalk else { return }
+        if isStartingRecording {
+            holdCancelEarly = canceling
+        }
+        if isHoldCanceling != canceling {
+            isHoldCanceling = canceling
+        }
+    }
+
+    func releaseHoldRecording() {
+        guard isHoldToTalk else { return }
+        holdFingerDown = false
+        if isStartingRecording {
+            holdReleasedEarly = true
+            return
+        }
+        if isHoldCanceling {
+            cancelRecording()
+            return
+        }
+        if isRecording {
+            finishRecording()
+        } else if !isTranscribing {
+            isHoldToTalk = false
+            isHoldCanceling = false
+        }
+    }
+
+    private func startRecording(
+        settings: SettingsStore,
+        holdMode: Bool,
+        onTranscript: @escaping @MainActor (String) -> Void
+    ) async {
         guard !isStartingRecording && !isRecording else { return }
         isStartingRecording = true
         defer { isStartingRecording = false }
@@ -391,6 +490,8 @@ final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelega
                 }
             }
             guard authStatus == .authorized else {
+                isHoldToTalk = false
+                isHoldCanceling = false
                 errorMessage = "请在系统设置中开启语音识别权限。"
                 return
             }
@@ -407,12 +508,29 @@ final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelega
             }
         }
         guard micGranted else {
+            isHoldToTalk = false
+            isHoldCanceling = false
             errorMessage = "请在系统设置中开启麦克风权限。"
             return
         }
 
+        if holdMode && holdReleasedEarly {
+            holdReleasedEarly = false
+            holdCancelEarly = false
+            isHoldToTalk = false
+            isHoldCanceling = false
+            return
+        }
+
         stopSpeaking()
+        let savedHoldMode = holdMode
+        let savedHoldCancel = holdCancelEarly
         cancelRecording()
+        if savedHoldMode {
+            isHoldToTalk = true
+            isHoldCanceling = savedHoldCancel
+            holdFingerDown = true
+        }
 
         do {
             let session = AVAudioSession.sharedInstance()
@@ -481,13 +599,33 @@ final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelega
                 recognitionTask = speechRecognizer?.recognitionTask(with: request) { [weak self] result, error in
                     if let result {
                         let transcript = result.bestTranscription.formattedString
-                        Task { @MainActor in
-                            onTranscript(transcript)
+                        let isFinal = result.isFinal
+                        Task { @MainActor [weak self] in
+                            guard let self else { return }
+                            if savedHoldMode {
+                                self.latestNativeHoldPartial = transcript
+                                if isFinal && !self.holdFingerDown && self.isTranscribing {
+                                    self.completeNativeHoldTranscription(callback: onTranscript)
+                                }
+                            } else {
+                                onTranscript(transcript)
+                            }
                         }
                     }
                     if error != nil || (result?.isFinal ?? false) {
-                        Task { @MainActor in
-                            self?.cleanupAudioEngine()
+                        Task { @MainActor [weak self] in
+                            guard let self else { return }
+                            if savedHoldMode {
+                                if !self.holdFingerDown && self.isTranscribing {
+                                    self.completeNativeHoldTranscription(callback: onTranscript)
+                                } else if !self.holdFingerDown {
+                                    self.cleanupAudioEngine()
+                                    self.isHoldToTalk = false
+                                    self.isHoldCanceling = false
+                                }
+                            } else {
+                                self.cleanupAudioEngine()
+                            }
                         }
                     }
                 }
@@ -496,6 +634,15 @@ final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelega
             audioEngine.prepare()
             try audioEngine.start()
             isRecording = true
+            if savedHoldMode && holdReleasedEarly {
+                holdReleasedEarly = false
+                if holdCancelEarly {
+                    cancelRecording()
+                } else {
+                    finishRecording()
+                }
+                return
+            }
             meter.recordingSeconds = 0
             recordTimer?.invalidate()
             recordTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
@@ -514,32 +661,99 @@ final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelega
     }
 
     func finishRecording() {
+        holdFingerDown = false
         let wasCloud = usingCloudAsr
+        let wasHold = isHoldToTalk
         let samples = cloudCapture.drainSamples()
         let sampleRate = capturedSampleRate
         let callback = onCloudTranscript
+
+        if wasHold && !wasCloud {
+            // Stop mic capture and transition to "识别中" briefly while SFSpeechRecognizer flushes final tokens
+            recordTimer?.invalidate()
+            recordTimer = nil
+            if audioEngine.isRunning {
+                audioEngine.stop()
+            }
+            if tapInstalled {
+                audioEngine.inputNode.removeTap(onBus: 0)
+                tapInstalled = false
+            }
+            recognitionRequest?.endAudio()
+            isRecording = false
+            meter.audioLevel = 0
+            isTranscribing = true
+
+            let work = DispatchWorkItem { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self, self.isTranscribing else { return }
+                    self.completeNativeHoldTranscription(callback: callback)
+                }
+            }
+            holdFinalizeWorkItem?.cancel()
+            holdFinalizeWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.65, execute: work)
+            return
+        }
+
         cleanupAudioEngine()
 
         if wasCloud && !samples.isEmpty {
             let wav = Self.encodeWav(samples: samples, sampleRate: max(sampleRate, 8000))
             isTranscribing = true
             Task {
-                defer { isTranscribing = false }
+                defer {
+                    isTranscribing = false
+                    isHoldToTalk = false
+                    isHoldCanceling = false
+                }
                 do {
                     let text = try await uploadCloudASR(wavData: wav)
-                    if !text.isEmpty { callback?(text) }
+                    if !text.isEmpty {
+                        callback?(text)
+                    } else if wasHold {
+                        errorMessage = "未检测到清晰语音"
+                    }
                 } catch {
                     errorMessage = "语音识别失败：\(error.localizedDescription)"
                 }
             }
+        } else if wasHold {
+            isHoldToTalk = false
+            isHoldCanceling = false
+        }
+    }
+
+    private func completeNativeHoldTranscription(callback: (@MainActor (String) -> Void)?) {
+        holdFinalizeWorkItem?.cancel()
+        holdFinalizeWorkItem = nil
+        let finalText = latestNativeHoldPartial.trimmingCharacters(in: .whitespacesAndNewlines)
+        latestNativeHoldPartial = ""
+        recognitionTask?.cancel()
+        cleanupAudioEngine()
+        isTranscribing = false
+        isHoldToTalk = false
+        isHoldCanceling = false
+        if !finalText.isEmpty {
+            callback?(finalText)
+        } else {
+            errorMessage = "未检测到清晰语音"
         }
     }
 
     func cancelRecording() {
+        holdFinalizeWorkItem?.cancel()
+        holdFinalizeWorkItem = nil
+        holdFingerDown = false
+        holdReleasedEarly = false
+        holdCancelEarly = false
+        latestNativeHoldPartial = ""
         recognitionTask?.cancel()
         cleanupAudioEngine()
         cloudCapture.reset()
         isTranscribing = false
+        isHoldToTalk = false
+        isHoldCanceling = false
     }
 
     private func cleanupAudioEngine() {
@@ -563,11 +777,47 @@ final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelega
 
     private func uploadCloudASR(wavData: Data) async throws -> String {
         let origin = AIClient.normalizeOrigin(cloudBaseUrl)
-        guard let url = URL(string: "\(origin)/v1/tools/asr") else {
+        guard let primaryURL = URL(string: "\(origin)/v1/tools/asr") else {
             throw AIClientError.invalidURL
         }
+        let (data, statusCode) = try await postMultipartASR(url: primaryURL, wavData: wavData, model: nil)
+        if (200...299).contains(statusCode) {
+            if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let text = obj["text"] as? String {
+                return text
+            }
+            throw AIClientError.decodingError
+        }
+        // Fallback to standard OpenAI Whisper `/v1/audio/transcriptions` when gateway returns 404/405 (1:1 Android parity)
+        if statusCode == 404 || statusCode == 405 {
+            let trimmedBase = cloudBaseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            let whisperPath = trimmedBase.lowercased().hasSuffix("/v1")
+                ? "\(trimmedBase)/audio/transcriptions"
+                : "\(origin)/v1/audio/transcriptions"
+            if let whisperURL = URL(string: whisperPath) {
+                let (wData, wStatus) = try await postMultipartASR(url: whisperURL, wavData: wavData, model: "whisper-1")
+                guard (200...299).contains(wStatus) else {
+                    throw AIClientError.httpError(wStatus, "云端识别不可用")
+                }
+                if let obj = try? JSONSerialization.jsonObject(with: wData) as? [String: Any],
+                   let text = obj["text"] as? String {
+                    return text
+                }
+                throw AIClientError.decodingError
+            }
+        }
+        throw AIClientError.httpError(statusCode, "云端识别不可用")
+    }
+
+    private func postMultipartASR(url: URL, wavData: Data, model: String?) async throws -> (Data, Int) {
         let boundary = "Boundary-\(UUID().uuidString)"
         var body = Data()
+        if let model {
+            body.append("--\(boundary)\r\n".data(using: .utf8)!)
+            body.append("Content-Disposition: form-data; name=\"model\"\r\n\r\n".data(using: .utf8)!)
+            body.append("\(model)\r\n".data(using: .utf8)!)
+        }
         body.append("--\(boundary)\r\n".data(using: .utf8)!)
         body.append("Content-Disposition: form-data; name=\"file\"; filename=\"recording.wav\"\r\n".data(using: .utf8)!)
         body.append("Content-Type: audio/wav\r\n\r\n".data(using: .utf8)!)
@@ -582,14 +832,8 @@ final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelega
         request.httpBody = body
 
         let (data, response) = try await URLSession.shared.data(for: request)
-        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-            throw AIClientError.httpError((response as? HTTPURLResponse)?.statusCode ?? 0, "云端识别不可用")
-        }
-        if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let text = obj["text"] as? String {
-            return text
-        }
-        throw AIClientError.decodingError
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        return (data, status)
     }
 
     private static func computeRMS(_ buffer: AVAudioPCMBuffer) -> Float {

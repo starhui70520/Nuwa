@@ -260,9 +260,24 @@ class MainActivity : ComponentActivity() {
                                     settings = state.settings,
                                     onTranscript = { viewModel.appendTranscriptToComposer(it) },
                                     onError = { viewModel.showToast(it) },
+                                    holdToTalk = false,
                                 )
                             } else {
                                 audioPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                            }
+                        },
+                        onStartHoldVoiceWithPermission = {
+                            if (ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                                viewModel.speechService.startRecording(
+                                    settings = state.settings,
+                                    onTranscript = { viewModel.sendHoldVoiceTranscript(it) },
+                                    onError = { viewModel.showToast(it) },
+                                    holdToTalk = true,
+                                )
+                                true
+                            } else {
+                                audioPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                false
                             }
                         },
                     )

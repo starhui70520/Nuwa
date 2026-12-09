@@ -9,18 +9,23 @@ struct ChatComposerView: View {
     @Binding var thinkingEnabled: Bool
     @Binding var searchEnabled: Bool
     @Binding var isAttachmentPanelOpen: Bool
+    @Binding var isInlineCameraOpen: Bool
     let locale: AppLocale
     let hasActiveCredential: Bool
     let canSend: Bool
     let isGenerating: Bool
     let isRecording: Bool
     let isTranscribing: Bool
+    let isHoldToTalk: Bool
     let speechMeter: SpeechMeterStore
     let hapticFeedbackEnabled: Bool
     let allowPressEffect: Bool
     let onSend: () -> Void
     let onStop: () -> Void
     let onToggleVoice: () -> Void
+    let onStartHoldVoice: () -> Void
+    let onHoldCancelChange: (Bool) -> Void
+    let onReleaseHoldVoice: () -> Void
     let onCancelVoice: () -> Void
     let onPickPhotos: ([NuwaLegacyPickedImage]) -> Void
     let onPickRecentPhoto: (Data, String, String) -> Void
@@ -39,13 +44,46 @@ struct ChatComposerView: View {
     @State private var showPhotoPicker = false
     @State private var showCameraPicker = false
     @StateObject private var recentPhotos = RecentPhotosStore()
+    @StateObject private var inlineCameraController = InlineCameraSessionController()
+    @State private var pendingCapturedPhoto: InlineCapturedPhoto?
+    @State private var autoSendExpectedCount: Int?
     @State private var pickingPhotoIds: Set<String> = []
+    @State private var voiceBtnHoldWorkItem: DispatchWorkItem?
+    @State private var voiceBtnHolding = false
+    @State private var voiceBtnLastCancel = false
+    @State private var voiceBtnTouchActive = false
+    @State private var isHoldBarMode = false
+    @State private var holdBarPressing = false
+    @State private var holdBarLastCancel = false
 
     private static let lightImpact = UIImpactFeedbackGenerator(style: .light)
+    private static let mediumImpact = UIImpactFeedbackGenerator(style: .medium)
+
+    private var isHoldOverlayActive: Bool {
+        isHoldToTalk && (isRecording || isTranscribing)
+    }
+
+    private var effectiveCanSend: Bool {
+        if canSend { return true }
+        guard pendingCapturedPhoto != nil,
+              !isGenerating,
+              hasActiveCredential,
+              attachments.allSatisfy({ $0.status == .done })
+        else { return false }
+        return true
+    }
+
+    private var hasTextContent: Bool {
+        !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private var hasAttachmentOrPendingPhoto: Bool {
+        !attachments.isEmpty || pendingCapturedPhoto != nil
+    }
 
     var body: some View {
         VStack(spacing: 8) {
-            VStack(spacing: 12) {
+            VStack(spacing: 0) {
                 // Draft attachments strip (cached thumbnails + status/retry/remove)
                 if !attachments.isEmpty {
                     ScrollView(.horizontal, showsIndicators: false) {
@@ -54,35 +92,52 @@ struct ChatComposerView: View {
                                 draftAttachmentChip(item)
                             }
                         }
-                        .padding(.horizontal, 2)
-                        .padding(.top, 2)
+                        .padding(.horizontal, 12)
+                        .padding(.top, 12)
                     }
                 }
 
-                // Recording waveform spectrum OR TextField
-                if isRecording {
+                // Dedicated "按住说话" bar mode OR inline recording spectrum OR TextField
+                if isHoldBarMode {
+                    holdToTalkBar
+                    Rectangle()
+                        .fill(Color.nuwaControlBorder)
+                        .frame(height: 0.6)
+                        .frame(maxWidth: .infinity)
+                } else if isRecording && !isHoldToTalk {
                     VoiceSpectrumBar(meter: speechMeter, onCancel: onCancelVoice)
                         .frame(minHeight: 40)
+                        .padding(.horizontal, 12)
+                        .padding(.top, 12)
                 } else if #available(iOS 16.0, *) {
+                    let canHoldInput = allowPressEffect && !isFocused && text.isEmpty && !isGenerating && !isRecording && !isTranscribing
                     TextField(L10n.t("placeholder", locale: locale), text: $text, axis: .vertical)
                         .focused($isFocused)
                         .lineLimit(1...6)
                         .font(NuwaFont.body(fontScale))
                         .foregroundStyle(Color.nuwaLabelPrimary)
                         .submitLabel(.return)
-                        .frame(minHeight: max(38, 22 + 16 * fontScale), alignment: .topLeading)
-                        .padding(.horizontal, 6)
-                        .padding(.top, 4)
+                        .frame(minHeight: max(36, 20 + 16 * fontScale), alignment: .topLeading)
+                        .padding(.horizontal, 16)
+                        .padding(.top, 14)
                         .background {
                             ComposerTouchProbeOverlay(
                                 isEnabled: allowPressEffect,
+                                enableHoldToTalk: canHoldInput,
+                                hapticEnabled: hapticFeedbackEnabled,
                                 onPressChange: { pressing = $0 },
                                 onTapFocus: {
                                     if !isFocused { isFocused = true }
-                                }
+                                },
+                                onStartHoldTalk: {
+                                    beginHoldVoiceFromComposer()
+                                },
+                                onHoldCancelChange: onHoldCancelChange,
+                                onReleaseHoldTalk: onReleaseHoldVoice
                             )
                         }
                 } else {
+                    let canHoldLegacy = allowPressEffect && !legacyFocused && text.isEmpty && !isGenerating && !isRecording && !isTranscribing
                     NuwaLegacyMultilineTextField(
                         placeholder: L10n.t("placeholder", locale: locale),
                         text: $text,
@@ -91,23 +146,30 @@ struct ChatComposerView: View {
                         maxLines: 6,
                         isFocused: $legacyFocused
                     )
-                    .frame(minHeight: max(38, 22 + 16 * fontScale), alignment: .topLeading)
-                    .padding(.horizontal, 6)
-                    .padding(.top, 4)
+                    .frame(minHeight: max(36, 20 + 16 * fontScale), alignment: .topLeading)
+                    .padding(.horizontal, 16)
+                    .padding(.top, 14)
                     .background {
                         ComposerTouchProbeOverlay(
                             isEnabled: allowPressEffect,
+                            enableHoldToTalk: canHoldLegacy,
+                            hapticEnabled: hapticFeedbackEnabled,
                             onPressChange: { pressing = $0 },
                             onTapFocus: {
                                 if !legacyFocused { legacyFocused = true }
-                            }
+                            },
+                            onStartHoldTalk: {
+                                beginHoldVoiceFromComposer()
+                            },
+                            onHoldCancelChange: onHoldCancelChange,
+                            onReleaseHoldTalk: onReleaseHoldVoice
                         )
                     }
                 }
 
-                // Bottom action row — lightweight crisp native controls inside ONE Liquid Glass card
+                // Bottom action row — 31pt outlined capsules on left, 30pt touch buttons (23.5pt circle rings / 30pt send fill) on right
                 HStack(spacing: 8) {
-                    HStack(spacing: 6) {
+                    HStack(spacing: 8) {
                         togglePill(
                             title: L10n.t("thinking", locale: locale),
                             systemImage: "atom",
@@ -133,29 +195,48 @@ struct ChatComposerView: View {
 
                     Spacer(minLength: 4)
 
-                    HStack(spacing: 6) {
+                    // - 无内容时: [ ⊕ ]  [ (·)) / ⌨️ ]
+                    // - 有附件(无文字)时: [ ⊕ ]  [ (·)) / ⌨️ ]  [ ↑ ]
+                    // - 有文字时(文本态): [ ⊕ ]  [ ↑ ]
+                    // - 生成回复中: [ ⊕ ]  [ (·)) / ⌨️ ]  [ ■ ]
+                    HStack(spacing: 10) {
                         if isGenerating {
                             attachmentMenuButton
+                            voiceOrKeyboardButton
                             stopButton
-                        } else if isRecording || isTranscribing {
-                            voiceButton
-                        } else if !canSend {
+                        } else if isHoldBarMode {
                             attachmentMenuButton
-                            voiceButton
-                        } else {
-                            voiceButton
+                            voiceOrKeyboardButton
+                            if hasAttachmentOrPendingPhoto {
+                                sendButton
+                            }
+                        } else if (isRecording || isTranscribing) && !isHoldToTalk {
+                            attachmentMenuButton
+                            voiceOrKeyboardButton
+                            if hasAttachmentOrPendingPhoto || hasTextContent {
+                                sendButton
+                            }
+                        } else if hasTextContent {
                             attachmentMenuButton
                             sendButton
+                        } else if hasAttachmentOrPendingPhoto {
+                            attachmentMenuButton
+                            voiceOrKeyboardButton
+                            sendButton
+                        } else {
+                            attachmentMenuButton
+                            voiceOrKeyboardButton
                         }
                     }
                 }
+                .padding(.horizontal, 12)
+                .padding(.top, isHoldBarMode ? 10 : 8)
+                .padding(.bottom, 12)
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 12)
             .background {
                 // Keep the text editor's hit area and selection geometry stationary.
                 Color.clear
-                    .nuwaGlassCard(cornerRadius: 28, tint: colorScheme == .dark ? .white.opacity(0.08) : nil)
+                    .nuwaGlassCard(cornerRadius: 24, tint: colorScheme == .dark ? .white.opacity(0.08) : nil)
                     .scaleEffect(pressing && !reduceMotion ? 0.968 : 1)
                     .animation(
                         pressing
@@ -165,39 +246,91 @@ struct ChatComposerView: View {
                     )
                     .allowsHitTesting(false)
             }
-            .contentShape(RoundedRectangle(cornerRadius: 28))
+            .contentShape(RoundedRectangle(cornerRadius: 24))
 
-            if isAttachmentPanelOpen {
+            if isInlineCameraOpen {
+                InlineCameraTrayView(
+                    controller: inlineCameraController,
+                    capturedPhoto: $pendingCapturedPhoto,
+                    locale: locale,
+                    hapticFeedbackEnabled: hapticFeedbackEnabled,
+                    onUsePhoto: { captured in
+                        commitCapturedPhoto(captured, autoSendAfterReady: false)
+                    },
+                    onClose: {
+                        pendingCapturedPhoto = nil
+                        isInlineCameraOpen = false
+                    },
+                    onOpenSystemCamera: {
+                        pendingCapturedPhoto = nil
+                        isInlineCameraOpen = false
+                        if UIImagePickerController.isSourceTypeAvailable(.camera) {
+                            showCameraPicker = true
+                        }
+                    }
+                )
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            } else if isAttachmentPanelOpen {
                 attachmentDrawerPanel
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
-        .padding(.horizontal, 22)
+        .padding(.horizontal, 12)
         .padding(.top, 6)
         .padding(.bottom, 10)
+        .opacity(isHoldOverlayActive ? 0 : 1)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: isHoldOverlayActive)
         .animation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86), value: isAttachmentPanelOpen)
+        .animation(reduceMotion ? nil : .spring(response: 0.30, dampingFraction: 0.86), value: isInlineCameraOpen)
         .nuwaOnChange(of: allowPressEffect && !isRecording) { enabled in
             if !enabled { pressing = false }
         }
         .nuwaOnChange(of: isFocused) { focused in
-            if focused && isAttachmentPanelOpen {
-                isAttachmentPanelOpen = false
+            if focused {
+                handleEditorFocused()
             }
         }
         .nuwaOnChange(of: legacyFocused) { focused in
-            if focused && isAttachmentPanelOpen {
-                isAttachmentPanelOpen = false
+            if focused {
+                handleEditorFocused()
             }
         }
         .nuwaOnChange(of: isAttachmentPanelOpen) { open in
             if open {
                 isFocused = false
                 legacyFocused = false
+                if isInlineCameraOpen {
+                    isInlineCameraOpen = false
+                }
                 recentPhotos.loadRecentPhotos(limit: 16)
             } else {
                 pickingPhotoIds.removeAll()
                 recentPhotos.purgeThumbnails()
             }
+        }
+        .nuwaOnChange(of: isInlineCameraOpen) { open in
+            if open {
+                isFocused = false
+                legacyFocused = false
+                if isAttachmentPanelOpen {
+                    isAttachmentPanelOpen = false
+                }
+            } else {
+                pendingCapturedPhoto = nil
+                inlineCameraController.stopSession()
+            }
+        }
+        .nuwaOnChange(of: canSend) { _ in
+            checkAutoSendAfterPhotoReady()
+        }
+        .nuwaOnChange(of: attachments.count) { _ in
+            checkAutoSendAfterPhotoReady()
+        }
+        .nuwaOnChange(of: attachments.contains(where: { isFailed($0.status) })) { _ in
+            checkAutoSendAfterPhotoReady()
+        }
+        .nuwaOnChange(of: isGenerating) { _ in
+            checkAutoSendAfterPhotoReady()
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
             recentPhotos.purgeThumbnails()
@@ -301,47 +434,102 @@ struct ChatComposerView: View {
         selected: Bool,
         action: @escaping () -> Void
     ) -> some View {
+        let fillColor: Color = selected ? Color.nuwaToggleActiveFill : Color.clear
+        let borderColor: Color = selected
+            ? Color.nuwaToggleActiveBorder
+            : (colorScheme == .dark
+                ? Color.white.opacity(0.15)
+                : Color(red: 15 / 255, green: 23 / 255, blue: 42 / 255).opacity(0.11))
         Button(action: action) {
             HStack(spacing: 5) {
                 Image(systemName: systemImage)
-                    .font(NuwaFont.sized(13.5, weight: .semibold, scale: fontScale))
+                    .font(NuwaFont.sized(13.5, weight: .medium, scale: fontScale))
                 Text(title)
-                    .font(NuwaFont.pill(fontScale))
+                    .font(NuwaFont.sized(13, weight: .medium, scale: fontScale))
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)
             }
             .foregroundStyle(selected ? Color.nuwaBrandText : Color.nuwaLabelPrimary)
-            .padding(.horizontal, 11)
-            .padding(.vertical, 6.5)
-            .nuwaPillSurface(selected: selected)
-            .frame(minHeight: 34)
-            .contentShape(Rectangle())
+            .padding(.horizontal, 10.5)
+            .frame(height: 31)
+            .background(fillColor, in: Capsule())
+            .overlay(
+                Capsule()
+                    .strokeBorder(borderColor, lineWidth: 0.9)
+            )
+            .contentShape(Capsule())
         }
         .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.95))
+    }
+
+    private var holdToTalkBar: some View {
+        Text(locale == .enUS ? "Hold to Talk" : "按住说话")
+            .font(.system(size: 16 * fontScale, weight: .medium))
+            .foregroundStyle(isGenerating ? Color.nuwaLabelTertiary : Color.nuwaLabelPrimary)
+            .frame(maxWidth: .infinity)
+            .frame(height: 48)
+            .background(holdBarPressing ? Color.nuwaControlFill : Color.clear)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0, coordinateSpace: .global)
+                    .onChanged { value in
+                        guard !isGenerating && !isTranscribing else { return }
+                        if !holdBarPressing {
+                            holdBarPressing = true
+                            holdBarLastCancel = false
+                            if hapticFeedbackEnabled { Self.mediumImpact.impactOccurred() }
+                            beginHoldVoiceFromComposer()
+                        } else {
+                            let cancelNow = value.translation.height < -62
+                            if cancelNow != holdBarLastCancel {
+                                holdBarLastCancel = cancelNow
+                                if hapticFeedbackEnabled { Self.lightImpact.impactOccurred() }
+                                onHoldCancelChange(cancelNow)
+                            }
+                        }
+                    }
+                    .onEnded { _ in
+                        guard holdBarPressing else { return }
+                        holdBarPressing = false
+                        onReleaseHoldVoice()
+                    }
+            )
     }
 
     private var attachmentMenuButton: some View {
         Button {
             guard hasActiveCredential else {
                 isAttachmentPanelOpen = false
+                isInlineCameraOpen = false
                 onRequireCredential()
                 return
             }
             if hapticFeedbackEnabled { Self.lightImpact.impactOccurred() }
+            if isInlineCameraOpen {
+                if let captured = pendingCapturedPhoto {
+                    commitCapturedPhoto(captured, autoSendAfterReady: false)
+                } else {
+                    isInlineCameraOpen = false
+                }
+                dismissEditorKeyboard()
+                isAttachmentPanelOpen = true
+                return
+            }
             if !isAttachmentPanelOpen {
                 dismissEditorKeyboard()
             }
             isAttachmentPanelOpen.toggle()
         } label: {
-            Image(systemName: "plus.circle")
-                .font(.system(size: 22))
-                .foregroundStyle(isAttachmentPanelOpen ? Color.nuwaBrandText : Color.nuwaLabelPrimary)
-                .rotationEffect(.degrees(isAttachmentPanelOpen ? 45 : 0))
-                .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: isAttachmentPanelOpen)
-                .frame(width: 34, height: 34)
-                .contentShape(Circle())
+            NuwaCircledComposerGlyph(
+                kind: .plus,
+                color: isAttachmentPanelOpen ? Color.nuwaBrandText : Color.nuwaLabelPrimary
+            )
+            .rotationEffect(.degrees(isAttachmentPanelOpen ? 45 : 0))
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: isAttachmentPanelOpen)
+            .frame(width: 30, height: 30)
+            .contentShape(Circle())
         }
-        .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.92))
+        .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.90))
         .accessibilityLabel("上传文件")
     }
 
@@ -377,7 +565,9 @@ struct ChatComposerView: View {
                         return
                     }
                     if UIImagePickerController.isSourceTypeAvailable(.camera) {
-                        showCameraPicker = true
+                        dismissEditorKeyboard()
+                        pendingCapturedPhoto = nil
+                        isInlineCameraOpen = true
                     } else {
                         onToast(locale == .enUS ? "Camera is not available on this device" : "当前设备不支持拍照")
                     }
@@ -514,32 +704,168 @@ struct ChatComposerView: View {
         .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.96))
     }
 
+    private func handleEditorFocused() {
+        if isAttachmentPanelOpen {
+            isAttachmentPanelOpen = false
+        }
+        if isInlineCameraOpen {
+            if let captured = pendingCapturedPhoto {
+                commitCapturedPhoto(captured, autoSendAfterReady: false)
+            } else {
+                isInlineCameraOpen = false
+            }
+        }
+    }
+
+    private func commitCapturedPhoto(_ captured: InlineCapturedPhoto, autoSendAfterReady: Bool) {
+        pendingCapturedPhoto = nil
+        isInlineCameraOpen = false
+        if autoSendAfterReady {
+            autoSendExpectedCount = attachments.count + 1
+        } else {
+            autoSendExpectedCount = nil
+        }
+        onPickPhotos([NuwaLegacyPickedImage(data: captured.jpegData, fileName: captured.fileName)])
+    }
+
+    private func checkAutoSendAfterPhotoReady() {
+        guard let expected = autoSendExpectedCount else { return }
+        if isGenerating || attachments.contains(where: { isFailed($0.status) }) {
+            autoSendExpectedCount = nil
+            return
+        }
+        if attachments.count >= expected && canSend {
+            autoSendExpectedCount = nil
+            onSend()
+        }
+    }
+
+    private func beginHoldVoiceFromComposer() {
+        dismissEditorKeyboard()
+        isAttachmentPanelOpen = false
+        if isInlineCameraOpen {
+            if let captured = pendingCapturedPhoto {
+                commitCapturedPhoto(captured, autoSendAfterReady: false)
+            } else {
+                isInlineCameraOpen = false
+            }
+        }
+        onStartHoldVoice()
+    }
+
     private func dismissEditorKeyboard() {
         isFocused = false
         legacyFocused = false
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
     }
 
-    private var voiceButton: some View {
-        Button {
-            isAttachmentPanelOpen = false
-            onToggleVoice()
-        } label: {
+    @ViewBuilder
+    private var voiceOrKeyboardButton: some View {
+        if isHoldBarMode {
+            Button {
+                if hapticFeedbackEnabled { Self.lightImpact.impactOccurred() }
+                isHoldBarMode = false
+                DispatchQueue.main.async {
+                    if #available(iOS 16.0, *) {
+                        isFocused = true
+                    } else {
+                        legacyFocused = true
+                    }
+                }
+            } label: {
+                NuwaCircledComposerGlyph(kind: .keyboard, color: Color.nuwaLabelPrimary)
+                    .frame(width: 30, height: 30)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.90))
+            .accessibilityLabel(locale == .enUS ? "Switch to keyboard" : "切换键盘输入")
+        } else {
+            let inlineRecording = isRecording && !isHoldToTalk
+            let inlineTranscribing = isTranscribing && !isHoldToTalk
             Group {
-                if isTranscribing {
+                if inlineTranscribing {
                     ProgressView().controlSize(.mini)
+                } else if inlineRecording {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.white)
                 } else {
-                    Image(systemName: isRecording ? "checkmark" : "waveform.circle")
-                        .font(.system(size: isRecording ? 15 : 22, weight: isRecording ? .semibold : .regular))
-                        .foregroundStyle(isRecording ? .white : Color.nuwaLabelPrimary)
+                    NuwaCircledComposerGlyph(
+                        kind: .voice,
+                        color: isGenerating ? Color.nuwaLabelSecondary : Color.nuwaLabelPrimary
+                    )
                 }
             }
-            .frame(width: 34, height: 34)
-            .background(isRecording ? Color.nuwaBrand : Color.clear, in: Circle())
+            .frame(width: 30, height: 30)
+            .background(inlineRecording ? Color.nuwaBrand : Color.clear, in: Circle())
+            .scaleEffect(voiceBtnTouchActive && !reduceMotion ? 0.90 : 1.0)
+            .animation(.spring(response: 0.18, dampingFraction: 0.72), value: voiceBtnTouchActive)
             .contentShape(Circle())
+            .gesture(
+                DragGesture(minimumDistance: 0, coordinateSpace: .global)
+                    .onChanged { value in
+                        guard !inlineTranscribing else { return }
+                        if !voiceBtnTouchActive {
+                            voiceBtnTouchActive = true
+                            voiceBtnHolding = false
+                            voiceBtnLastCancel = false
+                            if !inlineRecording && !isGenerating {
+                                let work = DispatchWorkItem {
+                                    guard voiceBtnTouchActive else { return }
+                                    voiceBtnHolding = true
+                                    if hapticFeedbackEnabled { Self.mediumImpact.impactOccurred() }
+                                    beginHoldVoiceFromComposer()
+                                }
+                                voiceBtnHoldWorkItem?.cancel()
+                                voiceBtnHoldWorkItem = work
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.185, execute: work)
+                            }
+                        } else if voiceBtnHolding {
+                            let cancelNow = value.translation.height < -62
+                            if cancelNow != voiceBtnLastCancel {
+                                voiceBtnLastCancel = cancelNow
+                                if hapticFeedbackEnabled { Self.lightImpact.impactOccurred() }
+                                onHoldCancelChange(cancelNow)
+                            }
+                        } else if hypot(value.translation.width, value.translation.height) > 22 {
+                            voiceBtnHoldWorkItem?.cancel()
+                            voiceBtnHoldWorkItem = nil
+                        }
+                    }
+                    .onEnded { value in
+                        let wasActive = voiceBtnTouchActive
+                        let wasHolding = voiceBtnHolding
+                        voiceBtnTouchActive = false
+                        voiceBtnHolding = false
+                        voiceBtnHoldWorkItem?.cancel()
+                        voiceBtnHoldWorkItem = nil
+                        guard wasActive && !inlineTranscribing else { return }
+                        if wasHolding {
+                            onReleaseHoldVoice()
+                        } else if hypot(value.translation.width, value.translation.height) <= 24 {
+                            if inlineRecording {
+                                onToggleVoice()
+                            } else {
+                                // Single-tap: dismiss keyboard and switch to "按住说话" bar mode
+                                if hapticFeedbackEnabled { Self.lightImpact.impactOccurred() }
+                                dismissEditorKeyboard()
+                                isAttachmentPanelOpen = false
+                                if isInlineCameraOpen {
+                                    if let captured = pendingCapturedPhoto {
+                                        commitCapturedPhoto(captured, autoSendAfterReady: false)
+                                    } else {
+                                        isInlineCameraOpen = false
+                                    }
+                                }
+                                isHoldBarMode = true
+                            }
+                        }
+                    }
+            )
+            .accessibilityElement()
+            .accessibilityAddTraits(.isButton)
+            .accessibilityLabel("语音输入，单击切换按住说话，长按直接说话发送")
         }
-        .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.92))
-        .accessibilityLabel(isRecording ? "结束录音并转写" : "语音输入")
     }
 
     private var sendButton: some View {
@@ -547,33 +873,120 @@ struct ChatComposerView: View {
             isFocused = false
             legacyFocused = false
             isAttachmentPanelOpen = false
-            onSend()
+            if let captured = pendingCapturedPhoto {
+                commitCapturedPhoto(captured, autoSendAfterReady: true)
+            } else {
+                isInlineCameraOpen = false
+                onSend()
+            }
         } label: {
             Image(systemName: "arrow.up")
-                .font(.system(size: 15, weight: .bold))
+                .font(.system(size: 14, weight: .bold))
                 .foregroundStyle(.white)
-                .frame(width: 32, height: 32)
-                .background(canSend ? Color.nuwaBrand : Color.nuwaBrand.opacity(0.35), in: Circle())
-                .frame(width: 34, height: 34)
-                .contentShape(Rectangle())
+                .frame(width: 30, height: 30)
+                .background((effectiveCanSend && !isRecording && !isTranscribing) ? Color.nuwaBrand : Color.nuwaBrand.opacity(0.35), in: Circle())
+                .contentShape(Circle())
         }
-        .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.92))
-        .disabled(!canSend)
+        .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.90))
+        .disabled(!effectiveCanSend || isRecording || isTranscribing)
         .accessibilityLabel("发送")
     }
 
     private var stopButton: some View {
         Button(action: onStop) {
-            Image(systemName: "stop.fill")
-                .font(.system(size: 13, weight: .bold))
-                .foregroundStyle(.white)
-                .frame(width: 32, height: 32)
+            RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                .fill(Color.white)
+                .frame(width: 10.5, height: 10.5)
+                .frame(width: 30, height: 30)
                 .background(Color.nuwaBrand, in: Circle())
-                .frame(width: 34, height: 34)
-                .contentShape(Rectangle())
+                .contentShape(Circle())
         }
-        .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.92))
+        .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.90))
         .accessibilityLabel("停止生成")
+    }
+}
+
+private struct NuwaCircledComposerGlyph: View {
+    enum Kind {
+        case plus
+        case voice
+        case keyboard
+    }
+
+    let kind: Kind
+    let color: Color
+
+    var body: some View {
+        Canvas { context, size in
+            let stroke: CGFloat = 1.65
+            let ringDiameter = min(min(size.width, size.height), 23.5)
+            let r = (ringDiameter - stroke) / 2.0
+            let cx = size.width / 2.0
+            let cy = size.height / 2.0
+            let circleRect = CGRect(x: cx - r, y: cy - r, width: r * 2, height: r * 2)
+            context.stroke(Path(ellipseIn: circleRect), with: .color(color), lineWidth: stroke)
+
+            switch kind {
+            case .plus:
+                let arm = r * 0.43
+                var hPath = Path()
+                hPath.move(to: CGPoint(x: cx - arm, y: cy))
+                hPath.addLine(to: CGPoint(x: cx + arm, y: cy))
+                hPath.move(to: CGPoint(x: cx, y: cy - arm))
+                hPath.addLine(to: CGPoint(x: cx, y: cy + arm))
+                context.stroke(hPath, with: .color(color), style: StrokeStyle(lineWidth: stroke, lineCap: .round))
+
+            case .voice:
+                let originX = cx - r * 0.34
+                let dotR = stroke * 0.60
+                context.fill(
+                    Path(ellipseIn: CGRect(x: originX - dotR, y: cy - dotR, width: dotR * 2, height: dotR * 2)),
+                    with: .color(color)
+                )
+                var arc1 = Path()
+                arc1.addArc(
+                    center: CGPoint(x: originX, y: cy),
+                    radius: r * 0.36,
+                    startAngle: .degrees(-42),
+                    endAngle: .degrees(42),
+                    clockwise: false
+                )
+                context.stroke(arc1, with: .color(color), style: StrokeStyle(lineWidth: stroke * 0.90, lineCap: .round))
+
+                var arc2 = Path()
+                arc2.addArc(
+                    center: CGPoint(x: originX, y: cy),
+                    radius: r * 0.66,
+                    startAngle: .degrees(-44),
+                    endAngle: .degrees(44),
+                    clockwise: false
+                )
+                context.stroke(arc2, with: .color(color), style: StrokeStyle(lineWidth: stroke * 0.90, lineCap: .round))
+
+            case .keyboard:
+                let keyR: CGFloat = 0.95
+                let colStep = r * 0.28
+                let row1Y = cy - r * 0.24
+                let row2Y = cy + r * 0.02
+                for col in 0..<4 {
+                    let kx = cx + (CGFloat(col) - 1.5) * colStep
+                    context.fill(
+                        Path(ellipseIn: CGRect(x: kx - keyR, y: row1Y - keyR, width: keyR * 2, height: keyR * 2)),
+                        with: .color(color)
+                    )
+                    context.fill(
+                        Path(ellipseIn: CGRect(x: kx - keyR, y: row2Y - keyR, width: keyR * 2, height: keyR * 2)),
+                        with: .color(color)
+                    )
+                }
+                let barHalfW = r * 0.34
+                let barY = cy + r * 0.31
+                var barPath = Path()
+                barPath.move(to: CGPoint(x: cx - barHalfW, y: barY))
+                barPath.addLine(to: CGPoint(x: cx + barHalfW, y: barY))
+                context.stroke(barPath, with: .color(color), style: StrokeStyle(lineWidth: stroke * 0.88, lineCap: .round))
+            }
+        }
     }
 }
 
@@ -621,8 +1034,13 @@ private struct VoiceSpectrumBar: View {
 /// Observes the text area without intercepting the editor's native touch gestures.
 private struct ComposerTouchProbeOverlay: UIViewRepresentable {
     let isEnabled: Bool
+    var enableHoldToTalk: Bool = false
+    var hapticEnabled: Bool = true
     let onPressChange: (Bool) -> Void
     let onTapFocus: () -> Void
+    var onStartHoldTalk: (() -> Void)?
+    var onHoldCancelChange: ((Bool) -> Void)?
+    var onReleaseHoldTalk: (() -> Void)?
 
     func makeUIView(context: Context) -> ComposerTouchProbeView {
         let view = ComposerTouchProbeView()
@@ -630,8 +1048,13 @@ private struct ComposerTouchProbeOverlay: UIViewRepresentable {
         view.isUserInteractionEnabled = false
         view.update(
             isEnabled: isEnabled,
+            enableHoldToTalk: enableHoldToTalk,
+            hapticEnabled: hapticEnabled,
             onPressChange: onPressChange,
-            onTapFocus: onTapFocus
+            onTapFocus: onTapFocus,
+            onStartHoldTalk: onStartHoldTalk,
+            onHoldCancelChange: onHoldCancelChange,
+            onReleaseHoldTalk: onReleaseHoldTalk
         )
         return view
     }
@@ -639,8 +1062,13 @@ private struct ComposerTouchProbeOverlay: UIViewRepresentable {
     func updateUIView(_ uiView: ComposerTouchProbeView, context: Context) {
         uiView.update(
             isEnabled: isEnabled,
+            enableHoldToTalk: enableHoldToTalk,
+            hapticEnabled: hapticEnabled,
             onPressChange: onPressChange,
-            onTapFocus: onTapFocus
+            onTapFocus: onTapFocus,
+            onStartHoldTalk: onStartHoldTalk,
+            onHoldCancelChange: onHoldCancelChange,
+            onReleaseHoldTalk: onReleaseHoldTalk
         )
     }
 
@@ -663,12 +1091,22 @@ private final class ComposerTouchProbeView: UIView {
 
     func update(
         isEnabled: Bool,
+        enableHoldToTalk: Bool,
+        hapticEnabled: Bool,
         onPressChange: @escaping (Bool) -> Void,
-        onTapFocus: @escaping () -> Void
+        onTapFocus: @escaping () -> Void,
+        onStartHoldTalk: (() -> Void)?,
+        onHoldCancelChange: ((Bool) -> Void)?,
+        onReleaseHoldTalk: (() -> Void)?
     ) {
         recognizer.isProbeEnabled = isEnabled
+        recognizer.enableHoldToTalk = enableHoldToTalk
+        recognizer.hapticEnabled = hapticEnabled
         recognizer.onPressChange = onPressChange
         recognizer.onTapFocus = onTapFocus
+        recognizer.onStartHoldTalk = onStartHoldTalk
+        recognizer.onHoldCancelChange = onHoldCancelChange
+        recognizer.onReleaseHoldTalk = onReleaseHoldTalk
     }
 
     func detachRecognizer() {
@@ -716,13 +1154,23 @@ private final class ComposerTouchProbeView: UIView {
 private final class ComposerPressRecognizer: UIGestureRecognizer, UIGestureRecognizerDelegate {
     weak var targetView: UIView?
     var isProbeEnabled = true
+    var enableHoldToTalk = false
+    var hapticEnabled = true
     var onPressChange: ((Bool) -> Void)?
     var onTapFocus: (() -> Void)?
+    var onStartHoldTalk: (() -> Void)?
+    var onHoldCancelChange: ((Bool) -> Void)?
+    var onReleaseHoldTalk: (() -> Void)?
 
     private var startWindowPoint: CGPoint = .zero
     private var pressStartTime: CFTimeInterval = 0
     private var activeTouch: UITouch?
     private var releaseWorkItem: DispatchWorkItem?
+    private var holdTimerWorkItem: DispatchWorkItem?
+    private var isHoldingTalk = false
+    private var lastHoldCancel = false
+    private static let mediumImpact = UIImpactFeedbackGenerator(style: .medium)
+    private static let lightImpact = UIImpactFeedbackGenerator(style: .light)
 
     init() {
         super.init(target: nil, action: nil)
@@ -735,10 +1183,12 @@ private final class ComposerPressRecognizer: UIGestureRecognizer, UIGestureRecog
     func cancelPendingRelease() {
         releaseWorkItem?.cancel()
         releaseWorkItem = nil
+        holdTimerWorkItem?.cancel()
+        holdTimerWorkItem = nil
     }
 
     override func canPrevent(_ preventedGestureRecognizer: UIGestureRecognizer) -> Bool {
-        false
+        isHoldingTalk
     }
 
     override func canBePrevented(by preventingGestureRecognizer: UIGestureRecognizer) -> Bool {
@@ -749,7 +1199,7 @@ private final class ComposerPressRecognizer: UIGestureRecognizer, UIGestureRecog
         _ gestureRecognizer: UIGestureRecognizer,
         shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
     ) -> Bool {
-        true
+        !isHoldingTalk
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
@@ -769,14 +1219,42 @@ private final class ComposerPressRecognizer: UIGestureRecognizer, UIGestureRecog
 
         cancelPendingRelease()
         activeTouch = touch
+        isHoldingTalk = false
+        lastHoldCancel = false
+        cancelsTouchesInView = false
         startWindowPoint = touch.location(in: nil)
         pressStartTime = CACurrentMediaTime()
         onPressChange?(true)
+
+        if enableHoldToTalk {
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, self.activeTouch != nil else { return }
+                self.isHoldingTalk = true
+                self.cancelsTouchesInView = true
+                self.state = .began
+                self.onPressChange?(false)
+                if self.hapticEnabled { Self.mediumImpact.impactOccurred() }
+                self.onStartHoldTalk?()
+            }
+            holdTimerWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.21, execute: work)
+        }
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
         guard let touch = activeTouch, touches.contains(touch) else { return }
         let current = touch.location(in: nil)
+        if isHoldingTalk {
+            let dy = current.y - startWindowPoint.y
+            let cancelNow = dy < -62
+            if cancelNow != lastHoldCancel {
+                lastHoldCancel = cancelNow
+                if hapticEnabled { Self.lightImpact.impactOccurred() }
+                onHoldCancelChange?(cancelNow)
+            }
+            state = .changed
+            return
+        }
         if hypot(current.x - startWindowPoint.x, current.y - startWindowPoint.y) > 16 {
             endPress(immediately: true, focus: false)
             state = .failed
@@ -785,12 +1263,30 @@ private final class ComposerPressRecognizer: UIGestureRecognizer, UIGestureRecog
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
         guard let touch = activeTouch, touches.contains(touch) else { return }
+        if isHoldingTalk {
+            isHoldingTalk = false
+            cancelsTouchesInView = false
+            activeTouch = nil
+            cancelPendingRelease()
+            onReleaseHoldTalk?()
+            state = .ended
+            return
+        }
         endPress(immediately: false, focus: isProbeEnabled)
         state = .failed
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
         guard let touch = activeTouch, touches.contains(touch) else { return }
+        if isHoldingTalk {
+            isHoldingTalk = false
+            cancelsTouchesInView = false
+            activeTouch = nil
+            cancelPendingRelease()
+            onReleaseHoldTalk?()
+            state = .cancelled
+            return
+        }
         endPress(immediately: true, focus: false)
         state = .failed
     }

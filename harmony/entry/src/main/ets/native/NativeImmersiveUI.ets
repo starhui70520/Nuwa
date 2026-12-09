@@ -3,7 +3,7 @@ import { deviceInfo } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { vibrator } from '@kit.SensorServiceKit';
 import { hdsEffect } from '@kit.UIDesignKit';
-import { isHarmonyLowPerfDevice } from './NativeDevicePerf';
+import { getEffectiveHarmonyVisualTier, isHarmonyLowPerfDevice } from './NativeDevicePerf';
 
 let cachedImmersiveSupport: boolean | undefined = undefined;
 let cachedHdsSupport: boolean | undefined = undefined;
@@ -34,7 +34,7 @@ export function isImmersiveMaterialAvailable(): boolean {
 
 /** Runtime detection for HarmonyOS 6.0+ (API 20+) HDS point-light & press-glow visual effects. */
 function isHdsPointLightAvailable(): boolean {
-  if (isHarmonyLowPerfDevice()) {
+  if (getEffectiveHarmonyVisualTier() === 'smooth' || isHarmonyLowPerfDevice()) {
     return false;
   }
   if (cachedHdsSupport !== undefined) {
@@ -143,6 +143,12 @@ export class ImmersiveGlassCapsuleModifier implements AttributeModifier<CommonAt
   }
 
   applyNormalAttribute(instance: CommonAttribute): void {
+    if (getEffectiveHarmonyVisualTier() === 'smooth') {
+      instance
+        .backgroundColor($r('app.color.native_chat_surface'))
+        .border({ width: 0.75, color: $r('app.color.native_chat_stroke') });
+      return;
+    }
     if (isImmersiveMaterialAvailable()) {
       try {
         instance
@@ -188,6 +194,11 @@ export class ImmersiveComposerModifier implements AttributeModifier<CommonAttrib
   }
 
   applyNormalAttribute(instance: CommonAttribute): void {
+    if (getEffectiveHarmonyVisualTier() === 'smooth') {
+      instance
+        .backgroundColor($r('app.color.native_chat_surface'));
+      return;
+    }
     const lowPerf = isHarmonyLowPerfDevice();
     instance
       .backgroundColor(Color.Transparent)
@@ -214,6 +225,12 @@ export class ImmersiveComposerModifier implements AttributeModifier<CommonAttrib
  */
 export class ImmersiveGlassControlModifier implements AttributeModifier<CommonAttribute> {
   applyNormalAttribute(instance: CommonAttribute): void {
+    if (getEffectiveHarmonyVisualTier() === 'smooth') {
+      instance
+        .backgroundColor($r('app.color.native_chat_surface'))
+        .border({ width: 0.75, color: $r('app.color.native_chat_stroke') });
+      return;
+    }
     const lowPerf = isHarmonyLowPerfDevice();
     instance
       .backgroundColor(Color.Transparent)
@@ -234,6 +251,12 @@ export class ImmersiveGlassControlModifier implements AttributeModifier<CommonAt
  */
 export class ImmersiveSurfaceModifier implements AttributeModifier<CommonAttribute> {
   applyNormalAttribute(instance: CommonAttribute): void {
+    if (getEffectiveHarmonyVisualTier() === 'smooth') {
+      instance
+        .backgroundColor($r('app.color.native_chat_surface'))
+        .border({ width: 0.85, color: $r('app.color.native_chat_stroke') });
+      return;
+    }
     const lowPerf = isHarmonyLowPerfDevice();
     instance
       .backgroundColor(Color.Transparent)

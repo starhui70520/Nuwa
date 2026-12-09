@@ -1,0 +1,1361 @@
+import { util } from '@kit.ArkTS';
+import { nativeArchivedReplyTemplate } from './NativeChatBackup';
+import { NativeChatClient, NativeChatConfig, NativeChatMessage, NativeModelError } from './NativeChatClient';
+import {
+  copyCompactionSpan,
+  NativeCompactionSpan,
+  NativeConversation,
+  NativeConversationMessage,
+  visibleMessages,
+} from './NativeConversation';
+import { NativeLocale } from './NativeLocation';
+
+export type NativeConversationScene = 'creative' | 'general';
+
+export interface NativeContextRound {
+  roundNumber: number;
+  question: NativeConversationMessage;
+  reply: NativeConversationMessage;
+}
+
+export interface NativeResolvedCompaction {
+  span: NativeCompactionSpan;
+  startRoundIndex: number;
+  endRoundIndex: number;
+}
+
+export interface NativeProjectedContextItem {
+  kind: 'compaction' | 'round';
+  span?: NativeCompactionSpan;
+  round?: NativeContextRound;
+}
+
+export interface NativeCompactionTarget {
+  rounds: NativeContextRound[];
+  startMessageId: string;
+  endMessageId: string;
+  startRoundNumber: number;
+  endRoundNumber: number;
+  scene: NativeConversationScene;
+  title: string;
+  originalTokensEstimate: number;
+  previousSummaries: NativeCompactionSpan[];
+}
+
+export interface NativeContextStats {
+  totalRounds: number;
+  activeCompactions: NativeResolvedCompaction[];
+  disabledCompactions: NativeResolvedCompaction[];
+  compactedRounds: number;
+  uncompactedCount: number;
+  effectiveTokens: number;
+  estimatedProjectedTokens: number;
+  pressure: number;
+  canManualCompact: boolean;
+  shouldAutoCompact: boolean;
+}
+
+export interface NativeRecalledMemoryResult {
+  blockText: string;
+  roundNumbers: number[];
+  spanTitles: string[];
+}
+
+export interface NativeCompactionProgress {
+  done: number;
+  total: number;
+}
+
+export type NativeCompactionOutcomeStatus = 'success' | 'partial' | 'empty' | 'busy' | 'aborted' | 'failed';
+
+export interface NativeCompactionOutcome {
+  status: NativeCompactionOutcomeStatus;
+  succeeded: number;
+  failed: number;
+  total: number;
+  errorCode?: number;
+  errorMessage?: string;
+}
+
+export interface NativeCompactionMutationResult {
+  spans: NativeCompactionSpan[] | undefined;
+  count: number;
+}
+
+export interface NativeCompactionSplitPair {
+  left: NativeCompactionTarget;
+  right: NativeCompactionTarget;
+}
+
+interface UncoveredRange {
+  start: number;
+  end: number;
+}
+
+interface ParsedSummaryKeywords {
+  summary: string;
+  keywords: string[];
+}
+
+interface CoveredRecallEntry {
+  roundNumber: number;
+  spanTitle: string;
+  userText: string;
+  replyText: string;
+  docLower: string;
+}
+
+interface WeightedRecallTerm {
+  lower: string;
+  weight: number;
+}
+
+interface ScoredRecallEntry {
+  entry: CoveredRecallEntry;
+  score: number;
+}
+
+export interface NativeCompactionMessagePair {
+  userText: string;
+  assistantText: string;
+}
+
+export const PROTECTED_TAIL_ROUNDS: number = 8;
+export const AUTO_COMPACT_UNCOMPACTED_ROUNDS: number = 20;
+export const AUTO_COMPACT_TOKEN_THRESHOLD: number = 28_000;
+export const AUTO_MIN_COMPACTABLE_ROUNDS: number = 6;
+export const MAX_COMPACT_ROUNDS_PER_SPAN: number = 50;
+export const MAX_COMPACT_TOKENS_PER_SPAN: number = 60_000;
+export const BATCH_MAX_ROUNDS_PER_SPAN: number = 80;
+export const BATCH_MAX_TOKENS_PER_SPAN: number = 75_000;
+export const MANUAL_MIN_TAIL_ROUNDS: number = 2;
+export const MANUAL_MIN_COMPACTABLE_ROUNDS: number = 2;
+export const DISPLAY_CONTEXT_WINDOW_TOKENS: number = 1_000_000;
+export const BATCH_COMPACT_CONCURRENCY: number = 3;
+export const MAX_PREVIOUS_SUMMARIES_IN_PROMPT: number = 3;
+export const MAX_HANDOFF_CHARS: number = 36_000;
+export const HANDOFF_TAIL_ROUNDS_WITH_MEMORY: number = 4;
+export const HANDOFF_TAIL_ROUNDS_NO_MEMORY: number = 6;
+export const STALE_USAGE_RATIO_THRESHOLD: number = 0.3;
+
+const MAX_RECALL_QUERY_SAMPLE_CHARS: number = 800;
+const MAX_RECALL_TERMS: number = 96;
+
+const CREATIVE_SCENE_REGEX: RegExp =
+  /角色扮演|扮演|人设|世界观|小说|剧情|伏笔|口癖|第一章|第一卷|章节|主控|设定|修仙|穿越|重生|「[^」]{2,}」|『[^』]{2,}』|(?:他|她)[^。\n]{0,12}(?:说道|低声|轻笑|皱眉|冷声|问道)/g;
+
+const KEYWORDS_LINE_REGEX: RegExp = /\n*<!--\s*KEYWORDS:\s*([^\n]+?)\s*-->\s*$/i;
+
+const RECALL_INTENT_REGEX: RegExp =
+  /记得|记不记得|来着|当初|之前|最早|上次|那次|那块|那半张|那个|刻着|写着|发誓|答应|说过|原话|临终|临走|叫什么|具体|背错|暗号|押的|真名|付出|失去|记得吗/;
+
+const ASCII_TERM_REGEX: RegExp = /[A-Za-z0-9][A-Za-z0-9._-]{1,}/g;
+const QUOTED_TERM_REGEX: RegExp = /[「『“"]([^「『“"」』”]{2,12})[」』”"]/g;
+const CJK_SEGMENT_REGEX: RegExp = /[\u4e00-\u9fff]{2,}/g;
+
+const RECALL_STOP_WORDS: Set<string> = new Set<string>([
+  '我们', '你们', '他们', '她们', '自己', '这个', '那个', '一个', '什么', '怎么', '为什么', '可以', '已经',
+  '还是', '但是', '因为', '所以', '如果', '然后', '现在', '觉得', '知道', '看着', '抬头', '低声', '问道',
+  '笑着', '摇头', '点头', '时候', '地方', '东西', '一下', '一点', '有些', '有点', '好像', '刚才', '其实',
+  '不是', '没有', '不会', '不能', '应该', '可能', '这么', '那么', '这里', '那里', '出来', '进去', '这样',
+  '那样', '大家', '需要', '一定', '非常', '比较', '接着', '继续', '开始', '之后', '以前', '记得', '来着',
+]);
+
+const SYSTEM_PROMPT_CREATIVE: string =
+  '你是一位专业的小说编辑与剧情档案员，擅长为长篇写作与角色扮演整理高保真、低幻觉的记忆档案。\n' +
+  '你必须严格遵守以下规则：\n' +
+  '1. 忠实原文：严禁编造、脑补对话中未发生的事件、台词或心理活动。\n' +
+  '2. 保留专有名词：所有人名、昵称、地名、组织、招式、道具、特定称呼与角色口癖必须原样保留。\n' +
+  '3. 双轨保真：既要提炼不可丢失的核心设定与人设锚点，也要按时间顺序记录剧情脉络与状态变更。\n' +
+  '4. 增量不重复：若提供了既有记忆，仅总结本次新增片段，不要重复抄写未变化的内容。\n' +
+  '5. 直接输出记忆档案正文，不要输出任何开场白或元解释。';
+
+const SYSTEM_PROMPT_GENERAL: string =
+  '你是一位严谨的对话上下文整理助手，擅长为长对话（日常咨询、学习、分析、技术协作等）提炼高保真、低冗余的阶段记忆。\n' +
+  '你必须严格遵守以下规则：\n' +
+  '1. 忠实原文：严禁编造对话中未出现的结论、数字、参数或事实。\n' +
+  '2. 保留关键信息：人名、项目名、文件路径、代码标识、明确的数字/日期/偏好与约束条件必须原样保留。\n' +
+  '3. 增量不重复：若提供了既有记忆，仅总结本次新增片段，不要重复抄写未变化的内容。\n' +
+  '4. 高信息密度：删去客套寒暄与重复解释，保留目标、已定结论、关键依据与待办事项。\n' +
+  '5. 直接输出整理后的正文，不要输出任何开场白或元解释。';
+
+export function emptyNativeContextStats(): NativeContextStats {
+  return {
+    totalRounds: 0,
+    activeCompactions: [],
+    disabledCompactions: [],
+    compactedRounds: 0,
+    uncompactedCount: 0,
+    effectiveTokens: 0,
+    estimatedProjectedTokens: 0,
+    pressure: 0,
+    canManualCompact: false,
+    shouldAutoCompact: false,
+  };
+}
+
+export function nativeContextStatusColor(pressure: number, autoCompactOn: boolean = false): string {
+  if (pressure >= 0.9) return '#EF4444';
+  if (pressure >= 0.75) return '#F97316';
+  if (pressure >= 0.5) return '#EAB308';
+  if (autoCompactOn) return '#2563EB';
+  return '#22C55E';
+}
+
+export function estimateNativeTextTokens(text: string): number {
+  if (!text) return 0;
+  let cjk = 0;
+  let other = 0;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if ((code >= 0x4E00 && code <= 0x9FFF) ||
+      (code >= 0x3400 && code <= 0x4DBF) ||
+      (code >= 0x3000 && code <= 0x303F) ||
+      (code >= 0xFF00 && code <= 0xFFEF)) {
+      cjk += 1;
+    } else {
+      other += 1;
+    }
+  }
+  return Math.max(1, Math.ceil(cjk * 1.5 + other * 0.3));
+}
+
+export function assistantContextText(message: NativeConversationMessage): string {
+  const offset = message.toolTimeline?.answerOffset ?? 0;
+  return offset > 0 && offset <= message.content.length ? message.content.slice(offset) : message.content;
+}
+
+export function estimateNativeRoundTokens(round: NativeContextRound): number {
+  return estimateNativeTextTokens(round.question.content) +
+    estimateNativeTextTokens(assistantContextText(round.reply)) + 16;
+}
+
+export function formatNativeTokens(tokens: number): string {
+  if (tokens >= 1_000_000) {
+    return `${(tokens / 1_000_000).toFixed(2)}M`;
+  }
+  if (tokens >= 1_000) {
+    return `${(tokens / 1_000).toFixed(1)}k`;
+  }
+  return tokens.toString();
+}
+
+export function usableNativeContextReply(session: NativeConversation | undefined,
+  message: NativeConversationMessage | undefined): boolean {
+  if (!message || message.role !== 'assistant' || !message.content.trim() || message.stopReason === 'refusal') {
+    return false;
+  }
+  if (message.status !== 'done' && message.status !== 'stopped') {
+    return false;
+  }
+  if (session && nativeArchivedReplyTemplate(session, message.id) !== undefined) {
+    return false;
+  }
+  return true;
+}
+
+export function extractNativeContextRounds(session: NativeConversation | undefined,
+  pathOverride?: NativeConversationMessage[]): NativeContextRound[] {
+  if (!session) return [];
+  const path = pathOverride ?? visibleMessages(session);
+  const rounds: NativeContextRound[] = [];
+  let i = 0;
+  while (i + 1 < path.length) {
+    const q = path[i];
+    const r = path[i + 1];
+    if (q.role === 'user' && usableNativeContextReply(session, r)) {
+      rounds.push({
+        roundNumber: rounds.length + 1,
+        question: q,
+        reply: r,
+      });
+      i += 2;
+    } else {
+      i += 1;
+    }
+  }
+  return rounds;
+}
+
+export function detectNativeConversationScene(rounds: NativeContextRound[]): NativeConversationScene {
+  let score = 0;
+  const sampleCount = Math.min(rounds.length, 6);
+  for (let i = 0; i < sampleCount; i++) {
+    const text = `${rounds[i].question.content}\n${assistantContextText(rounds[i].reply)}`;
+    CREATIVE_SCENE_REGEX.lastIndex = 0;
+    let match = CREATIVE_SCENE_REGEX.exec(text);
+    while (match !== null) {
+      score += 1;
+      match = CREATIVE_SCENE_REGEX.exec(text);
+    }
+  }
+  return score >= 3 ? 'creative' : 'general';
+}
+
+export function resolveActiveNativeCompactions(rounds: NativeContextRound[],
+  compactions: NativeCompactionSpan[] | undefined): NativeResolvedCompaction[] {
+  if (!compactions || compactions.length === 0 || rounds.length === 0) return [];
+  const userIndexById = new Map<string, number>();
+  const replyIndexById = new Map<string, number>();
+  for (let i = 0; i < rounds.length; i++) {
+    userIndexById.set(rounds[i].question.id, i);
+    replyIndexById.set(rounds[i].reply.id, i);
+  }
+  const matched: NativeResolvedCompaction[] = [];
+  for (const span of compactions) {
+    if (span.disabled === true) continue;
+    const startIdx = userIndexById.get(span.startMessageId);
+    const endIdx = replyIndexById.get(span.endMessageId);
+    if (startIdx !== undefined && endIdx !== undefined && startIdx <= endIdx) {
+      matched.push({ span: span, startRoundIndex: startIdx, endRoundIndex: endIdx });
+    }
+  }
+  if (matched.length <= 1) return matched;
+  matched.sort((lhs: NativeResolvedCompaction, rhs: NativeResolvedCompaction): number => {
+    if (lhs.startRoundIndex !== rhs.startRoundIndex) {
+      return lhs.startRoundIndex - rhs.startRoundIndex;
+    }
+    const lenL = lhs.endRoundIndex - lhs.startRoundIndex;
+    const lenR = rhs.endRoundIndex - rhs.startRoundIndex;
+    if (lenL !== lenR) {
+      return lenR - lenL;
+    }
+    return rhs.span.updatedAt - lhs.span.updatedAt;
+  });
+  const active: NativeResolvedCompaction[] = [];
+  let coveredUntil = -1;
+  for (const item of matched) {
+    if (item.startRoundIndex > coveredUntil) {
+      active.push(item);
+      coveredUntil = item.endRoundIndex;
+    }
+  }
+  return active;
+}
+
+export function resolveDisabledNativeCompactions(rounds: NativeContextRound[],
+  compactions: NativeCompactionSpan[] | undefined): NativeResolvedCompaction[] {
+  if (!compactions || compactions.length === 0 || rounds.length === 0) return [];
+  const userIndexById = new Map<string, number>();
+  const replyIndexById = new Map<string, number>();
+  for (let i = 0; i < rounds.length; i++) {
+    userIndexById.set(rounds[i].question.id, i);
+    replyIndexById.set(rounds[i].reply.id, i);
+  }
+  const disabled: NativeResolvedCompaction[] = [];
+  for (const span of compactions) {
+    if (span.disabled !== true) continue;
+    const startIdx = userIndexById.get(span.startMessageId);
+    const endIdx = replyIndexById.get(span.endMessageId);
+    if (startIdx !== undefined && endIdx !== undefined && startIdx <= endIdx) {
+      disabled.push({ span: span, startRoundIndex: startIdx, endRoundIndex: endIdx });
+    }
+  }
+  disabled.sort((lhs: NativeResolvedCompaction, rhs: NativeResolvedCompaction): number => {
+    if (lhs.startRoundIndex !== rhs.startRoundIndex) {
+      return lhs.startRoundIndex - rhs.startRoundIndex;
+    }
+    return rhs.span.updatedAt - lhs.span.updatedAt;
+  });
+  return disabled;
+}
+
+export function projectNativeContextItems(session: NativeConversation | undefined,
+  pathOverride?: NativeConversationMessage[]): NativeProjectedContextItem[] {
+  const rounds = extractNativeContextRounds(session, pathOverride);
+  const active = resolveActiveNativeCompactions(rounds, session?.compactions);
+  if (active.length === 0) {
+    return rounds.map((round: NativeContextRound): NativeProjectedContextItem => ({
+      kind: 'round',
+      round: round,
+    }));
+  }
+  const byStart = new Map<number, NativeResolvedCompaction>();
+  for (const item of active) {
+    byStart.set(item.startRoundIndex, item);
+  }
+  const projected: NativeProjectedContextItem[] = [];
+  let i = 0;
+  while (i < rounds.length) {
+    const hit = byStart.get(i);
+    if (hit) {
+      projected.push({ kind: 'compaction', span: hit.span });
+      i = hit.endRoundIndex + 1;
+    } else {
+      projected.push({ kind: 'round', round: rounds[i] });
+      i += 1;
+    }
+  }
+  return projected;
+}
+
+export function toNativeCompactionMessagePair(span: NativeCompactionSpan): NativeCompactionMessagePair {
+  const trimmed = span.summary.trim();
+  const userText =
+    `<context_memory title="${span.title}" rounds="${span.coveredRounds}">\n` +
+    `${trimmed}\n` +
+    `</context_memory>\n` +
+    '以上是此前已整理的对话记忆，请严格遵循其中的设定、事实、约束与上下文状态，自然承接后续对话。';
+  const assistantText = '已载入此前记忆，我将保持上下文与设定连贯继续。';
+  return { userText: userText, assistantText: assistantText };
+}
+
+function collectUncoveredRanges(totalRounds: number, active: NativeResolvedCompaction[],
+  limitExclusive: number): UncoveredRange[] {
+  const limit = Math.max(0, Math.min(totalRounds, limitExclusive));
+  if (limit <= 0) return [];
+  const ranges: UncoveredRange[] = [];
+  let cursor = 0;
+  for (const item of active) {
+    if (item.startRoundIndex >= limit) break;
+    if (item.startRoundIndex > cursor) {
+      ranges.push({ start: cursor, end: Math.min(item.startRoundIndex - 1, limit - 1) });
+    }
+    cursor = Math.max(cursor, item.endRoundIndex + 1);
+    if (cursor >= limit) break;
+  }
+  if (cursor < limit) {
+    ranges.push({ start: cursor, end: limit - 1 });
+  }
+  return ranges;
+}
+
+function manualTailKeep(uncompactedCount: number): number {
+  return uncompactedCount >= PROTECTED_TAIL_ROUNDS + MANUAL_MIN_COMPACTABLE_ROUNDS
+    ? PROTECTED_TAIL_ROUNDS
+    : MANUAL_MIN_TAIL_ROUNDS;
+}
+
+function recentPreviousSummaries(active: NativeResolvedCompaction[], beforeRoundIndex: number): NativeCompactionSpan[] {
+  const preceding: NativeCompactionSpan[] = [];
+  for (const item of active) {
+    if (item.endRoundIndex < beforeRoundIndex) {
+      preceding.push(item.span);
+    }
+  }
+  return preceding.length > MAX_PREVIOUS_SUMMARIES_IN_PROMPT
+    ? preceding.slice(preceding.length - MAX_PREVIOUS_SUMMARIES_IN_PROMPT)
+    : preceding;
+}
+
+export function inspectNativeContextStats(session: NativeConversation | undefined,
+  pathOverride?: NativeConversationMessage[]): NativeContextStats {
+  if (!session) return emptyNativeContextStats();
+  const rounds = extractNativeContextRounds(session, pathOverride);
+  const active = resolveActiveNativeCompactions(rounds, session.compactions);
+  const disabled = resolveDisabledNativeCompactions(rounds, session.compactions);
+
+  const coveredFlags: boolean[] = new Array<boolean>(rounds.length).fill(false);
+  let latestCompactionTs = 0;
+  let summaryTokens = 0;
+  let compactedRounds = 0;
+
+  for (const item of active) {
+    summaryTokens += item.span.summaryTokensEstimate;
+    compactedRounds += item.span.coveredRounds;
+    if (item.span.updatedAt > latestCompactionTs) {
+      latestCompactionTs = item.span.updatedAt;
+    }
+    for (let i = item.startRoundIndex; i <= item.endRoundIndex && i < coveredFlags.length; i++) {
+      coveredFlags[i] = true;
+    }
+  }
+
+  let uncompactedCount = 0;
+  let uncompactedTokens = 0;
+  for (let i = 0; i < rounds.length; i++) {
+    if (!coveredFlags[i]) {
+      uncompactedCount += 1;
+      uncompactedTokens += estimateNativeRoundTokens(rounds[i]);
+    }
+  }
+
+  const estimatedProjectedTokens = summaryTokens + uncompactedTokens;
+  let compactionCutoffTs = latestCompactionTs;
+  if (session.compactionsUpdatedAt !== undefined && session.compactionsUpdatedAt > compactionCutoffTs) {
+    compactionCutoffTs = session.compactionsUpdatedAt;
+  }
+
+  let latestUsageInput: number | undefined = undefined;
+  for (let i = rounds.length - 1; i >= 0; i--) {
+    const reply = rounds[i].reply;
+    const tokens = reply.usage?.inputTokens ?? 0;
+    if (tokens > 0) {
+      const newerThanMutation = compactionCutoffTs <= 0 || reply.createdAt > compactionCutoffTs;
+      const consistentWithProjection = estimatedProjectedTokens === 0 ||
+        tokens >= estimatedProjectedTokens * STALE_USAGE_RATIO_THRESHOLD;
+      if (newerThanMutation && consistentWithProjection) {
+        latestUsageInput = tokens;
+      }
+      break;
+    }
+  }
+
+  const effectiveTokens = latestUsageInput ?? estimatedProjectedTokens;
+  const pressure = Math.min(1.0, effectiveTokens / DISPLAY_CONTEXT_WINDOW_TOKENS);
+
+  const tailKeep = manualTailKeep(uncompactedCount);
+  const protectedStart = Math.max(0, rounds.length - tailKeep);
+  const canManualCompact = collectUncoveredRanges(rounds.length, active, protectedStart)
+    .some((r: UncoveredRange): boolean => (r.end - r.start + 1) >= MANUAL_MIN_COMPACTABLE_ROUNDS);
+
+  const autoProtectedStart = Math.max(0, rounds.length - PROTECTED_TAIL_ROUNDS);
+  const autoRanges = collectUncoveredRanges(rounds.length, active, autoProtectedStart)
+    .filter((r: UncoveredRange): boolean => (r.end - r.start + 1) >= MANUAL_MIN_COMPACTABLE_ROUNDS);
+  let autoCompactableCount = 0;
+  for (const r of autoRanges) {
+    autoCompactableCount += (r.end - r.start + 1);
+  }
+  const shouldAutoCompact = (uncompactedCount >= AUTO_COMPACT_UNCOMPACTED_ROUNDS ||
+    effectiveTokens >= AUTO_COMPACT_TOKEN_THRESHOLD) &&
+    autoRanges.length > 0 && autoCompactableCount >= AUTO_MIN_COMPACTABLE_ROUNDS;
+
+  return {
+    totalRounds: rounds.length,
+    activeCompactions: active,
+    disabledCompactions: disabled,
+    compactedRounds: compactedRounds,
+    uncompactedCount: uncompactedCount,
+    effectiveTokens: effectiveTokens,
+    estimatedProjectedTokens: estimatedProjectedTokens,
+    pressure: pressure,
+    canManualCompact: canManualCompact,
+    shouldAutoCompact: shouldAutoCompact,
+  };
+}
+
+function capCompactionSlice(slice: NativeContextRound[], maxRounds: number, maxTokens: number): NativeContextRound[] {
+  const capped: NativeContextRound[] = [];
+  let tokens = 0;
+  for (const round of slice) {
+    const roundTokens = estimateNativeRoundTokens(round);
+    if (capped.length >= MANUAL_MIN_COMPACTABLE_ROUNDS &&
+      (capped.length >= maxRounds || tokens + roundTokens > maxTokens)) {
+      break;
+    }
+    capped.push(round);
+    tokens += roundTokens;
+  }
+  return capped;
+}
+
+function buildTarget(rawSlice: NativeContextRound[], startOffset: number, previousSummaries: NativeCompactionSpan[],
+  maxRounds: number = MAX_COMPACT_ROUNDS_PER_SPAN, maxTokens: number = MAX_COMPACT_TOKENS_PER_SPAN): NativeCompactionTarget {
+  const slice = capCompactionSlice(rawSlice, maxRounds, maxTokens);
+  const startRoundNumber = startOffset + 1;
+  const endRoundNumber = startOffset + slice.length;
+  const scene = detectNativeConversationScene(slice);
+  let originalTokensEstimate = 0;
+  for (const r of slice) {
+    originalTokensEstimate += estimateNativeRoundTokens(r);
+  }
+  const title = scene === 'creative'
+    ? `第 ${startRoundNumber}–${endRoundNumber} 轮剧情记忆`
+    : `第 ${startRoundNumber}–${endRoundNumber} 轮对话记忆`;
+  return {
+    rounds: slice,
+    startMessageId: slice[0].question.id,
+    endMessageId: slice[slice.length - 1].reply.id,
+    startRoundNumber: startRoundNumber,
+    endRoundNumber: endRoundNumber,
+    scene: scene,
+    title: title,
+    originalTokensEstimate: originalTokensEstimate,
+    previousSummaries: previousSummaries,
+  };
+}
+
+export function selectAutoNativeCompactionTarget(session: NativeConversation | undefined): NativeCompactionTarget | null {
+  if (!session) return null;
+  const rounds = extractNativeContextRounds(session);
+  const active = resolveActiveNativeCompactions(rounds, session.compactions);
+  const stats = inspectNativeContextStats(session);
+  if (!stats.shouldAutoCompact) return null;
+  const protectedStart = Math.max(0, rounds.length - PROTECTED_TAIL_ROUNDS);
+  const ranges = collectUncoveredRanges(rounds.length, active, protectedStart)
+    .filter((r: UncoveredRange): boolean => (r.end - r.start + 1) >= MANUAL_MIN_COMPACTABLE_ROUNDS);
+  if (ranges.length === 0) return null;
+  const first = ranges[0];
+  return buildTarget(
+    rounds.slice(first.start, first.end + 1),
+    first.start,
+    recentPreviousSummaries(active, first.start)
+  );
+}
+
+export function selectBatchNativeCompactionTargets(session: NativeConversation | undefined): NativeCompactionTarget[] {
+  if (!session) return [];
+  const rounds = extractNativeContextRounds(session);
+  const active = resolveActiveNativeCompactions(rounds, session.compactions);
+  let coveredCount = 0;
+  for (const item of active) {
+    coveredCount += (item.endRoundIndex - item.startRoundIndex + 1);
+  }
+  const uncompactedCount = Math.max(0, rounds.length - coveredCount);
+  const tailKeep = manualTailKeep(uncompactedCount);
+  const protectedStart = Math.max(0, rounds.length - tailKeep);
+  const ranges = collectUncoveredRanges(rounds.length, active, protectedStart);
+  if (ranges.length === 0) return [];
+
+  const targets: NativeCompactionTarget[] = [];
+  for (const range of ranges) {
+    const rangeSlice = rounds.slice(range.start, range.end + 1);
+    if (rangeSlice.length < MANUAL_MIN_COMPACTABLE_ROUNDS) continue;
+    const priorSummaries = recentPreviousSummaries(active, range.start);
+    let cursor = 0;
+    while (cursor < rangeSlice.length) {
+      const remaining = rangeSlice.slice(cursor);
+      if (remaining.length < MANUAL_MIN_COMPACTABLE_ROUNDS) break;
+      let target = buildTarget(
+        remaining,
+        range.start + cursor,
+        cursor === 0 ? priorSummaries : [],
+        BATCH_MAX_ROUNDS_PER_SPAN,
+        BATCH_MAX_TOKENS_PER_SPAN
+      );
+      const leftover = remaining.length - target.rounds.length;
+      if (leftover === 1 && target.rounds.length > MANUAL_MIN_COMPACTABLE_ROUNDS) {
+        target = buildTarget(
+          remaining.slice(0, target.rounds.length - 1),
+          range.start + cursor,
+          cursor === 0 ? priorSummaries : [],
+          target.rounds.length - 1,
+          BATCH_MAX_TOKENS_PER_SPAN
+        );
+      }
+      targets.push(target);
+      cursor += target.rounds.length;
+    }
+  }
+  return targets;
+}
+
+export function splitNativeCompactionTarget(target: NativeCompactionTarget): NativeCompactionSplitPair | null {
+  if (target.rounds.length < MANUAL_MIN_COMPACTABLE_ROUNDS * 2) return null;
+  const mid = Math.floor(target.rounds.length / 2);
+  const startOffset = target.startRoundNumber - 1;
+  const left = buildTarget(
+    target.rounds.slice(0, mid),
+    startOffset,
+    target.previousSummaries,
+    mid,
+    Number.MAX_SAFE_INTEGER
+  );
+  const right = buildTarget(
+    target.rounds.slice(mid),
+    startOffset + mid,
+    [],
+    target.rounds.length - mid,
+    Number.MAX_SAFE_INTEGER
+  );
+  return { left: left, right: right };
+}
+
+export function systemPromptForCompactionScene(scene: NativeConversationScene): string {
+  return scene === 'creative' ? SYSTEM_PROMPT_CREATIVE : SYSTEM_PROMPT_GENERAL;
+}
+
+export function formatTranscriptForNativeCompaction(target: NativeCompactionTarget): string {
+  const sections: string[] = [];
+  if (target.previousSummaries.length > 0) {
+    const prevParts: string[] = [];
+    for (const s of target.previousSummaries) {
+      prevParts.push(`[${s.title}]\n${s.summary}`);
+    }
+    sections.push(`【既有记忆（仅供参考，请勿重复抄写未变化内容）】\n${prevParts.join('\n\n')}`);
+  }
+  const isOpeningBlock = target.startRoundNumber === 1;
+  const roundParts: string[] = [];
+  for (let idx = 0; idx < target.rounds.length; idx++) {
+    const round = target.rounds[idx];
+    const roundNo = target.startRoundNumber + idx;
+    const rawUser = round.question.content.trim();
+    const userText = rawUser ? rawUser : '（附件消息）';
+    const replyText = assistantContextText(round.reply).trim();
+    roundParts.push(`--- 第 ${roundNo} 轮 ---\n【用户】\n${userText}\n\n【助手】\n${replyText}`);
+  }
+  sections.push(`【本次需要整理的对话片段（第 ${target.startRoundNumber}–${target.endRoundNumber} 轮）】\n${roundParts.join('\n\n')}`);
+
+  if (target.scene === 'creative') {
+    const anchorHint = isOpeningBlock
+      ? '（完整提炼角色性格、称呼、口癖、文风要求与世界观规则）'
+      : '（仅记录本段新增或变更的设定）';
+    sections.push(
+      '请按以下结构输出整理后的记忆档案（无内容的条目可省略）：\n' +
+      `### 1. 核心设定与人设锚点${anchorHint}\n- ...\n` +
+      '### 2. 剧情脉络\n- ...\n' +
+      '### 3. 人物状态与关系变化\n- 角色名：当前位置 / 状态 / 关系变化 / 秘密\n' +
+      '### 4. 关键物品、约定与未回收伏笔\n- ...\n' +
+      '### 5. 尾声衔接锚点\n- （本片段结束时的精确时间、地点、在场人物与动作）\n\n' +
+      '最后另起一行，列出 5–12 个本段最核心的专有名词、人名、地点或道具关键词（用顿号分隔）：\n' +
+      '<!-- KEYWORDS: 关键词1、关键词2、关键词3 -->'
+    );
+  } else {
+    const goalHint = isOpeningBlock
+      ? '（提炼用户背景、核心需求、格式或风格要求）'
+      : '（仅记录本段新增或变更的要求）';
+    sections.push(
+      '请按以下结构输出整理后的阶段记忆（无内容的条目可省略）：\n' +
+      `### 1. 核心目标与约束偏好${goalHint}\n- ...\n` +
+      '### 2. 已确认的结论与关键事实\n- ...\n' +
+      '### 3. 重要细节（数据 / 专有名词 / 路径 / 决策依据）\n- ...\n' +
+      '### 4. 未决问题与后续衔接点\n- ...\n\n' +
+      '最后另起一行，列出 5–12 个本段最核心的专有名词、主题或实体关键词（用顿号分隔）：\n' +
+      '<!-- KEYWORDS: 关键词1、关键词2、关键词3 -->'
+    );
+  }
+  return sections.join('\n\n');
+}
+
+export function parseNativeSummaryAndKeywords(raw: string): ParsedSummaryKeywords {
+  const trimmed = raw.trim();
+  const match = KEYWORDS_LINE_REGEX.exec(trimmed);
+  if (!match || match.length < 2) {
+    return { summary: trimmed, keywords: [] };
+  }
+  const summary = trimmed.slice(0, match.index).trim();
+  const rawKeywords = match[1];
+  const pieces = rawKeywords.split(/[、,，/｜|]/);
+  const seen = new Set<string>();
+  const keywords: string[] = [];
+  for (const piece of pieces) {
+    const item = piece.trim();
+    if (item.length >= 2 && item.length <= 24 && !seen.has(item)) {
+      seen.add(item);
+      keywords.push(item);
+    }
+  }
+  return { summary: summary ? summary : trimmed, keywords: keywords };
+}
+
+function truncateForHandoff(text: string, maxChars: number): string {
+  const cleaned = text.trim();
+  if (cleaned.length <= maxChars) return cleaned;
+  const headLen = Math.floor(maxChars * 0.45);
+  const tailLen = Math.max(100, maxChars - headLen - 16);
+  return `${cleaned.slice(0, headLen)}\n…（中间省略）…\n${cleaned.slice(cleaned.length - tailLen)}`;
+}
+
+export function buildNativeSessionHandoffText(session: NativeConversation | undefined): string {
+  if (!session) return '';
+  const rounds = extractNativeContextRounds(session);
+  const active = resolveActiveNativeCompactions(rounds, session.compactions);
+  if (rounds.length === 0 && active.length === 0) return '';
+
+  const tailSample = rounds.length > 6 ? rounds.slice(rounds.length - 6) : rounds;
+  const scene = detectNativeConversationScene(tailSample);
+  const intro = scene === 'creative'
+    ? '以下是我从上一个对话整理带过来的核心记忆与近期剧情衔接，请先阅读并严格继承其中的人设、世界观、关系状态与约定，不要编造未发生的内容；确认接收后请简短回应，我们从这里继续：'
+    : '以下是我从上一个对话整理带过来的阶段记忆与近期上下文，请先阅读并继承其中的背景、已定结论、约束条件与偏好；确认接收后请简短回应，我们从这里继续：';
+
+  const sections: string[] = [intro];
+  let remainingBudget = MAX_HANDOFF_CHARS - intro.length;
+
+  const coveredSet = new Set<number>();
+  for (const item of active) {
+    for (let i = item.startRoundIndex; i <= item.endRoundIndex; i++) {
+      coveredSet.add(i);
+    }
+  }
+  const uncompactedIndices: number[] = [];
+  for (let i = 0; i < rounds.length; i++) {
+    if (!coveredSet.has(i)) uncompactedIndices.push(i);
+  }
+  const tailLimit = active.length === 0 ? HANDOFF_TAIL_ROUNDS_NO_MEMORY : HANDOFF_TAIL_ROUNDS_WITH_MEMORY;
+  const allIndices: number[] = [];
+  for (let i = 0; i < rounds.length; i++) allIndices.push(i);
+  const sourceIndices = uncompactedIndices.length === 0 ? allIndices : uncompactedIndices;
+  const tailIndices = sourceIndices.length > tailLimit
+    ? sourceIndices.slice(sourceIndices.length - tailLimit)
+    : sourceIndices;
+  const maxMsgChars = active.length === 0 ? 1500 : 1200;
+
+  let tailSection = '';
+  if (tailIndices.length > 0) {
+    const tailParts: string[] = [];
+    for (const idx of tailIndices) {
+      const round = rounds[idx];
+      const rawUser = round.question.content.trim();
+      const userText = truncateForHandoff(rawUser ? rawUser : '（附件消息）', maxMsgChars);
+      const replyText = truncateForHandoff(assistantContextText(round.reply), maxMsgChars);
+      tailParts.push(`--- 第 ${idx + 1} 轮 ---\n【用户】${userText}\n【助手】${replyText}`);
+    }
+    tailSection = `## 近期原文衔接\n${tailParts.join('\n\n')}`;
+    remainingBudget = Math.max(4000, remainingBudget - tailSection.length - 64);
+  }
+
+  if (active.length > 0) {
+    const formattedSpans: string[] = active.map((item: NativeResolvedCompaction): string =>
+      `### ${item.span.title}\n${item.span.summary.trim()}`);
+    let totalChars = 0;
+    for (const block of formattedSpans) {
+      totalChars += block.length + 2;
+    }
+    let memoryBody = '';
+    if (totalChars <= remainingBudget) {
+      memoryBody = formattedSpans.join('\n\n');
+    } else {
+      const pickedTail: string[] = [];
+      const firstBlock = formattedSpans[0];
+      let used = firstBlock.length + 64;
+      if (formattedSpans.length > 1) {
+        for (let i = formattedSpans.length - 1; i >= 1; i--) {
+          const block = formattedSpans[i];
+          if (used + block.length + 2 > remainingBudget && pickedTail.length > 0) {
+            break;
+          }
+          pickedTail.unshift(block);
+          used += block.length + 2;
+        }
+      }
+      const omittedCount = Math.max(0, formattedSpans.length - 1 - pickedTail.length);
+      const parts: string[] = [firstBlock];
+      if (omittedCount > 0) {
+        parts.push(`（中间已省略 ${omittedCount} 段较早阶段记忆，如需完整细节可随时回原对话查阅）`);
+      }
+      for (const block of pickedTail) {
+        parts.push(block);
+      }
+      memoryBody = parts.join('\n\n');
+    }
+    sections.push(`## 已整理阶段记忆（共 ${active.length} 段）\n${memoryBody}`);
+  }
+
+  if (tailSection) {
+    sections.push(tailSection);
+  }
+
+  return sections.join('\n\n');
+}
+
+function sampleQueryForRecall(text: string): string {
+  if (text.length <= MAX_RECALL_QUERY_SAMPLE_CHARS) return text;
+  const headCount = 500;
+  const tailCount = MAX_RECALL_QUERY_SAMPLE_CHARS - headCount;
+  return `${text.slice(0, headCount)}\n${text.slice(text.length - tailCount)}`;
+}
+
+function extractRecallTerms(rawText: string): string[] {
+  const text = sampleQueryForRecall(rawText);
+  const seen = new Set<string>();
+  const ordered: string[] = [];
+  const insert = (term: string): void => {
+    if (ordered.length >= MAX_RECALL_TERMS) return;
+    if (!seen.has(term)) {
+      seen.add(term);
+      ordered.push(term);
+    }
+  };
+
+  QUOTED_TERM_REGEX.lastIndex = 0;
+  let quoted = QUOTED_TERM_REGEX.exec(text);
+  while (quoted !== null && ordered.length < MAX_RECALL_TERMS) {
+    const phrase = (quoted[1] ?? '').trim();
+    if (phrase && !RECALL_STOP_WORDS.has(phrase)) {
+      insert(phrase);
+    }
+    quoted = QUOTED_TERM_REGEX.exec(text);
+  }
+
+  ASCII_TERM_REGEX.lastIndex = 0;
+  let ascii = ASCII_TERM_REGEX.exec(text);
+  while (ascii !== null && ordered.length < MAX_RECALL_TERMS) {
+    insert(ascii[0].toLowerCase());
+    ascii = ASCII_TERM_REGEX.exec(text);
+  }
+
+  CJK_SEGMENT_REGEX.lastIndex = 0;
+  let cjk = CJK_SEGMENT_REGEX.exec(text);
+  while (cjk !== null && ordered.length < MAX_RECALL_TERMS) {
+    const seg = cjk[0];
+    const lengths: number[] = [3, 2];
+    for (const n of lengths) {
+      if (seg.length < n) continue;
+      for (let i = 0; i <= seg.length - n; i++) {
+        if (ordered.length >= MAX_RECALL_TERMS) break;
+        const gram = seg.slice(i, i + n);
+        if (!RECALL_STOP_WORDS.has(gram)) {
+          insert(gram);
+        }
+      }
+    }
+    cjk = CJK_SEGMENT_REGEX.exec(text);
+  }
+
+  return ordered;
+}
+
+function extractFocusedSnippet(text: string, terms: string[], maxLen: number = 700): string {
+  const trimmed = text.trim();
+  if (trimmed.length <= maxLen) return trimmed;
+  const paras = trimmed.split(/\r?\n/).filter((p: string): boolean => p.length > 0);
+  if (paras.length === 0) return trimmed.slice(0, maxLen);
+  const lowerTerms = terms.map((t: string): string => t.toLowerCase());
+  let bestIdx = paras.length - 1;
+  let bestHits = -1;
+  for (let i = 0; i < paras.length; i++) {
+    const lower = paras[i].toLowerCase();
+    let hits = 0;
+    for (const term of lowerTerms) {
+      if (lower.indexOf(term) >= 0) hits += 1;
+    }
+    if (hits >= bestHits) {
+      bestHits = hits;
+      bestIdx = i;
+    }
+  }
+  const start = Math.max(0, bestIdx - 1);
+  const end = Math.min(paras.length, bestIdx + 2);
+  return paras.slice(start, end).join('\n').slice(0, maxLen);
+}
+
+export function recallNativeRelevantHistory(queryText: string,
+  session: NativeConversation | undefined,
+  pathOverride?: NativeConversationMessage[]): NativeRecalledMemoryResult | null {
+  const trimmedQuery = queryText.trim();
+  if (!trimmedQuery || !session || !session.compactions || session.compactions.length === 0) {
+    return null;
+  }
+  const rounds = extractNativeContextRounds(session, pathOverride);
+  const active = resolveActiveNativeCompactions(rounds, session.compactions);
+  if (active.length === 0) return null;
+
+  const covered: CoveredRecallEntry[] = [];
+  const coveredIndexes = new Set<number>();
+  const allKeywords = new Set<string>();
+
+  for (const item of active) {
+    for (const kw of item.span.keywords ?? []) {
+      allKeywords.add(kw.toLowerCase());
+    }
+    for (let i = item.startRoundIndex; i <= item.endRoundIndex && i < rounds.length; i++) {
+      coveredIndexes.add(i);
+      const userText = rounds[i].question.content.trim();
+      const replyText = assistantContextText(rounds[i].reply).trim();
+      covered.push({
+        roundNumber: i + 1,
+        spanTitle: item.span.title,
+        userText: userText,
+        replyText: replyText,
+        docLower: `${userText}\n${replyText}`.toLowerCase(),
+      });
+    }
+  }
+  if (covered.length === 0) return null;
+
+  const tailParts: string[] = [];
+  const alreadyRecalledInTail = new Set<number>();
+  for (let i = 0; i < rounds.length; i++) {
+    if (!coveredIndexes.has(i)) {
+      tailParts.push(rounds[i].question.content);
+      tailParts.push(assistantContextText(rounds[i].reply));
+      for (const num of rounds[i].reply.recalledMemory?.roundNumbers ?? []) {
+        alreadyRecalledInTail.add(num);
+      }
+    }
+  }
+  const tailLower = tailParts.join('\n').toLowerCase();
+  const hasIntent = RECALL_INTENT_REGEX.test(trimmedQuery);
+  const queryTerms = extractRecallTerms(trimmedQuery);
+  if (queryTerms.length === 0) return null;
+
+  const hitIndexKeyword = queryTerms.some((term: string): boolean => {
+    const lower = term.toLowerCase();
+    return allKeywords.has(lower) && tailLower.indexOf(lower) < 0;
+  });
+  if (!hasIntent && !hitIndexKeyword) return null;
+
+  const totalCovered = covered.length;
+  const maxDf = Math.max(3, Math.floor(totalCovered * 0.12));
+  const usefulTerms: WeightedRecallTerm[] = [];
+
+  for (const term of queryTerms) {
+    const lower = term.toLowerCase();
+    let df = 0;
+    for (const entry of covered) {
+      if (entry.docLower.indexOf(lower) >= 0) df += 1;
+    }
+    if (df > 0 && df <= maxDf) {
+      const idf = Math.log((totalCovered + 1) / (df + 0.5)) + 0.5;
+      const lengthBoost = term.length >= 3 ? 1.5 : 1.0;
+      const indexBoost = allKeywords.has(lower) ? 1.6 : 1.0;
+      const tailPenalty = tailLower.indexOf(lower) >= 0 ? 0.35 : 1.0;
+      usefulTerms.push({ lower: lower, weight: idf * lengthBoost * indexBoost * tailPenalty });
+    }
+  }
+  if (usefulTerms.length === 0) return null;
+
+  const scored: ScoredRecallEntry[] = [];
+  for (const entry of covered) {
+    if (alreadyRecalledInTail.has(entry.roundNumber)) continue;
+    let score = 0;
+    for (const t of usefulTerms) {
+      if (entry.docLower.indexOf(t.lower) >= 0) score += t.weight;
+    }
+    if (score > 0) {
+      scored.push({ entry: entry, score: score });
+    }
+  }
+
+  scored.sort((a: ScoredRecallEntry, b: ScoredRecallEntry): number => b.score - a.score);
+  const threshold = totalCovered >= 30 ? 8.0 : 4.2;
+  const top: CoveredRecallEntry[] = scored
+    .filter((s: ScoredRecallEntry): boolean => s.score >= threshold)
+    .slice(0, 2)
+    .map((s: ScoredRecallEntry): CoveredRecallEntry => s.entry)
+    .sort((a: CoveredRecallEntry, b: CoveredRecallEntry): number => a.roundNumber - b.roundNumber);
+
+  if (top.length === 0) return null;
+
+  const snippets: string[] = top.map((entry: CoveredRecallEntry): string =>
+    `[第 ${entry.roundNumber} 轮原始片段 · ${entry.spanTitle}]\n` +
+    `用户：${extractFocusedSnippet(entry.userText, queryTerms)}\n` +
+    `助手：${extractFocusedSnippet(entry.replyText, queryTerms)}`
+  );
+
+  const uniqueTitles: string[] = [];
+  const seenTitles = new Set<string>();
+  for (const entry of top) {
+    if (!seenTitles.has(entry.spanTitle)) {
+      seenTitles.add(entry.spanTitle);
+      uniqueTitles.push(entry.spanTitle);
+    }
+  }
+
+  const blockText =
+    '<recalled_memory note="以下仅是较早时间点的历史原文切片，仅供核对具体细节；人物当前关系与场景状态请严格以近期对话为准">\n' +
+    `${snippets.join('\n\n')}\n` +
+    '</recalled_memory>';
+
+  return {
+    blockText: blockText,
+    roundNumbers: top.map((e: CoveredRecallEntry): number => e.roundNumber),
+    spanTitles: uniqueTitles,
+  };
+}
+
+export function upsertNativeCompactionSpan(span: NativeCompactionSpan,
+  existing: NativeCompactionSpan[] | undefined,
+  purgeDisabled: boolean = false): NativeCompactionSpan[] {
+  const list: NativeCompactionSpan[] = [];
+  for (const item of existing ?? []) {
+    if (purgeDisabled && item.disabled === true) continue;
+    list.push(copyCompactionSpan(item));
+  }
+  const clean = copyCompactionSpan(span);
+  clean.disabled = undefined;
+  const idx = list.findIndex((s: NativeCompactionSpan): boolean =>
+    s.id === clean.id || (s.startMessageId === clean.startMessageId && s.endMessageId === clean.endMessageId));
+  if (idx >= 0) {
+    list[idx] = clean;
+  } else {
+    list.push(clean);
+  }
+  return list;
+}
+
+export function updateNativeCompactionSummary(spanId: string, newSummary: string,
+  existing: NativeCompactionSpan[] | undefined): NativeCompactionMutationResult {
+  if (!existing || existing.length === 0) return { spans: existing, count: 0 };
+  const trimmed = newSummary.trim();
+  if (!trimmed) return { spans: existing, count: 0 };
+  let count = 0;
+  const next: NativeCompactionSpan[] = existing.map((item: NativeCompactionSpan): NativeCompactionSpan => {
+    if (item.id !== spanId) return copyCompactionSpan(item);
+    const updated = copyCompactionSpan(item);
+    updated.summary = trimmed;
+    updated.summaryTokensEstimate = estimateNativeTextTokens(trimmed);
+    updated.updatedAt = Date.now();
+    count += 1;
+    return updated;
+  });
+  return { spans: next, count: count };
+}
+
+export function disableNativeCompactionSpan(spanId: string,
+  existing: NativeCompactionSpan[] | undefined): NativeCompactionMutationResult {
+  if (!existing || existing.length === 0) return { spans: existing, count: 0 };
+  let count = 0;
+  const next: NativeCompactionSpan[] = existing.map((item: NativeCompactionSpan): NativeCompactionSpan => {
+    const cloned = copyCompactionSpan(item);
+    if (cloned.id === spanId && cloned.disabled !== true) {
+      cloned.disabled = true;
+      count += 1;
+    }
+    return cloned;
+  });
+  return { spans: next, count: count };
+}
+
+export function disableAllNativeCompactionSpans(
+  existing: NativeCompactionSpan[] | undefined): NativeCompactionMutationResult {
+  if (!existing || existing.length === 0) return { spans: existing, count: 0 };
+  let count = 0;
+  const next: NativeCompactionSpan[] = existing.map((item: NativeCompactionSpan): NativeCompactionSpan => {
+    const cloned = copyCompactionSpan(item);
+    if (cloned.disabled !== true) {
+      cloned.disabled = true;
+      count += 1;
+    }
+    return cloned;
+  });
+  return { spans: next, count: count };
+}
+
+export function enableDisabledNativeCompactionSpans(
+  existing: NativeCompactionSpan[] | undefined): NativeCompactionMutationResult {
+  if (!existing || existing.length === 0) return { spans: existing, count: 0 };
+  let count = 0;
+  const next: NativeCompactionSpan[] = existing.map((item: NativeCompactionSpan): NativeCompactionSpan => {
+    const cloned = copyCompactionSpan(item);
+    if (cloned.disabled === true) {
+      cloned.disabled = undefined;
+      count += 1;
+    }
+    return cloned;
+  });
+  return { spans: next, count: count };
+}
+
+export function exportSelectedNativeRoundsMarkdown(session: NativeConversation,
+  roundIndices: number[], locale: NativeLocale): string {
+  const rounds = extractNativeContextRounds(session);
+  const validIndices: number[] = roundIndices
+    .filter((idx: number): boolean => idx >= 0 && idx < rounds.length)
+    .sort((a: number, b: number): number => a - b);
+  const isEn = locale === 'en-US';
+  const title = session.title.trim() ? session.title.trim() : (isEn ? 'Untitled Chat' : '未命名对话');
+  const lines: string[] = [`# ${title}`, ''];
+  for (const idx of validIndices) {
+    const round = rounds[idx];
+    lines.push(isEn ? `## Round ${idx + 1}` : `## 第 ${idx + 1} 轮`, '');
+    lines.push(isEn ? '### User' : '### 用户');
+    const qText = round.question.content.trim();
+    lines.push(qText ? qText : (isEn ? '*(Attachment)*' : '*（附件）*'), '');
+    lines.push(isEn ? '### Assistant' : '### 助手');
+    lines.push(assistantContextText(round.reply).trim(), '');
+  }
+  return lines.join('\n');
+}
+
+export function buildFilteredConversationForRounds(session: NativeConversation,
+  roundIndices: number[], locale: NativeLocale): NativeConversation | null {
+  const rounds = extractNativeContextRounds(session);
+  const validIndices: number[] = roundIndices
+    .filter((idx: number): boolean => idx >= 0 && idx < rounds.length)
+    .sort((a: number, b: number): number => a - b);
+  if (validIndices.length === 0) return null;
+
+  const pickedMessages: NativeConversationMessage[] = [];
+  for (let i = 0; i < validIndices.length; i++) {
+    const round = rounds[validIndices[i]];
+    const prevReplyId: string | null = pickedMessages.length > 0
+      ? pickedMessages[pickedMessages.length - 1].id
+      : null;
+    const userNode: NativeConversationMessage = {
+      id: round.question.id,
+      role: 'user',
+      content: round.question.content,
+      reasoning: round.question.reasoning,
+      createdAt: round.question.createdAt,
+      parentId: prevReplyId,
+      selectedChildId: round.reply.id,
+      files: round.question.files,
+    };
+    if (pickedMessages.length > 0) {
+      pickedMessages[pickedMessages.length - 1].selectedChildId = userNode.id;
+    }
+    const replyNode: NativeConversationMessage = {
+      id: round.reply.id,
+      role: 'assistant',
+      content: round.reply.content,
+      reasoning: round.reply.reasoning,
+      createdAt: round.reply.createdAt,
+      parentId: userNode.id,
+      selectedChildId: undefined,
+      status: round.reply.status,
+      model: round.reply.model,
+      stopReason: round.reply.stopReason,
+      thinking: round.reply.thinking,
+      search: round.reply.search,
+      sources: round.reply.sources,
+      citations: round.reply.citations,
+      toolTimeline: round.reply.toolTimeline,
+      readLinks: round.reply.readLinks,
+      prefillBlocks: round.reply.prefillBlocks,
+    };
+    pickedMessages.push(userNode, replyNode);
+  }
+
+  const isEn = locale === 'en-US';
+  const baseTitle = session.title.trim() ? session.title.trim() : (isEn ? 'Chat' : '对话');
+  const exportTitle = validIndices.length === rounds.length
+    ? baseTitle
+    : (isEn ? `${baseTitle} (${validIndices.length} rounds)` : `${baseTitle}（选段 ${validIndices.length} 轮）`);
+
+  return {
+    id: util.generateRandomUUID(true),
+    title: exportTitle,
+    createdAt: session.createdAt,
+    updatedAt: Date.now(),
+    rootMessageId: pickedMessages[0].id,
+    messages: pickedMessages,
+    archiveJson: session.archiveJson,
+  };
+}
+
+export class NativeCompactionRunner {
+  private aborted: boolean = false;
+  private readonly activeClients: Set<NativeChatClient> = new Set<NativeChatClient>();
+
+  abort(): void {
+    this.aborted = true;
+    this.activeClients.forEach((client: NativeChatClient): void => {
+      client.cancel();
+    });
+    this.activeClients.clear();
+  }
+
+  isAborted(): boolean {
+    return this.aborted;
+  }
+
+  private async summarizeTarget(baseConfig: NativeChatConfig, target: NativeCompactionTarget,
+    source: 'auto' | 'manual'): Promise<NativeCompactionSpan> {
+    const client = new NativeChatClient();
+    this.activeClients.add(client);
+    try {
+      const config: NativeChatConfig = {
+        baseUrl: baseConfig.baseUrl,
+        apiKey: baseConfig.apiKey,
+        model: baseConfig.model,
+        protocol: baseConfig.protocol,
+        accountToken: baseConfig.accountToken,
+        system: systemPromptForCompactionScene(target.scene),
+        thinking: false,
+        search: false,
+        omitExtended: true,
+        requestTitle: false,
+      };
+      const promptMsg: NativeChatMessage = {
+        role: 'user',
+        content: formatTranscriptForNativeCompaction(target),
+      };
+      let rawText = '';
+      await client.send(config, [promptMsg], (content: string, _reasoning: string): void => {
+        if (content) {
+          rawText += content;
+        }
+      });
+      if (this.aborted) {
+        throw new Error('aborted');
+      }
+      const parsed = parseNativeSummaryAndKeywords(rawText);
+      if (!parsed.summary.trim()) {
+        throw new Error('empty_compaction_summary');
+      }
+      const now = Date.now();
+      return {
+        id: util.generateRandomUUID(true),
+        startMessageId: target.startMessageId,
+        endMessageId: target.endMessageId,
+        coveredRounds: target.rounds.length,
+        originalTokensEstimate: target.originalTokensEstimate,
+        summaryTokensEstimate: estimateNativeTextTokens(parsed.summary),
+        title: target.title,
+        summary: parsed.summary,
+        keywords: parsed.keywords.length > 0 ? parsed.keywords : undefined,
+        createdAt: now,
+        updatedAt: now,
+        source: source,
+      };
+    } finally {
+      this.activeClients.delete(client);
+    }
+  }
+
+  async runTargets(
+    baseConfig: NativeChatConfig,
+    initialTargets: NativeCompactionTarget[],
+    source: 'auto' | 'manual',
+    onSpanCompleted: (span: NativeCompactionSpan) => void,
+    onProgress?: (progress: NativeCompactionProgress) => void
+  ): Promise<NativeCompactionOutcome> {
+    if (initialTargets.length === 0) {
+      return { status: 'empty', succeeded: 0, failed: 0, total: 0 };
+    }
+    const queue: NativeCompactionTarget[] = initialTargets.slice();
+    let totalCount = queue.length;
+    let doneCount = 0;
+    let succeeded = 0;
+    let failed = 0;
+    let quotaExhausted = false;
+    let firstErrorCode: number | undefined = undefined;
+    let firstErrorMsg: string | undefined = undefined;
+
+    onProgress?.({ done: 0, total: totalCount });
+
+    const worker = async (): Promise<void> => {
+      while (!this.aborted && !quotaExhausted) {
+        const nextTarget = queue.shift();
+        if (!nextTarget) break;
+        try {
+          const span = await this.summarizeTarget(baseConfig, nextTarget, source);
+          if (this.aborted) break;
+          succeeded += 1;
+          doneCount += 1;
+          onSpanCompleted(span);
+          onProgress?.({ done: doneCount, total: totalCount });
+        } catch (err) {
+          if (this.aborted) break;
+          const status = err instanceof NativeModelError ? err.status : undefined;
+          const isPayloadTooLarge = status === 400 || status === 413 ||
+            (err instanceof NativeModelError && err.inputLimit);
+          if (isPayloadTooLarge) {
+            const split = splitNativeCompactionTarget(nextTarget);
+            if (split) {
+              queue.unshift(split.left, split.right);
+              totalCount += 1;
+              onProgress?.({ done: doneCount, total: totalCount });
+              continue;
+            }
+          }
+          if (status === 402) {
+            quotaExhausted = true;
+          }
+          failed += 1;
+          doneCount += 1;
+          if (firstErrorCode === undefined && status !== undefined) {
+            firstErrorCode = status;
+          }
+          if (firstErrorMsg === undefined && err instanceof Error) {
+            firstErrorMsg = err.message;
+          }
+          onProgress?.({ done: doneCount, total: totalCount });
+        }
+      }
+    };
+
+    const workerCount = Math.min(BATCH_COMPACT_CONCURRENCY, Math.max(1, queue.length));
+    const workers: Promise<void>[] = [];
+    for (let i = 0; i < workerCount; i++) {
+      workers.push(worker());
+    }
+    await Promise.all(workers);
+
+    if (this.aborted) {
+      return { status: 'aborted', succeeded: succeeded, failed: failed, total: totalCount };
+    }
+    const finalStatus: NativeCompactionOutcomeStatus =
+      succeeded > 0 && failed === 0 ? 'success'
+        : (succeeded > 0 ? 'partial' : 'failed');
+    return {
+      status: finalStatus,
+      succeeded: succeeded,
+      failed: failed,
+      total: totalCount,
+      errorCode: firstErrorCode,
+      errorMessage: firstErrorMsg,
+    };
+  }
+}

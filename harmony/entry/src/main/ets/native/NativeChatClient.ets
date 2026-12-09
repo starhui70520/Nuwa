@@ -2,6 +2,7 @@ import { url, util } from '@kit.ArkTS';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { http } from '@kit.NetworkKit';
 import { allowsKeylessNativeApi } from './NativeApiCredential';
+import { NativeMessageUsage } from './NativeConversation';
 import { NativeReadLink } from './NativeReadLinks';
 import { NativePrefillBlock } from './NativeReplyPrefill';
 
@@ -31,6 +32,7 @@ export interface NativeReplyOutcome {
   thinkingSignature: string;
   prefillBlocks?: NativePrefillBlock[];
   title?: string;
+  usage?: NativeMessageUsage;
 }
 
 export interface NativeReplyPrefill {
@@ -118,10 +120,16 @@ interface ChatError {
   message?: string;
 }
 
+interface OpenAIChunkUsage {
+  prompt_tokens?: number;
+  completion_tokens?: number;
+}
+
 interface ChatChunk {
   choices?: ChatChoice[];
   error?: ChatError;
   message?: string;
+  usage?: OpenAIChunkUsage;
 }
 
 interface GeminiInlineData {
@@ -192,11 +200,17 @@ interface GeminiErrorBody {
   code?: number;
 }
 
+interface GeminiUsageMetadata {
+  promptTokenCount?: number;
+  candidatesTokenCount?: number;
+}
+
 interface GeminiResponseChunk {
   candidates?: GeminiCandidate[];
   promptFeedback?: GeminiPromptFeedback;
   error?: GeminiErrorBody;
   message?: string;
+  usageMetadata?: GeminiUsageMetadata;
 }
 
 interface SyntheticThinkingBlock {
@@ -319,6 +333,17 @@ interface AnthropicCitation {
   title?: string | null;
 }
 
+interface AnthropicUsage {
+  input_tokens?: number;
+  cache_creation_input_tokens?: number;
+  cache_read_input_tokens?: number;
+  output_tokens?: number;
+}
+
+interface AnthropicStartedMessage {
+  usage?: AnthropicUsage;
+}
+
 interface AnthropicDeltaEvent {
   type?: string;
   index?: number;
@@ -326,6 +351,7 @@ interface AnthropicDeltaEvent {
   content_block?: AnthropicStartedBlock;
   error?: AnthropicEventError;
   message?: Object;
+  usage?: AnthropicUsage;
 }
 
 interface AnthropicThinking {
@@ -1004,8 +1030,21 @@ class ChatStream {
       thinkingSignature: this.outcome.thinkingSignature,
       prefillBlocks: this.outcome.stopReason === 'refusal' ? [] : this.prefillBlocks.slice(),
       title: this.outcome.title,
+      usage: this.outcome.usage
+        ? { inputTokens: this.outcome.usage.inputTokens, outputTokens: this.outcome.usage.outputTokens }
+        : undefined,
     };
     return current;
+  }
+
+  private recordUsage(inputTokens: number, outputTokens: number): void {
+    const prevInput = this.outcome.usage?.inputTokens ?? 0;
+    const prevOutput = this.outcome.usage?.outputTokens ?? 0;
+    const nextInput = Number.isSafeInteger(inputTokens) && inputTokens > 0 ? inputTokens : prevInput;
+    const nextOutput = Number.isSafeInteger(outputTokens) && outputTokens > 0 ? outputTokens : prevOutput;
+    if (nextInput > 0 || nextOutput > 0) {
+      this.outcome.usage = { inputTokens: nextInput, outputTokens: nextOutput };
+    }
   }
 
   private emitAnthropicEvent(data: string): void {
@@ -1125,6 +1164,9 @@ class ChatStream {
       const message = chunk.error?.message ?? chunk.message;
       throw new ChatStreamError('stream', typeof message === 'string' && message ? message : '服务端报告了流式错误');
     }
+    if (chunk.usage) {
+      this.recordUsage(chunk.usage.prompt_tokens ?? 0, chunk.usage.completion_tokens ?? 0);
+    }
     const choice = chunk.choices?.[0];
     const finish = choice?.finish_reason;
     if (finish) {
@@ -1162,6 +1204,12 @@ class ChatStream {
     if (chunk.error || eventName === 'error') {
       const message = chunk.error?.message ?? chunk.message;
       throw new ChatStreamError('stream', typeof message === 'string' && message ? message : '服务端报告了流式错误');
+    }
+    if (chunk.usageMetadata) {
+      this.recordUsage(
+        chunk.usageMetadata.promptTokenCount ?? 0,
+        chunk.usageMetadata.candidatesTokenCount ?? 0
+      );
     }
     if (chunk.promptFeedback?.blockReason && (!chunk.candidates || chunk.candidates.length === 0)) {
       this.outcome.stopReason = 'refusal';
@@ -1316,6 +1364,12 @@ class ChatStream {
     }
     const delta = event.delta;
     if (event.type === 'message_delta') {
+      if (event.usage) {
+        const inTok = (event.usage.input_tokens ?? 0) +
+          (event.usage.cache_creation_input_tokens ?? 0) +
+          (event.usage.cache_read_input_tokens ?? 0);
+        this.recordUsage(inTok, event.usage.output_tokens ?? 0);
+      }
       const reason = delta?.stop_reason;
       if (typeof reason === 'string' && ANTHROPIC_STOP_REASONS.has(reason)) {
         this.outcome.stopReason = reason;
@@ -1332,7 +1386,16 @@ class ChatStream {
       return;
     }
     if (event.type === 'message_start') {
-      if (isRecord(event.message)) this.emitAnthropicEvent(data);
+      if (isRecord(event.message)) {
+        const started = event.message as AnthropicStartedMessage;
+        if (started.usage) {
+          const inTok = (started.usage.input_tokens ?? 0) +
+            (started.usage.cache_creation_input_tokens ?? 0) +
+            (started.usage.cache_read_input_tokens ?? 0);
+          this.recordUsage(inTok, started.usage.output_tokens ?? 0);
+        }
+        this.emitAnthropicEvent(data);
+      }
       return;
     }
     const index = event.index ?? -1;

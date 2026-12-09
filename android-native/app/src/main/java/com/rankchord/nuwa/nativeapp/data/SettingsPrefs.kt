@@ -1,6 +1,9 @@
 package com.rankchord.nuwa.nativeapp.data
 
 import android.content.Context
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.Base64
 import com.rankchord.nuwa.nativeapp.model.AccountBalance
 import com.rankchord.nuwa.nativeapp.model.ApiProtocol
 import com.rankchord.nuwa.nativeapp.model.AppLocale
@@ -13,9 +16,75 @@ import com.rankchord.nuwa.nativeapp.model.SpeechEngine
 import com.rankchord.nuwa.nativeapp.model.ThemeMode
 import com.rankchord.nuwa.nativeapp.model.TtsVoice
 import com.rankchord.nuwa.nativeapp.model.UserLocation
+import com.rankchord.nuwa.nativeapp.model.VisualEffectMode
 import org.json.JSONArray
 import org.json.JSONObject
+import java.security.KeyStore
 import java.util.UUID
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
+
+private object NuwaSecretVault {
+    private const val KEYSTORE_PROVIDER = "AndroidKeyStore"
+    private const val KEY_ALIAS = "nuwa_native_master_aes_v1"
+    private const val PREFIX = "enc:v1:"
+    private const val GCM_TAG_BITS = 128
+
+    @Synchronized
+    private fun getOrCreateSecretKey(): SecretKey? = runCatching {
+        val ks = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
+        val existing = ks.getEntry(KEY_ALIAS, null) as? KeyStore.SecretKeyEntry
+        if (existing != null) return@runCatching existing.secretKey
+
+        val keyGen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE_PROVIDER)
+        val spec = KeyGenParameterSpec.Builder(
+            KEY_ALIAS,
+            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+        )
+            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+            .setKeySize(256)
+            .build()
+        keyGen.init(spec)
+        keyGen.generateKey()
+    }.getOrNull()
+
+    fun encrypt(plainText: String): String {
+        if (plainText.isEmpty()) return ""
+        if (plainText.startsWith(PREFIX)) return plainText
+        val key = getOrCreateSecretKey() ?: return plainText
+        return runCatching {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.ENCRYPT_MODE, key)
+            val iv = cipher.iv
+            val cipherBytes = cipher.doFinal(plainText.toByteArray(Charsets.UTF_8))
+            val ivB64 = Base64.encodeToString(iv, Base64.NO_WRAP)
+            val ctB64 = Base64.encodeToString(cipherBytes, Base64.NO_WRAP)
+            "$PREFIX$ivB64:$ctB64"
+        }.getOrDefault(plainText)
+    }
+
+    fun decrypt(stored: String): Pair<String, Boolean> {
+        if (stored.isEmpty()) return "" to false
+        if (!stored.startsWith(PREFIX)) {
+            // Legacy plaintext secret -> return value and flag for transparent upgrade encryption
+            return stored to true
+        }
+        val payload = stored.removePrefix(PREFIX)
+        val sep = payload.indexOf(':')
+        if (sep <= 0) return "" to false
+        val key = getOrCreateSecretKey() ?: return "" to false
+        return runCatching {
+            val iv = Base64.decode(payload.substring(0, sep), Base64.NO_WRAP)
+            val cipherBytes = Base64.decode(payload.substring(sep + 1), Base64.NO_WRAP)
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, iv))
+            String(cipher.doFinal(cipherBytes), Charsets.UTF_8) to false
+        }.getOrDefault("" to false)
+    }
+}
 
 class SettingsPrefs(context: Context) {
     private val prefs = context.applicationContext.getSharedPreferences("nuwa_native_settings_v2", Context.MODE_PRIVATE)
@@ -28,11 +97,28 @@ class SettingsPrefs(context: Context) {
             prefs.edit().putString("nuwa.rcDeviceId", deviceId).apply()
         }
 
-        val apiKey = secrets.getString("nuwa_api_key", "").orEmpty()
-        val dshToken = secrets.getString("nuwa_dsh_token", "").orEmpty()
-        val rcAccessToken = secrets.getString("nuwa_rc_access_token", "").orEmpty()
-        val rcRefreshToken = secrets.getString("nuwa_rc_refresh_token", "").orEmpty()
-        val rcRankaiApiKey = secrets.getString("nuwa_rc_rankai_api_key", "").orEmpty()
+        var needsSecretMigration = false
+        fun readSecret(key: String): String {
+            val raw = secrets.getString(key, "").orEmpty()
+            val (plain, wasLegacyPlain) = NuwaSecretVault.decrypt(raw)
+            if (wasLegacyPlain && plain.isNotEmpty()) needsSecretMigration = true
+            return plain
+        }
+
+        val apiKey = readSecret("nuwa_api_key")
+        val dshToken = readSecret("nuwa_dsh_token")
+        val rcAccessToken = readSecret("nuwa_rc_access_token")
+        val rcRefreshToken = readSecret("nuwa_rc_refresh_token")
+        val rcRankaiApiKey = readSecret("nuwa_rc_rankai_api_key")
+        if (needsSecretMigration) {
+            secrets.edit()
+                .putString("nuwa_api_key", NuwaSecretVault.encrypt(apiKey))
+                .putString("nuwa_dsh_token", NuwaSecretVault.encrypt(dshToken))
+                .putString("nuwa_rc_access_token", NuwaSecretVault.encrypt(rcAccessToken))
+                .putString("nuwa_rc_refresh_token", NuwaSecretVault.encrypt(rcRefreshToken))
+                .putString("nuwa_rc_rankai_api_key", NuwaSecretVault.encrypt(rcRankaiApiKey))
+                .apply()
+        }
         val rcUser = decodeUser(prefs.getString("nuwa.rcUser", null))
         val isRcSignedIn = (rcRefreshToken.isNotBlank() || rcAccessToken.isNotBlank()) && !rcUser?.id.isNullOrBlank()
 
@@ -80,6 +166,7 @@ class SettingsPrefs(context: Context) {
             location = decodeLocation(prefs.getString("nuwa.location", null)),
             locale = AppLocale.fromKey(prefs.getString("nuwa.locale", AppLocale.ZH_CN.key)),
             themeMode = ThemeMode.fromKey(prefs.getString("nuwa.themePreference", ThemeMode.SYSTEM.key)),
+            visualEffectMode = VisualEffectMode.fromKey(prefs.getString("nuwa.visualEffectMode", VisualEffectMode.AUTO.key)),
             chatFontSize = fontSize,
             followSystemFontScale = prefs.getBoolean("nuwa.followSystemFontScale", false),
             useClassicTextViewForThemeFont = prefs.getBoolean("nuwa.useClassicTextViewV2", false),
@@ -90,11 +177,11 @@ class SettingsPrefs(context: Context) {
 
     fun save(settings: AppSettings) {
         secrets.edit()
-            .putString("nuwa_api_key", settings.apiKey)
-            .putString("nuwa_dsh_token", settings.dshToken)
-            .putString("nuwa_rc_access_token", settings.rcAccessToken)
-            .putString("nuwa_rc_refresh_token", settings.rcRefreshToken)
-            .putString("nuwa_rc_rankai_api_key", settings.rcRankaiApiKey)
+            .putString("nuwa_api_key", NuwaSecretVault.encrypt(settings.apiKey))
+            .putString("nuwa_dsh_token", NuwaSecretVault.encrypt(settings.dshToken))
+            .putString("nuwa_rc_access_token", NuwaSecretVault.encrypt(settings.rcAccessToken))
+            .putString("nuwa_rc_refresh_token", NuwaSecretVault.encrypt(settings.rcRefreshToken))
+            .putString("nuwa_rc_rankai_api_key", NuwaSecretVault.encrypt(settings.rcRankaiApiKey))
             .apply()
 
         prefs.edit()
@@ -122,6 +209,7 @@ class SettingsPrefs(context: Context) {
             .putString("nuwa.location", encodeLocation(settings.location))
             .putString("nuwa.locale", settings.locale.key)
             .putString("nuwa.themePreference", settings.themeMode.key)
+            .putString("nuwa.visualEffectMode", settings.visualEffectMode.key)
             .putFloat("nuwa.chatFontSize", settings.chatFontSize)
             .putBoolean("nuwa.followSystemFontScale", settings.followSystemFontScale)
             .putBoolean("nuwa.useClassicTextViewV2", settings.useClassicTextViewForThemeFont)

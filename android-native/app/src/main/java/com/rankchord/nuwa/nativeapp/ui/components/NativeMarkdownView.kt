@@ -15,7 +15,6 @@ import android.text.style.SubscriptSpan
 import android.text.style.SuperscriptSpan
 import android.text.style.TypefaceSpan
 import android.text.style.UnderlineSpan
-import android.util.LruCache
 import android.util.TypedValue
 import android.widget.TextView
 import androidx.compose.foundation.background
@@ -122,6 +121,8 @@ internal fun splitMarkdownSegments(raw: String): List<MdSegment> {
     val proseBuf = StringBuilder()
     val codeBuf = StringBuilder()
     var inCode = false
+    var fenceChar = '`'
+    var fenceLen = 3
     var codeLang = ""
 
     fun flushProse() {
@@ -132,18 +133,32 @@ internal fun splitMarkdownSegments(raw: String): List<MdSegment> {
 
     for (line in lines) {
         val trimmed = line.trimStart()
-        if (trimmed.startsWith("```")) {
-            if (!inCode) {
+        if (!inCode && (trimmed.startsWith("```") || trimmed.startsWith("~~~"))) {
+            val ch = trimmed[0]
+            val len = trimmed.takeWhile { it == ch }.length
+            val rest = trimmed.drop(len)
+            if (ch == '`' && rest.contains('`') && !rest.trimEnd().endsWith("`".repeat(len))) {
+                if (proseBuf.isNotEmpty()) proseBuf.append('\n')
+                proseBuf.append(line)
+            } else if (rest.trimEnd().endsWith(ch.toString().repeat(len)) && rest.trimEnd().length > len) {
+                flushProse()
+                val inner = rest.trimEnd().dropLast(len).trim()
+                segments.add(MdSegment.CodeBlock("", inner))
+            } else {
                 flushProse()
                 inCode = true
-                codeLang = trimmed.removePrefix("```").trim()
+                fenceChar = ch
+                fenceLen = len
+                codeLang = rest.trim()
                 codeBuf.clear()
-            } else {
-                segments.add(MdSegment.CodeBlock(codeLang, codeBuf.toString().trimEnd('\n')))
-                codeBuf.clear()
-                inCode = false
-                codeLang = ""
             }
+        } else if (inCode && trimmed.startsWith(fenceChar.toString().repeat(fenceLen)) &&
+            trimmed.trimEnd().all { it == fenceChar }
+        ) {
+            segments.add(MdSegment.CodeBlock(codeLang, codeBuf.toString().trimEnd('\n')))
+            codeBuf.clear()
+            inCode = false
+            codeLang = ""
         } else if (inCode) {
             if (codeBuf.isNotEmpty()) codeBuf.append('\n')
             codeBuf.append(line)
@@ -207,9 +222,23 @@ sealed class NuwaMdBlock {
     }
 }
 
-private val markdownBlocksCache = LruCache<String, List<NuwaMdBlock>>(256)
-private val inlineAnnotatedCache = LruCache<String, AnnotatedString>(1024)
-private val codeHighlightCache = LruCache<String, AnnotatedString>(128)
+private class NuwaMemCache<K : Any, V : Any>(private val maxEntries: Int) {
+    private val map = object : LinkedHashMap<K, V>(maxEntries, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<K, V>?): Boolean = size > maxEntries
+    }
+
+    @Synchronized
+    fun get(key: K): V? = map[key]
+
+    @Synchronized
+    fun put(key: K, value: V) {
+        map[key] = value
+    }
+}
+
+private val markdownBlocksCache = NuwaMemCache<String, List<NuwaMdBlock>>(256)
+private val inlineAnnotatedCache = NuwaMemCache<String, AnnotatedString>(1024)
+private val codeHighlightCache = NuwaMemCache<String, AnnotatedString>(128)
 
 fun parseMarkdownBlocksCached(rawInput: String): List<NuwaMdBlock> {
     if (rawInput.isEmpty()) return emptyList()
@@ -255,19 +284,40 @@ internal fun parseMarkdownBlocks(rawInput: String): List<NuwaMdBlock> {
             continue
         }
 
-        // Fenced code block
-        if (trimmed.startsWith("```")) {
-            flushPara()
-            val lang = trimmed.removePrefix("```").trim()
-            val codeBuf = mutableListOf<String>()
-            i += 1
-            while (i < lines.size && !lines[i].trimStart().startsWith("```")) {
-                codeBuf.add(lines[i])
-                i += 1
+        // Fenced code block (supports ```, ~~~, and 4+ nested backtick/tilde fences + single-line fences)
+        val fenceChar = trimmed.firstOrNull()
+        if (fenceChar == '`' || fenceChar == '~') {
+            val fenceLen = trimmed.takeWhile { it == fenceChar }.length
+            if (fenceLen >= 3) {
+                val fenceToken = fenceChar.toString().repeat(fenceLen)
+                val afterOpen = trimmed.substring(fenceLen)
+                // Single-line closed fence e.g. ```text```
+                if (afterOpen.endsWith(fenceToken) && afterOpen.length > fenceLen) {
+                    val inner = afterOpen.dropLast(fenceLen).trim()
+                    flushPara()
+                    result.add(NuwaMdBlock.Code("", inner))
+                    i += 1
+                    continue
+                }
+                if (fenceChar == '~' || !afterOpen.contains('`')) {
+                    flushPara()
+                    val lang = afterOpen.trim().split(Regex("\\s+")).firstOrNull().orEmpty()
+                    val codeBuf = mutableListOf<String>()
+                    i += 1
+                    while (i < lines.size) {
+                        val candidate = lines[i].trim()
+                        val closeLen = candidate.takeWhile { it == fenceChar }.length
+                        if (closeLen >= fenceLen && candidate.length == closeLen) {
+                            i += 1
+                            break
+                        }
+                        codeBuf.add(lines[i])
+                        i += 1
+                    }
+                    result.add(NuwaMdBlock.Code(lang, codeBuf.joinToString("\n")))
+                    continue
+                }
             }
-            if (i < lines.size) i += 1
-            result.add(NuwaMdBlock.Code(lang, codeBuf.joinToString("\n")))
-            continue
         }
 
         // Block math $$...$$ or \[...\]
@@ -523,36 +573,89 @@ object LatexFormatter {
         '+' to '₊', '-' to '₋', '=' to '₌', '(' to '₍', ')' to '₎', 'a' to 'ₐ', 'e' to 'ₑ', 'i' to 'ᵢ', 'n' to 'ₙ', 'x' to 'ₓ',
     )
 
+    data class ColorboxCard(
+        val accentHex: String?,
+        val body: String,
+    )
+
+    fun extractColorboxCard(raw: String): ColorboxCard? {
+        val clean = raw.trim()
+            .removePrefix("$$").removeSuffix("$$")
+            .removePrefix("\\[").removeSuffix("\\]")
+            .trim()
+        val fMatch = Regex("""^\\fcolorbox\{([^}]*)\}\{([^}]*)\}\{([\s\S]+)\}$""").matchEntire(clean)
+        if (fMatch != null) {
+            return ColorboxCard(
+                accentHex = fMatch.groupValues[1].ifBlank { fMatch.groupValues[2] },
+                body = toReadableMath(fMatch.groupValues[3]),
+            )
+        }
+        val cMatch = Regex("""^\\colorbox\{([^}]*)\}\{([\s\S]+)\}$""").matchEntire(clean)
+        if (cMatch != null) {
+            return ColorboxCard(
+                accentHex = cMatch.groupValues[1],
+                body = toReadableMath(cMatch.groupValues[2]),
+            )
+        }
+        return null
+    }
+
     fun toReadableMath(raw: String): String {
         var s = raw.trim()
             .removePrefix("$$").removeSuffix("$$")
             .removePrefix("\\[").removeSuffix("\\]")
-            .replace(Regex("""\\begin\{(?:aligned|align\*?|equation\*?|gather\*?|cases|pmatrix|bmatrix|matrix|array)\}(?:\{[^}]*\})?"""), "")
-            .replace(Regex("""\\end\{(?:aligned|align\*?|equation\*?|gather\*?|cases|pmatrix|bmatrix|matrix|array)\}"""), "")
+            .removePrefix("\\(").removeSuffix("\\)")
+
+        // Format cases environment with left brace prefix per row
+        s = Regex("""\\begin\{cases\}([\s\S]*?)\\end\{cases\}""").replace(s) { m ->
+            m.groupValues[1].trim().split("\\\\")
+                .map { row -> "⎧ " + row.replace("&", "  ").trim() }
+                .joinToString("\n")
+        }
+        // Format matrix/array environments with bracketed rows
+        s = Regex("""\\begin\{(pmatrix|bmatrix|matrix|array)\}(?:\{[^}]*\})?([\s\S]*?)\\end\{\1\}""").replace(s) { m ->
+            val env = m.groupValues[1]
+            val (lBr, rBr) = when (env) {
+                "pmatrix" -> "(" to ")"
+                "bmatrix" -> "[" to "]"
+                else -> "│" to "│"
+            }
+            m.groupValues[2].trim().split("\\\\")
+                .filter { it.isNotBlank() }
+                .map { row -> "$lBr " + row.split("&").joinToString("   ") { it.trim() } + " $rBr" }
+                .joinToString("\n")
+        }
+
+        s = s.replace(Regex("""\\begin\{(?:aligned|align\*?|equation\*?|gather\*?)\}(?:\{[^}]*\})?"""), "")
+            .replace(Regex("""\\end\{(?:aligned|align\*?|equation\*?|gather\*?)\}"""), "")
             .replace("\\\\", "\n")
             .replace("&", "  ")
             .replace("\\left", "")
             .replace("\\right", "")
 
-        // Unwrap \text{...}, \textbf{...}, \mathrm{...}, \mathbf{...}, \colorbox{c}{...}, \textcolor{c}{...}
-        s = Regex("""\\(?:colorbox|textcolor|fcolorbox)\{[^}]*\}(?:\{[^}]*\})?\{([^{}]*)\}""").replace(s) { it.groupValues[1] }
-        s = Regex("""\\(?:text|textbf|textit|mathrm|mathbf|mathit|mathbb|mathcal|operatorname|fbox)\{([^{}]*)\}""").replace(s) { it.groupValues[1] }
-        // Fractions \frac{a}{b} -> (a)/(b)
-        repeat(3) {
-            s = Regex("""\\(?:d|t)?frac\{([^{}]+)\}\{([^{}]+)\}""").replace(s) { m ->
+        // Iteratively unwrap nested \text{...}, \textbf{...}, \mathrm{...}, \colorbox{c}{...}, \textcolor{c}{...}
+        repeat(4) {
+            s = Regex("""\\(?:colorbox|textcolor|fcolorbox)\{[^}]*\}(?:\{[^}]*\})?\{([^{}]*)\}""").replace(s) { it.groupValues[1] }
+            s = Regex("""\\(?:text|textbf|textit|mathrm|mathbf|mathit|mathbb|mathcal|operatorname|fbox|underline|overline)\{([^{}]*)\}""").replace(s) { it.groupValues[1] }
+        }
+        // Fractions \frac{a}{b} -> (a)/(b) across nested levels
+        repeat(4) {
+            s = Regex("""\\(?:d|t|c)?frac\{([^{}]+)\}\{([^{}]+)\}""").replace(s) { m ->
                 val a = m.groupValues[1].trim()
                 val b = m.groupValues[2].trim()
                 val aWrap = if (a.length > 2 && !a.startsWith("(")) "($a)" else a
                 val bWrap = if (b.length > 2 && !b.startsWith("(")) "($b)" else b
-                "$aWrap/$bWrap"
+                "$aWrap / $bWrap"
             }
         }
-        // Sqrt \sqrt{x} -> √(x)
-        s = Regex("""\\sqrt(?:\[([^\]]+)\])?\{([^{}]+)\}""").replace(s) { m ->
-            val deg = m.groupValues[1]
-            val inner = m.groupValues[2]
-            val prefix = if (deg.isNotBlank()) "${toSup(deg)}√" else "√"
-            if (inner.length <= 2) "$prefix$inner" else "$prefix($inner)"
+        // Sqrt \sqrt{x} -> √(x) across nested levels
+        repeat(3) {
+            s = Regex("""\\sqrt(?:\[([^\]]+)\])?\{([^{}]+)\}""").replace(s) { m ->
+                val deg = m.groupValues[1]
+                val inner = m.groupValues[2]
+                val prefix = if (deg.isNotBlank()) "${toSup(deg)}√" else "√"
+                if (inner.length <= 2) "$prefix$inner" else "$prefix($inner)"
+            }
         }
         // Replace \command symbols
         s = Regex("""\\([A-Za-z]+|[,; ])""").replace(s) { m ->
@@ -1038,13 +1141,17 @@ private fun CodeBlockCard(
 @Composable
 private fun LatexBlockCard(formula: String, baseTextSizeSp: Float, selectable: Boolean = false) {
     val palette = LocalNuwaPalette.current
-    val rendered = remember(formula) { LatexFormatter.toReadableMath(formula) }
+    val colorbox = remember(formula) { LatexFormatter.extractColorboxCard(formula) }
+    val rendered = remember(formula, colorbox) { colorbox?.body ?: LatexFormatter.toReadableMath(formula) }
+    val cardFill = if (colorbox != null) palette.toggleActiveFill else palette.controlFill
+    val cardBorder = if (colorbox != null) palette.toggleActiveBorder else palette.controlBorder
+
     Box(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(12.dp))
-            .background(palette.controlFill)
-            .border(0.75.dp, palette.controlBorder, RoundedCornerShape(12.dp))
+            .background(cardFill)
+            .border(0.85.dp, cardBorder, RoundedCornerShape(12.dp))
             .horizontalScroll(rememberScrollState())
             .padding(horizontal = 14.dp, vertical = 12.dp),
         contentAlignment = Alignment.CenterStart,
@@ -1052,9 +1159,9 @@ private fun LatexBlockCard(formula: String, baseTextSizeSp: Float, selectable: B
         val mathText: @Composable () -> Unit = {
             Text(
                 text = rendered,
-                fontSize = (baseTextSizeSp * 1.05f).sp,
+                fontSize = (baseTextSizeSp * if (colorbox != null) 0.96f else 1.05f).sp,
                 lineHeight = (baseTextSizeSp * 1.55f).sp,
-                fontFamily = FontFamily.Serif,
+                fontFamily = if (colorbox != null) NuwaSystemThemeFonts.regular else FontFamily.Serif,
                 color = palette.labelPrimary,
             )
         }

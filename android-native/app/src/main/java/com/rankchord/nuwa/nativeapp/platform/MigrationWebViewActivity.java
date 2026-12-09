@@ -135,7 +135,7 @@ public class MigrationWebViewActivity extends Activity {
         ));
 
         webView = new WebView(this);
-        WebView.setWebContentsDebuggingEnabled(true);
+        WebView.setWebContentsDebuggingEnabled(com.rankchord.nuwa.nativeapp.BuildConfig.DEBUG);
         WebSettings settings = webView.getSettings();
         settings.setJavaScriptEnabled(true);
         settings.setDomStorageEnabled(true);
@@ -458,17 +458,29 @@ public class MigrationWebViewActivity extends Activity {
 
             if (url != null && url.startsWith("blob:")) {
                 String safeUrl = Uri.encode(url);
+                // 512KB chunked Blob.slice streaming (1:1 iOS MigrationWebViewController) — constant <2MB peak RAM even on 500MB+ exports!
                 String js = "(function(){"
                     + "fetch(decodeURIComponent('" + safeUrl + "'))"
                     + ".then(function(r){return r.blob();})"
                     + ".then(function(b){"
-                    + "  var rd=new FileReader();"
-                    + "  rd.onloadend=function(){"
-                    + "    var s=rd.result||'';"
-                    + "    var i=s.indexOf(',');"
-                    + "    window.AndroidMigrationBridge.onBlobDownloaded(i>=0?s.slice(i+1):s," + org.json.JSONObject.quote(fileName) + ");"
-                    + "  };"
-                    + "  rd.readAsDataURL(b);"
+                    + "  var CHUNK=524288, total=b.size||0, offset=0, fileName=" + org.json.JSONObject.quote(fileName) + ";"
+                    + "  window.AndroidMigrationBridge.onBlobStart(fileName, total);"
+                    + "  function next(){"
+                    + "    if(offset>=total){ window.AndroidMigrationBridge.onBlobEnd(fileName); return; }"
+                    + "    var end=Math.min(offset+CHUNK, total);"
+                    + "    var rd=new FileReader();"
+                    + "    rd.onload=function(){"
+                    + "      var s=rd.result||'';"
+                    + "      var i=s.indexOf(',');"
+                    + "      var b64=i>=0?s.slice(i+1):s;"
+                    + "      offset=end;"
+                    + "      window.AndroidMigrationBridge.onBlobChunk(b64, offset, total);"
+                    + "      setTimeout(next, 0);"
+                    + "    };"
+                    + "    rd.onerror=function(e){ window.AndroidMigrationBridge.onBlobError(String(e)); };"
+                    + "    rd.readAsDataURL(b.slice(offset, end));"
+                    + "  }"
+                    + "  next();"
                     + "})"
                     + ".catch(function(e){window.AndroidMigrationBridge.onBlobError(String(e));});"
                     + "})();";
@@ -746,29 +758,140 @@ public class MigrationWebViewActivity extends Activity {
             );
         }
 
+        private File blobPartFile;
+        private FileOutputStream blobPartStream;
+        private boolean blobStreamFailed = false;
+        private long lastBlobProgressMs = 0L;
+
+        private void closeBlobPartStreamQuietly() {
+            if (blobPartStream != null) {
+                try {
+                    blobPartStream.close();
+                } catch (Exception ignored) {
+                }
+                blobPartStream = null;
+            }
+        }
+
         @JavascriptInterface
-        public void onBlobDownloaded(String base64Data, String fileName) {
-            try {
-                byte[] bytes = Base64.decode(base64Data, Base64.DEFAULT);
-                Log.d(TAG, "onBlobDownloaded: bytes=" + bytes.length);
-                if (!isZipMagic(bytes)) {
-                    Log.e(TAG, "Blob is not a ZIP archive");
-                    runOnUiThread(() ->
-                        Toast.makeText(MigrationWebViewActivity.this, "导出的不是有效 ZIP 文件，请重试", Toast.LENGTH_LONG).show()
-                    );
+        public void onBlobStart(String fileName, long totalBytes) {
+            executor.execute(() -> {
+                closeBlobPartStreamQuietly();
+                blobPartFile = new File(getFilesDir(), "pending_migration.zip.part");
+                //noinspection ResultOfMethodCallIgnored
+                blobPartFile.delete();
+                blobStreamFailed = false;
+                lastBlobProgressMs = 0L;
+                try {
+                    blobPartStream = new FileOutputStream(blobPartFile, false);
+                } catch (Exception e) {
+                    Log.e(TAG, "onBlobStart failed", e);
+                    blobStreamFailed = true;
+                }
+            });
+            runOnUiThread(() -> {
+                if (guideView != null) {
+                    guideView.setText("正在流式接收导出包...");
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void onBlobChunk(String base64Chunk, long loadedBytes, long totalBytes) {
+            long now = System.currentTimeMillis();
+            if (now - lastBlobProgressMs >= 160L) {
+                lastBlobProgressMs = now;
+                runOnUiThread(() -> {
+                    if (guideView == null) return;
+                    double curMb = loadedBytes / (1024.0 * 1024.0);
+                    if (totalBytes > 0) {
+                        int pct = (int) Math.min(99L, (loadedBytes * 100L) / totalBytes);
+                        double totMb = totalBytes / (1024.0 * 1024.0);
+                        guideView.setText(String.format(java.util.Locale.US, "正在接收导出包 %d%% (%.1f/%.1f MB)...", pct, curMb, totMb));
+                    } else {
+                        guideView.setText(String.format(java.util.Locale.US, "正在接收导出包 (%.1f MB)...", curMb));
+                    }
+                });
+            }
+            executor.execute(() -> {
+                if (blobStreamFailed || blobPartStream == null) return;
+                try {
+                    byte[] chunk = Base64.decode(base64Chunk, Base64.DEFAULT);
+                    blobPartStream.write(chunk);
+                } catch (Exception e) {
+                    Log.e(TAG, "onBlobChunk write failed", e);
+                    blobStreamFailed = true;
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void onBlobEnd(String fileName) {
+            executor.execute(() -> {
+                closeBlobPartStreamQuietly();
+                File part = blobPartFile;
+                blobPartFile = null;
+                if (blobStreamFailed || part == null || !part.exists()) {
+                    if (part != null) {
+                        //noinspection ResultOfMethodCallIgnored
+                        part.delete();
+                    }
+                    runOnUiThread(() -> {
+                        if (guideView != null) guideView.setText("解析导出包失败");
+                        Toast.makeText(MigrationWebViewActivity.this, "解析导出包失败，请重试", Toast.LENGTH_LONG).show();
+                    });
+                    return;
+                }
+                if (!isZipMagic(part) || !isZipComplete(part)) {
+                    //noinspection ResultOfMethodCallIgnored
+                    part.delete();
+                    runOnUiThread(() -> {
+                        if (guideView != null) guideView.setText("导出的不是有效 ZIP 文件，请重试");
+                        Toast.makeText(MigrationWebViewActivity.this, "导出的不是有效 ZIP 文件，请重试", Toast.LENGTH_LONG).show();
+                    });
                     return;
                 }
                 File outFile = new File(getFilesDir(), "pending_migration.zip");
-                try (FileOutputStream out = new FileOutputStream(outFile)) {
-                    out.write(bytes);
+                if (outFile.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    outFile.delete();
                 }
-                finishWithFile(outFile, fileName);
-            } catch (Exception e) {
-                Log.e(TAG, "onBlobDownloaded failed", e);
-                runOnUiThread(() ->
-                    Toast.makeText(MigrationWebViewActivity.this, "解析导出包失败", Toast.LENGTH_LONG).show()
-                );
-            }
+                if (!part.renameTo(outFile)) {
+                    //noinspection ResultOfMethodCallIgnored
+                    part.delete();
+                    runOnUiThread(() ->
+                        Toast.makeText(MigrationWebViewActivity.this, "保存导出包失败", Toast.LENGTH_LONG).show()
+                    );
+                    return;
+                }
+                String safeName = (fileName != null && fileName.toLowerCase().endsWith(".zip")) ? fileName : "deepseek_data.zip";
+                finishWithFile(outFile, safeName);
+            });
+        }
+
+        @JavascriptInterface
+        public void onBlobDownloaded(String base64Data, String fileName) {
+            executor.execute(() -> {
+                try {
+                    byte[] bytes = Base64.decode(base64Data, Base64.DEFAULT);
+                    if (!isZipMagic(bytes)) {
+                        runOnUiThread(() ->
+                            Toast.makeText(MigrationWebViewActivity.this, "导出的不是有效 ZIP 文件，请重试", Toast.LENGTH_LONG).show()
+                        );
+                        return;
+                    }
+                    File outFile = new File(getFilesDir(), "pending_migration.zip");
+                    try (FileOutputStream out = new FileOutputStream(outFile)) {
+                        out.write(bytes);
+                    }
+                    finishWithFile(outFile, fileName);
+                } catch (Exception e) {
+                    Log.e(TAG, "onBlobDownloaded failed", e);
+                    runOnUiThread(() ->
+                        Toast.makeText(MigrationWebViewActivity.this, "解析导出包失败", Toast.LENGTH_LONG).show()
+                    );
+                }
+            });
         }
 
         @JavascriptInterface

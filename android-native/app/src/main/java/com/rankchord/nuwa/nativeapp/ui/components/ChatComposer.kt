@@ -17,17 +17,22 @@ import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -54,19 +59,14 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.AttachFile
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Description
-import androidx.compose.material.icons.rounded.GraphicEq
-import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.PhotoLibrary
-import androidx.compose.material.icons.rounded.Psychology
 import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -75,15 +75,27 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.withTransform
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -106,6 +118,8 @@ import com.rankchord.nuwa.nativeapp.service.SpeechUiState
 import com.rankchord.nuwa.nativeapp.ui.theme.LocalNuwaPalette
 import com.rankchord.nuwa.nativeapp.ui.theme.nuwaGlassSurface
 import com.rankchord.nuwa.nativeapp.ui.theme.nuwaPillSurface
+import com.rankchord.nuwa.nativeapp.ui.theme.nuwaTactileClickable
+import com.rankchord.nuwa.nativeapp.ui.theme.nuwaTactilePress
 import kotlin.math.abs
 import kotlin.math.sin
 
@@ -116,7 +130,9 @@ fun ChatComposer(
     thinkingEnabled: Boolean,
     searchEnabled: Boolean,
     isAttachmentPanelOpen: Boolean,
+    isInlineCameraOpen: Boolean = false,
     locale: AppLocale,
+    hasActiveCredential: Boolean = true,
     canSend: Boolean,
     isGenerating: Boolean,
     speechState: SpeechUiState,
@@ -128,7 +144,12 @@ fun ChatComposer(
     onToggleThinking: () -> Unit,
     onToggleSearch: () -> Unit,
     onToggleAttachmentPanel: (Boolean) -> Unit,
+    onToggleInlineCamera: (Boolean) -> Unit = {},
+    onPickInlineCameraBytes: (ByteArray, String) -> Unit = { _, _ -> },
     onStartVoice: () -> Unit,
+    onStartHoldVoice: () -> Boolean = { false },
+    onHoldCancelChange: (Boolean) -> Unit = {},
+    onReleaseHoldVoice: () -> Unit = {},
     onFinishVoice: () -> Unit,
     onCancelVoice: () -> Unit,
     onPickCamera: () -> Unit,
@@ -150,12 +171,85 @@ fun ChatComposer(
     var hasPhotoPermission by remember { mutableStateOf(hasGalleryReadPermission(context)) }
     var requestedPermOnce by remember { mutableStateOf(false) }
     var permReloadTick by remember { mutableStateOf(0) }
+    var pendingCapturedPhoto by remember { mutableStateOf<InlineCapturedPhotoData?>(null) }
+    var autoSendExpectedCount by remember { mutableStateOf<Int?>(null) }
+    var isTextFieldFocused by remember { mutableStateOf(false) }
+    var isHoldBarMode by remember { mutableStateOf(false) }
+    var requestKeyboardAfterExitHoldBar by remember { mutableStateOf(false) }
+    val textFieldFocusRequester = remember { FocusRequester() }
+
+    LaunchedEffect(isHoldBarMode, requestKeyboardAfterExitHoldBar) {
+        if (!isHoldBarMode && requestKeyboardAfterExitHoldBar) {
+            requestKeyboardAfterExitHoldBar = false
+            runCatching { textFieldFocusRequester.requestFocus() }
+            keyboard?.show()
+        }
+    }
+
+    val isHoldOverlayVisible = speechState.isHoldToTalk && (speechState.isRecording || speechState.isTranscribing)
+    val composerAlpha by animateFloatAsState(
+        targetValue = if (isHoldOverlayVisible) 0f else 1f,
+        animationSpec = tween(160),
+        label = "holdComposerAlpha",
+    )
+    val onStartHoldVoiceState = rememberUpdatedState(onStartHoldVoice)
+    val onHoldCancelChangeState = rememberUpdatedState(onHoldCancelChange)
+    val onReleaseHoldVoiceState = rememberUpdatedState(onReleaseHoldVoice)
+    val onStartVoiceState = rememberUpdatedState(onStartVoice)
+    val onFinishVoiceState = rememberUpdatedState(onFinishVoice)
+    val speechStateUpdated = rememberUpdatedState(speechState)
+
+    val effectiveCanSend = canSend || (
+        pendingCapturedPhoto != null &&
+            !isGenerating &&
+            hasActiveCredential &&
+            attachments.all { it.status == DraftAttachmentStatus.READY }
+        )
+
+    fun commitCapturedPhoto(captured: InlineCapturedPhotoData, autoSend: Boolean) {
+        pendingCapturedPhoto = null
+        onToggleInlineCamera(false)
+        autoSendExpectedCount = if (autoSend) attachments.size + 1 else null
+        onPickInlineCameraBytes(captured.jpegBytes, captured.fileName)
+    }
+
+    LaunchedEffect(isInlineCameraOpen) {
+        if (isInlineCameraOpen) {
+            focusManager.clearFocus(force = true)
+            keyboard?.hide()
+            if (isAttachmentPanelOpen) onToggleAttachmentPanel(false)
+        } else {
+            pendingCapturedPhoto = null
+        }
+    }
+
+    LaunchedEffect(canSend, attachments, isGenerating, autoSendExpectedCount) {
+        val expected = autoSendExpectedCount ?: return@LaunchedEffect
+        if (isGenerating || attachments.any { it.status == DraftAttachmentStatus.FAILED }) {
+            autoSendExpectedCount = null
+            return@LaunchedEffect
+        }
+        if (attachments.size >= expected && canSend) {
+            autoSendExpectedCount = null
+            onSend()
+        }
+    }
 
     // Clear composer text field focus automatically when user collapses the IME via system back / keyboard down arrow
     val imeVisible = WindowInsets.ime.getBottom(density) > 0
     var wasImeVisible by remember { mutableStateOf(false) }
     LaunchedEffect(imeVisible) {
-        if (wasImeVisible && !imeVisible) {
+        if (imeVisible) {
+            if (isAttachmentPanelOpen) onToggleAttachmentPanel(false)
+            if (isInlineCameraOpen) {
+                val captured = pendingCapturedPhoto
+                if (captured != null) {
+                    commitCapturedPhoto(captured, autoSend = false)
+                } else {
+                    onToggleInlineCamera(false)
+                }
+            }
+        } else if (wasImeVisible) {
             focusManager.clearFocus(force = true)
         }
         wasImeVisible = imeVisible
@@ -199,6 +293,7 @@ fun ChatComposer(
     Box(
         modifier = modifier
             .fillMaxWidth()
+            .graphicsLayer { alpha = composerAlpha }
             .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime)),
         contentAlignment = Alignment.BottomCenter,
     ) {
@@ -206,17 +301,15 @@ fun ChatComposer(
             modifier = Modifier
                 .widthIn(max = 680.dp)
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp)
+                .padding(horizontal = 12.dp)
                 .padding(top = 6.dp, bottom = 10.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            // Main floating 28dp rounded glass composer card
+            // Main floating 24dp rounded glass composer card matching official DeepSeek proportions
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .nuwaGlassSurface(palette, shape = RoundedCornerShape(28.dp), elevation = 10.dp)
-                    .padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                    .nuwaGlassSurface(palette, shape = RoundedCornerShape(24.dp), elevation = 8.dp),
             ) {
                 // Row 1: Draft attachments strip
                 if (attachments.isNotEmpty()) {
@@ -224,7 +317,7 @@ fun ChatComposer(
                         modifier = Modifier
                             .fillMaxWidth()
                             .horizontalScroll(rememberScrollState())
-                            .padding(top = 2.dp),
+                            .padding(start = 12.dp, end = 12.dp, top = 12.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         for (item in attachments) {
@@ -238,49 +331,220 @@ fun ChatComposer(
                     }
                 }
 
-                // Row 2: Recording spectrum OR multiline text input
-                if (speechState.isRecording) {
-                    VoiceSpectrumBar(
-                        audioLevel = speechState.audioLevel,
-                        seconds = speechState.recordingSeconds,
-                        onCancel = onCancelVoice,
-                    )
-                } else {
-                    BasicTextField(
-                        value = text,
-                        onValueChange = {
-                            if (isAttachmentPanelOpen) onToggleAttachmentPanel(false)
-                            onTextChange(it)
-                        },
-                        maxLines = 6,
-                        textStyle = TextStyle(
-                            color = palette.labelPrimary,
-                            fontSize = 16.sp,
-                            lineHeight = 23.sp,
-                        ),
-                        cursorBrush = SolidColor(palette.brand),
+                val cancelThresholdPx = with(density) { 62.dp.toPx() }
+
+                // Row 2: Dedicated "按住说话" bar mode OR inline spectrum OR multiline text input
+                if (isHoldBarMode) {
+                    var holdBarPressing by remember { mutableStateOf(false) }
+                    Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(min = 38.dp)
-                            .padding(horizontal = 6.dp, vertical = 2.dp),
-                        decorationBox = { inner ->
-                            Box(contentAlignment = Alignment.TopStart) {
-                                if (text.isEmpty()) {
-                                    Text(
-                                        text = L10n.t("placeholder", locale),
-                                        fontSize = 16.sp,
-                                        color = palette.labelTertiary,
-                                    )
+                            .height(48.dp)
+                            .background(if (holdBarPressing) palette.controlFill else Color.Transparent)
+                            .pointerInput(isGenerating, cancelThresholdPx, hapticEnabled) {
+                                if (isGenerating) return@pointerInput
+                                awaitEachGesture {
+                                    val down = awaitFirstDown(requireUnconsumed = false)
+                                    val downPos = down.position
+                                    if (speechStateUpdated.value.isTranscribing) return@awaitEachGesture
+                                    holdBarPressing = true
+                                    if (isAttachmentPanelOpen) onToggleAttachmentPanel(false)
+                                    if (isInlineCameraOpen) {
+                                        val captured = pendingCapturedPhoto
+                                        if (captured != null) {
+                                            commitCapturedPhoto(captured, autoSend = false)
+                                        } else {
+                                            onToggleInlineCamera(false)
+                                        }
+                                    }
+                                    if (hapticEnabled) haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    val started = onStartHoldVoiceState.value()
+                                    if (!started) {
+                                        holdBarPressing = false
+                                        return@awaitEachGesture
+                                    }
+
+                                    var lastCancel = false
+                                    while (true) {
+                                        val ev = awaitPointerEvent()
+                                        val ch = ev.changes.firstOrNull { it.id == down.id }
+                                        if (ch == null || !ch.pressed) {
+                                            holdBarPressing = false
+                                            onReleaseHoldVoiceState.value()
+                                            break
+                                        }
+                                        val dy = ch.position.y - downPos.y
+                                        val cancelNow = dy < -cancelThresholdPx
+                                        if (cancelNow != lastCancel) {
+                                            lastCancel = cancelNow
+                                            if (hapticEnabled) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            onHoldCancelChangeState.value(cancelNow)
+                                        }
+                                        ch.consume()
+                                    }
                                 }
-                                inner()
-                            }
-                        },
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = if (locale == AppLocale.EN_US) "Hold to Talk" else "按住说话",
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = if (isGenerating) palette.labelTertiary else palette.labelPrimary,
+                        )
+                    }
+                    // Crisp edge-to-edge hairline divider matching DeepSeek Hold-to-Talk bar mode
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(0.6.dp)
+                            .background(palette.controlBorder),
                     )
+                } else if (speechState.isRecording && !speechState.isHoldToTalk) {
+                    Box(modifier = Modifier.padding(start = 12.dp, end = 12.dp, top = 12.dp)) {
+                        VoiceSpectrumBar(
+                            audioLevel = speechState.audioLevel,
+                            seconds = speechState.recordingSeconds,
+                            onCancel = onCancelVoice,
+                        )
+                    }
+                } else {
+                    val enableInputHoldToTalk = !isTextFieldFocused && text.isEmpty() && !isGenerating &&
+                        !speechState.isRecording && !speechState.isTranscribing
+
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 14.dp, end = 14.dp, top = 14.dp),
+                    ) {
+                        BasicTextField(
+                            value = text,
+                            onValueChange = {
+                                if (isAttachmentPanelOpen) onToggleAttachmentPanel(false)
+                                onTextChange(it)
+                            },
+                            maxLines = 6,
+                            textStyle = TextStyle(
+                                color = palette.labelPrimary,
+                                fontSize = 16.sp,
+                                lineHeight = 23.sp,
+                            ),
+                            cursorBrush = SolidColor(palette.brand),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 36.dp)
+                                .padding(horizontal = 2.dp, vertical = 2.dp)
+                                .focusRequester(textFieldFocusRequester)
+                                .onFocusChanged { focusState ->
+                                    isTextFieldFocused = focusState.isFocused
+                                    if (focusState.isFocused) {
+                                        if (isAttachmentPanelOpen) onToggleAttachmentPanel(false)
+                                        if (isInlineCameraOpen) {
+                                            val captured = pendingCapturedPhoto
+                                            if (captured != null) {
+                                                commitCapturedPhoto(captured, autoSend = false)
+                                            } else {
+                                                onToggleInlineCamera(false)
+                                            }
+                                        }
+                                    }
+                                },
+                            decorationBox = { inner ->
+                                Box(contentAlignment = Alignment.TopStart) {
+                                    if (text.isEmpty()) {
+                                        Text(
+                                            text = L10n.t("placeholder", locale),
+                                            fontSize = 16.sp,
+                                            color = palette.labelTertiary.copy(alpha = if (palette.isDark) 0.80f else 0.72f),
+                                        )
+                                    }
+                                    inner()
+                                }
+                            },
+                        )
+
+                        if (enableInputHoldToTalk || isHoldOverlayVisible) {
+                            Box(
+                                modifier = Modifier
+                                    .matchParentSize()
+                                    .pointerInput(cancelThresholdPx, hapticEnabled) {
+                                        val touchSlop = viewConfiguration.touchSlop
+                                        awaitEachGesture {
+                                            val down = awaitFirstDown(requireUnconsumed = false)
+                                            val downPos = down.position
+                                            var movedTooMuch = false
+                                            val releasedEarly = withTimeoutOrNull(210L) {
+                                                while (true) {
+                                                    val ev = awaitPointerEvent()
+                                                    val ch = ev.changes.firstOrNull { it.id == down.id } ?: return@withTimeoutOrNull true
+                                                    if (!ch.pressed) return@withTimeoutOrNull true
+                                                    val dx = ch.position.x - downPos.x
+                                                    val dy = ch.position.y - downPos.y
+                                                    if (dx * dx + dy * dy > touchSlop * touchSlop) {
+                                                        movedTooMuch = true
+                                                        return@withTimeoutOrNull true
+                                                    }
+                                                }
+                                                @Suppress("UNREACHABLE_CODE")
+                                                false
+                                            }
+
+                                            if (releasedEarly == true) {
+                                                if (!movedTooMuch && !speechStateUpdated.value.isHoldToTalk) {
+                                                    textFieldFocusRequester.requestFocus()
+                                                    keyboard?.show()
+                                                }
+                                                return@awaitEachGesture
+                                            }
+
+                                            // Held >= 210ms -> trigger Hold-to-Talk ("按住说话")
+                                            if (isAttachmentPanelOpen) onToggleAttachmentPanel(false)
+                                            if (isInlineCameraOpen) {
+                                                val captured = pendingCapturedPhoto
+                                                if (captured != null) {
+                                                    commitCapturedPhoto(captured, autoSend = false)
+                                                } else {
+                                                    onToggleInlineCamera(false)
+                                                }
+                                            }
+                                            if (hapticEnabled) haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                            val started = onStartHoldVoiceState.value()
+                                            if (!started) return@awaitEachGesture
+
+                                            var lastCancel = false
+                                            while (true) {
+                                                val ev = awaitPointerEvent()
+                                                val ch = ev.changes.firstOrNull { it.id == down.id }
+                                                if (ch == null || !ch.pressed) {
+                                                    onReleaseHoldVoiceState.value()
+                                                    break
+                                                }
+                                                val dy = ch.position.y - downPos.y
+                                                val cancelNow = dy < -cancelThresholdPx
+                                                if (cancelNow != lastCancel) {
+                                                    lastCancel = cancelNow
+                                                    if (hapticEnabled) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                    onHoldCancelChangeState.value(cancelNow)
+                                                }
+                                                ch.consume()
+                                            }
+                                        }
+                                    },
+                            )
+                        }
+                    }
                 }
 
-                // Row 3: Bottom control bar
+                // Row 3: Bottom control bar — 31.dp outlined capsules on left, 30.dp touch targets (23.5.dp circle rings / 30.dp send fill) on right
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(
+                            start = 12.dp,
+                            end = 12.dp,
+                            top = if (isHoldBarMode) 10.dp else 8.dp,
+                            bottom = 12.dp,
+                        ),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
@@ -290,11 +554,11 @@ fun ChatComposer(
                             .weight(1f)
                             .horizontalScroll(rememberScrollState()),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         ComposerTogglePill(
                             label = L10n.t("thinking", locale),
-                            icon = Icons.Rounded.Psychology,
+                            iconKind = ComposerPillIconKind.DEEP_THINK,
                             selected = thinkingEnabled,
                             onClick = {
                                 if (hapticEnabled) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -303,7 +567,7 @@ fun ChatComposer(
                         )
                         ComposerTogglePill(
                             label = L10n.t("search", locale),
-                            icon = Icons.Rounded.Language,
+                            iconKind = ComposerPillIconKind.SMART_SEARCH,
                             selected = searchEnabled,
                             onClick = {
                                 if (hapticEnabled) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -312,90 +576,268 @@ fun ChatComposer(
                         )
                     }
 
-                    // Right action cluster: [+] + single morphing circular button (Voice <-> Send <-> Stop)
+                    // Right action cluster (30.dp button containers spaced 10.dp apart; 23.5.dp outlined rings & 30.dp filled Send/Stop):
+                    // - 无内容时: [ ⊕ ]  [ (·)) / ⌨️ ]
+                    // - 有附件(无文字)时: [ ⊕ ]  [ (·)) / ⌨️ ]  [ ↑ 发送 ]
+                    // - 有文字时 (文本态): [ ⊕ ]  [ ↑ 发送 ]
+                    // - 生成回复中: [ ⊕ ]  [ (·)) / ⌨️ ]  [ ■ 停止 ]
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        val showAttachmentBtn = !speechState.isRecording && !speechState.isTranscribing
-                        if (showAttachmentBtn) {
-                            Box(
-                                modifier = Modifier
-                                    .requiredSize(34.dp)
-                                    .clip(CircleShape)
-                                    .clickable { onToggleAttachmentPanel(!isAttachmentPanelOpen) },
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Add,
-                                    contentDescription = "附件",
-                                    tint = if (isAttachmentPanelOpen) palette.brandText else palette.labelPrimary,
-                                    modifier = Modifier
-                                        .size(23.dp)
-                                        .rotate(plusRotation),
-                                )
-                            }
-                        }
+                        val isBusySpeech = speechState.isRecording || speechState.isTranscribing
+                        val hasText = text.trim().isNotEmpty()
+                        val hasAttachmentOrPhoto = attachments.isNotEmpty() || pendingCapturedPhoto != null
 
-                        val primaryAction = when {
-                            isGenerating -> ComposerPrimaryAction.STOP
-                            speechState.isRecording -> ComposerPrimaryAction.RECORDING_DONE
-                            speechState.isTranscribing -> ComposerPrimaryAction.TRANSCRIBING
-                            canSend -> ComposerPrimaryAction.SEND
-                            else -> ComposerPrimaryAction.VOICE
-                        }
-                        val filledAction = primaryAction == ComposerPrimaryAction.SEND ||
-                            primaryAction == ComposerPrimaryAction.STOP ||
-                            primaryAction == ComposerPrimaryAction.RECORDING_DONE
-                        val actionBg by animateColorAsState(
-                            targetValue = if (filledAction) palette.brand else Color.Transparent,
-                            animationSpec = tween(200),
-                            label = "primaryActionBg",
-                        )
+                        val showVoiceOrKeyboardBtn = isHoldBarMode || isGenerating || isBusySpeech || !hasText
+                        val showSendOrStopBtn = isGenerating || (!isHoldBarMode && hasText) || hasAttachmentOrPhoto
 
+                        // 1. Circled Attachment (⊕) button — exact 30.dp visible diameter
                         Box(
                             modifier = Modifier
-                                .requiredSize(34.dp)
+                                .requiredSize(30.dp)
                                 .clip(CircleShape)
-                                .background(actionBg)
-                                .clickable(enabled = primaryAction != ComposerPrimaryAction.TRANSCRIBING) {
-                                    when (primaryAction) {
-                                        ComposerPrimaryAction.STOP -> onStop()
-                                        ComposerPrimaryAction.RECORDING_DONE -> onFinishVoice()
-                                        ComposerPrimaryAction.SEND -> onSend()
-                                        ComposerPrimaryAction.VOICE -> onStartVoice()
-                                        ComposerPrimaryAction.TRANSCRIBING -> Unit
+                                .nuwaTactileClickable(enabled = !isBusySpeech, pressedScale = 0.88f) {
+                                    if (isInlineCameraOpen) {
+                                        val captured = pendingCapturedPhoto
+                                        if (captured != null) {
+                                            commitCapturedPhoto(captured, autoSend = false)
+                                        } else {
+                                            onToggleInlineCamera(false)
+                                        }
+                                        onToggleAttachmentPanel(true)
+                                    } else {
+                                        onToggleAttachmentPanel(!isAttachmentPanelOpen)
                                     }
                                 },
                             contentAlignment = Alignment.Center,
                         ) {
-                            AnimatedContent(
-                                targetState = primaryAction,
-                                transitionSpec = {
-                                    (scaleIn(
-                                        initialScale = 0.6f,
-                                        animationSpec = spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessMedium),
-                                    ) + fadeIn(tween(150))) togetherWith
-                                        (scaleOut(targetScale = 0.6f, animationSpec = tween(120)) + fadeOut(tween(120)))
-                                },
-                                label = "voiceToSendMorph",
-                            ) { action ->
-                                when (action) {
-                                    ComposerPrimaryAction.STOP -> {
-                                        Icon(Icons.Rounded.Stop, contentDescription = "停止生成", tint = Color.White, modifier = Modifier.size(16.dp))
+                            val plusTint = when {
+                                isBusySpeech -> palette.labelTertiary
+                                isAttachmentPanelOpen -> palette.brandText
+                                else -> palette.labelPrimary
+                            }
+                            NuwaCircledPlusIcon(
+                                tint = plusTint,
+                                modifier = Modifier
+                                    .size(30.dp)
+                                    .rotate(plusRotation),
+                            )
+                        }
+
+                        // 2. Voice (·)) / Keyboard (⌨️) button — exact 30.dp visible diameter:
+                        // - Single-tap on (·)) dismisses keyboard & enters "按住说话" bar mode (shows ⌨️ icon)
+                        // - Single-tap on (⌨️) exits "按住说话" bar mode & pops up keyboard
+                        // - Long-press on (·)) immediately enters Hold-to-Talk blue aurora, release immediately sends!
+                        AnimatedVisibility(
+                            visible = showVoiceOrKeyboardBtn,
+                            enter = expandHorizontally(expandFrom = Alignment.CenterHorizontally, animationSpec = tween(140)) +
+                                scaleIn(initialScale = 0.75f, animationSpec = tween(140)) + fadeIn(tween(140)),
+                            exit = shrinkHorizontally(shrinkTowards = Alignment.CenterHorizontally, animationSpec = tween(140)) +
+                                scaleOut(targetScale = 0.75f, animationSpec = tween(120)) + fadeOut(tween(120)),
+                        ) {
+                            val inlineRecording = speechState.isRecording && !speechState.isHoldToTalk
+                            val inlineTranscribing = speechState.isTranscribing && !speechState.isHoldToTalk
+                            val voiceBg by animateColorAsState(
+                                targetValue = if (inlineRecording) palette.brand else Color.Transparent,
+                                animationSpec = tween(180),
+                                label = "voiceBtnBg",
+                            )
+                            if (isHoldBarMode) {
+                                Box(
+                                    modifier = Modifier
+                                        .requiredSize(30.dp)
+                                        .clip(CircleShape)
+                                        .nuwaTactileClickable(pressedScale = 0.88f) {
+                                            if (hapticEnabled) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            isHoldBarMode = false
+                                            requestKeyboardAfterExitHoldBar = true
+                                        },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    NuwaCircledKeyboardIcon(
+                                        tint = palette.labelPrimary,
+                                        modifier = Modifier.size(30.dp),
+                                    )
+                                }
+                            } else {
+                                Box(
+                                    modifier = Modifier
+                                        .requiredSize(30.dp)
+                                        .nuwaTactilePress(enabled = !inlineTranscribing, pressedScale = 0.88f)
+                                        .clip(CircleShape)
+                                        .background(voiceBg)
+                                        .pointerInput(isGenerating, cancelThresholdPx, hapticEnabled) {
+                                            val touchSlop = viewConfiguration.touchSlop
+                                            awaitEachGesture {
+                                                val down = awaitFirstDown(requireUnconsumed = false)
+                                                val curSpeech = speechStateUpdated.value
+                                                if (curSpeech.isTranscribing) return@awaitEachGesture
+                                                if (curSpeech.isRecording && !curSpeech.isHoldToTalk) {
+                                                    while (true) {
+                                                        val ev = awaitPointerEvent()
+                                                        val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
+                                                        if (!ch.pressed) {
+                                                            onFinishVoiceState.value()
+                                                            break
+                                                        }
+                                                    }
+                                                    return@awaitEachGesture
+                                                }
+
+                                                val downPos = down.position
+                                                var canceledByMove = false
+                                                val releasedEarly = withTimeoutOrNull(185L) {
+                                                    while (true) {
+                                                        val ev = awaitPointerEvent()
+                                                        val ch = ev.changes.firstOrNull { it.id == down.id } ?: return@withTimeoutOrNull true
+                                                        if (!ch.pressed) return@withTimeoutOrNull true
+                                                        val dx = ch.position.x - downPos.x
+                                                        val dy = ch.position.y - downPos.y
+                                                        if (dx * dx + dy * dy > touchSlop * touchSlop * 4f) {
+                                                            canceledByMove = true
+                                                            return@withTimeoutOrNull true
+                                                        }
+                                                    }
+                                                    @Suppress("UNREACHABLE_CODE")
+                                                    false
+                                                }
+
+                                                if (releasedEarly == true) {
+                                                    // Single-tap (< 185ms): collapse keyboard and switch to "按住说话" bar mode!
+                                                    if (!canceledByMove) {
+                                                        if (hapticEnabled) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                        focusManager.clearFocus(force = true)
+                                                        keyboard?.hide()
+                                                        if (isAttachmentPanelOpen) onToggleAttachmentPanel(false)
+                                                        if (isInlineCameraOpen) {
+                                                            val captured = pendingCapturedPhoto
+                                                            if (captured != null) {
+                                                                commitCapturedPhoto(captured, autoSend = false)
+                                                            } else {
+                                                                onToggleInlineCamera(false)
+                                                            }
+                                                        }
+                                                        isHoldBarMode = true
+                                                    }
+                                                    return@awaitEachGesture
+                                                }
+
+                                                if (isGenerating) return@awaitEachGesture
+
+                                                // Long-press (>= 185ms): enter Hold-to-Talk blue aurora, release immediately sends!
+                                                focusManager.clearFocus(force = true)
+                                                keyboard?.hide()
+                                                if (isAttachmentPanelOpen) onToggleAttachmentPanel(false)
+                                                if (isInlineCameraOpen) {
+                                                    val captured = pendingCapturedPhoto
+                                                    if (captured != null) {
+                                                        commitCapturedPhoto(captured, autoSend = false)
+                                                    } else {
+                                                        onToggleInlineCamera(false)
+                                                    }
+                                                }
+                                                if (hapticEnabled) haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                val started = onStartHoldVoiceState.value()
+                                                if (!started) return@awaitEachGesture
+
+                                                var lastCancel = false
+                                                while (true) {
+                                                    val ev = awaitPointerEvent()
+                                                    val ch = ev.changes.firstOrNull { it.id == down.id }
+                                                    if (ch == null || !ch.pressed) {
+                                                        onReleaseHoldVoiceState.value()
+                                                        break
+                                                    }
+                                                    val dy = ch.position.y - downPos.y
+                                                    val cancelNow = dy < -cancelThresholdPx
+                                                    if (cancelNow != lastCancel) {
+                                                        lastCancel = cancelNow
+                                                        if (hapticEnabled) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                        onHoldCancelChangeState.value(cancelNow)
+                                                    }
+                                                    ch.consume()
+                                                }
+                                            }
+                                        },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    when {
+                                        inlineTranscribing -> {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(18.dp),
+                                                strokeWidth = 2.dp,
+                                                color = palette.brand,
+                                            )
+                                        }
+                                        inlineRecording -> {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Check,
+                                                contentDescription = "完成语音",
+                                                tint = Color.White,
+                                                modifier = Modifier.size(17.dp),
+                                            )
+                                        }
+                                        else -> {
+                                            NuwaCircledVoiceWaveIcon(
+                                                tint = if (isGenerating) palette.labelSecondary else palette.labelPrimary,
+                                                modifier = Modifier.size(30.dp),
+                                            )
+                                        }
                                     }
-                                    ComposerPrimaryAction.RECORDING_DONE -> {
-                                        Icon(Icons.Rounded.Check, contentDescription = "完成语音", tint = Color.White, modifier = Modifier.size(18.dp))
-                                    }
-                                    ComposerPrimaryAction.TRANSCRIBING -> {
-                                        CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = palette.brand)
-                                    }
-                                    ComposerPrimaryAction.SEND -> {
-                                        Icon(Icons.Rounded.ArrowUpward, contentDescription = "发送", tint = Color.White, modifier = Modifier.size(18.dp))
-                                    }
-                                    ComposerPrimaryAction.VOICE -> {
-                                        Icon(Icons.Rounded.GraphicEq, contentDescription = "语音输入", tint = palette.labelPrimary, modifier = Modifier.size(21.dp))
-                                    }
+                                }
+                            }
+                        }
+
+                        // 3. Send / Stop button — exact 30.dp diameter matching [⊕], [(·))/⌨️], and 30.dp toggle pills!
+                        AnimatedVisibility(
+                            visible = showSendOrStopBtn,
+                            enter = expandHorizontally(expandFrom = Alignment.CenterHorizontally, animationSpec = tween(140)) +
+                                scaleIn(initialScale = 0.75f, animationSpec = tween(140)) + fadeIn(tween(140)),
+                            exit = shrinkHorizontally(shrinkTowards = Alignment.CenterHorizontally, animationSpec = tween(140)) +
+                                scaleOut(targetScale = 0.75f, animationSpec = tween(120)) + fadeOut(tween(120)),
+                        ) {
+                            val sendEnabled = isGenerating || (effectiveCanSend && !isBusySpeech)
+                            val sendBg by animateColorAsState(
+                                targetValue = if (sendEnabled) palette.brand else palette.brand.copy(alpha = 0.35f),
+                                animationSpec = tween(180),
+                                label = "sendBtnBg",
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .requiredSize(30.dp)
+                                    .nuwaTactilePress(enabled = sendEnabled, pressedScale = 0.88f)
+                                    .clip(CircleShape)
+                                    .background(sendBg)
+                                    .clickable(enabled = sendEnabled) {
+                                        if (isGenerating) {
+                                            onStop()
+                                        } else {
+                                            val captured = pendingCapturedPhoto
+                                            if (captured != null) {
+                                                commitCapturedPhoto(captured, autoSend = true)
+                                            } else {
+                                                onToggleInlineCamera(false)
+                                                onSend()
+                                            }
+                                        }
+                                    },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                if (isGenerating) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(10.5.dp)
+                                            .clip(RoundedCornerShape(2.5.dp))
+                                            .background(Color.White),
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Rounded.ArrowUpward,
+                                        contentDescription = "发送",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(16.5.dp),
+                                    )
                                 }
                             }
                         }
@@ -403,9 +845,35 @@ fun ChatComposer(
                 }
             }
 
+            // Inline Docked 28dp Rounded Live Camera & Photo Review Card
+            AnimatedVisibility(
+                visible = isInlineCameraOpen,
+                enter = expandVertically() + fadeIn(),
+                exit = shrinkVertically() + fadeOut(),
+            ) {
+                InlineCameraTray(
+                    capturedPhoto = pendingCapturedPhoto,
+                    onCapturedPhotoChange = { pendingCapturedPhoto = it },
+                    locale = locale,
+                    hapticEnabled = hapticEnabled,
+                    onUsePhoto = { captured ->
+                        commitCapturedPhoto(captured, autoSend = false)
+                    },
+                    onClose = {
+                        pendingCapturedPhoto = null
+                        onToggleInlineCamera(false)
+                    },
+                    onOpenSystemCamera = {
+                        pendingCapturedPhoto = null
+                        onToggleInlineCamera(false)
+                        onPickCamera()
+                    },
+                )
+            }
+
             // Expandable 24dp Attachment Drawer Panel
             AnimatedVisibility(
-                visible = isAttachmentPanelOpen,
+                visible = isAttachmentPanelOpen && !isInlineCameraOpen,
                 enter = expandVertically() + fadeIn(),
                 exit = shrinkVertically() + fadeOut(),
             ) {
@@ -482,9 +950,13 @@ fun ChatComposer(
                                     )
                                 }
                             } else {
+                                val selectedPhotoIds = remember(attachments) {
+                                    attachments.mapNotNull { it.sourcePhotoId }.toSet()
+                                }
                                 for (photo in recentPhotos) {
                                     RecentPhotoTile(
                                         item = photo,
+                                        selected = photo.id in selectedPhotoIds,
                                         attachmentStore = attachmentStore,
                                         onClick = { onPickRecentPhoto(photo) },
                                     )
@@ -500,7 +972,10 @@ fun ChatComposer(
                         AttachmentActionTile(
                             label = L10n.t("uploadCamera", locale),
                             icon = Icons.Rounded.CameraAlt,
-                            onClick = onPickCamera,
+                            onClick = {
+                                onToggleAttachmentPanel(false)
+                                onToggleInlineCamera(true)
+                            },
                             modifier = Modifier.weight(1f),
                         )
                         AttachmentActionTile(
@@ -522,46 +997,115 @@ fun ChatComposer(
     }
 }
 
+private enum class ComposerPillIconKind {
+    DEEP_THINK,
+    SMART_SEARCH,
+}
+
 @Composable
 private fun ComposerTogglePill(
     label: String,
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    iconKind: ComposerPillIconKind,
     selected: Boolean,
     onClick: () -> Unit,
 ) {
     val palette = LocalNuwaPalette.current
+    val fillColor = if (selected) palette.toggleActiveFill else Color.Transparent
+    val borderColor = when {
+        selected -> palette.toggleActiveBorder
+        palette.isDark -> Color(0x26FFFFFF)
+        else -> Color(0x1C0F172A)
+    }
+    val contentTint = if (selected) palette.brandText else palette.labelPrimary
     Row(
         modifier = Modifier
-            .heightIn(min = 34.dp)
-            .nuwaPillSurface(palette, selected = selected)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 11.dp, vertical = 6.5.dp),
+            .height(31.dp)
+            .clip(CircleShape)
+            .background(fillColor, CircleShape)
+            .border(0.9.dp, borderColor, CircleShape)
+            .nuwaTactileClickable(pressedScale = 0.92f, onClick = onClick)
+            .padding(horizontal = 10.5.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(5.dp),
     ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = null,
-            tint = if (selected) palette.brandText else palette.labelPrimary,
-            modifier = Modifier.size(15.dp),
-        )
+        when (iconKind) {
+            ComposerPillIconKind.DEEP_THINK -> NuwaDeepThinkAtomIcon(tint = contentTint, modifier = Modifier.size(15.dp))
+            ComposerPillIconKind.SMART_SEARCH -> NuwaSmartSearchGlobeIcon(tint = contentTint, modifier = Modifier.size(15.dp))
+        }
         Text(
             text = label,
-            fontSize = 13.5.sp,
+            fontSize = 13.sp,
+            lineHeight = 16.sp,
             fontWeight = FontWeight.Medium,
-            color = if (selected) palette.brandText else palette.labelPrimary,
+            color = contentTint,
             maxLines = 1,
             softWrap = false,
         )
     }
 }
 
-private enum class ComposerPrimaryAction {
-    VOICE,
-    RECORDING_DONE,
-    TRANSCRIBING,
-    SEND,
-    STOP,
+@Composable
+private fun NuwaDeepThinkAtomIcon(
+    tint: Color,
+    modifier: Modifier = Modifier,
+) {
+    Canvas(modifier = modifier) {
+        val stroke = 1.25.dp.toPx()
+        val rx = size.minDimension * 0.46f
+        val ry = size.minDimension * 0.19f
+        val c = center
+        for (angle in floatArrayOf(30f, 90f, 150f)) {
+            withTransform({ rotate(degrees = angle, pivot = c) }) {
+                drawOval(
+                    color = tint,
+                    topLeft = Offset(c.x - rx, c.y - ry),
+                    size = Size(rx * 2f, ry * 2f),
+                    style = Stroke(width = stroke),
+                )
+            }
+        }
+        drawCircle(color = tint, radius = 1.25.dp.toPx(), center = c)
+    }
+}
+
+@Composable
+private fun NuwaSmartSearchGlobeIcon(
+    tint: Color,
+    modifier: Modifier = Modifier,
+) {
+    Canvas(modifier = modifier) {
+        val stroke = 1.25.dp.toPx()
+        val r = (size.minDimension - stroke) / 2f
+        val c = center
+        drawCircle(color = tint, radius = r, center = c, style = Stroke(width = stroke))
+        val mRx = r * 0.48f
+        drawOval(
+            color = tint,
+            topLeft = Offset(c.x - mRx, c.y - r),
+            size = Size(mRx * 2f, r * 2f),
+            style = Stroke(width = stroke),
+        )
+        drawLine(
+            color = tint,
+            start = Offset(c.x - r, c.y),
+            end = Offset(c.x + r, c.y),
+            strokeWidth = stroke,
+        )
+        val latOffset = r * 0.48f
+        val latHalfChord = kotlin.math.sqrt((r * r - latOffset * latOffset).coerceAtLeast(0f))
+        drawLine(
+            color = tint,
+            start = Offset(c.x - latHalfChord, c.y - latOffset),
+            end = Offset(c.x + latHalfChord, c.y - latOffset),
+            strokeWidth = stroke * 0.88f,
+        )
+        drawLine(
+            color = tint,
+            start = Offset(c.x - latHalfChord, c.y + latOffset),
+            end = Offset(c.x + latHalfChord, c.y + latOffset),
+            strokeWidth = stroke * 0.88f,
+        )
+    }
 }
 
 private fun requiredGalleryPermissions(): Array<String> = when {
@@ -734,12 +1278,12 @@ private fun DraftAttachmentChip(
 @Composable
 private fun RecentPhotoTile(
     item: RecentPhotoItem,
+    selected: Boolean,
     attachmentStore: AttachmentStore,
     onClick: () -> Unit,
 ) {
     val palette = LocalNuwaPalette.current
     var bmp by remember(item.id) { mutableStateOf<Bitmap?>(null) }
-    var picked by remember(item.id) { mutableStateOf(false) }
 
     LaunchedEffect(item.id) {
         bmp = attachmentStore.loadRecentPhotoThumbnail(item, 180)
@@ -748,12 +1292,10 @@ private fun RecentPhotoTile(
     Box(
         modifier = Modifier
             .size(72.dp)
+            .nuwaTactilePress(pressedScale = 0.93f)
             .clip(RoundedCornerShape(12.dp))
             .background(palette.controlFill)
-            .clickable {
-                picked = true
-                onClick()
-            },
+            .clickable(onClick = onClick),
     ) {
         bmp?.let {
             Image(
@@ -769,11 +1311,11 @@ private fun RecentPhotoTile(
                 .padding(5.dp)
                 .size(20.dp)
                 .clip(CircleShape)
-                .background(if (picked) palette.brand else Color.Black.copy(alpha = 0.32f))
+                .background(if (selected) palette.brand else Color.Black.copy(alpha = 0.32f))
                 .border(1.4.dp, Color.White, CircleShape),
             contentAlignment = Alignment.Center,
         ) {
-            if (picked) {
+            if (selected) {
                 Icon(Icons.Rounded.Check, contentDescription = null, tint = Color.White, modifier = Modifier.size(12.dp))
             }
         }
@@ -794,11 +1336,101 @@ private fun AttachmentActionTile(
             .clip(RoundedCornerShape(16.dp))
             .background(palette.controlFill)
             .border(0.75.dp, palette.controlBorder, RoundedCornerShape(16.dp))
-            .clickable(onClick = onClick),
+            .nuwaTactileClickable(pressedScale = 0.94f, onClick = onClick),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(7.dp, Alignment.CenterVertically),
     ) {
         Icon(icon, contentDescription = label, tint = palette.labelPrimary, modifier = Modifier.size(22.dp))
         Text(label, fontSize = 13.sp, fontWeight = FontWeight.Medium, color = palette.labelSecondary)
+    }
+}
+
+@Composable
+private fun NuwaCircledPlusIcon(
+    tint: Color,
+    modifier: Modifier = Modifier,
+) {
+    Canvas(modifier = modifier) {
+        val stroke = 1.65.dp.toPx()
+        val ringDiameter = minOf(size.minDimension, 23.5.dp.toPx())
+        val r = (ringDiameter - stroke) / 2f
+        val c = center
+        drawCircle(color = tint, radius = r, center = c, style = Stroke(width = stroke))
+        val arm = r * 0.43f
+        drawLine(color = tint, start = Offset(c.x - arm, c.y), end = Offset(c.x + arm, c.y), strokeWidth = stroke, cap = StrokeCap.Round)
+        drawLine(color = tint, start = Offset(c.x, c.y - arm), end = Offset(c.x, c.y + arm), strokeWidth = stroke, cap = StrokeCap.Round)
+    }
+}
+
+@Composable
+private fun NuwaCircledVoiceWaveIcon(
+    tint: Color,
+    modifier: Modifier = Modifier,
+) {
+    Canvas(modifier = modifier) {
+        val stroke = 1.65.dp.toPx()
+        val ringDiameter = minOf(size.minDimension, 23.5.dp.toPx())
+        val r = (ringDiameter - stroke) / 2f
+        val c = center
+        drawCircle(color = tint, radius = r, center = c, style = Stroke(width = stroke))
+
+        // Iconic "(·))" dot + 2 right-facing soundwave arcs inside 23.5.dp ring (centered in 30.dp button)
+        val originX = c.x - r * 0.34f
+        drawCircle(color = tint, radius = stroke * 0.60f, center = Offset(originX, c.y))
+
+        val r1 = r * 0.36f
+        drawArc(
+            color = tint,
+            startAngle = -42f,
+            sweepAngle = 84f,
+            useCenter = false,
+            topLeft = Offset(originX - r1, c.y - r1),
+            size = Size(r1 * 2f, r1 * 2f),
+            style = Stroke(width = stroke * 0.90f, cap = StrokeCap.Round),
+        )
+
+        val r2 = r * 0.66f
+        drawArc(
+            color = tint,
+            startAngle = -44f,
+            sweepAngle = 88f,
+            useCenter = false,
+            topLeft = Offset(originX - r2, c.y - r2),
+            size = Size(r2 * 2f, r2 * 2f),
+            style = Stroke(width = stroke * 0.90f, cap = StrokeCap.Round),
+        )
+    }
+}
+
+@Composable
+private fun NuwaCircledKeyboardIcon(
+    tint: Color,
+    modifier: Modifier = Modifier,
+) {
+    Canvas(modifier = modifier) {
+        val stroke = 1.65.dp.toPx()
+        val ringDiameter = minOf(size.minDimension, 23.5.dp.toPx())
+        val r = (ringDiameter - stroke) / 2f
+        val c = center
+        drawCircle(color = tint, radius = r, center = c, style = Stroke(width = stroke))
+
+        // Crisp keypad grid (2 rows x 4 dots) + bottom spacebar line inside 23.5.dp circle ring
+        val keyRadius = 0.95.dp.toPx()
+        val colStep = r * 0.28f
+        val row1Y = c.y - r * 0.24f
+        val row2Y = c.y + r * 0.02f
+        for (col in 0 until 4) {
+            val kx = c.x + (col - 1.5f) * colStep
+            drawCircle(color = tint, radius = keyRadius, center = Offset(kx, row1Y))
+            drawCircle(color = tint, radius = keyRadius, center = Offset(kx, row2Y))
+        }
+        val barHalfW = r * 0.34f
+        val barY = c.y + r * 0.31f
+        drawRoundRect(
+            color = tint,
+            topLeft = Offset(c.x - barHalfW, barY - stroke * 0.44f),
+            size = Size(barHalfW * 2f, stroke * 0.88f),
+            cornerRadius = CornerRadius(stroke * 0.44f, stroke * 0.44f),
+        )
     }
 }

@@ -23,6 +23,27 @@ enum class ThemeMode(val key: String, val zhLabel: String, val enLabel: String) 
     }
 }
 
+enum class VisualEffectMode(val key: String) {
+    AUTO("auto"),
+    SMOOTH("smooth"),
+    VISUAL("visual");
+
+    fun displayNameKey(): String = when (this) {
+        AUTO -> "visualModeAuto"
+        SMOOTH -> "visualModeSmooth"
+        VISUAL -> "visualModeVisual"
+    }
+
+    companion object {
+        fun fromKey(key: String?): VisualEffectMode = entries.firstOrNull { it.key == key } ?: AUTO
+    }
+}
+
+enum class NuwaVisualTier {
+    SMOOTH,
+    VISUAL,
+}
+
 enum class AuthMode(val key: String) {
     DEEPSEEK_ACCOUNT("deepseek-account"),
     RANKAI_FREE("rankai-free"),
@@ -234,6 +255,7 @@ data class DraftAttachment(
     val file: FileAttachment,
     val status: DraftAttachmentStatus = DraftAttachmentStatus.READY,
     val errorMessage: String? = null,
+    val sourcePhotoId: Long? = null,
 )
 
 data class RecalledMemory(
@@ -676,6 +698,7 @@ data class AppSettings(
     val location: UserLocation? = null,
     val locale: AppLocale = AppLocale.ZH_CN,
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
+    val visualEffectMode: VisualEffectMode = VisualEffectMode.AUTO,
     val chatFontSize: Float = 16f,
     val followSystemFontScale: Boolean = false,
     val useClassicTextViewForThemeFont: Boolean = false,

@@ -26,6 +26,7 @@ import java.util.Locale
 import java.util.TimeZone
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import java.util.zip.CRC32
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 import java.util.zip.ZipInputStream
@@ -38,6 +39,9 @@ data class MergeSessionsResult(
 )
 
 object DeepSeekArchiveCodec {
+    private const val MAX_SINGLE_ENTRY_BYTES = 180L * 1024L * 1024L
+    private const val MAX_REMOTE_ARCHIVE_BYTES = 512L * 1024L * 1024L
+
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
@@ -171,12 +175,30 @@ object DeepSeekArchiveCodec {
             // 3. chat_session_index.json
             writeZipEntry(zos, "chat_session_index.json", indexArr.toString().toByteArray(Charsets.UTF_8))
 
-            // 4. Embedded image files (streamed directly)
+            // 4. Embedded image files (streamed in STORED mode to skip redundant Deflate CPU spin on compressed media)
             for ((zipPath, file) in imageRefs) {
                 runCatching {
-                    zos.putNextEntry(ZipEntry(zipPath))
-                    file.inputStream().buffered().use { it.copyTo(zos) }
-                    zos.closeEntry()
+                    val fileLen = file.length()
+                    if (fileLen > 0L) {
+                        val crc = CRC32()
+                        file.inputStream().buffered().use { ins ->
+                            val buf = ByteArray(32 * 1024)
+                            while (true) {
+                                val r = ins.read(buf)
+                                if (r <= 0) break
+                                crc.update(buf, 0, r)
+                            }
+                        }
+                        val entry = ZipEntry(zipPath).apply {
+                            method = ZipEntry.STORED
+                            size = fileLen
+                            compressedSize = fileLen
+                            this.crc = crc.value
+                        }
+                        zos.putNextEntry(entry)
+                        file.inputStream().buffered().use { it.copyTo(zos) }
+                        zos.closeEntry()
+                    }
                 }
             }
         }
@@ -244,7 +266,7 @@ object DeepSeekArchiveCodec {
                     sessionJsons.size to entries.size
                 } else if (hasConversations) {
                     val e = entries.first { stripWrapper(it.name, entries) == "conversations.json" }
-                    val arr = JSONArray(zf.getInputStream(e).readBytes().toString(Charsets.UTF_8))
+                    val arr = JSONArray(readBoundedBytes(zf, e, MAX_SINGLE_ENTRY_BYTES).toString(Charsets.UTF_8))
                     arr.length() to entries.size
                 } else {
                     null to entries.size
@@ -273,7 +295,7 @@ object DeepSeekArchiveCodec {
                 for ((path, entry) in byPath) {
                     if (path.startsWith("chat_sessions/") && path.contains("_files/")) {
                         runCatching {
-                            val bytes = zf.getInputStream(entry).use { it.readBytes() }
+                            val bytes = readBoundedBytes(zf, entry, 64L * 1024L * 1024L)
                             if (bytes.isNotEmpty()) {
                                 val localName = attachmentStore.saveImageContentAddressed(bytes, path.substringAfterLast('/'))
                                 savedImageByZipPath[path] = localName
@@ -290,7 +312,7 @@ object DeepSeekArchiveCodec {
                 val out = mutableListOf<ChatSession>()
                 for (path in sessionPaths) {
                     val entry = byPath[path] ?: continue
-                    val raw = zf.getInputStream(entry).use { it.readBytes().toString(Charsets.UTF_8) }
+                    val raw = runCatching { readBoundedBytes(zf, entry, MAX_SINGLE_ENTRY_BYTES).toString(Charsets.UTF_8) }.getOrNull() ?: continue
                     runCatching { parseDeepSeekSessionJson(JSONObject(raw), savedImageByZipPath) }
                         .getOrNull()?.let {
                             out.add(it)
@@ -302,7 +324,7 @@ object DeepSeekArchiveCodec {
 
             // 3. Official DeepSeek legacy conversations.json
             byPath["conversations.json"]?.let { entry ->
-                val bytes = zf.getInputStream(entry).use { it.readBytes() }
+                val bytes = readBoundedBytes(zf, entry, MAX_SINGLE_ENTRY_BYTES)
                 val sessions = importFromJsonBytes(bytes, savedImageByZipPath)
                 onProgress?.invoke(sessions.size, attachCount)
                 if (sessions.isNotEmpty()) return sessions
@@ -311,7 +333,7 @@ object DeepSeekArchiveCodec {
             // 4. Fallback: any single JSON file inside zip
             for ((path, entry) in byPath) {
                 if (path.endsWith(".json") && path != "manifest.json" && path != "chat_session_index.json" && !path.startsWith("yejian")) {
-                    val bytes = zf.getInputStream(entry).use { it.readBytes() }
+                    val bytes = runCatching { readBoundedBytes(zf, entry, MAX_SINGLE_ENTRY_BYTES) }.getOrNull() ?: continue
                     val sessions = runCatching { importFromJsonBytes(bytes, savedImageByZipPath) }.getOrDefault(emptyList())
                     if (sessions.isNotEmpty()) {
                         onProgress?.invoke(sessions.size, attachCount)
@@ -558,25 +580,47 @@ object DeepSeekArchiveCodec {
             if (!res.isSuccessful) {
                 throw IllegalStateException("下载失败（HTTP ${res.code}）")
             }
-            val bytes = res.body?.bytes() ?: throw IllegalStateException("链接内容为空")
-            val isZip = bytes.size >= 4 && bytes[0] == 0x50.toByte() && bytes[1] == 0x4B.toByte() &&
-                (bytes[2] == 0x03.toByte() || bytes[2] == 0x05.toByte())
-            if (isZip) {
-                onStage?.invoke("正在解析对话压缩包...")
-                val tmp = File.createTempFile("nuwa-url-import-", ".zip")
-                try {
-                    FileOutputStream(tmp).use { it.write(bytes) }
+            val body = res.body ?: throw IllegalStateException("链接内容为空")
+            val tmp = File.createTempFile("nuwa-url-import-", ".download")
+            try {
+                var totalRead = 0L
+                val magic = ByteArray(4)
+                var magicFilled = 0
+                body.byteStream().use { ins ->
+                    FileOutputStream(tmp).use { out ->
+                        val buf = ByteArray(32 * 1024)
+                        while (true) {
+                            val r = ins.read(buf)
+                            if (r <= 0) break
+                            totalRead += r
+                            if (totalRead > MAX_REMOTE_ARCHIVE_BYTES) {
+                                throw IllegalStateException("远程备份包超过 512 MB 上限")
+                            }
+                            if (magicFilled < 4) {
+                                val copyLen = minOf(4 - magicFilled, r)
+                                System.arraycopy(buf, 0, magic, magicFilled, copyLen)
+                                magicFilled += copyLen
+                            }
+                            out.write(buf, 0, r)
+                        }
+                    }
+                }
+                if (totalRead <= 0L) throw IllegalStateException("链接内容为空")
+                val isZip = magicFilled >= 4 && magic[0] == 0x50.toByte() && magic[1] == 0x4B.toByte() &&
+                    (magic[2] == 0x03.toByte() || magic[2] == 0x05.toByte())
+                if (isZip) {
+                    onStage?.invoke("正在解析对话压缩包...")
                     return@withContext importFromZipFile(tmp, attachmentStore)
-                } finally {
-                    runCatching { tmp.delete() }
                 }
-            }
-            if (bytes.size <= 512 * 1024) {
-                val html = bytes.toString(Charsets.UTF_8)
-                extractShareId(html)?.let { id ->
-                    onStage?.invoke("正在获取分享对话...")
-                    return@withContext listOf(fetchShareSession(id))
+                if (totalRead <= 512 * 1024) {
+                    val html = tmp.readBytes().toString(Charsets.UTF_8)
+                    extractShareId(html)?.let { id ->
+                        onStage?.invoke("正在获取分享对话...")
+                        return@withContext listOf(fetchShareSession(id))
+                    }
                 }
+            } finally {
+                runCatching { tmp.delete() }
             }
             throw IllegalStateException("该链接不是有效的 DeepSeek 分享链接或对话备份包")
         }
@@ -1025,6 +1069,30 @@ object DeepSeekArchiveCodec {
         return if (firstSegs.size == 1 && all.all { it.name.trimStart('/').startsWith("${firstSegs.first()}/") }) {
             clean.removePrefix("${firstSegs.first()}/")
         } else clean
+    }
+
+    private fun readBoundedBytes(zf: ZipFile, entry: ZipEntry, maxBytes: Long): ByteArray {
+        val declared = entry.size
+        // Guard against valid oversize entries while still allowing unknown (-1) or ZIP64 0xFFFFFFFF sentinel via stream cap
+        if (declared > maxBytes && declared != 0xFFFFFFFFL) {
+            throw IllegalStateException("压缩包单文件体积超过安全上限")
+        }
+        zf.getInputStream(entry).use { ins ->
+            val initialCap = if (declared in 1..16_777_216L) declared.toInt() else 32 * 1024
+            val out = java.io.ByteArrayOutputStream(initialCap)
+            val buf = ByteArray(32 * 1024)
+            var total = 0L
+            while (true) {
+                val r = ins.read(buf)
+                if (r <= 0) break
+                total += r
+                if (total > maxBytes) {
+                    throw IllegalStateException("压缩包解压体积超过安全上限")
+                }
+                out.write(buf, 0, r)
+            }
+            return out.toByteArray()
+        }
     }
 
     private fun writeZipEntry(zos: ZipOutputStream, name: String, data: ByteArray) {

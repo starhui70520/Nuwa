@@ -6,6 +6,32 @@ import { NativeToolTimelineView } from './NativeToolTimeline';
 import { NativeReadLink } from './NativeReadLinks';
 import { NativePrefillBlock, copyNativePrefillBlocks } from './NativeReplyPrefill';
 
+export interface NativeMessageUsage {
+  inputTokens: number;
+  outputTokens: number;
+}
+
+export interface NativeRecalledMemory {
+  roundNumbers: number[];
+  spanTitles: string[];
+}
+
+export interface NativeCompactionSpan {
+  id: string;
+  startMessageId: string;
+  endMessageId: string;
+  coveredRounds: number;
+  originalTokensEstimate: number;
+  summaryTokensEstimate: number;
+  title: string;
+  summary: string;
+  keywords?: string[];
+  createdAt: number;
+  updatedAt: number;
+  source: 'auto' | 'manual';
+  disabled?: boolean;
+}
+
 export interface NativeStoredMessage {
   role: string;
   content: string;
@@ -32,6 +58,8 @@ export interface NativeConversationMessage extends NativeStoredMessage {
   readLinks?: NativeReadLink[];
   citations?: NativeChatCitation[];
   files?: NativeAttachment[];
+  usage?: NativeMessageUsage;
+  recalledMemory?: NativeRecalledMemory;
 }
 
 export interface NativeConversationSummary {
@@ -46,6 +74,10 @@ export interface NativeConversation extends NativeConversationSummary {
   // The selected root and child links identify the visible path through all versions.
   rootMessageId: string | null;
   messages: NativeConversationMessage[];
+  // Non-destructive chunked context compaction spans and per-session auto-compact toggle.
+  compactions?: NativeCompactionSpan[];
+  compactionsUpdatedAt?: number;
+  autoCompact?: boolean;
   // Imported fragments and original image bytes are retained for portable exports.
   archiveJson?: string;
   // An indexed conversation whose body has not been opened yet.
@@ -100,6 +132,29 @@ export function createConversationMessage(role: string, content: string, reasoni
   };
 }
 
+export function copyCompactionSpan(span: NativeCompactionSpan): NativeCompactionSpan {
+  return {
+    id: span.id,
+    startMessageId: span.startMessageId,
+    endMessageId: span.endMessageId,
+    coveredRounds: span.coveredRounds,
+    originalTokensEstimate: span.originalTokensEstimate,
+    summaryTokensEstimate: span.summaryTokensEstimate,
+    title: span.title,
+    summary: span.summary,
+    keywords: span.keywords ? span.keywords.slice() : undefined,
+    createdAt: span.createdAt,
+    updatedAt: span.updatedAt,
+    source: span.source,
+    disabled: span.disabled,
+  };
+}
+
+export function copyCompactionSpans(spans: NativeCompactionSpan[] | undefined): NativeCompactionSpan[] | undefined {
+  if (!spans || spans.length === 0) return undefined;
+  return spans.map((item: NativeCompactionSpan): NativeCompactionSpan => copyCompactionSpan(item));
+}
+
 function copyConversation(session: NativeConversation): NativeConversation {
   return {
     id: session.id,
@@ -109,6 +164,9 @@ function copyConversation(session: NativeConversation): NativeConversation {
     pinnedAt: session.pinnedAt,
     rootMessageId: session.rootMessageId,
     messages: session.messages,
+    compactions: copyCompactionSpans(session.compactions),
+    compactionsUpdatedAt: session.compactionsUpdatedAt,
+    autoCompact: session.autoCompact,
     archiveJson: session.archiveJson,
     unloaded: session.unloaded,
     unreadable: session.unreadable,
@@ -139,6 +197,15 @@ function copyMessage(message: NativeConversationMessage): NativeConversationMess
     readLinks: message.readLinks,
     citations: message.citations,
     files: message.files,
+    usage: message.usage
+      ? { inputTokens: message.usage.inputTokens, outputTokens: message.usage.outputTokens }
+      : undefined,
+    recalledMemory: message.recalledMemory
+      ? {
+          roundNumbers: message.recalledMemory.roundNumbers.slice(),
+          spanTitles: message.recalledMemory.spanTitles.slice(),
+        }
+      : undefined,
   };
 }
 
@@ -259,10 +326,29 @@ export function updateConversationMessage(session: NativeConversation, message: 
   updated.readLinks = message.readLinks;
   updated.citations = message.citations;
   updated.files = message.files ?? previous.files;
+  updated.usage = message.usage ?? previous.usage;
+  updated.recalledMemory = message.recalledMemory ?? previous.recalledMemory;
   const next = copyConversation(session);
   next.updatedAt = updatedAt;
   next.messages = session.messages.slice();
   next.messages[index] = updated;
+  return next;
+}
+
+export function updateConversationCompactions(session: NativeConversation,
+  compactions: NativeCompactionSpan[] | undefined, compactionsUpdatedAt: number = Date.now()): NativeConversation {
+  const next = copyConversation(session);
+  next.compactions = copyCompactionSpans(compactions);
+  next.compactionsUpdatedAt = compactionsUpdatedAt;
+  return next;
+}
+
+export function setConversationAutoCompact(session: NativeConversation, enabled: boolean): NativeConversation {
+  if ((session.autoCompact === true) === enabled) {
+    return session;
+  }
+  const next = copyConversation(session);
+  next.autoCompact = enabled ? true : undefined;
   return next;
 }
 
@@ -380,6 +466,24 @@ export function branchConversation(source: NativeConversation, existingTitles: S
     return next;
   });
   const rootMessageId = source.rootMessageId !== null ? (idMap.get(source.rootMessageId) ?? null) : null;
+  let branchedCompactions: NativeCompactionSpan[] | undefined = undefined;
+  if (source.compactions && source.compactions.length > 0) {
+    const mapped: NativeCompactionSpan[] = [];
+    for (const span of source.compactions) {
+      const startId = idMap.get(span.startMessageId);
+      const endId = idMap.get(span.endMessageId);
+      if (startId && endId) {
+        const cloned = copyCompactionSpan(span);
+        cloned.id = util.generateRandomUUID(true);
+        cloned.startMessageId = startId;
+        cloned.endMessageId = endId;
+        mapped.push(cloned);
+      }
+    }
+    if (mapped.length > 0) {
+      branchedCompactions = mapped;
+    }
+  }
   return {
     id: util.generateRandomUUID(true),
     title: makeUniqueBranchTitle(source.title, existingTitles, untitledFallback, branchSuffix),
@@ -388,6 +492,9 @@ export function branchConversation(source: NativeConversation, existingTitles: S
     pinnedAt: undefined,
     rootMessageId: rootMessageId,
     messages: messages,
+    compactions: branchedCompactions,
+    compactionsUpdatedAt: branchedCompactions ? source.compactionsUpdatedAt : undefined,
+    autoCompact: source.autoCompact,
     archiveJson: undefined,
     unloaded: false,
     unreadable: false,

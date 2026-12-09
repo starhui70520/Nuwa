@@ -4,6 +4,9 @@ import { asset } from '@kit.AssetStoreKit';
 import { util } from '@kit.ArkTS';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { defaultNativeLocale, NativeLocale, NativeUserLocation, restoreNativeLocation } from './NativeLocation';
+import {
+  NativeVisualEffectMode, normalizeHarmonyVisualEffectMode, setHarmonyVisualEffectMode,
+} from './NativeDevicePerf';
 import { HarmonySpeechEngine, HarmonySpeechVoice } from '../speech/HarmonySpeechOptions';
 
 export type NativeApiProtocol = 'openai' | 'anthropic' | 'gemini';
@@ -33,10 +36,12 @@ export interface NativeSettings {
   locale: NativeLocale;
   location: NativeUserLocation | null;
   theme: NativeTheme;
+  visualEffectMode: NativeVisualEffectMode;
   chatFontSize: number;
   attachmentBinding: string;
   thinking: boolean;
   search: boolean;
+  autoCompactEnabled: boolean;
   ttsMuted: boolean;
   speechEngine: HarmonySpeechEngine;
   speechVoice: HarmonySpeechVoice;
@@ -50,7 +55,7 @@ const API_KEY_ALIAS: string = 'nuwa_native_api_key';
 const SECONDARY_API_KEY_ALIAS: string = 'nuwa_native_api_key_secondary';
 const API_KEY_SLOT_PREFERENCE: string = 'apiKeySecondary';
 const DEFAULT_BASE_URL: string = 'https://api.deepseek.com';
-const DEFAULT_MODEL: string = 'deepseek-chat';
+const DEFAULT_MODEL: string = 'deepseek-flash';
 const CREDENTIAL_BINDING_TAG: asset.Tag = asset.Tag.DATA_LABEL_NORMAL_1;
 
 interface StoredCredential {
@@ -159,15 +164,19 @@ export class NativeSettingsController {
     if (signedOut) await clearStoredApiKeys();
     const baseUrl = await store.get('baseUrl', DEFAULT_BASE_URL) as string;
     const model = await store.get('model', DEFAULT_MODEL) as string;
-    const protocol = await store.get('protocol', 'openai') as string;
+    const protocol = await store.get('protocol', 'anthropic') as string;
     const authMode = await store.get('authMode', 'api-key') as string;
     const locale = await store.get('locale', '') as string;
     const location = restoreNativeLocation(await store.get('location', 'null') as string);
     const theme = await store.get('theme', 'system') as string;
+    const visualEffectRaw = await store.get('visualEffectMode', 'auto') as string;
+    const visualEffectMode = normalizeHarmonyVisualEffectMode(visualEffectRaw);
+    setHarmonyVisualEffectMode(visualEffectMode);
     const chatFontSize = await store.get('chatFontSize', 16) as number;
     const binding = await store.get('attachmentBinding', '') as string;
     const thinking = await store.get('thinking', false) as boolean;
     const search = await store.get('search', false) as boolean;
+    const autoCompactEnabled = await store.get('autoCompactEnabled', false) as boolean;
     const ttsMuted = await store.get('ttsMuted', true) as boolean;
     const speechEngine = await store.get('speechEngine', 'auto') as string;
     const speechVoice = await store.get('speechVoice', 'stella') as string;
@@ -192,10 +201,12 @@ export class NativeSettingsController {
       locale: locale === 'zh-CN' || locale === 'en-US' ? locale : defaultNativeLocale(),
       location,
       theme: theme === 'dark' || theme === 'light' ? theme : 'system',
+      visualEffectMode,
       chatFontSize: NATIVE_CHAT_FONT_SIZES.includes(chatFontSize) ? chatFontSize : 16,
       attachmentBinding: binding || util.generateRandomUUID(true),
       thinking,
       search,
+      autoCompactEnabled,
       ttsMuted,
       speechEngine: speechEngine === 'native' || speechEngine === 'cloud' ? speechEngine : 'auto',
       speechVoice: speechVoice === 'tide' ? 'tide' : 'stella',
@@ -247,6 +258,7 @@ export class NativeSettingsController {
       const nextSecondary = replaceKey ? !currentSecondary : currentSecondary;
       // Keep the prior key usable until preferences persist the slot and its endpoint together.
       if (replaceKey) await writeApiKey(key, nextBinding, nextSecondary);
+      setHarmonyVisualEffectMode(settings.visualEffectMode);
       try {
         const writes = [
           store.put(API_KEY_SLOT_PREFERENCE, nextSecondary),
@@ -256,10 +268,12 @@ export class NativeSettingsController {
           store.put('authMode', settings.authMode),
           store.put('signedOut', settings.signedOut),
           store.put('theme', settings.theme),
+          store.put('visualEffectMode', settings.visualEffectMode),
           store.put('chatFontSize', settings.chatFontSize),
           store.put('attachmentBinding', settings.attachmentBinding),
           store.put('thinking', settings.thinking),
           store.put('search', settings.search),
+          store.put('autoCompactEnabled', settings.autoCompactEnabled),
           store.put('ttsMuted', settings.ttsMuted),
           store.put('speechEngine', settings.speechEngine),
           store.put('speechVoice', settings.speechVoice),

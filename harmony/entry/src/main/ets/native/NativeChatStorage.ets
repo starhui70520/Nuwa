@@ -13,10 +13,13 @@ import { isValidNativeToolTimeline, settleInterruptedNativeToolTimeline } from '
 import { backupImageIds, pruneBackupImages, removeBackupImage } from './NativeBackupFiles';
 import { yieldNativeTurn } from './NativeDevicePerf';
 import {
+  NativeCompactionSpan,
   NativeConversation,
   NativeConversationMessage,
   NativeConversationState,
   NativeConversationSummary,
+  NativeMessageUsage,
+  NativeRecalledMemory,
   NativeStoredMessage,
   appendBranch,
   createConversation,
@@ -85,6 +88,9 @@ interface CommittedSessionStamp {
   rootMessageId: string | null;
   messageCount: number;
   messagesRef: NativeConversationMessage[];
+  compactionsRef?: NativeCompactionSpan[];
+  compactionsUpdatedAt?: number;
+  autoCompact?: boolean;
   archiveJson?: string;
   hasAttachments: boolean;
 }
@@ -149,6 +155,9 @@ function stampCommittedSession(directory: string, session: NativeConversation, e
     rootMessageId: session.rootMessageId,
     messageCount: session.messages.length,
     messagesRef: session.messages,
+    compactionsRef: session.compactions,
+    compactionsUpdatedAt: session.compactionsUpdatedAt,
+    autoCompact: session.autoCompact,
     archiveJson: session.archiveJson,
     hasAttachments: false,
   });
@@ -170,6 +179,9 @@ function matchesCommittedStamp(directory: string, session: NativeConversation,
     stamp.rootMessageId === session.rootMessageId &&
     stamp.messageCount === session.messages.length &&
     stamp.messagesRef === session.messages &&
+    stamp.compactionsRef === session.compactions &&
+    stamp.compactionsUpdatedAt === session.compactionsUpdatedAt &&
+    stamp.autoCompact === session.autoCompact &&
     stamp.archiveJson === session.archiveJson;
 }
 
@@ -230,12 +242,44 @@ function validReplyFailure(failure: NativeReplyFailure): boolean {
       (failure.kind === 'upload' && Array.isArray(failure.uploadFiles) && failure.uploadFiles.every(validFailedUpload)));
 }
 
+function validMessageUsage(usage: NativeMessageUsage): boolean {
+  return !!usage && Number.isSafeInteger(usage.inputTokens) && usage.inputTokens >= 0 &&
+    Number.isSafeInteger(usage.outputTokens) && usage.outputTokens >= 0;
+}
+
+function validRecalledMemory(recalled: NativeRecalledMemory): boolean {
+  return !!recalled && Array.isArray(recalled.roundNumbers) &&
+    recalled.roundNumbers.every((n: number): boolean => Number.isSafeInteger(n) && n > 0) &&
+    Array.isArray(recalled.spanTitles) &&
+    recalled.spanTitles.every((t: string): boolean => typeof t === 'string');
+}
+
+function validCompactionSpan(span: NativeCompactionSpan): boolean {
+  return !!span && typeof span.id === 'string' && !!span.id &&
+    typeof span.startMessageId === 'string' && !!span.startMessageId &&
+    typeof span.endMessageId === 'string' && !!span.endMessageId &&
+    Number.isSafeInteger(span.coveredRounds) && span.coveredRounds > 0 &&
+    Number.isSafeInteger(span.originalTokensEstimate) && span.originalTokensEstimate >= 0 &&
+    Number.isSafeInteger(span.summaryTokensEstimate) && span.summaryTokensEstimate >= 0 &&
+    typeof span.title === 'string' && typeof span.summary === 'string' &&
+    isTimestamp(span.createdAt) && isTimestamp(span.updatedAt) &&
+    (span.source === 'auto' || span.source === 'manual') &&
+    (span.disabled === undefined || typeof span.disabled === 'boolean') &&
+    (span.keywords === undefined || (Array.isArray(span.keywords) &&
+      span.keywords.every((kw: string): boolean => typeof kw === 'string')));
+}
+
 function validateConversation(session: NativeConversation): boolean {
   if (!session || typeof session.id !== 'string' || !session.id || typeof session.title !== 'string' ||
     !isTimestamp(session.createdAt) || !isTimestamp(session.updatedAt) ||
     session.unloaded !== undefined || session.unreadable !== undefined ||
     (session.archiveJson !== undefined && typeof session.archiveJson !== 'string') ||
-    (session.pinnedAt !== undefined && !isTimestamp(session.pinnedAt)) || !Array.isArray(session.messages)) {
+    (session.pinnedAt !== undefined && !isTimestamp(session.pinnedAt)) ||
+    (session.compactionsUpdatedAt !== undefined && !isTimestamp(session.compactionsUpdatedAt)) ||
+    (session.autoCompact !== undefined && typeof session.autoCompact !== 'boolean') ||
+    (session.compactions !== undefined && (!Array.isArray(session.compactions) ||
+      !session.compactions.every(validCompactionSpan))) ||
+    !Array.isArray(session.messages)) {
     return false;
   }
   const byId = new Map<string, NativeConversationMessage>();
@@ -257,7 +301,9 @@ function validateConversation(session: NativeConversation): boolean {
       (message.latestReminder !== undefined && typeof message.latestReminder !== 'string') ||
       (message.sources !== undefined && (!Array.isArray(message.sources) || !message.sources.every(validSource))) ||
       (message.citations !== undefined && (!Array.isArray(message.citations) || !message.citations.every(validCitation))) ||
-      (message.files !== undefined && (!Array.isArray(message.files) || !message.files.every(validAttachment)))) {
+      (message.files !== undefined && (!Array.isArray(message.files) || !message.files.every(validAttachment))) ||
+      (message.usage !== undefined && !validMessageUsage(message.usage)) ||
+      (message.recalledMemory !== undefined && !validRecalledMemory(message.recalledMemory))) {
       return false;
     }
     byId.set(message.id, message);
@@ -360,7 +406,8 @@ function captureHistory(state: NativeConversationState, dirtySessionIds?: string
     ids.add(session.id);
     const metadata = sessionMetadata(session);
     if (session.unloaded || session.unreadable) {
-      if (metadata.rootMessageId !== null || metadata.messageCount !== 0 || session.archiveJson !== undefined) {
+      if (metadata.rootMessageId !== null || metadata.messageCount !== 0 || session.archiveJson !== undefined ||
+        session.compactions !== undefined) {
         throw new Error('Native conversation reference cannot be modified without loading its messages');
       }
       return { metadata, retainsSnapshot: true };

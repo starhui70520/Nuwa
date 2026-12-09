@@ -82,4 +82,21 @@ class MarkdownParserTest {
         assertTrue(formatted.contains("≤"))
         assertTrue(formatted.contains("∞"))
     }
+
+    @Test
+    fun splitMarkdownSegments_supportsTildeAndFourBacktickFencesAndColorboxLatex() {
+        val tilde = "说明\n~~~ts\nconst block = ```inner```;\n~~~\n结束"
+        val segs = splitMarkdownSegments(tilde)
+        assertEquals(3, segs.size)
+        assertEquals(MdSegment.CodeBlock("ts", "const block = ```inner```;"), segs[1])
+
+        val quad = "````markdown\n```kotlin\nval a = 1\n```\n````"
+        val quadSegs = splitMarkdownSegments(quad)
+        assertEquals(1, quadSegs.size)
+        assertTrue(quadSegs[0] is MdSegment.CodeBlock)
+
+        val box = LatexFormatter.extractColorboxCard("""\colorbox{#E8F5E9}{\text{状态：正常}}""")
+        assertTrue(box != null)
+        assertEquals("状态：正常", box!!.body)
+    }
 }

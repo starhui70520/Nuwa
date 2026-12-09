@@ -7,6 +7,10 @@
     {
       "name": "microphone_permission_reason",
       "value": "点击语音输入后，Nuwa 使用麦克风将您说的话转为文字。"
+    },
+    {
+      "name": "camera_permission_reason",
+      "value": "点击拍照后，Nuwa 使用相机实时取景并将拍摄的照片附加到当前对话。"
     }
   ]
 }

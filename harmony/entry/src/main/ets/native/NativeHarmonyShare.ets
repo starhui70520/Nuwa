@@ -2,7 +2,7 @@ import { common, Want } from '@kit.AbilityKit';
 import { uniformTypeDescriptor } from '@kit.ArkData';
 import { util } from '@kit.ArkTS';
 import { deviceInfo } from '@kit.BasicServicesKit';
-import { fileIo, fileUri } from '@kit.CoreFileKit';
+import { fileIo, fileUri, picker } from '@kit.CoreFileKit';
 import { harmonyShare, systemShare } from '@kit.ShareKit';
 import { NativeChatBackup } from './NativeChatBackup';
 import { NativeConversation, visibleMessages } from './NativeConversation';
@@ -218,6 +218,105 @@ export async function shareSessionWithSystemPanel(
     selectionMode: systemShare.SelectionMode.SINGLE,
     previewMode: systemShare.SharePreviewMode.DETAIL,
   });
+}
+
+export async function shareSessionsWithSystemPanel(
+  context: common.UIAbilityContext,
+  backup: NativeChatBackup,
+  sessions: NativeConversation[],
+  locale: NativeLocale
+): Promise<void> {
+  if (sessions.length === 1) {
+    await shareSessionWithSystemPanel(context, backup, sessions[0], locale);
+    return;
+  }
+  const baseDir = (context.cacheDir || context.filesDir) + '/' + SHARE_EXPORT_DIR;
+  await ensureNativeDirectory(baseDir);
+  void cleanupStaleShareExports(baseDir);
+
+  const displayTitle = locale === 'en-US'
+    ? `Nuwa Chats (${sessions.length})`
+    : `Nuwa 对话合集（${sessions.length} 个）`;
+  const fileName = 'Nuwa-Batch-' + sessions.length.toString() + '-' + util.generateRandomUUID(true).slice(0, 8) + '.zip';
+  const filePath = baseDir + '/' + fileName;
+  await backup.exportSessionsToPath(context, sessions, filePath, locale);
+
+  const data = new systemShare.SharedData({
+    utd: uniformTypeDescriptor.UniformDataType.ZIP_ARCHIVE,
+    uri: fileUri.getUriFromPath(filePath),
+    title: displayTitle,
+    description: displayTitle,
+    label: 'FILE',
+  });
+  const controller = new systemShare.ShareController(data);
+  triggerNativeHaptic('light');
+  await controller.show(context, {
+    selectionMode: systemShare.SelectionMode.SINGLE,
+    previewMode: systemShare.SharePreviewMode.DETAIL,
+  });
+}
+
+export async function exportMarkdownDocument(
+  context: common.UIAbilityContext,
+  title: string,
+  markdown: string,
+  viaShare: boolean,
+  locale: NativeLocale
+): Promise<boolean> {
+  const baseDir = (context.cacheDir || context.filesDir) + '/' + SHARE_EXPORT_DIR;
+  await ensureNativeDirectory(baseDir);
+  void cleanupStaleShareExports(baseDir);
+
+  const safeTitle = sanitizeShareFileName(title || (locale === 'en-US' ? 'Nuwa-Chat' : 'Nuwa-对话'));
+  const fileName = safeTitle + '.md';
+  const tempPath = baseDir + '/Nuwa-' + util.generateRandomUUID(true).slice(0, 8) + '-' + fileName;
+  const encoded = new util.TextEncoder().encodeInto(markdown);
+
+  const tempFile = await fileIo.open(tempPath,
+    fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
+  try {
+    await fileIo.write(tempFile.fd, encoded.buffer as ArrayBuffer);
+    await fileIo.fsync(tempFile.fd);
+  } finally {
+    await fileIo.close(tempFile);
+  }
+
+  if (viaShare) {
+    const data = new systemShare.SharedData({
+      utd: uniformTypeDescriptor.UniformDataType.MARKDOWN,
+      uri: fileUri.getUriFromPath(tempPath),
+      title: safeTitle,
+      description: fileName,
+      label: 'FILE',
+    });
+    const controller = new systemShare.ShareController(data);
+    triggerNativeHaptic('light');
+    await controller.show(context, {
+      selectionMode: systemShare.SelectionMode.SINGLE,
+      previewMode: systemShare.SharePreviewMode.DETAIL,
+    });
+    return true;
+  }
+
+  try {
+    const saveOpts = new picker.DocumentSaveOptions();
+    saveOpts.newFileNames = [fileName];
+    const selected = await new picker.DocumentViewPicker(context).save(saveOpts);
+    if (!selected[0]) {
+      return false;
+    }
+    const destFile = await fileIo.open(selected[0],
+      fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
+    try {
+      await fileIo.write(destFile.fd, encoded.buffer as ArrayBuffer);
+      await fileIo.fsync(destFile.fd);
+    } finally {
+      await fileIo.close(destFile);
+    }
+    return true;
+  } finally {
+    await fileIo.unlink(tempPath).catch(() => {});
+  }
 }
 
 export interface NativeProximityShareProvider {

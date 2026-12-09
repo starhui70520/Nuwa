@@ -6,13 +6,14 @@ import {
   NativeDocumentCard, NATIVE_DOCUMENT_CARD_HEIGHT, NATIVE_DOCUMENT_CARD_WIDTH,
 } from '../native/NativeDocumentCard';
 import { common, ConfigurationConstant, wantConstant } from '@kit.AbilityKit';
+import { pasteboard } from '@kit.BasicServicesKit';
 import { FrameCallback, KeyboardAvoidMode, LengthMetrics, window } from '@kit.ArkUI';
 import { backgroundTaskManager } from '@kit.BackgroundTasksKit';
 import { KeyCode } from '@kit.InputKit';
 import { inputMethod } from '@kit.IMEKit';
 import { url, util } from '@kit.ArkTS';
 import { preferences } from '@kit.ArkData';
-import { fileIo, fileUri } from '@kit.CoreFileKit';
+import { fileIo, fileUri, picker } from '@kit.CoreFileKit';
 import { webview } from '@kit.ArkWeb';
 import { filePreview } from '@kit.PreviewKit';
 import {
@@ -26,8 +27,9 @@ import {
   nativeSheetSpringCurve, nativeSideSheetTransition, nativeSpringCurve, setNativeHapticEnabled, triggerNativeHaptic,
 } from '../native/NativeImmersiveUI';
 import {
-  NativeIncomingSharePayload, NativeProximityShareCoordinator, NUWA_INCOMING_SHARE_SEQ_KEY,
-  saveCollaborationBufferToUri, shareSessionWithSystemPanel, takePendingIncomingSharePayloads,
+  exportMarkdownDocument, NativeIncomingSharePayload, NativeProximityShareCoordinator, NUWA_INCOMING_SHARE_SEQ_KEY,
+  saveCollaborationBufferToUri, shareSessionsWithSystemPanel, shareSessionWithSystemPanel,
+  takePendingIncomingSharePayloads,
 } from '../native/NativeHarmonyShare';
 import {
   NUWA_CONTINUATION_SEQ_KEY, takePendingNativeContinuation, updateNativeContinuationSnapshot,
@@ -77,19 +79,38 @@ import { NativeSourcesPanel } from '../native/NativeSourcesPanel';
 import { NativeSourceThumbnails } from '../native/NativeSourceLogo';
 import { NativeLinkBrowser } from '../native/NativeLinkBrowser';
 import { NativeVoiceSpectrum } from '../native/NativeVoiceSpectrum';
+import { NativeHoldVoiceOverlay } from '../native/NativeHoldVoiceOverlay';
+import {
+  cleanupCapturedCameraPhoto, NativeCapturedCameraPhoto, NativeInlineCameraCard, pickSystemCameraPhotoUri,
+} from '../native/NativeInlineCamera';
 import { NativeToolTimeline, NativeToolTimelineStep, NativeToolTimelineView } from '../native/NativeToolTimeline';
 import { NativeToolTimelinePanel } from '../native/NativeToolTimelinePanel';
 import { NativeChatStorage } from '../native/NativeChatStorage';
 import { clearNativeCodeHighlightCache } from '../native/NativeCodeHighlightQueue';
 import { NativeConversationCache } from '../native/NativeConversationCache';
-import { isHarmonyLowPerfDevice, onHarmonyLowMemory } from '../native/NativeDevicePerf';
+import {
+  getEffectiveHarmonyVisualTier, isHarmonyLowPerfDevice, NativeVisualEffectMode, onHarmonyLowMemory,
+  resolveHarmonyVisualTier, setHarmonyVisualEffectMode,
+} from '../native/NativeDevicePerf';
 import {
   appendBranch, branchConversation, createConversation, createConversationMessage, deleteConversations, groupConversations,
-  messageVersions, NativeConversation, NativeConversationGroup, NativeConversationMessage, NativeConversationState,
-  renameConversation, replaceConversationAttachment, selectConversation, selectMessageVersion,
-  setConversationsPinned, toggleConversationPin,
-  unloadedConversation, updateConversationMessage, upsertConversation, visibleMessages,
+  messageVersions, NativeCompactionSpan, NativeConversation, NativeConversationGroup, NativeConversationMessage,
+  NativeConversationState, renameConversation, replaceConversationAttachment, selectConversation, selectMessageVersion,
+  setConversationAutoCompact, setConversationsPinned, toggleConversationPin,
+  unloadedConversation, updateConversationCompactions, updateConversationMessage, upsertConversation, visibleMessages,
 } from '../native/NativeConversation';
+import {
+  buildFilteredConversationForRounds, buildNativeSessionHandoffText, disableAllNativeCompactionSpans,
+  disableNativeCompactionSpan, emptyNativeContextStats, enableDisabledNativeCompactionSpans,
+  exportSelectedNativeRoundsMarkdown, extractNativeContextRounds, inspectNativeContextStats,
+  NativeCompactionOutcome, NativeCompactionProgress, NativeCompactionRunner, NativeCompactionTarget,
+  NativeContextStats, nativeContextStatusColor, projectNativeContextItems, recallNativeRelevantHistory,
+  resolveActiveNativeCompactions, selectAutoNativeCompactionTarget, selectBatchNativeCompactionTargets,
+  toNativeCompactionMessagePair, updateNativeCompactionSummary, upsertNativeCompactionSpan,
+} from '../native/NativeContextCompaction';
+import {
+  NativeCompactionTimelineCard, NativeContextMemorySheet, NativeMessageTextSelectSheet, NativeRecalledMemoryPill,
+} from '../native/NativeContextMemorySheet';
 import { NativeMarkdown } from '../native/NativeMarkdown';
 import { clearNativeMarkdownBlockCache } from '../native/NativeMarkdownStructure';
 import { NativeMathRendererHost } from '../native/NativeMathRendererHost';
@@ -149,6 +170,7 @@ interface NativeReply {
   stopped: boolean;
   uploadingIds: string[];
   attachmentBinding: string;
+  transientRecallBlock?: string;
   uploadQuotaShown?: boolean;
   stopPreparing?: () => void;
   resumeRetry?: () => void;
@@ -242,10 +264,11 @@ struct NativeChat {
   @State private messageActionsId: string = '';
   @State private hoveredMessageId: string = '';
   @State private settings: NativeSettings = {
-    baseUrl: 'https://api.deepseek.com', model: 'deepseek-chat', apiKey: '', protocol: 'openai', authMode: 'api-key',
+    baseUrl: 'https://api.deepseek.com', model: 'deepseek-flash', apiKey: '', protocol: 'anthropic', authMode: 'api-key',
     credentialDraft: null,
     signedOut: false,
-    theme: 'system', chatFontSize: 16, attachmentBinding: '', thinking: false, search: false, ttsMuted: true,
+    theme: 'system', visualEffectMode: 'auto', chatFontSize: 16, attachmentBinding: '',
+    thinking: false, search: false, autoCompactEnabled: false, ttsMuted: true,
     speechEngine: 'auto', speechVoice: 'stella', hapticFeedback: true, migrationPromptHandled: false,
     desktopSidebarCollapsed: false,
     locale: defaultNativeLocale(), location: null,
@@ -270,8 +293,19 @@ struct NativeChat {
   @State private selecting: boolean = false;
   @State private settingsVisible: boolean = false;
   @State private settingsDragOffset: number = 0;
+  @State private contextSheetVisible: boolean = false;
+  @State private textSelectVisible: boolean = false;
+  @State private textSelectContent: string = '';
+  @State private activeCompactSessionId: string = '';
+  @State private activeCompactProgress: NativeCompactionProgress | null = null;
+  private readonly compactionRunners: Map<string, NativeCompactionRunner> = new Map<string, NativeCompactionRunner>();
   @State private rcSession: NativeRankChordSession | null = null;
   @State private rcLoginVisible: boolean = false;
+  @State private rcProfileVisible: boolean = false;
+  @State private rcProfileNickname: string = '';
+  @State private rcProfileSaving: boolean = false;
+  @State private showSettingsKeyPlain: boolean = false;
+  @State private visualTierRevision: number = 0;
   private readonly rcController: NativeRankChordController = new NativeRankChordController();
   private readonly settingsScroll = new Scroller();
   private settingsTouchDownAt: number = 0;
@@ -379,6 +413,16 @@ struct NativeChat {
   @State private collapsedThoughts: string[] = [];
   @State private viewportWidth: number = 390;
   @State private viewportHeight: number = 820;
+  @State private inlineCameraOpen: boolean = false;
+  @State private pendingInlinePhoto: NativeCapturedCameraPhoto | null = null;
+  @State private holdVoiceMode: boolean = false;
+  @State private holdVoiceCanceling: boolean = false;
+  @State private holdBarMode: boolean = false;
+  @State private holdBarPressing: boolean = false;
+  private holdTouchTimer: number = -1;
+  private holdTouchStartX: number = 0;
+  private holdTouchStartY: number = 0;
+  private holdTouchTriggered: boolean = false;
   @State private composerTooltip: ComposerToggle | undefined = undefined;
   private hoveredComposerToggle?: ComposerToggle;
   private composerTooltipTimer: number = -1;
@@ -448,10 +492,10 @@ struct NativeChat {
   private readonly navPathStack: NavPathStack = new NavPathStack();
   private readonly drawerNavStack: NavPathStack = new NavPathStack();
   private readonly settingsNavStack: NavPathStack = new NavPathStack();
-  private readonly headerCapsuleModifier = new ImmersiveGlassCapsuleModifier(true);
-  private readonly glassControlModifier = new ImmersiveGlassControlModifier();
-  private readonly composerElevatedModifier = new ImmersiveComposerModifier(true);
-  private readonly surfaceModifier = new ImmersiveSurfaceModifier();
+  @State private headerCapsuleModifier: ImmersiveGlassCapsuleModifier = new ImmersiveGlassCapsuleModifier(true);
+  @State private glassControlModifier: ImmersiveGlassControlModifier = new ImmersiveGlassControlModifier();
+  @State private composerElevatedModifier: ImmersiveComposerModifier = new ImmersiveComposerModifier(true);
+  @State private surfaceModifier: ImmersiveSurfaceModifier = new ImmersiveSurfaceModifier();
   private readonly proximityShare = new NativeProximityShareCoordinator(this.backup, {
     getContext: (): common.UIAbilityContext => this.host(),
     getLocale: (): NativeLocale => this.settings.locale,
@@ -482,7 +526,7 @@ struct NativeChat {
   private rangeFromTop: boolean = false;
   private firstVisibleRow: number = 0;
   private listViewportHeight: number = 0;
-  private followLatest: boolean = true;
+  @State private followLatest: boolean = true;
   private anchorTimer: number = -1;
   private readonly drafts: Map<string, NativeDraft> = new Map();
   @State private visible: boolean = false;
@@ -510,23 +554,31 @@ struct NativeChat {
       this.voiceInputPhase = 'transcribing';
       this.stopRecordingClock();
     } else if (state === 'done' || state === 'error' || state === 'cancelled') {
+      const wasHoldMode = this.holdVoiceMode;
       this.voiceInputPhase = 'idle';
+      this.holdVoiceMode = false;
+      this.holdVoiceCanceling = false;
       this.stopRecordingClock();
       this.recognitionId = '';
-    }
-    if (state === 'done') {
-      const result = text?.trim() ?? '';
-      if (result) {
-        this.insertComposerText(result, this.composerSelection, true);
-      } else {
-        this.toast(this.label('未识别到语音内容', 'No speech detected'));
+      if (state === 'done') {
+        const result = text?.trim() ?? '';
+        if (result) {
+          this.insertComposerText(result, this.composerSelection, !wasHoldMode);
+          if (wasHoldMode && this.canSendDraft()) {
+            this.getUIContext().animateTo({ curve: nativeSpringCurve(0.28, 0.82) }, () => {
+              this.sendDraft();
+            });
+          }
+        } else {
+          this.toast(this.label('未识别到语音内容', 'No speech detected'));
+        }
+      } else if (state === 'error') {
+        void recordNativeFeedbackLog(this.host(), 'warn', 'speech', 'Voice input unavailable', code);
+        this.toast(this.speechError(code, true));
       }
-    } else if (state === 'error') {
-      void recordNativeFeedbackLog(this.host(), 'warn', 'speech', 'Voice input unavailable', code);
-      this.toast(this.speechError(code, true));
     }
   }, (id: string, level: number) => {
-    if (id === this.recognitionId && this.voiceInputPhase === 'recording' && !this.wide()) {
+    if (id === this.recognitionId && this.voiceInputPhase === 'recording' && (!this.wide() || this.holdVoiceMode)) {
       this.voiceLevel = level;
     }
   });
@@ -659,6 +711,7 @@ struct NativeChat {
   aboutToDisappear(): void {
     this.unsubscribeLowMemory?.();
     this.unsubscribeLowMemory = undefined;
+    this.closeInlineCamera(true);
     this.onPageHide();
     this.closeDeleteNotice();
     this.closeUpdateNotice(false);
@@ -694,6 +747,8 @@ struct NativeChat {
       this.imagePreviewZoomed = false;
     } else if (this.authorizing) {
       this.cancelAuthorization();
+    } else if (this.rcProfileVisible) {
+      if (!this.rcProfileSaving) this.rcProfileVisible = false;
     } else if (this.rcLoginVisible) {
       this.rcLoginVisible = false;
     } else if (this.sourcePanelEntry) {
@@ -706,6 +761,11 @@ struct NativeChat {
       this.closeMigrationChoice();
     } else if (this.migrationPromptVisible) {
       if (!this.backupBusy) this.dismissMigrationPrompt();
+    } else if (this.textSelectVisible) {
+      this.textSelectVisible = false;
+      this.textSelectContent = '';
+    } else if (this.contextSheetVisible) {
+      this.contextSheetVisible = false;
     } else if (this.settingsVisible) {
       if (this.settingsSection === 'root') this.closeSettings();
       else this.returnToSettings();
@@ -716,6 +776,8 @@ struct NativeChat {
       this.resetSelection();
     } else if (this.drawerOpen) {
       this.setDrawer(false);
+    } else if (this.inlineCameraOpen) {
+      this.closeInlineCamera(true);
     } else if (this.editId) {
       this.closeMessageEditor();
     } else if (!this.authenticated() && this.onboardingView !== 'home') {
@@ -794,6 +856,7 @@ struct NativeChat {
       }
       this.trimConversationCache();
       this.applyTheme();
+      this.refreshVisualModifiers();
       setNativeHapticEnabled(this.settings.hapticFeedback);
       await this.loadRejectedHistoryImages(context, this.settings.attachmentBinding);
       this.scrollToLatest();
@@ -906,7 +969,7 @@ struct NativeChat {
 
   private paintLiveReplies(): void {
     if (!this.visible || this.streamFrame >= 0) return;
-    const interval = isHarmonyLowPerfDevice() ? 40 : 16;
+    const interval = getEffectiveHarmonyVisualTier() === 'smooth' || isHarmonyLowPerfDevice() ? 40 : 16;
     this.streamFrame = setTimeout(() => {
       this.streamFrame = -1;
       this.replies = Array.from(this.replies);
@@ -945,13 +1008,15 @@ struct NativeChat {
       baseUrl: this.settings.baseUrl, apiKey: this.settings.apiKey, model: this.settings.model,
       protocol: this.settings.protocol, credentialDraft: this.settings.credentialDraft,
       thinking: this.settings.thinking, search: this.settings.search,
+      autoCompactEnabled: this.settings.autoCompactEnabled,
       ttsMuted: this.settings.ttsMuted, authMode: this.settings.authMode,
       signedOut: this.settings.signedOut,
       speechEngine: this.settings.speechEngine, speechVoice: this.settings.speechVoice,
       hapticFeedback: this.settings.hapticFeedback,
       migrationPromptHandled: this.settings.migrationPromptHandled,
       desktopSidebarCollapsed: this.settings.desktopSidebarCollapsed,
-      theme: this.settings.theme, chatFontSize: this.settings.chatFontSize,
+      theme: this.settings.theme, visualEffectMode: this.settings.visualEffectMode,
+      chatFontSize: this.settings.chatFontSize,
       attachmentBinding: this.settings.attachmentBinding,
       locale: this.settings.locale, location: this.settings.location,
     };
@@ -1006,6 +1071,32 @@ struct NativeChat {
       await this.settingsStore.save(this.host(), this.settingsSnapshot(), manualPreference);
     } catch {
       this.toast(this.label('无法保存设置', "Unable to save settings"));
+    }
+  }
+
+  private refreshVisualModifiers(): void {
+    setHarmonyVisualEffectMode(this.settings.visualEffectMode);
+    this.headerCapsuleModifier = new ImmersiveGlassCapsuleModifier(true);
+    this.glassControlModifier = new ImmersiveGlassControlModifier();
+    this.composerElevatedModifier = new ImmersiveComposerModifier(true);
+    this.surfaceModifier = new ImmersiveSurfaceModifier();
+    this.visualTierRevision += 1;
+  }
+
+  private setVisualEffectMode(mode: NativeVisualEffectMode): void {
+    if (this.settings.visualEffectMode === mode) return;
+    this.settings.visualEffectMode = mode;
+    this.refreshVisualModifiers();
+    void this.saveSettings();
+  }
+
+  private isDarkEffective(): boolean {
+    if (this.settings.theme === 'dark') return true;
+    if (this.settings.theme === 'light') return false;
+    try {
+      return this.host().config?.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK;
+    } catch {
+      return false;
     }
   }
 
@@ -1667,6 +1758,87 @@ struct NativeChat {
     }
   }
 
+  private confirmSignOutAll(): void {
+    if (this.signingOut || this.settingsVerifying || this.authorizing || this.backupBusy) return;
+    void this.getUIContext().getPromptAction().showDialog({
+      title: this.label('确认退出登录？', 'Sign Out?'),
+      message: this.label(
+        '退出后将清除本机保存的登录状态与 API 密钥，本地聊天记录仍会保留在设备中。',
+        'Signing out clears saved credentials on this device. Your local chat history will be preserved.'
+      ),
+      buttons: [
+        { text: this.label('取消', 'Cancel'), color: '#61666B' },
+        { text: this.label('退出登录', 'Sign Out'), color: '#EC1313' },
+      ],
+    }).then((res) => {
+      if (res.index === 1) {
+        void this.signOutAll();
+      }
+    }).catch(() => {});
+  }
+
+  private openRankChordProfileEditor(): void {
+    if (!this.rcSession) return;
+    this.rcProfileNickname = this.rcSession.user.nickname || this.rcSession.user.username || '';
+    this.rcProfileVisible = true;
+  }
+
+  private async saveRankChordNickname(): Promise<void> {
+    if (!this.rcSession || this.rcProfileSaving) return;
+    const trimmed = this.rcProfileNickname.trim();
+    if (!trimmed) {
+      this.toast(this.label('昵称不能为空', 'Nickname cannot be empty'));
+      return;
+    }
+    this.rcProfileSaving = true;
+    try {
+      const updated = await this.rcController.updateProfile(this.host(), this.rcSession, trimmed);
+      this.rcSession = updated;
+      this.rcProfileVisible = false;
+      this.toast(this.label('已更新个人资料', 'Profile updated'));
+    } catch (err) {
+      this.toast((err as Error).message || this.label('保存资料失败', 'Unable to update profile'));
+    } finally {
+      this.rcProfileSaving = false;
+    }
+  }
+
+  private async pickAndUploadRankChordAvatar(): Promise<void> {
+    if (!this.rcSession || this.rcProfileSaving) return;
+    try {
+      const context = this.host();
+      const opts = new picker.DocumentSelectOptions();
+      opts.maxSelectNumber = 1;
+      opts.fileSuffixFilters = ['图片|.jpg,.jpeg,.png,.webp'];
+      const selected = await new picker.DocumentViewPicker(context).select(opts);
+      const uri = selected[0];
+      if (!uri) return;
+      this.rcProfileSaving = true;
+      const file = await fileIo.open(uri, fileIo.OpenMode.READ_ONLY);
+      let bytes: ArrayBuffer;
+      try {
+        const stat = await fileIo.stat(file.fd);
+        if (stat.size <= 0 || stat.size > 2 * 1024 * 1024) {
+          this.toast(this.label('头像图片不能超过 2 MB', 'Avatar image must be 2 MB or smaller'));
+          return;
+        }
+        bytes = new ArrayBuffer(stat.size);
+        await fileIo.read(file.fd, bytes);
+      } finally {
+        await fileIo.close(file);
+      }
+      const lower = uri.toLowerCase();
+      const mime = lower.endsWith('.png') ? 'image/png' : (lower.endsWith('.webp') ? 'image/webp' : 'image/jpeg');
+      const updated = await this.rcController.uploadAvatar(context, this.rcSession, bytes, mime);
+      this.rcSession = updated;
+      this.toast(this.label('已更新头像', 'Avatar updated'));
+    } catch (err) {
+      this.toast((err as Error).message || this.label('上传头像失败', 'Unable to upload avatar'));
+    } finally {
+      this.rcProfileSaving = false;
+    }
+  }
+
   private async signOutAll(): Promise<void> {
     if (this.signingOut || this.settingsVerifying || this.authorizing || this.backupBusy) return;
     this.signingOut = true;
@@ -1953,6 +2125,7 @@ struct NativeChat {
       return;
     }
     if (this.history.activeId !== id) {
+      this.closeInlineCamera(true);
       this.rememberCurrentDraft();
       this.stopVoice();
       this.history = selectConversation(this.history, id);
@@ -1972,6 +2145,7 @@ struct NativeChat {
 
   private setDrawer(open: boolean): void {
     if (open) {
+      this.closeInlineCamera(true);
       this.getUIContext().getFocusController().clearFocus();
       this.refreshSidebarHistory();
       void this.refreshBalance();
@@ -2716,6 +2890,147 @@ struct NativeChat {
       this.draftFiles.every((file: NativeDraftAttachment): boolean => file.state === 'ready');
   }
 
+  private hasPendingInlinePhoto(): boolean {
+    return this.inlineCameraOpen && this.pendingInlinePhoto !== null;
+  }
+
+  private hasComposerText(): boolean {
+    return !!this.draft.trim();
+  }
+
+  private hasComposerAttachmentOrPending(): boolean {
+    return this.draftFiles.length > 0 || this.hasPendingInlinePhoto();
+  }
+
+  private canTriggerComposerSend(): boolean {
+    if (this.canSendDraft()) {
+      return true;
+    }
+    const session = this.session();
+    return this.hasPendingInlinePhoto() &&
+      !session?.unloaded && !session?.unreadable &&
+      this.attachmentIntakeDraftId !== (this.history.activeId ?? '') &&
+      !this.recognitionId && this.canModifyHistory() &&
+      this.draftFiles.every((file: NativeDraftAttachment): boolean => file.state === 'ready');
+  }
+
+  private openInlineCamera(): void {
+    if (!this.canModifyHistory() || !this.authenticated() || this.session()?.unreadable || this.backupBusy) {
+      return;
+    }
+    this.composerFocused = false;
+    this.getUIContext().getFocusController().clearFocus();
+    void inputMethod.getController().stopInputSession().catch((): void => {});
+    const oldPhoto = this.pendingInlinePhoto;
+    this.pendingInlinePhoto = null;
+    void cleanupCapturedCameraPhoto(oldPhoto);
+    this.getUIContext().animateTo({ curve: nativeSpringCurve(0.28, 0.86) }, () => {
+      this.inlineCameraOpen = true;
+    });
+  }
+
+  private closeInlineCamera(discardPending: boolean): void {
+    const oldPhoto = discardPending ? this.pendingInlinePhoto : null;
+    if (this.inlineCameraOpen || this.pendingInlinePhoto !== null) {
+      this.getUIContext().animateTo({ curve: nativeSpringCurve(0.26, 0.86) }, () => {
+        this.inlineCameraOpen = false;
+        this.pendingInlinePhoto = null;
+      });
+    }
+    if (oldPhoto) {
+      void cleanupCapturedCameraPhoto(oldPhoto);
+    }
+  }
+
+  private commitInlineCapturedPhoto(photo: NativeCapturedCameraPhoto, autoSendAfterReady: boolean): void {
+    this.getUIContext().animateTo({ curve: nativeSpringCurve(0.26, 0.86) }, () => {
+      this.inlineCameraOpen = false;
+      this.pendingInlinePhoto = null;
+    });
+    void this.importCapturedCameraFile(photo.filePath, autoSendAfterReady, photo.filePath);
+  }
+
+  private async openSystemCameraFallback(useFront: boolean): Promise<void> {
+    if (!this.canModifyHistory() || !this.authenticated() || this.session()?.unreadable || this.backupBusy) {
+      return;
+    }
+    try {
+      const picked = await pickSystemCameraPhotoUri(this.host(), useFront);
+      if (picked && picked.uri) {
+        await this.importCapturedCameraFile(picked.uri, false, picked.cleanupPath);
+      }
+    } catch (error) {
+      this.toast((error as Error).message || this.label('拍照失败', 'Unable to capture photo'));
+    }
+  }
+
+  private async importCapturedCameraFile(
+    uriOrPath: string,
+    autoSendAfterReady: boolean,
+    cleanupPath: string
+  ): Promise<void> {
+    if (this.attachmentIntakeDraftId !== null || !this.canModifyHistory() ||
+      !this.authenticated() || this.session()?.unreadable) {
+      if (cleanupPath) {
+        await fileIo.unlink(cleanupPath).catch((): void => {});
+      }
+      return;
+    }
+    const id = this.history.activeId ?? '';
+    const context = this.host();
+    const binding = this.settings.attachmentBinding;
+    this.attachmentIntakeDraftId = id;
+    let uploadedItems: NativeAttachment[] = [];
+    try {
+      const config = this.requestConfig();
+      const geminiMode = !config.accountToken && config.protocol === 'gemini';
+      const openAIMode = !config.accountToken && (config.protocol === 'openai' || !config.protocol);
+      const openAICap = openAIMode ? getNativeOpenAIFileCapability(config.baseUrl) : 'unknown';
+      const existingCount = this.draftItems(id).length;
+      const items = await this.attachments.importUris(context, [uriOrPath], existingCount);
+      if (!this.canModifyHistory() || !this.authenticated() ||
+        this.settings.attachmentBinding !== binding || (id && !this.session(id))) {
+        await Promise.all(items.map((f: NativeAttachment): Promise<void> =>
+          this.attachments.remove(context, f).catch((): void => {})));
+        return;
+      }
+      const drafts: NativeDraftAttachment[] = [];
+      for (const item of items) {
+        const localReady = geminiMode ||
+          (openAIMode && (openAICap === 'unsupported' || (openAICap === 'unknown' && item.isImage)));
+        const draftItem: NativeDraftAttachment = {
+          item: item,
+          state: localReady ? 'ready' : 'uploading',
+          error: '',
+        };
+        drafts.push(draftItem);
+        if (!localReady) {
+          uploadedItems.push(item);
+        }
+      }
+      const merged: NativeDraftAttachment[] = this.draftItems(id).concat(drafts);
+      this.updateDraftItems(id, merged);
+    } catch (error) {
+      this.toast(error instanceof NativeAttachmentValidationError ? this.attachmentValidationMessage(error) :
+        (error as Error).message || this.label('添加照片失败', 'Unable to attach photo'));
+      autoSendAfterReady = false;
+    } finally {
+      this.attachmentIntakeDraftId = null;
+      if (cleanupPath) {
+        await fileIo.unlink(cleanupPath).catch((): void => {});
+      }
+    }
+
+    if (uploadedItems.length > 0) {
+      await Promise.all(uploadedItems.map((item: NativeAttachment): Promise<void> => this.uploadDraftFile(id, item)));
+    }
+    if (autoSendAfterReady && (this.history.activeId ?? '') === id && this.canSendDraft()) {
+      this.getUIContext().animateTo({ curve: nativeSpringCurve(0.28, 0.82) }, () => {
+        this.sendDraft();
+      });
+    }
+  }
+
   private async prepareOpenAIInlineFallbacks(context: common.UIAbilityContext, session: NativeConversation,
     reply: NativeReply, path: NativeConversationMessage[], prepared: Map<string, NativeChatFileRef>,
     allowGeminiBinary: boolean = false): Promise<void> {
@@ -2757,13 +3072,15 @@ struct NativeChat {
       }
     };
     const prompt = path[path.length - 2];
+    const compactedUserIds = this.compactedUserMessageIds(session, path);
     for (const item of prompt?.files ?? []) {
       if (reply.stopped) break;
       await encodeOne(item);
     }
     for (let index = path.length - 3; index >= 0 && !reply.stopped; index--) {
       const message = path[index];
-      if (message.role === 'user' && this.usableContextReply(session, path[index + 1])) {
+      if (message.role === 'user' && !compactedUserIds.has(message.id) &&
+        this.usableContextReply(session, path[index + 1])) {
         const items = message.files ?? [];
         for (let fileIndex = items.length - 1; fileIndex >= 0 && !reply.stopped; fileIndex--) {
           await encodeOne(items[fileIndex]);
@@ -2847,10 +3164,12 @@ struct NativeChat {
       return;
     }
     const promptImages = (prompt?.files ?? []).filter((file: NativeAttachment): boolean => file.isImage).length;
+    const compactedUserIds = this.compactedUserMessageIds(session, path);
     let imageBudget = Math.max(0, MAX_NATIVE_REQUEST_IMAGES - promptImages);
     for (let index = path.length - 3; index >= 0 && !reply.stopped; index--) {
       const message = path[index];
-      if (message.role === 'user' && this.usableContextReply(session, path[index + 1])) {
+      if (message.role === 'user' && !compactedUserIds.has(message.id) &&
+        this.usableContextReply(session, path[index + 1])) {
         const items = message.files ?? [];
         for (let fileIndex = items.length - 1; fileIndex >= 0 && !reply.stopped; fileIndex--) {
           if (getNativeOpenAIFileCapability(config.baseUrl) === 'unsupported') {
@@ -2879,6 +3198,19 @@ struct NativeChat {
     }
   }
 
+  private compactedUserMessageIds(session: NativeConversation, path: NativeConversationMessage[]): Set<string> {
+    const ids = new Set<string>();
+    if (!session.compactions || session.compactions.length === 0) return ids;
+    const rounds = extractNativeContextRounds(session, path);
+    const active = resolveActiveNativeCompactions(rounds, session.compactions);
+    for (const item of active) {
+      for (let i = item.startRoundIndex; i <= item.endRoundIndex && i < rounds.length; i++) {
+        ids.add(rounds[i].question.id);
+      }
+    }
+    return ids;
+  }
+
   private buildPreparedMessages(session: NativeConversation, config: NativeChatConfig,
     reply: NativeReply, prepared: Map<string, NativeChatFileRef>, rejectedImages: Set<string>): NativeChatMessage[] {
     const messages: NativeChatMessage[] = [];
@@ -2888,17 +3220,10 @@ struct NativeChat {
     const usesFiles = !!config.accountToken || config.protocol === 'anthropic';
     if (reply.stopped) return [];
     let previousReminder: string | undefined;
-    for (let index = 0; index < path.length - 1; index++) {
-      const message = path[index];
-      const previous = path[index - 1];
-      const next = path[index + 1];
-      if (message.role === 'user' && message.id !== prompt?.id && !this.usableContextReply(current, next)) {
-        continue;
-      }
-      if (message.role === 'assistant' && (!this.usableContextReply(current, message) || previous?.role !== 'user' ||
-        messages[messages.length - 1]?.role !== 'user')) {
-        continue;
-      }
+
+    const appendTurnMessage = (message: NativeConversationMessage,
+      associatedReply: NativeConversationMessage | undefined,
+      isCurrentPrompt: boolean): void => {
       const files: NativeChatFileRef[] = [];
       let rejectedImageRemoved = false;
       if (message.role === 'user') {
@@ -2912,22 +3237,47 @@ struct NativeChat {
           }
         }
       }
-      // Keep an answered image-only turn in context after filtering a rejected image.
-      const content = message.content || (rejectedImageRemoved && files.length === 0 ? '[图片]' : '');
+      let content = message.content || (rejectedImageRemoved && files.length === 0 ? '[图片]' : '');
+      if (isCurrentPrompt && reply.transientRecallBlock) {
+        content = content
+          ? `${reply.transientRecallBlock}\n\n${content}`
+          : reply.transientRecallBlock;
+      }
       if (content || files.length) {
-        const reminder = message.id === prompt?.id ? reply.message.latestReminder : next?.latestReminder;
+        const reminder = isCurrentPrompt ? reply.message.latestReminder : associatedReply?.latestReminder;
         if (message.role === 'user' && reminder && reminder !== previousReminder && usesFiles) {
           messages.push({ role: 'latest_reminder', content: reminder });
           previousReminder = reminder;
         }
         const readLinks = message.role === 'assistant' ? message.readLinks : undefined;
         messages.push({
-          role: message.role, content, files,
+          role: message.role,
+          content: content,
+          files: files,
           readLinks: usesFiles ? readLinks?.filter((link: NativeReadLink): boolean =>
             useNativeReadLink(link, reply.attachmentBinding, config.baseUrl, !!config.accountToken)) : readLinks,
           prefillBlocks: message.role === 'assistant' ? message.prefillBlocks : undefined,
         });
       }
+    };
+
+    const historySlice = path.length >= 2 ? path.slice(0, path.length - 2) : [];
+    const projected = projectNativeContextItems(current, historySlice);
+    for (const item of projected) {
+      if (item.kind === 'compaction' && item.span) {
+        const pair = toNativeCompactionMessagePair(item.span);
+        messages.push({ role: 'user', content: pair.userText });
+        messages.push({ role: 'assistant', content: pair.assistantText });
+      } else if (item.kind === 'round' && item.round) {
+        appendTurnMessage(item.round.question, item.round.reply, false);
+        if (messages.length > 0 && messages[messages.length - 1].role === 'user') {
+          appendTurnMessage(item.round.reply, undefined, false);
+        }
+      }
+    }
+
+    if (prompt && prompt.role === 'user') {
+      appendTurnMessage(prompt, reply.message, true);
     }
     return messages;
   }
@@ -2963,10 +3313,12 @@ struct NativeChat {
     }
     // Older rounds use available attachments up to the 600-image request budget, walking backwards from newest turns.
     const promptImages = (prompt?.files ?? []).filter((file: NativeAttachment): boolean => file.isImage).length;
+    const compactedUserIds = this.compactedUserMessageIds(session, path);
     let imageBudget = Math.max(0, MAX_NATIVE_REQUEST_IMAGES - promptImages);
     for (let index = path.length - 3; index >= 0 && !reply.stopped; index--) {
       const message = path[index];
-      if (message.role === 'user' && this.usableContextReply(session, path[index + 1])) {
+      if (message.role === 'user' && !compactedUserIds.has(message.id) &&
+        this.usableContextReply(session, path[index + 1])) {
         const items = message.files ?? [];
         for (let fileIndex = items.length - 1; fileIndex >= 0; fileIndex--) {
           if (reply.stopped) return;
@@ -3126,6 +3478,8 @@ struct NativeChat {
       latestReminder: reply.message.latestReminder,
       sources: reply.message.sources, citations: reply.message.citations, toolTimeline: reply.message.toolTimeline,
       readLinks: reply.message.readLinks,
+      usage: reply.message.usage,
+      recalledMemory: reply.message.recalledMemory,
     };
   }
 
@@ -3279,6 +3633,10 @@ struct NativeChat {
             void this.save(context, true);
             return;
           }
+          if (content.length > 0 && reply.message.reasoning.length > 0 &&
+            !reply.message.toolTimeline && !this.collapsedThoughts.includes(reply.message.id)) {
+            this.collapsedThoughts = [...this.collapsedThoughts, reply.message.id];
+          }
           reply.message.content += content;
           reply.message.reasoning += reasoning;
           if (outcome) this.applyReplyOutcome(reply, outcome, prefixBlocks);
@@ -3423,6 +3781,7 @@ struct NativeChat {
     message.canPrefill = outcome.canPrefill;
     if (outcome.thinkingSignature) message.thinkingSignature = outcome.thinkingSignature;
     if (outcome.prefillBlocks !== undefined) message.prefillBlocks = [...prefixBlocks, ...outcome.prefillBlocks];
+    if (outcome.usage) message.usage = outcome.usage;
   }
 
   private applyReplyTitle(context: common.UIAbilityContext, config: NativeChatConfig, reply: NativeReply,
@@ -3601,11 +3960,34 @@ struct NativeChat {
     void this.save(context);
     let error = false;
     try {
+      if (!config.prefill) {
+        const beforeSend = this.session(session.id) ?? session;
+        if (beforeSend.autoCompact === true && !this.compactionRunners.has(session.id)) {
+          await this.runAutoCompactionBeforeSend(context, session.id);
+        }
+        if (!reply.stopped) {
+          const latest = this.session(session.id) ?? session;
+          const currentPath = visibleMessages(latest);
+          const promptMsg = currentPath.length >= 2 ? currentPath[currentPath.length - 2] : undefined;
+          const historySlice = currentPath.length >= 2 ? currentPath.slice(0, currentPath.length - 2) : [];
+          if (promptMsg && promptMsg.role === 'user') {
+            const recalled = recallNativeRelevantHistory(promptMsg.content, latest, historySlice);
+            if (recalled) {
+              reply.transientRecallBlock = recalled.blockText;
+              reply.message.recalledMemory = {
+                roundNumbers: recalled.roundNumbers,
+                spanTitles: recalled.spanTitles,
+              };
+              this.paintLiveReplies();
+            }
+          }
+        }
+      }
       if (!config.prefill && (config.accountToken || config.protocol === 'anthropic')) {
         reply.message.latestReminder = createNativeLatestReminder(this.settings.locale, this.settings.location);
         void this.save(context);
       }
-      await this.requestReply(context, config, session, reply);
+      await this.requestReply(context, config, this.session(session.id) ?? session, reply);
     } catch (cause) {
       error = !reply.stopped;
       if (error && !reply.message.failure) {
@@ -3622,9 +4004,11 @@ struct NativeChat {
         void recordNativeFeedbackLog(context, 'error', 'chat', 'Model request failed',
           failure.status === undefined ? failure.kind : `${failure.kind} (HTTP ${failure.status})`);
       }
+      let settledMessage: NativeConversationMessage | undefined = undefined;
       const current = this.session(session.id);
       if (current) {
         const message = this.streamMessage(reply, error ? 'error' : reply.stopped ? 'stopped' : 'done');
+        settledMessage = message;
         this.history = upsertConversation(this.history, updateConversationMessage(current, message));
         if (!this.deletingSessions) {
           void this.save(context);
@@ -3634,6 +4018,10 @@ struct NativeChat {
       if (!this.replies.length) this.cancelStreamCheckpoint();
       this.syncReplyKeepAlive();
       this.queueBalanceRefresh(reply.attachmentBinding);
+      if (!error && !reply.stopped && settledMessage && !this.settings.ttsMuted &&
+        this.visible && this.history.activeId === session.id) {
+        this.readMessage(settledMessage);
+      }
     }
   }
 
@@ -3696,13 +4084,374 @@ struct NativeChat {
     if (!this.canSendDraft()) {
       return;
     }
-    const session = this.session() ?? createConversation();
+    let session = this.session();
+    if (!session) {
+      session = createConversation();
+      if (this.settings.autoCompactEnabled) {
+        session.autoCompact = true;
+      }
+    }
     const thread = visibleMessages(session);
     const message = createConversationMessage('user', text, '');
     message.files = this.draftFiles.map<NativeAttachment>((file: NativeDraftAttachment): NativeAttachment => file.item);
     if (this.startReply(session, thread.length ? thread[thread.length - 1].id : null, message, true)) {
       this.stopReadAloud();
     }
+  }
+
+  private compactionRequestConfig(): NativeChatConfig {
+    if (this.isRankChordSignedIn()) {
+      return {
+        baseUrl: RANKAI_BASE_URL,
+        model: RANKAI_MODEL,
+        apiKey: this.activeRankAISecret(),
+        protocol: 'openai',
+        thinking: false,
+        search: false,
+        accountToken: '',
+      };
+    }
+    return this.requestConfig();
+  }
+
+  private activeContextStats(): NativeContextStats {
+    const current = this.session();
+    if (!current || current.unloaded || current.unreadable) {
+      return emptyNativeContextStats();
+    }
+    return inspectNativeContextStats(current, this.messages());
+  }
+
+  private currentSessionAutoCompact(): boolean {
+    const current = this.session();
+    if (current) {
+      return current.autoCompact === true;
+    }
+    return this.settings.autoCompactEnabled;
+  }
+
+  private openContextSheet(): void {
+    this.dismissComposerTooltip();
+    this.getUIContext().getFocusController().clearFocus();
+    this.contextSheetVisible = true;
+  }
+
+  private openTextSelectSheet(text: string): void {
+    const trimmed = text.trim();
+    if (!trimmed) return;
+    this.dismissComposerTooltip();
+    this.getUIContext().getFocusController().clearFocus();
+    this.textSelectContent = trimmed;
+    this.textSelectVisible = true;
+  }
+
+  private ensureActiveSessionForContextSettings(): NativeConversation {
+    const existing = this.session();
+    if (existing) return existing;
+    const created = createConversation();
+    if (this.settings.autoCompactEnabled) {
+      created.autoCompact = true;
+    }
+    const emptyDraft = this.draft;
+    const emptyFiles = this.draftFiles;
+    this.drafts.delete('');
+    this.history = upsertConversation(this.history, created, true);
+    this.draft = emptyDraft;
+    this.draftFiles = emptyFiles;
+    this.rememberCurrentDraft();
+    void this.save();
+    return created;
+  }
+
+  private toggleActiveSessionAutoCompact(enabled: boolean): void {
+    if (!enabled) {
+      const current = this.session();
+      if (current) {
+        this.history = upsertConversation(this.history, setConversationAutoCompact(current, false));
+        void this.save();
+      } else {
+        this.settings.autoCompactEnabled = false;
+        void this.saveSettings();
+      }
+      return;
+    }
+    void this.getUIContext().getPromptAction().showDialog({
+      title: this.label('开启自动上下文压缩？', 'Enable Auto Context Compaction?'),
+      message: this.label(
+        '开启后，当对话超过 20 轮或 28k Tokens 时将自动把早期轮次提炼为阶段记忆（保留近期 8 轮完整原文）。原始聊天记录完整保存在本地，可随时一键恢复原文。',
+        'When enabled, turns beyond 20 rounds or 28k tokens are automatically summarized into memory blocks while keeping recent 8 turns verbatim. Local messages stay intact and restorable.'
+      ),
+      buttons: [
+        { text: this.label('取消', 'Cancel'), color: '#61666B' },
+        { text: this.label('确认开启', 'Enable'), color: '#2563EB' },
+      ],
+    }).then((res) => {
+      if (res.index !== 1) return;
+      const target = this.ensureActiveSessionForContextSettings();
+      this.history = upsertConversation(this.history, setConversationAutoCompact(target, true));
+      void this.save();
+    }).catch(() => {});
+  }
+
+  private async runAutoCompactionBeforeSend(context: common.UIAbilityContext, sessionId: string): Promise<void> {
+    const initial = this.session(sessionId);
+    if (!initial || initial.unloaded || initial.unreadable || this.compactionRunners.has(sessionId)) return;
+    const target = selectAutoNativeCompactionTarget(initial);
+    if (!target) return;
+    const runner = new NativeCompactionRunner();
+    this.compactionRunners.set(sessionId, runner);
+    this.activeCompactSessionId = sessionId;
+    this.activeCompactProgress = { done: 0, total: 1 };
+    try {
+      await runner.runTargets(
+        this.compactionRequestConfig(),
+        [target],
+        'auto',
+        (span: NativeCompactionSpan): void => {
+          const cur = this.session(sessionId);
+          if (!cur) return;
+          const nextSpans = upsertNativeCompactionSpan(span, cur.compactions, false);
+          this.history = upsertConversation(this.history, updateConversationCompactions(cur, nextSpans));
+          void this.save(context);
+        },
+        (progress: NativeCompactionProgress): void => {
+          if (this.activeCompactSessionId === sessionId) {
+            this.activeCompactProgress = { done: progress.done, total: progress.total };
+          }
+        }
+      );
+    } catch {
+      // Auto-compaction failure never blocks sending the user's message.
+    } finally {
+      this.compactionRunners.delete(sessionId);
+      if (this.activeCompactSessionId === sessionId) {
+        this.activeCompactSessionId = '';
+        this.activeCompactProgress = null;
+      }
+    }
+  }
+
+  private startManualCompaction(): void {
+    const current = this.session();
+    if (!current || current.unloaded || current.unreadable || this.compactionRunners.has(current.id)) return;
+    const stats = inspectNativeContextStats(current);
+    if (!stats.canManualCompact) return;
+    if (stats.disabledCompactions.length > 0) {
+      void this.getUIContext().getPromptAction().showDialog({
+        title: this.label('重新压缩已恢复的对话？', 'Re-compact Restored Rounds?'),
+        message: this.label(
+          `当前有 ${stats.disabledCompactions.length} 段已恢复原文的旧记忆，重新整理将生成最新阶段记忆并覆盖旧备份。`,
+          `${stats.disabledCompactions.length} previously restored memory blocks will be replaced by fresh summaries.`
+        ),
+        buttons: [
+          { text: this.label('取消', 'Cancel'), color: '#61666B' },
+          { text: this.label('重新压缩', 'Compact'), color: '#2563EB' },
+        ],
+      }).then((res) => {
+        if (res.index === 1) {
+          void this.executeManualCompaction(current.id, true);
+        }
+      }).catch(() => {});
+      return;
+    }
+    void this.executeManualCompaction(current.id, false);
+  }
+
+  private async executeManualCompaction(sessionId: string, purgeDisabled: boolean): Promise<void> {
+    const current = this.session(sessionId);
+    if (!current || this.compactionRunners.has(sessionId)) return;
+    const targets: NativeCompactionTarget[] = selectBatchNativeCompactionTargets(current);
+    if (targets.length === 0) return;
+    const runner = new NativeCompactionRunner();
+    this.compactionRunners.set(sessionId, runner);
+    this.activeCompactSessionId = sessionId;
+    this.activeCompactProgress = { done: 0, total: targets.length };
+    let firstSpan = true;
+    try {
+      const outcome: NativeCompactionOutcome = await runner.runTargets(
+        this.compactionRequestConfig(),
+        targets,
+        'manual',
+        (span: NativeCompactionSpan): void => {
+          const latest = this.session(sessionId);
+          if (!latest) return;
+          const nextSpans = upsertNativeCompactionSpan(span, latest.compactions, purgeDisabled && firstSpan);
+          firstSpan = false;
+          this.history = upsertConversation(this.history, updateConversationCompactions(latest, nextSpans));
+          void this.save();
+        },
+        (progress: NativeCompactionProgress): void => {
+          if (this.activeCompactSessionId === sessionId) {
+            this.activeCompactProgress = { done: progress.done, total: progress.total };
+          }
+        }
+      );
+      if (outcome.status === 'success') {
+        this.toast(this.label(`已整理 ${outcome.succeeded} 段阶段记忆`, `Compacted ${outcome.succeeded} memory blocks`));
+      } else if (outcome.status === 'partial') {
+        this.toast(this.label(
+          `已完成 ${outcome.succeeded} 段记忆，${outcome.failed} 段失败`,
+          `Compacted ${outcome.succeeded} blocks (${outcome.failed} failed)`
+        ));
+      } else if (outcome.status === 'failed') {
+        this.toast(outcome.errorMessage || this.label('压缩记忆失败，请稍后重试', 'Compaction failed. Please retry.'));
+      }
+    } finally {
+      this.compactionRunners.delete(sessionId);
+      if (this.activeCompactSessionId === sessionId) {
+        this.activeCompactSessionId = '';
+        this.activeCompactProgress = null;
+      }
+    }
+  }
+
+  private stopActiveCompaction(): void {
+    const id = this.history.activeId;
+    if (!id) return;
+    const runner = this.compactionRunners.get(id);
+    if (runner) {
+      runner.abort();
+      this.toast(this.label('已停止整理记忆', 'Stopped memory compaction'));
+    }
+  }
+
+  private copySessionHandoff(): void {
+    const current = this.session();
+    const text = buildNativeSessionHandoffText(current);
+    if (!text) return;
+    try {
+      const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, text);
+      void pasteboard.getSystemPasteboard().setData(data);
+      this.toast(this.label('已复制接力记忆，可粘贴到新对话', 'Copied handoff memory'));
+    } catch {
+      this.toast(this.label('复制失败', 'Unable to copy'));
+    }
+  }
+
+  private startSessionHandoffNewChat(): void {
+    const current = this.session();
+    const text = buildNativeSessionHandoffText(current);
+    if (!text) return;
+    this.contextSheetVisible = false;
+    this.activate(null);
+    this.draft = text;
+    this.draftFiles = [];
+    this.rememberCurrentDraft();
+    this.syncContinuationState();
+    this.toast(this.label('已带记忆开启新对话，可直接发送或补充提问', 'Handoff memory prefilled in new chat'));
+  }
+
+  private async exportSelectedSessionRounds(roundIndices: number[], asMarkdown: boolean, viaShare: boolean): Promise<void> {
+    const current = this.session();
+    if (!current || roundIndices.length === 0 || this.backupBusy) return;
+    this.backupBusy = true;
+    try {
+      const context = this.host();
+      if (asMarkdown) {
+        const md = exportSelectedNativeRoundsMarkdown(current, roundIndices, this.settings.locale);
+        const ok = await exportMarkdownDocument(context, current.title, md, viaShare, this.settings.locale);
+        if (ok && !viaShare) {
+          this.toast(this.label('已导出 Markdown 文件', 'Exported Markdown file'));
+        }
+      } else {
+        const filtered = buildFilteredConversationForRounds(current, roundIndices, this.settings.locale);
+        if (!filtered) return;
+        if (viaShare) {
+          await shareSessionWithSystemPanel(context, this.backup, filtered, this.settings.locale);
+        } else {
+          const saved = await this.backup.exportToPicker(context, [filtered], this.settings.locale);
+          if (saved) {
+            this.toast(this.label('已导出选段归档 (.zip)', 'Exported selected rounds (.zip)'));
+          }
+        }
+      }
+    } catch (err) {
+      this.toast((err as Error).message || this.label('导出失败', 'Export failed'));
+    } finally {
+      this.backupBusy = false;
+    }
+  }
+
+  private updateActiveCompactionSpan(spanId: string, summary: string): void {
+    const current = this.session();
+    if (!current) return;
+    const res = updateNativeCompactionSummary(spanId, summary, current.compactions);
+    if (res.count > 0) {
+      this.history = upsertConversation(this.history, updateConversationCompactions(current, res.spans));
+      void this.save();
+      this.toast(this.label('已保存阶段记忆', 'Saved memory block'));
+    }
+  }
+
+  private disableActiveCompactionSpan(spanId: string): void {
+    const current = this.session();
+    if (!current) return;
+    const res = disableNativeCompactionSpan(spanId, current.compactions);
+    if (res.count > 0) {
+      this.history = upsertConversation(this.history, updateConversationCompactions(current, res.spans));
+      void this.save();
+      this.toast(this.label('已恢复该段原始对话上下文', 'Restored verbatim turns'));
+    }
+  }
+
+  private undoDisabledCompactionSpans(): void {
+    const current = this.session();
+    if (!current) return;
+    const res = enableDisabledNativeCompactionSpans(current.compactions);
+    if (res.count > 0) {
+      this.history = upsertConversation(this.history, updateConversationCompactions(current, res.spans));
+      void this.save();
+      this.toast(this.label('已重新启用阶段记忆', 'Re-enabled memory blocks'));
+    }
+  }
+
+  private totalActiveCompactionCount(): number {
+    let total = 0;
+    for (const s of this.history.sessions) {
+      for (const span of s.compactions ?? []) {
+        if (span.disabled !== true) total += 1;
+      }
+    }
+    return total;
+  }
+
+  private async disableAllCompactionsGlobally(): Promise<void> {
+    if (this.backupBusy) return;
+    this.backupBusy = true;
+    try {
+      await this.loadHistoryBodies();
+      let disabledTotal = 0;
+      const updatedSessions: NativeConversation[] = this.history.sessions.map(
+        (s: NativeConversation): NativeConversation => {
+          if (!s.compactions || s.compactions.length === 0) return s;
+          const res = disableAllNativeCompactionSpans(s.compactions);
+          if (res.count > 0) {
+            disabledTotal += res.count;
+            return updateConversationCompactions(s, res.spans);
+          }
+          return s;
+        }
+      );
+      if (disabledTotal > 0) {
+        this.history = { sessions: updatedSessions, activeId: this.history.activeId };
+        await this.save();
+        this.toast(this.label(`已停用 ${disabledTotal} 段压缩记忆`, `Restored ${disabledTotal} memory blocks`));
+      }
+    } finally {
+      this.backupBusy = false;
+      this.trimConversationCache();
+    }
+  }
+
+  private compactedSpanEndingAt(messageId: string): NativeCompactionSpan | undefined {
+    const current = this.session();
+    if (!current || !current.compactions || current.compactions.length === 0) return undefined;
+    for (const span of current.compactions) {
+      if (span.disabled !== true && span.endMessageId === messageId) {
+        return span;
+      }
+    }
+    return undefined;
   }
 
   private canContinue(message: NativeConversationMessage): boolean {
@@ -3931,16 +4680,223 @@ struct NativeChat {
   }
 
   private toggleRecognition(): void {
+    if (this.inlineCameraOpen) {
+      if (this.pendingInlinePhoto !== null) {
+        this.commitInlineCapturedPhoto(this.pendingInlinePhoto, false);
+      } else {
+        this.closeInlineCamera(true);
+      }
+    }
     if (this.recognitionId) {
       this.recognition.finish(this.recognitionId);
     } else if (this.canModifyHistory()) {
       // Clearing focus collapses the ArkUI selection. Keep the range for dictation.
+      this.holdVoiceMode = false;
+      this.holdVoiceCanceling = false;
       this.composerFocused = false;
       this.getUIContext().getFocusController().clearFocus();
       this.recognitionId = util.generateRandomUUID(true);
       this.voiceInputPhase = 'starting';
       this.recognition.start(this.recognitionId, this.host(), this.speechOptions());
     }
+  }
+
+  private isHoldOverlayVisible(): boolean {
+    return this.holdVoiceMode && (this.voiceInputPhase === 'starting' ||
+      this.voiceInputPhase === 'recording' || this.voiceInputPhase === 'transcribing');
+  }
+
+  private clearHoldTouchTimer(): void {
+    if (this.holdTouchTimer >= 0) {
+      clearTimeout(this.holdTouchTimer);
+      this.holdTouchTimer = -1;
+    }
+  }
+
+  private startHoldRecognition(): void {
+    if (this.recognitionId || !this.canModifyHistory() || this.reply() || !this.authenticated()) {
+      return;
+    }
+    if (this.inlineCameraOpen) {
+      if (this.pendingInlinePhoto !== null) {
+        this.commitInlineCapturedPhoto(this.pendingInlinePhoto, false);
+      } else {
+        this.closeInlineCamera(true);
+      }
+    }
+    this.composerFocused = false;
+    this.getUIContext().getFocusController().clearFocus();
+    void inputMethod.getController().stopInputSession().catch((): void => {});
+    this.holdVoiceMode = true;
+    this.holdVoiceCanceling = false;
+    this.recognitionId = util.generateRandomUUID(true);
+    this.voiceInputPhase = 'starting';
+    this.recognition.start(this.recognitionId, this.host(), this.speechOptions());
+  }
+
+  private setHoldVoiceCanceling(canceling: boolean): void {
+    if (!this.holdVoiceMode) {
+      return;
+    }
+    if (this.holdVoiceCanceling !== canceling) {
+      this.holdVoiceCanceling = canceling;
+      triggerNativeHaptic('selection');
+    }
+  }
+
+  private releaseHoldRecognition(): void {
+    if (!this.holdVoiceMode) {
+      return;
+    }
+    if (this.holdVoiceCanceling) {
+      this.stopVoice();
+      return;
+    }
+    if (this.recognitionId) {
+      this.recognition.finish(this.recognitionId);
+    } else {
+      this.holdVoiceMode = false;
+      this.holdVoiceCanceling = false;
+    }
+  }
+
+  private handleComposerFieldHoldTouch(event: TouchEvent, inline: boolean): void {
+    if (inline || this.wide() || !event.touches || event.touches.length === 0) {
+      return;
+    }
+    const touch = event.touches[0];
+    if (event.type === TouchType.Down) {
+      this.clearHoldTouchTimer();
+      this.holdTouchTriggered = false;
+      if (this.composerFocused || !!this.draft || !!this.reply() || this.voiceInputPhase !== 'idle' ||
+        !this.loaded || !this.canModifyHistory() || !this.authenticated()) {
+        return;
+      }
+      this.holdTouchStartX = touch.windowX;
+      this.holdTouchStartY = touch.windowY;
+      this.holdTouchTimer = setTimeout((): void => {
+        this.holdTouchTimer = -1;
+        this.holdTouchTriggered = true;
+        triggerNativeHaptic('medium');
+        this.startHoldRecognition();
+      }, 210);
+    } else if (event.type === TouchType.Move) {
+      if (this.holdTouchTriggered) {
+        const dy = touch.windowY - this.holdTouchStartY;
+        this.setHoldVoiceCanceling(dy < -62);
+      } else if (this.holdTouchTimer >= 0) {
+        const dx = touch.windowX - this.holdTouchStartX;
+        const dy = touch.windowY - this.holdTouchStartY;
+        if (dx * dx + dy * dy > 256) {
+          this.clearHoldTouchTimer();
+        }
+      }
+    } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+      this.clearHoldTouchTimer();
+      if (this.holdTouchTriggered) {
+        this.holdTouchTriggered = false;
+        this.releaseHoldRecognition();
+      }
+    }
+  }
+
+  private handleVoiceButtonTouch(event: TouchEvent): void {
+    if (!event.touches || event.touches.length === 0) {
+      return;
+    }
+    const touch = event.touches[0];
+    if (event.type === TouchType.Down) {
+      this.clearHoldTouchTimer();
+      this.holdTouchTriggered = false;
+      this.holdTouchStartX = touch.windowX;
+      this.holdTouchStartY = touch.windowY;
+      if (!this.reply() && this.voiceInputPhase === 'idle' && this.canModifyHistory() && this.authenticated()) {
+        this.holdTouchTimer = setTimeout((): void => {
+          this.holdTouchTimer = -1;
+          this.holdTouchTriggered = true;
+          triggerNativeHaptic('medium');
+          this.startHoldRecognition();
+        }, 185);
+      }
+    } else if (event.type === TouchType.Move) {
+      if (this.holdTouchTriggered) {
+        const dy = touch.windowY - this.holdTouchStartY;
+        this.setHoldVoiceCanceling(dy < -62);
+      } else if (this.holdTouchTimer >= 0) {
+        const dx = touch.windowX - this.holdTouchStartX;
+        const dy = touch.windowY - this.holdTouchStartY;
+        if (dx * dx + dy * dy > 484) {
+          this.clearHoldTouchTimer();
+        }
+      }
+    } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+      const wasHold = this.holdTouchTriggered;
+      this.clearHoldTouchTimer();
+      this.holdTouchTriggered = false;
+      if (wasHold) {
+        this.releaseHoldRecognition();
+      } else if (event.type === TouchType.Up) {
+        const dx = touch.windowX - this.holdTouchStartX;
+        const dy = touch.windowY - this.holdTouchStartY;
+        if (dx * dx + dy * dy <= 576) {
+          if (this.voiceInputPhase === 'recording' && !this.holdVoiceMode) {
+            this.toggleRecognition();
+          } else {
+            // Single-tap: collapse keyboard and enter "按住说话" bar mode
+            triggerNativeHaptic('selection');
+            this.composerFocused = false;
+            this.getUIContext().getFocusController().clearFocus();
+            void inputMethod.getController().stopInputSession().catch((): void => {});
+            if (this.inlineCameraOpen) {
+              if (this.pendingInlinePhoto !== null) {
+                this.commitInlineCapturedPhoto(this.pendingInlinePhoto, false);
+              } else {
+                this.closeInlineCamera(true);
+              }
+            }
+            this.getUIContext().animateTo({ curve: nativeSpringCurve(0.24, 0.86) }, () => {
+              this.holdBarMode = true;
+            });
+          }
+        }
+      }
+    }
+  }
+
+  private handleHoldBarTouch(event: TouchEvent): void {
+    if (this.reply() || !event.touches || event.touches.length === 0) {
+      return;
+    }
+    const touch = event.touches[0];
+    if (event.type === TouchType.Down) {
+      if (this.voiceInputPhase === 'transcribing' || !this.canModifyHistory() || !this.authenticated()) {
+        return;
+      }
+      this.holdBarPressing = true;
+      this.holdTouchStartY = touch.windowY;
+      triggerNativeHaptic('medium');
+      this.startHoldRecognition();
+    } else if (event.type === TouchType.Move) {
+      if (this.holdBarPressing && this.holdVoiceMode) {
+        const dy = touch.windowY - this.holdTouchStartY;
+        this.setHoldVoiceCanceling(dy < -62);
+      }
+    } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+      if (this.holdBarPressing) {
+        this.holdBarPressing = false;
+        this.releaseHoldRecognition();
+      }
+    }
+  }
+
+  private exitHoldBarAndFocusKeyboard(): void {
+    triggerNativeHaptic('selection');
+    this.getUIContext().animateTo({ curve: nativeSpringCurve(0.24, 0.86) }, () => {
+      this.holdBarMode = false;
+    });
+    setTimeout((): void => {
+      this.getUIContext().getFocusController().requestFocus('nuwa-composer');
+    }, 60);
   }
 
   private startRecordingClock(): void {
@@ -3961,6 +4917,10 @@ struct NativeChat {
   }
 
   private stopVoice(): void {
+    this.clearHoldTouchTimer();
+    this.holdTouchTriggered = false;
+    this.holdVoiceMode = false;
+    this.holdVoiceCanceling = false;
     this.recognitionId = '';
     this.voiceInputPhase = 'idle';
     this.stopRecordingClock();
@@ -4097,7 +5057,8 @@ struct NativeChat {
   }
 
   private canPanDrawer(): boolean {
-    return !this.wide() && this.authenticated() && !this.settingsVisible && !this.renamingId && !this.authorizing &&
+    return !this.wide() && this.authenticated() && !this.settingsVisible && !this.contextSheetVisible &&
+      !this.textSelectVisible && !this.editId && !this.renamingId && !this.authorizing &&
       !this.imagePreview && !this.shareImportVisible && !this.sourcePanelEntry && !this.migrationPromptVisible &&
       !this.migrationChoice && !this.deleteNotice && !this.updateNotice && !this.chatLinkUrl;
   }
@@ -4165,6 +5126,24 @@ struct NativeChat {
   @Builder
   private activeChatTitleMenu() {
     Menu() {
+      MenuItem(this.sidebarMenuSymbolLabel($r('sys.symbol.slider_horizontal_2'),
+        this.label('会话设置', 'Chat settings')))
+        .onClick(() => {
+          triggerNativeHaptic('selection');
+          this.openContextSheet();
+        })
+      MenuItem(this.sidebarMenuLabel(
+        this.settings.ttsMuted && !this.readingId ? $r('app.media.native_speaker') : $r('app.media.native_muted'),
+        this.readingId
+          ? this.label('停止朗读', 'Stop reading')
+          : (this.settings.ttsMuted
+            ? this.label('开启自动语音朗读', 'Enable auto voice readout')
+            : this.label('静音自动语音朗读', 'Mute auto voice readout'))
+      ))
+        .onClick(() => {
+          triggerNativeHaptic('selection');
+          this.toggleSpeaker();
+        })
       MenuItem(this.sidebarMenuSymbolLabel($r('sys.symbol.share'), this.label('分享对话', 'Share chat')))
         .enabled(this.messages().length > 0 && !this.backupBusy)
         .onClick(() => {
@@ -4192,35 +5171,122 @@ struct NativeChat {
   }
 
   @Builder
-  private desktopHeader() {
-    Row({ space: 8 }) {
-      if (this.settings.desktopSidebarCollapsed) {
-        Row({ space: 4 }) {
-          this.iconButton($r('app.media.native_menu'), this.label('展开侧边栏', 'Open sidebar'),
-            () => { this.setDesktopSidebar(false); }, 38)
-          this.iconButton($r('app.media.native_new_chat'), this.label('开启新对话', 'New chat'),
-            () => { this.activate(null); }, 38)
-        }
-        .height(42).padding({ left: 6, right: 6 }).borderRadius(999)
-        .attributeModifier(this.headerCapsuleModifier)
+  private staggeredMenuButton(size: number, label: string, action: () => void) {
+    Button({ type: ButtonType.Circle }) {
+      Column({ space: 4.5 }) {
+        Row()
+          .width(size <= 32 ? 12 : 16)
+          .height(1.8)
+          .borderRadius(1)
+          .backgroundColor($r('app.color.native_chat_primary'))
+        Row()
+          .width(size <= 32 ? 7.5 : 10)
+          .height(1.8)
+          .borderRadius(1)
+          .backgroundColor($r('app.color.native_chat_primary'))
       }
-      if (this.history.activeId !== null) {
-        Text(this.session()?.title || this.label('新对话', 'New chat'))
-          .fontSize(this.appFontSize(14)).fontWeight(FontWeight.Medium).fontColor($r('app.color.native_chat_primary'))
-          .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).constraintSize({ maxWidth: 480 })
-          .padding({ left: 12, right: 12, top: 8, bottom: 8 }).onClick(() => { this.titlePressed(); })
-      }
-      Blank().layoutWeight(1)
-      if (this.history.activeId !== null && this.messages().length > 0) {
-        Row({ space: 2 }) {
-          this.symbolIconButton($r('sys.symbol.share'), this.label('分享对话', 'Share chat'),
-            () => { void this.shareActiveSession(); }, 34, 18)
+      .alignItems(HorizontalAlign.Start)
+    }
+    .width(size)
+    .height(size)
+    .padding(0)
+    .backgroundColor(Color.Transparent)
+    .clickEffect(NATIVE_ICON_CLICK_EFFECT)
+    .accessibilityText(label)
+    .onClick(action)
+  }
+
+  @Builder
+  private centerContextCapsule(height: number, maxTitleWidth: number) {
+    Button({ type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL }) {
+      Row({ space: 6 }) {
+        if (this.activeCompactSessionId === (this.history.activeId ?? '') && this.activeCompactProgress !== null) {
+          LoadingProgress()
+            .width(12)
+            .height(12)
+            .color($r('app.color.native_chat_blue'))
+        } else {
+          Circle()
+            .width(7.5)
+            .height(7.5)
+            .fill(nativeContextStatusColor(this.activeContextStats().pressure, this.currentSessionAutoCompact()))
         }
-        .height(40).padding({ left: 4, right: 4 }).borderRadius(999)
-        .attributeModifier(this.headerCapsuleModifier)
+        if (this.readingId) {
+          Image($r('app.media.native_speaker'))
+            .width(13)
+            .height(13)
+            .colorFilter(nativeIconTint($r('app.color.native_chat_blue_text')))
+            .draggable(false)
+        }
+        Text(this.history.activeId !== null
+          ? (this.session()?.title || this.label('新对话', 'New chat'))
+          : this.label('会话设置', 'Chat Settings'))
+          .fontSize(this.appFontSize(this.compact() ? 13 : 14))
+          .fontWeight(FontWeight.Medium)
+          .fontColor($r('app.color.native_chat_primary'))
+          .textAlign(TextAlign.Center)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .wordBreak(WordBreak.BREAK_ALL)
+          .constraintSize({ maxWidth: maxTitleWidth })
+        if (!this.compact()) {
+          Image($r('app.media.native_chevron_down'))
+            .width(10)
+            .height(10)
+            .colorFilter(nativeIconTint($r('app.color.native_chat_secondary')))
+            .draggable(false)
+        }
       }
     }
-    .width('100%').height(60).padding({ left: 18, right: 18, top: 12 })
+    .height(height)
+    .padding({ left: 13, right: 11 })
+    .borderRadius(999)
+    .attributeModifier(this.headerCapsuleModifier)
+    .clickEffect(NATIVE_PILL_CLICK_EFFECT)
+    .accessibilityText(this.label('会话设置', 'Chat Settings'))
+    .onClick(() => {
+      triggerNativeHaptic('light');
+      this.openContextSheet();
+    })
+    .bindContextMenu(this.activeChatTitleMenu(), ResponseType.LongPress)
+  }
+
+  @Builder
+  private desktopHeader() {
+    Stack({ alignContent: Alignment.Center }) {
+      Row() {
+        Row() {
+          this.staggeredMenuButton(
+            42,
+            this.settings.desktopSidebarCollapsed
+              ? this.label('展开侧边栏', 'Open sidebar')
+              : this.label('收起侧边栏', 'Collapse sidebar'),
+            () => {
+              triggerNativeHaptic('light');
+              this.setDesktopSidebar(!this.settings.desktopSidebarCollapsed);
+            }
+          )
+        }
+        .borderRadius(999)
+        .attributeModifier(this.headerCapsuleModifier)
+
+        Blank().layoutWeight(1)
+
+        Row() {
+          this.iconButton($r('app.media.native_new_chat'), this.label('开启新对话', 'New chat'),
+            () => {
+              triggerNativeHaptic('light');
+              this.activate(null);
+            }, 42)
+        }
+        .borderRadius(999)
+        .attributeModifier(this.headerCapsuleModifier)
+      }
+      .width('100%')
+
+      this.centerContextCapsule(42, Math.min(420, Math.max(140, this.viewportWidth - 280)))
+    }
+    .width('100%').height(60).padding({ left: 18, right: 18, top: 8 })
   }
 
   @Builder
@@ -4228,50 +5294,36 @@ struct NativeChat {
     Stack({ alignContent: Alignment.Center }) {
       Row() {
         Row() {
-          this.iconButton($r('app.media.native_menu'), this.label('展开侧边栏', "Open sidebar"),
+          this.staggeredMenuButton(
+            this.compact() ? 30 : 42,
+            this.label('展开侧边栏', 'Open sidebar'),
             () => {
               triggerNativeHaptic('light');
               this.setDrawer(true);
+            }
+          )
+        }
+        .borderRadius(999)
+        .attributeModifier(this.headerCapsuleModifier)
+
+        Blank().layoutWeight(1)
+
+        Row() {
+          this.iconButton($r('app.media.native_new_chat'), this.label('开启新对话', 'New chat'),
+            () => {
+              triggerNativeHaptic('light');
+              this.activate(null);
             }, this.compact() ? 30 : 42)
         }
         .borderRadius(999)
         .attributeModifier(this.headerCapsuleModifier)
-        Blank().layoutWeight(1)
-        Row({ space: 2 }) {
-          this.iconButton(this.settings.ttsMuted && !this.readingId ? $r('app.media.native_muted') : $r('app.media.native_speaker'),
-            this.speakerAccessibilityLabel(), () => {
-              triggerNativeHaptic('selection');
-              this.toggleSpeaker();
-            }, this.compact() ? 26 : 36)
-          this.iconButton($r('app.media.native_new_chat'), this.label('开启新对话', "New chat"),
-            () => {
-              triggerNativeHaptic('light');
-              this.activate(null);
-            }, this.compact() ? 26 : 36)
-        }
-        .height(this.compact() ? 30 : 42).padding({ left: 4, right: 4 })
-        .borderRadius(999)
-        .attributeModifier(this.headerCapsuleModifier)
       }
       .width('100%')
-      if (this.history.activeId !== null) {
-        Row({ space: 4 }) {
-          Text(this.session()?.title || this.label('新对话', "New chat"))
-            .fontSize(this.appFontSize(this.compact() ? 13 : 14)).fontWeight(FontWeight.Medium)
-            .fontColor($r('app.color.native_chat_primary')).textAlign(TextAlign.Center)
-            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).wordBreak(WordBreak.BREAK_ALL)
-            .constraintSize({ maxWidth: this.compact() ? 110 : Math.max(96, this.viewportWidth - 256) })
-          if (!this.compact()) {
-            Image($r('app.media.native_chevron_down')).width(11).height(11)
-              .colorFilter(nativeIconTint($r('app.color.native_chat_secondary'))).draggable(false)
-          }
-        }
-        .height(this.compact() ? 30 : 42)
-        .padding({ left: 14, right: 10 }).borderRadius(999)
-        .attributeModifier(this.headerCapsuleModifier)
-        .clickEffect(NATIVE_PILL_CLICK_EFFECT)
-        .bindMenu(this.activeChatTitleMenu())
-      }
+
+      this.centerContextCapsule(
+        this.compact() ? 30 : 42,
+        this.compact() ? 108 : Math.max(108, this.viewportWidth - 216)
+      )
     }
     .width('100%').height(this.compact() ? 40 : 58)
     .padding({ left: this.compact() ? 8 : 16, right: this.compact() ? 8 : 16, top: 4 })
@@ -4334,7 +5386,7 @@ struct NativeChat {
   private togglePill(toggle: ComposerToggle, icon: Resource, label: () => string, active: () => boolean, change: () => void) {
     Button({ type: ButtonType.Capsule }) {
       Row({ space: 5 }) {
-        Image(icon).width(14).height(14).colorFilter(nativeIconTint(active() ? $r('app.color.native_chat_blue_text') :
+        Image(icon).width(15).height(15).colorFilter(nativeIconTint(active() ? $r('app.color.native_chat_blue_text') :
           $r('app.color.native_chat_primary'))).draggable(false)
         if (this.composerToggleLabelsFit()) {
           Text(label()).fontSize(this.appFontSize(13)).fontWeight(FontWeight.Medium).fontColor(active() ?
@@ -4342,9 +5394,9 @@ struct NativeChat {
         }
       }
     }
-    .height(this.compact() ? 26 : 34).padding({ left: this.compact() ? 8 : 11, right: this.compact() ? 8 : 11 })
+    .height(this.compact() ? 26 : 31).padding({ left: this.compact() ? 8 : 10.5, right: this.compact() ? 8 : 10.5 })
     .backgroundColor(active() ? $r('app.color.native_chat_selected') : Color.Transparent)
-    .border({ width: 1, color: active() ? Color.Transparent : $r('app.color.native_chat_stroke') })
+    .border({ width: 0.9, color: active() ? '#4D3964FE' : $r('app.color.native_chat_stroke') })
     .animation({ curve: nativeSpringCurve(0.26, 0.82) })
     .clickEffect(NATIVE_PILL_CLICK_EFFECT)
     .accessibilityText(label()).accessibilitySelected(active()).onClick(() => {
@@ -4363,27 +5415,72 @@ struct NativeChat {
   }
 
   @Builder
-  private voiceButton() {
-    if (this.wide() && this.voiceInputPhase === 'recording') {
-      Text(this.label(`录音中 ${this.recordingSeconds}s`, `Recording ${this.recordingSeconds}s`))
-        .fontSize(this.appFontSize(12)).lineHeight(17).fontColor($r('app.color.native_chat_caption'))
-    }
-    Button({ type: ButtonType.Circle, buttonStyle: ButtonStyleMode.TEXTUAL }) {
-      if (this.voiceInputPhase === 'recording') {
-        NativeRecordingIndicator({ diameter: this.compact() ? 22 : 26 })
-      } else if (this.voiceInputPhase === 'transcribing' || this.voiceInputPhase === 'starting') {
-        LoadingProgress().width(14).height(14).color($r('app.color.native_chat_action'))
-      } else {
-        Image($r('app.media.native_voice')).width(22).height(22)
-          .colorFilter(nativeIconTint($r('app.color.native_chat_primary'))).draggable(false)
+  private keyboardCircleGlyph() {
+    Column({ space: 2.0 }) {
+      Row({ space: 2.0 }) {
+        Circle().width(1.9).height(1.9).fill($r('app.color.native_chat_primary'))
+        Circle().width(1.9).height(1.9).fill($r('app.color.native_chat_primary'))
+        Circle().width(1.9).height(1.9).fill($r('app.color.native_chat_primary'))
+        Circle().width(1.9).height(1.9).fill($r('app.color.native_chat_primary'))
       }
+      Row({ space: 2.0 }) {
+        Circle().width(1.9).height(1.9).fill($r('app.color.native_chat_primary'))
+        Circle().width(1.9).height(1.9).fill($r('app.color.native_chat_primary'))
+        Circle().width(1.9).height(1.9).fill($r('app.color.native_chat_primary'))
+        Circle().width(1.9).height(1.9).fill($r('app.color.native_chat_primary'))
+      }
+      Row()
+        .width(7.8)
+        .height(1.5)
+        .borderRadius(1)
+        .backgroundColor($r('app.color.native_chat_primary'))
+        .margin({ top: 0.6 })
     }
-    .width(this.compact() ? 26 : 34).height(this.compact() ? 26 : 34).padding(0)
-    .accessibilityText(this.voiceInputPhase === 'recording' ? this.label('结束录音并转写', 'Stop recording and transcribe') :
-      this.voiceInputPhase === 'transcribing' ? this.label('正在转写，点击取消', 'Transcribing. Click to cancel') :
-      this.voiceInputPhase === 'starting' ? this.label('正在准备录音，点击取消', 'Preparing to record. Click to cancel') :
-      this.label('语音输入', 'Voice input'))
-    .onClick(() => { this.toggleRecognition(); })
+    .width(23.5)
+    .height(23.5)
+    .borderRadius(999)
+    .border({ width: 1.65, color: $r('app.color.native_chat_primary') })
+    .alignItems(HorizontalAlign.Center)
+    .justifyContent(FlexAlign.Center)
+  }
+
+  @Builder
+  private voiceButton() {
+    if (this.holdBarMode && !this.compact()) {
+      Button({ type: ButtonType.Circle, buttonStyle: ButtonStyleMode.TEXTUAL }) {
+        this.keyboardCircleGlyph()
+      }
+      .width(30)
+      .height(30)
+      .padding(0)
+      .backgroundColor(Color.Transparent)
+      .clickEffect(NATIVE_ICON_CLICK_EFFECT)
+      .accessibilityText(this.label('切换键盘输入', 'Switch to keyboard'))
+      .onClick(() => {
+        this.exitHoldBarAndFocusKeyboard();
+      })
+    } else {
+      if (this.wide() && this.voiceInputPhase === 'recording' && !this.holdVoiceMode) {
+        Text(this.label(`录音中 ${this.recordingSeconds}s`, `Recording ${this.recordingSeconds}s`))
+          .fontSize(this.appFontSize(12)).lineHeight(17).fontColor($r('app.color.native_chat_caption'))
+      }
+      Button({ type: ButtonType.Circle, buttonStyle: ButtonStyleMode.TEXTUAL }) {
+        if (this.voiceInputPhase === 'recording' && !this.holdVoiceMode) {
+          NativeRecordingIndicator({ diameter: this.compact() ? 22 : 26 })
+        } else if ((this.voiceInputPhase === 'transcribing' || this.voiceInputPhase === 'starting') && !this.holdVoiceMode) {
+          LoadingProgress().width(14).height(14).color($r('app.color.native_chat_action'))
+        } else {
+          Image($r('app.media.native_voice')).width(this.compact() ? 22 : 28).height(this.compact() ? 22 : 28)
+            .colorFilter(nativeIconTint(this.reply() ? $r('app.color.native_chat_secondary') : $r('app.color.native_chat_primary'))).draggable(false)
+        }
+      }
+      .width(this.compact() ? 26 : 30).height(this.compact() ? 26 : 30).padding(0)
+      .accessibilityText(this.voiceInputPhase === 'recording' ? this.label('结束录音并转写', 'Stop recording and transcribe') :
+        this.voiceInputPhase === 'transcribing' ? this.label('正在转写，点击取消', 'Transcribing. Click to cancel') :
+        this.voiceInputPhase === 'starting' ? this.label('正在准备录音，点击取消', 'Preparing to record. Click to cancel') :
+        this.label('语音输入，单击切换按住说话，长按直接说话发送', 'Voice input, tap for Hold-to-Talk, hold to speak'))
+      .onTouch((event: TouchEvent) => { this.handleVoiceButtonTouch(event); })
+    }
   }
 
   private attachmentPreview(item: NativeAttachment): string {
@@ -4474,8 +5571,16 @@ struct NativeChat {
   @Builder
   private attachmentMenu() {
     Menu() {
+      MenuItem(this.sidebarMenuSymbolLabel($r('sys.symbol.camera'), this.label('拍照', 'Take photo')))
+        .onClick(() => {
+          triggerNativeHaptic('light');
+          this.openInlineCamera();
+        })
       MenuItem(this.sidebarMenuLabel($r('app.media.native_file'), this.label('本地文件与图片', 'Local files & photos')))
-        .onClick(() => { void this.acceptDraftFiles(); })
+        .onClick(() => {
+          this.closeInlineCamera(true);
+          void this.acceptDraftFiles();
+        })
       createCollaborationServiceMenuItems([CollaborationServiceFilter.ALL], 9)
     }
   }
@@ -4483,10 +5588,10 @@ struct NativeChat {
   @Builder
   private addAttachmentButton() {
     Button({ type: ButtonType.Circle }) {
-      Image($r('app.media.native_add')).width(22).height(22)
+      Image($r('app.media.native_add')).width(28).height(28)
         .colorFilter(nativeIconTint($r('app.color.native_chat_primary'))).draggable(false)
     }
-    .width(34).height(34).padding(0).backgroundColor(Color.Transparent)
+    .width(30).height(30).padding(0).backgroundColor(Color.Transparent)
     .clickEffect(NATIVE_ICON_CLICK_EFFECT)
     .enabled(this.attachmentIntakeDraftId === null && !this.backupBusy)
     .accessibilityText(this.label('上传附件', "Upload attachment"))
@@ -4652,19 +5757,20 @@ struct NativeChat {
   @Builder
   private composerField(inline: boolean) {
     Stack({ alignContent: Alignment.Center }) {
-      TextArea({ text: this.draft, placeholder: this.label('发消息或语音输入', 'Message or voice input'),
+      TextArea({ text: this.draft, placeholder: this.label('发消息或按住说话', 'Message or hold to talk'),
         controller: this.composerEditor })
         .width('100%').constraintSize({ minHeight: this.composerFieldMinHeight(inline),
           maxHeight: this.composerFieldMaxHeight(inline) })
-        .padding({ top: inline ? 5 : 12, bottom: inline ? 5 : 0, left: inline ? 4 : 16, right: inline ? 4 : 12 })
+        .padding({ top: inline ? 5 : 14, bottom: inline ? 5 : 0, left: inline ? 4 : 16, right: inline ? 4 : 16 })
         .borderRadius(0).fontSize(this.appFontSize(inline ? 14 : 16))
         .lineHeight(this.appFontSize(inline ? 20 : 24))
         .placeholderColor($r('app.color.native_chat_caption'))
         .fontColor($r('app.color.native_chat_primary')).caretColor($r('app.color.native_chat_blue_text'))
         .backgroundColor(Color.Transparent).enterKeyType(EnterKeyType.NEW_LINE)
-        .enabled(this.loaded && this.canModifyHistory() && (this.wide() || this.voiceInputPhase !== 'recording'))
-        .opacity(this.wide() || this.voiceInputPhase !== 'recording' ? 1 : 0)
-        .accessibilityLevel(this.wide() || this.voiceInputPhase !== 'recording' ? 'auto' : 'no')
+        .enabled(this.loaded && this.canModifyHistory() && (this.wide() || this.voiceInputPhase !== 'recording' || this.holdVoiceMode))
+        .opacity(this.wide() || this.voiceInputPhase !== 'recording' || this.holdVoiceMode ? 1 : 0)
+        .accessibilityLevel(this.wide() || this.voiceInputPhase !== 'recording' || this.holdVoiceMode ? 'auto' : 'no')
+        .onTouch((event: TouchEvent) => { this.handleComposerFieldHoldTouch(event, inline); })
         .id('nuwa-composer').defaultFocus(this.wide())
         .allowDrop(NATIVE_COMPOSER_DROP_TYPES)
         .onDragEnter((event: DragEvent) => { this.trackAttachmentDrag(event); })
@@ -4690,6 +5796,13 @@ struct NativeChat {
           return this.pasteComposerAttachments(this.composerSelection);
         })
         .onFocus(() => {
+          if (this.inlineCameraOpen) {
+            if (this.pendingInlinePhoto !== null) {
+              this.commitInlineCapturedPhoto(this.pendingInlinePhoto, false);
+            } else {
+              this.closeInlineCamera(true);
+            }
+          }
           this.getUIContext().animateTo({ curve: nativeSpringCurve(0.28, 0.82) }, () => {
             this.composerFocused = true;
             this.compactToolsOpen = false;
@@ -4707,7 +5820,7 @@ struct NativeChat {
           this.updateDraftText(value);
           this.syncContinuationState();
         })
-      if (!this.wide() && this.voiceInputPhase === 'recording') {
+      if (!this.wide() && this.voiceInputPhase === 'recording' && !this.holdVoiceMode) {
         Column() {
           NativeVoiceSpectrum({ level: this.voiceLevel })
         }
@@ -4743,11 +5856,11 @@ struct NativeChat {
             triggerNativeHaptic('medium');
             this.stopReadAloud();
             this.stopReply();
-          }, this.compact() ? 28 : 34, 16,
+          }, this.compact() ? 26 : 30, 14,
           Color.White, $r('app.color.native_chat_blue'))
       }
       .transition(nativeActionButtonTransition())
-    } else if (this.canSendDraft()) {
+    } else if (this.canTriggerComposerSend()) {
       this.composerSendButton()
     } else {
       this.voiceButton()
@@ -4759,11 +5872,16 @@ struct NativeChat {
     Row() {
       this.iconButton($r('app.media.native_send'), this.label('发送', 'Send'), () => {
         triggerNativeHaptic('light');
+        if (this.pendingInlinePhoto !== null) {
+          this.commitInlineCapturedPhoto(this.pendingInlinePhoto, true);
+          return;
+        }
+        this.closeInlineCamera(true);
         this.getUIContext().animateTo({ curve: nativeSpringCurve(0.28, 0.82) }, () => {
           this.sendDraft();
         });
       },
-        this.compact() ? 28 : 34, 16, Color.White, $r('app.color.native_chat_blue'), () => this.loaded && this.canSendDraft())
+        this.compact() ? 26 : 30, 15, Color.White, $r('app.color.native_chat_blue'), () => this.loaded && this.canTriggerComposerSend())
     }
     .transition(nativeActionButtonTransition())
   }
@@ -4812,26 +5930,73 @@ struct NativeChat {
   }
 
   @Builder
+  private holdToTalkComposerBar() {
+    Column() {
+      Row() {
+        Text(this.label('按住说话', 'Hold to Talk'))
+          .fontSize(this.appFontSize(16))
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.reply() ? $r('app.color.native_chat_caption') : $r('app.color.native_chat_primary'))
+      }
+      .width('100%')
+      .height(48)
+      .justifyContent(FlexAlign.Center)
+      .backgroundColor(this.holdBarPressing ? $r('app.color.native_chat_surface') : Color.Transparent)
+      .onTouch((event: TouchEvent) => { this.handleHoldBarTouch(event); })
+
+      Row()
+        .width('100%')
+        .height(0.6)
+        .backgroundColor($r('app.color.native_chat_stroke'))
+    }
+    .width('100%')
+  }
+
+  @Builder
   private composer() {
     Column({ space: this.compact() ? 0 : 2 }) {
       this.draftAttachmentStrip()
       if (this.compact()) {
         this.compactComposer()
       } else {
-        this.composerField(false)
+        if (this.holdBarMode) {
+          this.holdToTalkComposerBar()
+        } else {
+          this.composerField(false)
+        }
         Row({ space: 8 }) {
-          Row({ space: 10 }) {
+          Row({ space: 8 }) {
             this.composerToggles()
           }
           .layoutWeight(1).clip(true)
           .onAreaChange((_before: Area, after: Area) => { this.composerToggleWidth = Number(after.width); })
-          Row({ space: 6 }) {
+          // - 无内容时: [ ⊕ ]  [ (·)) / ⌨️ ]
+          // - 有附件(无文字)时: [ ⊕ ]  [ (·)) / ⌨️ ]  [ ↑ ]
+          // - 有文字时(文本态): [ ⊕ ]  [ ↑ ]
+          // - 生成回复中: [ ⊕ ]  [ (·)) / ⌨️ ]  [ ■ ]
+          Row({ space: 10 }) {
             if (this.reply()) {
               this.addAttachmentButton()
-              this.composerAction()
-            } else if (this.canSendDraft() || this.voiceInputPhase !== 'idle') {
               this.voiceButton()
+              this.composerAction()
+            } else if (this.holdBarMode) {
               this.addAttachmentButton()
+              this.voiceButton()
+              if (this.hasComposerAttachmentOrPending()) {
+                this.composerSendButton()
+              }
+            } else if (this.voiceInputPhase !== 'idle' && !this.holdVoiceMode) {
+              this.addAttachmentButton()
+              this.voiceButton()
+              if (this.hasComposerAttachmentOrPending() || this.hasComposerText()) {
+                this.composerSendButton()
+              }
+            } else if (this.hasComposerText()) {
+              this.addAttachmentButton()
+              this.composerSendButton()
+            } else if (this.hasComposerAttachmentOrPending()) {
+              this.addAttachmentButton()
+              this.voiceButton()
               this.composerSendButton()
             } else {
               this.addAttachmentButton()
@@ -4839,7 +6004,7 @@ struct NativeChat {
             }
           }
         }
-        .width('100%').padding({ left: 12, right: 12, top: 8, bottom: 12 })
+        .width('100%').padding({ left: 12, right: 12, top: this.holdBarMode ? 10 : 8, bottom: 12 })
       }
     }
     .width('100%').borderRadius(this.compact() ? 18 : 24)
@@ -4951,6 +6116,10 @@ struct NativeChat {
           Row({ space: 10 }) {
             if (message.content) {
               NativeMessageCopyButton({ text: message.content, locale: this.settings.locale })
+              this.symbolIconButton($r('sys.symbol.text_alignleft'), this.label('自由选择文本', 'Select text'), () => {
+                triggerNativeHaptic('light');
+                this.openTextSelectSheet(message.content);
+              }, 28, 15, $r('app.color.native_chat_action'))
             }
             this.iconButton($r('app.media.native_edit'), this.label('编辑消息', 'Edit message'), () => { this.openMessageEditor(message); },
               28, 16, $r('app.color.native_chat_action'), Color.Transparent, () => !this.reply() && this.canModifyHistory())
@@ -5146,6 +6315,15 @@ struct NativeChat {
   @Builder
   private assistantMessage(message: () => NativeConversationMessage, index: number) {
     Column({ space: 7 }) {
+      if ((this.activeReplyMessage(message().id)?.recalledMemory ?? message().recalledMemory)?.roundNumbers.length) {
+        NativeRecalledMemoryPill({
+          recalled: this.activeReplyMessage(message().id)?.recalledMemory ?? message().recalledMemory ??
+            { roundNumbers: [], spanTitles: [] },
+          locale: this.settings.locale,
+          fontScale: this.appFontScale(),
+          onTap: (): void => { this.openContextSheet(); },
+        })
+      }
       if (!this.replyContentReady(message().id)) {
         Row({ space: 6 }) {
           ForEach([0.45, 0.7, 1], (opacity: number) => {
@@ -5190,6 +6368,10 @@ struct NativeChat {
       Row({ space: 10 }) {
         if (this.copyableReply(message)) {
           NativeMessageCopyButton({ text: this.copyableReply(message), locale: this.settings.locale })
+          this.symbolIconButton($r('sys.symbol.text_alignleft'), this.label('自由选择文本', 'Select text'), () => {
+            triggerNativeHaptic('light');
+            this.openTextSelectSheet(this.copyableReply(message));
+          }, 28, 15, $r('app.color.native_chat_action'))
         }
         if (this.assistantResponseText(message)) {
           Button({ type: ButtonType.Circle }) {
@@ -5312,16 +6494,18 @@ struct NativeChat {
 
   private settingsSheetOptions(): SheetOptions {
     const wide = this.wide();
-    const mobileHeight = this.viewportHeight - (this.compact() ? 0 : 48);
+    const mobileHeight = Math.max(240, this.viewportHeight - (this.compact() ? 0 : 48));
     const opacity = 1 - Math.min(1, this.settingsDragOffset / Math.max(240, mobileHeight * 0.65));
+    const visualOn = resolveHarmonyVisualTier(this.settings.visualEffectMode) === 'visual';
     return {
       preferType: wide ? SheetType.CENTER : SheetType.BOTTOM,
       width: wide ? 480 : undefined,
-      height: wide ? Math.min(660, Math.max(320, this.viewportHeight - 32)) :
-        Math.max(1, mobileHeight - this.settingsDragOffset),
+      height: wide ? Math.min(660, Math.max(320, this.viewportHeight - 32)) : mobileHeight,
       maskColor: wide ? undefined : Math.round(92 * opacity) * 0x1000000,
-      blurStyle: BlurStyle.Thick,
-      backgroundColor: isImmersiveMaterialAvailable() ? Color.Transparent : $r('app.color.native_chat_sidebar'),
+      blurStyle: visualOn ? BlurStyle.Thick : BlurStyle.NONE,
+      backgroundColor: visualOn && isImmersiveMaterialAvailable()
+        ? Color.Transparent
+        : $r('app.color.native_chat_sidebar'),
       dragBar: false,
       showClose: false,
       onDisappear: (): void => {
@@ -5479,6 +6663,7 @@ struct NativeChat {
       this.settings.authMode = 'deepseek-account';
     }
     this.applyTheme();
+    this.refreshVisualModifiers();
     setNativeHapticEnabled(this.settings.hapticFeedback);
     this.refreshSidebarHistory();
     void this.refreshBalance();
@@ -6397,6 +7582,82 @@ struct NativeChat {
       }
       .width('100%').constraintSize({ minHeight: 50 }).padding({ left: 16, right: 16, top: 4, bottom: 4 })
       Divider().color($r('app.color.native_chat_stroke'))
+      Column({ space: 8 }) {
+        Row({ space: 10 }) {
+          SymbolGlyph($r('sys.symbol.sparkles'))
+            .fontSize(20).fontWeight(FontWeight.Regular)
+            .fontColor([$r('app.color.native_chat_primary')])
+            .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+            .width(20).height(20).accessibilityLevel('no')
+          Text(this.label('动效与视效', 'Motion & Visuals'))
+            .layoutWeight(1)
+            .fontSize(this.appFontSize(15))
+            .fontColor($r('app.color.native_chat_primary'))
+          Text(resolveHarmonyVisualTier(this.settings.visualEffectMode) === 'visual'
+            ? this.label('当前：视效', 'Active: Visual')
+            : this.label('当前：流畅', 'Active: Smooth'))
+            .fontSize(this.appFontSize(11))
+            .fontWeight(FontWeight.Medium)
+            .fontColor($r('app.color.native_chat_blue_text'))
+            .backgroundColor($r('app.color.native_chat_selected'))
+            .padding({ left: 8, right: 8, top: 2, bottom: 2 })
+            .borderRadius(999)
+        }
+        .width('100%')
+
+        Row({ space: 4 }) {
+          ForEach(['auto', 'smooth', 'visual'] as NativeVisualEffectMode[], (mode: NativeVisualEffectMode) => {
+            Button({ type: ButtonType.Capsule }) {
+              Text(mode === 'auto'
+                ? this.label('自动', 'Auto')
+                : (mode === 'smooth' ? this.label('流畅', 'Smooth') : this.label('视效', 'Visual')))
+                .fontSize(this.appFontSize(13))
+                .fontWeight(this.settings.visualEffectMode === mode ? FontWeight.Medium : FontWeight.Normal)
+                .fontColor(this.settings.visualEffectMode === mode
+                  ? Color.White
+                  : $r('app.color.native_chat_primary'))
+            }
+            .layoutWeight(1)
+            .height(32)
+            .backgroundColor(this.settings.visualEffectMode === mode
+              ? $r('app.color.native_chat_blue')
+              : Color.Transparent)
+            .clickEffect(NATIVE_PILL_CLICK_EFFECT)
+            .onClick(() => {
+              triggerNativeHaptic('selection');
+              this.getUIContext().animateTo({ curve: nativeSpringCurve(0.24, 0.86) }, () => {
+                this.setVisualEffectMode(mode);
+              });
+            })
+          }, (mode: NativeVisualEffectMode): string => `${mode}:${this.visualTierRevision}`)
+        }
+        .width('100%')
+        .padding(3)
+        .borderRadius(999)
+        .backgroundColor($r('app.color.native_chat_field'))
+
+        Text(this.settings.visualEffectMode === 'smooth'
+          ? this.label(
+            '已关闭实时玻璃模糊、投影与 3D 抽屉缩放，以零离屏开销保持最高帧率与清脆触控回弹',
+            'Disables live backdrop blurs, drop shadows, and 3D drawer scaling for maximum FPS and crisp tactile bounce.'
+          )
+          : (this.settings.visualEffectMode === 'visual'
+            ? this.label(
+              '始终启用沉浸光感毛玻璃、微光阴影与 3D 抽屉层次转场',
+              'Always enables Immersive Light glass blur, specular highlights, and 3D drawer depth transitions.'
+            )
+            : this.label(
+              '根据设备内存与负载智能调节：6GB 及以下或低内存压力时自动切换为流畅模式',
+              'Adapts automatically: switches to zero-blur Smooth mode on <=6GB RAM or under memory pressure.'
+            )))
+          .width('100%')
+          .fontSize(this.appFontSize(12))
+          .lineHeight(this.appFontSize(17))
+          .fontColor($r('app.color.native_chat_secondary'))
+      }
+      .width('100%')
+      .padding({ left: 16, right: 16, top: 12, bottom: 12 })
+      Divider().color($r('app.color.native_chat_stroke'))
       Row({ space: 12 }) {
         this.settingsIcon($r('app.media.native_settings_font_size'))
         Text(this.label('字体大小', "Font size")).layoutWeight(1).fontSize(this.appFontSize(15)).fontColor($r('app.color.native_chat_primary'))
@@ -6487,16 +7748,19 @@ struct NativeChat {
     .width('100%').borderRadius(16).clip(true).backgroundColor($r('app.color.native_chat_surface'))
     Button({ type: ButtonType.Normal }) {
       Row({ space: 12 }) {
-        this.settingsIcon($r('app.media.native_settings_sign_out'))
+        Image($r('app.media.native_settings_sign_out')).width(20).height(20)
+          .colorFilter(nativeIconTint($r('app.color.native_chat_error')))
+          .draggable(false).accessibilityLevel('no')
         Text(this.label('退出登录', 'Sign Out')).layoutWeight(1).textAlign(TextAlign.Start)
-          .fontSize(this.appFontSize(15)).fontColor($r('app.color.native_chat_primary'))
+          .fontSize(this.appFontSize(15)).fontWeight(FontWeight.Medium).fontColor($r('app.color.native_chat_error'))
       }
       .width('100%').constraintSize({ minHeight: 50 }).padding({ left: 16, right: 16, top: 8, bottom: 8 })
     }
     .width('100%').borderRadius(16).padding(0).backgroundColor($r('app.color.native_chat_surface'))
+    .clickEffect(NATIVE_CARD_CLICK_EFFECT)
     .enabled(!this.signingOut).onClick(() => {
       triggerNativeHaptic('warning');
-      void this.signOutAll();
+      this.confirmSignOutAll();
     })
     Column({ space: 4 }) {
       Text('粤ICP备2026010599号-2A')
@@ -6580,12 +7844,12 @@ struct NativeChat {
                 void this.enableRankAIFree();
               })
           } else {
-            Button(this.label('账号中心', 'Profile'), { buttonStyle: ButtonStyleMode.TEXTUAL })
+            Button(this.label('编辑资料', 'Edit Profile'), { buttonStyle: ButtonStyleMode.TEXTUAL })
               .height(34).fontSize(this.appFontSize(13)).fontColor($r('app.color.native_chat_primary'))
               .clickEffect(NATIVE_PILL_CLICK_EFFECT)
               .onClick(() => {
                 triggerNativeHaptic('light');
-                void this.openLink(RANKCHORD_ACCOUNT_ORIGIN);
+                this.openRankChordProfileEditor();
               })
           }
           Button(this.label('退出登录', 'Sign Out'), { buttonStyle: ButtonStyleMode.TEXTUAL })
@@ -6703,22 +7967,25 @@ struct NativeChat {
           this.settingsProtocol = next;
           const base = this.settingsBase.trim().toLowerCase();
           const model = this.settingsModel.trim();
+          const isKnownDefaultBase = !base || base === 'https://api.deepseek.com' ||
+            base === 'https://api.deepseek.com/v1' || base === 'https://api.deepseek.com/anthropic' ||
+            base === 'https://generativelanguage.googleapis.com' || base === 'https://api.openai.com/v1';
           if (next === 'gemini') {
-            if (!base || base.includes('api.deepseek.com')) {
+            if (isKnownDefaultBase) {
               this.settingsBase = DEFAULT_GEMINI_BASE_URL;
             }
             if (!model || model === 'deepseek-chat' || model === 'deepseek-flash') {
               this.settingsModel = DEFAULT_GEMINI_MODEL;
             }
           } else {
-            if (base.includes('generativelanguage.googleapis.com')) {
+            if (base === 'https://generativelanguage.googleapis.com') {
               this.settingsBase = 'https://api.deepseek.com';
             }
-            if (next === 'anthropic' &&
-              (!base || base.includes('api.deepseek.com') || base.includes('generativelanguage.googleapis.com')) &&
+            if (next === 'anthropic' && isKnownDefaultBase &&
               (!model || model === 'deepseek-chat' || model.startsWith('gemini-'))) {
               this.settingsModel = 'deepseek-flash';
-            } else if (next === 'openai' && model.startsWith('gemini-')) {
+            } else if (next === 'openai' && isKnownDefaultBase &&
+              (!model || model === 'deepseek-flash' || model.startsWith('gemini-'))) {
               this.settingsModel = 'deepseek-chat';
             }
           }
@@ -6808,12 +8075,25 @@ struct NativeChat {
           TextInput({ text: this.settingsKey, placeholder: allowsKeylessNativeApi(this.settingsBase, this.settingsProtocol) ?
             this.label('局域网服务可留空', 'Optional for local services') : this.label('请输入 API Key', 'Enter API Key') })
             .id('nuwa-account-api-key').defaultFocus(this.wide()).layoutWeight(1).height(42)
-            .fontSize(this.appFontSize(14)).type(InputType.Password).showPasswordIcon(false).enterKeyType(EnterKeyType.Done)
+            .fontSize(this.appFontSize(14))
+            .type(this.showSettingsKeyPlain ? InputType.Normal : InputType.Password)
+            .showPasswordIcon(false).enterKeyType(EnterKeyType.Done)
             .backgroundColor(Color.Transparent).fontColor($r('app.color.native_chat_primary'))
             .placeholderColor($r('app.color.native_chat_caption')).enabled(!this.settingsVerifying)
             .onChange((value: string) => { this.settingsKey = value; this.settingsError = ''; })
             .onBlur(() => { this.finishSettingsKeyEdit(); })
             .onSubmit(() => { void this.verifySettingsKey(); })
+          if (this.settingsKey.length > 0) {
+            this.symbolIconButton(
+              this.showSettingsKeyPlain ? $r('sys.symbol.eye_slash') : $r('sys.symbol.eye'),
+              this.showSettingsKeyPlain ? this.label('隐藏密钥', 'Hide key') : this.label('显示密钥', 'Show key'),
+              () => {
+                triggerNativeHaptic('selection');
+                this.showSettingsKeyPlain = !this.showSettingsKeyPlain;
+              },
+              32, 16, $r('app.color.native_chat_secondary')
+            )
+          }
           if (this.wide() && this.canVerifySettings()) {
             Button(this.settingsVerifying ? this.label('正在验证...', 'Verifying...') : this.label('确定', 'Confirm'),
               { buttonStyle: ButtonStyleMode.TEXTUAL })
@@ -6928,11 +8208,20 @@ struct NativeChat {
               fontScale: this.appFontScale(),
               historyImportProgress: this.historyImportProgress, historyImportResult: this.historyImportResult,
               historyImportFailed: this.historyImportFailed,
+              autoCompactEnabled: this.settings.autoCompactEnabled,
+              activeCompactionCount: this.totalActiveCompactionCount(),
               onMigration: () => { this.chooseHistoryMigration(); },
               onShareImport: () => { this.openShareImport(); },
               onImport: () => { void this.importChatHistory(); },
               onExport: () => { void this.exportChatHistory(); },
               onDeleteAll: () => { this.deleteSessions([], 'all'); },
+              onToggleAutoCompact: (enabled: boolean): void => {
+                this.settings.autoCompactEnabled = enabled;
+                void this.saveSettings();
+              },
+              onDisableAllCompactions: (): void => {
+                void this.disableAllCompactionsGlobally();
+              },
             })
           } else if (this.settingsSection === 'notes') {
             this.releaseNotesPage()
@@ -6975,6 +8264,7 @@ struct NativeChat {
       barStyle: BarStyle.STACK,
     })
     .width('100%').height('100%').backgroundColor(Color.Transparent)
+    .translate({ y: this.wide() ? 0 : this.settingsDragOffset })
   }
 
   @Builder
@@ -7304,7 +8594,9 @@ struct NativeChat {
             this.activate(session.id);
           })
           .bindContextMenu(this.sessionMenu(session), ResponseType.LongPress)
-          this.sidebarMenuTrigger(session, this.sidebarMenuAnchorInset())
+          if (session.id === this.history.activeId || this.wide()) {
+            this.sidebarMenuTrigger(session, this.sidebarMenuAnchorInset())
+          }
         }
         .height(this.wide() ? 40 : 44).width('100%').padding({ left: this.wide() ? 10 : 12, right: SIDEBAR_ROW_END_PADDING })
         .borderRadius(this.wide() ? 12 : 16)
@@ -7314,12 +8606,66 @@ struct NativeChat {
     }
   }
 
+  private async exportSidebarSelection(): Promise<void> {
+    if (this.selectedIds.length === 0 || this.backupBusy) return;
+    const ids = this.selectedIds.slice();
+    const res = await this.getUIContext().getPromptAction().showDialog({
+      title: this.label(`导出已选 ${ids.length} 个对话`, `Export ${ids.length} Selected Chats`),
+      message: this.label('请选择调用系统分享面板或保存 ZIP 归档到文件目录。', 'Share via system sheet or save ZIP archive to Files.'),
+      buttons: [
+        { text: this.label('取消', 'Cancel'), color: '#61666B' },
+        { text: this.label('保存到文件', 'Save to Files'), color: '#2563EB' },
+        { text: this.label('系统分享', 'Share'), color: '#2563EB' },
+      ],
+    }).catch(() => undefined);
+    if (!res || (res.index !== 1 && res.index !== 2)) return;
+    this.backupBusy = true;
+    try {
+      const context = this.host();
+      const targets: NativeConversation[] = [];
+      for (const id of ids) {
+        const loaded = await this.loadSessionForShare(id);
+        if (loaded) targets.push(loaded);
+      }
+      if (targets.length === 0) {
+        this.toast(this.label('所选对话暂无可导出内容', 'Selected chats have no exportable messages'));
+        return;
+      }
+      if (res.index === 2) {
+        await shareSessionsWithSystemPanel(context, this.backup, targets, this.settings.locale);
+      } else {
+        const saved = await this.backup.exportToPicker(context, targets, this.settings.locale);
+        if (saved) {
+          this.toast(this.label(`已导出 ${targets.length} 个对话`, `Exported ${targets.length} chats`));
+        }
+      }
+      this.resetSelection();
+    } catch (err) {
+      this.toast((err as Error).message || this.label('导出失败', 'Export failed'));
+    } finally {
+      this.backupBusy = false;
+      this.trimConversationCache();
+    }
+  }
+
   @Builder
   private sidebarGroupHeader(key: string, label: string) {
-    Text(this.historyGroupLabel(key, label)).fontSize(this.appFontSize(12))
-      .lineHeight(18).fontWeight(FontWeight.Medium).width('100%')
-      .fontColor($r('app.color.native_chat_action')).backgroundColor(Color.Transparent)
-      .padding({ top: 6, right: 10, bottom: 2, left: 10 })
+    Row({ space: 6 }) {
+      Text(this.historyGroupLabel(key, label)).fontSize(this.appFontSize(12))
+        .lineHeight(18).fontWeight(FontWeight.Medium).layoutWeight(1)
+        .fontColor($r('app.color.native_chat_action'))
+      if (!this.selecting && this.sidebarSections.length > 0 && this.sidebarSections[0].key === key) {
+        this.iconButton($r('app.media.native_select'), this.label('批量选择', 'Select chats'), () => {
+          triggerNativeHaptic('selection');
+          this.finishSidebarRename(this.renamingId, this.renameText);
+          this.selectedIds = [];
+          this.selecting = true;
+        }, 24, 14, $r('app.color.native_chat_action'))
+      }
+    }
+    .width('100%')
+    .backgroundColor(Color.Transparent)
+    .padding({ top: 6, right: 6, bottom: 2, left: 10 })
   }
 
   private openSidebarSettings(): void {
@@ -7452,7 +8798,7 @@ struct NativeChat {
             }, (section: NativeSidebarSection): string => section.key)
           }
           .width('100%').height('100%').scrollBar(BarState.Off)
-          .contentStartOffset(56).contentEndOffset(66)
+          .contentStartOffset(56).contentEndOffset(82)
           .onAreaChange((_old: Area, area: Area) => {
             if (!desktop && !this.sidebarDrawerReady && Number(area.height) > 0) {
               this.sidebarDrawerReady = true;
@@ -7489,71 +8835,101 @@ struct NativeChat {
         })
         .width('100%').height('100%').backgroundColor(Color.Transparent)
 
-        if (this.selecting) {
-          Row() {
-            this.sidebarSelectionAction($r('app.media.native_pin'),
-              () => this.allPinned() ? this.label('取消置顶', 'Unpin') : this.label('置顶', 'Pin'),
-              $r('app.color.native_chat_primary'), () => this.canPinSidebarSelection(),
-              () => { void this.pinSidebarSelection(); })
-            Divider().vertical(true).height(18).strokeWidth(1).color($r('app.color.native_chat_stroke'))
-            this.sidebarSelectionAction($r('app.media.native_trash'), () => this.label('删除', 'Delete'),
-              $r('app.color.native_chat_error'), () => this.selectedIds.length > 0,
-              () => { this.deleteSessions(this.selectedIds, 'batch'); })
-          }
-          .height(44).width('100%').margin({ bottom: 4 })
-          .borderRadius(16).attributeModifier(this.glassControlModifier)
-        } else {
-          Row({ space: 8 }) {
-            Row({ space: 10 }) {
-              Image(this.isUsingRankAIFree() ? this.rankChordAvatarSource() : $r('app.media.native_welcome_logo'))
-                .alt($r('app.media.native_welcome_logo'))
-                .width(32).height(32).borderRadius(16).objectFit(ImageFit.Cover)
-                .draggable(false).accessibilityLevel('no')
-              Text(this.sidebarProfileName()).fontSize(this.appFontSize(14)).fontWeight(FontWeight.Medium)
-                .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).fontColor($r('app.color.native_chat_primary'))
-                .flexShrink(1)
-            }
-            .flexShrink(1).alignItems(VerticalAlign.Center)
-
-            if (this.visibleBalanceFormatted().length > 0) {
-              Button({ type: ButtonType.Capsule }) {
-                Text(this.visibleBalanceFormatted()).fontSize(this.appFontSize(12)).fontWeight(FontWeight.Medium)
-                  .maxLines(1).lineHeight(this.appFontSize(18))
-                  .fontColor(this.lowBalance() ? $r('app.color.native_settings_balance_low') :
-                    $r('app.color.native_settings_balance'))
+        Column() {
+          if (this.selecting) {
+            Row() {
+              this.sidebarSelectionAction($r('app.media.native_pin'),
+                () => this.allPinned() ? this.label('取消置顶', 'Unpin') : this.label('置顶', 'Pin'),
+                $r('app.color.native_chat_primary'), () => this.canPinSidebarSelection(),
+                () => { void this.pinSidebarSelection(); })
+              Divider().vertical(true).height(18).strokeWidth(0.75).color($r('app.color.native_chat_stroke'))
+              Button({ type: ButtonType.Normal }) {
+                Row({ space: 6 }) {
+                  SymbolGlyph($r('sys.symbol.share'))
+                    .fontSize(15).fontWeight(FontWeight.Medium)
+                    .fontColor([$r('app.color.native_chat_primary')])
+                    .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+                  Text(this.label('导出', 'Export'))
+                    .fontSize(this.appFontSize(15)).fontWeight(FontWeight.Medium)
+                    .fontColor($r('app.color.native_chat_primary'))
+                }
               }
-              .height(24).padding({ left: 8, right: 8 })
-              .backgroundColor(this.lowBalance() ? $r('app.color.native_settings_balance_low_bg') :
-                $r('app.color.native_settings_balance_bg'))
+              .height(44).layoutWeight(1).margin(2).padding({ left: 10, right: 10 }).borderRadius(10)
+              .backgroundColor(Color.Transparent).opacity(this.selectedIds.length > 0 && !this.backupBusy ? 1 : 0.38)
               .clickEffect(NATIVE_PILL_CLICK_EFFECT)
-              .accessibilityText(this.label(`账户余额：${this.visibleBalanceFormatted()}（点击充值）`,
-                `Account balance: ${this.visibleBalanceFormatted()} (tap to top up)`))
+              .enabled(this.selectedIds.length > 0 && !this.backupBusy)
               .onClick(() => {
                 triggerNativeHaptic('light');
-                if (this.isUsingRankAIFree()) {
-                  this.openSettings('balance');
-                  return;
-                }
-                void this.openLink('https://platform.deepseek.com/top_up');
+                void this.exportSidebarSelection();
               })
+              Divider().vertical(true).height(18).strokeWidth(0.75).color($r('app.color.native_chat_stroke'))
+              this.sidebarSelectionAction($r('app.media.native_trash'), () => this.label('删除', 'Delete'),
+                $r('app.color.native_chat_error'), () => this.selectedIds.length > 0,
+                () => { this.deleteSessions(this.selectedIds, 'batch'); })
             }
+            .height(44).width('100%')
+          } else {
+            Row({ space: 10 }) {
+              Row({ space: 10 }) {
+                Image(this.isUsingRankAIFree() ? this.rankChordAvatarSource() : $r('app.media.native_welcome_logo'))
+                  .alt($r('app.media.native_welcome_logo'))
+                  .width(34).height(34).borderRadius(17).objectFit(ImageFit.Cover)
+                  .draggable(false).accessibilityLevel('no')
+                Text(this.sidebarProfileName()).fontSize(this.appFontSize(15.5)).fontWeight(FontWeight.Medium)
+                  .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).fontColor($r('app.color.native_chat_primary'))
+                  .flexShrink(1)
+              }
+              .flexShrink(1).alignItems(VerticalAlign.Center)
 
-            Blank()
+              if (this.visibleBalanceFormatted().length > 0) {
+                Button({ type: ButtonType.Capsule }) {
+                  Text(this.visibleBalanceFormatted()).fontSize(this.appFontSize(12)).fontWeight(FontWeight.Medium)
+                    .maxLines(1).lineHeight(this.appFontSize(18))
+                    .fontColor(this.lowBalance() ? $r('app.color.native_settings_balance_low') :
+                      $r('app.color.native_settings_balance'))
+                }
+                .height(24).padding({ left: 8, right: 8 })
+                .backgroundColor(this.lowBalance() ? $r('app.color.native_settings_balance_low_bg') :
+                  $r('app.color.native_settings_balance_bg'))
+                .clickEffect(NATIVE_PILL_CLICK_EFFECT)
+                .accessibilityText(this.label(`账户余额：${this.visibleBalanceFormatted()}（点击充值）`,
+                  `Account balance: ${this.visibleBalanceFormatted()} (tap to top up)`))
+                .onClick(() => {
+                  triggerNativeHaptic('light');
+                  if (this.isUsingRankAIFree()) {
+                    this.openSettings('balance');
+                    return;
+                  }
+                  void this.openLink('https://platform.deepseek.com/top_up');
+                })
+              }
 
-            Text('⋯').fontSize(18).fontColor($r('app.color.native_chat_action'))
-              .padding({ left: 4 }).accessibilityLevel('no')
+              Blank()
+
+              Text('⋯').fontSize(18).fontColor($r('app.color.native_chat_action'))
+                .padding({ left: 4 }).accessibilityLevel('no')
+            }
+            .height(50).width('100%').padding({ left: 4, right: 4 }).borderRadius(14)
+            .clickEffect(NATIVE_CARD_CLICK_EFFECT)
+            .focusable(true)
+            .accessibilityText(this.sidebarProfileName())
+            .accessibilityDescription(this.label('打开设置', 'Open settings'))
+            .onClick(() => {
+              triggerNativeHaptic('light');
+              this.openSidebarSettings();
+            })
           }
-          .height(50).width('100%').padding({ left: 12, right: 12 }).margin({ bottom: 4 })
-          .borderRadius(16).attributeModifier(this.glassControlModifier)
-          .clickEffect(NATIVE_CARD_CLICK_EFFECT)
-          .focusable(true)
-          .accessibilityText(this.sidebarProfileName())
-          .accessibilityDescription(this.label('打开设置', 'Open settings'))
-          .onClick(() => {
-            triggerNativeHaptic('light');
-            this.openSidebarSettings();
-          })
         }
+        .width('100%')
+        .padding({ top: 26, bottom: 4 })
+        .linearGradient({
+          direction: GradientDirection.Top,
+          colors: [
+            [$r('app.color.native_chat_sidebar'), 0.0],
+            [$r('app.color.native_chat_sidebar'), 0.56],
+            [$r('app.color.native_chat_sidebar_clear'), 1.0],
+          ],
+        })
       }
       .layoutWeight(1).width('100%')
     }
@@ -7581,12 +8957,36 @@ struct NativeChat {
 
   @Builder
   private composerContainer() {
-    Column() { this.composer() }
+    Column({ space: 8 }) {
+      this.composer()
+      if (this.inlineCameraOpen && !this.compact()) {
+        NativeInlineCameraCard({
+          locale: this.settings.locale,
+          viewportHeight: this.viewportHeight,
+          viewportWidth: this.viewportWidth,
+          pageVisible: this.visible,
+          capturedPhoto: this.$pendingInlinePhoto,
+          onUsePhoto: (photo: NativeCapturedCameraPhoto): void => {
+            this.commitInlineCapturedPhoto(photo, false);
+          },
+          onClose: (): void => {
+            this.closeInlineCamera(true);
+          },
+          onOpenSystemCamera: (useFront: boolean): void => {
+            this.closeInlineCamera(true);
+            void this.openSystemCameraFallback(useFront);
+          },
+        })
+        .transition(nativeFloatingBarTransition())
+      }
+    }
     .width('100%').constraintSize({ maxWidth: this.wide() ? (this.viewportWidth >= 1024 ? 808 : 680) : 808 })
+    .opacity(this.isHoldOverlayVisible() ? 0 : 1)
+    .animation({ curve: nativeSpringCurve(0.22, 0.88) })
     .padding({
-      left: this.wide() ? 16 : this.compact() ? 6 : 14,
-      right: this.wide() ? 16 : this.compact() ? 6 : 14,
-      bottom: this.wide() && this.viewportHeight <= 500 ? 16 : this.compact() ? 6 : 14,
+      left: this.wide() ? 16 : this.compact() ? 6 : 12,
+      right: this.wide() ? 16 : this.compact() ? 6 : 12,
+      bottom: this.wide() && this.viewportHeight <= 500 ? 16 : this.compact() ? 6 : 12,
     })
     .onAreaChange((_old: Area, area: Area) => {
       const h = Number(area.height);
@@ -7635,12 +9035,24 @@ struct NativeChat {
           if (row.message.role === 'user') {
             this.userMessage(row.message, row.index)
           } else {
-            NativeAssistantMessageRow({
-              row,
-              content: (message: () => NativeConversationMessage, index: number): void => {
-                this.assistantMessage(message, index)
-              },
-            })
+            Column({ space: 0 }) {
+              NativeAssistantMessageRow({
+                row,
+                content: (message: () => NativeConversationMessage, index: number): void => {
+                  this.assistantMessage(message, index)
+                },
+              })
+              if (this.compactedSpanEndingAt(row.message.id)) {
+                NativeCompactionTimelineCard({
+                  spanTitle: this.compactedSpanEndingAt(row.message.id)?.title ?? '',
+                  coveredRounds: this.compactedSpanEndingAt(row.message.id)?.coveredRounds ?? 0,
+                  locale: this.settings.locale,
+                  fontScale: this.appFontScale(),
+                  onTap: (): void => { this.openContextSheet(); },
+                })
+              }
+            }
+            .width('100%')
           }
         }
       }, (row: NativeMessageRow): string => row.key.toString())
@@ -7676,9 +9088,77 @@ struct NativeChat {
     .padding({ left: 20, right: 20 })
   }
 
+  @Builder
+  private contextMemorySheetPage() {
+    NativeContextMemorySheet({
+      session: this.session() ?? null,
+      stats: this.activeContextStats(),
+      compactProgress: this.activeCompactSessionId === (this.history.activeId ?? '')
+        ? this.activeCompactProgress : null,
+      ttsMuted: this.settings.ttsMuted,
+      isReading: !!this.readingId,
+      sessionAutoCompact: this.currentSessionAutoCompact(),
+      locale: this.settings.locale,
+      fontScale: this.appFontScale(),
+      compact: this.compact(),
+      onClose: (): void => { this.contextSheetVisible = false; },
+      onToggleTtsMuted: (): void => {
+        this.settings.ttsMuted = !this.settings.ttsMuted;
+        if (this.settings.ttsMuted && this.readingId) {
+          this.stopReadAloud();
+        }
+        void this.saveSettings();
+      },
+      onStopReading: (): void => { this.stopReadAloud(); },
+      onToggleAutoCompact: (enabled: boolean): void => { this.toggleActiveSessionAutoCompact(enabled); },
+      onManualCompact: (): void => { this.startManualCompaction(); },
+      onStopCompact: (): void => { this.stopActiveCompaction(); },
+      onCopyHandoff: (): void => { this.copySessionHandoff(); },
+      onStartHandoffChat: (): void => { this.startSessionHandoffNewChat(); },
+      onExportRounds: (indices: number[], asMd: boolean, viaShare: boolean): void => {
+        void this.exportSelectedSessionRounds(indices, asMd, viaShare);
+      },
+      onUpdateSpanSummary: (spanId: string, summary: string): void => {
+        this.updateActiveCompactionSpan(spanId, summary);
+      },
+      onDisableSpan: (spanId: string): void => { this.disableActiveCompactionSpan(spanId); },
+      onUndoDisableSpans: (): void => { this.undoDisabledCompactionSpans(); },
+    })
+  }
+
+  @Builder
+  private textSelectSheetPage() {
+    NativeMessageTextSelectSheet({
+      text: this.textSelectContent,
+      locale: this.settings.locale,
+      fontScale: this.appFontScale(),
+      onClose: (): void => {
+        this.textSelectVisible = false;
+        this.textSelectContent = '';
+      },
+      onToast: (msg: string): void => { this.toast(msg); },
+    })
+  }
+
+  private auxiliarySheetOptions(maxHeightRatio: number = 0.86): SheetOptions {
+    const wide = this.wide();
+    return {
+      preferType: wide ? SheetType.CENTER : SheetType.BOTTOM,
+      width: wide ? 480 : undefined,
+      height: wide
+        ? Math.min(640, Math.max(320, this.viewportHeight - 32))
+        : Math.max(320, Math.round(this.viewportHeight * maxHeightRatio)),
+      blurStyle: getEffectiveHarmonyVisualTier() === 'visual' ? BlurStyle.Thick : BlurStyle.NONE,
+      backgroundColor: getEffectiveHarmonyVisualTier() === 'visual' && isImmersiveMaterialAvailable()
+        ? Color.Transparent
+        : $r('app.color.native_chat_sidebar'),
+      dragBar: false,
+      showClose: false,
+    };
+  }
+
   private shouldShowChatHeader(): boolean {
-    return (this.wide() && (this.history.activeId !== null || this.settings.desktopSidebarCollapsed)) ||
-      (!this.wide() && this.viewportHeight > 180);
+    return this.wide() || this.viewportHeight > 180;
   }
 
   private chatHeaderHeight(): number {
@@ -7688,9 +9168,9 @@ struct NativeChat {
   @Builder
   private floatingNavHeader() {
     Column() {
-      if (this.wide() && (this.history.activeId !== null || this.settings.desktopSidebarCollapsed)) {
+      if (this.wide()) {
         this.desktopHeader()
-      } else if (!this.wide() && this.viewportHeight > 180) {
+      } else if (this.viewportHeight > 180) {
         this.header()
       }
     }
@@ -7698,16 +9178,75 @@ struct NativeChat {
   }
 
   @Builder
+  private chatEdgeFadesAndScrollPill() {
+    if (resolveHarmonyVisualTier(this.settings.visualEffectMode) === 'visual') {
+      Column()
+        .width('100%')
+        .height(84)
+        .position({ top: 0, left: 0, right: 0 })
+        .linearGradient({
+          direction: GradientDirection.Bottom,
+          colors: [
+            [$r('app.color.native_chat_bg'), 0.0],
+            ['#00000000', 1.0],
+          ],
+        })
+        .hitTestBehavior(HitTestMode.None)
+
+      Column()
+        .width('100%')
+        .height(Math.max(108, this.composerHeight + 16))
+        .linearGradient({
+          direction: GradientDirection.Top,
+          colors: [
+            [$r('app.color.native_chat_bg'), 0.0],
+            ['#00000000', 1.0],
+          ],
+        })
+        .hitTestBehavior(HitTestMode.None)
+    }
+
+    if (!this.followLatest || this.laterCount > 0) {
+      Row() {
+        Button({ type: ButtonType.Circle }) {
+          Image($r('app.media.native_chevron_down'))
+            .width(16)
+            .height(16)
+            .colorFilter(nativeIconTint($r('app.color.native_chat_primary')))
+            .draggable(false)
+        }
+        .width(36)
+        .height(36)
+        .padding(0)
+        .borderRadius(999)
+        .attributeModifier(this.glassControlModifier)
+        .clickEffect(NATIVE_ICON_CLICK_EFFECT)
+        .accessibilityText(this.label('回到底部', 'Scroll to bottom'))
+        .onClick(() => {
+          triggerNativeHaptic('light');
+          this.jumpToNewestMessages();
+        })
+      }
+      .margin({ bottom: Math.max(104, this.composerHeight + 10) })
+      .transition(nativeActionButtonTransition())
+    }
+  }
+
+  @Builder
   private chatPage() {
-    Navigation(this.navPathStack) {
-      if (this.floatingImmersiveChat()) {
-        Stack({ alignContent: Alignment.Bottom }) {
-          Column() {
-            ForEach([this.history.activeId ?? ''], (id: string) => {
-              this.transcriptList(id, true)
-            }, (id: string): string => id)
-          }
-          .width('100%').height('100%').alignItems(HorizontalAlign.Center)
+    Column() {
+      Stack({ alignContent: Alignment.Bottom }) {
+        Navigation(this.navPathStack) {
+          if (this.floatingImmersiveChat()) {
+            Stack({ alignContent: Alignment.Bottom }) {
+              Column() {
+                ForEach([this.history.activeId ?? ''], (id: string) => {
+                  this.transcriptList(id, true)
+                }, (id: string): string => id)
+              }
+              .width('100%').height('100%').alignItems(HorizontalAlign.Center)
+
+              this.chatEdgeFadesAndScrollPill()
 
           if (this.loaded && (this.historySaveError || this.migrationReloadFailed)) {
             Column() {
@@ -7798,20 +9337,34 @@ struct NativeChat {
         .width('100%').height('100%')
       }
     }
-    .mode(NavigationMode.Stack)
-    .titleMode(NavigationTitleMode.Mini)
-    .hideBackButton(true)
-    .hideToolBar(true)
-    .hideTitleBar(!this.shouldShowChatHeader())
-    .title({
-      builder: (): void => { this.floatingNavHeader(); },
-      height: this.chatHeaderHeight(),
-    }, {
-      backgroundColor: Color.Transparent,
-      barStyle: BarStyle.STACK,
-    })
-    .width('100%').height('100%').backgroundColor($r('app.color.native_chat_bg'))
-    .bindSheet($$this.settingsVisible, this.settingsPage(), this.settingsSheetOptions())
+        .mode(NavigationMode.Stack)
+        .titleMode(NavigationTitleMode.Mini)
+        .hideBackButton(true)
+        .hideToolBar(true)
+        .hideTitleBar(!this.shouldShowChatHeader())
+        .title({
+          builder: (): void => { this.floatingNavHeader(); },
+          height: this.chatHeaderHeight(),
+        }, {
+          backgroundColor: Color.Transparent,
+          barStyle: BarStyle.STACK,
+        })
+        .width('100%').height('100%').backgroundColor($r('app.color.native_chat_bg'))
+        .bindSheet($$this.settingsVisible, this.settingsPage(), this.settingsSheetOptions())
+
+        NativeHoldVoiceOverlay({
+          active: this.isHoldOverlayVisible(),
+          transcribing: this.voiceInputPhase === 'transcribing',
+          canceling: this.holdVoiceCanceling && this.voiceInputPhase === 'recording',
+          level: this.voiceLevel,
+          locale: this.settings.locale,
+        })
+      }
+      .width('100%').height('100%')
+      .bindSheet($$this.contextSheetVisible, this.contextMemorySheetPage(), this.auxiliarySheetOptions(0.86))
+    }
+    .width('100%').height('100%')
+    .bindSheet($$this.textSelectVisible, this.textSelectSheetPage(), this.auxiliarySheetOptions(0.82))
   }
 
   @Builder
@@ -7889,7 +9442,15 @@ struct NativeChat {
   build() {
     Stack({ alignContent: Alignment.Start }) {
       if (this.drawerProgress() > 0) {
-        this.drawer()
+        Column() {
+          this.drawer()
+        }
+        .height('100%')
+        .translate({
+          x: resolveHarmonyVisualTier(this.settings.visualEffectMode) === 'visual'
+            ? (this.drawerProgress() - 1) * 20
+            : 0,
+        })
       }
       Row() {
         if (this.wide() && this.loaded && this.authenticated() && !this.settings.desktopSidebarCollapsed) {
@@ -7915,7 +9476,11 @@ struct NativeChat {
             this.chatPage()
           }
           if (this.drawerProgress() > 0) {
-            Column().width('100%').height('100%').backgroundColor(Color.Transparent)
+            Column()
+              .width('100%')
+              .height('100%')
+              .backgroundColor('#000000')
+              .opacity((this.isDarkEffective() ? 0.34 : 0.14) * this.drawerProgress())
               .onClick(() => { this.setDrawer(false); })
           }
         }
@@ -7924,9 +9489,18 @@ struct NativeChat {
           Blank().width(this.desktopSourcesWidth()).height('100%')
         }
       }
-      .width('100%').height('100%').translate({ x: this.drawerProgress() * this.drawerWidth() })
-      .scale({ x: 1 - this.drawerProgress() * 0.05, y: 1 - this.drawerProgress() * 0.05, centerX: '0%' })
-      .borderRadius(this.drawerProgress() > 0 ? 24 : 0).clip(this.drawerProgress() > 0)
+      .width('100%').height('100%')
+      .translate({ x: this.drawerProgress() * this.drawerWidth() })
+      .scale(resolveHarmonyVisualTier(this.settings.visualEffectMode) === 'visual'
+        ? { x: 1 - this.drawerProgress() * 0.055, y: 1 - this.drawerProgress() * 0.055, centerX: '0%' }
+        : { x: 1, y: 1, centerX: '0%' })
+      .borderRadius(resolveHarmonyVisualTier(this.settings.visualEffectMode) === 'visual'
+        ? 28 * this.drawerProgress() : 0)
+      .clip(resolveHarmonyVisualTier(this.settings.visualEffectMode) === 'visual' && this.drawerProgress() > 0.005)
+      .border({
+        width: { left: this.drawerProgress() > 0.005 ? 0.75 : 0 },
+        color: $r('app.color.native_chat_stroke'),
+      })
       .accessibilityLevel(this.chatLinkUrl ? 'no-hide-descendants' : 'auto')
       NativeMathRendererHost()
       CollaborationServiceStateDialog({
@@ -8022,6 +9596,88 @@ struct NativeChat {
           Column().width('100%').height('100%').backgroundColor('#66000000')
             .onClick(() => { this.closeShareImport(); })
           this.shareImportDialog()
+        }
+        .width('100%').height('100%')
+      }
+      if (this.rcProfileVisible && this.rcSession) {
+        Stack({ alignContent: Alignment.Center }) {
+          Column().width('100%').height('100%').backgroundColor('#66000000')
+            .onClick(() => { if (!this.rcProfileSaving) this.rcProfileVisible = false; })
+          Column({ space: 14 }) {
+            Row() {
+              Text(this.label('编辑个人资料', 'Edit Profile'))
+                .fontSize(this.appFontSize(16)).fontWeight(FontWeight.Medium)
+                .fontColor($r('app.color.native_chat_primary')).layoutWeight(1)
+              Button(this.label('关闭', 'Close'), { buttonStyle: ButtonStyleMode.TEXTUAL })
+                .fontSize(this.appFontSize(14)).fontColor($r('app.color.native_chat_secondary'))
+                .enabled(!this.rcProfileSaving)
+                .onClick(() => { this.rcProfileVisible = false; })
+            }
+            .width('100%')
+
+            Row({ space: 12 }) {
+              Image(this.rankChordAvatarSource())
+                .alt($r('app.media.native_welcome_logo'))
+                .width(52).height(52).borderRadius(26).objectFit(ImageFit.Cover).draggable(false)
+              Column({ space: 4 }) {
+                Text(this.rcSession.user.primaryEmail || this.rcSession.user.username)
+                  .fontSize(this.appFontSize(13)).fontColor($r('app.color.native_chat_secondary'))
+                  .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+                Button(this.label('更换头像（≤2MB）', 'Change Avatar (<=2MB)'), { type: ButtonType.Capsule })
+                  .height(30).padding({ left: 12, right: 12 })
+                  .fontSize(this.appFontSize(12)).fontWeight(FontWeight.Medium)
+                  .fontColor($r('app.color.native_chat_blue_text'))
+                  .backgroundColor($r('app.color.native_chat_selected'))
+                  .enabled(!this.rcProfileSaving)
+                  .clickEffect(NATIVE_PILL_CLICK_EFFECT)
+                  .onClick(() => {
+                    triggerNativeHaptic('light');
+                    void this.pickAndUploadRankChordAvatar();
+                  })
+              }
+              .layoutWeight(1).alignItems(HorizontalAlign.Start)
+            }
+            .width('100%')
+
+            Column({ space: 6 }) {
+              Text(this.label('昵称', 'Nickname'))
+                .width('100%').fontSize(this.appFontSize(13)).fontColor($r('app.color.native_chat_secondary'))
+              TextInput({ text: this.rcProfileNickname, placeholder: this.label('请输入昵称', 'Enter nickname') })
+                .width('100%').height(42).borderRadius(12)
+                .fontSize(this.appFontSize(14))
+                .fontColor($r('app.color.native_chat_primary'))
+                .backgroundColor($r('app.color.native_chat_field'))
+                .enabled(!this.rcProfileSaving)
+                .onChange((val: string) => { this.rcProfileNickname = val; })
+            }
+            .width('100%')
+
+            Row({ space: 10 }) {
+              Button(this.label('网页账号中心', 'Account Center'), { type: ButtonType.Capsule })
+                .layoutWeight(1).height(40).fontSize(this.appFontSize(13))
+                .fontColor($r('app.color.native_chat_primary'))
+                .backgroundColor($r('app.color.native_chat_field'))
+                .enabled(!this.rcProfileSaving)
+                .clickEffect(NATIVE_PILL_CLICK_EFFECT)
+                .onClick(() => {
+                  this.rcProfileVisible = false;
+                  void this.openLink(RANKCHORD_ACCOUNT_ORIGIN);
+                })
+              Button(this.rcProfileSaving ? this.label('保存中…', 'Saving…') : this.label('保存', 'Save'),
+                { type: ButtonType.Capsule })
+                .layoutWeight(1).height(40).fontSize(this.appFontSize(14)).fontWeight(FontWeight.Medium)
+                .fontColor(Color.White).backgroundColor($r('app.color.native_chat_blue'))
+                .enabled(!this.rcProfileSaving && this.rcProfileNickname.trim().length > 0)
+                .clickEffect(NATIVE_PILL_CLICK_EFFECT)
+                .onClick(() => {
+                  triggerNativeHaptic('light');
+                  void this.saveRankChordNickname();
+                })
+            }
+            .width('100%')
+          }
+          .width('90%').constraintSize({ maxWidth: 400 }).padding(18).borderRadius(20)
+          .backgroundColor($r('app.color.native_chat_bg'))
         }
         .width('100%').height('100%')
       }
@@ -8127,7 +9783,10 @@ struct NativeChat {
         .onActionStart((event: GestureEvent) => { this.startDrawerPan(event); })
         .onActionUpdate((event: GestureEvent) => {
           if (this.drawerPanStartedAt !== undefined && this.canPanDrawer()) {
-            this.drawerDrag = event.offsetX;
+            const w = this.drawerWidth();
+            this.drawerDrag = this.drawerOpen
+              ? Math.max(-w, Math.min(0, event.offsetX))
+              : Math.max(0, Math.min(w, event.offsetX));
           }
         })
         .onActionEnd((event: GestureEvent) => { this.finishDrawerPan(event); })

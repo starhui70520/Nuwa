@@ -4,6 +4,7 @@ import { asset } from '@kit.AssetStoreKit';
 import { util } from '@kit.ArkTS';
 import { BusinessError, deviceInfo } from '@kit.BasicServicesKit';
 import { http } from '@kit.NetworkKit';
+import { rcp } from '@kit.RemoteCommunicationKit';
 import { NativeLocale } from './NativeLocation';
 
 export const RANKCHORD_ACCOUNT_ORIGIN: string = 'https://account.rankchord.com';
@@ -191,6 +192,10 @@ interface ExchangeBody {
 
 interface CheckinBody {
   channel: string;
+}
+
+interface UpdateProfileBody {
+  nickname: string;
 }
 
 interface RawHttpResponse {
@@ -741,6 +746,117 @@ export class NativeRankChordController {
     } catch {
       return active;
     }
+  }
+
+  private async requestRcp(
+    urlStr: string,
+    method: string,
+    headers: rcp.RequestHeaders,
+    content?: rcp.RequestContent
+  ): Promise<RawHttpResponse> {
+    if (!canIUse('SystemCapability.Collaboration.RemoteCommunication')) {
+      throw new NativeRankChordApiError(0, 'network_error', '当前系统环境不支持此网络请求');
+    }
+    const session = rcp.createSession({
+      requestConfiguration: {
+        transfer: {
+          autoRedirect: false,
+          timeout: { connectMs: 15000, inactivityMs: 25000, transferMs: 30000 },
+        },
+      },
+    });
+    try {
+      const req = new rcp.Request(urlStr, method, headers, content);
+      const res = await session.fetch(req);
+      const bodyStr = res.body ? decoder.decodeToString(new Uint8Array(res.body)) : '';
+      return { status: res.statusCode, body: bodyStr };
+    } catch {
+      throw new NativeRankChordApiError(0, 'network_error', '网络异常，请检查你的网络状况');
+    } finally {
+      try {
+        session.close();
+      } catch {
+        // Ignore close race.
+      }
+    }
+  }
+
+  async updateProfile(
+    context: common.UIAbilityContext,
+    current: NativeRankChordSession,
+    nickname: string
+  ): Promise<NativeRankChordSession> {
+    let active = await this.refreshSession(context, current, false);
+    if (!active) {
+      throw new NativeRankChordApiError(401, 'unauthorized', '登录状态已过期，请重新登录');
+    }
+    const payload: UpdateProfileBody = { nickname: nickname.trim() };
+    const bodyJson = JSON.stringify(payload);
+    const sendOnce = async (token: string): Promise<RawHttpResponse> => {
+      const headers: rcp.RequestHeaders = {
+        'accept': 'application/json',
+        'content-type': 'application/json',
+        'authorization': `Bearer ${token}`,
+      };
+      return this.requestRcp(`${RANKCHORD_ACCOUNT_ORIGIN}/api/v1/account/profile`, 'PATCH', headers, bodyJson);
+    };
+    let res = await sendOnce(active.accessToken);
+    if (res.status === 401) {
+      active = await this.refreshSession(context, active, true);
+      if (!active) {
+        throw new NativeRankChordApiError(401, 'unauthorized', '登录状态已过期，请重新登录');
+      }
+      res = await sendOnce(active.accessToken);
+    }
+    if (res.status < 200 || res.status >= 300) {
+      throw parseApiError(res.status, res.body);
+    }
+    const parsed = JSON.parse(res.body) as RawMePayload;
+    const user = parseUserPayload(parsed.user ?? parsed);
+    const next = cloneSession(active);
+    next.user = user;
+    await saveNativeRankChordSession(context, next);
+    return next;
+  }
+
+  async uploadAvatar(
+    context: common.UIAbilityContext,
+    current: NativeRankChordSession,
+    imageBytes: ArrayBuffer,
+    mimeType: string = 'image/jpeg'
+  ): Promise<NativeRankChordSession> {
+    if (imageBytes.byteLength > 2 * 1024 * 1024) {
+      throw new NativeRankChordApiError(413, 'avatar_too_large', '头像图片不能超过 2 MB');
+    }
+    let active = await this.refreshSession(context, current, false);
+    if (!active) {
+      throw new NativeRankChordApiError(401, 'unauthorized', '登录状态已过期，请重新登录');
+    }
+    const sendOnce = async (token: string): Promise<RawHttpResponse> => {
+      const headers: rcp.RequestHeaders = {
+        'accept': 'application/json',
+        'content-type': mimeType,
+        'authorization': `Bearer ${token}`,
+      };
+      return this.requestRcp(`${RANKCHORD_ACCOUNT_ORIGIN}/api/v1/account/avatar`, 'POST', headers, imageBytes);
+    };
+    let res = await sendOnce(active.accessToken);
+    if (res.status === 401) {
+      active = await this.refreshSession(context, active, true);
+      if (!active) {
+        throw new NativeRankChordApiError(401, 'unauthorized', '登录状态已过期，请重新登录');
+      }
+      res = await sendOnce(active.accessToken);
+    }
+    if (res.status < 200 || res.status >= 300) {
+      throw parseApiError(res.status, res.body);
+    }
+    const parsed = JSON.parse(res.body) as RawMePayload;
+    const user = parseUserPayload(parsed.user ?? parsed);
+    const next = cloneSession(active);
+    next.user = user;
+    await saveNativeRankChordSession(context, next);
+    return next;
   }
 
   async exchangeManagedRankAIKey(

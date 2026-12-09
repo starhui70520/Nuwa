@@ -1,0 +1,138 @@
+@Component
+export struct NativeHoldVoiceOverlay {
+  @Prop active: boolean = false;
+  @Prop transcribing: boolean = false;
+  @Prop canceling: boolean = false;
+  @Prop level: number = 0;
+  @Prop locale: string = 'zh_CN';
+
+  @State private tick: number = 0;
+  private animTimer: number = -1;
+  private readonly barIndices: number[] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9,
+    10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
+    20, 21, 22, 23, 24, 25, 26, 27, 28, 29,
+    30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40,
+  ];
+
+  aboutToAppear(): void {
+    this.startWaveTimer();
+  }
+
+  aboutToDisappear(): void {
+    this.stopWaveTimer();
+  }
+
+  private startWaveTimer(): void {
+    this.stopWaveTimer();
+    this.animTimer = setInterval(() => {
+      if (this.active) {
+        this.tick = (this.tick + 1) % 10000;
+      }
+    }, 33);
+  }
+
+  private stopWaveTimer(): void {
+    if (this.animTimer >= 0) {
+      clearInterval(this.animTimer);
+      this.animTimer = -1;
+    }
+  }
+
+  private isEn(): boolean {
+    return this.locale.toLowerCase().startsWith('en');
+  }
+
+  private captionText(): string {
+    if (this.transcribing) {
+      return this.isEn() ? 'Recognizing…' : '识别中';
+    }
+    if (this.canceling) {
+      return this.isEn() ? 'Release to cancel' : '松开手指，取消发送';
+    }
+    return this.isEn() ? 'Release to send, slide up to cancel' : '松手发送，上滑取消';
+  }
+
+  private barHeight(index: number): number {
+    const half = 20.0;
+    const normDist = Math.abs(index - half) / half;
+    const envelope = Math.exp(-2.6 * normDist * normDist);
+    const minH = 3.2;
+    const maxH = 32.0;
+    const phase1 = this.tick * 0.22;
+    const phase2 = this.tick * 0.14;
+
+    if (this.transcribing) {
+      const shimmer = 0.5 + 0.5 * Math.sin(phase1 * 0.75 - index * 0.32);
+      return minH + 8.0 * envelope * shimmer;
+    }
+    const clampedLevel = Math.min(1.0, Math.max(0.12, this.level));
+    const w1 = Math.abs(Math.sin(phase1 + index * 0.48));
+    const w2 = Math.abs(Math.cos(phase2 - index * 0.31));
+    const combined = 0.58 * w1 + 0.42 * w2;
+    const dyn = (0.22 + 0.78 * clampedLevel) * combined;
+    return Math.min(maxH, minH + (maxH - minH) * envelope * dyn);
+  }
+
+  private barOpacity(index: number): number {
+    const half = 20.0;
+    const normDist = Math.abs(index - half) / half;
+    return Math.min(0.95, Math.max(0.18, 1.0 - normDist * 0.78));
+  }
+
+  build() {
+    if (this.active) {
+      Stack({ alignContent: Alignment.Bottom }) {
+        // Multi-stop bottom glowing blue (or coral cancel) aurora gradient
+        Column()
+          .width('100%')
+          .height('100%')
+          .linearGradient({
+            angle: 180,
+            colors: this.canceling
+              ? [
+                  ['#00000000', 0.0],
+                  ['#1F2E070A', 0.32],
+                  ['#6B3B0A10', 0.58],
+                  ['#D18F1D24', 0.82],
+                  ['#FFE0353B', 1.0],
+                ]
+              : [
+                  ['#00000000', 0.0],
+                  ['#1F051136', 0.32],
+                  ['#7306184D', 0.58],
+                  ['#DB0E38A8', 0.82],
+                  ['#FF2160FF', 1.0],
+                ],
+          })
+
+        Column({ space: 26 }) {
+          Text(this.captionText())
+            .fontSize(14)
+            .fontWeight(FontWeight.Normal)
+            .fontColor(this.canceling ? '#FFD9D9' : '#C7FFFFFF')
+
+          Row({ space: 3.6 }) {
+            ForEach(this.barIndices, (idx: number) => {
+              Row()
+                .width(2.3)
+                .height(this.barHeight(idx))
+                .borderRadius(1.2)
+                .backgroundColor(Color.White)
+                .opacity(this.barOpacity(idx))
+            }, (idx: number): string => idx.toString())
+          }
+          .height(36)
+          .alignItems(VerticalAlign.Center)
+          .justifyContent(FlexAlign.Center)
+        }
+        .width('100%')
+        .alignItems(HorizontalAlign.Center)
+        .padding({ bottom: 68 })
+      }
+      .width('100%')
+      .height(340)
+      .hitTestBehavior(HitTestMode.None)
+    }
+  }
+}

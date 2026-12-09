@@ -130,17 +130,21 @@ import com.rankchord.nuwa.nativeapp.model.ApiProtocol
 import com.rankchord.nuwa.nativeapp.model.AppLocale
 import com.rankchord.nuwa.nativeapp.model.AuthMode
 import com.rankchord.nuwa.nativeapp.model.NuwaDefaults
+import com.rankchord.nuwa.nativeapp.model.NuwaVisualTier
 import com.rankchord.nuwa.nativeapp.model.ProviderPreset
 import com.rankchord.nuwa.nativeapp.model.SpeechEngine
 import com.rankchord.nuwa.nativeapp.model.ThemeMode
 import com.rankchord.nuwa.nativeapp.model.TtsVoice
 import com.rankchord.nuwa.nativeapp.model.UserLocation
+import com.rankchord.nuwa.nativeapp.model.VisualEffectMode
 import com.rankchord.nuwa.nativeapp.network.ReleaseHistoryItem
 import com.rankchord.nuwa.nativeapp.ui.components.copyToClipboard
 import com.rankchord.nuwa.nativeapp.ui.theme.LocalNuwaPalette
+import com.rankchord.nuwa.nativeapp.ui.theme.LocalNuwaVisualTier
 import com.rankchord.nuwa.nativeapp.ui.theme.NuwaProvideFontScale
 import com.rankchord.nuwa.nativeapp.ui.theme.nuwaGlassSurface
 import com.rankchord.nuwa.nativeapp.ui.theme.nuwaPillSurface
+import com.rankchord.nuwa.nativeapp.ui.theme.nuwaTactileClickable
 import com.rankchord.nuwa.nativeapp.viewmodel.ChatViewModel
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.delay
@@ -545,6 +549,12 @@ fun SettingsScreenDialog(
                                 selectedLabel = s.themeMode.label(locale),
                                 options = ThemeMode.entries.map { it to it.label(locale) },
                                 onSelect = { m -> viewModel.updateSettings { it.copy(themeMode = m) } },
+                            )
+                            SettingsRowDivider()
+                            SettingsVisualEffectRow(
+                                mode = s.visualEffectMode,
+                                locale = locale,
+                                onSelect = { nextMode -> viewModel.updateSettings { it.copy(visualEffectMode = nextMode) } },
                             )
                             SettingsRowDivider()
                             SettingsDropdownRow(
@@ -1001,6 +1011,23 @@ private fun AccountSettingsSubpage(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
+                        if (s.isRankChordSignedIn && !s.shouldShowRankAIGiftUi) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(palette.amberBg)
+                                    .padding(horizontal = 7.dp, vertical = 2.dp),
+                            ) {
+                                Text(
+                                    text = if (locale == AppLocale.EN_US) "Free" else "限时免费",
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = palette.amber,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
+                            }
+                        }
                     }
 
                     if (!s.isRankChordSignedIn) {
@@ -1040,6 +1067,21 @@ private fun AccountSettingsSubpage(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
+                            val expiringLot = b.grantedLots.firstOrNull {
+                                !it.expiresAt.isNullOrBlank() && (it.remainingBalance.toDoubleOrNull() ?: 0.0) > 0.0
+                            }
+                            if (expiringLot != null) {
+                                val expLabel = expiringLot.expiresAt!!.take(16).replace('T', ' ')
+                                Text(
+                                    text = L10n.t("rankaiBalanceExpiringSoon", locale)
+                                        .replace("{amount}", expiringLot.remainingBalance)
+                                        .replace("{time}", expLabel),
+                                    fontSize = 11.5.sp,
+                                    color = palette.amber,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
                         }
                     }
                 }
@@ -1290,10 +1332,39 @@ private fun AccountSettingsSubpage(
                                 onClick = {
                                     protoMenuOpen = false
                                     protocol = p
+                                    val curBase = baseUrl.trim().lowercase()
+                                    val curModel = model.trim()
+                                    val isKnownOfficialBase = curBase.isEmpty() ||
+                                        curBase.contains("api.deepseek.com") ||
+                                        curBase.contains("api.openai.com") ||
+                                        curBase.contains("api.anthropic.com") ||
+                                        curBase.contains("generativelanguage.googleapis.com")
+                                    val isKnownOfficialModel = curModel.isEmpty() ||
+                                        curModel.startsWith("deepseek-", ignoreCase = true) ||
+                                        curModel.startsWith("gpt-", ignoreCase = true) ||
+                                        curModel.startsWith("claude-", ignoreCase = true) ||
+                                        curModel.startsWith("gemini-", ignoreCase = true)
                                     when (p) {
-                                        ApiProtocol.ANTHROPIC -> { baseUrl = NuwaDefaults.DEEPSEEK_ORIGIN; model = NuwaDefaults.DEFAULT_ANTHROPIC_MODEL }
-                                        ApiProtocol.OPENAI -> { baseUrl = NuwaDefaults.DEFAULT_OPENAI_BASE_URL; model = NuwaDefaults.DEFAULT_OPENAI_MODEL }
-                                        ApiProtocol.GEMINI -> { baseUrl = NuwaDefaults.DEFAULT_GEMINI_BASE_URL; model = NuwaDefaults.DEFAULT_GEMINI_MODEL }
+                                        ApiProtocol.GEMINI -> {
+                                            if (isKnownOfficialBase) baseUrl = NuwaDefaults.DEFAULT_GEMINI_BASE_URL
+                                            if (isKnownOfficialModel) model = NuwaDefaults.DEFAULT_GEMINI_MODEL
+                                        }
+                                        ApiProtocol.ANTHROPIC -> {
+                                            if (curBase.isEmpty() || curBase.contains("generativelanguage.googleapis.com") || curBase.contains("api.deepseek.com/v1")) {
+                                                baseUrl = NuwaDefaults.DEEPSEEK_ORIGIN
+                                            }
+                                            if (curModel.isEmpty() || curModel == "deepseek-chat" || curModel.startsWith("gemini-", ignoreCase = true)) {
+                                                model = NuwaDefaults.DEFAULT_ANTHROPIC_MODEL
+                                            }
+                                        }
+                                        ApiProtocol.OPENAI -> {
+                                            if (curBase.isEmpty() || curBase.contains("generativelanguage.googleapis.com")) {
+                                                baseUrl = NuwaDefaults.DEFAULT_OPENAI_BASE_URL
+                                            }
+                                            if (curModel.isEmpty() || curModel == "deepseek-flash" || curModel.startsWith("gemini-", ignoreCase = true)) {
+                                                model = NuwaDefaults.DEFAULT_OPENAI_MODEL
+                                            }
+                                        }
                                     }
                                 },
                             )
@@ -1865,7 +1936,7 @@ private fun SettingsNavRow(
         modifier = Modifier
             .fillMaxWidth()
             .heightIn(min = 52.dp)
-            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
+            .then(if (onClick != null) Modifier.nuwaTactileClickable(pressedScale = 0.985f, onClick = onClick) else Modifier)
             .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -1914,7 +1985,7 @@ private fun <T> SettingsDropdownRow(
             modifier = Modifier
                 .fillMaxWidth()
                 .heightIn(min = 52.dp)
-                .clickable { expanded = true }
+                .nuwaTactileClickable(pressedScale = 0.985f) { expanded = true }
                 .padding(horizontal = 16.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -1964,6 +2035,112 @@ private fun <T> SettingsDropdownRow(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun SettingsVisualEffectRow(
+    mode: VisualEffectMode,
+    locale: AppLocale,
+    onSelect: (VisualEffectMode) -> Unit,
+) {
+    val palette = LocalNuwaPalette.current
+    val effectiveTier = LocalNuwaVisualTier.current
+    val activeBadge = if (mode == VisualEffectMode.AUTO) {
+        val tierLabel = L10n.t(
+            if (effectiveTier == NuwaVisualTier.SMOOTH) "visualModeSmooth" else "visualModeVisual",
+            locale,
+        )
+        if (locale == AppLocale.EN_US) "Active: $tierLabel" else "当前：$tierLabel"
+    } else null
+
+    val hintKey = when (mode) {
+        VisualEffectMode.AUTO -> "visualModeHintAuto"
+        VisualEffectMode.SMOOTH -> "visualModeHintSmooth"
+        VisualEffectMode.VISUAL -> "visualModeHintVisual"
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.AutoAwesome,
+                contentDescription = null,
+                tint = palette.labelSecondary,
+                modifier = Modifier.size(21.dp),
+            )
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(
+                    text = L10n.t("visualEffectMode", locale),
+                    fontSize = 15.5.sp,
+                    color = palette.labelPrimary,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (activeBadge != null) {
+                    Text(
+                        text = activeBadge,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = palette.brandText,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(palette.controlFill)
+                    .border(0.75.dp, palette.controlBorder, CircleShape)
+                    .padding(3.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(3.dp),
+            ) {
+                for (item in VisualEffectMode.entries) {
+                    val selected = mode == item
+                    Box(
+                        modifier = Modifier
+                            .heightIn(min = 30.dp)
+                            .clip(CircleShape)
+                            .background(if (selected) palette.brand else Color.Transparent)
+                            .nuwaTactileClickable(pressedScale = 0.92f) { onSelect(item) }
+                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = L10n.t(item.displayNameKey(), locale),
+                            fontSize = 12.5.sp,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                            color = if (selected) Color.White else palette.labelSecondary,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
+                }
+            }
+        }
+
+        Text(
+            text = L10n.t(hintKey, locale),
+            fontSize = 12.sp,
+            color = palette.labelTertiary,
+            modifier = Modifier.padding(start = 29.dp),
+        )
     }
 }
 

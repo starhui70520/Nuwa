@@ -11,12 +11,16 @@ export struct NativeDataSettings {
   @Prop historyImportProgress: string = '';
   @Prop historyImportResult: string = '';
   @Prop historyImportFailed: boolean = false;
+  @Prop autoCompactEnabled: boolean = false;
+  @Prop activeCompactionCount: number = 0;
 
   onImport: () => void = () => {};
   onExport: () => void = () => {};
   onDeleteAll: () => void = () => {};
   onShareImport: () => void = () => {};
   onMigration: () => void = () => {};
+  onToggleAutoCompact: (enabled: boolean) => void = (_enabled: boolean) => {};
+  onDisableAllCompactions: () => void = () => {};
 
   private text(chinese: string, english: string): string {
     return this.locale === 'zh-CN' ? chinese : english;
@@ -109,6 +113,53 @@ export struct NativeDataSettings {
           'outlined',
           () => !this.busy && this.sessionCount > 0,
           this.onExport,
+        )
+      }
+      .width('100%')
+      .borderRadius(16)
+      .clip(true)
+      .backgroundColor($r('app.color.native_chat_surface'))
+
+      Column({ space: 0 }) {
+        Row({ space: 8 }) {
+          Column({ space: 4 }) {
+            Text(this.text('新对话默认自动上下文压缩', 'Default Auto Context Compaction'))
+              .fontSize(14 * this.fontScale)
+              .lineHeight(22 * this.fontScale)
+              .fontColor($r('app.color.native_chat_primary'))
+            Text(this.text(
+              '新开启的对话默认启用自动阶段压缩（超过 20 轮或 28k Tokens 时折叠早期轮次并保护近期 8 轮原文）',
+              'Automatically enable non-destructive context compaction on new chats beyond 20 rounds or 28k tokens.'
+            ))
+              .fontSize(12 * this.fontScale)
+              .lineHeight(18 * this.fontScale)
+              .fontColor($r('app.color.native_chat_secondary'))
+          }
+          .layoutWeight(1)
+          .alignItems(HorizontalAlign.Start)
+
+          Toggle({ type: ToggleType.Switch, isOn: this.autoCompactEnabled })
+            .selectedColor($r('app.color.native_chat_blue'))
+            .enabled(!this.busy)
+            .onChange((isOn: boolean) => {
+              if (isOn === this.autoCompactEnabled) return;
+              this.onToggleAutoCompact(isOn);
+            })
+        }
+        .width('100%')
+        .padding({ left: 16, right: 16, top: 12, bottom: 12 })
+        .border({ width: { bottom: 1 }, color: $r('app.color.native_chat_stroke') })
+
+        this.settingRow(
+          () => this.text('停用全部压缩记忆', 'Restore All Compacted Chats'),
+          () => this.activeCompactionCount > 0
+            ? this.text(`当前共有 ${this.activeCompactionCount} 段生效记忆，停用后将恢复完整原文上下文`,
+              `${this.activeCompactionCount} active memory blocks across chats. Disabling restores full verbatim turns.`)
+            : this.text('当前没有生效的阶段压缩记忆', 'No active compacted memory blocks across local chats.'),
+          () => this.text('恢复原文', 'Restore'),
+          'outlined',
+          () => !this.busy && this.activeCompactionCount > 0,
+          this.onDisableAllCompactions,
         )
       }
       .width('100%')

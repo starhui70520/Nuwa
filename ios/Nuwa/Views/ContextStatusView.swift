@@ -84,12 +84,13 @@ struct ContextStatusTriggerButton: View {
     }
 }
 
-/// Native sheet displaying context usage, compacted memory blocks (expand / keywords / edit / restore),
-/// and manual batch compaction / stop controls (1:1 ContextStatus.tsx).
+/// Native sheet displaying session voice readout settings, context usage, selective rounds export,
+/// compacted memory blocks (expand / keywords / edit / restore), and manual batch compaction (1:1 unified 3-platform Session Settings).
 struct ContextMemorySheetView: View {
     @ObservedObject var chatStore: ChatStore
     @ObservedObject var settings: SettingsStore
-    let sessionId: UUID
+    @ObservedObject var speech: SpeechService
+    let sessionId: UUID?
     let onRequireCredential: () -> Void
 
     private enum SheetConfirmAlert {
@@ -102,6 +103,7 @@ struct ContextMemorySheetView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.nuwaFontScale) private var fontScale
     @State private var activeConfirmAlert: SheetConfirmAlert? = nil
+    @State private var showSelectiveExportSheet = false
 
     private var loc: AppLocale { settings.locale }
 
@@ -118,8 +120,9 @@ struct ContextMemorySheetView: View {
     }
 
     var body: some View {
-        let session = chatStore.sessions.first(where: { $0.id == sessionId })
-        let cachedTimeline = (chatStore.activeSessionId == sessionId) ? chatStore.activeTimeline : nil
+        let resolvedSessionId = sessionId ?? chatStore.activeSessionId
+        let session = resolvedSessionId.flatMap { sid in chatStore.sessions.first(where: { $0.id == sid }) }
+        let cachedTimeline = (resolvedSessionId != nil && chatStore.activeSessionId == resolvedSessionId) ? chatStore.activeTimeline : nil
         let visible: [ChatMessage] = cachedTimeline?.messages
             ?? (session?.hasLoadedMessages == true ? (session?.visibleMessages() ?? []) : [])
         let stats: ContextStats = cachedTimeline?.contextStats
@@ -129,7 +132,7 @@ struct ContextMemorySheetView: View {
                 compactionsUpdatedAt: session?.compactionsUpdatedAt
             )
         let autoCompactEnabled = settings.autoCompactEnabled && session?.autoCompact == true
-        let compactProgress = chatStore.compactingProgress[sessionId]
+        let compactProgress = resolvedSessionId.flatMap { chatStore.compactingProgress[$0] }
         let compacting = compactProgress != nil
         let level = ContextPressureLevel(pressure: stats.pressure)
         let tailKept = min(stats.uncompactedCount, ContextCompaction.protectedTailRounds)
@@ -141,7 +144,7 @@ struct ContextMemorySheetView: View {
                 // Header
                 HStack {
                     Color.clear.frame(width: 36, height: 36)
-                    Text(L10n.t("contextStatusModalTitle", locale: loc))
+                    Text(loc == .enUS ? "Chat Settings" : "会话设置")
                         .font(NuwaFont.navTitle(fontScale))
                         .foregroundStyle(Color.nuwaLabelPrimary)
                         .frame(maxWidth: .infinity)
@@ -164,6 +167,65 @@ struct ContextMemorySheetView: View {
 
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
+                        // Voice Readout Card (1:1 Android ContextMemorySheet parity)
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack(spacing: 12) {
+                                Image(systemName: (speech.isSpeaking || !settings.ttsMuted) ? "speaker.wave.2.fill" : "speaker.slash.fill")
+                                    .font(.system(size: 16, weight: .medium))
+                                    .foregroundStyle(!settings.ttsMuted ? Color.nuwaBrandText : Color.nuwaLabelSecondary)
+                                    .frame(width: 24)
+
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(loc == .enUS ? "Auto Voice Readout" : "回复自动语音朗读")
+                                        .font(NuwaFont.controlMedium(fontScale))
+                                        .foregroundStyle(Color.nuwaLabelPrimary)
+                                    Text(loc == .enUS
+                                        ? "Automatically read assistant replies aloud upon completion"
+                                        : "开启后，助手生成完回复会自动为您朗读")
+                                        .font(NuwaFont.caption(fontScale))
+                                        .foregroundStyle(Color.nuwaLabelTertiary)
+                                }
+
+                                Spacer(minLength: 8)
+
+                                Toggle("", isOn: Binding(
+                                    get: { !settings.ttsMuted },
+                                    set: { enabled in
+                                        settings.ttsMuted = !enabled
+                                        if !enabled && speech.isSpeaking {
+                                            speech.stopSpeaking()
+                                        }
+                                        chatStore.showToast(enabled
+                                            ? (loc == .enUS ? "Voice readout enabled" : "已开启自动语音朗读")
+                                            : (loc == .enUS ? "Voice readout muted" : "已静音语音朗读"))
+                                    }
+                                ))
+                                .labelsHidden()
+                                .tint(Color.nuwaBrand)
+                            }
+
+                            if speech.isSpeaking {
+                                Button {
+                                    speech.stopSpeaking()
+                                } label: {
+                                    HStack(spacing: 5) {
+                                        Image(systemName: "stop.fill")
+                                            .font(.system(size: 11, weight: .semibold))
+                                        Text(loc == .enUS ? "Stop current readout" : "停止当前朗读")
+                                            .font(NuwaFont.captionMedium(fontScale))
+                                    }
+                                    .foregroundStyle(.red)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 6)
+                                    .nuwaPillSurface(destructive: true)
+                                }
+                                .buttonStyle(NuwaTactileButtonStyle())
+                            }
+                        }
+                        .padding(16)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(cardBg, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+
                         // Overview Card
                         VStack(alignment: .leading, spacing: 10) {
                             Text(
@@ -216,7 +278,8 @@ struct ContextMemorySheetView: View {
                                     if next {
                                         activeConfirmAlert = .enableAutoCompact
                                     } else {
-                                        chatStore.setSessionAutoCompact(sessionId, enabled: false, settings: settings)
+                                        let sid = resolvedSessionId ?? chatStore.ensureActiveSessionForSettings()
+                                        chatStore.setSessionAutoCompact(sid, enabled: false, settings: settings)
                                         chatStore.showToast(L10n.t("contextStatusAutoCompactOffToast", locale: loc))
                                     }
                                 }
@@ -266,7 +329,7 @@ struct ContextMemorySheetView: View {
                                 .disabled(handoffDisabled)
 
                                 Button {
-                                    if chatStore.startHandoffSession(sessionId) {
+                                    if let sid = resolvedSessionId, chatStore.startHandoffSession(sid) {
                                         dismiss()
                                         chatStore.showToast(L10n.t("handoffNewChatToast", locale: loc))
                                     }
@@ -283,6 +346,21 @@ struct ContextMemorySheetView: View {
                                 }
                                 .buttonStyle(NuwaTactileButtonStyle())
                                 .disabled(handoffDisabled)
+
+                                if stats.totalRounds > 0, resolvedSessionId != nil {
+                                    Button {
+                                        showSelectiveExportSheet = true
+                                    } label: {
+                                        Text(loc == .enUS ? "Export Turns" : "自选轮次导出")
+                                            .font(NuwaFont.captionMedium(fontScale))
+                                            .foregroundStyle(Color.nuwaBrandText)
+                                            .padding(.horizontal, 12)
+                                            .padding(.vertical, 7)
+                                            .nuwaPillSurface(selected: true)
+                                    }
+                                    .buttonStyle(NuwaTactileButtonStyle())
+                                    .disabled(chatStore.isGenerating || chatStore.importingHistory)
+                                }
 
                                 Spacer(minLength: 0)
                             }
@@ -322,7 +400,8 @@ struct ContextMemorySheetView: View {
                                 .foregroundStyle(Color.nuwaLabelPrimary)
 
                                 Button {
-                                    let restored = chatStore.restoreDisabledCompactions(sessionId)
+                                    guard let sid = resolvedSessionId else { return }
+                                    let restored = chatStore.restoreDisabledCompactions(sid)
                                     if restored > 0 {
                                         chatStore.showToast(
                                             L10n.t("compactMemoryUndoRestoreToast", locale: loc)
@@ -378,15 +457,17 @@ struct ContextMemorySheetView: View {
                                         cardBg: cardBg,
                                         editorBg: sheetBg,
                                         onSave: { updatedSummary in
+                                            guard let sid = resolvedSessionId else { return }
                                             chatStore.updateCompactionSummary(
-                                                sessionId: sessionId,
+                                                sessionId: sid,
                                                 spanId: item.span.id,
                                                 summary: updatedSummary
                                             )
                                             chatStore.showToast(L10n.t("compactMemorySavedToast", locale: loc))
                                         },
                                         onRestore: {
-                                            chatStore.deleteCompactionSpan(sessionId: sessionId, spanId: item.span.id)
+                                            guard let sid = resolvedSessionId else { return }
+                                            chatStore.deleteCompactionSpan(sessionId: sid, spanId: item.span.id)
                                             chatStore.showToast(L10n.t("compactMemoryRestoredToast", locale: loc))
                                         }
                                     )
@@ -416,7 +497,9 @@ struct ContextMemorySheetView: View {
 
                         if compacting {
                             Button {
-                                chatStore.stopCompaction(sessionId)
+                                if let sid = resolvedSessionId {
+                                    chatStore.stopCompaction(sid)
+                                }
                             } label: {
                                 Text(L10n.t("compactMemoryStopButton", locale: loc))
                                     .font(NuwaFont.pill(fontScale))
@@ -475,15 +558,18 @@ struct ContextMemorySheetView: View {
             } else if activeConfirmAlert == .enableAutoCompact {
                 Button(L10n.t("autoCompactCautionConfirmBtn", locale: loc)) {
                     activeConfirmAlert = nil
-                    chatStore.setSessionAutoCompact(sessionId, enabled: true, settings: settings)
+                    let sid = resolvedSessionId ?? chatStore.ensureActiveSessionForSettings()
+                    chatStore.setSessionAutoCompact(sid, enabled: true, settings: settings)
                     chatStore.showToast(L10n.t("contextStatusAutoCompactOnToast", locale: loc))
                 }
             } else {
                 Button(L10n.t("compactMemoryRestoreAllConfirmBtn", locale: loc), role: .destructive) {
                     activeConfirmAlert = nil
-                    let cleared = chatStore.clearSessionCompactions(sessionId)
-                    if cleared > 0 {
-                        chatStore.showToast(L10n.t("compactMemoryRestoreAllToastUndoHint", locale: loc))
+                    if let sid = resolvedSessionId {
+                        let cleared = chatStore.clearSessionCompactions(sid)
+                        if cleared > 0 {
+                            chatStore.showToast(L10n.t("compactMemoryRestoreAllToastUndoHint", locale: loc))
+                        }
                     }
                 }
             }
@@ -503,6 +589,17 @@ struct ContextMemorySheetView: View {
                 )
             }
         }
+        .sheet(isPresented: $showSelectiveExportSheet) {
+            if let sid = resolvedSessionId {
+                SelectiveRoundsExportSheetView(
+                    chatStore: chatStore,
+                    sessionId: sid,
+                    visibleMessages: visible,
+                    locale: loc
+                )
+                .environment(\.nuwaFontScale, fontScale)
+            }
+        }
     }
 
     private var confirmAlertTitle: String {
@@ -517,9 +614,10 @@ struct ContextMemorySheetView: View {
     }
 
     private func runManualCompact(purgeDisabled: Bool) {
+        guard let sid = sessionId ?? chatStore.activeSessionId else { return }
         Task {
             let outcome = await chatStore.compactSession(
-                sessionId,
+                sid,
                 source: .manual,
                 settings: settings,
                 purgeDisabled: purgeDisabled
@@ -740,5 +838,284 @@ struct CompactionSummaryEditor: View {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .strokeBorder(Color.nuwaControlBorder, lineWidth: 0.75)
         )
+    }
+}
+
+// MARK: - Selective Rounds Export Sheet (.md & .zip, 1:1 Android SelectiveRoundsExportSheet parity)
+
+struct SelectiveRoundsExportSheetView: View {
+    @ObservedObject var chatStore: ChatStore
+    let sessionId: UUID
+    let visibleMessages: [ChatMessage]
+    let locale: AppLocale
+
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.nuwaFontScale) private var fontScale
+    @State private var selectedIndices: Set<Int> = []
+    @State private var initialized = false
+    @State private var exporting = false
+
+    private var isEn: Bool { locale == .enUS }
+
+    var body: some View {
+        let rounds = ContextCompaction.contextRounds(in: visibleMessages)
+        let sheetBg = colorScheme == .dark
+            ? Color(red: 18 / 255, green: 19 / 255, blue: 22 / 255)
+            : Color(red: 245 / 255, green: 246 / 255, blue: 248 / 255)
+        let cardBg = colorScheme == .dark
+            ? Color(red: 44 / 255, green: 44 / 255, blue: 46 / 255)
+            : Color.white
+
+        VStack(spacing: 0) {
+            HStack {
+                Button {
+                    if selectedIndices.count == rounds.count {
+                        selectedIndices.removeAll()
+                    } else {
+                        selectedIndices = Set(rounds.indices)
+                    }
+                } label: {
+                    Text(selectedIndices.count == rounds.count
+                        ? (isEn ? "Clear" : "取消全选")
+                        : (isEn ? "Select All" : "全选"))
+                        .font(NuwaFont.captionMedium(fontScale))
+                        .foregroundStyle(Color.nuwaBrandText)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 6)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(NuwaTactileButtonStyle())
+
+                Text(isEn ? "Export Selected Turns" : "自选轮次导出")
+                    .font(NuwaFont.navTitle(fontScale))
+                    .foregroundStyle(Color.nuwaLabelPrimary)
+                    .frame(maxWidth: .infinity)
+
+                Button {
+                    dismiss()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(Color.nuwaLabelPrimary)
+                        .frame(width: 36, height: 36)
+                        .nuwaGlass(in: Circle(), interactive: true)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.9))
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 16)
+            .padding(.bottom, 10)
+
+            ScrollView {
+                LazyVStack(spacing: 8) {
+                    ForEach(Array(rounds.enumerated()), id: \.offset) { idx, round in
+                        let selected = selectedIndices.contains(idx)
+                        Button {
+                            if selected {
+                                selectedIndices.remove(idx)
+                            } else {
+                                selectedIndices.insert(idx)
+                            }
+                        } label: {
+                            HStack(alignment: .top, spacing: 10) {
+                                Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                                    .font(.system(size: 18, weight: .medium))
+                                    .foregroundStyle(selected ? Color.nuwaBrand : Color.nuwaLabelTertiary)
+                                    .padding(.top, 2)
+
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(isEn ? "Turn \(idx + 1)" : "第 \(idx + 1) 轮")
+                                        .font(NuwaFont.badge(fontScale))
+                                        .foregroundStyle(Color.nuwaBrandText)
+                                    Text(round.question.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                        ? (isEn ? "(Attachment)" : "（附件消息）")
+                                        : round.question.content.trimmingCharacters(in: .whitespacesAndNewlines))
+                                        .font(NuwaFont.controlMedium(fontScale))
+                                        .foregroundStyle(Color.nuwaLabelPrimary)
+                                        .lineLimit(1)
+                                    Text(round.reply.fullTextContent.trimmingCharacters(in: .whitespacesAndNewlines))
+                                        .font(NuwaFont.caption(fontScale))
+                                        .foregroundStyle(Color.nuwaLabelSecondary)
+                                        .lineLimit(2)
+                                }
+                                Spacer(minLength: 0)
+                            }
+                            .padding(12)
+                            .background(cardBg, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.99, showHighlightFill: true))
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.bottom, 20)
+            }
+            .nuwaNoScrollEdgeEffect()
+
+            VStack(spacing: 0) {
+                Rectangle()
+                    .fill(Color.nuwaControlBorder)
+                    .frame(height: 0.75)
+
+                HStack(spacing: 10) {
+                    Button {
+                        runSelectiveExport(asMarkdown: true)
+                    } label: {
+                        Text(isEn ? "Export Markdown (.md)" : "导出 Markdown (.md)")
+                            .font(NuwaFont.captionMedium(fontScale))
+                            .foregroundStyle(Color.nuwaLabelPrimary)
+                            .frame(maxWidth: .infinity, minHeight: 40)
+                            .nuwaPillSurface()
+                    }
+                    .buttonStyle(NuwaTactileButtonStyle())
+                    .disabled(selectedIndices.isEmpty || exporting)
+
+                    Button {
+                        runSelectiveExport(asMarkdown: false)
+                    } label: {
+                        Text(isEn ? "Export Archive (.zip)" : "导出备份包 (.zip)")
+                            .font(NuwaFont.captionMedium(fontScale))
+                            .foregroundStyle(.white)
+                            .frame(maxWidth: .infinity, minHeight: 40)
+                            .background(
+                                (selectedIndices.isEmpty || exporting) ? Color.nuwaBrand.opacity(0.4) : Color.nuwaBrand,
+                                in: Capsule()
+                            )
+                    }
+                    .buttonStyle(NuwaTactileButtonStyle())
+                    .disabled(selectedIndices.isEmpty || exporting)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+            }
+            .background(cardBg.ignoresSafeArea(edges: .bottom))
+        }
+        .background(sheetBg.ignoresSafeArea())
+        .onAppear {
+            if !initialized {
+                initialized = true
+                selectedIndices = Set(rounds.indices)
+            }
+        }
+    }
+
+    private func runSelectiveExport(asMarkdown: Bool) {
+        guard !exporting, !selectedIndices.isEmpty else { return }
+        exporting = true
+        let picked = selectedIndices
+        Task {
+            do {
+                let fileURL = try await chatStore.exportSelectedRoundsURL(
+                    sessionId: sessionId,
+                    roundIndices: picked,
+                    asMarkdown: asMarkdown
+                )
+                exporting = false
+                dismiss()
+                ExportPresenter.presentAfterSheetDismissal(fileURL: fileURL, destination: .share) { completed in
+                    if completed {
+                        chatStore.showToast(L10n.t("sessionExported", locale: locale))
+                    }
+                }
+            } catch {
+                exporting = false
+                chatStore.showToast("导出失败：\(error.localizedDescription)")
+            }
+        }
+    }
+}
+
+// MARK: - Free Text Selection Sheet (1:1 Android MessageTextSelectSheet parity)
+
+struct MessageTextSelectSheetView: View, Identifiable {
+    let id = UUID()
+    let text: String
+    let locale: AppLocale
+    let onCopied: () -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.nuwaFontScale) private var fontScale
+
+    var body: some View {
+        let isEn = locale == .enUS
+        let sheetBg = colorScheme == .dark
+            ? Color(red: 18 / 255, green: 19 / 255, blue: 22 / 255)
+            : Color(red: 245 / 255, green: 246 / 255, blue: 248 / 255)
+        let cardBg = colorScheme == .dark
+            ? Color(red: 36 / 255, green: 37 / 255, blue: 41 / 255)
+            : Color.white
+
+        VStack(spacing: 0) {
+            HStack {
+                Button {
+                    UIPasteboard.general.string = text
+                    onCopied()
+                    dismiss()
+                } label: {
+                    Text(isEn ? "Copy All" : "复制全文")
+                        .font(NuwaFont.captionMedium(fontScale))
+                        .foregroundStyle(Color.nuwaBrandText)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .nuwaPillSurface(selected: true)
+                }
+                .buttonStyle(NuwaTactileButtonStyle())
+
+                Text(isEn ? "Select Text" : "自由选择文本")
+                    .font(NuwaFont.navTitle(fontScale))
+                    .foregroundStyle(Color.nuwaLabelPrimary)
+                    .frame(maxWidth: .infinity)
+
+                Button {
+                    dismiss()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(Color.nuwaLabelPrimary)
+                        .frame(width: 36, height: 36)
+                        .nuwaGlass(in: Circle(), interactive: true)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.9))
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 16)
+            .padding(.bottom, 10)
+
+            NativeSelectableTextView(text: text, fontScale: fontScale)
+                .padding(12)
+                .background(cardBg, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .padding(.horizontal, 16)
+                .padding(.bottom, 18)
+        }
+        .background(sheetBg.ignoresSafeArea())
+        .nuwaPresentationDragIndicatorVisible()
+    }
+}
+
+private struct NativeSelectableTextView: UIViewRepresentable {
+    let text: String
+    let fontScale: CGFloat
+
+    func makeUIView(context: Context) -> UITextView {
+        let tv = UITextView()
+        tv.isEditable = false
+        tv.isSelectable = true
+        tv.backgroundColor = .clear
+        tv.textContainerInset = UIEdgeInsets(top: 6, left: 4, bottom: 10, right: 4)
+        tv.font = UIFont.systemFont(ofSize: 16 * fontScale)
+        tv.textColor = UIColor.label
+        tv.text = text
+        return tv
+    }
+
+    func updateUIView(_ uiView: UITextView, context: Context) {
+        if uiView.text != text {
+            uiView.text = text
+        }
+        uiView.font = UIFont.systemFont(ofSize: 16 * fontScale)
     }
 }

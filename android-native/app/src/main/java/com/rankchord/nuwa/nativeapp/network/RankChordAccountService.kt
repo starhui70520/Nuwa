@@ -387,7 +387,7 @@ class RankChordAccountService {
             } else {
                 builder.method(method, null)
             }
-            client.newCall(builder.build()).execute().use { res ->
+            executeHttp(builder.build()).use { res ->
                 val raw = res.body?.string().orEmpty()
                 if (res.code == 401 && attempt == 0) {
                     token = refreshToken(settingsProvider, onRefreshed, onAuthInvalid, force = true)
@@ -409,10 +409,24 @@ class RankChordAccountService {
             .header("Accept", "application/json")
             .post(body.toString().toRequestBody(jsonType))
             .build()
-        client.newCall(req).execute().use { res ->
+        executeHttp(req).use { res ->
             val raw = res.body?.string().orEmpty()
             if (!res.isSuccessful) throw parseApiError(raw, res.code)
             return JSONObject(raw)
+        }
+    }
+
+    private fun executeHttp(req: Request): okhttp3.Response {
+        try {
+            return client.newCall(req).execute()
+        } catch (e: java.net.UnknownHostException) {
+            throw RankChordApiException("network_offline", "网络未连接或域名解析失败，请检查 Wi-Fi 或移动数据", 0)
+        } catch (e: java.net.SocketTimeoutException) {
+            throw RankChordApiException("network_timeout", "网络连接超时，请稍后重试", 0)
+        } catch (e: java.net.ConnectException) {
+            throw RankChordApiException("network_connect", "无法连接到服务器，请检查网络状况", 0)
+        } catch (e: java.io.IOException) {
+            throw RankChordApiException("network_io", "网络请求异常，请检查网络连接后重试", 0)
         }
     }
 

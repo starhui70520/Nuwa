@@ -26,12 +26,15 @@ struct ChatView: View {
     @State private var showZipImporter = false
     @State private var showAttachmentFilePicker = false
     @State private var isAttachmentPanelOpen = false
+    @State private var isInlineCameraOpen = false
     @State private var showContextMemory = false
     @State private var compactionExpandedIDs: Set<UUID> = []
     @State private var exportingSessionTarget: SessionSummaryItem?
+    @State private var exportingBatchIds: Set<UUID>?
     @State private var sessionExportBusyMode: ExportDestination?
 
     @State private var editingMessageId: UUID?
+    @State private var selectingTextTarget: MessageTextSelectSheetView?
     @State private var searchPanelResults: [WebSearchResultItem]?
     @State private var previewImage: UIImage?
 
@@ -99,8 +102,8 @@ struct ChatView: View {
                             wideOpen: sidebarVisible,
                             compactOpen: $drawerOpen,
                             gestureEnabled: !settings.showMigrationPrompt && !showSettings &&
-                                !showContextMemory && exportingSessionTarget == nil &&
-                                editingMessageId == nil && previewImage == nil,
+                                !showContextMemory && exportingSessionTarget == nil && exportingBatchIds == nil &&
+                                selectingTextTarget == nil && editingMessageId == nil && previewImage == nil,
                             hapticEnabled: UIDevice.current.userInterfaceIdiom == .phone && settings.hapticFeedbackEnabled,
                             dismissKeyboard: dismissKeyboardAndPanels
                         ) {
@@ -141,6 +144,17 @@ struct ChatView: View {
                                     if !wide { closeDrawer() }
                                     dismissKeyboardAndPanels()
                                     exportingSessionTarget = target
+                                },
+                                onExportSessions: { ids in
+                                    guard !ids.isEmpty else { return }
+                                    if !wide { closeDrawer() }
+                                    dismissKeyboardAndPanels()
+                                    if ids.count == 1, let singleId = ids.first,
+                                       let target = listStore.summaries.first(where: { $0.id == singleId }) {
+                                        exportingSessionTarget = target
+                                    } else {
+                                        exportingBatchIds = ids
+                                    }
                                 },
                                 onShareSession: { id in
                                     Task {
@@ -248,6 +262,7 @@ struct ChatView: View {
                 speech.stopSpeaking()
                 editingMessageId = nil
                 isAttachmentPanelOpen = false
+                isInlineCameraOpen = false
                 isAtBottom = true
                 disclosureOverrides.removeAll()
                 compactionExpandedIDs.removeAll()
@@ -256,6 +271,7 @@ struct ChatView: View {
             .nuwaOnChange(of: showSettings) { open in
                 if open {
                     isAttachmentPanelOpen = false
+                    isInlineCameraOpen = false
                 } else {
                     settingsInitialPage = .root
                 }
@@ -341,16 +357,61 @@ struct ChatView: View {
                 Text(L10n.t("legacyFreeUpgradeDesc", locale: settings.locale))
             }
             .sheet(isPresented: $showContextMemory) {
-                if let sessionId = chatStore.activeSessionId {
-                    ContextMemorySheetView(
-                        chatStore: chatStore,
-                        settings: settings,
-                        sessionId: sessionId,
-                        onRequireCredential: { showSettings = true }
-                    )
+                ContextMemorySheetView(
+                    chatStore: chatStore,
+                    settings: settings,
+                    speech: speech,
+                    sessionId: chatStore.activeSessionId,
+                    onRequireCredential: { showSettings = true }
+                )
+                .environment(\.nuwaFontScale, fontScale)
+                .environment(\.nuwaVisualTier, visualTierValue)
+            }
+            .sheet(item: $selectingTextTarget) { target in
+                target
                     .environment(\.nuwaFontScale, fontScale)
                     .environment(\.nuwaVisualTier, visualTierValue)
-                }
+            }
+            .sheet(
+                isPresented: Binding(
+                    get: { exportingBatchIds != nil },
+                    set: { if !$0 { exportingBatchIds = nil } }
+                )
+            ) {
+                let ids = exportingBatchIds ?? []
+                ExportActionSheetView(
+                    title: settings.locale == .enUS ? "Export Selected Chats" : "批量导出对话",
+                    subtitle: settings.locale == .enUS ? "\(ids.count) chats selected" : "已选 \(ids.count) 个对话",
+                    locale: settings.locale,
+                    busyMode: sessionExportBusyMode,
+                    onSelect: { destination in
+                        guard sessionExportBusyMode == nil, !ids.isEmpty else { return }
+                        sessionExportBusyMode = destination
+                        Task {
+                            do {
+                                let fileURL = try await chatStore.exportSelectedSessionsZipURL(ids)
+                                sessionExportBusyMode = nil
+                                exportingBatchIds = nil
+                                ExportPresenter.presentAfterSheetDismissal(fileURL: fileURL, destination: destination) { completed in
+                                    if completed {
+                                        chatStore.showToast(L10n.t("sessionExported", locale: settings.locale))
+                                    }
+                                }
+                            } catch {
+                                sessionExportBusyMode = nil
+                                exportingBatchIds = nil
+                                chatStore.showToast("导出失败：\(error.localizedDescription)")
+                            }
+                        }
+                    },
+                    onCancel: {
+                        if sessionExportBusyMode == nil {
+                            exportingBatchIds = nil
+                        }
+                    }
+                )
+                .environment(\.nuwaFontScale, fontScale)
+                .environment(\.nuwaVisualTier, visualTierValue)
             }
             .sheet(item: $exportingSessionTarget) { target in
                 ExportActionSheetView(
@@ -573,6 +634,15 @@ struct ChatView: View {
                     onToggleSidebar: onToggleSidebar
                 )
             }
+            .overlay(alignment: .bottom) {
+                HoldToTalkAuroraOverlayView(
+                    speech: speech,
+                    meter: speech.meter,
+                    locale: settings.locale,
+                    bottomSafeInset: bottomSafe
+                )
+                .ignoresSafeArea(.container, edges: .bottom)
+            }
             .safeAreaPadding(.top, topSafe)
             .safeAreaPadding(.bottom, bottomSafe)
             .safeAreaPadding(.leading, leadingSafe)
@@ -740,6 +810,7 @@ struct ChatView: View {
             speech: speech,
             sessionId: chatStore.activeSessionId,
             isAttachmentPanelOpen: $isAttachmentPanelOpen,
+            isInlineCameraOpen: $isInlineCameraOpen,
             isGenerating: chatStore.isGenerating,
             isImporting: chatStore.importingHistory || !chatStore.historyLoaded
                 || chatStore.activeSessionIsLoading || chatStore.activeSessionLoadFailed,
@@ -830,6 +901,17 @@ struct ChatView: View {
                 }
             }
 
+            VStack(spacing: 0) {
+                Spacer(minLength: 0)
+                HoldToTalkAuroraOverlayView(
+                    speech: speech,
+                    meter: speech.meter,
+                    locale: settings.locale,
+                    bottomSafeInset: bottomSafe
+                )
+            }
+            .allowsHitTesting(false)
+
             if drawerModal {
                 Color.clear
                     .contentShape(Rectangle())
@@ -881,17 +963,17 @@ struct ChatView: View {
     }
 
     private func welcomeView(topSafe: CGFloat, bottomSafe: CGFloat) -> some View {
-        VStack(spacing: 16) {
+        VStack(spacing: 14) {
             Spacer()
             Image("NuwaLogo")
                 .resizable()
                 .scaledToFill()
-                .frame(width: 52, height: 52)
-                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .shadow(color: Color.black.opacity(0.08), radius: 14, x: 0, y: 4)
+                .frame(width: 46, height: 46)
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .shadow(color: Color.black.opacity(0.08), radius: 10, x: 0, y: 3)
 
             Text(L10n.t("welcome", locale: settings.locale))
-                .font(NuwaFont.sized(20, weight: .semibold, scale: fontScale))
+                .font(NuwaFont.sized(19, weight: .semibold, scale: fontScale))
                 .foregroundStyle(Color.nuwaLabelPrimary)
                 .multilineTextAlignment(.center)
             Spacer()
@@ -1026,6 +1108,23 @@ struct ChatView: View {
                                         bottomTrailingRadius: 6, topTrailingRadius: 22
                                     )
                                 )
+                                .contextMenu {
+                                    Button {
+                                        UIPasteboard.general.string = message.content
+                                        chatStore.showToast(L10n.t("copied", locale: settings.locale))
+                                    } label: {
+                                        Label(L10n.t("copy", locale: settings.locale), systemImage: "doc.on.doc")
+                                    }
+                                    Button {
+                                        selectingTextTarget = MessageTextSelectSheetView(
+                                            text: message.content,
+                                            locale: settings.locale,
+                                            onCopied: { chatStore.showToast(L10n.t("copied", locale: settings.locale)) }
+                                        )
+                                    } label: {
+                                        Label(settings.locale == .enUS ? "Select Text" : "自由选择文本", systemImage: "text.cursor")
+                                    }
+                                }
                         }
                     }
 
@@ -1197,6 +1296,8 @@ struct ChatView: View {
                         SearchSourcesButton(items: reply.results, locale: settings.locale) {
                             searchPanelResults = reply.results
                         }
+                    }
+                    if !refused && !displayText.isEmpty {
                         Text(settings.locale == .enUS
                             ? "AI-generated content. Verify important information."
                             : "本回答由 AI 生成，内容仅供参考，请仔细甄别")
@@ -1217,6 +1318,22 @@ struct ChatView: View {
                                     .contentShape(Rectangle())
                             }
                             .buttonStyle(NuwaTactileButtonStyle())
+
+                            Button {
+                                selectingTextTarget = MessageTextSelectSheetView(
+                                    text: displayText,
+                                    locale: settings.locale,
+                                    onCopied: { chatStore.showToast(L10n.t("copied", locale: settings.locale)) }
+                                )
+                            } label: {
+                                Image(systemName: "text.cursor")
+                                    .font(.system(size: 15))
+                                    .foregroundStyle(Color.nuwaLabelTertiary)
+                                    .frame(width: 30, height: 30)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(NuwaTactileButtonStyle())
+                            .accessibilityLabel(settings.locale == .enUS ? "Select Text" : "自由选择文本")
 
                             if !refused {
                                 MessageReadAloudButton(
@@ -1358,6 +1475,9 @@ struct ChatView: View {
         if isAttachmentPanelOpen {
             isAttachmentPanelOpen = false
         }
+        if isInlineCameraOpen {
+            isInlineCameraOpen = false
+        }
         dismissKeyboard()
     }
 
@@ -1439,6 +1559,7 @@ struct ChatView: View {
 
     private func sendMessage() {
         isAttachmentPanelOpen = false
+        isInlineCameraOpen = false
         guard settings.hasActiveCredential else {
             showSettings = true
             return
@@ -2025,13 +2146,35 @@ private struct ChatHeaderView: View {
     let onToast: (String) -> Void
 
     @Environment(\.nuwaFontScale) private var fontScale
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var dotPulsing = false
+
+    private var pillTitle: String {
+        if hasMessages {
+            return sessionTitle.isEmpty ? L10n.t("untitledChat", locale: settings.locale) : sessionTitle
+        }
+        return settings.locale == .enUS ? "Chat Settings" : "会话设置"
+    }
+
+    private var dotColor: Color {
+        let pressure = contextStats?.pressure ?? 0
+        if pressure >= 0.90 { return Color(red: 239 / 255, green: 68 / 255, blue: 68 / 255) }
+        if pressure >= 0.75 { return Color(red: 249 / 255, green: 115 / 255, blue: 22 / 255) }
+        if pressure >= 0.50 { return Color(red: 245 / 255, green: 158 / 255, blue: 11 / 255) }
+        if autoCompactEnabled { return Color.nuwaBrand }
+        return Color(red: 16 / 255, green: 185 / 255, blue: 129 / 255)
+    }
 
     var body: some View {
+        let isCompacting = compactProgress != nil
+        let showStatusDot = hasMessages || autoCompactEnabled || isCompacting
+
         HStack(spacing: 10) {
+            // Left: Symmetric 42pt Liquid Glass Circle Drawer Button
             Button(action: onOpenDrawer) {
                 VStack(alignment: .leading, spacing: 5.5) {
-                    Capsule().frame(width: 16, height: 1.7)
-                    Capsule().frame(width: 10, height: 1.7)
+                    Capsule().frame(width: 16, height: 1.8)
+                    Capsule().frame(width: 10, height: 1.8)
                 }
                 .foregroundStyle(Color.nuwaLabelPrimary)
                 .frame(width: 42, height: 42)
@@ -2043,65 +2186,85 @@ private struct ChatHeaderView: View {
                 ? (sidebarShown ? "Hide sidebar" : "Show sidebar")
                 : (sidebarShown ? "隐藏边栏" : "打开边栏"))
 
-            if hasMessages {
-                let displayTitle = sessionTitle.isEmpty ? L10n.t("untitledChat", locale: settings.locale) : sessionTitle
-                Text(displayTitle)
-                    .font(NuwaFont.navTitle(fontScale))
-                    .foregroundStyle(Color.nuwaLabelPrimary)
-                    .lineLimit(1)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .contentShape(Rectangle())
-                    .onTapGesture(count: 2, perform: onScrollToTop)
-                    .accessibilityAction(named: Text(settings.locale == .enUS ? "Scroll to top" : "回到顶部"), onScrollToTop)
-                    .allowsHitTesting(!drawerModal)
-                    .accessibilityHidden(drawerModal)
-            } else {
-                Spacer(minLength: 0)
-            }
+            // Center: Symmetric 42pt Floating Glass Capsule (0ms tap -> Session Settings; contextMenu -> Scroll to top)
+            Spacer(minLength: 0)
 
-            HStack(spacing: 2) {
-                if let stats = contextStats,
-                   stats.totalRounds >= 1 || !stats.activeCompactions.isEmpty || compactProgress != nil || autoCompactEnabled {
-                    ContextStatusTriggerButton(
-                        stats: stats,
-                        compactProgress: compactProgress,
-                        locale: settings.locale,
-                        onTap: onOpenContextMemory
-                    )
+            Button(action: onOpenContextMemory) {
+                HStack(spacing: 7) {
+                    if showStatusDot {
+                        Circle()
+                            .fill(dotColor)
+                            .frame(width: 6.5, height: 6.5)
+                            .scaleEffect(isCompacting && dotPulsing && !reduceMotion ? 1.15 : 1.0)
+                            .opacity(isCompacting && dotPulsing && !reduceMotion ? 0.45 : 1.0)
+                            .animation(
+                                isCompacting && !reduceMotion
+                                    ? .easeInOut(duration: 0.55).repeatForever(autoreverses: true)
+                                    : .default,
+                                value: dotPulsing
+                            )
+                    }
+
+                    if speech.isSpeaking {
+                        Image(systemName: "speaker.wave.2.fill")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(Color.nuwaBrandText)
+                    }
+
+                    Text(pillTitle)
+                        .font(NuwaFont.sized(14.5, weight: .semibold, scale: fontScale))
+                        .foregroundStyle(Color.nuwaLabelPrimary)
+                        .lineLimit(1)
                 }
-
+                .padding(.horizontal, 16)
+                .frame(minWidth: 112, minHeight: 42, maxHeight: 42)
+                .nuwaGlass(in: Capsule(), interactive: true)
+                .contentShape(Capsule())
+            }
+            .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.94))
+            .contextMenu {
+                if hasMessages {
+                    Button(action: onScrollToTop) {
+                        Label(settings.locale == .enUS ? "Scroll to Top" : "回到对话顶部", systemImage: "arrow.up.to.line")
+                    }
+                }
                 Button {
                     if speech.isSpeaking {
                         speech.stopSpeaking()
                         settings.ttsMuted = true
                     } else {
                         settings.ttsMuted.toggle()
-                        onToast(settings.ttsMuted ? "已静音朗读" : "已取消朗读静音")
+                        onToast(settings.ttsMuted ? "已静音朗读" : "已开启自动语音朗读")
                     }
                 } label: {
-                    Image(systemName: (speech.isSpeaking || !settings.ttsMuted) ? "speaker.wave.2" : "speaker.slash")
-                        .font(.system(size: 16, weight: .medium))
-                        .foregroundStyle(Color.nuwaLabelPrimary)
-                        .frame(width: 36, height: 36)
-                        .contentShape(Rectangle())
+                    Label(
+                        (speech.isSpeaking || !settings.ttsMuted)
+                            ? (settings.locale == .enUS ? "Mute Voice Readout" : "静音语音朗读")
+                            : (settings.locale == .enUS ? "Enable Auto Voice Readout" : "开启自动语音朗读"),
+                        systemImage: (speech.isSpeaking || !settings.ttsMuted) ? "speaker.slash" : "speaker.wave.2"
+                    )
                 }
-                .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.88))
-                .accessibilityLabel("朗读开关")
-
-                Button(action: onCreateNewSession) {
-                    Image(systemName: "plus.bubble")
-                        .font(.system(size: 16, weight: .medium))
-                        .foregroundStyle(Color.nuwaLabelPrimary)
-                        .frame(width: 36, height: 36)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.88))
-                .keyboardShortcut("n", modifiers: .command)
-                .accessibilityLabel("开启新对话")
             }
-            .padding(.horizontal, 4)
-            .frame(height: 42)
-            .nuwaGlass(in: Capsule(), interactive: true)
+            .accessibilityAction(named: Text(settings.locale == .enUS ? "Scroll to top" : "回到顶部"), onScrollToTop)
+            .allowsHitTesting(!drawerModal)
+            .accessibilityHidden(drawerModal)
+            .onAppear { dotPulsing = isCompacting }
+            .nuwaOnChange(of: isCompacting) { active in dotPulsing = active }
+
+            Spacer(minLength: 0)
+
+            // Right: Symmetric 42pt Liquid Glass Circle New Chat Button
+            Button(action: onCreateNewSession) {
+                Image(systemName: "plus.bubble")
+                    .font(.system(size: 17, weight: .medium))
+                    .foregroundStyle(Color.nuwaLabelPrimary)
+                    .frame(width: 42, height: 42)
+                    .nuwaGlass(in: Circle(), interactive: true)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.90))
+            .keyboardShortcut("n", modifiers: .command)
+            .accessibilityLabel(L10n.t("newChat", locale: settings.locale))
             .allowsHitTesting(!drawerModal)
             .accessibilityHidden(drawerModal)
         }
@@ -2119,6 +2282,7 @@ private struct ChatComposerContainer: View {
     @ObservedObject var speech: SpeechService
     let sessionId: UUID?
     @Binding var isAttachmentPanelOpen: Bool
+    @Binding var isInlineCameraOpen: Bool
     let isGenerating: Bool
     let isImporting: Bool
     let allowPressEffect: Bool
@@ -2145,12 +2309,14 @@ private struct ChatComposerContainer: View {
             thinkingEnabled: $settings.thinkingEnabled,
             searchEnabled: $settings.searchEnabled,
             isAttachmentPanelOpen: $isAttachmentPanelOpen,
+            isInlineCameraOpen: $isInlineCameraOpen,
             locale: settings.locale,
             hasActiveCredential: settings.hasActiveCredential,
             canSend: draftStore.canSend(for: sessionId, isBusy: isImporting || isGenerating),
             isGenerating: isGenerating,
             isRecording: speech.isRecording,
             isTranscribing: speech.isTranscribing,
+            isHoldToTalk: speech.isHoldToTalk,
             speechMeter: speech.meter,
             hapticFeedbackEnabled: UIDevice.current.userInterfaceIdiom == .phone && settings.hapticFeedbackEnabled,
             allowPressEffect: allowPressEffect,
@@ -2171,6 +2337,25 @@ private struct ChatComposerContainer: View {
                     }
                 }
             },
+            onStartHoldVoice: {
+                guard settings.hasActiveCredential else {
+                    onRequireCredential()
+                    return
+                }
+                let capturedPrefix = draftStore.draft(for: sessionId).text.trimmingCharacters(in: .whitespacesAndNewlines)
+                let targetSession = sessionId
+                speech.startHoldRecording(settings: settings) { transcript in
+                    let clean = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !clean.isEmpty else { return }
+                    let combined = capturedPrefix.isEmpty ? clean : "\(capturedPrefix) \(clean)"
+                    draftStore.setText(combined, for: targetSession)
+                    if draftStore.canSend(for: targetSession, isBusy: isImporting || isGenerating) {
+                        onSend()
+                    }
+                }
+            },
+            onHoldCancelChange: { speech.setHoldCanceling($0) },
+            onReleaseHoldVoice: { speech.releaseHoldRecording() },
             onCancelVoice: { speech.cancelRecording() },
             onPickPhotos: { items in handlePickedPhotos(items) },
             onPickRecentPhoto: { data, fileName, assetId in

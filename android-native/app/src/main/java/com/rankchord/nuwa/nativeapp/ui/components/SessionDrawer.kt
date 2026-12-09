@@ -54,6 +54,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.res.painterResource
@@ -209,11 +210,16 @@ fun SessionDrawer(
             }
         }
 
-        // Session List OR Empty States
+        // Session List OR Empty States + Overlaid Gradient-Transition Bottom User / Multi-Select Bar
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
             when {
                 isSearching && visibleSessions.isEmpty() -> {
-                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(bottom = 68.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
                         CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp, color = palette.brand)
                     }
                 }
@@ -221,7 +227,8 @@ fun SessionDrawer(
                     Column(
                         modifier = Modifier
                             .fillMaxSize()
-                            .padding(horizontal = 24.dp),
+                            .padding(horizontal = 24.dp)
+                            .padding(bottom = 68.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterVertically),
                     ) {
@@ -248,14 +255,19 @@ fun SessionDrawer(
                     }
                 }
                 visibleSessions.isEmpty() -> {
-                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(bottom = 68.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
                         Text(L10n.t("emptySearch", locale), fontSize = 14.sp, color = palette.labelTertiary)
                     }
                 }
                 else -> {
                     LazyColumn(
                         modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                        contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 82.dp),
                         verticalArrangement = Arrangement.spacedBy(2.dp),
                     ) {
                         groups.forEachIndexed { groupIdx, group ->
@@ -417,124 +429,151 @@ fun SessionDrawer(
                             }
                         }
                     }
+
+                    // Top soft fade under search header
+                    val topFadeBrush = remember(palette.sidebarFill) {
+                        Brush.verticalGradient(
+                            0.0f to palette.sidebarFill,
+                            0.55f to palette.sidebarFill.copy(alpha = 0.45f),
+                            1.0f to palette.sidebarFill.copy(alpha = 0f),
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .fillMaxWidth()
+                            .height(14.dp)
+                            .background(topFadeBrush),
+                    )
                 }
             }
-        }
 
-        // Bottom Multi-Select Bar OR User Account Row
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp)
-                .padding(top = 6.dp, bottom = 10.dp),
-        ) {
-            if (multiSelectMode) {
-                val allSelectedPinned = selectedIds.isNotEmpty() &&
-                    sessions.filter { it.id in selectedIds }.all { it.isPinned }
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 44.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Box(
+            // Bottom Multi-Select Bar OR User Account Row with smooth vertical gradient transition
+            val footerGradientBrush = remember(palette.sidebarFill) {
+                Brush.verticalGradient(
+                    0.0f to palette.sidebarFill.copy(alpha = 0f),
+                    0.22f to palette.sidebarFill.copy(alpha = 0.52f),
+                    0.44f to palette.sidebarFill.copy(alpha = 0.90f),
+                    0.64f to palette.sidebarFill,
+                    1.0f to palette.sidebarFill,
+                )
+            }
+            Column(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .background(footerGradientBrush)
+                    .padding(horizontal = 16.dp)
+                    .padding(top = 26.dp, bottom = 10.dp),
+            ) {
+                if (multiSelectMode) {
+                    val allSelectedPinned = selectedIds.isNotEmpty() &&
+                        sessions.filter { it.id in selectedIds }.all { it.isPinned }
+                    Row(
                         modifier = Modifier
-                            .weight(1f)
-                            .height(44.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .clickable(enabled = selectedIds.isNotEmpty()) {
-                                onBatchSetPinned(selectedIds, !allSelectedPinned)
-                                multiSelectMode = false
-                                selectedIds = emptySet()
-                            },
-                        contentAlignment = Alignment.Center,
+                            .fillMaxWidth()
+                            .heightIn(min = 44.dp),
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text(
-                            text = L10n.t(if (allSelectedPinned) "unpin" else "pin", locale),
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = if (selectedIds.isEmpty()) palette.labelTertiary else palette.labelPrimary,
-                        )
-                    }
-                    Box(modifier = Modifier.width(0.75.dp).height(18.dp).background(palette.controlBorder))
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(44.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .clickable(enabled = selectedIds.isNotEmpty()) {
-                                val ids = selectedIds
-                                multiSelectMode = false
-                                selectedIds = emptySet()
-                                onBatchExport(ids)
-                            },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = "导出",
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = if (selectedIds.isEmpty()) palette.labelTertiary else palette.labelPrimary,
-                        )
-                    }
-                    Box(modifier = Modifier.width(0.75.dp).height(18.dp).background(palette.controlBorder))
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(44.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .clickable(enabled = selectedIds.isNotEmpty()) { deleteConfirmBatch = true },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = L10n.t("delete", locale),
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = if (selectedIds.isEmpty()) palette.labelTertiary else palette.error,
-                        )
-                    }
-                }
-            } else {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 50.dp)
-                        .clip(RoundedCornerShape(14.dp))
-                        .clickable(onClick = onOpenSettings)
-                        .padding(horizontal = 4.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    RankChordAvatarImage(
-                        urlString = if (settings.isUsingRankAIFree) settings.rcUser?.avatarUrl else null,
-                        size = 34.dp,
-                    )
-                    Text(
-                        text = settings.profileDisplayName,
-                        fontSize = 15.5.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = palette.labelPrimary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
-                    val balText = settings.visibleBalanceText
-                    if (balText != null) {
-                        val isLow = settings.cachedBalance?.isLow == true
-                        Text(
-                            text = balText,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = if (isLow) palette.error else palette.brandText,
-                            style = TextStyle(fontFeatureSettings = "tnum"),
+                        Box(
                             modifier = Modifier
-                                .clip(CircleShape)
-                                .background((if (isLow) palette.error else palette.brand).copy(alpha = 0.14f))
-                                .clickable(onClick = onOpenBalance)
-                                .padding(horizontal = 8.dp, vertical = 3.dp),
-                        )
+                                .weight(1f)
+                                .height(44.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable(enabled = selectedIds.isNotEmpty()) {
+                                    onBatchSetPinned(selectedIds, !allSelectedPinned)
+                                    multiSelectMode = false
+                                    selectedIds = emptySet()
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = L10n.t(if (allSelectedPinned) "unpin" else "pin", locale),
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = if (selectedIds.isEmpty()) palette.labelTertiary else palette.labelPrimary,
+                            )
+                        }
+                        Box(modifier = Modifier.width(0.75.dp).height(18.dp).background(palette.controlBorder))
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(44.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable(enabled = selectedIds.isNotEmpty()) {
+                                    val ids = selectedIds
+                                    multiSelectMode = false
+                                    selectedIds = emptySet()
+                                    onBatchExport(ids)
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = "导出",
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = if (selectedIds.isEmpty()) palette.labelTertiary else palette.labelPrimary,
+                            )
+                        }
+                        Box(modifier = Modifier.width(0.75.dp).height(18.dp).background(palette.controlBorder))
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(44.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable(enabled = selectedIds.isNotEmpty()) { deleteConfirmBatch = true },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = L10n.t("delete", locale),
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = if (selectedIds.isEmpty()) palette.labelTertiary else palette.error,
+                            )
+                        }
                     }
-                    Icon(Icons.Rounded.MoreHoriz, contentDescription = "设置", tint = palette.labelTertiary, modifier = Modifier.size(18.dp))
+                } else {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 50.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .clickable(onClick = onOpenSettings)
+                            .padding(horizontal = 4.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        RankChordAvatarImage(
+                            urlString = if (settings.isUsingRankAIFree) settings.rcUser?.avatarUrl else null,
+                            size = 34.dp,
+                        )
+                        Text(
+                            text = settings.profileDisplayName,
+                            fontSize = 15.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = palette.labelPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        val balText = settings.visibleBalanceText
+                        if (balText != null) {
+                            val isLow = settings.cachedBalance?.isLow == true
+                            Text(
+                                text = balText,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = if (isLow) palette.error else palette.brandText,
+                                style = TextStyle(fontFeatureSettings = "tnum"),
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background((if (isLow) palette.error else palette.brand).copy(alpha = 0.14f))
+                                    .clickable(onClick = onOpenBalance)
+                                    .padding(horizontal = 8.dp, vertical = 3.dp),
+                            )
+                        }
+                        Icon(Icons.Rounded.MoreHoriz, contentDescription = "设置", tint = palette.labelTertiary, modifier = Modifier.size(18.dp))
+                    }
                 }
             }
         }

@@ -48,7 +48,7 @@ export struct NativeToolTimelinePanel {
   @Prop @Watch('updateTicker') streaming: boolean = false;
   @Prop thinking: boolean | undefined = undefined;
   @Prop stopped: boolean = false;
-  @Prop hasResponse: boolean | undefined = undefined;
+  @Prop @Watch('onResponseChanged') hasResponse: boolean | undefined = undefined;
   @Prop locale: NativeLocale = 'zh-CN';
   @Prop fontScale: number = 1;
   @Prop rtl: boolean = false;
@@ -62,9 +62,21 @@ export struct NativeToolTimelinePanel {
   @State private expanded: boolean = true;
   @State private tick: number = 0;
   private ticker: number = -1;
+  private autoCollapsedForResponse: boolean = false;
 
   aboutToAppear(): void {
+    if (!this.streaming && this.hasResponse === true) {
+      this.expanded = false;
+      this.autoCollapsedForResponse = true;
+    }
     this.updateTicker();
+  }
+
+  private onResponseChanged(): void {
+    if (this.hasResponse === true && !this.autoCollapsedForResponse) {
+      this.autoCollapsedForResponse = true;
+      this.expanded = false;
+    }
   }
 
   aboutToDisappear(): void {

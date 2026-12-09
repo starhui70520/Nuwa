@@ -2,6 +2,9 @@ import { AbilityConstant } from '@kit.AbilityKit';
 import { deviceInfo } from '@kit.BasicServicesKit';
 import { hidebug } from '@kit.PerformanceAnalysisKit';
 
+export type NativeVisualEffectMode = 'auto' | 'smooth' | 'visual';
+export type NativeVisualTier = 'smooth' | 'visual';
+
 // 6GB 及以下物理内存（内核保留后 MemTotal 约 5.5-6.2GB）纳入低内存优化档位。
 const LOW_TOTAL_MEM_KB: bigint = BigInt(6_500_000);
 // HarmonyOS 5.0 / 早期 5.x（API 12-17）多为老架构或早期 RenderService，纳入轻量化渲染与节流档位。
@@ -9,7 +12,32 @@ const LOW_PERF_MAX_API: number = 17;
 
 let cachedHardwareLowPerf: boolean | undefined = undefined;
 let lowMemoryPressure: boolean = false;
+let currentVisualEffectMode: NativeVisualEffectMode = 'auto';
 const lowMemoryListeners = new Set<() => void>();
+
+export function normalizeHarmonyVisualEffectMode(raw: string): NativeVisualEffectMode {
+  if (raw === 'smooth') return 'smooth';
+  if (raw === 'visual') return 'visual';
+  return 'auto';
+}
+
+export function setHarmonyVisualEffectMode(mode: NativeVisualEffectMode): void {
+  currentVisualEffectMode = mode;
+}
+
+export function getHarmonyVisualEffectMode(): NativeVisualEffectMode {
+  return currentVisualEffectMode;
+}
+
+export function resolveHarmonyVisualTier(mode: NativeVisualEffectMode = currentVisualEffectMode): NativeVisualTier {
+  if (mode === 'smooth') return 'smooth';
+  if (mode === 'visual') return 'visual';
+  return isHarmonyLowPerfDevice() ? 'smooth' : 'visual';
+}
+
+export function getEffectiveHarmonyVisualTier(): NativeVisualTier {
+  return resolveHarmonyVisualTier(currentVisualEffectMode);
+}
 
 function detectHardwareLowPerf(): boolean {
   if (cachedHardwareLowPerf !== undefined) {

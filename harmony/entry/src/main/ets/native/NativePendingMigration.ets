@@ -66,6 +66,21 @@ export async function completeNativeMigrationDownload(context: common.UIAbilityC
       new DataView(header).getUint32(0, true) !== 0x04034b50) {
       throw new Error('导出的文件不是有效的 ZIP 文件');
     }
+    const tailLen = Math.min(stat.size, 65558);
+    const tailBuf = new ArrayBuffer(tailLen);
+    const tailRead = await fileIo.read(file.fd, tailBuf, { offset: stat.size - tailLen });
+    const tailBytes = new Uint8Array(tailBuf, 0, Math.max(0, tailRead));
+    let hasEocd = false;
+    for (let i = tailBytes.length - 22; i >= 0; i--) {
+      if (tailBytes[i] === 0x50 && tailBytes[i + 1] === 0x4b &&
+        tailBytes[i + 2] === 0x05 && tailBytes[i + 3] === 0x06) {
+        hasEocd = true;
+        break;
+      }
+    }
+    if (!hasEocd) {
+      throw new Error('导出包下载不完整（缺少 ZIP 结尾索引），请重新下载');
+    }
     await fileIo.fsync(file.fd);
   } finally {
     await fileIo.close(file);

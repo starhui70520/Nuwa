@@ -10,7 +10,7 @@ import {
   resolveHarmonySpeechRoute, stripHarmonySpeechMarkdown,
 } from './HarmonySpeechOptions';
 
-const MAX_TEXT_LENGTH = 10000;
+const MAX_TEXT_LENGTH = 1800;
 const PLAYBACK_COMPLETE = 1;
 const CAPTION_INTERVAL_MS = 450;
 const DEFAULT_ENGLISH_PERSON = 8;

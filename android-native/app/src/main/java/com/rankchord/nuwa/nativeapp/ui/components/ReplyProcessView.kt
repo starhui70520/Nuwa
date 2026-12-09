@@ -1,6 +1,8 @@
 package com.rankchord.nuwa.nativeapp.ui.components
 
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.util.LruCache
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -331,6 +333,24 @@ private fun ActivityShimmerText(
         )
         return
     }
+    val visualTier = com.rankchord.nuwa.nativeapp.ui.theme.LocalNuwaVisualTier.current
+    if (visualTier == com.rankchord.nuwa.nativeapp.model.NuwaVisualTier.SMOOTH) {
+        val transition = rememberInfiniteTransition(label = "smoothPulse")
+        val alpha by transition.animateFloat(
+            initialValue = 0.55f,
+            targetValue = 1.0f,
+            animationSpec = infiniteRepeatable(tween(900, easing = LinearEasing), RepeatMode.Reverse),
+            label = "smoothPulseAlpha",
+        )
+        Text(
+            text = text,
+            fontSize = fontSizeSp.sp,
+            fontWeight = fontWeight,
+            color = palette.labelSecondary,
+            modifier = Modifier.graphicsLayer { this.alpha = alpha },
+        )
+        return
+    }
     val transition = rememberInfiniteTransition(label = "shimmer")
     val shift by transition.animateFloat(
         initialValue = -120f,
@@ -549,33 +569,85 @@ private fun PageStepRow(
     }
 }
 
+private val faviconBitmapCache = object : LruCache<String, Bitmap>(64) {}
+
+@Composable
+private fun SourceFaviconBadge(
+    item: WebSearchResultItem,
+    sizeDp: Int = 17,
+    modifier: Modifier = Modifier,
+) {
+    val palette = LocalNuwaPalette.current
+    val iconUrl = item.siteIcon?.trim()?.takeIf { it.startsWith("http://") || it.startsWith("https://") }
+    var bitmap by remember(iconUrl) { mutableStateOf(iconUrl?.let { faviconBitmapCache.get(it) }) }
+
+    LaunchedEffect(iconUrl) {
+        if (iconUrl != null && bitmap == null) {
+            val loaded = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                runCatching {
+                    val conn = (java.net.URL(iconUrl).openConnection() as java.net.HttpURLConnection).apply {
+                        connectTimeout = 3500
+                        readTimeout = 3500
+                        instanceFollowRedirects = true
+                    }
+                    conn.inputStream.use { stream ->
+                        val bytes = stream.readBytes()
+                        if (bytes.size <= 512 * 1024) {
+                            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                        } else null
+                    }
+                }.getOrNull()
+            }
+            if (loaded != null) {
+                faviconBitmapCache.put(iconUrl, loaded)
+                bitmap = loaded
+            }
+        }
+    }
+
+    val hostInitial = remember(item.url, item.siteName) {
+        val base = item.siteName?.takeIf { it.isNotBlank() }
+            ?: runCatching { URI(item.url).host?.removePrefix("www.") }.getOrNull()
+            ?: "W"
+        base.trim().firstOrNull()?.uppercase() ?: "W"
+    }
+
+    Box(
+        modifier = modifier
+            .size(sizeDp.dp)
+            .clip(CircleShape)
+            .background(palette.toggleActiveFill)
+            .border(1.dp, palette.chatBackground, CircleShape),
+        contentAlignment = Alignment.Center,
+    ) {
+        val bmp = bitmap
+        if (bmp != null) {
+            Image(
+                bitmap = bmp.asImageBitmap(),
+                contentDescription = item.siteName,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
+            )
+        } else {
+            Text(
+                text = hostInitial,
+                fontSize = 9.sp,
+                fontWeight = FontWeight.Bold,
+                color = palette.brandText,
+            )
+        }
+    }
+}
+
 @Composable
 fun SourceBadgesOverlap(items: List<WebSearchResultItem>) {
-    val palette = LocalNuwaPalette.current
     Row(verticalAlignment = Alignment.CenterVertically) {
         items.forEachIndexed { idx, item ->
-            val hostInitial = remember(item.url, item.siteName) {
-                val base = item.siteName?.takeIf { it.isNotBlank() }
-                    ?: runCatching { URI(item.url).host?.removePrefix("www.") }.getOrNull()
-                    ?: "W"
-                base.trim().firstOrNull()?.uppercase() ?: "W"
-            }
-            Box(
-                modifier = Modifier
-                    .offset(x = (-4 * idx).dp)
-                    .size(17.dp)
-                    .clip(CircleShape)
-                    .background(palette.toggleActiveFill)
-                    .border(1.dp, palette.chatBackground, CircleShape),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    text = hostInitial,
-                    fontSize = 9.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = palette.brandText,
-                )
-            }
+            SourceFaviconBadge(
+                item = item,
+                sizeDp = 17,
+                modifier = Modifier.offset(x = (-4 * idx).dp),
+            )
         }
     }
 }

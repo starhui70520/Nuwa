@@ -187,8 +187,16 @@ object ContextCompaction {
         return accepted
     }
 
-    fun disabledCompactions(compactions: List<CompactionSpan>?): List<CompactionSpan> =
-        compactions.orEmpty().filter { it.disabled == true }
+    fun disabledCompactions(
+        compactions: List<CompactionSpan>?,
+        rounds: List<ContextRound>? = null,
+    ): List<CompactionSpan> {
+        val raw = compactions.orEmpty().filter { it.disabled == true }
+        if (rounds == null || raw.isEmpty()) return raw
+        val startIds = rounds.map { it.question.id }.toHashSet()
+        val endIds = rounds.map { it.reply.id }.toHashSet()
+        return raw.filter { it.startMessageId in startIds && it.endMessageId in endIds }
+    }
 
     fun inspectContextStats(
         visibleMessages: List<ChatMessage>,
@@ -197,7 +205,7 @@ object ContextCompaction {
     ): ContextStats {
         val rounds = contextRounds(visibleMessages)
         val active = resolveActiveCompactions(rounds, compactions)
-        val disabled = disabledCompactions(compactions)
+        val disabled = disabledCompactions(compactions, rounds)
 
         val coveredFlags = BooleanArray(rounds.size)
         var compactedCount = 0
@@ -530,29 +538,57 @@ object ContextCompaction {
     ): String {
         val rounds = contextRounds(visibleMessages)
         val active = resolveActiveCompactions(rounds, compactions)
-        val sb = StringBuilder()
-        sb.append("以下是来自前序对话")
-        if (title.isNotBlank()) sb.append("「$title」")
-        sb.append("的承接记忆，请在此基础上继续与我对话：\n\n")
-
-        if (active.isNotEmpty()) {
-            for (a in active) {
-                sb.append("【${a.span.title}】\n${a.span.summary}\n\n")
-            }
+        val header = buildString {
+            append("以下是来自前序对话")
+            if (title.isNotBlank()) append("「$title」")
+            append("的承接记忆，请在此基础上继续与我对话：\n\n")
         }
+        val footer = "请确认已承接上述记忆，并等待我的下一步指示。"
+
+        // Reserve budget for recent verbatim turns FIRST so the latest conversation context is never cut off
         val tailCount = if (active.isNotEmpty()) HANDOFF_TAIL_ROUNDS_WITH_MEMORY else HANDOFF_TAIL_ROUNDS_NO_MEMORY
         val lastCompactedEnd = active.maxOfOrNull { it.endRoundIndex } ?: -1
-        val tailStart = max(lastCompactedEnd + 1, rounds.size - tailCount)
-        if (tailStart < rounds.size) {
-            sb.append("【近期对话衔接】\n")
-            for (i in tailStart until rounds.size) {
-                val r = rounds[i]
-                sb.append("用户：${r.question.content.trim().take(1200)}\n")
-                sb.append("助手：${r.reply.fullTextContent.trim().take(1600)}\n\n")
+        val tailStart = max(lastCompactedEnd + 1, rounds.size - tailCount).coerceAtLeast(0)
+        val tailSection = if (tailStart < rounds.size) {
+            buildString {
+                append("【近期对话衔接】\n")
+                for (i in tailStart until rounds.size) {
+                    val r = rounds[i]
+                    append("用户：${r.question.content.trim().take(1200)}\n")
+                    append("助手：${r.reply.fullTextContent.trim().take(1600)}\n\n")
+                }
+            }.let { if (it.length > 14_000) "【近期对话衔接】\n…" + it.takeLast(13_980) else it }
+        } else ""
+
+        val summaryBudget = (MAX_HANDOFF_CHARS - header.length - tailSection.length - footer.length - 32).coerceAtLeast(1200)
+        val summarySection = if (active.isNotEmpty()) {
+            val formatted = active.map { "【${it.span.title}】\n${it.span.summary}\n\n" }
+            val totalLen = formatted.sumOf { it.length }
+            if (totalLen <= summaryBudget) {
+                formatted.joinToString("")
+            } else {
+                // Keep earliest anchor + most recent summaries within budget (1:1 iOS ContextCompaction.swift)
+                val headBlock = formatted.first().take(summaryBudget / 3)
+                val tailBlocks = ArrayList<String>()
+                var used = headBlock.length + 32
+                for (i in formatted.lastIndex downTo 1) {
+                    val b = formatted[i]
+                    if (used + b.length > summaryBudget) break
+                    tailBlocks.add(0, b)
+                    used += b.length
+                }
+                buildString {
+                    append(headBlock)
+                    if (!headBlock.endsWith("\n\n")) append("\n\n")
+                    if (tailBlocks.size < formatted.size - 1) {
+                        append("（…中间早期摘要已折叠…）\n\n")
+                    }
+                    tailBlocks.forEach { append(it) }
+                }
             }
-        }
-        sb.append("请确认已承接上述记忆，并等待我的下一步指示。")
-        val full = sb.toString()
+        } else ""
+
+        val full = header + summarySection + tailSection + footer
         return if (full.length > MAX_HANDOFF_CHARS) full.take(MAX_HANDOFF_CHARS) else full
     }
 
@@ -657,20 +693,35 @@ object ContextCompaction {
         return RecallResult(roundNumbers = roundNums, spanTitles = spanTitles, blockText = blockText)
     }
 
-    private fun extractRecallTerms(query: String): List<String> {
+    private const val MAX_RECALL_QUERY_SAMPLE_CHARS = 800
+    private const val MAX_RECALL_TERMS = 96
+
+    private fun sampleQueryForRecall(raw: String): String {
+        if (raw.length <= MAX_RECALL_QUERY_SAMPLE_CHARS) return raw
+        val head = raw.take(500)
+        val tail = raw.takeLast(MAX_RECALL_QUERY_SAMPLE_CHARS - 500)
+        return "$head\n$tail"
+    }
+
+    private fun extractRecallTerms(rawQuery: String): List<String> {
+        val query = sampleQueryForRecall(rawQuery)
         val out = LinkedHashSet<String>()
-        for (m in ASCII_TERM_REGEX.findAll(query)) {
-            out.add(m.value.lowercase())
-        }
         for (m in QUOTED_TERM_REGEX.findAll(query)) {
+            if (out.size >= MAX_RECALL_TERMS) break
             val inner = m.groupValues[1].trim().lowercase()
             if (inner.length >= 2 && inner !in RECALL_STOP_WORDS) out.add(inner)
         }
+        for (m in ASCII_TERM_REGEX.findAll(query)) {
+            if (out.size >= MAX_RECALL_TERMS) break
+            out.add(m.value.lowercase())
+        }
         for (m in CJK_RUN_REGEX.findAll(query)) {
+            if (out.size >= MAX_RECALL_TERMS) break
             val run = m.value
             for (len in 2..3) {
-                if (run.length < len) continue
+                if (run.length < len || out.size >= MAX_RECALL_TERMS) continue
                 for (i in 0..(run.length - len)) {
+                    if (out.size >= MAX_RECALL_TERMS) break
                     val sub = run.substring(i, i + len)
                     if (sub !in RECALL_STOP_WORDS) out.add(sub)
                 }

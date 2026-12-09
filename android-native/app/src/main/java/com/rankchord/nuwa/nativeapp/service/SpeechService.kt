@@ -47,6 +47,8 @@ import kotlin.math.sqrt
 data class SpeechUiState(
     val isRecording: Boolean = false,
     val isTranscribing: Boolean = false,
+    val isHoldToTalk: Boolean = false,
+    val isHoldCanceling: Boolean = false,
     val recordingSeconds: Int = 0,
     val audioLevel: Float = 0f,
     val speakingMessageId: String? = null,
@@ -77,6 +79,8 @@ class SpeechService(private val appContext: Context) {
     private var timerJob: Job? = null
     private var recordingCloudMode = false
     private var latestPartialText = ""
+    private var accumulatedHoldText = ""
+    private var holdFingerDown = false
     private var activeOnTranscript: ((String) -> Unit)? = null
     private var activeOnError: ((String) -> Unit)? = null
     private var activeSettings: AppSettings? = null
@@ -276,6 +280,7 @@ class SpeechService(private val appContext: Context) {
         settings: AppSettings,
         onTranscript: (String) -> Unit,
         onError: (String) -> Unit,
+        holdToTalk: Boolean = false,
     ) {
         if (_state.value.isRecording || _state.value.isTranscribing) return
         stopSpeaking()
@@ -283,9 +288,18 @@ class SpeechService(private val appContext: Context) {
         activeOnTranscript = onTranscript
         activeOnError = onError
         latestPartialText = ""
+        accumulatedHoldText = ""
+        holdFingerDown = holdToTalk
         recordingCloudMode = preferCloud(settings)
 
-        _state.value = _state.value.copy(isRecording = true, isTranscribing = false, recordingSeconds = 0, audioLevel = 0.1f)
+        _state.value = _state.value.copy(
+            isRecording = true,
+            isTranscribing = false,
+            isHoldToTalk = holdToTalk,
+            isHoldCanceling = false,
+            recordingSeconds = 0,
+            audioLevel = 0.12f,
+        )
         startTimer()
 
         if (recordingCloudMode) {
@@ -295,28 +309,60 @@ class SpeechService(private val appContext: Context) {
         }
     }
 
+    fun setHoldCanceling(canceling: Boolean) {
+        if (!_state.value.isHoldToTalk || !_state.value.isRecording) return
+        if (_state.value.isHoldCanceling != canceling) {
+            _state.value = _state.value.copy(isHoldCanceling = canceling)
+        }
+    }
+
+    fun releaseHoldRecording() {
+        if (!_state.value.isHoldToTalk) return
+        val shouldCancel = _state.value.isHoldCanceling
+        holdFingerDown = false
+        if (shouldCancel) {
+            cancelRecording()
+            return
+        }
+        if (_state.value.isRecording) {
+            finishRecording()
+        }
+    }
+
     fun finishRecording() {
+        holdFingerDown = false
         if (!_state.value.isRecording) return
         timerJob?.cancel()
         if (recordingCloudMode) {
             stopCloudRecordAndTranscribe()
         } else {
             _state.value = _state.value.copy(isRecording = false, isTranscribing = true, audioLevel = 0f)
+            if (speechRecognizer == null) {
+                val combined = combineHoldTranscript(latestPartialText)
+                _state.value = _state.value.copy(isTranscribing = false, isHoldToTalk = false, isHoldCanceling = false)
+                if (combined.isNotEmpty()) activeOnTranscript?.invoke(combined)
+                else activeOnError?.invoke("未检测到清晰语音")
+                return
+            }
             runCatching { speechRecognizer?.stopListening() }
             // Safety timeout in case recognizer never fires onResults
             scope.launch {
-                delay(2500)
+                delay(2200)
                 if (_state.value.isTranscribing) {
-                    val partial = latestPartialText.trim()
+                    val combined = combineHoldTranscript(latestPartialText)
                     cleanupRecognizer()
-                    _state.value = _state.value.copy(isTranscribing = false)
-                    if (partial.isNotEmpty()) activeOnTranscript?.invoke(partial)
+                    _state.value = _state.value.copy(isTranscribing = false, isHoldToTalk = false, isHoldCanceling = false)
+                    if (combined.isNotEmpty()) activeOnTranscript?.invoke(combined)
+                    else activeOnError?.invoke("未检测到清晰语音")
                 }
             }
         }
     }
 
     fun cancelRecording() {
+        holdFingerDown = false
+        accumulatedHoldText = ""
+        latestPartialText = ""
         timerJob?.cancel()
         recordJob?.cancel()
         runCatching {
@@ -326,7 +372,24 @@ class SpeechService(private val appContext: Context) {
         audioRecord = null
         pcmBuffer.reset()
         cleanupRecognizer()
-        _state.value = _state.value.copy(isRecording = false, isTranscribing = false, recordingSeconds = 0, audioLevel = 0f)
+        _state.value = _state.value.copy(
+            isRecording = false,
+            isTranscribing = false,
+            isHoldToTalk = false,
+            isHoldCanceling = false,
+            recordingSeconds = 0,
+            audioLevel = 0f,
+        )
+    }
+
+    private fun combineHoldTranscript(tail: String): String {
+        val a = accumulatedHoldText.trim()
+        val b = tail.trim()
+        return when {
+            a.isEmpty() -> b
+            b.isEmpty() -> a
+            else -> "$a$b"
+        }
     }
 
     private fun startTimer() {
@@ -400,7 +463,7 @@ class SpeechService(private val appContext: Context) {
         val pcm = pcmBuffer.toByteArray()
         pcmBuffer.reset()
         if (pcm.size < 1600) {
-            _state.value = _state.value.copy(isRecording = false, isTranscribing = false, audioLevel = 0f)
+            _state.value = _state.value.copy(isRecording = false, isTranscribing = false, isHoldToTalk = false, isHoldCanceling = false, audioLevel = 0f)
             return
         }
         val settings = activeSettings ?: return
@@ -410,12 +473,12 @@ class SpeechService(private val appContext: Context) {
                 val wav = buildWav(pcm, 16_000)
                 val text = uploadAsrWav(wav, settings)
                 withContext(Dispatchers.Main) {
-                    _state.value = _state.value.copy(isTranscribing = false)
+                    _state.value = _state.value.copy(isTranscribing = false, isHoldToTalk = false, isHoldCanceling = false)
                     if (text.isNotBlank()) activeOnTranscript?.invoke(text) else activeOnError?.invoke("未识别到语音内容")
                 }
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
-                    _state.value = _state.value.copy(isTranscribing = false)
+                    _state.value = _state.value.copy(isTranscribing = false, isHoldToTalk = false, isHoldCanceling = false)
                     activeOnError?.invoke(e.message ?: "云端语音识别失败")
                 }
             }
@@ -484,11 +547,29 @@ class SpeechService(private val appContext: Context) {
             override fun onEndOfSpeech() = Unit
             override fun onError(error: Int) {
                 val partial = latestPartialText.trim()
+                latestPartialText = ""
+                if (holdFingerDown && _state.value.isHoldToTalk &&
+                    (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT)
+                ) {
+                    if (partial.isNotEmpty()) {
+                        accumulatedHoldText = combineHoldTranscript(partial)
+                    }
+                    val restartIntent = OemSpeechHelper.buildRecognizerIntent(appContext, settings.locale.key, OemSpeechHelper.detectBrand())
+                    runCatching { speechRecognizer?.startListening(restartIntent) }
+                    return
+                }
+                val combined = combineHoldTranscript(partial)
                 timerJob?.cancel()
                 cleanupRecognizer()
-                _state.value = _state.value.copy(isRecording = false, isTranscribing = false, audioLevel = 0f)
-                if (partial.isNotEmpty()) {
-                    onTranscript(partial)
+                _state.value = _state.value.copy(
+                    isRecording = false,
+                    isTranscribing = false,
+                    isHoldToTalk = false,
+                    isHoldCanceling = false,
+                    audioLevel = 0f,
+                )
+                if (combined.isNotEmpty()) {
+                    onTranscript(combined)
                 } else if (error != SpeechRecognizer.ERROR_CLIENT) {
                     val hint = when (error) {
                         SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "缺少麦克风录音权限"
@@ -502,10 +583,29 @@ class SpeechService(private val appContext: Context) {
             override fun onResults(results: Bundle?) {
                 val best = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim()
                     ?: latestPartialText.trim()
+                latestPartialText = ""
+                if (holdFingerDown && _state.value.isHoldToTalk) {
+                    if (best.isNotEmpty()) {
+                        accumulatedHoldText = combineHoldTranscript(best)
+                    }
+                    val restartIntent = OemSpeechHelper.buildRecognizerIntent(appContext, settings.locale.key, OemSpeechHelper.detectBrand())
+                    runCatching { speechRecognizer?.startListening(restartIntent) }.onFailure {
+                        cleanupRecognizer()
+                    }
+                    return
+                }
+                val combined = combineHoldTranscript(best)
                 timerJob?.cancel()
                 cleanupRecognizer()
-                _state.value = _state.value.copy(isRecording = false, isTranscribing = false, audioLevel = 0f)
-                if (best.isNotEmpty()) onTranscript(best)
+                _state.value = _state.value.copy(
+                    isRecording = false,
+                    isTranscribing = false,
+                    isHoldToTalk = false,
+                    isHoldCanceling = false,
+                    audioLevel = 0f,
+                )
+                if (combined.isNotEmpty()) onTranscript(combined)
+                else onError("未检测到清晰语音")
             }
             override fun onPartialResults(partialResults: Bundle?) {
                 val p = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim()

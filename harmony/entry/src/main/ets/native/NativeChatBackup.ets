@@ -9,7 +9,14 @@ import {
   isArchiveRasterPreviewMime, NativeAttachment, NativeChatAttachments,
 } from './NativeChatAttachments';
 import { NativeChatCitation, NativeChatSource, nativeSearchResults, safeNativeSourceUrl } from './NativeChatSources';
-import { NativeConversation, NativeConversationMessage, NativeConversationState, visibleMessages } from './NativeConversation';
+import {
+  copyCompactionSpans,
+  NativeCompactionSpan,
+  NativeConversation,
+  NativeConversationMessage,
+  NativeConversationState,
+  visibleMessages,
+} from './NativeConversation';
 import { NativeLocale } from './NativeLocation';
 import { describeNativeReplyFailure, nativeRefusalText } from './NativeReplyNotice';
 import {
@@ -121,6 +128,9 @@ interface ArchiveSummary {
 interface ArchiveSession extends ArchiveSummary {
   current_message_id: number;
   messages: ArchiveMessage[];
+  nuwa_compactions?: NativeCompactionSpan[];
+  nuwa_compactions_updated_at?: number;
+  nuwa_auto_compact?: boolean;
 }
 
 interface ArchiveIndexEntry extends ArchiveSummary {
@@ -1002,6 +1012,39 @@ function nativeSession(source: ArchiveSession, archiveSize: number): PreparedSes
     }
     root = current.id;
   }
+  let importedCompactions: NativeCompactionSpan[] | undefined = undefined;
+  if (Array.isArray(source.nuwa_compactions)) {
+    const validSpans: NativeCompactionSpan[] = [];
+    for (const rawSpan of source.nuwa_compactions) {
+      if (rawSpan && typeof rawSpan.id === 'string' && rawSpan.id &&
+        typeof rawSpan.startMessageId === 'string' && byId.has(rawSpan.startMessageId) &&
+        typeof rawSpan.endMessageId === 'string' && byId.has(rawSpan.endMessageId) &&
+        typeof rawSpan.title === 'string' && typeof rawSpan.summary === 'string' &&
+        Number.isSafeInteger(rawSpan.coveredRounds) && rawSpan.coveredRounds > 0) {
+        validSpans.push({
+          id: rawSpan.id,
+          startMessageId: rawSpan.startMessageId,
+          endMessageId: rawSpan.endMessageId,
+          coveredRounds: rawSpan.coveredRounds,
+          originalTokensEstimate: Number.isSafeInteger(rawSpan.originalTokensEstimate) && rawSpan.originalTokensEstimate >= 0
+            ? rawSpan.originalTokensEstimate : 0,
+          summaryTokensEstimate: Number.isSafeInteger(rawSpan.summaryTokensEstimate) && rawSpan.summaryTokensEstimate >= 0
+            ? rawSpan.summaryTokensEstimate : 0,
+          title: rawSpan.title,
+          summary: rawSpan.summary,
+          keywords: Array.isArray(rawSpan.keywords)
+            ? rawSpan.keywords.filter((kw: string): boolean => typeof kw === 'string') : undefined,
+          createdAt: Number.isFinite(rawSpan.createdAt) ? rawSpan.createdAt : Date.now(),
+          updatedAt: Number.isFinite(rawSpan.updatedAt) ? rawSpan.updatedAt : Date.now(),
+          source: rawSpan.source === 'auto' ? 'auto' : 'manual',
+          disabled: rawSpan.disabled === true ? true : undefined,
+        });
+      }
+    }
+    if (validSpans.length > 0) {
+      importedCompactions = validSpans;
+    }
+  }
   const session: NativeConversation = {
     id: source.id,
     title: source.title ?? '',
@@ -1009,6 +1052,10 @@ function nativeSession(source: ArchiveSession, archiveSize: number): PreparedSes
     updatedAt: timestamp(source.updated_at),
     rootMessageId: root,
     messages: messages,
+    compactions: importedCompactions,
+    compactionsUpdatedAt: typeof source.nuwa_compactions_updated_at === 'number' &&
+      Number.isFinite(source.nuwa_compactions_updated_at) ? source.nuwa_compactions_updated_at : undefined,
+    autoCompact: source.nuwa_auto_compact === true ? true : undefined,
   };
   return {
     session: session, origin: { session: source, images: [] }, imagePaths: imagePaths,
@@ -1393,6 +1440,36 @@ function archiveSession(session: NativeConversation, images: Map<string, BackupI
   backup.inserted_at = archiveDate(session.createdAt, backup.inserted_at);
   backup.updated_at = archiveDate(session.updatedAt, backup.updated_at);
   backup.messages = messages;
+  if (session.compactions && session.compactions.length > 0) {
+    const exportedSpans: NativeCompactionSpan[] = [];
+    for (const span of session.compactions) {
+      const startNum = ids.get(span.startMessageId);
+      const endNum = ids.get(span.endMessageId);
+      if (startNum !== undefined && endNum !== undefined) {
+        exportedSpans.push({
+          id: span.id,
+          startMessageId: startNum.toString(),
+          endMessageId: endNum.toString(),
+          coveredRounds: span.coveredRounds,
+          originalTokensEstimate: span.originalTokensEstimate,
+          summaryTokensEstimate: span.summaryTokensEstimate,
+          title: span.title,
+          summary: span.summary,
+          keywords: span.keywords ? span.keywords.slice() : undefined,
+          createdAt: span.createdAt,
+          updatedAt: span.updatedAt,
+          source: span.source,
+          disabled: span.disabled,
+        });
+      }
+    }
+    backup.nuwa_compactions = exportedSpans.length > 0 ? exportedSpans : undefined;
+    backup.nuwa_compactions_updated_at = exportedSpans.length > 0 ? session.compactionsUpdatedAt : undefined;
+  } else {
+    backup.nuwa_compactions = undefined;
+    backup.nuwa_compactions_updated_at = undefined;
+  }
+  backup.nuwa_auto_compact = session.autoCompact === true ? true : undefined;
   return backup;
 }
 
@@ -1550,6 +1627,9 @@ function copyMerged(session: NativeConversation, id: string, title: string, pinn
     pinnedAt: pinnedAt,
     rootMessageId: session.rootMessageId,
     messages: session.messages,
+    compactions: copyCompactionSpans(session.compactions),
+    compactionsUpdatedAt: session.compactionsUpdatedAt,
+    autoCompact: session.autoCompact,
     archiveJson: session.archiveJson,
     unreadable: session.unreadable,
   };
@@ -1873,6 +1953,11 @@ export class NativeChatBackup {
   async exportSessionToPath(context: common.UIAbilityContext, session: NativeConversation,
     path: string, locale: NativeLocale = 'zh-CN'): Promise<void> {
     await this.writeArchive(context, path, [session], locale);
+  }
+
+  async exportSessionsToPath(context: common.UIAbilityContext, sessions: NativeConversation[],
+    path: string, locale: NativeLocale = 'zh-CN'): Promise<void> {
+    await this.writeArchive(context, path, sessions, locale);
   }
 
   async exportToPicker(context: common.UIAbilityContext, sessions: NativeConversation[],
