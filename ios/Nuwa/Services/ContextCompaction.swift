@@ -231,6 +231,10 @@ enum ContextCompaction {
 
     // MARK: - Branch-Aware Compaction Resolution & Projection
 
+    static func contextRounds(in messages: [ChatMessage]) -> [(question: ChatMessage, reply: ChatMessage)] {
+        AIClient.contextRounds(messages)
+    }
+
     static func resolveActiveCompactions(
         rounds: [(question: ChatMessage, reply: ChatMessage)],
         compactions: [CompactionSpan]?

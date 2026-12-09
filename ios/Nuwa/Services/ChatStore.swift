@@ -2309,8 +2309,7 @@ final class ChatStore: ObservableObject {
             messages: [],
             createdAt: Date(),
             updatedAt: Date(),
-            isPinned: false,
-            hasLoadedMessages: true
+            isPinned: false
         )
         sessions.insert(created, at: 0)
         bumpSessionRevision(created.id)
