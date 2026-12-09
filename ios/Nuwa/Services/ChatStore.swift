@@ -482,6 +482,7 @@ final class ChatStore: ObservableObject {
     }
 
     private func evictCleanNonActiveSessions() {
+        guard !NuwaUITestMode.isStressTestEnabled else { return }
         var next = sessions
         var evicted = false
         for index in next.indices where next[index].hasLoadedMessages && next[index].id != activeSessionId {
@@ -1158,6 +1159,16 @@ final class ChatStore: ObservableObject {
         let searchEnabled = prefixReply?.searchEnabled ?? settings.searchEnabled
         let initialWantsTitle = sessions.first(where: { $0.id == sessionId })?.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true
 
+        if NuwaUITestMode.isStressTestEnabled {
+            runSimulatedStressStream(
+                sessionId: sessionId,
+                assistantId: assistantId,
+                question: question,
+                thinkingEnabled: thinkingEnabled
+            )
+            return
+        }
+
         activeTask = Task {
             beginNetworkKeepAlive()
             defer { endNetworkKeepAlive() }
@@ -1336,6 +1347,13 @@ final class ChatStore: ObservableObject {
                     var liveBlockTexts: [Int: String] = [:]
                     var liveContentBuffer = draft.content
                     var liveReasoningBuffer = draft.reasoning
+                    // Adaptive smooth display buffers: prevent bursty SSE jumps while keeping O(1) append cost.
+                    var displayedContentBuffer = draft.content
+                    var displayedReasoningBuffer = draft.reasoning
+                    var displayedBlockTexts: [Int: String] = [:]
+                    var pendingContentQueue = ""
+                    var pendingReasoningQueue = ""
+                    var pendingBlockQueues: [Int: String] = [:]
                     var lastThinkingElapsedUptime: TimeInterval = 0
                     var pendingFlush: Task<Void, Never>?
                     defer { pendingFlush?.cancel() }
@@ -1365,17 +1383,117 @@ final class ChatStore: ObservableObject {
                     }
 
                     @MainActor
-                    func publishDraft() {
+                    func drainQueue(_ queue: inout String, into target: inout String, minChars: Int) {
+                        guard !queue.isEmpty else { return }
+                        let queuedCount = queue.count
+                        let step: Int
+                        if queuedCount <= minChars {
+                            step = queuedCount
+                        } else if queuedCount > 240 {
+                            step = max(minChars, queuedCount / 2)
+                        } else {
+                            step = max(minChars, Int(ceil(Double(queuedCount) / 3.2)))
+                        }
+                        let endIdx = queue.index(queue.startIndex, offsetBy: min(step, queuedCount))
+                        target += queue[..<endIdx]
+                        queue.removeSubrange(queue.startIndex..<endIdx)
+                    }
+
+                    @MainActor
+                    func hasQueuedDisplayText() -> Bool {
+                        if !pendingContentQueue.isEmpty || !pendingReasoningQueue.isEmpty { return true }
+                        return pendingBlockQueues.values.contains { !$0.isEmpty }
+                    }
+
+                    @MainActor
+                    func publishDisplayStep(flushAll: Bool = false) {
                         guard generationID == generation else { return }
-                        let snapshot = materializeDraft()
+                        if flushAll {
+                            displayedContentBuffer = liveContentBuffer
+                            displayedReasoningBuffer = liveReasoningBuffer
+                            displayedBlockTexts = liveBlockTexts
+                            pendingContentQueue.removeAll(keepingCapacity: false)
+                            pendingReasoningQueue.removeAll(keepingCapacity: false)
+                            pendingBlockQueues.removeAll(keepingCapacity: false)
+                        } else {
+                            let minStep = ChatMemoryBudget.isConstrainedDevice ? 6 : 3
+                            drainQueue(&pendingContentQueue, into: &displayedContentBuffer, minChars: minStep)
+                            drainQueue(&pendingReasoningQueue, into: &displayedReasoningBuffer, minChars: minStep * 2)
+                            for localIdx in Array(pendingBlockQueues.keys) {
+                                var q = pendingBlockQueues[localIdx] ?? ""
+                                guard !q.isEmpty else {
+                                    pendingBlockQueues.removeValue(forKey: localIdx)
+                                    continue
+                                }
+                                var dst = displayedBlockTexts[localIdx] ?? ""
+                                let isThinkingBlock: Bool
+                                if localIdx < draft.blocks.count, case .thinking = draft.blocks[localIdx] {
+                                    isThinkingBlock = true
+                                } else {
+                                    isThinkingBlock = false
+                                }
+                                drainQueue(&q, into: &dst, minChars: isThinkingBlock ? minStep * 2 : minStep)
+                                displayedBlockTexts[localIdx] = dst
+                                if q.isEmpty {
+                                    pendingBlockQueues.removeValue(forKey: localIdx)
+                                } else {
+                                    pendingBlockQueues[localIdx] = q
+                                }
+                            }
+                        }
+
+                        var snapshot = draft
+                        snapshot.content = displayedContentBuffer
+                        snapshot.reasoning = displayedReasoningBuffer
+                        for (localIdx, shownText) in displayedBlockTexts where localIdx < snapshot.blocks.count {
+                            switch snapshot.blocks[localIdx] {
+                            case .text(let id, _, let cites, let isTemplate):
+                                snapshot.blocks[localIdx] = .text(id: id, text: shownText, citations: cites, isTemplate: isTemplate)
+                            case .thinking(let id, _, let sig, let start, let end, let elapsed):
+                                snapshot.blocks[localIdx] = .thinking(
+                                    id: id,
+                                    text: shownText,
+                                    signature: sig,
+                                    startedAt: start,
+                                    endedAt: end,
+                                    elapsedSeconds: elapsed
+                                )
+                            default:
+                                break
+                            }
+                        }
                         liveReply.revision &+= 1
                         liveReply.message = snapshot
+                    }
+
+                    @MainActor
+                    func scheduleSmoothFlush() {
+                        guard pendingFlush == nil else { return }
+                        let byteCount = displayedContentBuffer.utf8.count + displayedReasoningBuffer.utf8.count
+                        let flushNs: UInt64
+                        if byteCount > 18_000 {
+                            flushNs = ChatMemoryBudget.isConstrainedDevice ? 72_000_000 : 48_000_000
+                        } else if byteCount > 6_000 {
+                            flushNs = ChatMemoryBudget.isConstrainedDevice ? 54_000_000 : 38_000_000
+                        } else {
+                            flushNs = ChatMemoryBudget.isConstrainedDevice ? 42_000_000 : 30_000_000
+                        }
+                        pendingFlush = Task { @MainActor in
+                            try? await Task.sleep(nanoseconds: flushNs)
+                            guard !Task.isCancelled else { return }
+                            pendingFlush = nil
+                            publishDisplayStep(flushAll: false)
+                            if hasQueuedDisplayText() {
+                                scheduleSmoothFlush()
+                            }
+                        }
                     }
 
                     do {
                         for try await event in AIClient.streamChat(params) {
                             guard generationID == generation else { return }
                             draft.status = .streaming
+                            var forceImmediateFlush = false
 
                             switch event {
                             case .blockStart(let streamIdx, let block):
@@ -1386,10 +1504,12 @@ final class ChatStore: ObservableObject {
                                 switch block {
                                 case .text(_, let initialText, _, _):
                                     liveBlockTexts[localIdx] = initialText
+                                    displayedBlockTexts[localIdx] = initialText
                                 case .thinking(_, let initialText, _, _, _, _):
                                     liveBlockTexts[localIdx] = initialText
+                                    displayedBlockTexts[localIdx] = initialText
                                 default:
-                                    break
+                                    forceImmediateFlush = true
                                 }
 
                             case .textDelta(let streamIdx, let delta):
@@ -1406,13 +1526,16 @@ final class ChatStore: ObservableObject {
                                 if let localIdx = blockIndexMap[streamIdx], localIdx < draft.blocks.count {
                                     // Uniquely-owned buffer (refcount == 1) guarantees O(1) amortized append without CoW copies!
                                     liveBlockTexts[localIdx, default: ""] += delta
+                                    pendingBlockQueues[localIdx, default: ""] += delta
                                 }
                                 liveContentBuffer += delta
+                                pendingContentQueue += delta
 
                             case .thinkingDelta(let streamIdx, let delta):
                                 receivedContent = true
                                 if let localIdx = blockIndexMap[streamIdx], localIdx < draft.blocks.count {
                                     liveBlockTexts[localIdx, default: ""] += delta
+                                    pendingBlockQueues[localIdx, default: ""] += delta
                                     let nowUptime = ProcessInfo.processInfo.systemUptime
                                     if nowUptime - lastThinkingElapsedUptime >= 0.25,
                                        case .thinking(let id, _, let sig, let start, let end, _) = draft.blocks[localIdx] {
@@ -1430,6 +1553,7 @@ final class ChatStore: ObservableObject {
                                     }
                                 }
                                 liveReasoningBuffer += delta
+                                pendingReasoningQueue += delta
 
                             case .signatureDelta(let streamIdx, let sigDelta):
                                 if let localIdx = blockIndexMap[streamIdx],
@@ -1454,6 +1578,8 @@ final class ChatStore: ObservableObject {
                                 if let localIdx = blockIndexMap.removeValue(forKey: streamIdx),
                                    localIdx < draft.blocks.count {
                                     let finalBlockText = liveBlockTexts.removeValue(forKey: localIdx)
+                                    displayedBlockTexts.removeValue(forKey: localIdx)
+                                    pendingBlockQueues.removeValue(forKey: localIdx)
                                     switch draft.blocks[localIdx] {
                                     case .thinking(let id, let existing, let sig, let start, _, _):
                                         let now = Date()
@@ -1467,6 +1593,9 @@ final class ChatStore: ObservableObject {
                                             elapsedSeconds: elapsed
                                         )
                                         draft.thinkingSeconds = elapsed
+                                        displayedReasoningBuffer = liveReasoningBuffer
+                                        pendingReasoningQueue.removeAll(keepingCapacity: false)
+                                        forceImmediateFlush = true
                                     case .text(let id, let existing, let cites, let isTemplate):
                                         draft.blocks[localIdx] = .text(
                                             id: id,
@@ -1474,6 +1603,9 @@ final class ChatStore: ObservableObject {
                                             citations: cites,
                                             isTemplate: isTemplate
                                         )
+                                        displayedContentBuffer = liveContentBuffer
+                                        pendingContentQueue.removeAll(keepingCapacity: false)
+                                        forceImmediateFlush = true
                                     default:
                                         break
                                     }
@@ -1497,25 +1629,15 @@ final class ChatStore: ObservableObject {
                                 draft.prefixEnabled = false
                             }
 
-                            if liveReply.message == nil {
-                                publishDraft()
-                            } else if pendingFlush == nil {
-                                // O(1) UTF-8 byte count instead of O(N) Unicode grapheme cluster scan on every token!
-                                let byteCount = liveContentBuffer.utf8.count + liveReasoningBuffer.utf8.count
-                                let flushNs: UInt64
-                                if byteCount > 14_000 {
-                                    flushNs = ChatMemoryBudget.isConstrainedDevice ? 200_000_000 : 140_000_000
-                                } else if byteCount > 5_500 {
-                                    flushNs = ChatMemoryBudget.isConstrainedDevice ? 130_000_000 : 95_000_000
-                                } else {
-                                    flushNs = ChatMemoryBudget.isConstrainedDevice ? 85_000_000 : 60_000_000
+                            if liveReply.message == nil || forceImmediateFlush {
+                                pendingFlush?.cancel()
+                                pendingFlush = nil
+                                publishDisplayStep(flushAll: forceImmediateFlush)
+                                if hasQueuedDisplayText() {
+                                    scheduleSmoothFlush()
                                 }
-                                pendingFlush = Task { @MainActor in
-                                    try? await Task.sleep(nanoseconds: flushNs)
-                                    guard !Task.isCancelled else { return }
-                                    pendingFlush = nil
-                                    publishDraft()
-                                }
+                            } else {
+                                scheduleSmoothFlush()
                             }
                         }
                     } catch {
@@ -1642,6 +1764,91 @@ final class ChatStore: ObservableObject {
             listStore.sync(from: sessions)
             scheduleSave(immediate: true)
             settings.schedulePostReplyBalanceRefresh()
+        }
+    }
+
+    /// Offline deterministic streaming loop strictly for `-NUWA_UI_TEST_STRESS` real-device runs.
+    private func runSimulatedStressStream(
+        sessionId: UUID,
+        assistantId: UUID,
+        question: ChatMessage,
+        thinkingEnabled: Bool
+    ) {
+        let generation = UUID()
+        generationID = generation
+        isGenerating = true
+
+        activeTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            guard let sIdx = self.sessions.firstIndex(where: { $0.id == sessionId }),
+                  let mIdx = self.sessions[sIdx].messages.firstIndex(where: { $0.id == assistantId })
+            else {
+                self.isGenerating = false
+                return
+            }
+
+            var draft = self.sessions[sIdx].messages[mIdx]
+            draft.status = .streaming
+            let startDate = Date()
+            let thinkingId = UUID()
+            let answerId = UUID()
+
+            if thinkingEnabled {
+                draft.blocks = [.thinking(id: thinkingId, text: "", signature: nil, startedAt: startDate, endedAt: nil, elapsedSeconds: 0)]
+                self.liveReply.revision &+= 1
+                self.liveReply.message = draft
+                try? await Task.sleep(nanoseconds: 140_000_000)
+
+                var reasoningText = ""
+                for chunk in NuwaUITestMode.simulatedThinkingChunks(for: question.content) {
+                    guard self.generationID == generation, !Task.isCancelled else { return }
+                    reasoningText += chunk
+                    let elapsed = Date().timeIntervalSince(startDate)
+                    draft.reasoning = reasoningText
+                    draft.thinkingSeconds = elapsed
+                    draft.blocks = [.thinking(id: thinkingId, text: reasoningText, signature: nil, startedAt: startDate, endedAt: nil, elapsedSeconds: elapsed)]
+                    self.liveReply.revision &+= 1
+                    self.liveReply.message = draft
+                    try? await Task.sleep(nanoseconds: 90_000_000)
+                }
+
+                let finishedThinking = Date()
+                let totalThink = max(1.0, finishedThinking.timeIntervalSince(startDate))
+                draft.thinkingSeconds = totalThink
+                draft.blocks = [
+                    .thinking(id: thinkingId, text: reasoningText, signature: nil, startedAt: startDate, endedAt: finishedThinking, elapsedSeconds: totalThink),
+                    .text(id: answerId, text: "", citations: [], isTemplate: false),
+                ]
+            } else {
+                draft.blocks = [.text(id: answerId, text: "", citations: [], isTemplate: false)]
+            }
+
+            var answerText = ""
+            for chunk in NuwaUITestMode.simulatedAnswerChunks(for: question.content) {
+                guard self.generationID == generation, !Task.isCancelled else { return }
+                answerText += chunk
+                draft.content = answerText
+                if let textIdx = draft.blocks.lastIndex(where: { if case .text = $0 { return true }; return false }) {
+                    draft.blocks[textIdx] = .text(id: answerId, text: answerText, citations: [], isTemplate: false)
+                }
+                self.liveReply.revision &+= 1
+                self.liveReply.message = draft
+                try? await Task.sleep(nanoseconds: 75_000_000)
+            }
+
+            guard self.generationID == generation, !Task.isCancelled else { return }
+            draft.status = .done
+            let fallbackTitle = question.content.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.commitReply(
+                draft,
+                sessionId: sessionId,
+                title: fallbackTitle.isEmpty ? "压测新对话" : String(fallbackTitle.prefix(24))
+            )
+            self.generationID = nil
+            self.liveReply.message = nil
+            self.isGenerating = false
+            self.activeTask = nil
+            self.listStore.sync(from: self.sessions)
         }
     }
 
@@ -3314,6 +3521,7 @@ final class ChatStore: ObservableObject {
     }
 
     private func scheduleSave(immediate: Bool = false, checkpoint: Bool = false) {
+        guard !NuwaUITestMode.isStressTestEnabled else { return }
         guard historyLoaded else { return }
         if committingImport {
             saveDeferredByImport = true
@@ -3454,6 +3662,17 @@ final class ChatStore: ObservableObject {
     }
 
     private func loadAsync() {
+        if NuwaUITestMode.isStressTestEnabled {
+            let seeded = NuwaUITestMode.buildStressSessions()
+            self.sessions = seeded
+            for session in seeded {
+                _ = self.bumpSessionRevision(session.id)
+            }
+            self.listStore.sync(from: seeded)
+            self.historyLoaded = true
+            self.activeSessionId = seeded.first?.id
+            return
+        }
         let targetURL = Self.storageURL
         Self.persistenceQueue.async { [weak self] in
             let history = Result { try Self.persistence.load(legacyURL: targetURL) }

@@ -36,19 +36,35 @@ struct ChatTimeline<Row: View>: View {
     let streamingCoordinator: TimelineStreamingCoordinator
     let animateBoundaryJumps: Bool
     let latestLabel: String
+    let pullUpHintLabel: String
+    let pullUpReleaseLabel: String
+    let hapticEnabled: Bool
     let onBackgroundTap: () -> Void
     let onBeginDragging: () -> Void
+    let onPullUpCreateNewSession: () -> Void
     @ViewBuilder let row: (ChatMessage) -> Row
 
     @State private var latestCommand = 0
+    @State private var pullOverscroll: CGFloat = 0
+    @State private var pullProgress: CGFloat = 0
+    @State private var pullArmed = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.nuwaVisualTier) private var visualTier
+    @Environment(\.nuwaFontScale) private var fontScale
 
     var body: some View {
         ZStack(alignment: .bottomTrailing) {
             collectionView
                 .ignoresSafeArea(.container, edges: .vertical)
+
+            if pullOverscroll > 6 {
+                pullUpNewChatPill
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.bottom, (usesSystemSafeAreaBars ? 14 : bottomSafeInset + bottomInset + 14) + min(26, pullOverscroll * 0.28))
+                    .transition(.opacity)
+                    .allowsHitTesting(false)
+            }
 
             if !isAtBottom {
                 Button {
@@ -63,11 +79,51 @@ struct ChatTimeline<Row: View>: View {
                         .contentShape(Circle())
                 }
                 .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.88))
+                .accessibilityIdentifier("nuwa.timeline.scrollToBottomButton")
                 .accessibilityLabel(latestLabel)
                 .padding(.trailing, 16)
                 .padding(.bottom, usesSystemSafeAreaBars ? 12 : bottomSafeInset + bottomInset + 12)
             }
         }
+    }
+
+    private var pullUpNewChatPill: some View {
+        let clampedProgress = min(1, max(0, pullProgress))
+        return HStack(spacing: 8) {
+            if pullArmed {
+                Image(systemName: "plus.bubble.fill")
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(.white)
+            } else {
+                ZStack {
+                    Circle()
+                        .stroke(Color.primary.opacity(colorScheme == .dark ? 0.18 : 0.12), lineWidth: 2)
+                    Circle()
+                        .trim(from: 0, to: max(0.08, clampedProgress))
+                        .stroke(Color.nuwaBrand, style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                        .rotationEffect(.degrees(-90))
+                }
+                .frame(width: 15, height: 15)
+            }
+
+            Text(pullArmed ? pullUpReleaseLabel : pullUpHintLabel)
+                .font(NuwaFont.captionMedium(fontScale))
+                .foregroundStyle(pullArmed ? Color.white : Color.nuwaLabelPrimary)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background {
+            if pullArmed {
+                Capsule().fill(Color.nuwaBrand)
+            } else {
+                Color.clear.nuwaGlass(in: Capsule(), interactive: false)
+            }
+        }
+        .scaleEffect(pullArmed ? 1.03 : (0.94 + 0.06 * clampedProgress))
+        .opacity(min(1, Double((pullOverscroll - 6) / 22)))
+        .animation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.82), value: pullArmed)
+        .accessibilityIdentifier("nuwa.timeline.pullUpNewChatPill")
     }
 
     @ViewBuilder
@@ -92,8 +148,17 @@ struct ChatTimeline<Row: View>: View {
             disclosureAnchorToken: disclosureAnchorToken,
             streamingCoordinator: streamingCoordinator,
             animateBoundaryJumps: animateBoundaryJumps && !reduceMotion,
+            hapticEnabled: hapticEnabled,
             onBackgroundTap: onBackgroundTap,
             onBeginDragging: onBeginDragging,
+            onPullUpProgress: { overscroll, progress, armed in
+                if abs(pullOverscroll - overscroll) > 0.5 || pullArmed != armed {
+                    pullOverscroll = overscroll
+                    pullProgress = progress
+                    pullArmed = armed
+                }
+            },
+            onPullUpCreateNewSession: onPullUpCreateNewSession,
             row: row
         )
     }
@@ -119,8 +184,11 @@ private struct TimelineCollection<Row: View>: UIViewRepresentable {
     let disclosureAnchorToken: Int
     let streamingCoordinator: TimelineStreamingCoordinator
     let animateBoundaryJumps: Bool
+    let hapticEnabled: Bool
     let onBackgroundTap: () -> Void
     let onBeginDragging: () -> Void
+    let onPullUpProgress: (CGFloat, CGFloat, Bool) -> Void
+    let onPullUpCreateNewSession: () -> Void
     let row: (ChatMessage) -> Row
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
@@ -136,6 +204,7 @@ private struct TimelineCollection<Row: View>: UIViewRepresentable {
             return section
         }
         let view = TimelineCollectionView(frame: .zero, timelineLayout: layout)
+        view.accessibilityIdentifier = "nuwa.timeline.collectionView"
         view.backgroundColor = .clear
         view.alwaysBounceVertical = true
         view.delaysContentTouches = false
@@ -194,6 +263,11 @@ private struct TimelineCollection<Row: View>: UIViewRepresentable {
         private var itemIDs: [UUID] = []
         private var dataSource: UICollectionViewDiffableDataSource<Int, UUID>?
         private var isApplyingSnapshot = false
+        private var canPullUpNewChat = false
+        private var pullUpArmed = false
+        private var lastReportedPullOverscroll: CGFloat = 0
+        private let pullArmedHaptic = UIImpactFeedbackGenerator(style: .medium)
+        private let pullUnarmedHaptic = UIImpactFeedbackGenerator(style: .light)
 
         init(_ input: TimelineCollection) {
             self.input = input
@@ -439,21 +513,81 @@ private struct TimelineCollection<Row: View>: UIViewRepresentable {
         }
 
         func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
-            (scrollView as? TimelineCollectionView)?.beginDragging()
+            if let view = scrollView as? TimelineCollectionView {
+                view.beginDragging()
+                // Strict anti-accidental-trigger latch: only arm bottom pull-up when the user
+                // starts dragging while already resting at the bottom of a non-generating chat.
+                canPullUpNewChat = view.isNearBottom && !input.appearance.isGenerating && !renderedMessages.isEmpty
+                pullUpArmed = false
+                if canPullUpNewChat && input.hapticEnabled {
+                    pullArmedHaptic.prepare()
+                }
+            }
             input.onBeginDragging()
         }
 
         func scrollViewDidScroll(_ scrollView: UIScrollView) {
             guard let view = scrollView as? TimelineCollectionView, view.isDragging || view.isDecelerating else { return }
             updateFollowing(view)
+            updatePullUpNewChat(view)
         }
 
         func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate: Bool) {
-            if !willDecelerate, let view = scrollView as? TimelineCollectionView { updateFollowing(view) }
+            guard let view = scrollView as? TimelineCollectionView else { return }
+            let shouldTriggerNewChat = canPullUpNewChat && pullUpArmed && !input.appearance.isGenerating && !renderedMessages.isEmpty
+            resetPullUpNewChat()
+            if !willDecelerate { updateFollowing(view) }
+            if shouldTriggerNewChat {
+                input.onPullUpCreateNewSession()
+            }
         }
 
         func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
+            resetPullUpNewChat()
             if let view = scrollView as? TimelineCollectionView { updateFollowing(view) }
+        }
+
+        private func updatePullUpNewChat(_ view: TimelineCollectionView) {
+            guard view.isDragging, canPullUpNewChat, !input.appearance.isGenerating else {
+                if lastReportedPullOverscroll > 0 || pullUpArmed {
+                    resetPullUpNewChat()
+                }
+                return
+            }
+            let rawOverscroll = view.bottomOverscrollDistance
+            if rawOverscroll <= 1 {
+                if lastReportedPullOverscroll > 0 || pullUpArmed {
+                    pullUpArmed = false
+                    lastReportedPullOverscroll = 0
+                    input.onPullUpProgress(0, 0, false)
+                }
+                return
+            }
+            let deadzone: CGFloat = 16
+            let triggerSpan: CGFloat = 72
+            let progress = min(1, max(0, (rawOverscroll - deadzone) / triggerSpan))
+            let armed = rawOverscroll >= (deadzone + triggerSpan)
+            if armed != pullUpArmed {
+                pullUpArmed = armed
+                if input.hapticEnabled {
+                    if armed {
+                        pullArmedHaptic.impactOccurred(intensity: 0.9)
+                    } else {
+                        pullUnarmedHaptic.impactOccurred(intensity: 0.55)
+                    }
+                }
+            }
+            lastReportedPullOverscroll = rawOverscroll
+            input.onPullUpProgress(rawOverscroll, progress, armed)
+        }
+
+        private func resetPullUpNewChat() {
+            canPullUpNewChat = false
+            pullUpArmed = false
+            if lastReportedPullOverscroll > 0 {
+                lastReportedPullOverscroll = 0
+                input.onPullUpProgress(0, 0, false)
+            }
         }
 
         func scrollViewDidEndScrollingAnimation(_ scrollView: UIScrollView) {
@@ -837,6 +971,7 @@ private final class TimelineCollectionView: UICollectionView {
         )
     }
     var isNearBottom: Bool { contentOffset.y >= bottomOffset - 40 }
+    var bottomOverscrollDistance: CGFloat { max(0, contentOffset.y - bottomOffset) }
 
     func setStreamingState(active: Bool, lastIndex: Int) {
         isStreaming = active

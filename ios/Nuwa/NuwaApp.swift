@@ -39,6 +39,7 @@ struct NuwaApp: App {
             .preferredColorScheme(settings.themePreference.colorScheme)
             .tint(Color.nuwaBrand)
             .task {
+                guard !NuwaUITestMode.isStressTestEnabled else { return }
                 updateMonitor.start()
                 ShareSuggestionDonor.donateDefaultSuggestionsIfNeeded()
                 chatStore.consumePendingAppGroupShares(settings: settings)
@@ -57,6 +58,7 @@ struct NuwaApp: App {
                 chatStore.handleMemoryWarning()
             }
             .nuwaOnChange(of: scenePhase) { phase in
+                guard !NuwaUITestMode.isStressTestEnabled else { return }
                 if phase == .active {
                     chatStore.handleForegroundActive()
                     updateMonitor.handleForegroundActive()

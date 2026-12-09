@@ -113,6 +113,7 @@ struct ChatComposerView: View {
                     let canHoldInput = allowPressEffect && !isFocused && text.isEmpty && !isGenerating && !isRecording && !isTranscribing
                     TextField(L10n.t("placeholder", locale: locale), text: $text, axis: .vertical)
                         .focused($isFocused)
+                        .accessibilityIdentifier("nuwa.composer.input")
                         .lineLimit(1...6)
                         .font(NuwaFont.body(fontScale))
                         .foregroundStyle(Color.nuwaLabelPrimary)
@@ -180,6 +181,7 @@ struct ChatComposerView: View {
                                 thinkingEnabled.toggle()
                             }
                         }
+                        .accessibilityIdentifier("nuwa.composer.thinkingToggle")
 
                         togglePill(
                             title: L10n.t("search", locale: locale),
@@ -191,6 +193,7 @@ struct ChatComposerView: View {
                                 searchEnabled.toggle()
                             }
                         }
+                        .accessibilityIdentifier("nuwa.composer.searchToggle")
                     }
 
                     Spacer(minLength: 4)
@@ -199,35 +202,58 @@ struct ChatComposerView: View {
                     // - 有附件(无文字)时: [ ⊕ ]  [ (·)) / ⌨️ ]  [ ↑ ]
                     // - 有文字时(文本态): [ ⊕ ]  [ ↑ ]
                     // - 生成回复中: [ ⊕ ]  [ (·)) / ⌨️ ]  [ ■ ]
+                    let morphTransition: AnyTransition = reduceMotion
+                        ? .opacity
+                        : .scale(scale: 0.72).combined(with: .opacity)
+                    let actionModeKey: Int = {
+                        if isGenerating { return 4 }
+                        if isHoldBarMode { return hasAttachmentOrPendingPhoto ? 3 : 0 }
+                        if (isRecording || isTranscribing) && !isHoldToTalk {
+                            return (hasAttachmentOrPendingPhoto || hasTextContent) ? 3 : 0
+                        }
+                        if hasTextContent { return 1 }
+                        if hasAttachmentOrPendingPhoto { return 2 }
+                        return 0
+                    }()
                     HStack(spacing: 10) {
+                        attachmentMenuButton
+
                         if isGenerating {
-                            attachmentMenuButton
                             voiceOrKeyboardButton
+                                .transition(morphTransition)
                             stopButton
+                                .transition(morphTransition)
                         } else if isHoldBarMode {
-                            attachmentMenuButton
                             voiceOrKeyboardButton
+                                .transition(morphTransition)
                             if hasAttachmentOrPendingPhoto {
                                 sendButton
+                                    .transition(morphTransition)
                             }
                         } else if (isRecording || isTranscribing) && !isHoldToTalk {
-                            attachmentMenuButton
                             voiceOrKeyboardButton
+                                .transition(morphTransition)
                             if hasAttachmentOrPendingPhoto || hasTextContent {
                                 sendButton
+                                    .transition(morphTransition)
                             }
                         } else if hasTextContent {
-                            attachmentMenuButton
                             sendButton
+                                .transition(morphTransition)
                         } else if hasAttachmentOrPendingPhoto {
-                            attachmentMenuButton
                             voiceOrKeyboardButton
+                                .transition(morphTransition)
                             sendButton
+                                .transition(morphTransition)
                         } else {
-                            attachmentMenuButton
                             voiceOrKeyboardButton
+                                .transition(morphTransition)
                         }
                     }
+                    .animation(
+                        reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.80),
+                        value: actionModeKey
+                    )
                 }
                 .padding(.horizontal, 12)
                 .padding(.top, isHoldBarMode ? 10 : 8)
@@ -460,6 +486,7 @@ struct ChatComposerView: View {
             .contentShape(Capsule())
         }
         .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.95))
+        .accessibilityValue(selected ? "on" : "off")
     }
 
     private var holdToTalkBar: some View {
@@ -530,6 +557,7 @@ struct ChatComposerView: View {
             .contentShape(Circle())
         }
         .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.90))
+        .accessibilityIdentifier("nuwa.composer.attachmentButton")
         .accessibilityLabel("上传文件")
     }
 
@@ -889,6 +917,7 @@ struct ChatComposerView: View {
         }
         .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.90))
         .disabled(!effectiveCanSend || isRecording || isTranscribing)
+        .accessibilityIdentifier("nuwa.composer.sendButton")
         .accessibilityLabel("发送")
     }
 
@@ -902,6 +931,7 @@ struct ChatComposerView: View {
                 .contentShape(Circle())
         }
         .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.90))
+        .accessibilityIdentifier("nuwa.composer.stopButton")
         .accessibilityLabel("停止生成")
     }
 }

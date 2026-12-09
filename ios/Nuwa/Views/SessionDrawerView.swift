@@ -209,6 +209,7 @@ struct SessionDrawerView: View {
                         }
                     TextField(L10n.t("searchPlaceholder", locale: loc), text: $searchText)
                         .focused($isSearchFocused)
+                        .accessibilityIdentifier("nuwa.drawer.searchField")
                         .submitLabel(.search)
                         .onSubmit {
                             dismissSearchFocus()
@@ -465,6 +466,7 @@ struct SessionDrawerView: View {
                             }
                             .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.98))
                             .layoutPriority(1)
+                            .accessibilityIdentifier("nuwa.drawer.profileButton")
 
                             if let balance = settings.visibleBalanceText {
                                 Button {
@@ -513,6 +515,7 @@ struct SessionDrawerView: View {
                             }
                             .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.98))
                             .layoutPriority(-1)
+                            .accessibilityIdentifier("nuwa.drawer.settingsButton")
                             .accessibilityLabel(L10n.t("settings", locale: loc))
                         }
                         .padding(.horizontal, 16)
@@ -659,6 +662,7 @@ struct SessionDrawerView: View {
                     highlightCornerRadius: 16
                 )
             )
+            .accessibilityIdentifier("nuwa.drawer.sessionRow")
 
             if isActive && !selectMode {
                 Menu {

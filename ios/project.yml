@@ -14,8 +14,15 @@ settings:
     CURRENT_PROJECT_VERSION: "1"
     NUWA_APP_BUNDLE_ID: com.rankchord.nuwa
     NUWA_APP_PROFILE: ""
+    NUWA_APP_SIGN_STYLE: Automatic
+    NUWA_APP_SIGN_IDENTITY: Apple Development
     NUWA_SHARE_BUNDLE_ID: com.rankchord.nuwa.share
     NUWA_SHARE_PROFILE: ""
+    NUWA_UITEST_BUNDLE_ID: com.rankchord.nuwa.uitests
+    NUWA_UITEST_SIGN_STYLE: Automatic
+    NUWA_UITEST_SIGN_IDENTITY: Apple Development
+    NUWA_UITEST_SIGN_REQUIRED: YES
+    NUWA_UITEST_SIGN_ALLOWED: YES
 
 targets:
   Nuwa:
@@ -102,11 +109,10 @@ targets:
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
         PRODUCT_BUNDLE_IDENTIFIER: $(NUWA_APP_BUNDLE_ID)
         PROVISIONING_PROFILE_SPECIFIER: $(NUWA_APP_PROFILE)
-        CODE_SIGN_STYLE: Automatic
+        CODE_SIGN_STYLE: $(NUWA_APP_SIGN_STYLE)
+        CODE_SIGN_IDENTITY: $(NUWA_APP_SIGN_IDENTITY)
         GENERATE_INFOPLIST_FILE: NO
         SWIFT_EMIT_LOC_STRINGS: YES
-    scheme:
-      testTargets: []
 
   NuwaShareExtension:
     type: app-extension
@@ -145,8 +151,48 @@ targets:
         PRODUCT_MODULE_NAME: NuwaShareExtension
         PRODUCT_BUNDLE_IDENTIFIER: $(NUWA_SHARE_BUNDLE_ID)
         PROVISIONING_PROFILE_SPECIFIER: $(NUWA_SHARE_PROFILE)
-        CODE_SIGN_STYLE: Automatic
+        CODE_SIGN_STYLE: $(NUWA_APP_SIGN_STYLE)
+        CODE_SIGN_IDENTITY: $(NUWA_APP_SIGN_IDENTITY)
         GENERATE_INFOPLIST_FILE: NO
         SKIP_INSTALL: YES
         APPLICATION_EXTENSION_API_ONLY: YES
         SWIFT_EMIT_LOC_STRINGS: YES
+
+  NuwaUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - path: NuwaUITests
+    dependencies:
+      - target: Nuwa
+    settings:
+      base:
+        PRODUCT_NAME: NuwaUITests
+        PRODUCT_BUNDLE_IDENTIFIER: $(NUWA_UITEST_BUNDLE_ID)
+        TEST_TARGET_NAME: Nuwa
+        GENERATE_INFOPLIST_FILE: YES
+        PROVISIONING_PROFILE_SPECIFIER: ""
+        CODE_SIGN_STYLE: $(NUWA_UITEST_SIGN_STYLE)
+        CODE_SIGN_IDENTITY: $(NUWA_UITEST_SIGN_IDENTITY)
+        CODE_SIGNING_REQUIRED: $(NUWA_UITEST_SIGN_REQUIRED)
+        CODE_SIGNING_ALLOWED: $(NUWA_UITEST_SIGN_ALLOWED)
+        SWIFT_EMIT_LOC_STRINGS: NO
+
+schemes:
+  Nuwa:
+    build:
+      targets:
+        Nuwa: all
+        NuwaUITests: [test]
+    run:
+      config: Debug
+    test:
+      config: Release
+      targets:
+        - name: NuwaUITests
+    profile:
+      config: Release
+    analyze:
+      config: Debug
+    archive:
+      config: Release

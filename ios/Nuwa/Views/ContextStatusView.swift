@@ -74,6 +74,7 @@ struct ContextStatusTriggerButton: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.88))
+        .accessibilityIdentifier("nuwa.header.contextButton")
         .accessibilityLabel(L10n.t("contextStatusModalTitle", locale: locale))
         .onAppear {
             spinning = isCompacting && !reduceMotion
@@ -159,6 +160,7 @@ struct ContextMemorySheetView: View {
                             .contentShape(Circle())
                     }
                     .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.9))
+                    .accessibilityIdentifier("nuwa.contextSheet.closeButton")
                     .accessibilityLabel(L10n.t("close", locale: loc))
                 }
                 .padding(.horizontal, 16)

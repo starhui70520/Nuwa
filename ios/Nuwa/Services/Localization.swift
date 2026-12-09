@@ -233,6 +233,9 @@ enum L10n {
         "legacyFreeUpgradeDesc": "免费通道现已支持 联网搜索 和 文档上传，请登录 RankChord 账号继续免费体验吧",
         "legacyFreeUpgradeLogin": "登录 RankChord 账号",
         "legacyFreeUpgradeLater": "稍后再说",
+        "pullUpNewChatHint": "继续上滑创建新对话",
+        "pullUpNewChatRelease": "松手创建新对话",
+        "thinkingPreviewExpandHint": "点击查看完整思考",
     ]
 
     private static let enTable: [String: String] = [
@@ -455,5 +458,8 @@ enum L10n {
         "legacyFreeUpgradeDesc": "Free access now supports Web Search and Document Upload. Sign in to your RankChord Account to continue enjoying it for free.",
         "legacyFreeUpgradeLogin": "Sign in to RankChord Account",
         "legacyFreeUpgradeLater": "Later",
+        "pullUpNewChatHint": "Keep pulling up for new chat",
+        "pullUpNewChatRelease": "Release to start new chat",
+        "thinkingPreviewExpandHint": "Tap to expand full thinking",
     ]
 }

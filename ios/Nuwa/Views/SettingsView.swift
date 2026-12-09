@@ -188,6 +188,7 @@ struct SettingsView: View {
                                         .contentShape(Circle())
                                 }
                                 .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.88))
+                                .accessibilityIdentifier("nuwa.settings.backButton")
                             }
 
                             Text(pageTitle)
@@ -206,6 +207,7 @@ struct SettingsView: View {
                                     .contentShape(Circle())
                             }
                             .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.88))
+                            .accessibilityIdentifier("nuwa.settings.closeButton")
                         }
                         .padding(.horizontal, 16)
                         .padding(.top, 16)
@@ -452,6 +454,7 @@ struct SettingsView: View {
                 syncAccountDrafts()
                 withAnimation(.easeInOut(duration: 0.2)) { page = .account }
             }
+            .accessibilityIdentifier("nuwa.settings.row.account")
             rowDivider
             navRow(
                 icon: "creditcard",
@@ -476,6 +479,7 @@ struct SettingsView: View {
             ) {
                 withAnimation(.easeInOut(duration: 0.2)) { page = .data }
             }
+            .accessibilityIdentifier("nuwa.settings.row.data")
         }
 
         groupTitle(L10n.t("groupApp", locale: loc))
@@ -534,6 +538,7 @@ struct SettingsView: View {
             ) {
                 withAnimation(.easeInOut(duration: 0.2)) { page = .location }
             }
+            .accessibilityIdentifier("nuwa.settings.row.location")
             if UIDevice.current.userInterfaceIdiom == .phone {
                 let title = loc == .enUS ? "Haptic feedback" : "触感反馈"
                 rowDivider
@@ -628,6 +633,7 @@ struct SettingsView: View {
             ) {
                 withAnimation(.easeInOut(duration: 0.2)) { page = .feedback }
             }
+            .accessibilityIdentifier("nuwa.settings.row.feedback")
             rowDivider
             navRow(
                 icon: "book",

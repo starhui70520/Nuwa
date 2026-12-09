@@ -1,0 +1,322 @@
+name: iOS Firebase Test Lab Stress Tests
+
+on:
+  workflow_dispatch:
+    inputs:
+      device_model:
+        description: 'Firebase Test Lab iOS model ID (leave blank to auto-pick latest available physical iPhone)'
+        required: false
+        default: ''
+        type: string
+      os_version:
+        description: 'iOS version ID (leave blank to auto-pick latest supported version for the chosen model)'
+        required: false
+        default: ''
+        type: string
+      timeout:
+        description: 'Firebase Test Lab execution timeout (e.g. 15m, 25m)'
+        required: false
+        default: '15m'
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-firebase-test-lab-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  firebase-test-lab-ios:
+    runs-on: macos-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen & generate Nuwa.xcodeproj
+        working-directory: ios
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen generate
+          if [ ! -f "Nuwa.xcodeproj/xcshareddata/xcschemes/Nuwa.xcscheme" ]; then
+            echo "Shared Nuwa.xcscheme was not generated!"
+            exit 1
+          fi
+          if ! grep -q "NuwaUITests" "Nuwa.xcodeproj/xcshareddata/xcschemes/Nuwa.xcscheme"; then
+            echo "Nuwa.xcscheme does not include NuwaUITests in TestAction!"
+            exit 1
+          fi
+          echo "Verified shared Nuwa.xcscheme includes NuwaUITests."
+
+      - name: Resolve app version
+        id: version
+        shell: bash
+        run: |
+          if [ -f "chat-demo/package.json" ]; then
+            VER=$(node -p "require('./chat-demo/package.json').version")
+          else
+            VER="0.2.5"
+          fi
+          echo "name=${VER}" >> "$GITHUB_OUTPUT"
+          echo "build=${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Apple Distribution certificate & provisioning profiles
+        id: apple_cert
+        shell: bash
+        env:
+          IOS_DIST_CERT_P12_BASE64: ${{ secrets.IOS_DIST_CERT_P12_BASE64 }}
+          IOS_DIST_CERT_PASSWORD: ${{ secrets.IOS_DIST_CERT_PASSWORD }}
+          IOS_APPSTORE_PROFILE_BASE64: ${{ secrets.IOS_APPSTORE_PROFILE_BASE64 }}
+          IOS_SHARE_EXTENSION_PROFILE_BASE64: ${{ secrets.IOS_SHARE_EXTENSION_PROFILE_BASE64 }}
+        run: |
+          if [ -z "$IOS_DIST_CERT_P12_BASE64" ] || [ -z "$IOS_APPSTORE_PROFILE_BASE64" ] || [ -z "$IOS_SHARE_EXTENSION_PROFILE_BASE64" ]; then
+            echo "Missing required iOS signing secrets (IOS_DIST_CERT_P12_BASE64 / IOS_APPSTORE_PROFILE_BASE64 / IOS_SHARE_EXTENSION_PROFILE_BASE64)."
+            exit 1
+          fi
+
+          KEYCHAIN_PATH="${RUNNER_TEMP}/app-signing.keychain-db"
+          KEYCHAIN_PASS="ci-temp-keychain-pass"
+          CERT_PATH="${RUNNER_TEMP}/dist.p12"
+          PROFILE_PATH="${RUNNER_TEMP}/appstore.mobileprovision"
+          PROFILE_PLIST="${RUNNER_TEMP}/profile.plist"
+          SHARE_PROFILE_PATH="${RUNNER_TEMP}/share_appstore.mobileprovision"
+          SHARE_PROFILE_PLIST="${RUNNER_TEMP}/share_profile.plist"
+
+          echo "$IOS_DIST_CERT_P12_BASE64" | base64 --decode > "$CERT_PATH"
+          echo "$IOS_APPSTORE_PROFILE_BASE64" | base64 --decode > "$PROFILE_PATH"
+          echo "$IOS_SHARE_EXTENSION_PROFILE_BASE64" | base64 --decode > "$SHARE_PROFILE_PATH"
+
+          security cms -D -i "$PROFILE_PATH" > "$PROFILE_PLIST"
+          PROFILE_UUID=$(/usr/libexec/PlistBuddy -c "Print :UUID" "$PROFILE_PLIST")
+          PROFILE_NAME=$(/usr/libexec/PlistBuddy -c "Print :Name" "$PROFILE_PLIST")
+          TEAM_ID=$(/usr/libexec/PlistBuddy -c "Print :TeamIdentifier:0" "$PROFILE_PLIST")
+          APP_ID=$(/usr/libexec/PlistBuddy -c "Print :Entitlements:application-identifier" "$PROFILE_PLIST")
+          BUNDLE_ID="${APP_ID#${TEAM_ID}.}"
+
+          security cms -D -i "$SHARE_PROFILE_PATH" > "$SHARE_PROFILE_PLIST"
+          SHARE_PROFILE_UUID=$(/usr/libexec/PlistBuddy -c "Print :UUID" "$SHARE_PROFILE_PLIST")
+          SHARE_PROFILE_NAME=$(/usr/libexec/PlistBuddy -c "Print :Name" "$SHARE_PROFILE_PLIST")
+          SHARE_APP_ID=$(/usr/libexec/PlistBuddy -c "Print :Entitlements:application-identifier" "$SHARE_PROFILE_PLIST")
+          SHARE_BUNDLE_ID="${SHARE_APP_ID#${TEAM_ID}.}"
+
+          mkdir -p ~/Library/MobileDevice/Provisioning\ Profiles
+          cp "$PROFILE_PATH" ~/Library/MobileDevice/Provisioning\ Profiles/"${PROFILE_UUID}.mobileprovision"
+          cp "$SHARE_PROFILE_PATH" ~/Library/MobileDevice/Provisioning\ Profiles/"${SHARE_PROFILE_UUID}.mobileprovision"
+
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" -P "$IOS_DIST_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security list-keychain -d user -s "$KEYCHAIN_PATH"
+
+          echo "profile_uuid=${PROFILE_UUID}" >> "$GITHUB_OUTPUT"
+          echo "profile_name=${PROFILE_NAME}" >> "$GITHUB_OUTPUT"
+          echo "share_profile_uuid=${SHARE_PROFILE_UUID}" >> "$GITHUB_OUTPUT"
+          echo "share_profile_name=${SHARE_PROFILE_NAME}" >> "$GITHUB_OUTPUT"
+          echo "team_id=${TEAM_ID}" >> "$GITHUB_OUTPUT"
+          echo "bundle_id=${BUNDLE_ID}" >> "$GITHUB_OUTPUT"
+          echo "share_bundle_id=${SHARE_BUNDLE_ID}" >> "$GITHUB_OUTPUT"
+
+      - name: Build real-device XCUITest bundle (build-for-testing)
+        shell: bash
+        env:
+          TEAM_ID: ${{ steps.apple_cert.outputs.team_id }}
+          PROFILE_NAME: ${{ steps.apple_cert.outputs.profile_name }}
+          BUNDLE_ID: ${{ steps.apple_cert.outputs.bundle_id }}
+          SHARE_PROFILE_NAME: ${{ steps.apple_cert.outputs.share_profile_name }}
+          SHARE_BUNDLE_ID: ${{ steps.apple_cert.outputs.share_bundle_id }}
+        run: |
+          xcodebuild -version
+          rm -rf ./DerivedData
+          xcodebuild build-for-testing \
+            -project ios/Nuwa.xcodeproj \
+            -scheme Nuwa \
+            -sdk iphoneos \
+            -configuration Release \
+            -derivedDataPath ./DerivedData \
+            MARKETING_VERSION="${{ steps.version.outputs.name }}" \
+            CURRENT_PROJECT_VERSION="${{ steps.version.outputs.build }}" \
+            DEVELOPMENT_TEAM="$TEAM_ID" \
+            NUWA_APP_SIGN_STYLE=Manual \
+            NUWA_APP_SIGN_IDENTITY="Apple Distribution" \
+            NUWA_APP_BUNDLE_ID="$BUNDLE_ID" \
+            NUWA_APP_PROFILE="$PROFILE_NAME" \
+            NUWA_SHARE_BUNDLE_ID="$SHARE_BUNDLE_ID" \
+            NUWA_SHARE_PROFILE="$SHARE_PROFILE_NAME" \
+            NUWA_UITEST_SIGN_STYLE=Manual \
+            NUWA_UITEST_SIGN_IDENTITY="" \
+            NUWA_UITEST_SIGN_REQUIRED=NO \
+            NUWA_UITEST_SIGN_ALLOWED=NO
+
+      - name: Package ios-tests.zip for Firebase Test Lab
+        shell: bash
+        run: |
+          PRODUCTS_DIR="DerivedData/Build/Products"
+          if [ ! -d "${PRODUCTS_DIR}/Release-iphoneos" ]; then
+            echo "Release-iphoneos directory not found under ${PRODUCTS_DIR}"
+            exit 1
+          fi
+          XCTESTRUN_COUNT=$(find "${PRODUCTS_DIR}" -maxdepth 1 -name "*.xctestrun" | wc -l | tr -d ' ')
+          if [ "$XCTESTRUN_COUNT" -eq 0 ]; then
+            echo "No *.xctestrun file found under ${PRODUCTS_DIR}"
+            ls -la "${PRODUCTS_DIR}"
+            exit 1
+          fi
+          rm -f DerivedData/ios-tests.zip
+          (
+            cd "${PRODUCTS_DIR}"
+            zip -qry "../../ios-tests.zip" Release-iphoneos *.xctestrun
+          )
+          ls -lh DerivedData/ios-tests.zip
+          unzip -l DerivedData/ios-tests.zip | head -n 40
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - name: Set up Google Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+        with:
+          project_id: nuwa-app
+
+      - name: List Firebase Test Lab iOS models & select real iPhone target
+        id: ftl_device
+        shell: bash
+        env:
+          INPUT_MODEL: ${{ inputs.device_model }}
+          INPUT_VERSION: ${{ inputs.os_version }}
+        run: |
+          echo "=== Available Firebase Test Lab iOS Models ==="
+          gcloud firebase test ios models list --project nuwa-app
+
+          MODELS_JSON="${RUNNER_TEMP}/ftl_ios_models.json"
+          gcloud firebase test ios models list --project nuwa-app --format=json > "$MODELS_JSON"
+
+          RESOLVED=$(python3 - "$MODELS_JSON" "$INPUT_MODEL" "$INPUT_VERSION" <<'PY'
+          import json, sys
+
+          with open(sys.argv[1], "r", encoding="utf-8") as f:
+              models = json.load(f)
+
+          req_model = sys.argv[2].strip()
+          req_ver = sys.argv[3].strip()
+
+          def version_key(v: str):
+              parts = []
+              for tok in v.replace("-", ".").split("."):
+                  try:
+                      parts.append(int(tok))
+                  except ValueError:
+                      parts.append(0)
+              return tuple(parts)
+
+          def valid_versions(m):
+              vers = m.get("supportedVersionIds") or []
+              return [v for v in vers if v]
+
+          def is_iphone(m):
+              mid = (m.get("id") or "").lower()
+              name = (m.get("name") or "").lower()
+              form = (m.get("formFactor") or "").upper()
+              return ("iphone" in mid or "iphone" in name) and form != "TABLET"
+
+          def is_deprecated(m):
+              tags = [t.lower() for t in (m.get("tags") or [])]
+              return any("deprecated" in t for t in tags)
+
+          preferred_order = [
+              "iphone15",
+              "iphone15pro",
+              "iphone16",
+              "iphone16pro",
+              "iphone14pro",
+              "iphone14",
+              "iphone13pro",
+              "iphone13",
+              "iphone12pro",
+              "iphone12",
+              "iphone11pro",
+              "iphone11",
+          ]
+
+          chosen = None
+          if req_model:
+              for m in models:
+                  if (m.get("id") or "").lower() == req_model.lower():
+                      chosen = m
+                      break
+              if chosen is None:
+                  sys.stderr.write(f"Requested model '{req_model}' not found in Firebase Test Lab catalog.\n")
+                  sys.exit(1)
+          else:
+              candidates = [m for m in models if is_iphone(m) and valid_versions(m)]
+              active = [m for m in candidates if not is_deprecated(m)] or candidates
+              by_id = {(m.get("id") or "").lower(): m for m in active}
+              for pref in preferred_order:
+                  if pref in by_id:
+                      chosen = by_id[pref]
+                      break
+              if chosen is None:
+                  # Fallback: pick any default-tagged iPhone or highest-version iPhone
+                  defaults = [m for m in active if any("default" in t.lower() for t in (m.get("tags") or []))]
+                  pool = defaults or active
+                  if not pool:
+                      sys.stderr.write("No available iPhone models with supported OS versions found.\n")
+                      sys.exit(1)
+                  pool.sort(key=lambda m: max((version_key(v) for v in valid_versions(m)), default=(0,)), reverse=True)
+                  chosen = pool[0]
+
+          vers = valid_versions(chosen)
+          if req_ver:
+              if req_ver not in vers:
+                  sys.stderr.write(f"Requested OS version '{req_ver}' not supported for {chosen.get('id')} (supported: {vers}).\n")
+                  sys.exit(1)
+              chosen_ver = req_ver
+          else:
+              chosen_ver = sorted(vers, key=version_key)[-1]
+
+          print(f"{chosen['id']}|{chosen_ver}")
+          PY
+          )
+
+          MODEL_ID="${RESOLVED%%|*}"
+          OS_VERSION="${RESOLVED#*|}"
+          echo "Selected Firebase Test Lab target: model=${MODEL_ID}, version=${OS_VERSION}"
+          echo "model_id=${MODEL_ID}" >> "$GITHUB_OUTPUT"
+          echo "os_version=${OS_VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Run XCUITest stress suite on real iPhone (Firebase Test Lab)
+        shell: bash
+        env:
+          MODEL_ID: ${{ steps.ftl_device.outputs.model_id }}
+          OS_VERSION: ${{ steps.ftl_device.outputs.os_version }}
+          TIMEOUT: ${{ inputs.timeout || '15m' }}
+        run: |
+          gcloud firebase test ios run \
+            --project nuwa-app \
+            --test DerivedData/ios-tests.zip \
+            --device "model=${MODEL_ID},version=${OS_VERSION},locale=zh_CN,orientation=portrait" \
+            --timeout "${TIMEOUT}"
+
+      - name: Cleanup temporary keychain & provisioning profiles
+        if: always()
+        shell: bash
+        env:
+          PROFILE_UUID: ${{ steps.apple_cert.outputs.profile_uuid }}
+          SHARE_PROFILE_UUID: ${{ steps.apple_cert.outputs.share_profile_uuid }}
+        run: |
+          security delete-keychain "${RUNNER_TEMP}/app-signing.keychain-db" || true
+          rm -f "${RUNNER_TEMP}/dist.p12" "${RUNNER_TEMP}/appstore.mobileprovision" "${RUNNER_TEMP}/profile.plist"
+          rm -f "${RUNNER_TEMP}/share_appstore.mobileprovision" "${RUNNER_TEMP}/share_profile.plist"
+          if [ -n "$PROFILE_UUID" ]; then
+            rm -f ~/Library/MobileDevice/Provisioning\ Profiles/"${PROFILE_UUID}.mobileprovision"
+          fi
+          if [ -n "$SHARE_PROFILE_UUID" ]; then
+            rm -f ~/Library/MobileDevice/Provisioning\ Profiles/"${SHARE_PROFILE_UUID}.mobileprovision"
+          fi

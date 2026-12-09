@@ -11,31 +11,91 @@ struct ReplyProcessView: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    private var expanded: Bool { expandedOverride ?? reply.processing }
+    private enum DisplayMode: Equatable {
+        case collapsed
+        case preview
+        case expanded
+    }
+
+    private var hasThoughtSteps: Bool {
+        reply.steps.contains { step in
+            switch step.body {
+            case .thought(let text), .preamble(let text):
+                return !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            case .search, .pages:
+                return false
+            }
+        }
+    }
+
+    /// DeepSeek-style 3-state thinking presentation:
+    /// - `expandedOverride == true`: full thinking steps expanded (persists after completion)
+    /// - `expandedOverride == false`: fully collapsed
+    /// - `expandedOverride == nil`: live fixed-height fading preview while `reply.processing`,
+    ///   then auto-collapses smoothly once the answer begins streaming.
+    private var displayMode: DisplayMode {
+        if let expandedOverride {
+            return expandedOverride ? .expanded : .collapsed
+        }
+        if reply.processing {
+            return hasThoughtSteps ? .preview : .expanded
+        }
+        return .collapsed
+    }
+
+    private var isFullyExpanded: Bool { displayMode == .expanded }
+
+    private var previewThoughtExcerpt: String {
+        let joined = reply.steps.compactMap { step -> String? in
+            switch step.body {
+            case .thought(let text), .preamble(let text):
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty ? nil : trimmed
+            case .search, .pages:
+                return nil
+            }
+        }.joined(separator: "\n\n")
+        // Keep the live 144pt preview ultra-lightweight even for 20k-char reasoning traces.
+        if joined.count > 1800 {
+            return "…" + String(joined.suffix(1800))
+        }
+        return joined
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
+        VStack(alignment: .leading, spacing: 4) {
             if reply.hasDisclosure {
                 Button {
-                    onToggleExpanded(!expanded)
+                    onToggleExpanded(!isFullyExpanded)
                 } label: {
                     HStack(spacing: 6) {
-                        Image(systemName: "atom")
-                            .foregroundStyle(reply.stopped ? Color.nuwaLabelTertiary : .nuwaBrandText)
+                        NuwaThinkingSparklesView(
+                            size: max(16, min(20, CGFloat(fontSize) * 1.12)),
+                            animating: reply.processing,
+                            muted: reply.stopped
+                        )
                         ActivityText(title: title, active: reply.processing)
                         Image(systemName: "chevron.right")
                             .font(.system(size: 11, weight: .semibold))
-                            .rotationEffect(.degrees(expanded ? 90 : 0))
-                            .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: expanded)
+                            .foregroundStyle(Color.nuwaLabelTertiary)
+                            .rotationEffect(.degrees(isFullyExpanded ? 90 : 0))
+                            .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: isFullyExpanded)
                     }
                     .font(.system(size: fontSize * 0.9375, weight: .medium))
                     .frame(minHeight: 34)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.97))
-                .accessibilityValue(expanded ? (locale == .enUS ? "Expanded" : "已展开") : (locale == .enUS ? "Collapsed" : "已收起"))
+                .accessibilityIdentifier("nuwa.reply.thinkingToggle")
+                .accessibilityValue(
+                    isFullyExpanded
+                        ? (locale == .enUS ? "Expanded" : "已展开")
+                        : (displayMode == .preview
+                            ? (locale == .enUS ? "Preview" : "实时预览")
+                            : (locale == .enUS ? "Collapsed" : "已收起"))
+                )
             }
-            if !reply.hasDisclosure || expanded {
+            if !reply.hasDisclosure || displayMode == .expanded {
                 ForEach(reply.steps) { step in
                     stepRow(step)
                         .overlay(alignment: .topLeading) {
@@ -46,8 +106,88 @@ struct ReplyProcessView: View {
                             }
                         }
                 }
+            } else if displayMode == .preview {
+                // Show active search/page steps cleanly above the fixed-height thinking preview window.
+                ForEach(reply.steps) { step in
+                    if case .search = step.body {
+                        stepRow(step)
+                    } else if case .pages = step.body {
+                        stepRow(step)
+                    }
+                }
+                liveThinkingPreviewWindow
             }
         }
+    }
+
+    /// DeepSeek-style fixed-height live thinking preview window:
+    /// locks cell height to 144pt during reasoning stream to completely eliminate vertical list jitter,
+    /// auto-scrolls smoothly to latest lines, and fades softly at both top and bottom edges.
+    private var liveThinkingPreviewWindow: some View {
+        let excerpt = previewThoughtExcerpt
+        return Button {
+            onToggleExpanded(true)
+        } label: {
+            HStack(alignment: .top, spacing: 10) {
+                Capsule()
+                    .fill(Color.nuwaControlBorder)
+                    .frame(width: 2)
+                    .padding(.vertical, 6)
+
+                ScrollViewReader { proxy in
+                    ScrollView(.vertical, showsIndicators: false) {
+                        VStack(alignment: .leading, spacing: 0) {
+                            Spacer(minLength: 20)
+                            Text(excerpt)
+                                .font(.system(size: fontSize * 0.875))
+                                .foregroundStyle(Color.nuwaLabelSecondary)
+                                .lineSpacing(4)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .multilineTextAlignment(.leading)
+                            Color.clear
+                                .frame(height: 18)
+                                .id("thinking-preview-bottom")
+                        }
+                    }
+                    .disabled(true)
+                    .onAppear {
+                        proxy.scrollTo("thinking-preview-bottom", anchor: .bottom)
+                    }
+                    .nuwaOnChange(of: excerpt.utf8.count) { _ in
+                        var tx = Transaction(animation: nil)
+                        tx.disablesAnimations = true
+                        withTransaction(tx) {
+                            proxy.scrollTo("thinking-preview-bottom", anchor: .bottom)
+                        }
+                    }
+                }
+                .overlay(alignment: .top) {
+                    LinearGradient(
+                        colors: [Color.nuwaChatBackground, Color.nuwaChatBackground.opacity(0)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    .frame(height: 28)
+                    .allowsHitTesting(false)
+                }
+                .overlay(alignment: .bottom) {
+                    LinearGradient(
+                        colors: [Color.nuwaChatBackground.opacity(0), Color.nuwaChatBackground],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    .frame(height: 24)
+                    .allowsHitTesting(false)
+                }
+            }
+            .frame(height: 144)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .clipped()
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("nuwa.reply.thinkingPreview")
+        .accessibilityLabel(L10n.t("thinkingPreviewExpandHint", locale: locale))
     }
 
     private var title: String {

@@ -363,7 +363,7 @@ final class SettingsStore: ObservableObject {
             accountBalance = cached
         }
 
-        if hasActiveCredential && !migrationPromptHandled {
+        if !NuwaUITestMode.isStressTestEnabled && hasActiveCredential && !migrationPromptHandled {
             showMigrationPrompt = true
         }
 
@@ -456,7 +456,8 @@ final class SettingsStore: ObservableObject {
     }
 
     var hasActiveCredential: Bool {
-        !activeSecret.isEmpty && !effectiveBaseUrl.isEmpty
+        if NuwaUITestMode.isStressTestEnabled { return true }
+        return !activeSecret.isEmpty && !effectiveBaseUrl.isEmpty
     }
 
     var isConfigured: Bool { hasActiveCredential }
@@ -668,6 +669,7 @@ final class SettingsStore: ObservableObject {
     }
 
     func refreshBalance(force: Bool = false) async {
+        guard !NuwaUITestMode.isStressTestEnabled else { return }
         guard hasActiveCredential else {
             accountBalance = nil
             return
