@@ -2489,14 +2489,48 @@ final class ChatStore: ObservableObject {
                 for r in chosen {
                     let qId = UUID()
                     let aId = UUID()
-                    var q = r.question
-                    q.id = qId
-                    q.parentId = prevId
-                    q.selectedChildId = aId
-                    var a = r.reply
-                    a.id = aId
-                    a.parentId = qId
-                    a.selectedChildId = nil
+                    let q = ChatMessage(
+                        id: qId,
+                        parentId: prevId,
+                        selectedChildId: aId,
+                        role: r.question.role,
+                        content: r.question.content,
+                        reasoning: r.question.reasoning,
+                        thinkingSeconds: r.question.thinkingSeconds,
+                        files: r.question.files,
+                        blocks: r.question.blocks,
+                        status: r.question.status,
+                        stopReason: r.question.stopReason,
+                        thinkingEnabled: r.question.thinkingEnabled,
+                        searchEnabled: r.question.searchEnabled,
+                        prefixEnabled: r.question.prefixEnabled,
+                        latestReminder: r.question.latestReminder,
+                        recalledMemory: r.question.recalledMemory,
+                        usage: r.question.usage,
+                        createdAt: r.question.createdAt,
+                        errorMessage: r.question.errorMessage
+                    )
+                    let a = ChatMessage(
+                        id: aId,
+                        parentId: qId,
+                        selectedChildId: nil,
+                        role: r.reply.role,
+                        content: r.reply.content,
+                        reasoning: r.reply.reasoning,
+                        thinkingSeconds: r.reply.thinkingSeconds,
+                        files: r.reply.files,
+                        blocks: r.reply.blocks,
+                        status: r.reply.status,
+                        stopReason: r.reply.stopReason,
+                        thinkingEnabled: r.reply.thinkingEnabled,
+                        searchEnabled: r.reply.searchEnabled,
+                        prefixEnabled: r.reply.prefixEnabled,
+                        latestReminder: r.reply.latestReminder,
+                        recalledMemory: r.reply.recalledMemory,
+                        usage: r.reply.usage,
+                        createdAt: r.reply.createdAt,
+                        errorMessage: r.reply.errorMessage
+                    )
                     msgs.append(q)
                     msgs.append(a)
                     prevId = aId
@@ -2512,8 +2546,7 @@ final class ChatStore: ObservableObject {
                     rootMessageId: msgs.first?.id,
                     messages: msgs,
                     createdAt: session.createdAt,
-                    updatedAt: Date(),
-                    hasLoadedMessages: true
+                    updatedAt: Date()
                 )
                 let fileName = DeepSeekZipExporter.singleSessionFileName(title: partial.title)
                 return try DeepSeekZipExporter.writeTemporaryZipFile(fileName: fileName, sessions: [partial])
