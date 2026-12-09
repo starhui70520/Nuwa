@@ -112,9 +112,8 @@ final class StressTests: XCTestCase {
         let searchPill = app.buttons["nuwa.composer.searchToggle"]
 
         for iteration in 0..<6 {
-            // 1. Open Session Drawer, scroll sessions, and switch conversations.
-            XCTAssertTrue(drawerBtn.waitForExistence(timeout: 8), "Drawer button missing on iteration \(iteration)")
-            drawerBtn.tap()
+            // 1. Open Session Drawer (if not already open), scroll sessions, and switch conversations.
+            openDrawerIfNeeded(drawerButton: drawerBtn, context: "iteration \(iteration)")
 
             let sessionRows = app.buttons.matching(identifier: "nuwa.drawer.sessionRow")
             XCTAssertTrue(
@@ -149,8 +148,7 @@ final class StressTests: XCTestCase {
             }
 
             // 3. Open Drawer -> Settings -> cycle through core Settings subpages & close.
-            XCTAssertTrue(drawerBtn.waitForExistence(timeout: 5))
-            drawerBtn.tap()
+            openDrawerIfNeeded(drawerButton: drawerBtn, context: "before settings iteration \(iteration)")
             let settingsBtn = app.buttons["nuwa.drawer.settingsButton"]
             XCTAssertTrue(settingsBtn.waitForExistence(timeout: 5), "Drawer settings button missing")
             settingsBtn.tap()
@@ -177,6 +175,10 @@ final class StressTests: XCTestCase {
 
             settingsClose.tap()
             assertAppAlive("Dismiss settings iteration #\(iteration)")
+
+            // Closing Settings returns to the open Drawer; close Drawer cleanly before interacting with main chat.
+            closeDrawerIfOpen(drawerButton: drawerBtn)
+            assertAppAlive("Close drawer after settings iteration #\(iteration)")
 
             // 4. Toggle composer mode pills & TTS header toggle.
             if thinkingPill.exists && thinkingPill.isHittable { thinkingPill.tap() }
@@ -291,6 +293,31 @@ final class StressTests: XCTestCase {
     }
 
     // MARK: - Helpers
+
+    private func openDrawerIfNeeded(drawerButton: XCUIElement, context: String) {
+        let settingsBtn = app.buttons["nuwa.drawer.settingsButton"]
+        if settingsBtn.exists && settingsBtn.isHittable {
+            return
+        }
+        XCTAssertTrue(drawerButton.waitForExistence(timeout: 8), "Drawer button missing (\(context))")
+        drawerButton.tap()
+        _ = settingsBtn.waitForExistence(timeout: 4)
+    }
+
+    private func closeDrawerIfOpen(drawerButton: XCUIElement) {
+        let settingsBtn = app.buttons["nuwa.drawer.settingsButton"]
+        guard settingsBtn.waitForExistence(timeout: 2) && settingsBtn.isHittable else { return }
+        if drawerButton.exists && drawerButton.isHittable {
+            drawerButton.tap()
+        } else {
+            let rightEdge = app.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.5))
+            rightEdge.tap()
+        }
+        let deadline = Date().addingTimeInterval(3)
+        while settingsBtn.exists && settingsBtn.isHittable && Date() < deadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.15))
+        }
+    }
 
     private func composerInputElement() -> XCUIElement {
         let textView = app.textViews["nuwa.composer.input"]

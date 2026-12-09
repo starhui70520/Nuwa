@@ -298,11 +298,30 @@ jobs:
           OS_VERSION: ${{ steps.ftl_device.outputs.os_version }}
           TIMEOUT: ${{ inputs.timeout || '15m' }}
         run: |
+          set +e
           gcloud firebase test ios run \
             --project nuwa-app \
             --test DerivedData/ios-tests.zip \
             --device "model=${MODEL_ID},version=${OS_VERSION},locale=zh_CN,orientation=portrait" \
-            --timeout "${TIMEOUT}"
+            --timeout "${TIMEOUT}" 2>&1 | tee "${RUNNER_TEMP}/ftl_run.log"
+          FTL_EXIT=${PIPESTATUS[0]}
+          set -e
+
+          GCS_BROWSER_URL=$(grep -Eo 'https://console\.developers\.google\.com/storage/browser/[^]]+' "${RUNNER_TEMP}/ftl_run.log" | head -n 1 || true)
+          if [ -n "$GCS_BROWSER_URL" ]; then
+            GCS_PATH="gs://${GCS_BROWSER_URL#https://console.developers.google.com/storage/browser/}"
+            echo "=== Firebase Test Lab JUnit XML & Performance Metrics ==="
+            for XML_OBJ in $(gcloud storage ls "${GCS_PATH}**/test_result_*.xml" 2>/dev/null || true); do
+              echo "--- ${XML_OBJ} ---"
+              gcloud storage cat "${XML_OBJ}" || true
+            done
+            for LOG_OBJ in $(gcloud storage ls "${GCS_PATH}**/xcodebuild_output.log" 2>/dev/null || true); do
+              echo "--- Metrics & Test Summary (${LOG_OBJ}) ---"
+              gcloud storage cat "${LOG_OBJ}" | grep -E "Test Case '|measured \[|Assertion Failure|error: -\[" || true
+            done
+          fi
+
+          exit "${FTL_EXIT}"
 
       - name: Cleanup temporary keychain & provisioning profiles
         if: always()
