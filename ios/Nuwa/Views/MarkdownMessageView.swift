@@ -11,7 +11,7 @@ private struct MarkdownBlock: Identifiable {
         case blockquote(attributed: AttributedString)
         case code(language: String, code: String)
         case math(formula: String)
-        case table(headers: [String], rows: [[String]])
+        case table(headers: [AttributedString], rows: [[AttributedString]])
         case divider
     }
 
@@ -184,8 +184,35 @@ private enum MarkdownParseCache {
         }
     }
 
+    private static func mayContainInlineMarkdown(_ raw: String) -> Bool {
+        let check: (UnsafeBufferPointer<UInt8>) -> Bool = { buf in
+            for b in buf {
+                switch b {
+                case 0x2A, // '*'
+                     0x5F, // '_'
+                     0x60, // '`'
+                     0x5B, // '['
+                     0x7E, // '~'
+                     0x5C, // '\\'
+                     0x24, // '$'
+                     0x3C, // '<'
+                     0x3A: // ':' (for autolinks like https://)
+                    return true
+                default:
+                    continue
+                }
+            }
+            return false
+        }
+        return raw.utf8.withContiguousStorageIfAvailable(check) ?? Array(raw.utf8).withUnsafeBufferPointer(check)
+    }
+
     static func inlineAttributed(_ rawInput: String, cacheable: Bool = true, darkMode: Bool = false) -> AttributedString {
         let raw = cleanCitationTags(rawInput)
+        // Fast path: plain text with zero Markdown/LaTeX/link characters bypasses cmark + inlineCache entirely.
+        if !mayContainInlineMarkdown(raw) {
+            return AttributedString(raw)
+        }
         let key = compactKey(prefix: darkMode ? "D" : "L", text: raw)
         if let cached = inlineCache.object(forKey: key) { return cached.value }
 
@@ -604,10 +631,15 @@ private enum MarkdownParseCache {
                     rows.append(splitTableRow(rowLine))
                     idx += 1
                 }
+                let canCacheCells = !isStreaming || (idx < lines.count)
+                let parsedHeaders = headers.map { inlineAttributed($0, cacheable: canCacheCells, darkMode: darkMode) }
+                let parsedRows = rows.map { row in
+                    row.map { inlineAttributed($0, cacheable: canCacheCells, darkMode: darkMode) }
+                }
                 result.append(MarkdownBlock(
                     id: nextId,
                     signature: tableSignature(headers: headers, rows: rows),
-                    kind: .table(headers: headers, rows: rows)
+                    kind: .table(headers: parsedHeaders, rows: parsedRows)
                 ))
                 nextId += 1
                 continue
@@ -952,7 +984,7 @@ private struct MarkdownBlockRowView: View, Equatable {
             LatexRendererView(formula: formula, baseFontSize: fontSize, isStreaming: blockIsLiveTail)
 
         case .table(let headers, let rows):
-            MarkdownTableView(headers: headers, rows: rows, fontSize: fontSize * 0.9375, darkMode: darkMode)
+            MarkdownTableView(headers: headers, rows: rows, fontSize: fontSize * 0.9375)
 
         case .divider:
             Divider()
@@ -974,10 +1006,9 @@ private struct ConditionalTextSelection: ViewModifier {
 }
 
 private struct MarkdownTableView: View {
-    let headers: [String]
-    let rows: [[String]]
+    let headers: [AttributedString]
+    let rows: [[AttributedString]]
     let fontSize: Double
-    let darkMode: Bool
 
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
@@ -1011,7 +1042,7 @@ private struct MarkdownTableView: View {
                 Divider().gridCellUnsizedAxes(.horizontal)
                 GridRow {
                     ForEach(0..<max(headers.count, row.count), id: \.self) { column in
-                        tableCell(column < row.count ? row[column] : "")
+                        tableCell(column < row.count ? row[column] : AttributedString())
                     }
                 }
                 .background(rowBackground(index))
@@ -1032,18 +1063,18 @@ private struct MarkdownTableView: View {
         }
     }
 
-    private func legacyRow(_ values: [String], columns: Int, isHeader: Bool = false) -> some View {
+    private func legacyRow(_ values: [AttributedString], columns: Int, isHeader: Bool = false) -> some View {
         HStack(spacing: 0) {
             ForEach(0..<columns, id: \.self) { column in
                 NuwaLegacyGridCell(column: column) {
-                    tableCell(column < values.count ? values[column] : "", isHeader: isHeader)
+                    tableCell(column < values.count ? values[column] : AttributedString(), isHeader: isHeader)
                 }
             }
         }
     }
 
-    private func tableCell(_ value: String, isHeader: Bool = false) -> some View {
-        Text(MarkdownParseCache.inlineAttributed(value, darkMode: darkMode))
+    private func tableCell(_ value: AttributedString, isHeader: Bool = false) -> some View {
+        Text(value)
             .font(.system(size: fontSize, weight: isHeader ? .semibold : .regular))
             .foregroundStyle(Color.nuwaLabelPrimary)
             .padding(.horizontal, 10)
@@ -1128,6 +1159,9 @@ private struct CodeBlockView: View {
                 .strokeBorder(Color.nuwaControlBorder, lineWidth: 0.9)
         )
         .padding(.vertical, 2)
+        .nuwaOnChange(of: code) { _ in
+            if copied { copied = false }
+        }
     }
 }
 

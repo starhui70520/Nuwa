@@ -415,6 +415,12 @@ private struct TimelineCollection<Row: View>: UIViewRepresentable {
                         reloadedFromEmpty = true
                         dataSource.applySnapshotUsingReloadData(snapshot)
                         if sessionSwitched {
+                            // Jump straight to the last item BEFORE layoutIfNeeded() so UIKit never wastes CPU
+                            // dequeuing, parsing Markdown/LaTeX, and self-sizing unseen top cells 0..8 on 2,400-msg sessions.
+                            if !uniqueIds.isEmpty && view.bounds.width > 0 && view.bounds.height > 0 {
+                                let lastIP = IndexPath(item: uniqueIds.count - 1, section: 0)
+                                view.scrollToItem(at: lastIP, at: .bottom, animated: false)
+                            }
                             view.setNeedsLayout()
                             view.layoutIfNeeded()
                             view.jump(toBottom: true, animated: false)
@@ -853,9 +859,9 @@ private final class TimelineCell<Row: View>: UICollectionViewCell, LegacySelfSiz
         super.prepareForReuse()
         key = nil
         lastInvalidatedLegacyHeight = 0
-        if #available(iOS 16.0, *) {
-            contentConfiguration = nil
-        } else {
+        // Keep UIHostingContentView alive across cell reuse on iOS 16+ so UIKit reuses the
+        // existing SwiftUI AttributeGraph instead of destroying & rebuilding it on every scroll cell.
+        if #available(iOS 16.0, *) {} else {
             legacyHost?.rootView = AnyView(EmptyView())
         }
     }
@@ -867,7 +873,6 @@ private final class TimelineCell<Row: View>: UICollectionViewCell, LegacySelfSiz
         let wrapped = row
             .environment(\.colorScheme, key.colorScheme)
             .environment(\.nuwaFontScale, CGFloat(key.fontSize / 16.0))
-            .id(key.message.id)
         if #available(iOS 16.0, *) {
             contentConfiguration = UIHostingConfiguration {
                 wrapped

@@ -171,70 +171,9 @@ enum NuwaFont {
     static func badge(_ scale: CGFloat = 1.0) -> Font { .system(size: 12 * clampedScale(scale), weight: .medium) }
 }
 
-@MainActor
-private final class TactilePressTracker: ObservableObject {
-    @Published private(set) var visualPressed = false
-
-    private var lastRawPressed = false
-    private var pressBeganAt: CFTimeInterval = 0
-    private var releaseGeneration: UInt64 = 0
-
-    func observe(isPressed: Bool, reduceMotion: Bool, isRow: Bool) {
-        guard isPressed != lastRawPressed else { return }
-        lastRawPressed = isPressed
-
-        if isPressed {
-            releaseGeneration &+= 1
-            pressBeganAt = CACurrentMediaTime()
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                if !self.visualPressed {
-                    var tx = Transaction(
-                        animation: reduceMotion
-                            ? nil
-                            : .spring(response: 0.16, dampingFraction: isRow ? 0.78 : 0.68, blendDuration: 0)
-                    )
-                    tx.disablesAnimations = false
-                    withTransaction(tx) {
-                        self.visualPressed = true
-                    }
-                }
-            }
-        } else {
-            let gen = releaseGeneration
-            let began = pressBeganAt
-            let elapsed = began > 0 ? (CACurrentMediaTime() - began) : 0
-            let remaining = max(0.085, 0.105 - elapsed)
-            DispatchQueue.main.asyncAfter(deadline: .now() + remaining) { [weak self] in
-                guard let self, self.releaseGeneration == gen else { return }
-                var tx = Transaction(
-                    animation: reduceMotion
-                        ? nil
-                        : .spring(
-                            response: isRow ? 0.28 : 0.34,
-                            dampingFraction: isRow ? 0.70 : 0.50,
-                            blendDuration: 0
-                        )
-                )
-                tx.disablesAnimations = false
-                withTransaction(tx) {
-                    self.visualPressed = false
-                }
-            }
-        }
-    }
-
-    func resetImmediate() {
-        releaseGeneration &+= 1
-        lastRawPressed = false
-        if visualPressed {
-            visualPressed = false
-        }
-    }
-}
-
 /// Crisp, zero-latency elastic spring button style that reliably renders press & rebound physics
 /// even on sub-50ms quick taps inside `ScrollView` / `UICollectionView` on iOS 15–27.
+/// Uses pure value-type `@State` (zero per-button `ObservableObject` / Combine allocations during scrolling).
 struct NuwaTactileButtonStyle: ButtonStyle {
     var pressedScale: CGFloat = 0.90
     var pressedOpacity: Double = 0.80
@@ -259,7 +198,9 @@ struct NuwaTactileButtonStyle: ButtonStyle {
         let highlightCornerRadius: CGFloat
 
         @Environment(\.accessibilityReduceMotion) private var reduceMotion
-        @StateObject private var tracker = TactilePressTracker()
+        @State private var visualPressed = false
+        @State private var pressBeganAt: CFTimeInterval = 0
+        @State private var releaseGeneration: UInt64 = 0
 
         private var isRow: Bool { pressedScale >= 0.975 }
 
@@ -267,22 +208,66 @@ struct NuwaTactileButtonStyle: ButtonStyle {
             isRow ? pressedScale : min(pressedScale, 0.90)
         }
 
-        var body: some View {
-            let _ = tracker.observe(isPressed: configuration.isPressed, reduceMotion: reduceMotion, isRow: isRow)
-            let activePressed = tracker.visualPressed
+        private func handlePressedChange(_ isPressed: Bool) {
+            if isPressed {
+                releaseGeneration &+= 1
+                pressBeganAt = CACurrentMediaTime()
+                if !visualPressed {
+                    var tx = Transaction(
+                        animation: reduceMotion
+                            ? nil
+                            : .spring(response: 0.16, dampingFraction: isRow ? 0.78 : 0.68, blendDuration: 0)
+                    )
+                    tx.disablesAnimations = false
+                    withTransaction(tx) {
+                        visualPressed = true
+                    }
+                }
+            } else {
+                let gen = releaseGeneration
+                let began = pressBeganAt
+                let elapsed = began > 0 ? (CACurrentMediaTime() - began) : 0
+                let remaining = max(0.085, 0.105 - elapsed)
+                let noMotion = reduceMotion
+                let rowStyle = isRow
+                DispatchQueue.main.asyncAfter(deadline: .now() + remaining) {
+                    guard releaseGeneration == gen else { return }
+                    var tx = Transaction(
+                        animation: noMotion
+                            ? nil
+                            : .spring(
+                                response: rowStyle ? 0.28 : 0.34,
+                                dampingFraction: rowStyle ? 0.70 : 0.50,
+                                blendDuration: 0
+                            )
+                    )
+                    tx.disablesAnimations = false
+                    withTransaction(tx) {
+                        visualPressed = false
+                    }
+                }
+            }
+        }
 
+        var body: some View {
             configuration.label
                 .background {
-                    if showHighlightFill && activePressed {
+                    if showHighlightFill && visualPressed {
                         RoundedRectangle(cornerRadius: highlightCornerRadius, style: .continuous)
                             .fill(Color.primary.opacity(0.065))
                             .allowsHitTesting(false)
                     }
                 }
-                .scaleEffect(activePressed && !reduceMotion ? effectiveScale : 1.0)
-                .opacity(activePressed ? pressedOpacity : 1.0)
+                .scaleEffect(visualPressed && !reduceMotion ? effectiveScale : 1.0)
+                .opacity(visualPressed ? pressedOpacity : 1.0)
+                .nuwaOnChange(of: configuration.isPressed) { isPressed in
+                    handlePressedChange(isPressed)
+                }
                 .onDisappear {
-                    tracker.resetImmediate()
+                    releaseGeneration &+= 1
+                    if visualPressed {
+                        visualPressed = false
+                    }
                 }
         }
     }

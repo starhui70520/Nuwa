@@ -1114,6 +1114,7 @@ struct ChatView: View {
                             editingMessageId = nil
                         }
                     )
+                    .id(message.id)
                 } else {
                     if !message.content.isEmpty {
                         HStack {

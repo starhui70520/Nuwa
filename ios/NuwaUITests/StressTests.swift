@@ -357,6 +357,10 @@ final class StressTests: XCTestCase {
                 visualBtn.tap()
             }
             closeSettingsAndDrawer(drawerButton: drawerBtn)
+        } else {
+            // Brief settle before attaching XCTCPUMetric on iOS 18.3 to avoid Apple's MetricMeasurement
+            // cold-attach race in -[MXMMetric willStartAtEstimatedTime:] (outside measured block).
+            RunLoop.current.run(until: Date().addingTimeInterval(1.0))
         }
 
         let options = XCTMeasureOptions()
