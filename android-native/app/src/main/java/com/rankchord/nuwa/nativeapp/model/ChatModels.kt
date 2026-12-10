@@ -306,6 +306,8 @@ data class ChatMessage(
     val latestReminder: String? = null,
     val recalledMemory: RecalledMemory? = null,
     val usage: MessageTokenUsage? = null,
+    val model: String? = null,
+    val billingSource: String? = null, // "rankai" | "deepseek" | null
     val createdAt: Long = System.currentTimeMillis(),
     val errorMessage: String? = null,
 ) {
@@ -314,8 +316,20 @@ data class ChatMessage(
     val fullTextContent: String
         get() {
             if (role == "assistant" && blocks.isNotEmpty()) {
-                val joined = blocks.mapNotNull { (it as? ReplyBlock.Text)?.text }.joinToString("")
-                if (joined.isNotEmpty()) return joined
+                var firstText: String? = null
+                var count = 0
+                for (b in blocks) {
+                    if (b is ReplyBlock.Text && b.text.isNotEmpty()) {
+                        count += 1
+                        if (count == 1) firstText = b.text
+                    }
+                }
+                if (count == 1) return firstText!!
+                if (count > 1) {
+                    return buildString {
+                        for (b in blocks) if (b is ReplyBlock.Text && b.text.isNotEmpty()) append(b.text)
+                    }
+                }
             }
             return content
         }
@@ -323,10 +337,25 @@ data class ChatMessage(
     val fullThinkingContent: String
         get() {
             if (role == "assistant" && blocks.isNotEmpty()) {
-                val joined = blocks.mapNotNull { (it as? ReplyBlock.Thinking)?.text }
-                    .filter { it.isNotEmpty() }
-                    .joinToString("\n")
-                if (joined.isNotEmpty()) return joined
+                var firstThink: String? = null
+                var count = 0
+                for (b in blocks) {
+                    if (b is ReplyBlock.Thinking && b.text.isNotEmpty()) {
+                        count += 1
+                        if (count == 1) firstThink = b.text
+                    }
+                }
+                if (count == 1) return firstThink!!
+                if (count > 1) {
+                    return buildString {
+                        var first = true
+                        for (b in blocks) if (b is ReplyBlock.Thinking && b.text.isNotEmpty()) {
+                            if (!first) append('\n')
+                            append(b.text)
+                            first = false
+                        }
+                    }
+                }
             }
             return reasoning
         }
@@ -450,8 +479,14 @@ data class ChatSession(
         if (messages.isEmpty()) return emptyList()
         val norm = normalizedTree()
         val byId = LinkedHashMap<String, ChatMessage>(norm.messages.size * 2)
+        val lastChildByParent = HashMap<String?, String>(norm.messages.size * 2)
         for (m in norm.messages) {
-            if (m.id !in byId) byId[m.id] = m
+            if (m.id !in byId) {
+                byId[m.id] = m
+                if (m.parentId != null) {
+                    lastChildByParent[m.parentId] = m.id
+                }
+            }
         }
         val rootId = norm.rootMessageId?.takeIf { it in byId } ?: norm.messages.first().id
         val out = ArrayList<ChatMessage>(norm.messages.size)
@@ -463,8 +498,8 @@ data class ChatSession(
             cursor = if (nextId != null && nextId in byId) {
                 nextId
             } else {
-                // Fallback: if selectedChildId missing, look for last child whose parentId == msg.id
-                norm.messages.lastOrNull { it.parentId == msg.id && it.id in byId }?.id
+                // O(1) pre-indexed fallback instead of O(N^2) linear scan on 2,000+ message sessions
+                lastChildByParent[msg.id]?.takeIf { it in byId }
             }
         }
         return if (out.isEmpty()) norm.messages else out

@@ -19,8 +19,10 @@ import com.rankchord.nuwa.nativeapp.service.AttachmentStore
 import com.rankchord.nuwa.nativeapp.service.ContextCompaction
 import com.rankchord.nuwa.nativeapp.service.ProjectedContextItem
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -318,7 +320,7 @@ class AiStreamClient(private val attachmentStore: AttachmentStore? = null) {
             }
         }
         awaitClose { job.cancel() }
-    }
+    }.buffer(Channel.UNLIMITED)
 
     private fun executeAnthropicStream(
         params: StreamChatParams,
@@ -477,8 +479,10 @@ class AiStreamClient(private val attachmentStore: AttachmentStore? = null) {
                 "message_start" -> {
                     obj.optJSONObject("message")?.optJSONObject("usage")?.let { u ->
                         val inp = u.optInt("input_tokens", 0) + u.optInt("cache_creation_input_tokens", 0) + u.optInt("cache_read_input_tokens", 0)
-                        val cached = u.optInt("cache_read_input_tokens", 0).takeIf { it > 0 }
-                        val out = if (u.has("output_tokens")) u.optInt("output_tokens") else null
+                        val cached = if (u.has("cache_read_input_tokens") && !u.isNull("cache_read_input_tokens")) {
+                            u.optInt("cache_read_input_tokens", 0).takeIf { it > 0 || inp > 0 }
+                        } else null
+                        val out = if (u.has("output_tokens") && !u.isNull("output_tokens")) u.optInt("output_tokens") else null
                         emit(StreamEvent.Usage(inp.takeIf { it > 0 }, out, cached))
                     }
                 }
@@ -528,8 +532,10 @@ class AiStreamClient(private val attachmentStore: AttachmentStore? = null) {
                 "message_delta" -> {
                     obj.optJSONObject("usage")?.let { u ->
                         val inp = u.optInt("input_tokens", 0) + u.optInt("cache_creation_input_tokens", 0) + u.optInt("cache_read_input_tokens", 0)
-                        val cached = u.optInt("cache_read_input_tokens", 0).takeIf { it > 0 }
-                        val out = if (u.has("output_tokens")) u.optInt("output_tokens") else null
+                        val cached = if (u.has("cache_read_input_tokens") && !u.isNull("cache_read_input_tokens")) {
+                            u.optInt("cache_read_input_tokens", 0).takeIf { it > 0 || inp > 0 }
+                        } else null
+                        val out = if (u.has("output_tokens") && !u.isNull("output_tokens")) u.optInt("output_tokens") else null
                         emit(StreamEvent.Usage(inp.takeIf { it > 0 }, out, cached))
                     }
                     obj.optJSONObject("delta")?.let { d ->
@@ -705,9 +711,11 @@ class AiStreamClient(private val attachmentStore: AttachmentStore? = null) {
             }
         }
 
-        // Allocate image budget current turn first, then reverse history
+        // Allocate image & inline text-file budgets current turn first, then reverse history
+        // so 400+ images & multi-MB novel files NEVER OOM request JSON construction!
         var totalImgBudget = params.imageCap
         var inlineImgBudget = min(MAX_OPENAI_INLINE_IMAGES, totalImgBudget)
+        var inlineTextBudgetChars = MAX_TOTAL_OPENAI_INLINE_TEXT_CHARS
         val builtTurnContents = arrayOfNulls<Any>(rawTurns.size)
 
         for (idx in rawTurns.indices.reversed()) {
@@ -737,15 +745,23 @@ class AiStreamClient(private val attachmentStore: AttachmentStore? = null) {
                 } else {
                     if (allowFileBlocks && usableServerId) {
                         parts.put(makeOpenAIFilePart(f.serverId!!, fileStyle))
-                    } else {
-                        val inlined = attachmentStore?.readInlineTextFile(f)
+                    } else if (inlineTextBudgetChars > 4_096) {
+                        val perFileBytes = minOf(AttachmentStore.MAX_INLINE_TEXT_FILE_BYTES, inlineTextBudgetChars.toLong() * 2L)
+                        val inlined = attachmentStore?.readInlineTextFile(f, maxBytes = perFileBytes)
                         if (inlined != null) {
+                            val clamped = if (inlined.length > inlineTextBudgetChars) {
+                                inlined.substring(0, inlineTextBudgetChars) + "\n...[已达单次内联上限]"
+                            } else inlined
+                            inlineTextBudgetChars = (inlineTextBudgetChars - clamped.length).coerceAtLeast(0)
                             if (extraText.isNotEmpty()) extraText.append("\n\n")
-                            extraText.append(inlined)
+                            extraText.append(clamped)
                         } else if (idx < rawTurns.lastIndex) {
                             if (extraText.isNotEmpty()) extraText.append("\n")
                             extraText.append("[附件: ${f.name}]")
                         }
+                    } else {
+                        if (extraText.isNotEmpty()) extraText.append("\n")
+                        extraText.append("[历史附件: ${f.name} (${AttachmentStore.formatFileSize(f.size)})]")
                     }
                 }
             }
@@ -1196,8 +1212,9 @@ class AiStreamClient(private val attachmentStore: AttachmentStore? = null) {
             }
             obj.optJSONObject("usageMetadata")?.let { u ->
                 val inp = u.optInt("promptTokenCount", 0).takeIf { it > 0 }
+                val cached = u.optInt("cachedContentTokenCount", 0).takeIf { it > 0 }
                 val out = (u.optInt("candidatesTokenCount", 0) + u.optInt("thoughtsTokenCount", 0)).takeIf { it > 0 }
-                emit(StreamEvent.Usage(inp, out))
+                emit(StreamEvent.Usage(inp, out, cached))
             }
             val blockReason = obj.optJSONObject("promptFeedback")?.optNullable("blockReason")
             if (blockReason != null) {
@@ -1653,6 +1670,7 @@ class AiStreamClient(private val attachmentStore: AttachmentStore? = null) {
         const val FILES_BETA_HEADER = "files-api-2025-04-14"
         const val MAX_REQUEST_IMAGES = 600
         const val MAX_OPENAI_INLINE_IMAGES = 16
+        const val MAX_TOTAL_OPENAI_INLINE_TEXT_CHARS = 320_000
 
         fun normalizeOrigin(raw: String): String {
             val clean = raw.trim().trimEnd('/')

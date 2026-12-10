@@ -53,9 +53,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -87,6 +89,7 @@ import com.rankchord.nuwa.nativeapp.ui.theme.NuwaProvideFontScale
 import com.rankchord.nuwa.nativeapp.ui.theme.NuwaSystemThemeFonts
 import com.rankchord.nuwa.nativeapp.ui.theme.nuwaGlassSurface
 import com.rankchord.nuwa.nativeapp.ui.theme.nuwaPillSurface
+import com.rankchord.nuwa.nativeapp.ui.theme.nuwaSheetTopDetent
 import kotlinx.coroutines.delay
 import java.net.URI
 
@@ -222,23 +225,81 @@ sealed class NuwaMdBlock {
     }
 }
 
-private class NuwaMemCache<K : Any, V : Any>(private val maxEntries: Int) {
-    private val map = object : LinkedHashMap<K, V>(maxEntries, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<K, V>?): Boolean = size > maxEntries
-    }
+private class NuwaMemCache<K : Any, V : Any>(
+    private val maxEntries: Int,
+    private val maxWeight: Int,
+    private val weightOf: (K, V) -> Int,
+) {
+    private val map = LinkedHashMap<K, V>(minOf(maxEntries, 128), 0.75f, true)
+    private var currentWeight = 0
 
     @Synchronized
     fun get(key: K): V? = map[key]
 
     @Synchronized
     fun put(key: K, value: V) {
-        map[key] = value
+        val w = weightOf(key, value).coerceAtLeast(1)
+        if (w > maxWeight) return
+        val prev = map.put(key, value)
+        if (prev != null) {
+            currentWeight -= weightOf(key, prev).coerceAtLeast(1)
+        }
+        currentWeight += w
+        trimToBudget(maxEntries, maxWeight)
+    }
+
+    @Synchronized
+    fun trimToFraction(fraction: Float) {
+        val targetEntries = (maxEntries * fraction).toInt().coerceAtLeast(0)
+        val targetWeight = (maxWeight * fraction).toInt().coerceAtLeast(0)
+        trimToBudget(targetEntries, targetWeight)
+    }
+
+    @Synchronized
+    fun clear() {
+        map.clear()
+        currentWeight = 0
+    }
+
+    private fun trimToBudget(entryLimit: Int, weightLimit: Int) {
+        val iter = map.entries.iterator()
+        while (iter.hasNext() && (map.size > entryLimit || currentWeight > weightLimit)) {
+            val eldest = iter.next()
+            currentWeight -= weightOf(eldest.key, eldest.value).coerceAtLeast(1)
+            iter.remove()
+        }
+        if (currentWeight < 0) currentWeight = 0
     }
 }
 
-private val markdownBlocksCache = NuwaMemCache<String, List<NuwaMdBlock>>(256)
-private val inlineAnnotatedCache = NuwaMemCache<String, AnnotatedString>(1024)
-private val codeHighlightCache = NuwaMemCache<String, AnnotatedString>(128)
+// Strict character-budgeted LRU caches so 100k+ char novels can never quietly bloat Java heap!
+private val markdownBlocksCache = NuwaMemCache<String, List<NuwaMdBlock>>(
+    maxEntries = 128,
+    maxWeight = 320_000,
+    weightOf = { k, _ -> k.length },
+)
+private val inlineAnnotatedCache = NuwaMemCache<String, AnnotatedString>(
+    maxEntries = 512,
+    maxWeight = 240_000,
+    weightOf = { k, _ -> k.length },
+)
+private val codeHighlightCache = NuwaMemCache<String, AnnotatedString>(
+    maxEntries = 64,
+    maxWeight = 120_000,
+    weightOf = { k, _ -> k.length },
+)
+
+fun trimMarkdownMemoryCaches(aggressive: Boolean) {
+    if (aggressive) {
+        markdownBlocksCache.clear()
+        inlineAnnotatedCache.clear()
+        codeHighlightCache.clear()
+    } else {
+        markdownBlocksCache.trimToFraction(0.35f)
+        inlineAnnotatedCache.trimToFraction(0.35f)
+        codeHighlightCache.trimToFraction(0.35f)
+    }
+}
 
 fun parseMarkdownBlocksCached(rawInput: String): List<NuwaMdBlock> {
     if (rawInput.isEmpty()) return emptyList()
@@ -251,6 +312,111 @@ fun parseMarkdownBlocksCached(rawInput: String): List<NuwaMdBlock> {
     }
     return parsed
 }
+
+/**
+ * Splits an actively streaming Markdown reply into:
+ * - `first` (`stablePrefix`): immutable completed blocks before the last top-level blank line
+ *   (outside open code fences / display math blocks / tables), so they are parsed once and never re-parsed.
+ * - `second` (`activeTail`): only the currently growing last paragraph or open block (typically < 200 chars).
+ */
+fun splitStreamingMarkdownPrefix(raw: String): Pair<String, String> {
+    if (raw.isEmpty()) return "" to ""
+    val n = raw.length
+    var i = 0
+    var inCode = false
+    var fenceChar = ' '
+    var fenceLen = 0
+    var inDisplayMath = false
+    var lastSafeSplit = 0
+
+    while (i < n) {
+        val lineStart = i
+        while (i < n && raw[i] != '\n') i += 1
+        val lineEnd = if (i > lineStart && raw[i - 1] == '\r') i - 1 else i
+        val nextLineStart = if (i < n && raw[i] == '\n') i + 1 else i
+
+        // Trim leading/trailing spaces on this line without allocating substrings unless needed
+        var s = lineStart
+        while (s < lineEnd && (raw[s] == ' ' || raw[s] == '\t')) s += 1
+        var e = lineEnd
+        while (e > s && (raw[e - 1] == ' ' || raw[e - 1] == '\t')) e -= 1
+
+        if (s == e) {
+            // Blank line: safe split boundary if outside code fence & display math and next line isn't a table row
+            if (!inCode && !inDisplayMath && nextLineStart < n) {
+                var ns = nextLineStart
+                while (ns < n && (raw[ns] == ' ' || raw[ns] == '\t')) ns += 1
+                if (ns < n && raw[ns] != '|') {
+                    lastSafeSplit = nextLineStart
+                }
+            }
+            i = nextLineStart
+            continue
+        }
+
+        val firstCh = raw[s]
+        if (!inCode && !inDisplayMath && (firstCh == '`' || firstCh == '~')) {
+            var count = 0
+            while (s + count < e && raw[s + count] == firstCh) count += 1
+            if (count >= 3) {
+                val after = raw.substring(s + count, e)
+                val token = firstCh.toString().repeat(count)
+                val isSingleLineClosed = after.endsWith(token) && after.length > count
+                if (!isSingleLineClosed && (firstCh == '~' || !after.contains('`'))) {
+                    inCode = true
+                    fenceChar = firstCh
+                    fenceLen = count
+                }
+                i = nextLineStart
+                continue
+            }
+        } else if (inCode && firstCh == fenceChar) {
+            var count = 0
+            while (s + count < e && raw[s + count] == fenceChar) count += 1
+            if (count >= fenceLen && s + count == e) {
+                inCode = false
+                fenceLen = 0
+            }
+            i = nextLineStart
+            continue
+        }
+
+        if (!inCode) {
+            val trimmedLen = e - s
+            if (!inDisplayMath) {
+                if (trimmedLen >= 2 && raw[s] == '$' && raw[s + 1] == '$') {
+                    val closesSameLine = trimmedLen >= 4 && raw[e - 2] == '$' && raw[e - 1] == '$'
+                    if (!closesSameLine) inDisplayMath = true
+                } else if (trimmedLen >= 2 && raw[s] == '\\' && raw[s + 1] == '[') {
+                    val closesSameLine = trimmedLen >= 4 && raw[e - 2] == '\\' && raw[e - 1] == ']'
+                    if (!closesSameLine) inDisplayMath = true
+                }
+            } else {
+                if ((trimmedLen >= 2 && raw[e - 2] == '$' && raw[e - 1] == '$') ||
+                    (trimmedLen >= 2 && raw[e - 2] == '\\' && raw[e - 1] == ']')
+                ) {
+                    inDisplayMath = false
+                }
+            }
+        }
+
+        i = nextLineStart
+    }
+
+    return if (lastSafeSplit in 1 until n) {
+        raw.substring(0, lastSafeSplit) to raw.substring(lastSafeSplit)
+    } else {
+        "" to raw
+    }
+}
+
+private const val STREAM_FADE_DURATION_NANOS = 210_000_000L
+
+private data class StreamingRevealWave(
+    val start: Int,
+    val end: Int,
+    val bornNanos: Long,
+)
 
 private val CITATION_TAG_REGEX = Regex("""\[citation:(\d+)\]""")
 private val ORDERED_LIST_REGEX = Regex("""^(\d+\.)\s+(.*)$""")
@@ -889,6 +1055,7 @@ fun RenderNuwaMdBlock(
     baseTextSizeSp: Float = 16f,
     textColor: Color = LocalNuwaPalette.current.labelPrimary,
     selectable: Boolean = false,
+    isStreamingTail: Boolean = false,
 ) {
     val palette = LocalNuwaPalette.current
     when (block) {
@@ -906,6 +1073,7 @@ fun RenderNuwaMdBlock(
                 textColor = textColor,
                 bold = true,
                 selectable = selectable,
+                streamingFade = isStreamingTail,
                 modifier = Modifier.padding(top = 4.dp),
             )
         }
@@ -917,6 +1085,7 @@ fun RenderNuwaMdBlock(
                 baseTextSizeSp = baseTextSizeSp,
                 textColor = textColor,
                 selectable = selectable,
+                streamingFade = isStreamingTail,
             )
         }
 
@@ -942,6 +1111,7 @@ fun RenderNuwaMdBlock(
                     baseTextSizeSp = baseTextSizeSp * 0.9375f,
                     textColor = palette.labelSecondary,
                     selectable = selectable,
+                    streamingFade = isStreamingTail,
                 )
             }
         }
@@ -966,6 +1136,7 @@ fun RenderNuwaMdBlock(
                     baseTextSizeSp = baseTextSizeSp,
                     textColor = textColor,
                     selectable = selectable,
+                    streamingFade = isStreamingTail,
                     modifier = Modifier.weight(1f),
                 )
             }
@@ -1009,13 +1180,14 @@ fun RenderNuwaMdBlock(
 }
 
 @Composable
-private fun InlineMarkdownText(
+internal fun InlineMarkdownText(
     raw: String,
     useClassicTextView: Boolean,
     baseTextSizeSp: Float,
     textColor: Color,
     bold: Boolean = false,
     selectable: Boolean = false,
+    streamingFade: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     val palette = LocalNuwaPalette.current
@@ -1031,9 +1203,85 @@ private fun InlineMarkdownText(
             bold = bold,
             selectable = selectable,
         )
+    } else if (streamingFade) {
+        val baseAnnotated = remember(raw, palette.isDark, bold) {
+            buildInlineAnnotated(raw, palette, bold, useCache = false)
+        }
+        val fadeState = remember {
+            object {
+                var initialized = false
+                var prevLen = 0
+                val waves = ArrayList<StreamingRevealWave>(24)
+            }
+        }
+        var waveActive by remember { mutableStateOf(false) }
+        var frameNowNanos by remember { mutableLongStateOf(0L) }
+
+        val curLen = baseAnnotated.length
+        val syncNow = System.nanoTime()
+        if (!fadeState.initialized) {
+            fadeState.initialized = true
+            if (curLen in 1..48) {
+                fadeState.waves.add(StreamingRevealWave(0, curLen, syncNow))
+                waveActive = true
+            }
+            fadeState.prevLen = curLen
+        } else if (curLen > fadeState.prevLen) {
+            fadeState.waves.add(StreamingRevealWave(fadeState.prevLen, curLen, syncNow))
+            fadeState.prevLen = curLen
+            waveActive = true
+        } else if (curLen < fadeState.prevLen) {
+            fadeState.prevLen = curLen
+            val iter = fadeState.waves.iterator()
+            while (iter.hasNext()) {
+                if (iter.next().start >= curLen) iter.remove()
+            }
+        }
+
+        LaunchedEffect(waveActive) {
+            if (!waveActive) return@LaunchedEffect
+            while (true) {
+                val now = withFrameNanos { it }
+                fadeState.waves.removeAll { (now - it.bornNanos) >= STREAM_FADE_DURATION_NANOS }
+                frameNowNanos = now
+                if (fadeState.waves.isEmpty()) {
+                    waveActive = false
+                    break
+                }
+            }
+        }
+
+        val displayText = if (fadeState.waves.isEmpty()) {
+            baseAnnotated
+        } else {
+            val now = maxOf(frameNowNanos, syncNow)
+            buildAnnotatedString {
+                append(baseAnnotated)
+                for (wave in fadeState.waves) {
+                    val s = wave.start.coerceIn(0, curLen)
+                    val e = wave.end.coerceIn(0, curLen)
+                    if (e <= s) continue
+                    val progress = ((now - wave.bornNanos).coerceAtLeast(0L).toFloat() / STREAM_FADE_DURATION_NANOS.toFloat())
+                        .coerceIn(0f, 1f)
+                    val eased = 1f - (1f - progress) * (1f - progress)
+                    val alpha = (0.08f + 0.92f * eased).coerceIn(0.08f, 1f)
+                    addStyle(SpanStyle(color = textColor.copy(alpha = alpha)), s, e)
+                }
+            }
+        }
+
+        Text(
+            text = displayText,
+            modifier = modifier.fillMaxWidth(),
+            color = textColor,
+            fontSize = baseTextSizeSp.sp,
+            lineHeight = (baseTextSizeSp * 1.48f).sp,
+            fontWeight = if (bold) FontWeight.Bold else FontWeight.Normal,
+            fontFamily = if (bold) NuwaSystemThemeFonts.bold else NuwaSystemThemeFonts.regular,
+        )
     } else {
         val annotated = remember(raw, palette.isDark, bold) {
-            buildInlineAnnotated(raw, palette, bold)
+            buildInlineAnnotated(raw, palette, bold, useCache = true)
         }
         val textNode: @Composable () -> Unit = {
             Text(
@@ -1343,9 +1591,10 @@ private fun buildInlineAnnotated(
     raw: String,
     palette: NuwaPalette,
     isBoldBase: Boolean,
+    useCache: Boolean = true,
 ): AnnotatedString {
-    val cacheKey = "${palette.isDark}|$isBoldBase|$raw"
-    if (raw.length <= 4096) {
+    val cacheKey = if (useCache && raw.length <= 4096) "${palette.isDark}|$isBoldBase|$raw" else null
+    if (cacheKey != null) {
         inlineAnnotatedCache.get(cacheKey)?.let { return it }
     }
     val built = buildAnnotatedString {
@@ -1395,7 +1644,7 @@ private fun buildInlineAnnotated(
             addStyle(SpanStyle(fontFamily = NuwaSystemThemeFonts.bold, fontWeight = FontWeight.Bold), 0, length)
         }
     }
-    if (raw.length <= 4096) {
+    if (cacheKey != null) {
         inlineAnnotatedCache.put(cacheKey, built)
     }
     return built
@@ -1460,6 +1709,7 @@ fun MessageTextSelectSheet(
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(16.dp))
                     .background(palette.cardBg)
+                    .nuwaSheetTopDetent()
                     .verticalScroll(rememberScrollState())
                     .padding(16.dp),
             ) {

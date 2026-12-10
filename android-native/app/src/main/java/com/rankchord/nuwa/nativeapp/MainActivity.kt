@@ -2,6 +2,7 @@ package com.rankchord.nuwa.nativeapp
 
 import android.Manifest
 import android.app.Activity
+import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -18,8 +19,17 @@ import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Text
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -27,9 +37,15 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import com.rankchord.nuwa.nativeapp.model.AppLocale
 import com.rankchord.nuwa.nativeapp.model.ThemeMode
 import com.rankchord.nuwa.nativeapp.platform.InAppBrowserHelper
 import com.rankchord.nuwa.nativeapp.platform.MigrationWebViewActivity
@@ -39,6 +55,8 @@ import com.rankchord.nuwa.nativeapp.ui.components.AppUpdateDialog
 import com.rankchord.nuwa.nativeapp.ui.components.ExportActionSheet
 import com.rankchord.nuwa.nativeapp.ui.components.IncomingFileActionSheet
 import com.rankchord.nuwa.nativeapp.ui.components.SelectiveRoundsExportSheet
+import com.rankchord.nuwa.nativeapp.ui.components.trimFaviconMemoryCache
+import com.rankchord.nuwa.nativeapp.ui.components.trimMarkdownMemoryCaches
 import com.rankchord.nuwa.nativeapp.ui.screens.ChatScreen
 import com.rankchord.nuwa.nativeapp.ui.screens.ContextMemorySheet
 import com.rankchord.nuwa.nativeapp.ui.screens.MigrationPromptModal
@@ -47,6 +65,9 @@ import com.rankchord.nuwa.nativeapp.ui.screens.RankChordLoginSheet
 import com.rankchord.nuwa.nativeapp.ui.screens.RankChordProfileSheet
 import com.rankchord.nuwa.nativeapp.ui.screens.SettingsPage
 import com.rankchord.nuwa.nativeapp.ui.screens.SettingsScreenDialog
+import com.rankchord.nuwa.nativeapp.ui.screens.trimAvatarMemoryCache
+import com.rankchord.nuwa.nativeapp.ui.theme.LocalNuwaPalette
+import com.rankchord.nuwa.nativeapp.ui.theme.NuwaBrandLogoImage
 import com.rankchord.nuwa.nativeapp.ui.theme.NuwaNativeTheme
 import com.rankchord.nuwa.nativeapp.viewmodel.ChatViewModel
 import kotlinx.coroutines.launch
@@ -157,10 +178,13 @@ class MainActivity : ComponentActivity() {
 
             val audioPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
                 if (granted) {
-                    viewModel.speechService.startRecording(
-                        settings = state.settings,
-                        onTranscript = { viewModel.appendTranscriptToComposer(it) },
-                        onError = { viewModel.showToast(it) },
+                    // User already lifted finger to tap the system permission dialog; never auto-start legacy recording.
+                    viewModel.showToast(
+                        if (state.settings.locale == AppLocale.EN_US) {
+                            "Microphone permission granted. Hold to talk again."
+                        } else {
+                            "已获得麦克风权限，请再次按住说话"
+                        }
                     )
                 } else {
                     viewModel.showToast("需要麦克风权限才能使用语音输入")
@@ -209,8 +233,58 @@ class MainActivity : ComponentActivity() {
 
             NuwaNativeTheme(settings = state.settings) {
                 Box(modifier = Modifier.fillMaxSize()) {
-                val showOnboarding = !state.settings.hasActiveCredential && state.sessions.isEmpty() && state.historyLoaded
-                if (showOnboarding) {
+                val showOnboarding = !state.migratingLegacyData && !state.settings.hasActiveCredential && state.sessions.isEmpty() && state.historyLoaded
+                if (state.migratingLegacyData) {
+                    val palette = LocalNuwaPalette.current
+                    val prog = state.legacyMigrationProgress
+                    val detailText = when (prog?.stage) {
+                        "files" -> if (prog.filesTotal > 0) "正在迁移图片与文件附件（${prog.filesDone} / ${prog.filesTotal}）…" else "正在迁移本地附件…"
+                        "sessions" -> if (prog.sessionsTotal > 0) "正在迁移历史对话（${prog.sessionsDone} / ${prog.sessionsTotal}）…" else "正在迁移历史对话…"
+                        "vault" -> "正在核对并补全本地保险库备份…"
+                        "settings" -> "正在继承账号与偏好设置…"
+                        else -> "正在检测旧版数据，准备无损升级…"
+                    }
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(palette.chatBackground)
+                            .padding(horizontal = 32.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center,
+                    ) {
+                        NuwaBrandLogoImage(
+                            contentDescription = "Nuwa",
+                            modifier = Modifier.size(56.dp),
+                        )
+                        Spacer(modifier = Modifier.height(20.dp))
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(28.dp),
+                            strokeWidth = 2.6.dp,
+                            color = palette.brand,
+                        )
+                        Spacer(modifier = Modifier.height(16.dp))
+                        Text(
+                            text = "正在无损升级本地数据",
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.labelPrimary,
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Text(
+                            text = detailText,
+                            fontSize = 14.sp,
+                            color = palette.labelSecondary,
+                            textAlign = TextAlign.Center,
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = "请保持前台等待完成，旧版原始数据将只读保留",
+                            fontSize = 12.5.sp,
+                            color = palette.labelTertiary,
+                            textAlign = TextAlign.Center,
+                        )
+                    }
+                } else if (showOnboarding) {
                     OnboardingScreen(
                         viewModel = viewModel,
                         onLaunchDeepSeekOAuth = {
@@ -253,18 +327,6 @@ class MainActivity : ComponentActivity() {
                         },
                         onPickFiles = {
                             docPicker.launch(arrayOf("*/*"))
-                        },
-                        onStartVoiceWithPermission = {
-                            if (ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
-                                viewModel.speechService.startRecording(
-                                    settings = state.settings,
-                                    onTranscript = { viewModel.appendTranscriptToComposer(it) },
-                                    onError = { viewModel.showToast(it) },
-                                    holdToTalk = false,
-                                )
-                            } else {
-                                audioPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                            }
                         },
                         onStartHoldVoiceWithPermission = {
                             if (ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
@@ -448,6 +510,26 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         viewModel.onForeground()
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        when {
+            level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
+                level >= ComponentCallbacks2.TRIM_MEMORY_COMPLETE ||
+                level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN -> {
+                trimMarkdownMemoryCaches(aggressive = true)
+                viewModel.attachmentStore.trimThumbnailCache(aggressive = true)
+                trimFaviconMemoryCache()
+                trimAvatarMemoryCache()
+            }
+            level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE -> {
+                trimMarkdownMemoryCaches(aggressive = false)
+                viewModel.attachmentStore.trimThumbnailCache(aggressive = false)
+                trimFaviconMemoryCache()
+            }
+        }
     }
 
     override fun onNewIntent(intent: Intent) {

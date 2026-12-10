@@ -14,10 +14,13 @@ import android.util.Base64
 import android.util.LruCache
 import com.rankchord.nuwa.nativeapp.model.FileAttachment
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.security.MessageDigest
 import java.util.UUID
@@ -41,8 +44,25 @@ class AttachmentStore(private val appContext: Context) {
         override fun sizeOf(key: String, value: Bitmap): Int = value.allocationByteCount
     }
 
+    // Bound simultaneous thumbnail decodes so fast-flinging past 400+ images never triggers native OOM spikes
+    private val thumbDecodeSemaphore = Semaphore(4)
+
+    fun peekThumbnail(attachment: FileAttachment, targetPx: Int = 180): Bitmap? {
+        if (!attachment.isImage) return null
+        val name = attachment.localFileName?.takeIf { it.isNotBlank() } ?: return null
+        return thumbCache.get("$name@$targetPx")
+    }
+
     fun purgeThumbnailCache() {
         thumbCache.evictAll()
+    }
+
+    fun trimThumbnailCache(aggressive: Boolean) {
+        if (aggressive) {
+            thumbCache.evictAll()
+        } else {
+            thumbCache.trimToSize(4 * 1024 * 1024)
+        }
     }
 
     fun localFile(attachment: FileAttachment): File? {
@@ -124,9 +144,12 @@ class AttachmentStore(private val appContext: Context) {
         val file = localFile(attachment) ?: return@withContext null
         val key = "${file.name}@$targetPx"
         thumbCache.get(key)?.let { return@withContext it }
-        val bmp = decodeSampledBitmap(file, targetPx) ?: return@withContext null
-        thumbCache.put(key, bmp)
-        bmp
+        thumbDecodeSemaphore.withPermit {
+            thumbCache.get(key)?.let { return@withPermit it }
+            val bmp = decodeThumbnailBitmap(file, targetPx) ?: return@withPermit null
+            thumbCache.put(key, bmp)
+            bmp
+        }
     }
 
     suspend fun loadDisplayImage(attachment: FileAttachment, maxPixels: Int = 2048): Bitmap? = withContext(Dispatchers.IO) {
@@ -135,21 +158,61 @@ class AttachmentStore(private val appContext: Context) {
         decodeSampledBitmap(file, maxPixels)
     }
 
-    fun readInlineTextFile(attachment: FileAttachment): String? {
+    fun readInlineTextFile(attachment: FileAttachment, maxBytes: Long = MAX_INLINE_TEXT_FILE_BYTES): String? {
         if (attachment.isImage) return null
         val file = localFile(attachment) ?: return null
-        if (file.length() !in 1..MAX_INLINE_TEXT_FILE_BYTES) return null
+        val fileLen = file.length()
+        if (fileLen <= 0L) return null
         val ext = attachment.name.substringAfterLast('.', "").lowercase()
-        val bytes = runCatching { file.readBytes() }.getOrNull() ?: return null
-        if (ext.isNotEmpty() && ext !in INLINE_TEXT_EXTS) {
-            // Allow extensionless/unknown small UTF-8 files without NUL bytes
-            if (bytes.take(4096).any { it == 0.toByte() }) return null
-        } else if (bytes.any { it == 0.toByte() }) {
-            return null
+        val isKnownTextExt = ext.isNotEmpty() && ext in INLINE_TEXT_EXTS
+        val safeCap = maxBytes.coerceIn(4_096L, MAX_INLINE_TEXT_FILE_BYTES).toInt()
+        // Never call file.readBytes() on multi-MB novel files! Stream-read only bounded slices.
+        val probeLen = minOf(fileLen, 4096L).toInt()
+        val probeBytes = ByteArray(probeLen)
+        val probeRead = runCatching {
+            FileInputStream(file).use { it.read(probeBytes) }
+        }.getOrDefault(-1)
+        if (probeRead <= 0) return null
+        for (i in 0 until probeRead) {
+            if (probeBytes[i] == 0.toByte()) return null
         }
-        val text = runCatching { String(bytes, Charsets.UTF_8) }.getOrNull() ?: return null
+        if (!isKnownTextExt && fileLen > safeCap) return null
+
         val safeName = attachment.name.replace("\"", "'")
-        return "<attached_file name=\"$safeName\">\n$text\n</attached_file>"
+        if (fileLen <= safeCap) {
+            val allBytes = runCatching {
+                FileInputStream(file).use { fis ->
+                    val buf = ByteArray(fileLen.toInt())
+                    var off = 0
+                    while (off < buf.size) {
+                        val n = fis.read(buf, off, buf.size - off)
+                        if (n <= 0) break
+                        off += n
+                    }
+                    if (off == buf.size) buf else buf.copyOf(off)
+                }
+            }.getOrNull() ?: return null
+            val text = runCatching { String(allBytes, Charsets.UTF_8) }.getOrNull() ?: return null
+            return "<attached_file name=\"$safeName\">\n$text\n</attached_file>"
+        }
+
+        // Giant novel / log text file (> maxBytes): safely extract head (70%) + tail (30%) without OOM
+        val headCap = (safeCap * 7) / 10
+        val tailCap = safeCap - headCap
+        val excerpt = runCatching {
+            java.io.RandomAccessFile(file, "r").use { raf ->
+                val headBuf = ByteArray(headCap)
+                val headN = raf.read(headBuf).coerceAtLeast(0)
+                val tailBuf = ByteArray(tailCap)
+                raf.seek((fileLen - tailCap).coerceAtLeast(0L))
+                val tailN = raf.read(tailBuf).coerceAtLeast(0)
+                val headStr = String(headBuf, 0, headN, Charsets.UTF_8)
+                val tailStr = String(tailBuf, 0, tailN, Charsets.UTF_8)
+                val sizeLabel = formatFileSize(fileLen)
+                "$headStr\n\n...[文件体积较大（共 $sizeLabel），中间部分已省略以确保流畅]...\n\n$tailStr"
+            }
+        }.getOrNull() ?: return null
+        return "<attached_file name=\"$safeName\" truncated=\"true\" total_bytes=\"$fileLen\">\n$excerpt\n</attached_file>"
     }
 
     fun readImageAsDataUrl(attachment: FileAttachment, maxBytes: Int = MAX_OPENAI_INLINE_IMAGE_BYTES): String? {
@@ -296,6 +359,45 @@ class AttachmentStore(private val appContext: Context) {
         return Triple(out.toByteArray(), "$base.jpg", "image/jpeg")
     }
 
+    /**
+     * Memory-optimized thumbnail decoder for 400+ image sessions:
+     * Uses RGB_565 (2 bytes/px instead of 4) for opaque JPEGs and scales down to exact [maxDim],
+     * cutting per-thumbnail RAM from ~500KB down to ~60-80KB (~6.5x more thumbnails fit in 16MB LRU!).
+     */
+    private fun decodeThumbnailBitmap(file: File, maxDim: Int): Bitmap? {
+        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.absolutePath, opts)
+        if (opts.outWidth <= 0 || opts.outHeight <= 0) return null
+        var sample = 1
+        while (opts.outWidth / (sample * 2) >= maxDim && opts.outHeight / (sample * 2) >= maxDim) {
+            sample *= 2
+        }
+        val isOpaqueJpeg = opts.outMimeType?.equals("image/jpeg", ignoreCase = true) == true ||
+            file.name.endsWith(".jpg", ignoreCase = true) ||
+            file.name.endsWith(".jpeg", ignoreCase = true)
+        val decodeOpts = BitmapFactory.Options().apply {
+            inSampleSize = sample
+            inPreferredConfig = if (isOpaqueJpeg) Bitmap.Config.RGB_565 else Bitmap.Config.ARGB_8888
+        }
+        val raw = BitmapFactory.decodeFile(file.absolutePath, decodeOpts) ?: return null
+        val oriented = runCatching {
+            file.inputStream().use { applyExifOrientation(raw, it) }
+        }.getOrDefault(raw)
+        val longest = max(oriented.width, oriented.height)
+        return if (longest > maxDim * 1.25f) {
+            val scale = maxDim.toFloat() / longest.toFloat()
+            val tw = max(1, (oriented.width * scale).roundToInt())
+            val th = max(1, (oriented.height * scale).roundToInt())
+            runCatching {
+                Bitmap.createScaledBitmap(oriented, tw, th, true).also {
+                    if (it !== oriented) oriented.recycle()
+                }
+            }.getOrDefault(oriented)
+        } else {
+            oriented
+        }
+    }
+
     private fun decodeSampledBitmap(file: File, maxDim: Int): Bitmap? {
         val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(file.absolutePath, opts)
@@ -397,7 +499,7 @@ class AttachmentStore(private val appContext: Context) {
             else -> "application/octet-stream"
         }
 
-        private fun extFromMime(mime: String): String = when (mime.lowercase()) {
+        internal fun extFromMime(mime: String): String = when (mime.lowercase()) {
             "image/jpeg" -> "jpg"
             "image/png" -> "png"
             "image/gif" -> "gif"

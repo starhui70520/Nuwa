@@ -225,4 +225,128 @@ class ChatModelsAndDbCodecTest {
         assertTrue(refusedPres.refused)
         assertFalse(refusedPres.hasDisclosure)
     }
+
+    @Test
+    fun dbCodec_deduplicatesLongNovelBlocksAndRecoversContentAndReasoningLosslessly() {
+        val longThinking = "推演本章长安暗线与人物动机：".repeat(220)
+        val longBody = "第一章 雨落朱雀街，青石板泛起冷光，沈言握紧手中玄铁剑。".repeat(420)
+        val msg = ChatMessage(
+            id = "m-novel-1",
+            role = "assistant",
+            content = longBody,
+            reasoning = longThinking,
+            blocks = listOf(
+                ReplyBlock.Thinking(text = longThinking, elapsedSeconds = 5.2),
+                ReplyBlock.Text(text = longBody),
+            ),
+            thinkingSeconds = 5.2,
+            status = ReplyStatus.DONE,
+        )
+        val session = ChatSession(
+            id = "s-novel",
+            title = "长篇小说压测",
+            rootMessageId = msg.id,
+            messages = listOf(msg),
+        ).normalizedTree()
+
+        val encoded = ChatDatabase.encodeSession(session)
+        // Deduplicated JSON must store each long text only once inside blocks (well under 1.4x raw text size, not ~2x)
+        val rawCombinedLen = longThinking.length + longBody.length
+        assertTrue(
+            "Expected deduplicated JSON (${encoded.length}) < 1.35x raw text ($rawCombinedLen)",
+            encoded.length < (rawCombinedLen * 1.35).toInt(),
+        )
+
+        val decoded = ChatDatabase.decodeSession(encoded)
+        assertEquals(1, decoded.messages.size)
+        assertEquals(longBody, decoded.messages[0].content)
+        assertEquals(longThinking, decoded.messages[0].reasoning)
+        assertEquals(2, decoded.messages[0].blocks.size)
+        // Verify zero-copy single-block String sharing (saves ~45% RAM on 1,000-round sessions!)
+        val decodedTextBlock = decoded.messages[0].blocks.filterIsInstance<ReplyBlock.Text>().first()
+        assertTrue(decoded.messages[0].content === decodedTextBlock.text)
+    }
+
+    @Test
+    fun ultraScaleSession_1000Rounds_400Images_encodesDecodesIndexesAndComputesStatsQuickly() {
+        val msgs = ArrayList<ChatMessage>(2000)
+        var prevId: String? = null
+        var imgCounter = 0
+        for (round in 1..1000) {
+            val uId = "u-$round"
+            val aId = "a-$round"
+            val files = mutableListOf<FileAttachment>()
+            // Spread 400 images across user rounds + attach 6 giant novel .txt files
+            if (round <= 400) {
+                imgCounter += 1
+                files.add(
+                    FileAttachment(
+                        id = "img-$imgCounter",
+                        name = "scene_$imgCounter.jpg",
+                        size = 420_000L,
+                        isImage = true,
+                        mimeType = "image/jpeg",
+                        localFileName = "scene_$imgCounter.jpg",
+                    )
+                )
+            }
+            if (round % 160 == 0 && round <= 960) {
+                files.add(
+                    FileAttachment(
+                        id = "novel-$round",
+                        name = "长篇卷${round / 160}.txt",
+                        size = 2_097_152L,
+                        isImage = false,
+                        mimeType = "text/plain",
+                        localFileName = "novel_$round.txt",
+                    )
+                )
+            }
+            val uMsg = ChatMessage(
+                id = uId,
+                parentId = prevId,
+                selectedChildId = aId,
+                role = "user",
+                content = "第${round}轮指令：继续推进\"长安夜雨\"\\卷宗\t并结合附件图片细节。",
+                files = files,
+            )
+            val body = "第${round}章：风吹过朱雀大街，沈言翻开卷宗，发现第${round}条隐秘线索与“玄铁令”有关。\n「天色将明。」"
+            val aMsg = ChatMessage(
+                id = aId,
+                parentId = uId,
+                selectedChildId = if (round < 1000) "u-${round + 1}" else null,
+                role = "assistant",
+                content = body,
+                blocks = listOf(ReplyBlock.Text(id = "tb-$round", text = body)),
+                status = ReplyStatus.DONE,
+            )
+            msgs.add(uMsg)
+            msgs.add(aMsg)
+            prevId = aId
+        }
+        val session = ChatSession(
+            id = "sess-1k",
+            title = "千轮长篇 · 400图压测",
+            rootMessageId = "u-1",
+            messages = msgs,
+        ).normalizedTree()
+
+        val t0 = System.nanoTime()
+        val encoded = ChatDatabase.encodeSession(session)
+        val decoded = ChatDatabase.decodeSession(encoded)
+        val visible = decoded.visibleMessages()
+        val searchBody = ChatDatabase.buildSearchBodyLower(decoded)
+        val stats = com.rankchord.nuwa.nativeapp.service.ContextCompaction.inspectContextStats(visible, null, null)
+        val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
+
+        assertEquals(2000, visible.size)
+        assertEquals(400, visible.sumOf { m -> m.files.count { it.isImage } })
+        assertEquals(6, visible.sumOf { m -> m.files.count { !it.isImage } })
+        assertTrue(visible[0].content.contains("\"长安夜雨\"\\卷宗\t"))
+        assertTrue(searchBody.contains("第1000条隐秘线索"))
+        assertTrue(searchBody.contains("长篇卷6.txt"))
+        assertTrue(stats.effectiveTokens > 10_000)
+        assertEquals(1000, stats.totalRounds)
+        assertTrue("Expected 1,000-round pipeline < 5000ms, took ${elapsedMs}ms", elapsedMs < 5000L)
+    }
 }

@@ -2,8 +2,11 @@ package com.rankchord.nuwa.nativeapp.ui.screens
 
 import android.graphics.Bitmap
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.EaseInOut
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
@@ -13,10 +16,15 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
@@ -54,6 +62,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
@@ -80,9 +89,11 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.Stable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
@@ -91,6 +102,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -105,6 +117,10 @@ import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
@@ -114,6 +130,7 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.TextStyle
@@ -122,6 +139,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.rankchord.nuwa.nativeapp.R
@@ -135,10 +153,18 @@ import com.rankchord.nuwa.nativeapp.model.MessageVersionInfo
 import com.rankchord.nuwa.nativeapp.model.NuwaDefaults
 import com.rankchord.nuwa.nativeapp.model.NuwaVisualTier
 import com.rankchord.nuwa.nativeapp.model.ReplyPresentation
+import com.rankchord.nuwa.nativeapp.model.AppSettings
+import com.rankchord.nuwa.nativeapp.model.ReplyStep
 import com.rankchord.nuwa.nativeapp.model.WebSearchResultItem
 import com.rankchord.nuwa.nativeapp.service.AttachmentStore
 import com.rankchord.nuwa.nativeapp.service.CompactionProgress
+import com.rankchord.nuwa.nativeapp.service.ReplyBilling
+import com.rankchord.nuwa.nativeapp.service.ReplyBillingEstimate
+import com.rankchord.nuwa.nativeapp.ui.components.CoinsOutlineIcon
+import com.rankchord.nuwa.nativeapp.ui.components.ReplyBillingSheet
+import com.rankchord.nuwa.nativeapp.ui.components.ActivityShimmerText
 import com.rankchord.nuwa.nativeapp.ui.components.AdaptiveNuwaText
+import com.rankchord.nuwa.nativeapp.ui.components.NuwaThinkingSparkles
 import com.rankchord.nuwa.nativeapp.ui.theme.nuwaTactileClickable
 import com.rankchord.nuwa.nativeapp.ui.theme.nuwaTactilePress
 import com.rankchord.nuwa.nativeapp.ui.components.BranchSwitcherPill
@@ -153,12 +179,16 @@ import com.rankchord.nuwa.nativeapp.ui.components.NuwaMdBlock
 import com.rankchord.nuwa.nativeapp.ui.components.RecalledMemoryPill
 import com.rankchord.nuwa.nativeapp.ui.components.RenderNuwaMdBlock
 import com.rankchord.nuwa.nativeapp.ui.components.ReplyProcessView
+import com.rankchord.nuwa.nativeapp.ui.components.ThinkingDisplayMode
 import com.rankchord.nuwa.nativeapp.ui.components.SearchSourcesSheet
 import com.rankchord.nuwa.nativeapp.ui.components.SearchSourcesSummaryButton
 import com.rankchord.nuwa.nativeapp.ui.components.SessionDrawer
 import com.rankchord.nuwa.nativeapp.ui.components.copyToClipboard
+import com.rankchord.nuwa.nativeapp.ui.components.parseMarkdownBlocks
 import com.rankchord.nuwa.nativeapp.ui.components.parseMarkdownBlocksCached
+import com.rankchord.nuwa.nativeapp.ui.components.splitStreamingMarkdownPrefix
 import com.rankchord.nuwa.nativeapp.ui.theme.LocalNuwaPalette
+import com.rankchord.nuwa.nativeapp.ui.theme.NuwaBrandLogoImage
 import com.rankchord.nuwa.nativeapp.ui.theme.NuwaEdgeFade
 import com.rankchord.nuwa.nativeapp.ui.theme.NuwaSystemThemeFonts
 import com.rankchord.nuwa.nativeapp.ui.theme.nuwaGlassSurface
@@ -168,8 +198,12 @@ import com.rankchord.nuwa.nativeapp.viewmodel.ChatUiState
 import com.rankchord.nuwa.nativeapp.viewmodel.ChatViewModel
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlin.math.abs
+import kotlin.math.exp
 import kotlin.math.min
 
 /**
@@ -210,6 +244,7 @@ private sealed class ChatListRow {
         val blockIndex: Int,
         val block: NuwaMdBlock,
         val topPadding: Dp,
+        val isStreamingTail: Boolean = false,
     ) : ChatListRow() {
         override val key: String get() = "ab_${messageId}_$blockIndex"
         override val contentType: String get() = block.typeTag
@@ -237,37 +272,72 @@ private sealed class ChatListRow {
     }
 }
 
-private fun buildFlatChatRows(
+private class CachedStaticMessageRows(
+    val message: ChatMessage,
+    val versionInfo: MessageVersionInfo?,
+    val compactionSpan: CompactionSpan?,
+    val isFirst: Boolean,
+    val isLast: Boolean,
+    val compactProgress: CompactionProgress?,
+    val rows: List<ChatListRow>,
+)
+
+private fun buildFlatChatRowsMemoized(
     messages: List<ChatMessage>,
     timeline: ActiveTimeline?,
     activeSessionId: String?,
     compactProgress: CompactionProgress?,
+    cache: HashMap<String, CachedStaticMessageRows>,
+    hasMoreBefore: Boolean = false,
+    hasMoreAfter: Boolean = false,
 ): List<ChatListRow> {
-    if (messages.isEmpty()) return emptyList()
-    val rows = ArrayList<ChatListRow>(messages.size * 3)
+    if (messages.isEmpty()) {
+        cache.clear()
+        return emptyList()
+    }
+    val rows = ArrayList<ChatListRow>(messages.size * 4)
+    val seenIds = HashSet<String>(messages.size * 2)
     messages.forEachIndexed { idx, msg ->
-        val isLast = idx == messages.lastIndex
-        val msgTopPad = if (idx == 0) 0.dp else 18.dp
+        seenIds.add(msg.id)
+        val isFirst = !hasMoreBefore && idx == 0
+        val isLast = !hasMoreAfter && idx == messages.lastIndex
         val versionInfo = timeline?.versions?.get(msg.id)
+        val compactionSpan = timeline?.compactionAfterMessage?.get(msg.id)
+        val effectiveCompact = if (isLast && msg.isStreaming) compactProgress else null
 
+        val cached = cache[msg.id]
+        if (cached != null &&
+            cached.message === msg &&
+            cached.versionInfo == versionInfo &&
+            cached.compactionSpan === compactionSpan &&
+            cached.isFirst == isFirst &&
+            cached.isLast == isLast &&
+            cached.compactProgress == effectiveCompact
+        ) {
+            rows.addAll(cached.rows)
+            return@forEachIndexed
+        }
+
+        val msgRows = ArrayList<ChatListRow>(6)
+        val msgTopPad = if (isFirst) 0.dp else 18.dp
         if (msg.role == "user") {
-            rows.add(ChatListRow.User(msg, versionInfo, msgTopPad))
+            msgRows.add(ChatListRow.User(msg, versionInfo, msgTopPad))
         } else {
             val pres = ReplyPresentation.build(msg)
-            val compactingBefore = isLast && msg.isStreaming && compactProgress != null
+            val compactingBefore = isLast && msg.isStreaming && effectiveCompact != null
             val showHeader = msg.recalledMemory != null ||
                 pres.hasDisclosure ||
                 pres.steps.isNotEmpty() ||
                 (pres.answer.isEmpty() && (compactingBefore || msg.isStreaming))
 
             if (showHeader) {
-                rows.add(
+                msgRows.add(
                     ChatListRow.AssistantHeader(
                         message = msg,
                         presentation = pres,
                         isLast = isLast,
                         compactingBeforeReply = compactingBefore,
-                        compactProgress = compactProgress,
+                        compactProgress = effectiveCompact,
                         topPadding = msgTopPad,
                     )
                 )
@@ -280,7 +350,7 @@ private fun buildFlatChatRows(
                     bIdx == 0 -> 10.dp
                     else -> 8.dp
                 }
-                rows.add(
+                msgRows.add(
                     ChatListRow.AssistantBlock(
                         messageId = msg.id,
                         blockIndex = bIdx,
@@ -294,7 +364,7 @@ private fun buildFlatChatRows(
                 !msg.errorMessage.isNullOrBlank() ||
                 !msg.isStreaming
             if (showFooter) {
-                rows.add(
+                msgRows.add(
                     ChatListRow.AssistantFooter(
                         message = msg,
                         presentation = pres,
@@ -306,10 +376,23 @@ private fun buildFlatChatRows(
             }
         }
 
-        val compactionSpan = timeline?.compactionAfterMessage?.get(msg.id)
         if (compactionSpan != null && activeSessionId != null) {
-            rows.add(ChatListRow.Compaction(activeSessionId, compactionSpan))
+            msgRows.add(ChatListRow.Compaction(activeSessionId, compactionSpan))
         }
+
+        cache[msg.id] = CachedStaticMessageRows(
+            message = msg,
+            versionInfo = versionInfo,
+            compactionSpan = compactionSpan,
+            isFirst = isFirst,
+            isLast = isLast,
+            compactProgress = effectiveCompact,
+            rows = msgRows,
+        )
+        rows.addAll(msgRows)
+    }
+    if (cache.size > seenIds.size + 16) {
+        cache.keys.retainAll(seenIds)
     }
     return rows
 }
@@ -326,7 +409,6 @@ fun ChatScreen(
     onPickCamera: () -> Unit,
     onPickGallery: () -> Unit,
     onPickFiles: () -> Unit,
-    onStartVoiceWithPermission: () -> Unit,
     onStartHoldVoiceWithPermission: () -> Boolean = { false },
 ) {
     val state by viewModel.uiState.collectAsState()
@@ -351,6 +433,7 @@ fun ChatScreen(
     var previewBitmap by remember { mutableStateOf<Bitmap?>(null) }
     var renameTarget by remember { mutableStateOf<ChatSession?>(null) }
     var textToSelect by remember { mutableStateOf<String?>(null) }
+    var billingEstimateToShow by remember { mutableStateOf<ReplyBillingEstimate?>(null) }
 
     // Interactive Nuwa drawer reveal progress (0f = closed, 1f = open).
     // IMPORTANT: Never read `drawerProgress.value` directly in ChatScreen's composition body!
@@ -501,17 +584,17 @@ fun ChatScreen(
                     onOpenSources = { searchSourcesToShow = it },
                     onPreviewBitmap = { previewBitmap = it },
                     onSelectText = { textToSelect = it },
+                    onOpenBilling = { billingEstimateToShow = it },
                     onOpenUrl = onOpenUrl,
                     onPickCamera = onPickCamera,
                     onPickGallery = onPickGallery,
                     onPickFiles = onPickFiles,
-                    onStartVoiceWithPermission = onStartVoiceWithPermission,
                     onStartHoldVoiceWithPermission = onStartHoldVoiceWithPermission,
                     modifier = Modifier.weight(1f),
                 )
             }
         } else {
-            val swipeEnabled = editingMessageId == null && previewBitmap == null && textToSelect == null
+            val swipeEnabled = editingMessageId == null && previewBitmap == null && textToSelect == null && billingEstimateToShow == null
             val isSmooth = visualTier == NuwaVisualTier.SMOOTH
             val effectiveParallaxPx = if (isSmooth) with(density) { 16.dp.toPx() } else parallaxPx
             // Stationary gesture container: handles full-screen right-swipe to open drawer AND
@@ -659,11 +742,11 @@ fun ChatScreen(
                     onOpenSources = { searchSourcesToShow = it },
                     onPreviewBitmap = { previewBitmap = it },
                     onSelectText = { textToSelect = it },
+                    onOpenBilling = { billingEstimateToShow = it },
                     onOpenUrl = onOpenUrl,
                     onPickCamera = onPickCamera,
                     onPickGallery = onPickGallery,
                     onPickFiles = onPickFiles,
-                    onStartVoiceWithPermission = onStartVoiceWithPermission,
                     onStartHoldVoiceWithPermission = onStartHoldVoiceWithPermission,
                     modifier = surfaceModifier,
                 )
@@ -692,6 +775,14 @@ fun ChatScreen(
                 copyToClipboard(context, sel)
                 viewModel.showToast(L10n.t("copied", locale))
             },
+        )
+    }
+
+    billingEstimateToShow?.let { estimate ->
+        ReplyBillingSheet(
+            estimate = estimate,
+            locale = locale,
+            onDismiss = { billingEstimateToShow = null },
         )
     }
 
@@ -765,11 +856,11 @@ private fun ChatMainSurface(
     onOpenSources: (List<WebSearchResultItem>) -> Unit,
     onPreviewBitmap: (Bitmap?) -> Unit,
     onSelectText: (String) -> Unit,
+    onOpenBilling: (ReplyBillingEstimate) -> Unit,
     onOpenUrl: (String) -> Unit,
     onPickCamera: () -> Unit,
     onPickGallery: () -> Unit,
     onPickFiles: () -> Unit,
-    onStartVoiceWithPermission: () -> Unit,
     onStartHoldVoiceWithPermission: () -> Boolean,
     modifier: Modifier = Modifier,
 ) {
@@ -789,11 +880,180 @@ private fun ChatMainSurface(
     // Live measured heights (header includes statusBar + import banner; composer includes IME/navBar + card + attachment drawer)
     var headerTotalHeightPx by remember { mutableIntStateOf(with(density) { 96.dp.roundToPx() }) }
     var composerTotalHeightPx by remember { mutableIntStateOf(with(density) { 148.dp.roundToPx() }) }
+    var contentAreaHeightPx by remember { mutableIntStateOf(with(density) { 760.dp.roundToPx() }) }
     val headerTotalHeightDp = with(density) { headerTotalHeightPx.toDp() }
     val composerTotalHeightDp = with(density) { composerTotalHeightPx.toDp() }
 
-    val isAtBottom by remember {
+    // Bottom-to-top push-up transition when creating a new chat (from viscous pull-up or header "+" button)
+    var isPushingUpNewChat by remember { mutableStateOf(false) }
+    var pushUpSawEmptySession by remember { mutableStateOf(false) }
+    var pushUpStartOffsetPx by remember { mutableFloatStateOf(0f) }
+    var frozenOutgoingTimeline by remember { mutableStateOf<ActiveTimeline?>(null) }
+    var frozenOutgoingSessionId by remember { mutableStateOf<String?>(null) }
+    var frozenOutgoingTitle by remember { mutableStateOf("") }
+    val pushUpProgress = remember { Animatable(0f) }
+    var pushUpJob by remember { mutableStateOf<Job?>(null) }
+
+    fun cancelPushUpTransition() {
+        pushUpJob?.cancel()
+        pushUpJob = null
+        isPushingUpNewChat = false
+        pushUpSawEmptySession = false
+        pushUpStartOffsetPx = 0f
+        frozenOutgoingTimeline = null
+        frozenOutgoingSessionId = null
+        frozenOutgoingTitle = ""
+    }
+
+    fun triggerPushUpNewChat(startVisualPullPx: Float = 0f) {
+        focusManager.clearFocus(force = true)
+        keyboard?.hide()
+        if (!hasMessages) {
+            viewModel.newChat()
+            return
+        }
+        if (isPushingUpNewChat) return
+        frozenOutgoingTimeline = timeline
+        frozenOutgoingSessionId = state.activeSessionId
+        frozenOutgoingTitle = state.activeSession?.title?.ifBlank { L10n.t("untitledChat", locale) } ?: ""
+        pushUpStartOffsetPx = startVisualPullPx.coerceAtLeast(0f)
+        pushUpSawEmptySession = false
+        isPushingUpNewChat = true
+        viewModel.newChat()
+        pushUpJob?.cancel()
+        pushUpJob = scope.launch {
+            pushUpProgress.snapTo(0f)
+            pushUpProgress.animateTo(
+                targetValue = 1f,
+                animationSpec = tween(
+                    durationMillis = 440,
+                    easing = CubicBezierEasing(0.22f, 1f, 0.36f, 1f),
+                ),
+            )
+            isPushingUpNewChat = false
+            pushUpSawEmptySession = false
+            pushUpStartOffsetPx = 0f
+            frozenOutgoingTimeline = null
+            frozenOutgoingSessionId = null
+            frozenOutgoingTitle = ""
+            pushUpProgress.snapTo(0f)
+        }
+    }
+
+    LaunchedEffect(isPushingUpNewChat, state.activeSessionId, hasMessages) {
+        if (!isPushingUpNewChat) return@LaunchedEffect
+        if (!hasMessages && state.activeSessionId == null) {
+            pushUpSawEmptySession = true
+        } else if (pushUpSawEmptySession && (hasMessages || state.activeSessionId != null)) {
+            // User switched sessions or sent a new message mid-animation -> abort smoothly
+            cancelPushUpTransition()
+            pushUpProgress.snapTo(0f)
+        }
+    }
+
+    val displayTimeline = if (isPushingUpNewChat) frozenOutgoingTimeline else timeline
+    val displaySessionId = if (isPushingUpNewChat) frozenOutgoingSessionId else state.activeSessionId
+    val windowState = remember(displaySessionId) { ChatHistoryWindowState() }
+    val displayStaticCount = remember(displayTimeline) {
+        val msgs = displayTimeline?.messages.orEmpty()
+        val last = msgs.lastOrNull()
+        if (last != null && last.isStreaming) (msgs.size - 1).coerceAtLeast(0) else msgs.size
+    }
+    val displayStaticCountState = rememberUpdatedState(displayStaticCount)
+    var jumpScrollJob by remember(displaySessionId) { mutableStateOf<Job?>(null) }
+    var jumpScrollToken by remember(displaySessionId) { mutableIntStateOf(0) }
+
+    fun triggerJumpToVeryTop() {
+        if (!hasMessages || isPushingUpNewChat) return
+        jumpScrollJob?.cancel()
+        val token = ++jumpScrollToken
+        jumpScrollJob = scope.launch {
+            windowState.isProgrammaticJumping = true
+            try {
+                val range = computeHistoryWindow(
+                    totalCount = displayStaticCountState.value,
+                    tailAnchored = windowState.tailAnchored,
+                    tailVisibleCount = windowState.tailVisibleCount,
+                    headVisibleCount = windowState.headVisibleCount,
+                )
+                if (range.hiddenBefore > 0) {
+                    if (listState.canScrollBackward) {
+                        listState.glideUpLaunch(durationSec = 0.085f)
+                    }
+                    val prevGen = windowState.appliedWindowGeneration
+                    windowState.jumpToHeadWindow()
+                    snapshotFlow { windowState.appliedWindowGeneration }.first { it != prevGen }
+                    withFrameNanos { }
+                    val totalAfter = listState.layoutInfo.totalItemsCount
+                    val landingIdx = minOf(10, (totalAfter - 1).coerceAtLeast(0))
+                    if (landingIdx > 0) {
+                        listState.scrollToItem(landingIdx)
+                    }
+                    listState.smoothScrollToTop(initialCruise = landingIdx > 0, allowLeapfrog = false)
+                    if (listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 0) {
+                        listState.scrollToItem(0, 0)
+                    }
+                } else {
+                    listState.smoothScrollToTop()
+                    if (listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 0) {
+                        listState.scrollToItem(0, 0)
+                    }
+                }
+            } finally {
+                if (jumpScrollToken == token) {
+                    windowState.isProgrammaticJumping = false
+                }
+            }
+        }
+    }
+
+    fun triggerJumpToVeryBottom() {
+        if (!hasMessages || isPushingUpNewChat) return
+        jumpScrollJob?.cancel()
+        val token = ++jumpScrollToken
+        jumpScrollJob = scope.launch {
+            windowState.isProgrammaticJumping = true
+            try {
+                val range = computeHistoryWindow(
+                    totalCount = displayStaticCountState.value,
+                    tailAnchored = windowState.tailAnchored,
+                    tailVisibleCount = windowState.tailVisibleCount,
+                    headVisibleCount = windowState.headVisibleCount,
+                )
+                if (range.hiddenAfter > 0) {
+                    if (listState.canScrollForward) {
+                        listState.glideDownLaunch(durationSec = 0.085f)
+                    }
+                    val prevGen = windowState.appliedWindowGeneration
+                    windowState.jumpToTailWindow()
+                    snapshotFlow { windowState.appliedWindowGeneration }.first { it != prevGen }
+                    withFrameNanos { }
+                    val totalAfter = listState.layoutInfo.totalItemsCount
+                    val landingIdx = (totalAfter - 11).coerceAtLeast(0)
+                    if (landingIdx > 0) {
+                        listState.scrollToItem(landingIdx)
+                    }
+                    listState.smoothScrollToBottom(initialCruise = landingIdx > 0, allowLeapfrog = false)
+                } else {
+                    listState.smoothScrollToBottom()
+                }
+            } finally {
+                if (jumpScrollToken == token) {
+                    windowState.isProgrammaticJumping = false
+                }
+            }
+        }
+    }
+
+    val isAtBottom by remember(windowState) {
         derivedStateOf {
+            val range = computeHistoryWindow(
+                totalCount = displayStaticCountState.value,
+                tailAnchored = windowState.tailAnchored,
+                tailVisibleCount = windowState.tailVisibleCount,
+                headVisibleCount = windowState.headVisibleCount,
+            )
+            if (range.hiddenAfter > 0) return@derivedStateOf false
             val info = listState.layoutInfo
             val total = info.totalItemsCount
             if (total == 0) true
@@ -816,6 +1076,7 @@ private fun ChatMainSurface(
         Box(
             modifier = Modifier
                 .fillMaxSize()
+                .onSizeChanged { if (it.height > 0) contentAreaHeightPx = it.height }
                 .pointerInput(Unit) {
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Main)
@@ -869,44 +1130,81 @@ private fun ChatMainSurface(
                     onAction = viewModel::retryLoadActiveSession,
                 )
             }
-            !hasMessages -> {
-                AuthenticWelcomeView(
-                    locale = locale,
-                    topClearance = headerTotalHeightDp,
-                    bottomClearance = composerTotalHeightDp,
-                )
-            }
             else -> {
-                ChatTimelinePane(
-                    viewModel = viewModel,
-                    listState = listState,
-                    timeline = timeline,
-                    activeSessionId = state.activeSessionId,
-                    locale = locale,
-                    isGenerating = state.isGenerating,
-                    speakingMessageId = speechState.speakingMessageId,
-                    compactProgress = compactProgress,
-                    topContentPadding = headerTotalHeightDp + 12.dp,
-                    bottomContentPadding = composerTotalHeightDp + 16.dp,
-                    editingMessageId = editingMessageId,
-                    isAtBottom = isAtBottom,
-                    onSetEditingMessageId = onSetEditingMessageId,
-                    onOpenSources = onOpenSources,
-                    onPreviewBitmap = onPreviewBitmap,
-                    onSelectText = onSelectText,
-                    onOpenUrl = onOpenUrl,
-                    onOpenApiKeySettings = { onOpenSettings(SettingsPage.ACCOUNT) },
-                    onOpenTopUp = {
-                        if (state.settings.isUsingRankAIFree) onOpenSettings(SettingsPage.BALANCE)
-                        else onOpenUrl(NuwaDefaults.DEEPSEEK_TOP_UP_URL)
-                    },
-                )
+                val showTimelineLayer = displayTimeline != null && displayTimeline.messages.isNotEmpty()
+                val showWelcomeLayer = !hasMessages || isPushingUpNewChat
+
+                // Incoming / Empty New Chat Welcome Layer: rises smoothly upward from bottom during push-up transition
+                if (showWelcomeLayer) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer {
+                                if (isPushingUpNewChat) {
+                                    val p = pushUpProgress.value
+                                    val h = contentAreaHeightPx.toFloat().coerceAtLeast(1200f)
+                                    translationY = h * 0.72f * (1f - p)
+                                    alpha = ((p - 0.05f) / 0.45f).coerceIn(0f, 1f)
+                                    val s = 0.95f + 0.05f * p
+                                    scaleX = s
+                                    scaleY = s
+                                }
+                            },
+                    ) {
+                        AuthenticWelcomeView(
+                            locale = locale,
+                            topClearance = headerTotalHeightDp,
+                            bottomClearance = composerTotalHeightDp,
+                        )
+                    }
+                }
+
+                // Active / Outgoing Chat Timeline Layer: stays intact during push-up and glides continuously upward off-screen
+                if (showTimelineLayer) {
+                    ChatTimelinePane(
+                        viewModel = viewModel,
+                        listState = listState,
+                        windowState = windowState,
+                        timeline = displayTimeline,
+                        activeSessionId = displaySessionId,
+                        settings = state.settings,
+                        locale = locale,
+                        isGenerating = state.isGenerating && !isPushingUpNewChat,
+                        speakingMessageId = speechState.speakingMessageId,
+                        compactProgress = if (isPushingUpNewChat) null else compactProgress,
+                        topContentPadding = headerTotalHeightDp + 12.dp,
+                        bottomContentPadding = composerTotalHeightDp + 16.dp,
+                        editingMessageId = if (isPushingUpNewChat) null else editingMessageId,
+                        isAtBottom = isAtBottom,
+                        canPullUpNewChat = hasMessages && !isPushingUpNewChat && !state.isGenerating && !drawerVisible &&
+                            !isAttachmentPanelOpen && !isInlineCameraOpen && editingMessageId == null,
+                        isPushingUpOut = isPushingUpNewChat,
+                        pushUpStartOffsetPx = pushUpStartOffsetPx,
+                        contentAreaHeightPx = contentAreaHeightPx,
+                        pushUpProgressProvider = { pushUpProgress.value },
+                        hapticEnabled = state.settings.hapticFeedbackEnabled,
+                        onPullUpNewChat = { visualPullPx ->
+                            triggerPushUpNewChat(visualPullPx)
+                        },
+                        onSetEditingMessageId = onSetEditingMessageId,
+                        onOpenSources = onOpenSources,
+                        onPreviewBitmap = onPreviewBitmap,
+                        onSelectText = onSelectText,
+                        onOpenBilling = onOpenBilling,
+                        onOpenUrl = onOpenUrl,
+                        onOpenApiKeySettings = { onOpenSettings(SettingsPage.ACCOUNT) },
+                        onOpenTopUp = {
+                            if (state.settings.isUsingRankAIFree) onOpenSettings(SettingsPage.BALANCE)
+                            else onOpenUrl(NuwaDefaults.DEEPSEEK_TOP_UP_URL)
+                        },
+                    )
+                }
             }
         }
         }
 
         // Top & bottom progressive edge fades tracking live header and IME/composer position
-        if (hasMessages) {
+        if (hasMessages || isPushingUpNewChat) {
             val bottomInsets = WindowInsets.navigationBars.union(WindowInsets.ime)
             val composerAboveInsetsDp = with(density) {
                 (composerTotalHeightPx - bottomInsets.getBottom(density)).coerceAtLeast(0).toDp()
@@ -916,7 +1214,10 @@ private fun ChatMainSurface(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
                     .fillMaxWidth()
-                    .height(headerTotalHeightDp + 16.dp),
+                    .height(headerTotalHeightDp + 16.dp)
+                    .graphicsLayer {
+                        if (isPushingUpNewChat) alpha = (1f - pushUpProgress.value).coerceIn(0f, 1f)
+                    },
             )
             NuwaEdgeFade(
                 topToBottom = false,
@@ -924,7 +1225,10 @@ private fun ChatMainSurface(
                     .align(Alignment.BottomCenter)
                     .fillMaxWidth()
                     .windowInsetsPadding(bottomInsets)
-                    .height(composerAboveInsetsDp + 18.dp),
+                    .height(composerAboveInsetsDp + 18.dp)
+                    .graphicsLayer {
+                        if (isPushingUpNewChat) alpha = (1f - pushUpProgress.value).coerceIn(0f, 1f)
+                    },
             )
         }
 
@@ -976,23 +1280,30 @@ private fun ChatMainSurface(
 
             NuwaFloatingHeader(
                 isWide = isWide,
-                hasMessages = hasMessages,
-                sessionTitle = state.activeSession?.title?.ifBlank { L10n.t("untitledChat", locale) } ?: "",
-                autoCompactEnabled = state.activeSession?.autoCompact ?: state.settings.autoCompactEnabled,
+                hasMessages = hasMessages || isPushingUpNewChat,
+                sessionTitle = if (isPushingUpNewChat) {
+                    frozenOutgoingTitle
+                } else {
+                    state.activeSession?.title?.ifBlank { L10n.t("untitledChat", locale) } ?: ""
+                },
+                titlePushOutProgressProvider = { if (isPushingUpNewChat) pushUpProgress.value else 0f },
+                autoCompactEnabled = state.activeSession?.autoCompact == true,
                 locale = locale,
                 timeline = timeline,
                 compactProgress = compactProgress,
+                ttsMuted = state.settings.ttsMuted,
                 isSpeaking = speechState.speakingMessageId != null,
                 onOpenDrawer = onOpenDrawer,
                 onDoubleTapTitle = {
-                    if (hasMessages) scope.launch { listState.animateScrollToItem(0) }
+                    triggerJumpToVeryTop()
                 },
                 onOpenContextSheet = {
                     focusManager.clearFocus(force = true)
                     keyboard?.hide()
                     onOpenContextSheet()
                 },
-                onNewChat = { viewModel.newChat() },
+                onToggleTtsMute = viewModel::toggleTtsMuted,
+                onNewChat = { triggerPushUpNewChat(0f) },
             )
         }
 
@@ -1010,8 +1321,7 @@ private fun ChatMainSurface(
                     .size(36.dp)
                     .nuwaGlassSurface(palette, CircleShape)
                     .nuwaTactileClickable(pressedScale = 0.88f) {
-                        val lastIdx = (listState.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)
-                        scope.launch { listState.animateScrollToItem(lastIdx) }
+                        triggerJumpToVeryBottom()
                     },
                 contentAlignment = Alignment.Center,
             ) {
@@ -1058,12 +1368,9 @@ private fun ChatMainSurface(
             onPickInlineCameraBytes = { bytes, name ->
                 viewModel.addCameraPhotoBytes(bytes, name)
             },
-            onStartVoice = onStartVoiceWithPermission,
             onStartHoldVoice = onStartHoldVoiceWithPermission,
             onHoldCancelChange = { viewModel.speechService.setHoldCanceling(it) },
             onReleaseHoldVoice = { viewModel.speechService.releaseHoldRecording() },
-            onFinishVoice = { viewModel.speechService.finishRecording() },
-            onCancelVoice = { viewModel.speechService.cancelRecording() },
             onPickCamera = {
                 onSetAttachmentPanelOpen(false)
                 onPickCamera()
@@ -1144,15 +1451,323 @@ private fun ChatMainSurface(
 }
 
 /**
+ * Brief upward cruise launch used before an O(1) window leapfrog to Message #1
+ * so double-tapping the top bar on 1,000+ round sessions starts gliding on frame 1 with zero pause.
+ */
+private suspend fun LazyListState.glideUpLaunch(durationSec: Float = 0.085f) {
+    if (!canScrollBackward) return
+    scroll {
+        val viewportH = layoutInfo.viewportSize.height.coerceAtLeast(900).toFloat()
+        val cruiseSpeed = viewportH * 3.2f
+        var currentSpeed = 0f
+        var prevNanos = 0L
+        var elapsedSec = 0f
+        while (canScrollBackward && elapsedSec < durationSec) {
+            val frameNanos = withFrameNanos { it }
+            val dt = if (prevNanos == 0L) 0.016f else ((frameNanos - prevNanos) / 1_000_000_000f).coerceIn(0.004f, 0.05f)
+            prevNanos = frameNanos
+            elapsedSec += dt
+            val ramp = (elapsedSec / 0.075f).coerceIn(0.25f, 1f)
+            val targetSpeed = cruiseSpeed * ramp
+            currentSpeed += (targetSpeed - currentSpeed) * (1f - exp(-18f * dt))
+            val consumed = scrollBy(-currentSpeed * dt)
+            if (abs(consumed) < 0.5f) break
+        }
+    }
+}
+
+/**
+ * Brief downward cruise launch used before an O(1) window leapfrog back to the latest round.
+ */
+private suspend fun LazyListState.glideDownLaunch(durationSec: Float = 0.085f) {
+    if (!canScrollForward) return
+    scroll {
+        val viewportH = layoutInfo.viewportSize.height.coerceAtLeast(900).toFloat()
+        val cruiseSpeed = viewportH * 3.2f
+        var currentSpeed = 0f
+        var prevNanos = 0L
+        var elapsedSec = 0f
+        while (canScrollForward && elapsedSec < durationSec) {
+            val frameNanos = withFrameNanos { it }
+            val dt = if (prevNanos == 0L) 0.016f else ((frameNanos - prevNanos) / 1_000_000_000f).coerceIn(0.004f, 0.05f)
+            prevNanos = frameNanos
+            elapsedSec += dt
+            val ramp = (elapsedSec / 0.075f).coerceIn(0.25f, 1f)
+            val targetSpeed = cruiseSpeed * ramp
+            currentSpeed += (targetSpeed - currentSpeed) * (1f - exp(-18f * dt))
+            val consumed = scrollBy(currentSpeed * dt)
+            if (abs(consumed) < 0.5f) break
+        }
+    }
+}
+
+/**
+ * Continuous zero-pause scroll-to-top for variable-height chat lists.
+ * Replaces Compose's built-in `animateScrollToItem(0)` which estimates distance from visible average item height
+ * and frequently decelerates to a halt mid-scroll whenever taller items (code blocks, long replies) lie above.
+ */
+private suspend fun LazyListState.smoothScrollToTop(
+    initialCruise: Boolean = false,
+    allowLeapfrog: Boolean = true,
+) {
+    if (!canScrollBackward) return
+
+    suspend fun glideUp(startCruise: Boolean, enableLeapfrog: Boolean): Boolean {
+        var needsLeapfrog = false
+        scroll {
+            val viewportH = layoutInfo.viewportSize.height.coerceAtLeast(900).toFloat()
+            val cruiseSpeed = viewportH * 3.2f
+            val minSpeed = viewportH * 0.28f
+            var currentSpeed = if (startCruise) cruiseSpeed else 0f
+            var prevNanos = 0L
+            var elapsedSec = 0f
+
+            while (canScrollBackward) {
+                val frameNanos = withFrameNanos { it }
+                val dt = if (prevNanos == 0L) 0.016f else ((frameNanos - prevNanos) / 1_000_000_000f).coerceIn(0.004f, 0.05f)
+                prevNanos = frameNanos
+                elapsedSec += dt
+
+                val firstVisible = layoutInfo.visibleItemsInfo.firstOrNull()
+                val knownRemainingPx: Float? = if (firstVisible != null && firstVisible.index == 0) {
+                    (-firstVisible.offset).coerceAtLeast(0).toFloat()
+                } else {
+                    null
+                }
+
+                if (knownRemainingPx != null) {
+                    if (knownRemainingPx <= 1f) break
+                    val easeStep = knownRemainingPx * (1f - exp(-11f * dt))
+                    val maxStep = currentSpeed.coerceAtLeast(cruiseSpeed * 0.45f) * dt
+                    val step = easeStep.coerceAtMost(maxStep).coerceAtLeast(minSpeed * dt).coerceAtMost(knownRemainingPx)
+                    val consumed = scrollBy(-step)
+                    if (abs(consumed) < 0.5f) break
+                } else {
+                    val ramp = if (startCruise) 1f else (elapsedSec / 0.075f).coerceIn(0.25f, 1f)
+                    val targetSpeed = cruiseSpeed * ramp
+                    currentSpeed += (targetSpeed - currentSpeed) * (1f - exp(-18f * dt))
+                    val consumed = scrollBy(-currentSpeed * dt)
+                    if (abs(consumed) < 0.5f) break
+
+                    if (enableLeapfrog && elapsedSec >= 0.085f && firstVisibleItemIndex > 14) {
+                        needsLeapfrog = true
+                        break
+                    }
+                }
+            }
+        }
+        return needsLeapfrog
+    }
+
+    val leapfrog = glideUp(startCruise = initialCruise, enableLeapfrog = allowLeapfrog && firstVisibleItemIndex > 18)
+    if (leapfrog && firstVisibleItemIndex > 12) {
+        scrollToItem(10)
+        glideUp(startCruise = true, enableLeapfrog = false)
+    }
+}
+
+/**
+ * Continuous zero-pause scroll-to-bottom matching [smoothScrollToTop].
+ */
+private suspend fun LazyListState.smoothScrollToBottom(
+    initialCruise: Boolean = false,
+    allowLeapfrog: Boolean = true,
+) {
+    if (!canScrollForward) return
+
+    suspend fun glideDown(startCruise: Boolean, enableLeapfrog: Boolean): Boolean {
+        var needsLeapfrog = false
+        scroll {
+            val viewportH = layoutInfo.viewportSize.height.coerceAtLeast(900).toFloat()
+            val cruiseSpeed = viewportH * 3.2f
+            val minSpeed = viewportH * 0.28f
+            var currentSpeed = if (startCruise) cruiseSpeed else 0f
+            var prevNanos = 0L
+            var elapsedSec = 0f
+
+            while (canScrollForward) {
+                val frameNanos = withFrameNanos { it }
+                val dt = if (prevNanos == 0L) 0.016f else ((frameNanos - prevNanos) / 1_000_000_000f).coerceIn(0.004f, 0.05f)
+                prevNanos = frameNanos
+                elapsedSec += dt
+
+                val info = layoutInfo
+                val total = info.totalItemsCount
+                val lastVisible = info.visibleItemsInfo.lastOrNull()
+                val visibleBottom = info.viewportEndOffset - info.afterContentPadding
+                val knownRemainingPx: Float? = if (total > 0 && lastVisible != null && lastVisible.index >= total - 1) {
+                    ((lastVisible.offset + lastVisible.size) - visibleBottom).coerceAtLeast(0).toFloat()
+                } else {
+                    null
+                }
+
+                if (knownRemainingPx != null) {
+                    if (knownRemainingPx <= 1f) break
+                    val easeStep = knownRemainingPx * (1f - exp(-11f * dt))
+                    val maxStep = currentSpeed.coerceAtLeast(cruiseSpeed * 0.45f) * dt
+                    val step = easeStep.coerceAtMost(maxStep).coerceAtLeast(minSpeed * dt).coerceAtMost(knownRemainingPx)
+                    val consumed = scrollBy(step)
+                    if (abs(consumed) < 0.5f) break
+                } else {
+                    val ramp = if (startCruise) 1f else (elapsedSec / 0.075f).coerceIn(0.25f, 1f)
+                    val targetSpeed = cruiseSpeed * ramp
+                    currentSpeed += (targetSpeed - currentSpeed) * (1f - exp(-18f * dt))
+                    val consumed = scrollBy(currentSpeed * dt)
+                    if (abs(consumed) < 0.5f) break
+
+                    val remainingItems = (total - 1 - (lastVisible?.index ?: 0)).coerceAtLeast(0)
+                    if (enableLeapfrog && elapsedSec >= 0.085f && remainingItems > 14) {
+                        needsLeapfrog = true
+                        break
+                    }
+                }
+            }
+        }
+        return needsLeapfrog
+    }
+
+    val totalStart = layoutInfo.totalItemsCount
+    val lastIdxStart = layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+    val leapfrog = glideDown(startCruise = initialCruise, enableLeapfrog = allowLeapfrog && (totalStart - 1 - lastIdxStart) > 18)
+    val totalNow = layoutInfo.totalItemsCount
+    if (leapfrog && totalNow > 12) {
+        scrollToItem((totalNow - 11).coerceAtLeast(0))
+        glideDown(startCruise = true, enableLeapfrog = false)
+    }
+}
+
+/**
  * Isolated streaming message list: collects `liveReply` here ONLY so token ticks
  * never recompose the Drawer, Header, or Composer.
  */
+private fun advanceSafeCharIndex(text: String, current: Int, step: Int): Int {
+    val rawNext = (current + step).coerceAtMost(text.length)
+    if (rawNext in 1 until text.length && text[rawNext - 1].isHighSurrogate()) {
+        return (rawNext + 1).coerceAtMost(text.length)
+    }
+    return rawNext
+}
+
+private fun pacingSpeedForBacklog(backlog: Int): Float = when {
+    backlog <= 4 -> 36f
+    backlog <= 16 -> 52f + (backlog - 4) * 4.5f
+    backlog <= 60 -> 106f + (backlog - 16) * 5.0f
+    backlog <= 200 -> 326f + (backlog - 60) * 6.5f
+    else -> backlog * 6.5f
+}
+
+private fun buildPacedReplyPresentation(
+    target: ReplyPresentation,
+    displayedAnswerLen: Int,
+    displayedThoughtLen: Int,
+): ReplyPresentation {
+    val pacedAnswer = if (displayedAnswerLen < target.answer.length) {
+        target.answer.substring(0, displayedAnswerLen.coerceAtLeast(0))
+    } else {
+        target.answer
+    }
+    val lastStep = target.steps.lastOrNull()
+    val pacedSteps = if (lastStep is ReplyStep.Thought && displayedThoughtLen < lastStep.text.length) {
+        target.steps.dropLast(1) + lastStep.copy(
+            text = lastStep.text.substring(0, displayedThoughtLen.coerceAtLeast(0)),
+        )
+    } else {
+        target.steps
+    }
+    return if (pacedAnswer === target.answer && pacedSteps === target.steps) {
+        target
+    } else {
+        target.copy(answer = pacedAnswer, steps = pacedSteps)
+    }
+}
+
+/**
+ * Isolated mutable snapshot state for the single actively streaming reply.
+ * Reading [tailBlockRows] and [headerRow] ONLY inside their tiny leaf LazyColumn items guarantees
+ * that 60-120fps character pacing NEVER recomposes [ChatTimelinePane] or diffs hundreds of historical rows!
+ */
+private class LiveStreamUiState {
+    var headerRow by mutableStateOf<ChatListRow.AssistantHeader?>(null)
+    var stableBlockRows by mutableStateOf<List<ChatListRow.AssistantBlock>>(emptyList())
+    var tailBlockRows by mutableStateOf<List<ChatListRow.AssistantBlock>>(emptyList())
+    var footerRow by mutableStateOf<ChatListRow.AssistantFooter?>(null)
+}
+
+private const val VISIBLE_HISTORY_INITIAL = 60
+private const val VISIBLE_HISTORY_PAGE_SIZE = 60
+
+internal data class ChatHistoryWindowRange(
+    val startIndex: Int,
+    val endIndexExclusive: Int,
+    val hiddenBefore: Int,
+    val hiddenAfter: Int,
+)
+
+internal fun computeHistoryWindow(
+    totalCount: Int,
+    tailAnchored: Boolean,
+    tailVisibleCount: Int,
+    headVisibleCount: Int,
+): ChatHistoryWindowRange {
+    val safeTotal = totalCount.coerceAtLeast(0)
+    if (safeTotal == 0) {
+        return ChatHistoryWindowRange(0, 0, 0, 0)
+    }
+    return if (tailAnchored) {
+        val count = tailVisibleCount.coerceAtLeast(1).coerceAtMost(safeTotal)
+        val start = (safeTotal - count).coerceAtLeast(0)
+        ChatHistoryWindowRange(
+            startIndex = start,
+            endIndexExclusive = safeTotal,
+            hiddenBefore = start,
+            hiddenAfter = 0,
+        )
+    } else {
+        val count = headVisibleCount.coerceAtLeast(1).coerceAtMost(safeTotal)
+        val hiddenAfter = (safeTotal - count).coerceAtLeast(0)
+        ChatHistoryWindowRange(
+            startIndex = 0,
+            endIndexExclusive = count,
+            hiddenBefore = 0,
+            hiddenAfter = hiddenAfter,
+        )
+    }
+}
+
+@Stable
+private class ChatHistoryWindowState {
+    /** True = tail-anchored [max(0, N - tailVisibleCount), N); False = head-anchored [0, min(N, headVisibleCount)). */
+    var tailAnchored by mutableStateOf(true)
+    var tailVisibleCount by mutableIntStateOf(VISIBLE_HISTORY_INITIAL)
+    var headVisibleCount by mutableIntStateOf(VISIBLE_HISTORY_INITIAL)
+    var isProgrammaticJumping by mutableStateOf(false)
+    var appliedWindowGeneration by mutableIntStateOf(0)
+
+    fun resetToTail() {
+        tailAnchored = true
+        tailVisibleCount = VISIBLE_HISTORY_INITIAL
+        headVisibleCount = VISIBLE_HISTORY_INITIAL
+    }
+
+    fun jumpToHeadWindow() {
+        tailAnchored = false
+        headVisibleCount = VISIBLE_HISTORY_INITIAL
+    }
+
+    fun jumpToTailWindow() {
+        tailAnchored = true
+        tailVisibleCount = VISIBLE_HISTORY_INITIAL
+    }
+}
+
 @Composable
 private fun ChatTimelinePane(
     viewModel: ChatViewModel,
     listState: LazyListState,
+    windowState: ChatHistoryWindowState,
     timeline: ActiveTimeline?,
     activeSessionId: String?,
+    settings: AppSettings,
     locale: AppLocale,
     isGenerating: Boolean,
     speakingMessageId: String?,
@@ -1161,33 +1776,378 @@ private fun ChatTimelinePane(
     bottomContentPadding: Dp,
     editingMessageId: String?,
     isAtBottom: Boolean,
+    canPullUpNewChat: Boolean,
+    isPushingUpOut: Boolean,
+    pushUpStartOffsetPx: Float,
+    contentAreaHeightPx: Int,
+    pushUpProgressProvider: () -> Float,
+    hapticEnabled: Boolean,
+    onPullUpNewChat: (Float) -> Unit,
     onSetEditingMessageId: (String?) -> Unit,
     onOpenSources: (List<WebSearchResultItem>) -> Unit,
     onPreviewBitmap: (Bitmap?) -> Unit,
     onSelectText: (String) -> Unit,
+    onOpenBilling: (ReplyBillingEstimate) -> Unit,
     onOpenUrl: (String) -> Unit,
     onOpenApiKeySettings: () -> Unit,
     onOpenTopUp: () -> Unit,
 ) {
-    val liveReply by viewModel.liveReply.collectAsState()
     val palette = LocalNuwaPalette.current
+    val visualTier = com.rankchord.nuwa.nativeapp.ui.theme.LocalNuwaVisualTier.current
     val scope = rememberCoroutineScope()
+    val density = LocalDensity.current
+    val haptics = LocalHapticFeedback.current
 
-    val disclosureOverrides = remember { mutableStateMapOf<String, Boolean>() }
+    val disclosureOverrides = remember { mutableStateMapOf<String, ThinkingDisplayMode>() }
     val expandedCompactions = remember { mutableStateMapOf<String, Boolean>() }
 
-    val messages = remember(timeline, liveReply) {
-        val base = timeline?.messages.orEmpty()
-        if (liveReply != null && base.isNotEmpty() && base.last().id == liveReply!!.id) {
-            base.dropLast(1) + liveReply!!
-        } else base
+    val baseMessages = timeline?.messages.orEmpty()
+    val lastBaseMsg = baseMessages.lastOrNull()
+    val liveId = if (lastBaseMsg != null && lastBaseMsg.isStreaming) lastBaseMsg.id else null
+
+    // Bidirectional O(1) windowed rendering for ultra-scale sessions (1,500+ rounds / 3,000+ messages):
+    // Opening a session renders the newest 60 messages (<20ms); double-tapping the top bar leaps O(1)
+    // straight to Message #1..#60 without blocking Main Thread or spiking RAM, and tapping ↓ leaps right back!
+    var pendingExpandAnchor by remember(activeSessionId) { mutableStateOf<Pair<String, Int>?>(null) }
+    var isExpandingHistory by remember(activeSessionId) { mutableStateOf(false) }
+    var initialBottomSettled by remember(activeSessionId) { mutableStateOf(false) }
+
+    // Per-message memoized static rows: previous chapters hit referential O(1) cache on every turn!
+    val staticRowCache = remember(activeSessionId) { HashMap<String, CachedStaticMessageRows>() }
+    val staticMessages = remember(baseMessages, liveId) {
+        if (liveId != null && baseMessages.isNotEmpty()) baseMessages.dropLast(1) else baseMessages
+    }
+    val windowRange = computeHistoryWindow(
+        totalCount = staticMessages.size,
+        tailAnchored = windowState.tailAnchored,
+        tailVisibleCount = windowState.tailVisibleCount,
+        headVisibleCount = windowState.headVisibleCount,
+    )
+    val hiddenBeforeCount = windowRange.hiddenBefore
+    val hiddenAfterCount = windowRange.hiddenAfter
+    val windowedStaticMessages = remember(staticMessages, windowRange.startIndex, windowRange.endIndexExclusive) {
+        if (windowRange.startIndex == 0 && windowRange.endIndexExclusive == staticMessages.size) {
+            staticMessages
+        } else {
+            staticMessages.subList(windowRange.startIndex, windowRange.endIndexExclusive)
+        }
+    }
+    val staticRows = remember(windowedStaticMessages, timeline, activeSessionId, compactProgress, hiddenBeforeCount, hiddenAfterCount) {
+        buildFlatChatRowsMemoized(
+            messages = windowedStaticMessages,
+            timeline = timeline,
+            activeSessionId = activeSessionId,
+            compactProgress = compactProgress,
+            cache = staticRowCache,
+            hasMoreBefore = hiddenBeforeCount > 0,
+            hasMoreAfter = hiddenAfterCount > 0 || liveId != null,
+        )
     }
 
-    val rows = remember(messages, timeline, activeSessionId, compactProgress) {
-        buildFlatChatRows(messages, timeline, activeSessionId, compactProgress)
+    LaunchedEffect(windowRange.startIndex, windowRange.endIndexExclusive, staticRows.firstOrNull()?.key, staticRows.lastOrNull()?.key) {
+        windowState.appliedWindowGeneration += 1
     }
 
-    val rowsState = rememberUpdatedState(rows)
+    fun requestExpandEarlierHistory() {
+        if (hiddenBeforeCount <= 0 || isExpandingHistory || windowState.isProgrammaticJumping) return
+        isExpandingHistory = true
+        val curFirstIdx = listState.firstVisibleItemIndex
+        val curOffset = listState.firstVisibleItemScrollOffset
+        // Index 0 is the "__load_earlier__" pill while hiddenBeforeCount > 0
+        val rowIdx = (curFirstIdx - 1).coerceIn(0, (staticRows.size - 1).coerceAtLeast(0))
+        val anchorKey = staticRows.getOrNull(rowIdx)?.key
+        if (anchorKey != null) {
+            pendingExpandAnchor = anchorKey to curOffset
+        }
+        windowState.tailVisibleCount += VISIBLE_HISTORY_PAGE_SIZE
+    }
+
+    fun requestExpandLaterHistory() {
+        if (hiddenAfterCount <= 0 || windowState.isProgrammaticJumping) return
+        val nextCount = windowState.headVisibleCount + VISIBLE_HISTORY_PAGE_SIZE
+        if (nextCount >= staticMessages.size) {
+            windowState.tailAnchored = true
+            windowState.tailVisibleCount = staticMessages.size.coerceAtLeast(VISIBLE_HISTORY_INITIAL)
+        } else {
+            windowState.headVisibleCount = nextCount
+        }
+    }
+
+    LaunchedEffect(staticRows.firstOrNull()?.key, hiddenBeforeCount) {
+        val anchor = pendingExpandAnchor
+        if (anchor != null) {
+            if (!windowState.isProgrammaticJumping) {
+                val (anchorKey, anchorOffset) = anchor
+                val targetRowIdx = staticRows.indexOfFirst { it.key == anchorKey }
+                if (targetRowIdx >= 0) {
+                    val headerSlots = if (hiddenBeforeCount > 0) 1 else 0
+                    listState.scrollToItem(targetRowIdx + headerSlots, anchorOffset)
+                }
+            }
+            pendingExpandAnchor = null
+            isExpandingHistory = false
+        }
+    }
+
+    val liveStreamState = remember(liveId) { LiveStreamUiState() }
+    val timelineState = rememberUpdatedState(timeline)
+    val compactProgressState = rememberUpdatedState(compactProgress)
+    val isFirstLiveState = rememberUpdatedState(windowedStaticMessages.isEmpty())
+    val visualTierState = rememberUpdatedState(visualTier)
+
+    // O(1) isolated VSync streaming pipeline: collects `liveReply` WITHOUT recomposing ChatTimelinePane,
+    // appends newly completed paragraphs incrementally in O(1), and updates ONLY the tiny active tail slot!
+    LaunchedEffect(liveId) {
+        if (liveId == null) return@LaunchedEffect
+
+        var targetMsg: ChatMessage = viewModel.liveReply.value?.takeIf { it.id == liveId } ?: lastBaseMsg!!
+        var targetPres: ReplyPresentation = ReplyPresentation.build(targetMsg)
+        var targetAnswer = targetPres.answer
+        var targetThought = (targetPres.steps.lastOrNull() as? ReplyStep.Thought)?.text.orEmpty()
+
+        var displayedAnswerLen = if (targetAnswer.length > 64) targetAnswer.length else 0
+        var displayedThoughtLen = if (targetThought.length > 64) targetThought.length else 0
+        var answerCarry = 0f
+        var thoughtCarry = 0f
+        var prevFrameNanos = 0L
+        var lastPublishNanos = 0L
+        var smoothedDtSec = 0.016f
+
+        var stablePrefixLen = 0
+        var stablePrefixTailSig = ""
+        var stableBlocks: List<NuwaMdBlock> = emptyList()
+        var lastHeaderPres: ReplyPresentation? = null
+        var lastHeaderShow = false
+        var lastFooterShow = false
+        var lastFooterErr: String? = null
+        var lastFooterCitCount = -1
+
+        val wakeChannel = Channel<Unit>(Channel.CONFLATED)
+
+        fun publishPacedFrame() {
+            val msg = targetMsg
+            val pres = buildPacedReplyPresentation(targetPres, displayedAnswerLen, displayedThoughtLen)
+            val isFirst = isFirstLiveState.value
+            val msgTopPad = if (isFirst) 0.dp else 18.dp
+            val compactProg = compactProgressState.value
+            val compactingBefore = msg.isStreaming && compactProg != null
+            val showHeader = msg.recalledMemory != null ||
+                pres.hasDisclosure ||
+                pres.steps.isNotEmpty() ||
+                (pres.answer.isEmpty() && (compactingBefore || msg.isStreaming))
+
+            // Only update header slot when header content actually changes (stops updating once answer streams!)
+            val headerChanged = showHeader != lastHeaderShow ||
+                (showHeader && (
+                    lastHeaderPres == null ||
+                        lastHeaderPres!!.hasDisclosure != pres.hasDisclosure ||
+                        lastHeaderPres!!.processing != pres.processing ||
+                        lastHeaderPres!!.totalThinkingSeconds != pres.totalThinkingSeconds ||
+                        lastHeaderPres!!.steps != pres.steps ||
+                        (lastHeaderPres!!.answer.isEmpty() != pres.answer.isEmpty())
+                    ))
+            if (headerChanged) {
+                lastHeaderShow = showHeader
+                lastHeaderPres = pres
+                liveStreamState.headerRow = if (showHeader) {
+                    ChatListRow.AssistantHeader(
+                        message = msg,
+                        presentation = pres,
+                        isLast = true,
+                        compactingBeforeReply = compactingBefore,
+                        compactProgress = compactProg,
+                        topPadding = msgTopPad,
+                    )
+                } else null
+            }
+
+            // O(1) incremental stable paragraph parsing: parse ONLY the newly finished delta paragraph!
+            val (stablePrefix, activeTail) = splitStreamingMarkdownPrefix(pres.answer)
+            if (stablePrefix.length != stablePrefixLen) {
+                val canAppendDelta = stablePrefixLen > 0 &&
+                    stablePrefix.length > stablePrefixLen &&
+                    stablePrefixTailSig.isNotEmpty() &&
+                    stablePrefix.regionMatches(
+                        stablePrefixLen - stablePrefixTailSig.length,
+                        stablePrefixTailSig,
+                        0,
+                        stablePrefixTailSig.length,
+                    )
+                if (canAppendDelta) {
+                    val delta = stablePrefix.substring(stablePrefixLen)
+                    val deltaBlocks = if (delta.isBlank()) emptyList() else parseMarkdownBlocks(delta)
+                    if (deltaBlocks.isNotEmpty()) {
+                        val startIndex = stableBlocks.size
+                        stableBlocks = stableBlocks + deltaBlocks
+                        val addedRows = deltaBlocks.mapIndexed { offset, block ->
+                            val bIdx = startIndex + offset
+                            val pad = when {
+                                bIdx == 0 && !showHeader -> msgTopPad
+                                bIdx == 0 -> 10.dp
+                                else -> 8.dp
+                            }
+                            ChatListRow.AssistantBlock(
+                                messageId = msg.id,
+                                blockIndex = bIdx,
+                                block = block,
+                                topPadding = pad,
+                                isStreamingTail = false,
+                            )
+                        }
+                        liveStreamState.stableBlockRows = liveStreamState.stableBlockRows + addedRows
+                    }
+                } else {
+                    stableBlocks = if (stablePrefix.isEmpty()) emptyList() else parseMarkdownBlocks(stablePrefix)
+                    liveStreamState.stableBlockRows = stableBlocks.mapIndexed { bIdx, block ->
+                        val pad = when {
+                            bIdx == 0 && !showHeader -> msgTopPad
+                            bIdx == 0 -> 10.dp
+                            else -> 8.dp
+                        }
+                        ChatListRow.AssistantBlock(
+                            messageId = msg.id,
+                            blockIndex = bIdx,
+                            block = block,
+                            topPadding = pad,
+                            isStreamingTail = false,
+                        )
+                    }
+                }
+                stablePrefixLen = stablePrefix.length
+                stablePrefixTailSig = if (stablePrefixLen > 0) {
+                    stablePrefix.substring((stablePrefixLen - 48).coerceAtLeast(0), stablePrefixLen)
+                } else ""
+            }
+
+            // Tiny active tail (< 150 chars typically): updates ONLY the isolated `live_tail` item!
+            val tailBlocks = if (activeTail.isEmpty()) emptyList() else parseMarkdownBlocks(activeTail)
+            val baseIdx = stableBlocks.size
+            liveStreamState.tailBlockRows = tailBlocks.mapIndexed { offset, block ->
+                val bIdx = baseIdx + offset
+                val pad = when {
+                    bIdx == 0 && !showHeader -> msgTopPad
+                    bIdx == 0 -> 10.dp
+                    else -> 8.dp
+                }
+                ChatListRow.AssistantBlock(
+                    messageId = msg.id,
+                    blockIndex = bIdx,
+                    block = block,
+                    topPadding = pad,
+                    isStreamingTail = offset == tailBlocks.lastIndex,
+                )
+            }
+
+            val showFooter = pres.citations.isNotEmpty() || !msg.errorMessage.isNullOrBlank() || !msg.isStreaming
+            val footerChanged = showFooter != lastFooterShow ||
+                msg.errorMessage != lastFooterErr ||
+                pres.citations.size != lastFooterCitCount
+            if (footerChanged) {
+                lastFooterShow = showFooter
+                lastFooterErr = msg.errorMessage
+                lastFooterCitCount = pres.citations.size
+                val totalBlocks = stableBlocks.size + tailBlocks.size
+                liveStreamState.footerRow = if (showFooter) {
+                    ChatListRow.AssistantFooter(
+                        message = msg,
+                        presentation = pres,
+                        isLast = true,
+                        versionInfo = timelineState.value?.versions?.get(msg.id),
+                        topPadding = if (totalBlocks > 0 || showHeader) 10.dp else msgTopPad,
+                    )
+                } else null
+            }
+        }
+
+        // Seed initial state immediately on mount (zero flicker on Continue Reply or initial Thinking)
+        publishPacedFrame()
+
+        coroutineScope {
+            val collectorJob = launch {
+                viewModel.liveReply.collect { incoming ->
+                    if (incoming != null && incoming.id == liveId) {
+                        targetMsg = incoming
+                        targetPres = ReplyPresentation.build(incoming)
+                        targetAnswer = targetPres.answer
+                        targetThought = (targetPres.steps.lastOrNull() as? ReplyStep.Thought)?.text.orEmpty()
+                        wakeChannel.trySend(Unit)
+                    }
+                }
+            }
+
+            try {
+                while (true) {
+                    if (displayedAnswerLen > targetAnswer.length) displayedAnswerLen = targetAnswer.length
+                    if (displayedThoughtLen > targetThought.length) displayedThoughtLen = targetThought.length
+
+                    val ansBacklog = targetAnswer.length - displayedAnswerLen
+                    val thoBacklog = targetThought.length - displayedThoughtLen
+                    if (ansBacklog <= 0 && thoBacklog <= 0) {
+                        // Publish metadata updates (e.g., BlockStop thinking duration or citations) then suspend at 0% CPU!
+                        publishPacedFrame()
+                        prevFrameNanos = 0L
+                        answerCarry = 0f
+                        thoughtCarry = 0f
+                        wakeChannel.receive()
+                        continue
+                    }
+
+                    val frameNanos = withFrameNanos { it }
+                    val dtSec = if (prevFrameNanos == 0L) {
+                        0.016f
+                    } else {
+                        ((frameNanos - prevFrameNanos) / 1_000_000_000f).coerceIn(0.004f, 0.05f)
+                    }
+                    prevFrameNanos = frameNanos
+
+                    var advanced = false
+                    val curAnsBacklog = targetAnswer.length - displayedAnswerLen
+                    if (curAnsBacklog > 0) {
+                        answerCarry += pacingSpeedForBacklog(curAnsBacklog) * dtSec
+                        val step = answerCarry.toInt()
+                        if (step >= 1) {
+                            answerCarry -= step
+                            displayedAnswerLen = advanceSafeCharIndex(targetAnswer, displayedAnswerLen, step)
+                            advanced = true
+                        }
+                    } else if (curAnsBacklog < 0) {
+                        displayedAnswerLen = targetAnswer.length
+                        answerCarry = 0f
+                        advanced = true
+                    }
+
+                    val curThoBacklog = targetThought.length - displayedThoughtLen
+                    if (curThoBacklog > 0) {
+                        thoughtCarry += pacingSpeedForBacklog(curThoBacklog) * dtSec
+                        val step = thoughtCarry.toInt()
+                        if (step >= 1) {
+                            thoughtCarry -= step
+                            displayedThoughtLen = advanceSafeCharIndex(targetThought, displayedThoughtLen, step)
+                            advanced = true
+                        }
+                    } else if (curThoBacklog < 0) {
+                        displayedThoughtLen = targetThought.length
+                        thoughtCarry = 0f
+                        advanced = true
+                    }
+
+                    if (advanced) {
+                        smoothedDtSec = smoothedDtSec * 0.8f + dtSec * 0.2f
+                        val adaptive30Hz = visualTierState.value == NuwaVisualTier.SMOOTH || smoothedDtSec > 0.024f
+                        val minPublishIntervalNanos = if (adaptive30Hz) 32_000_000L else 0L
+                        val backlogCleared = displayedAnswerLen >= targetAnswer.length && displayedThoughtLen >= targetThought.length
+                        if (backlogCleared || minPublishIntervalNanos == 0L || (frameNanos - lastPublishNanos) >= minPublishIntervalNanos) {
+                            lastPublishNanos = frameNanos
+                            publishPacedFrame()
+                        }
+                    }
+                }
+            } finally {
+                collectorJob.cancel()
+            }
+        }
+    }
+
     // Remember whether the user is anchored to the bottom independently of sudden IME/composer height growth.
     var stickyAtBottom by remember(activeSessionId) { mutableStateOf(true) }
     val stickyAtBottomState = rememberUpdatedState(stickyAtBottom)
@@ -1210,11 +2170,11 @@ private fun ChatTimelinePane(
                 }
                 val delta = newPadPx - lastAfterPaddingPx
                 lastAfterPaddingPx = newPadPx
-                val count = rowsState.value.size
-                if (delta == 0 || count == 0) return@collect
+                val lastIdx = (listState.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)
+                if (delta == 0 || lastIdx == 0) return@collect
                 if (stickyAtBottomState.value) {
-                    // Scroll to the bottom sentinel item (index == count) so the newest message stays 16dp above composer.
-                    listState.scrollToItem(count)
+                    // Scroll to the bottom sentinel item so the newest message stays 16dp above composer.
+                    listState.scrollToItem(lastIdx)
                 } else {
                     // Keep the content sitting above the composer visible instead of getting covered by the rising IME.
                     listState.scrollBy(delta.toFloat())
@@ -1223,199 +2183,665 @@ private fun ChatTimelinePane(
     }
 
     // Jump to bottom when switching sessions or when a new message is appended
-    LaunchedEffect(activeSessionId, timeline?.sessionId, messages.size) {
-        if (rows.isNotEmpty()) {
+    LaunchedEffect(activeSessionId, timeline?.sessionId, baseMessages.size) {
+        if (baseMessages.isNotEmpty()) {
+            if (!windowState.tailAnchored) {
+                val prevGen = windowState.appliedWindowGeneration
+                windowState.resetToTail()
+                snapshotFlow { windowState.appliedWindowGeneration }.first { it != prevGen }
+                withFrameNanos { }
+            }
+            val headerSlots = if (hiddenBeforeCount > 0) 1 else 0
+            val lastIdx = (listState.layoutInfo.totalItemsCount - 1).coerceAtLeast(staticRows.size + headerSlots)
             stickyAtBottom = true
-            listState.scrollToItem(rows.size)
+            listState.scrollToItem(lastIdx)
+            withFrameNanos { }
+            initialBottomSettled = true
         }
     }
 
-    // Auto-follow bottom during streaming when user is anchored to bottom
-    LaunchedEffect(rows.size, liveReply?.content?.length, liveReply?.reasoning?.length) {
-        if (rows.isNotEmpty() && stickyAtBottom) {
-            listState.scrollToItem(rows.size)
+    // Automatically expand earlier history pages when scrolling near the top of the tail-anchored window
+    LaunchedEffect(activeSessionId, hiddenBeforeCount, initialBottomSettled) {
+        if (hiddenBeforeCount <= 0 || !initialBottomSettled) return@LaunchedEffect
+        snapshotFlow { listState.firstVisibleItemIndex }
+            .collect { firstIdx ->
+                if (firstIdx <= 3 && !isExpandingHistory && !windowState.isProgrammaticJumping && hiddenBeforeCount > 0) {
+                    requestExpandEarlierHistory()
+                }
+            }
+    }
+
+    // Automatically expand later history pages when scrolling down near the bottom in head-anchored mode
+    LaunchedEffect(activeSessionId, hiddenAfterCount, initialBottomSettled) {
+        if (hiddenAfterCount <= 0 || !initialBottomSettled) return@LaunchedEffect
+        snapshotFlow {
+            val info = listState.layoutInfo
+            val lastIdx = info.visibleItemsInfo.lastOrNull()?.index ?: -1
+            lastIdx to info.totalItemsCount
+        }.collect { (lastIdx, total) ->
+            if (total > 0 && lastIdx >= total - 5 && !windowState.isProgrammaticJumping && hiddenAfterCount > 0) {
+                requestExpandLaterHistory()
+            }
         }
     }
 
-    LazyColumn(
-        state = listState,
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(
-            top = topContentPadding,
-            bottom = bottomContentPadding,
-            start = 20.dp,
-            end = 20.dp,
-        ),
-        horizontalAlignment = Alignment.CenterHorizontally,
-    ) {
-        items(
-            items = rows,
-            key = { it.key },
-            contentType = { it.contentType },
-        ) { row ->
-            Box(modifier = Modifier.widthIn(max = 748.dp).fillMaxWidth()) {
-                when (row) {
-                    is ChatListRow.User -> {
-                        Box(modifier = Modifier.fillMaxWidth().padding(top = row.topPadding)) {
-                            UserMessageRow(
-                                message = row.message,
-                                versionInfo = row.versionInfo,
-                                locale = locale,
-                                isEditing = editingMessageId == row.message.id,
-                                isGenerating = isGenerating,
-                                attachmentStore = viewModel.attachmentStore,
-                                onStartEdit = { onSetEditingMessageId(row.message.id) },
-                                onCancelEdit = { onSetEditingMessageId(null) },
-                                onSubmitEdit = { updated ->
-                                    onSetEditingMessageId(null)
-                                    viewModel.editUserMessage(row.message.id, updated)
-                                },
-                                onSelectVersion = viewModel::selectVersion,
-                                onPreviewImage = { att ->
-                                    scope.launch {
-                                        onPreviewBitmap(viewModel.attachmentStore.loadDisplayImage(att))
-                                    }
-                                },
-                                onSelectText = { onSelectText(row.message.content) },
-                                onCopyToast = { viewModel.showToast(L10n.t("copied", locale)) },
-                            )
-                        }
+    // Oil-smooth VSync auto-scroll follower during streaming (glides upward frame-by-frame instead of jarring line teleports!)
+    LaunchedEffect(liveId, stickyAtBottom) {
+        if (liveId == null || !stickyAtBottom) return@LaunchedEffect
+        while (true) {
+            withFrameNanos { }
+            if (!stickyAtBottomState.value) break
+            if (listState.isScrollInProgress) continue
+            val info = listState.layoutInfo
+            val total = info.totalItemsCount
+            if (total == 0) continue
+            val visibleBottom = info.viewportEndOffset - info.afterContentPadding
+            val lastVisible = info.visibleItemsInfo.lastOrNull()
+            if (lastVisible != null && lastVisible.index >= total - 1) {
+                val overflow = (lastVisible.offset + lastVisible.size) - visibleBottom
+                if (overflow > 1) {
+                    val step = (overflow * 0.25f).coerceAtLeast(1.5f).coerceAtMost(overflow.toFloat())
+                    listState.dispatchRawDelta(step)
+                }
+            } else if (listState.canScrollForward) {
+                listState.scrollToItem(total - 1)
+            }
+        }
+    }
+
+    val renderRow: @Composable (ChatListRow) -> Unit = { row ->
+        Box(modifier = Modifier.widthIn(max = 748.dp).fillMaxWidth()) {
+            when (row) {
+                is ChatListRow.User -> {
+                    Box(modifier = Modifier.fillMaxWidth().padding(top = row.topPadding)) {
+                        UserMessageRow(
+                            message = row.message,
+                            versionInfo = row.versionInfo,
+                            locale = locale,
+                            isEditing = editingMessageId == row.message.id,
+                            isGenerating = isGenerating,
+                            attachmentStore = viewModel.attachmentStore,
+                            onStartEdit = { onSetEditingMessageId(row.message.id) },
+                            onCancelEdit = { onSetEditingMessageId(null) },
+                            onSubmitEdit = { updated ->
+                                onSetEditingMessageId(null)
+                                viewModel.editUserMessage(row.message.id, updated)
+                            },
+                            onSelectVersion = viewModel::selectVersion,
+                            onPreviewImage = { att ->
+                                scope.launch {
+                                    onPreviewBitmap(viewModel.attachmentStore.loadDisplayImage(att))
+                                }
+                            },
+                            onSelectText = { onSelectText(row.message.content) },
+                            onCopyToast = { viewModel.showToast(L10n.t("copied", locale)) },
+                        )
                     }
+                }
 
-                    is ChatListRow.AssistantHeader -> {
-                        Column(
-                            modifier = Modifier.fillMaxWidth().padding(top = row.topPadding),
-                            verticalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            row.message.recalledMemory?.let { RecalledMemoryPill(it, locale) }
+                is ChatListRow.AssistantHeader -> {
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(top = row.topPadding),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        row.message.recalledMemory?.let { RecalledMemoryPill(it, locale) }
 
-                            ReplyProcessView(
-                                presentation = row.presentation,
-                                locale = locale,
-                                baseFontSizeSp = 16f,
-                                expandedOverride = disclosureOverrides[row.message.id],
-                                onToggleExpanded = { disclosureOverrides[row.message.id] = it },
-                                onOpenSources = onOpenSources,
-                                onOpenUrl = onOpenUrl,
-                            )
+                        ReplyProcessView(
+                            presentation = row.presentation,
+                            locale = locale,
+                            baseFontSizeSp = 16f,
+                            modeOverride = disclosureOverrides[row.message.id],
+                            onChangeMode = { disclosureOverrides[row.message.id] = it },
+                            onOpenSources = onOpenSources,
+                            onOpenUrl = onOpenUrl,
+                        )
 
-                            if (row.presentation.answer.isEmpty()) {
-                                when {
-                                    row.compactingBeforeReply -> {
-                                        val label = if (row.compactProgress != null && row.compactProgress.total > 1) {
-                                            L10n.t("replyCompactingContextProgress", locale)
-                                                .replace("{done}", row.compactProgress.done.toString())
-                                                .replace("{total}", row.compactProgress.total.toString())
-                                        } else {
-                                            L10n.t("replyCompactingContext", locale)
-                                        }
-                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                            CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp, color = palette.brand)
-                                            Text(label, fontSize = 14.sp, color = palette.labelSecondary)
-                                        }
+                        if (row.presentation.answer.isEmpty()) {
+                            when {
+                                row.compactingBeforeReply -> {
+                                    val label = if (row.compactProgress != null && row.compactProgress.total > 1) {
+                                        L10n.t("replyCompactingContextProgress", locale)
+                                            .replace("{done}", row.compactProgress.done.toString())
+                                            .replace("{total}", row.compactProgress.total.toString())
+                                    } else {
+                                        L10n.t("replyCompactingContext", locale)
                                     }
-                                    row.message.isStreaming && !row.presentation.hasDisclosure && row.presentation.steps.isEmpty() -> {
-                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                            CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp, color = palette.brand)
-                                            Text(L10n.t("thinkingNow", locale), fontSize = 14.sp, color = palette.labelSecondary)
-                                        }
+                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp, color = palette.brand)
+                                        Text(label, fontSize = 14.sp, color = palette.labelSecondary)
+                                    }
+                                }
+                                row.message.isStreaming && !row.presentation.hasDisclosure && row.presentation.steps.isEmpty() -> {
+                                    Row(
+                                        modifier = Modifier
+                                            .heightIn(min = 34.dp)
+                                            .padding(vertical = 4.dp, horizontal = 2.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        NuwaThinkingSparkles(
+                                            animating = true,
+                                            size = 20.dp,
+                                        )
+                                        ActivityShimmerText(
+                                            text = L10n.t("thinkingNow", locale),
+                                            shimmering = true,
+                                            fontSizeSp = 15f,
+                                            fontWeight = FontWeight.Medium,
+                                        )
                                     }
                                 }
                             }
                         }
                     }
+                }
 
-                    is ChatListRow.AssistantBlock -> {
-                        Box(modifier = Modifier.fillMaxWidth().padding(top = row.topPadding)) {
-                            RenderNuwaMdBlock(
-                                block = row.block,
-                                baseTextSizeSp = 16f,
-                                textColor = palette.labelPrimary,
-                                selectable = false,
-                            )
-                        }
-                    }
-
-                    is ChatListRow.AssistantFooter -> {
-                        Box(modifier = Modifier.fillMaxWidth().padding(top = row.topPadding)) {
-                            AssistantFooterRow(
-                                message = row.message,
-                                presentation = row.presentation,
-                                isLast = row.isLast,
-                                versionInfo = row.versionInfo,
-                                locale = locale,
-                                isGenerating = isGenerating,
-                                speakingMessageId = speakingMessageId,
-                                onOpenSources = onOpenSources,
-                                onOpenUrl = onOpenUrl,
-                                onToggleSpeak = {
-                                    viewModel.speechService.toggleSpeak(row.message.id, row.message.fullTextContent, viewModel.uiState.value.settings) {
-                                        viewModel.showToast(it)
-                                    }
-                                },
-                                onSelectText = { onSelectText(row.presentation.answer) },
-                                onRegenerate = { viewModel.regenerateReply(row.message.id) },
-                                onContinue = { viewModel.continueReply(row.message.id) },
-                                onSelectVersion = viewModel::selectVersion,
-                                onOpenApiKeySettings = onOpenApiKeySettings,
-                                onOpenTopUp = onOpenTopUp,
-                                onCopyToast = { viewModel.showToast(L10n.t("copied", locale)) },
-                            )
-                        }
-                    }
-
-                    is ChatListRow.Compaction -> {
-                        CompactionDividerCard(
-                            span = row.span,
-                            locale = locale,
-                            expanded = expandedCompactions[row.span.id] == true,
-                            onToggleExpanded = {
-                                expandedCompactions[row.span.id] = !(expandedCompactions[row.span.id] == true)
-                            },
-                            onSaveSummary = { text ->
-                                viewModel.updateCompactionSummary(row.sessionId, row.span.id, text)
-                            },
-                            onRestore = {
-                                viewModel.disableCompactionSpan(row.sessionId, row.span.id)
-                            },
+                is ChatListRow.AssistantBlock -> {
+                    Box(modifier = Modifier.fillMaxWidth().padding(top = row.topPadding)) {
+                        RenderNuwaMdBlock(
+                            block = row.block,
+                            baseTextSizeSp = 16f,
+                            textColor = palette.labelPrimary,
+                            selectable = false,
+                            isStreamingTail = row.isStreamingTail,
                         )
                     }
                 }
+
+                is ChatListRow.AssistantFooter -> {
+                    Box(modifier = Modifier.fillMaxWidth().padding(top = row.topPadding)) {
+                        AssistantFooterRow(
+                            message = row.message,
+                            presentation = row.presentation,
+                            isLast = row.isLast,
+                            versionInfo = row.versionInfo,
+                            settings = settings,
+                            locale = locale,
+                            isGenerating = isGenerating,
+                            speakingMessageId = speakingMessageId,
+                            onOpenSources = onOpenSources,
+                            onOpenUrl = onOpenUrl,
+                            onToggleSpeak = {
+                                viewModel.speechService.toggleSpeak(row.message.id, row.message.fullTextContent, viewModel.uiState.value.settings) {
+                                    viewModel.showToast(it)
+                                }
+                            },
+                            onSelectText = { onSelectText(row.presentation.answer) },
+                            onOpenBilling = onOpenBilling,
+                            onRegenerate = { viewModel.regenerateReply(row.message.id) },
+                            onContinue = { viewModel.continueReply(row.message.id) },
+                            onSelectVersion = viewModel::selectVersion,
+                            onOpenApiKeySettings = onOpenApiKeySettings,
+                            onOpenTopUp = onOpenTopUp,
+                            onCopyToast = { viewModel.showToast(L10n.t("copied", locale)) },
+                        )
+                    }
+                }
+
+                is ChatListRow.Compaction -> {
+                    CompactionDividerCard(
+                        span = row.span,
+                        locale = locale,
+                        expanded = expandedCompactions[row.span.id] == true,
+                        onToggleExpanded = {
+                            expandedCompactions[row.span.id] = !(expandedCompactions[row.span.id] == true)
+                        },
+                        onSaveSummary = { text ->
+                            viewModel.updateCompactionSummary(row.sessionId, row.span.id, text)
+                        },
+                        onRestore = {
+                            viewModel.disableCompactionSpan(row.sessionId, row.span.id)
+                        },
+                    )
+                }
             }
         }
-        // Bottom sentinel anchor so scrollToItem(rows.size) always aligns the exact bottom of the last message above the composer
-        item(key = "__bottom_anchor__", contentType = "bottom_anchor") {
-            Spacer(modifier = Modifier.height(1.dp))
+    }
+
+    // Viscous rubber-band pull-up at bottom to start a new chat ("继续上滑创建新对话" -> "松手创建新对话")
+    val maxVisualPullPx = with(density) { 78.dp.toPx() }
+    val triggerRawPullPx = with(density) { 108.dp.toPx() }
+    val scrollLatchSlopPx = with(density) { 18.dp.toPx() }
+    val rawPullUpAnim = remember(activeSessionId) { Animatable(0f) }
+    val canPullUpNewChatState = rememberUpdatedState(canPullUpNewChat)
+    val hapticEnabledState = rememberUpdatedState(hapticEnabled)
+    val onPullUpNewChatState = rememberUpdatedState(onPullUpNewChat)
+    val pullState = remember(activeSessionId) {
+        object {
+            var innerScrolledDistancePx = 0f
+            var innerScrolledThisGesture = false
+            var pullingUpActive = false
+            var wasReady = false
+            var handledRelease = false
+            var consumedPullFlingThisGesture = false
+        }
+    }
+
+    LaunchedEffect(canPullUpNewChat, isPushingUpOut) {
+        if (!canPullUpNewChat && !isPushingUpOut && rawPullUpAnim.value > 0f) {
+            pullState.pullingUpActive = false
+            pullState.wasReady = false
+            rawPullUpAnim.animateTo(
+                targetValue = 0f,
+                animationSpec = spring(dampingRatio = 0.78f, stiffness = 460f),
+            )
+        }
+    }
+
+    fun rubberBandPullOffset(rawPx: Float): Float {
+        if (rawPx <= 0f) return 0f
+        val coeff = 0.52f
+        return (rawPx * coeff * maxVisualPullPx) / (rawPx * coeff + maxVisualPullPx)
+    }
+
+    fun settlePullUp(allowTrigger: Boolean) {
+        if (pullState.handledRelease) return
+        val curRaw = rawPullUpAnim.value
+        if (curRaw <= 0.5f && !pullState.pullingUpActive) return
+        pullState.handledRelease = true
+        pullState.consumedPullFlingThisGesture = true
+        val shouldCreate = allowTrigger && canPullUpNewChatState.value && curRaw >= triggerRawPullPx
+        pullState.pullingUpActive = false
+        pullState.wasReady = false
+        if (shouldCreate) {
+            if (hapticEnabledState.value) {
+                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            }
+            // Hand off the exact current visual pull offset so the push-up animation continues upward with zero snap-back!
+            onPullUpNewChatState.value(rubberBandPullOffset(curRaw))
+        } else {
+            scope.launch {
+                rawPullUpAnim.animateTo(
+                    targetValue = 0f,
+                    animationSpec = spring(
+                        dampingRatio = 0.72f,
+                        stiffness = 420f,
+                    ),
+                )
+            }
+        }
+    }
+
+    val pullUpNewChatNestedScroll = remember(activeSessionId, triggerRawPullPx, scrollLatchSlopPx) {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                if (source != NestedScrollSource.UserInput) return Offset.Zero
+                val cur = rawPullUpAnim.value
+                // Retract viscous pull smoothly when user drags back down
+                if (cur > 0f && available.y > 0f) {
+                    val next = (cur - available.y).coerceAtLeast(0f)
+                    val consumedY = cur - next
+                    scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                        rawPullUpAnim.snapTo(next)
+                    }
+                    if (next < triggerRawPullPx) {
+                        pullState.wasReady = false
+                    }
+                    if (next <= 0.5f) {
+                        pullState.pullingUpActive = false
+                    }
+                    return Offset(0f, consumedY)
+                }
+                return Offset.Zero
+            }
+
+            override fun onPostScroll(
+                consumed: Offset,
+                available: Offset,
+                source: NestedScrollSource,
+            ): Offset {
+                if (abs(consumed.y) > 0.5f) {
+                    // Accumulate real inner scroll distance so a tiny 2-6px subpixel wobble doesn't block pull-up,
+                    // while scrolling down through chat history cleanly latches and prevents accidental triggers.
+                    pullState.innerScrolledDistancePx += abs(consumed.y)
+                    if (pullState.innerScrolledDistancePx > scrollLatchSlopPx) {
+                        pullState.innerScrolledThisGesture = true
+                    }
+                }
+                if (source != NestedScrollSource.UserInput) return Offset.Zero
+                if (canPullUpNewChatState.value && !pullState.innerScrolledThisGesture && available.y < 0f) {
+                    pullState.pullingUpActive = true
+                    val next = (rawPullUpAnim.value - available.y).coerceAtMost(triggerRawPullPx * 2.8f)
+                    scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                        rawPullUpAnim.snapTo(next)
+                    }
+                    val readyNow = next >= triggerRawPullPx
+                    if (readyNow && !pullState.wasReady) {
+                        pullState.wasReady = true
+                        if (hapticEnabledState.value) {
+                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                        }
+                    }
+                    return Offset(0f, available.y)
+                }
+                return Offset.Zero
+            }
+
+            override suspend fun onPreFling(available: Velocity): Velocity {
+                if (pullState.pullingUpActive || rawPullUpAnim.value > 0.5f || pullState.consumedPullFlingThisGesture) {
+                    settlePullUp(allowTrigger = true)
+                    return available
+                }
+                return Velocity.Zero
+            }
+
+            override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
+                if (pullState.pullingUpActive || rawPullUpAnim.value > 0.5f || pullState.consumedPullFlingThisGesture) {
+                    settlePullUp(allowTrigger = true)
+                    return available
+                }
+                return Velocity.Zero
+            }
+        }
+    }
+
+    val showPullUpPill by remember(activeSessionId) {
+        derivedStateOf { rawPullUpAnim.value > 4f }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .pointerInput(activeSessionId) {
+                awaitEachGesture {
+                    awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                    pullState.innerScrolledDistancePx = 0f
+                    pullState.innerScrolledThisGesture = false
+                    pullState.pullingUpActive = false
+                    pullState.wasReady = false
+                    pullState.handledRelease = false
+                    pullState.consumedPullFlingThisGesture = false
+                    var anyDown = true
+                    while (anyDown) {
+                        val ev = awaitPointerEvent(PointerEventPass.Initial)
+                        anyDown = ev.changes.any { it.pressed }
+                    }
+                    if (!pullState.handledRelease && (pullState.pullingUpActive || rawPullUpAnim.value > 0.5f)) {
+                        settlePullUp(allowTrigger = true)
+                    }
+                }
+            },
+    ) {
+        LazyColumn(
+            state = listState,
+            userScrollEnabled = !isPushingUpOut,
+            modifier = Modifier
+                .fillMaxSize()
+                .nestedScroll(pullUpNewChatNestedScroll)
+                .graphicsLayer {
+                    if (isPushingUpOut) {
+                        val p = pushUpProgressProvider()
+                        val h = contentAreaHeightPx.toFloat().coerceAtLeast(1200f)
+                        translationY = -pushUpStartOffsetPx - (h * 0.90f) * p
+                        alpha = 1f - ((p - 0.12f) / 0.68f).coerceIn(0f, 1f)
+                        val s = 1f - 0.025f * p
+                        scaleX = s
+                        scaleY = s
+                    } else {
+                        val visual = rubberBandPullOffset(rawPullUpAnim.value)
+                        translationY = -visual
+                    }
+                },
+            contentPadding = PaddingValues(
+                top = topContentPadding,
+                bottom = bottomContentPadding,
+                start = 20.dp,
+                end = 20.dp,
+            ),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            if (hiddenBeforeCount > 0) {
+                item(key = "__load_earlier__", contentType = "load_earlier") {
+                    Box(
+                        modifier = Modifier
+                            .widthIn(max = 748.dp)
+                            .fillMaxWidth()
+                            .padding(bottom = 12.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .nuwaPillSurface(palette)
+                                .clickable { requestExpandEarlierHistory() }
+                                .padding(horizontal = 14.dp, vertical = 7.dp),
+                        ) {
+                            Text(
+                                text = if (locale == AppLocale.EN_US) {
+                                    "Load earlier messages ($hiddenBeforeCount more)"
+                                } else {
+                                    "上滑或点击加载更早记录（还有 $hiddenBeforeCount 条）"
+                                },
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = palette.labelSecondary,
+                            )
+                        }
+                    }
+                }
+            }
+            items(
+                items = staticRows,
+                key = { it.key },
+                contentType = { it.contentType },
+            ) { row ->
+                renderRow(row)
+            }
+            if (hiddenAfterCount > 0) {
+                val remainingWithLive = hiddenAfterCount + if (liveId != null) 1 else 0
+                item(key = "__load_later__", contentType = "load_later") {
+                    Box(
+                        modifier = Modifier
+                            .widthIn(max = 748.dp)
+                            .fillMaxWidth()
+                            .padding(top = 12.dp, bottom = 6.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .nuwaPillSurface(palette)
+                                .clickable { requestExpandLaterHistory() }
+                                .padding(horizontal = 14.dp, vertical = 7.dp),
+                        ) {
+                            Text(
+                                text = if (locale == AppLocale.EN_US) {
+                                    "Load later messages ($remainingWithLive more)"
+                                } else {
+                                    "下滑或点击加载后续记录（还有 $remainingWithLive 条）"
+                                },
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = palette.labelSecondary,
+                            )
+                        }
+                    }
+                }
+            }
+            if (liveId != null && hiddenAfterCount == 0) {
+                // Isolated live header slot: only recomposes while thinking/tool steps update
+                item(key = "live_hdr_$liveId", contentType = "asst_hdr") {
+                    val hdr = liveStreamState.headerRow
+                    if (hdr != null) renderRow(hdr)
+                }
+                // Completed paragraphs of the streaming chapter: only appends once per finished paragraph!
+                items(
+                    items = liveStreamState.stableBlockRows,
+                    key = { it.key },
+                    contentType = { it.contentType },
+                ) { row ->
+                    renderRow(row)
+                }
+                // Isolated active tail slot: 120fps character pacing recomposes ONLY this tiny leaf!
+                item(key = "live_tail_$liveId", contentType = "live_tail") {
+                    val tails = liveStreamState.tailBlockRows
+                    if (tails.isNotEmpty()) {
+                        Column(modifier = Modifier.widthIn(max = 748.dp).fillMaxWidth()) {
+                            for (row in tails) {
+                                renderRow(row)
+                            }
+                        }
+                    }
+                }
+                item(key = "live_ftr_$liveId", contentType = "asst_ftr") {
+                    val ftr = liveStreamState.footerRow
+                    if (ftr != null) renderRow(ftr)
+                }
+            }
+            // Bottom sentinel anchor so scrollToItem always aligns the exact bottom of the last message above the composer
+            item(key = "__bottom_anchor__", contentType = "bottom_anchor") {
+                Spacer(modifier = Modifier.height(1.dp))
+            }
+        }
+
+        if (showPullUpPill) {
+            PullUpNewChatPill(
+                rawPullProvider = { rawPullUpAnim.value },
+                triggerThresholdPx = triggerRawPullPx,
+                visualPullProvider = { rubberBandPullOffset(rawPullUpAnim.value) },
+                pushUpProgressProvider = { if (isPushingUpOut) pushUpProgressProvider() else 0f },
+                locale = locale,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = (bottomContentPadding - 6.dp).coerceAtLeast(16.dp)),
+            )
         }
     }
 }
 
-// MARK: - Authentic Nuwa Symmetric Floating Header Bar (Left Circle | Center Glass Capsule | Right Circle)
+@Composable
+private fun PullUpNewChatPill(
+    rawPullProvider: () -> Float,
+    triggerThresholdPx: Float,
+    visualPullProvider: () -> Float,
+    pushUpProgressProvider: () -> Float,
+    locale: AppLocale,
+    modifier: Modifier = Modifier,
+) {
+    val palette = LocalNuwaPalette.current
+    val raw = rawPullProvider()
+    val progress = (raw / triggerThresholdPx).coerceIn(0f, 1f)
+    val isReady = raw >= triggerThresholdPx
+    val readyScale by animateFloatAsState(
+        targetValue = if (isReady) 1.04f else 0.94f + 0.06f * progress,
+        animationSpec = spring(dampingRatio = 0.65f, stiffness = 560f),
+        label = "pullNewChatScale",
+    )
+    val accentColor by animateColorAsState(
+        targetValue = if (isReady) palette.brandText else palette.labelSecondary,
+        animationSpec = tween(140),
+        label = "pullNewChatColor",
+    )
+    val borderColor by animateColorAsState(
+        targetValue = if (isReady) palette.brand.copy(alpha = 0.55f) else palette.glassBorder,
+        animationSpec = tween(140),
+        label = "pullNewChatBorder",
+    )
+    val bgColor by animateColorAsState(
+        targetValue = if (isReady) palette.toggleActiveFill else palette.glassFill,
+        animationSpec = tween(140),
+        label = "pullNewChatBg",
+    )
 
-@OptIn(ExperimentalFoundationApi::class)
+    Row(
+        modifier = modifier
+            .graphicsLayer {
+                val pushP = pushUpProgressProvider()
+                val baseAlpha = (progress * 1.45f).coerceIn(0f, 1f)
+                val pushFade = if (pushP > 0f) (1f - pushP * 2.4f).coerceIn(0f, 1f) else 1f
+                alpha = baseAlpha * pushFade
+                scaleX = readyScale
+                scaleY = readyScale
+                translationY = (1f - progress) * 16.dp.toPx() -
+                    visualPullProvider() * 0.22f -
+                    pushP * 220.dp.toPx()
+            }
+            .shadow(
+                elevation = 6.dp,
+                shape = CircleShape,
+                ambientColor = palette.glassShadow,
+                spotColor = palette.glassShadow,
+            )
+            .clip(CircleShape)
+            .background(bgColor, CircleShape)
+            .border(0.85.dp, borderColor, CircleShape)
+            .padding(horizontal = 14.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(7.dp),
+    ) {
+        Box(
+            modifier = Modifier.size(16.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (isReady) {
+                NuwaNewChatBubbleIcon(
+                    tint = accentColor,
+                    modifier = Modifier.size(15.dp),
+                )
+            } else {
+                Canvas(modifier = Modifier.size(15.dp)) {
+                    val strokeW = 1.8.dp.toPx()
+                    drawCircle(
+                        color = palette.controlBorder,
+                        style = Stroke(width = strokeW),
+                    )
+                    drawArc(
+                        color = palette.brand,
+                        startAngle = -90f,
+                        sweepAngle = 360f * progress,
+                        useCenter = false,
+                        style = Stroke(width = strokeW, cap = StrokeCap.Round),
+                    )
+                }
+            }
+        }
+        AnimatedContent(
+            targetState = isReady,
+            transitionSpec = {
+                (fadeIn(tween(130)) + scaleIn(initialScale = 0.92f, animationSpec = tween(130))) togetherWith
+                    (fadeOut(tween(90)) + scaleOut(targetScale = 0.92f, animationSpec = tween(90)))
+            },
+            label = "pullNewChatText",
+        ) { ready ->
+            Text(
+                text = when {
+                    ready && locale == AppLocale.EN_US -> "Release to start new chat"
+                    ready -> "松手创建新对话"
+                    locale == AppLocale.EN_US -> "Pull up for new chat"
+                    else -> "继续上滑创建新对话"
+                },
+                fontSize = 13.sp,
+                fontWeight = if (ready) FontWeight.SemiBold else FontWeight.Medium,
+                color = accentColor,
+                maxLines = 1,
+                softWrap = false,
+            )
+        }
+    }
+}
+
+// MARK: - Authentic Nuwa Floating Header Bar (Left Circle | Plain Title | Right Glass Capsule)
+
 @Composable
 private fun NuwaFloatingHeader(
     isWide: Boolean,
     hasMessages: Boolean,
     sessionTitle: String,
+    titlePushOutProgressProvider: () -> Float = { 0f },
     autoCompactEnabled: Boolean,
     locale: AppLocale,
     timeline: ActiveTimeline?,
     compactProgress: CompactionProgress?,
+    ttsMuted: Boolean,
     isSpeaking: Boolean,
     onOpenDrawer: () -> Unit,
     onDoubleTapTitle: () -> Unit,
     onOpenContextSheet: () -> Unit,
+    onToggleTtsMute: () -> Unit,
     onNewChat: () -> Unit,
 ) {
     val palette = LocalNuwaPalette.current
     val stats = timeline?.contextStats
-    val compacting = compactProgress != null
-    val pillLabel = if (hasMessages) {
-        sessionTitle.ifBlank { L10n.t("untitledChat", locale) }
-    } else {
-        if (locale == AppLocale.EN_US) "Chat Settings" else "会话设置"
-    }
+    val showContextRing = (stats != null && (stats.totalRounds >= 1 || stats.activeCompactions.isNotEmpty())) ||
+        compactProgress != null || autoCompactEnabled
 
     Row(
         modifier = Modifier
@@ -1442,67 +2868,86 @@ private fun NuwaFloatingHeader(
             }
         }
 
-        // Center: Pure Floating Glass Capsule (Instant 0ms single-tap: Session Settings; Long-press: Scroll to Top)
-        Box(
-            modifier = Modifier.weight(1f),
-            contentAlignment = Alignment.Center,
-        ) {
-            Row(
+        // Center: Plain Session Title (no capsule; double-tap scrolls back to top)
+        if (hasMessages) {
+            Text(
+                text = sessionTitle.ifBlank { L10n.t("untitledChat", locale) },
+                fontSize = 17.sp,
+                fontWeight = FontWeight.SemiBold,
+                fontFamily = NuwaSystemThemeFonts.semiBold,
+                color = palette.labelPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
                 modifier = Modifier
-                    .height(42.dp)
-                    .widthIn(min = 112.dp)
-                    .nuwaTactilePress(pressedScale = 0.95f)
-                    .nuwaGlassSurface(palette, CircleShape)
-                    .combinedClickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                        onClick = onOpenContextSheet,
-                        onLongClick = if (hasMessages) onDoubleTapTitle else null,
-                    )
-                    .padding(horizontal = 16.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(7.dp, Alignment.CenterHorizontally),
-            ) {
-                if ((hasMessages && stats != null) || autoCompactEnabled) {
-                    HeaderContextStatusDot(
-                        pressure = stats?.pressure ?: 0.0,
-                        autoCompactEnabled = autoCompactEnabled,
-                        compacting = compacting,
-                    )
-                }
-                if (isSpeaking) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Rounded.VolumeUp,
-                        contentDescription = null,
-                        tint = palette.brandText,
-                        modifier = Modifier.size(14.dp),
-                    )
-                }
-                Text(
-                    text = pillLabel,
-                    fontSize = 14.5.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    fontFamily = NuwaSystemThemeFonts.semiBold,
-                    color = palette.labelPrimary,
-                    maxLines = 1,
-                    softWrap = false,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
+                    .weight(1f)
+                    .graphicsLayer {
+                        val p = titlePushOutProgressProvider()
+                        if (p > 0f) {
+                            translationY = -20.dp.toPx() * p
+                            alpha = (1f - p * 2.2f).coerceIn(0f, 1f)
+                        }
+                    }
+                    .pointerInput(Unit) {
+                        detectTapGestures(onDoubleTap = { onDoubleTapTitle() })
+                    },
+            )
+        } else {
+            Spacer(modifier = Modifier.weight(1f))
         }
 
-        // Right: Symmetric 42dp Glass Circle New Chat Button (crisp outlined speech bubble + inner plus)
-        Box(
+        // Right: Unified 42dp Glass Capsule (Context Ring + Voice Readout Toggle + New Chat)
+        Row(
             modifier = Modifier
-                .size(42.dp)
+                .height(42.dp)
                 .nuwaGlassSurface(palette, CircleShape)
-                .nuwaTactileClickable(pressedScale = 0.90f, onClick = onNewChat),
-            contentAlignment = Alignment.Center,
+                .padding(horizontal = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
         ) {
-            NuwaNewChatBubbleIcon(
-                tint = palette.labelPrimary,
-                modifier = Modifier.size(19.dp),
-            )
+            AnimatedVisibility(
+                visible = showContextRing,
+                enter = fadeIn(tween(180)) + expandHorizontally(expandFrom = Alignment.End, animationSpec = tween(220)),
+                exit = fadeOut(tween(160)) + shrinkHorizontally(shrinkTowards = Alignment.End, animationSpec = tween(220)),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(CircleShape)
+                        .nuwaTactileClickable(pressedScale = 0.88f, onClick = onOpenContextSheet),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    ContextStatusRing(
+                        pressure = stats?.pressure ?: 0.0,
+                        compacting = compactProgress != null,
+                    )
+                }
+            }
+            Box(
+                modifier = Modifier
+                    .size(34.dp)
+                    .clip(CircleShape)
+                    .nuwaTactileClickable(pressedScale = 0.88f, onClick = onToggleTtsMute),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = if (isSpeaking || !ttsMuted) Icons.AutoMirrored.Rounded.VolumeUp else Icons.AutoMirrored.Rounded.VolumeOff,
+                    contentDescription = "朗读开关",
+                    tint = if (isSpeaking) palette.brandText else palette.labelPrimary,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .size(34.dp)
+                    .clip(CircleShape)
+                    .nuwaTactileClickable(pressedScale = 0.88f, onClick = onNewChat),
+                contentAlignment = Alignment.Center,
+            ) {
+                NuwaNewChatBubbleIcon(
+                    tint = palette.labelPrimary,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
         }
     }
 }
@@ -1552,57 +2997,6 @@ private fun NuwaNewChatBubbleIcon(
     }
 }
 
-/**
- * 6.5dp minimalist 4-color context pressure dot inside the centered top glass capsule.
- * Pulses smoothly ONLY while compacting is active (zero idle frame cost).
- */
-@Composable
-private fun HeaderContextStatusDot(
-    pressure: Double,
-    autoCompactEnabled: Boolean,
-    compacting: Boolean,
-) {
-    val palette = LocalNuwaPalette.current
-    val dotColor = when {
-        pressure >= 0.90 -> Color(0xFFEF4444)
-        pressure >= 0.75 -> Color(0xFFF97316)
-        pressure >= 0.50 -> Color(0xFFF59E0B)
-        autoCompactEnabled -> palette.brand
-        else -> Color(0xFF10B981)
-    }
-    if (compacting) {
-        val infinite = rememberInfiniteTransition(label = "headerDotPulse")
-        val phase by infinite.animateFloat(
-            initialValue = 0f,
-            targetValue = 1f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 550, easing = EaseInOut),
-                repeatMode = RepeatMode.Reverse,
-            ),
-            label = "headerDotPulsePhase",
-        )
-        Box(
-            modifier = Modifier
-                .size(6.5.dp)
-                .graphicsLayer {
-                    val s = 0.85f + 0.25f * phase
-                    scaleX = s
-                    scaleY = s
-                    alpha = 0.35f + 0.65f * phase
-                }
-                .clip(CircleShape)
-                .background(dotColor),
-        )
-    } else {
-        Box(
-            modifier = Modifier
-                .size(6.5.dp)
-                .clip(CircleShape)
-                .background(dotColor),
-        )
-    }
-}
-
 // MARK: - Authentic Nuwa Welcome Screen (46dp Rounded Logo + Greeting)
 
 @Composable
@@ -1620,8 +3014,7 @@ private fun AuthenticWelcomeView(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(14.dp, Alignment.CenterVertically),
     ) {
-        Image(
-            painter = painterResource(R.drawable.nuwa_logo),
+        NuwaBrandLogoImage(
             contentDescription = "Nuwa",
             modifier = Modifier
                 .size(46.dp)
@@ -1697,16 +3090,35 @@ private fun UserMessageRow(
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         if (message.files.isNotEmpty()) {
-            Row(
-                modifier = Modifier.horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                for (file in message.files) {
-                    MessageAttachmentPreview(
-                        file = file,
-                        attachmentStore = attachmentStore,
-                        onPreviewImage = { onPreviewImage(file) },
-                    )
+            if (message.files.size > 4) {
+                LazyRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                    contentPadding = PaddingValues(start = 32.dp),
+                ) {
+                    items(
+                        items = message.files,
+                        key = { it.id },
+                    ) { file ->
+                        MessageAttachmentPreview(
+                            file = file,
+                            attachmentStore = attachmentStore,
+                            onPreviewImage = { onPreviewImage(file) },
+                        )
+                    }
+                }
+            } else {
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    for (file in message.files) {
+                        MessageAttachmentPreview(
+                            file = file,
+                            attachmentStore = attachmentStore,
+                            onPreviewImage = { onPreviewImage(file) },
+                        )
+                    }
                 }
             }
         }
@@ -1794,9 +3206,13 @@ private fun MessageAttachmentPreview(
     onPreviewImage: () -> Unit,
 ) {
     val palette = LocalNuwaPalette.current
-    var bmp by remember(file.localFileName) { mutableStateOf<Bitmap?>(null) }
+    var bmp by remember(file.localFileName) {
+        mutableStateOf(if (file.isImage) attachmentStore.peekThumbnail(file, 200) else null)
+    }
     LaunchedEffect(file.localFileName) {
-        if (file.isImage) bmp = attachmentStore.loadThumbnail(file, 200)
+        if (file.isImage && bmp == null) {
+            bmp = attachmentStore.loadThumbnail(file, 200)
+        }
     }
 
     if (file.isImage && bmp != null) {
@@ -1807,6 +3223,15 @@ private fun MessageAttachmentPreview(
             modifier = Modifier
                 .size(72.dp)
                 .clip(RoundedCornerShape(14.dp))
+                .clickable(onClick = onPreviewImage),
+        )
+    } else if (file.isImage && !file.localFileName.isNullOrBlank()) {
+        // Fixed-size placeholder prevents horizontal layout jitter while decoding thumbnails in 400+ image chats
+        Box(
+            modifier = Modifier
+                .size(72.dp)
+                .clip(RoundedCornerShape(14.dp))
+                .background(palette.bubbleFill)
                 .clickable(onClick = onPreviewImage),
         )
     } else {
@@ -1901,6 +3326,7 @@ private fun AssistantFooterRow(
     presentation: ReplyPresentation,
     isLast: Boolean,
     versionInfo: MessageVersionInfo?,
+    settings: AppSettings,
     locale: AppLocale,
     isGenerating: Boolean,
     speakingMessageId: String?,
@@ -1908,6 +3334,7 @@ private fun AssistantFooterRow(
     onOpenUrl: (String) -> Unit,
     onToggleSpeak: () -> Unit,
     onSelectText: () -> Unit,
+    onOpenBilling: (ReplyBillingEstimate) -> Unit,
     onRegenerate: () -> Unit,
     onContinue: () -> Unit,
     onSelectVersion: (String) -> Unit,
@@ -1917,6 +3344,23 @@ private fun AssistantFooterRow(
 ) {
     val palette = LocalNuwaPalette.current
     val context = LocalContext.current
+    val billingEstimate = remember(
+        message.usage,
+        message.model,
+        message.billingSource,
+        message.createdAt,
+        message.thinkingEnabled,
+        settings.authMode,
+        settings.apiProtocol,
+        settings.apiBaseUrl,
+        settings.apiModel,
+        settings.dshToken,
+        settings.rcRefreshToken,
+        settings.rcAccessToken,
+        settings.rcUser?.id,
+    ) {
+        ReplyBilling.estimateForMessage(message, settings)
+    }
 
     Column(
         modifier = Modifier.fillMaxWidth(),
@@ -2036,6 +3480,21 @@ private fun AssistantFooterRow(
                                 modifier = Modifier.size(17.dp),
                             )
                         }
+                    }
+                }
+
+                if (billingEstimate != null) {
+                    Box(
+                        modifier = Modifier
+                            .size(30.dp)
+                            .clip(CircleShape)
+                            .clickable { onOpenBilling(billingEstimate) },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        CoinsOutlineIcon(
+                            tint = palette.labelTertiary,
+                            modifier = Modifier.size(16.dp),
+                        )
                     }
                 }
 

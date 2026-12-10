@@ -252,6 +252,13 @@ class SettingsPrefs(context: Context) {
             .apply()
     }
 
+    fun isLegacyWebViewMigrated(): Boolean =
+        prefs.getBoolean("nuwa.legacyWebViewMigratedV1", false)
+
+    fun setLegacyWebViewMigrated(done: Boolean) {
+        prefs.edit().putBoolean("nuwa.legacyWebViewMigratedV1", done).apply()
+    }
+
     companion object {
         fun encodeUser(u: RankChordAccountUser?): String? {
             if (u == null) return null

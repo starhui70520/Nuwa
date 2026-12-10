@@ -280,7 +280,7 @@ class SpeechService(private val appContext: Context) {
         settings: AppSettings,
         onTranscript: (String) -> Unit,
         onError: (String) -> Unit,
-        holdToTalk: Boolean = false,
+        holdToTalk: Boolean = true,
     ) {
         if (_state.value.isRecording || _state.value.isTranscribing) return
         stopSpeaking()

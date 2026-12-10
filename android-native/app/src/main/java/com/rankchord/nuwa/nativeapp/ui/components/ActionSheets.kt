@@ -62,6 +62,7 @@ import com.rankchord.nuwa.nativeapp.ui.screens.SegmentedCapsuleTabs
 import com.rankchord.nuwa.nativeapp.ui.theme.LocalNuwaPalette
 import com.rankchord.nuwa.nativeapp.ui.theme.NuwaProvideFontScale
 import com.rankchord.nuwa.nativeapp.ui.theme.nuwaPillSurface
+import com.rankchord.nuwa.nativeapp.ui.theme.nuwaSheetTopDetent
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -249,7 +250,9 @@ fun SelectiveRoundsExportSheet(
             }
 
             LazyColumn(
-                modifier = Modifier.heightIn(max = 360.dp),
+                modifier = Modifier
+                    .heightIn(max = 360.dp)
+                    .nuwaSheetTopDetent(),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 itemsIndexed(rounds) { idx, r ->

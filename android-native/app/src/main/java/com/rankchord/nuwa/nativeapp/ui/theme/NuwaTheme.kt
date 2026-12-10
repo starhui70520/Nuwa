@@ -6,12 +6,15 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Typeface
 import android.os.Build
 import android.os.PowerManager
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.Indication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -25,9 +28,16 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
 import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.unit.sp
+import com.rankchord.nuwa.nativeapp.R
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
@@ -43,10 +53,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
@@ -58,6 +72,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import com.rankchord.nuwa.nativeapp.model.AppSettings
 import com.rankchord.nuwa.nativeapp.model.NuwaVisualTier
@@ -507,6 +522,52 @@ fun NuwaProvideFontScale(content: @Composable () -> Unit) {
     CompositionLocalProvider(LocalDensity provides controlled, content = content)
 }
 
+/**
+ * Two-stage (iOS-style) top detent for scrollable content inside any bottom sheet:
+ * - Dragging or flinging from scrolled content back up to the top catches cleanly at the top
+ *   without pulling down or dismissing the sheet.
+ * - Starting a fresh downward swipe while already at the top hands off smoothly to dismiss.
+ */
+fun Modifier.nuwaSheetTopDetent(): Modifier = composed {
+    val state = remember {
+        object {
+            var innerScrolledThisGesture = false
+        }
+    }
+    val connection = remember {
+        object : NestedScrollConnection {
+            override fun onPostScroll(
+                consumed: Offset,
+                available: Offset,
+                source: NestedScrollSource,
+            ): Offset {
+                if (kotlin.math.abs(consumed.y) > 0.5f) {
+                    state.innerScrolledThisGesture = true
+                }
+                if (available.y > 0f && (source != NestedScrollSource.UserInput || state.innerScrolledThisGesture)) {
+                    return Offset(0f, available.y)
+                }
+                return Offset.Zero
+            }
+
+            override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
+                if (available.y > 0f && (state.innerScrolledThisGesture || kotlin.math.abs(consumed.y) > 1f)) {
+                    return Velocity(0f, available.y)
+                }
+                return Velocity.Zero
+            }
+        }
+    }
+    this
+        .pointerInput(Unit) {
+            awaitEachGesture {
+                awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                state.innerScrolledThisGesture = false
+            }
+        }
+        .nestedScroll(connection)
+}
+
 @Composable
 fun NuwaNativeTheme(
     settings: AppSettings,
@@ -595,5 +656,68 @@ fun NuwaNativeTheme(
             typography = NuwaSystemThemeFonts.typography,
             content = content,
         )
+    }
+}
+
+/**
+ * Process-wide downsampled Nuwa logo cache (256x256 = 256KB instead of 1024x1024 = 4MB raw decode).
+ * Eliminates:
+ * 1. Main-thread 4MB PNG re-decodes every time the drawer or welcome screen opens.
+ * 2. Fatal `ResourceResolutionException` / `NullPointerException` thrown by Compose's `painterResource`
+ *    when `Resources.getDrawable()` returns null under aggressive `TRIM_MEMORY_RUNNING_CRITICAL`.
+ */
+private object NuwaBrandLogoCache {
+    @Volatile
+    private var cached: ImageBitmap? = null
+    private val lock = Any()
+
+    fun getOrLoad(context: Context): ImageBitmap? {
+        cached?.let { return it }
+        synchronized(lock) {
+            cached?.let { return it }
+            val loaded = runCatching {
+                val opts = BitmapFactory.Options().apply {
+                    inSampleSize = 4
+                    inPreferredConfig = Bitmap.Config.ARGB_8888
+                }
+                BitmapFactory.decodeResource(context.applicationContext.resources, R.drawable.nuwa_logo, opts)
+                    ?.asImageBitmap()
+            }.getOrNull()
+            if (loaded != null) {
+                cached = loaded
+            }
+            return loaded
+        }
+    }
+}
+
+@Composable
+fun NuwaBrandLogoImage(
+    contentDescription: String?,
+    modifier: Modifier = Modifier,
+    contentScale: ContentScale = ContentScale.Crop,
+) {
+    val context = LocalContext.current
+    val palette = LocalNuwaPalette.current
+    val logo = remember { NuwaBrandLogoCache.getOrLoad(context) }
+    if (logo != null) {
+        Image(
+            bitmap = logo,
+            contentDescription = contentDescription,
+            contentScale = contentScale,
+            modifier = modifier,
+        )
+    } else {
+        Box(
+            modifier = modifier.background(palette.brand),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = "N",
+                color = Color.White,
+                fontWeight = FontWeight.Bold,
+                fontSize = 18.sp,
+            )
+        }
     }
 }

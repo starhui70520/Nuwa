@@ -9,12 +9,15 @@ android {
     compileSdk = 36
 
     defaultConfig {
-        applicationId = System.getenv("NUWA_APPLICATION_ID")?.takeIf { it.isNotBlank() }
+        val resolvedAppId = System.getenv("NUWA_APPLICATION_ID")?.takeIf { it.isNotBlank() }
             ?: "com.rankchord.nuwa.nativedebug"
+        applicationId = resolvedAppId
         minSdk = 26
         targetSdk = 36
         versionCode = System.getenv("NUWA_VERSION_CODE")?.toIntOrNull() ?: 20005
         versionName = System.getenv("NUWA_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "0.2.5"
+        manifestPlaceholders["appLabel"] = System.getenv("NUWA_APP_LABEL")?.takeIf { it.isNotBlank() }
+            ?: if (resolvedAppId == "com.rankchord.nuwa") "Nuwa" else "Nuwa 原生"
     }
 
     val keystoreFileEnv = System.getenv("NUWA_KEYSTORE_FILE")?.takeIf { it.isNotBlank() }?.let { file(it) }
@@ -72,7 +75,7 @@ android {
 }
 
 dependencies {
-    implementation(platform("androidx.compose:compose-bom:2025.04.01"))
+    implementation(platform("androidx.compose:compose-bom:2025.06.01"))
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.ui:ui-graphics")
     implementation("androidx.compose.ui:ui-tooling-preview")

@@ -1,0 +1,305 @@
+package com.rankchord.nuwa.nativeapp.service
+
+import com.rankchord.nuwa.nativeapp.model.ApiProtocol
+import com.rankchord.nuwa.nativeapp.model.AppLocale
+import com.rankchord.nuwa.nativeapp.model.AppSettings
+import com.rankchord.nuwa.nativeapp.model.AuthMode
+import com.rankchord.nuwa.nativeapp.model.ReplyBlock
+import com.rankchord.nuwa.nativeapp.model.ReplyStatus
+import com.rankchord.nuwa.nativeapp.model.SpeechEngine
+import com.rankchord.nuwa.nativeapp.model.ThemeMode
+import com.rankchord.nuwa.nativeapp.model.TtsVoice
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class LegacyWebViewCodecTest {
+
+    @Test
+    fun mergeLegacySettings_importsRankChordAuthMsToSecAndAllPreferences() {
+        val legacyLs = mapOf(
+            "chat-demo:auth-mode" to "rankai-free",
+            "chat-demo:rc-access-token" to "rc_acc_123",
+            "chat-demo:rc-refresh-token" to "rc_ref_456",
+            "chat-demo:rc-access-expires-at" to "1796900000000", // milliseconds in old WebView!
+            "chat-demo:rc-session-id" to "sess_rc_1",
+            "chat-demo:rc-user" to """{"id":"u_99","username":"writer","nickname":"林深","avatar_url":"https://cdn.example.com/a.jpg","primary_email":"a@b.com"}""",
+            "chat-demo:rc-rankai-api-key" to "rk_live_789",
+            "chat-demo:rc-rankai-key-id" to "kid_1",
+            "chat-demo:rc-daily-quota-mode" to "daily_grant",
+            "chat-demo:rc-device-id" to "dev-old-uuid",
+            "chat-demo:api-key" to "sk-custom-key",
+            "chat-demo:api-base-url" to "https://proxy.example.com/v1",
+            "chat-demo:api-model" to "deepseek-reasoner",
+            "chat-demo:locale" to "en-US",
+            "chat-demo:theme-preference" to "dark",
+            "chat-demo:chat-font-size" to "20",
+            "chat-demo:tts-voice" to "tide",
+            "chat-demo:tts-muted" to "false",
+            "chat-demo:speech-engine" to "native",
+            "chat-demo:auto-compact-enabled" to "true",
+            "chat-demo:thinking" to "true",
+            "chat-demo:search" to "true",
+            "chat-demo:location" to """{"region":"CN","province":"310000","city":"310100"}""",
+        )
+
+        val (merged, changed) = LegacyWebViewCodec.mergeLegacySettings(AppSettings(), legacyLs)
+
+        assertTrue(changed)
+        assertEquals(AuthMode.RANKAI_FREE, merged.authMode)
+        assertEquals("rc_acc_123", merged.rcAccessToken)
+        assertEquals("rc_ref_456", merged.rcRefreshToken)
+        // Converted ms -> seconds!
+        assertEquals(1796900000L, merged.rcAccessExpiresAtSec)
+        assertEquals("u_99", merged.rcUser?.id)
+        assertEquals("林深", merged.rcUser?.nickname)
+        assertEquals("https://cdn.example.com/a.jpg", merged.rcUser?.avatarUrl)
+        assertEquals("rk_live_789", merged.rcRankaiApiKey)
+        assertEquals("daily_grant", merged.rcDailyQuotaMode)
+        assertEquals("dev-old-uuid", merged.rcDeviceId)
+        assertEquals("sk-custom-key", merged.apiKey)
+        assertEquals(ApiProtocol.OPENAI, merged.apiProtocol)
+        assertEquals("https://proxy.example.com/v1", merged.apiBaseUrl)
+        assertEquals("deepseek-reasoner", merged.apiModel)
+        assertEquals(AppLocale.EN_US, merged.locale)
+        assertEquals(ThemeMode.DARK, merged.themeMode)
+        assertEquals(20f, merged.chatFontSize, 0.001f)
+        assertEquals(TtsVoice.TIDE, merged.ttsVoice)
+        assertFalse(merged.ttsMuted)
+        assertEquals(SpeechEngine.NATIVE, merged.speechEngine)
+        assertTrue(merged.autoCompactEnabled)
+        assertTrue(merged.thinkingEnabled)
+        assertTrue(merged.searchEnabled)
+        assertEquals("CN", merged.location?.region)
+        assertEquals("310000", merged.location?.province)
+        assertEquals("310100", merged.location?.city)
+        assertTrue(merged.migrationPromptHandled)
+    }
+
+    @Test
+    fun mergeLegacySettings_neverClobbersExistingNativeCredential() {
+        val nativeAlreadySignedIn = AppSettings(
+            authMode = AuthMode.API_KEY,
+            apiKey = "sk-native-fresh",
+            apiBaseUrl = "https://native.api/v1",
+            themeMode = ThemeMode.LIGHT,
+        )
+        val legacyLs = mapOf(
+            "chat-demo:auth-mode" to "api-key",
+            "chat-demo:api-key" to "sk-old-stale",
+            "chat-demo:theme-preference" to "dark",
+        )
+        val (merged, _) = LegacyWebViewCodec.mergeLegacySettings(nativeAlreadySignedIn, legacyLs)
+        assertEquals("sk-native-fresh", merged.apiKey)
+        assertEquals("https://native.api/v1", merged.apiBaseUrl)
+        assertEquals(ThemeMode.LIGHT, merged.themeMode)
+    }
+
+    @Test
+    fun convertLegacySession_convertsAnthropicBlocksAttachmentsCompactionsBranchesAndUsageLosslessly() {
+        val legacyJson = """
+        {
+          "id": "old-sess-001",
+          "title": "长安旧档迁移测试",
+          "createdAt": 1700000000000,
+          "updatedAt": 1700000090000,
+          "pinnedAt": 1700000080000,
+          "autoCompact": true,
+          "rootMessageId": "m-u1",
+          "compactions": [
+            {
+              "id": "cmp-1",
+              "startMessageId": "m-u1",
+              "endMessageId": "m-a1",
+              "title": "第1轮摘要",
+              "summary": "沈言查明旧账",
+              "keywords": ["玄铁令", "长安"],
+              "source": "auto",
+              "coveredRounds": 1,
+              "originalTokensEstimate": 800,
+              "summaryTokensEstimate": 90,
+              "createdAt": 1700000050000,
+              "updatedAt": 1700000050000
+            }
+          ],
+          "messages": [
+            {
+              "id": "m-u1",
+              "role": "user",
+              "content": "请结合设定集与插画续写第一章",
+              "createdAt": 1700000001000,
+              "selectedChildId": "m-a2",
+              "files": [
+                {
+                  "id": "file-img-01",
+                  "serverId": null,
+                  "name": "分镜01.jpg",
+                  "size": 123456,
+                  "isImage": true,
+                  "mimeType": "image/jpeg"
+                },
+                {
+                  "id": "file-txt-01",
+                  "serverId": "srv_99",
+                  "serverIdScope": "anthropic:ds",
+                  "name": "世界观总纲.txt",
+                  "size": 2097152,
+                  "isImage": false,
+                  "mimeType": "text/plain"
+                }
+              ]
+            },
+            {
+              "id": "m-a1",
+              "parentId": "m-u1",
+              "role": "assistant",
+              "createdAt": 1700000010000,
+              "model": "deepseek-v4.1-flash",
+              "billingSource": "rankai",
+              "thinking": true,
+              "search": true,
+              "prefix": true,
+              "status": "done",
+              "stopReason": "end_turn",
+              "usage": {
+                "input_tokens": 1200,
+                "cache_creation_input_tokens": 300,
+                "cache_read_input_tokens": 500,
+                "output_tokens": 450
+              },
+              "blocks": [
+                {
+                  "type": "thinking",
+                  "thinking": "推演长安雨夜开篇节奏",
+                  "signature": "sig_abc",
+                  "startedAt": 1700000010000,
+                  "endedAt": 1700000013500
+                },
+                {
+                  "type": "server_tool_use",
+                  "id": "srvtoolu_s_1",
+                  "name": "deepseek_web_search",
+                  "kind": "search",
+                  "input": { "action": "search", "queries": ["唐代长安西市"] }
+                },
+                {
+                  "type": "web_search_tool_result",
+                  "tool_use_id": "srvtoolu_s_1",
+                  "kind": "search",
+                  "content": [
+                    {
+                      "type": "web_search_result",
+                      "title": "长安西市考",
+                      "url": "https://example.com/xishi",
+                      "snippet": "唐长安西市为商贸中心",
+                      "site_name": "史料库",
+                      "site_icon": null,
+                      "page_age": "2025-01-01"
+                    }
+                  ]
+                },
+                {
+                  "type": "web_fetch_tool_result",
+                  "tool_use_id": "srvtoolu_rl_1",
+                  "kind": "read_link",
+                  "signature": "enc_page_sig",
+                  "content": {
+                    "type": "web_fetch_result",
+                    "url": "https://example.com/doc",
+                    "published_at": "2025-02-02",
+                    "content": {
+                      "type": "document",
+                      "title": "卷宗详情",
+                      "source": { "type": "text", "media_type": "text/plain", "data": "正文片段" }
+                    }
+                  }
+                },
+                {
+                  "type": "text",
+                  "text": "秋雨落满朱雀大街。",
+                  "citations": [
+                    {
+                      "type": "web_search_result_location",
+                      "url": "https://example.com/xishi",
+                      "title": "长安西市考",
+                      "cited_text": "秋雨落满朱雀大街。",
+                      "encrypted_index": ""
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "id": "m-a2",
+              "parentId": "m-u1",
+              "role": "assistant",
+              "createdAt": 1700000020000,
+              "status": "streaming",
+              "error": { "kind": "network", "message": "网络连接中断" },
+              "blocks": [
+                { "type": "text", "text": "第二版续写正文" }
+              ]
+            }
+          ]
+        }
+        """.trimIndent()
+
+        val fileMap = mapOf(
+            "file-img-01" to "legacy_file-img-01.jpg",
+            "file-txt-01" to "legacy_file-txt-01.bin",
+        )
+        val converted = LegacyWebViewCodec.convertLegacySession(legacyJson, fileMap)
+        assertNotNull(converted)
+        val sess = converted!!
+
+        assertEquals("old-sess-001", sess.id)
+        assertEquals("长安旧档迁移测试", sess.title)
+        assertTrue(sess.isPinned)
+        assertEquals(1700000080000L, sess.pinnedAt)
+        assertEquals(true, sess.autoCompact)
+        assertEquals(1, sess.compactions?.size)
+        assertEquals(listOf("玄铁令", "长安"), sess.compactions?.first()?.keywords)
+
+        // Verify attachments linked cleanly to migrated localFileName!
+        val u1 = sess.messages[0]
+        assertEquals(2, u1.files.size)
+        assertEquals("legacy_file-img-01.jpg", u1.files[0].localFileName)
+        assertEquals("legacy_file-txt-01.bin", u1.files[1].localFileName)
+
+        // Verify Assistant message #1 (all 5 Anthropic protocol blocks + snake_case usage + computed thinkingSeconds)
+        val a1 = sess.messages[1]
+        assertEquals("秋雨落满朱雀大街。", a1.content)
+        assertEquals("推演长安雨夜开篇节奏", a1.reasoning)
+        assertEquals(3.5, a1.thinkingSeconds ?: 0.0, 0.01)
+        assertTrue(a1.thinkingEnabled)
+        assertTrue(a1.searchEnabled)
+        assertEquals(2000, a1.usage?.inputTokens)
+        assertEquals(450, a1.usage?.outputTokens)
+        assertEquals(500, a1.usage?.cachedInputTokens)
+        assertEquals("deepseek-v4.1-flash", a1.model)
+        assertEquals("rankai", a1.billingSource)
+        assertEquals(5, a1.blocks.size)
+        val tb = a1.blocks[0] as ReplyBlock.Thinking
+        assertEquals("sig_abc", tb.signature)
+        assertEquals(1700000010000L, tb.startedAtMs)
+        val stu = a1.blocks[1] as ReplyBlock.ServerToolUse
+        assertEquals(listOf("唐代长安西市"), stu.info.queries)
+        val wsr = a1.blocks[2] as ReplyBlock.WebSearchResult
+        assertEquals("史料库", wsr.items.first().siteName)
+        val wfr = a1.blocks[3] as ReplyBlock.WebFetchResult
+        assertEquals("enc_page_sig", wfr.signature)
+        assertEquals("卷宗详情", wfr.result.title)
+        val txt = a1.blocks[4] as ReplyBlock.Text
+        assertEquals("秋雨落满朱雀大街。", txt.citations.first().citedText)
+        // Verify zero-copy single-block sharing!
+        assertTrue(a1.content === txt.text)
+
+        // Verify Assistant message #2 (live status normalized to STOPPED, error object mapped, branch selected!)
+        val a2 = sess.messages[2]
+        assertEquals(ReplyStatus.STOPPED, a2.status)
+        assertEquals("网络连接中断", a2.errorMessage)
+        assertEquals(listOf("m-u1", "m-a2"), sess.visibleMessages().map { it.id })
+    }
+}

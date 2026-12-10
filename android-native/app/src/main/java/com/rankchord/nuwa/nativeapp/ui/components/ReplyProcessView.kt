@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.util.LruCache
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -11,6 +12,10 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -18,6 +23,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -36,9 +42,11 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
@@ -47,7 +55,6 @@ import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.NorthEast
-import androidx.compose.material.icons.rounded.Psychology
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -64,9 +71,12 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
@@ -98,9 +108,11 @@ import com.rankchord.nuwa.nativeapp.model.WebSearchResultItem
 import com.rankchord.nuwa.nativeapp.ui.theme.LocalNuwaPalette
 import com.rankchord.nuwa.nativeapp.ui.theme.NuwaProvideFontScale
 import com.rankchord.nuwa.nativeapp.ui.theme.contextPressureColor
+import com.rankchord.nuwa.nativeapp.ui.theme.nuwaSheetTopDetent
 import com.rankchord.nuwa.nativeapp.ui.theme.nuwaGlassSurface
 import com.rankchord.nuwa.nativeapp.ui.theme.nuwaPillSurface
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import java.net.URI
 import kotlin.math.max
 import kotlin.math.roundToInt
@@ -186,25 +198,50 @@ fun RecalledMemoryPill(
     }
 }
 
-// MARK: - Reply Process View (Thinking Disclosure + Search / Open / Find Steps)
+// MARK: - Reply Process View (DeepSeek-Style Live Fading Preview Window + Full Expandable Disclosure)
+
+enum class ThinkingDisplayMode {
+    COLLAPSED,
+    PREVIEW,
+    EXPANDED,
+}
+
+private val THOUGHT_PARAGRAPH_SPLIT_REGEX = Regex("""\n{2,}""")
 
 @Composable
 fun ReplyProcessView(
     presentation: ReplyPresentation,
     locale: AppLocale,
     baseFontSizeSp: Float,
-    expandedOverride: Boolean?,
-    onToggleExpanded: (Boolean) -> Unit,
+    modeOverride: ThinkingDisplayMode?,
+    onChangeMode: (ThinkingDisplayMode) -> Unit,
     onOpenSources: (List<WebSearchResultItem>) -> Unit,
     onOpenUrl: (String) -> Unit,
 ) {
     val palette = LocalNuwaPalette.current
     if (!presentation.hasDisclosure && presentation.steps.isEmpty()) return
 
-    val expanded = expandedOverride ?: presentation.processing
+    val effectiveMode = when {
+        !presentation.hasDisclosure -> ThinkingDisplayMode.EXPANDED
+        modeOverride == ThinkingDisplayMode.EXPANDED -> ThinkingDisplayMode.EXPANDED
+        modeOverride == ThinkingDisplayMode.COLLAPSED -> ThinkingDisplayMode.COLLAPSED
+        presentation.processing -> ThinkingDisplayMode.PREVIEW
+        else -> ThinkingDisplayMode.COLLAPSED
+    }
+
+    // Preserve the last visible body mode while AnimatedVisibility is collapsing so it never flashes open during exit.
+    var lastVisibleMode by remember { mutableStateOf(ThinkingDisplayMode.PREVIEW) }
+    if (effectiveMode != ThinkingDisplayMode.COLLAPSED) {
+        lastVisibleMode = effectiveMode
+    }
+
     val chevronRotation by animateFloatAsState(
-        targetValue = if (expanded) 90f else 0f,
-        animationSpec = tween(160),
+        targetValue = when (effectiveMode) {
+            ThinkingDisplayMode.COLLAPSED -> 0f
+            ThinkingDisplayMode.PREVIEW -> 90f
+            ThinkingDisplayMode.EXPANDED -> -90f
+        },
+        animationSpec = tween(180),
         label = "chevron",
     )
 
@@ -233,16 +270,26 @@ fun ReplyProcessView(
                 modifier = Modifier
                     .heightIn(min = 34.dp)
                     .clip(RoundedCornerShape(10.dp))
-                    .clickable { onToggleExpanded(!expanded) }
+                    .clickable {
+                        val next = when (effectiveMode) {
+                            ThinkingDisplayMode.COLLAPSED -> ThinkingDisplayMode.EXPANDED
+                            ThinkingDisplayMode.PREVIEW -> ThinkingDisplayMode.EXPANDED
+                            ThinkingDisplayMode.EXPANDED -> if (presentation.processing) {
+                                ThinkingDisplayMode.PREVIEW
+                            } else {
+                                ThinkingDisplayMode.COLLAPSED
+                            }
+                        }
+                        onChangeMode(next)
+                    }
                     .padding(vertical = 4.dp, horizontal = 2.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                Icon(
-                    imageVector = Icons.Rounded.Psychology,
-                    contentDescription = null,
-                    tint = if (!presentation.processing && presentation.answer.isBlank()) palette.labelTertiary else palette.brandText,
-                    modifier = Modifier.size(17.dp),
+                NuwaThinkingSparkles(
+                    animating = presentation.processing,
+                    size = 20.dp,
+                    muted = !presentation.processing && presentation.answer.isBlank(),
                 )
                 ActivityShimmerText(
                     text = headerLabel,
@@ -261,55 +308,209 @@ fun ReplyProcessView(
             }
         }
 
-        val showSteps = !presentation.hasDisclosure || expanded
-        AnimatedVisibility(visible = showSteps && presentation.steps.isNotEmpty()) {
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                presentation.steps.forEachIndexed { idx, step ->
-                    val isLast = idx == presentation.steps.lastIndex
-                    val hasNext = idx < presentation.steps.lastIndex
-                    Box(modifier = Modifier.fillMaxWidth()) {
-                        if (hasNext) {
-                            Box(
-                                modifier = Modifier
-                                    .padding(start = 7.5.dp, top = 22.dp)
-                                    .width(1.dp)
-                                    .matchParentSize()
-                                    .background(palette.controlBorder)
-                            )
-                        }
-                        when (step) {
-                            is ReplyStep.Thought -> {
-                                ThoughtStepRow(
-                                    text = step.text,
-                                    isActive = presentation.processing && isLast,
-                                    fontSizeSp = baseFontSizeSp * 0.875f,
-                                )
-                            }
-                            is ReplyStep.Preamble -> {
-                                ThoughtStepRow(
-                                    text = step.text,
-                                    isActive = presentation.processing && isLast,
-                                    fontSizeSp = baseFontSizeSp * 0.875f,
-                                )
-                            }
-                            is ReplyStep.Search -> {
-                                SearchStepRow(
-                                    step = step,
-                                    locale = locale,
-                                    fontSizeSp = baseFontSizeSp * 0.875f,
-                                    onOpenSources = { onOpenSources(step.results) },
-                                )
-                            }
-                            is ReplyStep.Pages -> {
-                                PageStepRow(
-                                    step = step,
-                                    locale = locale,
-                                    fontSizeSp = baseFontSizeSp * 0.875f,
-                                    onOpenUrl = onOpenUrl,
-                                )
-                            }
-                        }
-                    }
+        val showBody = (!presentation.hasDisclosure || effectiveMode != ThinkingDisplayMode.COLLAPSED) &&
+            presentation.steps.isNotEmpty()
+        AnimatedVisibility(
+            visible = showBody,
+            enter = fadeIn(tween(180)) + expandVertically(animationSpec = tween(220), expandFrom = Alignment.Top),
+            exit = fadeOut(tween(150)) + shrinkVertically(animationSpec = tween(220), shrinkTowards = Alignment.Top),
+        ) {
+            val renderedMode = if (effectiveMode != ThinkingDisplayMode.COLLAPSED) effectiveMode else lastVisibleMode
+            if (renderedMode == ThinkingDisplayMode.PREVIEW) {
+                LiveThinkingPreviewWindow(
+                    presentation = presentation,
+                    locale = locale,
+                    baseFontSizeSp = baseFontSizeSp,
+                    onTapToExpand = { onChangeMode(ThinkingDisplayMode.EXPANDED) },
+                    onOpenSources = onOpenSources,
+                    onOpenUrl = onOpenUrl,
+                )
+            } else {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .animateContentSize(animationSpec = tween(200)),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    ThinkingStepsTimeline(
+                        presentation = presentation,
+                        locale = locale,
+                        baseFontSizeSp = baseFontSizeSp,
+                        useMonotonicLiveText = false,
+                        onOpenSources = onOpenSources,
+                        onOpenUrl = onOpenUrl,
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Fixed-max-height (~6 lines) calm preview window shown during active thinking (inspired by DeepSeek).
+ *
+ * - Outer height locks at 152dp once filled so the surrounding LazyColumn never shifts or jitters.
+ * - Inner scroll smoothly glides forward on VSync with 0% CPU when caught up.
+ * - Soft top & bottom fade masks dissolve scrolled lines smoothly into [palette.chatBackground].
+ * - Tapping anywhere on the preview expands to the full thinking trace.
+ */
+@Composable
+private fun LiveThinkingPreviewWindow(
+    presentation: ReplyPresentation,
+    locale: AppLocale,
+    baseFontSizeSp: Float,
+    onTapToExpand: () -> Unit,
+    onOpenSources: (List<WebSearchResultItem>) -> Unit,
+    onOpenUrl: (String) -> Unit,
+) {
+    val palette = LocalNuwaPalette.current
+    val previewScrollState = rememberScrollState()
+
+    // Oil-smooth VSync upward glide inside the fixed-height window (strictly monotonic forward -> zero bounce/jitter!)
+    LaunchedEffect(Unit) {
+        // If returning from EXPANDED -> PREVIEW mid-thought, start cleanly at the latest line instead of fast-forwarding from 0.
+        withFrameNanos { }
+        if (previewScrollState.maxValue > 0 && previewScrollState.value == 0) {
+            previewScrollState.scrollTo(previewScrollState.maxValue)
+        }
+        while (true) {
+            if (previewScrollState.value >= previewScrollState.maxValue) {
+                snapshotFlow { previewScrollState.maxValue > previewScrollState.value }.first { it }
+            }
+            withFrameNanos { }
+            val diff = previewScrollState.maxValue - previewScrollState.value
+            if (diff > 0) {
+                val step = (diff * 0.20f).coerceAtLeast(1.2f).coerceAtMost(diff.toFloat())
+                previewScrollState.dispatchRawDelta(step)
+            }
+        }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(max = 152.dp)
+            .clipToBounds()
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onTapToExpand,
+            ),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(previewScrollState, enabled = false)
+                .padding(top = 4.dp, bottom = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            ThinkingStepsTimeline(
+                presentation = presentation,
+                locale = locale,
+                baseFontSizeSp = baseFontSizeSp,
+                useMonotonicLiveText = true,
+                onOpenSources = onOpenSources,
+                onOpenUrl = onOpenUrl,
+            )
+        }
+
+        // Top fade mask (pure draw-phase alpha -> zero recompositions during 120fps preview glide)
+        Box(
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .fillMaxWidth()
+                .height(28.dp)
+                .graphicsLayer {
+                    alpha = (previewScrollState.value / 28f).coerceIn(0f, 1f)
+                }
+                .background(
+                    Brush.verticalGradient(
+                        colors = listOf(
+                            palette.chatBackground,
+                            palette.chatBackground.copy(alpha = 0.72f),
+                            Color.Transparent,
+                        )
+                    )
+                ),
+        )
+
+        // Bottom fade mask (softly feathers incoming lines once the preview window is scrolling)
+        Box(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .height(22.dp)
+                .graphicsLayer {
+                    alpha = (previewScrollState.maxValue / 24f).coerceIn(0f, 1f)
+                }
+                .background(
+                    Brush.verticalGradient(
+                        colors = listOf(
+                            Color.Transparent,
+                            palette.chatBackground.copy(alpha = 0.65f),
+                            palette.chatBackground,
+                        )
+                    )
+                ),
+        )
+    }
+}
+
+@Composable
+private fun ThinkingStepsTimeline(
+    presentation: ReplyPresentation,
+    locale: AppLocale,
+    baseFontSizeSp: Float,
+    useMonotonicLiveText: Boolean,
+    onOpenSources: (List<WebSearchResultItem>) -> Unit,
+    onOpenUrl: (String) -> Unit,
+) {
+    val palette = LocalNuwaPalette.current
+    presentation.steps.forEachIndexed { idx, step ->
+        val isLast = idx == presentation.steps.lastIndex
+        val hasNext = idx < presentation.steps.lastIndex
+        Box(modifier = Modifier.fillMaxWidth()) {
+            if (hasNext) {
+                Box(
+                    modifier = Modifier
+                        .padding(start = 7.5.dp, top = 22.dp)
+                        .width(1.dp)
+                        .matchParentSize()
+                        .background(palette.controlBorder)
+                )
+            }
+            when (step) {
+                is ReplyStep.Thought -> {
+                    ThoughtStepRow(
+                        text = step.text,
+                        isActive = presentation.processing && isLast,
+                        useMonotonicLiveText = useMonotonicLiveText || (presentation.processing && isLast),
+                        fontSizeSp = baseFontSizeSp * 0.875f,
+                    )
+                }
+                is ReplyStep.Preamble -> {
+                    ThoughtStepRow(
+                        text = step.text,
+                        isActive = presentation.processing && isLast,
+                        useMonotonicLiveText = useMonotonicLiveText || (presentation.processing && isLast),
+                        fontSizeSp = baseFontSizeSp * 0.875f,
+                    )
+                }
+                is ReplyStep.Search -> {
+                    SearchStepRow(
+                        step = step,
+                        locale = locale,
+                        fontSizeSp = baseFontSizeSp * 0.875f,
+                        onOpenSources = { onOpenSources(step.results) },
+                    )
+                }
+                is ReplyStep.Pages -> {
+                    PageStepRow(
+                        step = step,
+                        locale = locale,
+                        fontSizeSp = baseFontSizeSp * 0.875f,
+                        onOpenUrl = onOpenUrl,
+                    )
                 }
             }
         }
@@ -317,7 +518,7 @@ fun ReplyProcessView(
 }
 
 @Composable
-private fun ActivityShimmerText(
+internal fun ActivityShimmerText(
     text: String,
     shimmering: Boolean,
     fontSizeSp: Float,
@@ -377,6 +578,7 @@ private fun ActivityShimmerText(
 private fun ThoughtStepRow(
     text: String,
     isActive: Boolean,
+    useMonotonicLiveText: Boolean,
     fontSizeSp: Float,
 ) {
     val palette = LocalNuwaPalette.current
@@ -399,13 +601,109 @@ private fun ThoughtStepRow(
                     .background(if (isActive) palette.brandText else palette.labelTertiary)
             )
         }
-        NativeMarkdownView(
-            markdown = text,
-            baseTextSizeSp = fontSizeSp,
-            textColor = palette.labelSecondary,
-            selectable = false,
-            modifier = Modifier.weight(1f),
-        )
+        if (useMonotonicLiveText) {
+            LiveThoughtParagraphs(
+                text = text,
+                isActive = isActive,
+                fontSizeSp = fontSizeSp,
+                modifier = Modifier.weight(1f),
+            )
+        } else {
+            NativeMarkdownView(
+                markdown = text,
+                baseTextSizeSp = fontSizeSp,
+                textColor = palette.labelSecondary,
+                selectable = false,
+                modifier = Modifier.weight(1f),
+            )
+        }
+    }
+}
+
+/**
+ * Incremental O(1)-tail thought paragraph renderer used during live streaming:
+ * - Caches completed paragraphs so a 5,000-char thought never re-splits from index 0 on every character tick.
+ * - Uses pure Compose [InlineMarkdownText] (no async AndroidView re-measure and no block-type spacing flips)
+ *   with smooth 210ms per-character fade-in on only the active last paragraph, eliminating vertical jitter.
+ */
+@Composable
+private fun LiveThoughtParagraphs(
+    text: String,
+    isActive: Boolean,
+    fontSizeSp: Float,
+    modifier: Modifier = Modifier,
+) {
+    val palette = LocalNuwaPalette.current
+    val paraCache = remember {
+        object {
+            var stableLen = 0
+            var stableTailSig = ""
+            var stableParas: List<String> = emptyList()
+        }
+    }
+    val paragraphs = remember(text) {
+        val clean = text.trimEnd('\n', '\r')
+        if (clean.isEmpty()) {
+            paraCache.stableLen = 0
+            paraCache.stableTailSig = ""
+            paraCache.stableParas = emptyList()
+            emptyList()
+        } else {
+            val splitIdx = clean.lastIndexOf("\n\n")
+            if (splitIdx < 0) {
+                paraCache.stableLen = 0
+                paraCache.stableTailSig = ""
+                paraCache.stableParas = emptyList()
+                listOf(clean.replace("\r\n", "\n").replace('\r', '\n'))
+            } else {
+                val stableEnd = splitIdx + 2
+                val tail = clean.substring(stableEnd).replace("\r\n", "\n").replace('\r', '\n').trim('\n')
+                val matchesPrev = paraCache.stableLen > 0 &&
+                    stableEnd >= paraCache.stableLen &&
+                    paraCache.stableTailSig.isNotEmpty() &&
+                    clean.regionMatches(paraCache.stableLen - paraCache.stableTailSig.length, paraCache.stableTailSig, 0, paraCache.stableTailSig.length)
+                if (matchesPrev && stableEnd > paraCache.stableLen) {
+                    val delta = clean.substring(paraCache.stableLen, stableEnd)
+                        .replace("\r\n", "\n")
+                        .replace('\r', '\n')
+                    val added = delta.split(THOUGHT_PARAGRAPH_SPLIT_REGEX)
+                        .map { it.trim('\n') }
+                        .filter { it.isNotEmpty() }
+                    if (added.isNotEmpty()) {
+                        paraCache.stableParas = paraCache.stableParas + added
+                    }
+                    paraCache.stableLen = stableEnd
+                    paraCache.stableTailSig = clean.substring((stableEnd - 32).coerceAtLeast(0), stableEnd)
+                } else if (!matchesPrev) {
+                    val prefix = clean.substring(0, stableEnd)
+                        .replace("\r\n", "\n")
+                        .replace('\r', '\n')
+                    paraCache.stableParas = prefix.split(THOUGHT_PARAGRAPH_SPLIT_REGEX)
+                        .map { it.trim('\n') }
+                        .filter { it.isNotEmpty() }
+                    paraCache.stableLen = stableEnd
+                    paraCache.stableTailSig = clean.substring((stableEnd - 32).coerceAtLeast(0), stableEnd)
+                }
+                if (tail.isEmpty()) paraCache.stableParas else paraCache.stableParas + tail
+            }
+        }
+    }
+    Column(
+        modifier = modifier,
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        paragraphs.forEachIndexed { idx, para ->
+            val isTail = isActive && idx == paragraphs.lastIndex
+            InlineMarkdownText(
+                raw = para,
+                useClassicTextView = false,
+                baseTextSizeSp = fontSizeSp,
+                textColor = palette.labelSecondary,
+                selectable = false,
+                streamingFade = isTail,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
     }
 }
 
@@ -571,6 +869,10 @@ private fun PageStepRow(
 
 private val faviconBitmapCache = object : LruCache<String, Bitmap>(64) {}
 
+fun trimFaviconMemoryCache() {
+    faviconBitmapCache.evictAll()
+}
+
 @Composable
 private fun SourceFaviconBadge(
     item: WebSearchResultItem,
@@ -726,7 +1028,9 @@ fun SearchSourcesSheet(
 
             LazyColumn(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
-                modifier = Modifier.heightIn(max = 520.dp),
+                modifier = Modifier
+                    .heightIn(max = 520.dp)
+                    .nuwaSheetTopDetent(),
             ) {
                 itemsIndexed(results) { index, item ->
                     val host = remember(item.url, item.siteName) {

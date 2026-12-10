@@ -52,6 +52,7 @@ import com.rankchord.nuwa.nativeapp.i18n.L10n
 import com.rankchord.nuwa.nativeapp.model.ApiProtocol
 import com.rankchord.nuwa.nativeapp.model.NuwaDefaults
 import com.rankchord.nuwa.nativeapp.ui.theme.LocalNuwaPalette
+import com.rankchord.nuwa.nativeapp.ui.theme.NuwaBrandLogoImage
 import com.rankchord.nuwa.nativeapp.ui.theme.NuwaProvideFontScale
 import com.rankchord.nuwa.nativeapp.ui.theme.nuwaGlassSurface
 import com.rankchord.nuwa.nativeapp.ui.theme.nuwaPillSurface
@@ -263,8 +264,7 @@ fun OnboardingScreen(
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                         modifier = Modifier.weight(0.85f),
                     ) {
-                        Image(
-                            painter = painterResource(R.drawable.nuwa_logo),
+                        NuwaBrandLogoImage(
                             contentDescription = "Nuwa",
                             modifier = Modifier
                                 .size(64.dp)
@@ -311,8 +311,7 @@ fun OnboardingScreen(
                             verticalArrangement = Arrangement.spacedBy(12.dp),
                             modifier = Modifier.padding(vertical = if (isLandscapeCompact) 12.dp else 20.dp),
                         ) {
-                            Image(
-                                painter = painterResource(R.drawable.nuwa_logo),
+                            NuwaBrandLogoImage(
                                 contentDescription = "Nuwa",
                                 modifier = Modifier
                                     .size(if (isLandscapeCompact || step != OnboardingStep.HOME) 60.dp else 72.dp)
@@ -454,8 +453,7 @@ fun MigrationPromptModal(
                     }
                 }
 
-                Image(
-                    painter = painterResource(R.drawable.nuwa_logo),
+                NuwaBrandLogoImage(
                     contentDescription = null,
                     modifier = Modifier.size(56.dp).clip(RoundedCornerShape(14.dp)),
                 )

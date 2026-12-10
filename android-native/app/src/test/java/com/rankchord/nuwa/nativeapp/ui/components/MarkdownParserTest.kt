@@ -99,4 +99,39 @@ class MarkdownParserTest {
         assertTrue(box != null)
         assertEquals("状态：正常", box!!.body)
     }
+
+    @Test
+    fun splitStreamingMarkdownPrefix_splitsCompletedBlocksWithoutBreakingOpenCodeOrMath() {
+        val simple = "第一段内容\n\n第二段内容\n\n正在流式打字的第三段"
+        val (p1, t1) = splitStreamingMarkdownPrefix(simple)
+        assertEquals("第一段内容\n\n第二段内容\n\n", p1)
+        assertEquals("正在流式打字的第三段", t1)
+        assertEquals(parseMarkdownBlocks(simple), parseMarkdownBlocks(p1) + parseMarkdownBlocks(t1))
+
+        val openCode = "前文说明\n\n```kotlin\nfun demo() {\n\n    println(1)"
+        val (p2, t2) = splitStreamingMarkdownPrefix(openCode)
+        assertEquals("前文说明\n\n", p2)
+        assertTrue(t2.startsWith("```kotlin"))
+        assertEquals(parseMarkdownBlocks(openCode), parseMarkdownBlocks(p2) + parseMarkdownBlocks(t2))
+
+        val openMath = "推导如下：\n\n$$\na = 1\n\nb = 2"
+        val (p3, t3) = splitStreamingMarkdownPrefix(openMath)
+        assertEquals("推导如下：\n\n", p3)
+        assertTrue(t3.startsWith("$$"))
+    }
+
+    @Test
+    fun parseMarkdownBlocksCached_andTrimMarkdownMemoryCaches_stayConsistentUnderPressure() {
+        val chapter = "## 第十章 风起长安\n\n" + "青石长街雨落如织，**玄铁剑**在袖中微微作响。\n\n".repeat(40)
+        val first = parseMarkdownBlocksCached(chapter)
+        val second = parseMarkdownBlocksCached(chapter)
+        assertEquals(first, second)
+        assertTrue(first.size >= 40)
+
+        trimMarkdownMemoryCaches(aggressive = false)
+        assertEquals(first, parseMarkdownBlocksCached(chapter))
+
+        trimMarkdownMemoryCaches(aggressive = true)
+        assertEquals(first, parseMarkdownBlocksCached(chapter))
+    }
 }

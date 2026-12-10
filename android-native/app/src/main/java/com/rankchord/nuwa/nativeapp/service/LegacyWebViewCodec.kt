@@ -1,0 +1,664 @@
+package com.rankchord.nuwa.nativeapp.service
+
+import com.rankchord.nuwa.nativeapp.data.SettingsPrefs
+import com.rankchord.nuwa.nativeapp.model.ApiProtocol
+import com.rankchord.nuwa.nativeapp.model.AppLocale
+import com.rankchord.nuwa.nativeapp.model.AppSettings
+import com.rankchord.nuwa.nativeapp.model.AuthMode
+import com.rankchord.nuwa.nativeapp.model.ChatMessage
+import com.rankchord.nuwa.nativeapp.model.ChatSession
+import com.rankchord.nuwa.nativeapp.model.CompactionSource
+import com.rankchord.nuwa.nativeapp.model.CompactionSpan
+import com.rankchord.nuwa.nativeapp.model.FileAttachment
+import com.rankchord.nuwa.nativeapp.model.MessageTokenUsage
+import com.rankchord.nuwa.nativeapp.model.NuwaDefaults
+import com.rankchord.nuwa.nativeapp.model.RecalledMemory
+import com.rankchord.nuwa.nativeapp.model.ReplyBlock
+import com.rankchord.nuwa.nativeapp.model.ReplyStatus
+import com.rankchord.nuwa.nativeapp.model.ServerToolUseInfo
+import com.rankchord.nuwa.nativeapp.model.SpeechEngine
+import com.rankchord.nuwa.nativeapp.model.TextCitation
+import com.rankchord.nuwa.nativeapp.model.ThemeMode
+import com.rankchord.nuwa.nativeapp.model.TtsVoice
+import com.rankchord.nuwa.nativeapp.model.UserLocation
+import com.rankchord.nuwa.nativeapp.model.WebFetchResultInfo
+import com.rankchord.nuwa.nativeapp.model.WebSearchResultItem
+import org.json.JSONArray
+import org.json.JSONObject
+import java.security.MessageDigest
+import java.util.Locale
+import java.util.UUID
+
+/**
+ * Pure-Kotlin lossless converter from legacy Capacitor/WebView (`chat-demo`) localStorage,
+ * IndexedDB (`chat-demo.sessions`), and native `SessionVault` (`nuwa_vault/sessions/<id>.json.gz`)
+ * formats into native `android-native` [AppSettings] and [ChatSession] models.
+ */
+object LegacyWebViewCodec {
+    private val SAFE_KEY_REGEX = Regex("^[A-Za-z0-9_-]{1,96}$")
+
+    /**
+     * Deterministic safe filename stem for migrated IndexedDB `files` records (`legacy_<stem>.<ext>`),
+     * enabling stateless crash-resume if migration is interrupted mid-way.
+     */
+    fun safeLegacyFileKey(rawId: String): String {
+        val trimmed = rawId.trim()
+        if (trimmed.isNotEmpty() && SAFE_KEY_REGEX.matches(trimmed)) {
+            return trimmed
+        }
+        val hash = runCatching {
+            val md = MessageDigest.getInstance("SHA-256")
+            md.digest(trimmed.toByteArray(Charsets.UTF_8))
+                .take(16)
+                .joinToString("") { "%02x".format(Locale.US, it.toInt() and 0xff) }
+        }.getOrElse { Integer.toHexString(trimmed.hashCode()) }
+        return "h_$hash"
+    }
+
+    /**
+     * Merges legacy `chat-demo:*` localStorage key/value pairs into [current] native [AppSettings].
+     * Never clobbers an already-configured native credential if the user signed in natively first.
+     *
+     * @return Pair(updatedSettings, didChangeAnything)
+     */
+    fun mergeLegacySettings(
+        current: AppSettings,
+        legacyStorage: Map<String, String>,
+    ): Pair<AppSettings, Boolean> {
+        if (legacyStorage.isEmpty()) return current to false
+
+        fun str(key: String): String? = legacyStorage[key]?.trim()?.takeIf { it.isNotEmpty() }
+
+        val legacyDshToken = str("chat-demo:dsh-token")
+        val legacyDshLabel = str("chat-demo:dsh-account-label")
+        val legacyRcAccess = str("chat-demo:rc-access-token")
+        val legacyRcRefresh = str("chat-demo:rc-refresh-token")
+        val legacyRcExpiresRaw = str("chat-demo:rc-access-expires-at")?.toLongOrNull() ?: 0L
+        // Legacy WebView stored `Date.now() + expiresIn * 1000` (milliseconds), while native stores seconds!
+        val legacyRcExpiresSec = if (legacyRcExpiresRaw > 10_000_000_000L) {
+            legacyRcExpiresRaw / 1000L
+        } else {
+            legacyRcExpiresRaw
+        }
+        val legacyRcSessionId = str("chat-demo:rc-session-id")
+        val legacyRcUser = SettingsPrefs.decodeUser(str("chat-demo:rc-user"))
+        val legacyRcRankaiKey = str("chat-demo:rc-rankai-api-key")
+        val legacyRcRankaiKeyId = str("chat-demo:rc-rankai-key-id")
+        val legacyRcQuotaMode = str("chat-demo:rc-daily-quota-mode")
+        val legacyRcDeviceId = str("chat-demo:rc-device-id")
+        val legacyApiKey = str("chat-demo:api-key")
+        val legacyProtocolRaw = str("chat-demo:api-protocol")
+        val legacyBaseUrl = str("chat-demo:api-base-url")
+        val legacyModel = str("chat-demo:api-model")
+        val legacyAuthModeRaw = str("chat-demo:auth-mode")
+
+        val hasLegacyCredential = !legacyDshToken.isNullOrBlank() ||
+            !legacyApiKey.isNullOrBlank() ||
+            ((!legacyRcRefresh.isNullOrBlank() || !legacyRcAccess.isNullOrBlank()) && !legacyRcUser?.id.isNullOrBlank())
+
+        val importCredentials = !current.hasActiveCredential && hasLegacyCredential
+
+        val nextDshToken = if (importCredentials && legacyDshToken != null) legacyDshToken else current.dshToken
+        val nextDshLabel = if (importCredentials && legacyDshLabel != null) legacyDshLabel else current.dshAccountLabel
+        val nextRcAccess = if (importCredentials && legacyRcAccess != null) legacyRcAccess else current.rcAccessToken
+        val nextRcRefresh = if (importCredentials && legacyRcRefresh != null) legacyRcRefresh else current.rcRefreshToken
+        val nextRcExpires = if (importCredentials && legacyRcExpiresSec > 0L) legacyRcExpiresSec else current.rcAccessExpiresAtSec
+        val nextRcSessionId = if (importCredentials && legacyRcSessionId != null) legacyRcSessionId else current.rcSessionId
+        val nextRcUser = if (importCredentials && legacyRcUser != null) legacyRcUser else current.rcUser
+        val nextRcRankaiKey = if (importCredentials && legacyRcRankaiKey != null) legacyRcRankaiKey else current.rcRankaiApiKey
+        val nextRcRankaiKeyId = if (importCredentials && legacyRcRankaiKeyId != null) legacyRcRankaiKeyId else current.rcRankaiKeyId
+        val nextRcQuotaMode = if (importCredentials && legacyRcQuotaMode != null) legacyRcQuotaMode else current.rcDailyQuotaMode
+        val nextRcDeviceId = if (importCredentials && legacyRcDeviceId != null) legacyRcDeviceId else current.rcDeviceId
+        val nextApiKey = if (importCredentials && legacyApiKey != null) legacyApiKey else current.apiKey
+
+        // Match legacy chat-demo default (`openai`) when a legacy API key/baseUrl existed without explicit protocol key
+        val nextProtocol = if (importCredentials) {
+            when (legacyProtocolRaw?.lowercase()) {
+                "anthropic" -> ApiProtocol.ANTHROPIC
+                "gemini" -> ApiProtocol.GEMINI
+                "openai" -> ApiProtocol.OPENAI
+                else -> if (legacyApiKey != null || legacyBaseUrl != null) ApiProtocol.OPENAI else current.apiProtocol
+            }
+        } else current.apiProtocol
+
+        val nextBaseUrl = if (importCredentials && legacyBaseUrl != null) legacyBaseUrl else current.apiBaseUrl
+        val nextModel = if (importCredentials && legacyModel != null) legacyModel else current.apiModel
+
+        val isNextRcSignedIn = (nextRcRefresh.isNotBlank() || nextRcAccess.isNotBlank()) && !nextRcUser?.id.isNullOrBlank()
+        val nextAuthMode = if (importCredentials) {
+            when (legacyAuthModeRaw) {
+                AuthMode.RANKAI_FREE.key -> if (isNextRcSignedIn) AuthMode.RANKAI_FREE else AuthMode.RANKAI_FREE
+                AuthMode.DEEPSEEK_ACCOUNT.key -> if (nextDshToken.isNotBlank()) AuthMode.DEEPSEEK_ACCOUNT else AuthMode.API_KEY
+                AuthMode.API_KEY.key -> AuthMode.API_KEY
+                else -> when {
+                    isNextRcSignedIn -> AuthMode.RANKAI_FREE
+                    nextDshToken.isNotBlank() -> AuthMode.DEEPSEEK_ACCOUNT
+                    else -> AuthMode.API_KEY
+                }
+            }
+        } else if (!current.hasActiveCredential && legacyAuthModeRaw == AuthMode.RANKAI_FREE.key) {
+            // Preserve legacy free-tier upgrade prompt state if old app had unauthenticated rankai-free mode
+            AuthMode.RANKAI_FREE
+        } else {
+            current.authMode
+        }
+
+        // Import general UI/chat preferences if present in legacy localStorage (only when current hasn't diverged or credential imported)
+        val importPrefs = importCredentials || !current.hasActiveCredential
+        val nextLocale = if (importPrefs && legacyStorage.containsKey("chat-demo:locale")) {
+            AppLocale.fromKey(legacyStorage["chat-demo:locale"])
+        } else current.locale
+
+        val nextTheme = if (importPrefs && legacyStorage.containsKey("chat-demo:theme-preference")) {
+            ThemeMode.fromKey(legacyStorage["chat-demo:theme-preference"])
+        } else current.themeMode
+
+        val nextFontSize = if (importPrefs && legacyStorage.containsKey("chat-demo:chat-font-size")) {
+            legacyStorage["chat-demo:chat-font-size"]?.toFloatOrNull()?.coerceIn(12f, 22f) ?: current.chatFontSize
+        } else current.chatFontSize
+
+        val nextTtsVoice = if (importPrefs && legacyStorage.containsKey("chat-demo:tts-voice")) {
+            TtsVoice.fromKey(legacyStorage["chat-demo:tts-voice"])
+        } else current.ttsVoice
+
+        val nextTtsMuted = if (importPrefs && legacyStorage.containsKey("chat-demo:tts-muted")) {
+            legacyStorage["chat-demo:tts-muted"] != "false"
+        } else current.ttsMuted
+
+        val nextSpeechEngine = if (importPrefs && legacyStorage.containsKey("chat-demo:speech-engine")) {
+            SpeechEngine.fromKey(legacyStorage["chat-demo:speech-engine"])
+        } else current.speechEngine
+
+        val nextAutoCompact = if (importPrefs && legacyStorage.containsKey("chat-demo:auto-compact-enabled")) {
+            legacyStorage["chat-demo:auto-compact-enabled"] == "true"
+        } else current.autoCompactEnabled
+
+        val nextThinking = if (importPrefs && legacyStorage.containsKey("chat-demo:thinking")) {
+            legacyStorage["chat-demo:thinking"] == "true"
+        } else current.thinkingEnabled
+
+        val nextSearch = if (importPrefs && legacyStorage.containsKey("chat-demo:search")) {
+            legacyStorage["chat-demo:search"] == "true"
+        } else current.searchEnabled
+
+        val nextMigrationHandled = current.migrationPromptHandled ||
+            legacyStorage["chat-demo:migration-prompt-handled"] == "true" ||
+            hasLegacyCredential
+
+        val nextLocation = if (importPrefs && legacyStorage.containsKey("chat-demo:location")) {
+            decodeLegacyLocation(legacyStorage["chat-demo:location"]) ?: current.location
+        } else current.location
+
+        val updated = current.copy(
+            authMode = nextAuthMode,
+            apiKey = nextApiKey,
+            dshToken = nextDshToken,
+            dshAccountLabel = nextDshLabel,
+            rcAccessToken = nextRcAccess,
+            rcRefreshToken = nextRcRefresh,
+            rcAccessExpiresAtSec = nextRcExpires,
+            rcSessionId = nextRcSessionId,
+            rcUser = nextRcUser,
+            rcRankaiApiKey = nextRcRankaiKey,
+            rcRankaiKeyId = nextRcRankaiKeyId,
+            rcDailyQuotaMode = nextRcQuotaMode,
+            rcDeviceId = nextRcDeviceId,
+            apiProtocol = nextProtocol,
+            apiBaseUrl = nextBaseUrl.ifBlank { NuwaDefaults.DEEPSEEK_ORIGIN },
+            apiModel = nextModel.ifBlank { NuwaDefaults.DEFAULT_OPENAI_MODEL },
+            migrationPromptHandled = nextMigrationHandled,
+            thinkingEnabled = nextThinking,
+            searchEnabled = nextSearch,
+            ttsMuted = nextTtsMuted,
+            ttsVoice = nextTtsVoice,
+            speechEngine = nextSpeechEngine,
+            autoCompactEnabled = nextAutoCompact,
+            location = nextLocation,
+            locale = nextLocale,
+            themeMode = nextTheme,
+            chatFontSize = nextFontSize,
+        )
+        return updated to (updated != current)
+    }
+
+    /**
+     * Converts a raw JSON string from legacy IndexedDB `chat-demo.sessions` OR `nuwa_vault/sessions/<id>.json.gz`
+     * into a lossless native [ChatSession].
+     */
+    fun convertLegacySession(
+        rawJson: String,
+        fileNameById: Map<String, String> = emptyMap(),
+    ): ChatSession? = runCatching {
+        val obj = JSONObject(rawJson)
+        val id = obj.optSafe("id")?.takeIf { it.isNotBlank() } ?: return null
+        val title = obj.optSafe("title") ?: ""
+        val now = System.currentTimeMillis()
+        val createdAt = obj.optLong("createdAt", now).takeIf { it > 0L } ?: now
+        val updatedAt = obj.optLong("updatedAt", createdAt).takeIf { it > 0L } ?: createdAt
+        val pinnedAt = if (obj.has("pinnedAt") && !obj.isNull("pinnedAt")) {
+            obj.optLong("pinnedAt").takeIf { it > 0L }
+        } else null
+        val isPinned = if (obj.has("isPinned")) obj.optBoolean("isPinned", pinnedAt != null) else (pinnedAt != null)
+        val autoCompact = if (obj.has("autoCompact") && !obj.isNull("autoCompact")) obj.optBoolean("autoCompact") else null
+        val compactionsUpdatedAt = if (obj.has("compactionsUpdatedAt") && !obj.isNull("compactionsUpdatedAt")) {
+            obj.optLong("compactionsUpdatedAt").takeIf { it > 0L }
+        } else null
+
+        val cArr = obj.optJSONArray("compactions")
+        val compactions = if (cArr != null && cArr.length() > 0) {
+            val out = ArrayList<CompactionSpan>(cArr.length())
+            for (i in 0 until cArr.length()) {
+                cArr.optJSONObject(i)?.let { out.add(decodeLegacyCompactionSpan(it, createdAt)) }
+            }
+            out.takeIf { it.isNotEmpty() }
+        } else null
+
+        val mArr = obj.optJSONArray("messages") ?: JSONArray()
+        val messages = ArrayList<ChatMessage>(mArr.length())
+        for (i in 0 until mArr.length()) {
+            val m = mArr.optJSONObject(i) ?: continue
+            messages.add(decodeLegacyMessage(m, fileNameById, createdAt))
+        }
+
+        ChatSession(
+            id = id,
+            title = title,
+            rootMessageId = obj.optSafe("rootMessageId"),
+            messages = messages,
+            compactions = compactions,
+            compactionsUpdatedAt = compactionsUpdatedAt,
+            autoCompact = autoCompact,
+            createdAt = createdAt,
+            updatedAt = updatedAt,
+            isPinned = isPinned,
+            pinnedAt = pinnedAt,
+            hasLoadedMessages = true,
+        ).normalizedTree()
+    }.getOrNull()
+
+    private fun decodeLegacyCompactionSpan(o: JSONObject, fallbackTime: Long): CompactionSpan {
+        val kwArr = o.optJSONArray("keywords")
+        val keywords = if (kwArr != null) {
+            List(kwArr.length()) { kwArr.optString(it) }.filter { it.isNotBlank() }
+        } else null
+        return CompactionSpan(
+            id = o.optSafe("id") ?: UUID.randomUUID().toString(),
+            startMessageId = o.optSafe("startMessageId") ?: "",
+            endMessageId = o.optSafe("endMessageId") ?: "",
+            title = o.optSafe("title") ?: "",
+            summary = o.optSafe("summary") ?: "",
+            keywords = keywords,
+            editedByUser = if (o.has("editedByUser") && !o.isNull("editedByUser")) o.optBoolean("editedByUser") else null,
+            disabled = if (o.has("disabled") && !o.isNull("disabled")) o.optBoolean("disabled") else null,
+            source = CompactionSource.fromKey(o.optSafe("source")),
+            coveredRounds = o.optInt("coveredRounds", 0),
+            originalTokensEstimate = o.optInt("originalTokensEstimate", 0),
+            summaryTokensEstimate = o.optInt("summaryTokensEstimate", 0),
+            model = o.optSafe("model"),
+            createdAt = o.optLong("createdAt", fallbackTime),
+            updatedAt = o.optLong("updatedAt", fallbackTime),
+        )
+    }
+
+    private fun decodeLegacyMessage(
+        m: JSONObject,
+        fileNameById: Map<String, String>,
+        fallbackTime: Long,
+    ): ChatMessage {
+        val id = m.optSafe("id")?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString()
+        val role = m.optSafe("role") ?: "user"
+        val createdAt = m.optLong("createdAt", fallbackTime)
+        val rawStatus = ReplyStatus.fromKey(m.optSafe("status") ?: "done")
+        val safeStatus = if (rawStatus.isLive) ReplyStatus.STOPPED else rawStatus
+
+        // Legacy attachments (link `localFileName` from migrated IndexedDB `files` table!)
+        val fArr = m.optJSONArray("files")
+        val files = if (fArr != null && fArr.length() > 0) {
+            val out = ArrayList<FileAttachment>(fArr.length())
+            for (i in 0 until fArr.length()) {
+                val fo = fArr.optJSONObject(i) ?: continue
+                val fid = fo.optSafe("id")?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString()
+                val name = fo.optSafe("name") ?: "file"
+                val mime = fo.optSafe("mimeType") ?: AttachmentStore.mimeFromExtension(name)
+                val localFileName = fo.optSafe("localFileName") ?: fileNameById[fid]
+                out.add(
+                    FileAttachment(
+                        id = fid,
+                        serverId = fo.optSafe("serverId"),
+                        serverIdScope = fo.optSafe("serverIdScope"),
+                        name = name,
+                        size = fo.optLong("size", 0L),
+                        isImage = fo.optBoolean("isImage", false),
+                        mimeType = mime,
+                        localFileName = localFileName,
+                    )
+                )
+            }
+            out
+        } else emptyList()
+
+        // Legacy blocks (Anthropic protocol blocks in chat-demo OR native blocks)
+        val bArr = m.optJSONArray("blocks")
+        val blocks = if (bArr != null && bArr.length() > 0) {
+            val out = ArrayList<ReplyBlock>(bArr.length())
+            for (i in 0 until bArr.length()) {
+                val bo = bArr.optJSONObject(i) ?: continue
+                decodeLegacyReplyBlock(bo)?.let { out.add(it) }
+            }
+            out
+        } else emptyList()
+
+        // Zero-copy single-block content / reasoning extraction
+        val rawContent = m.optSafe("content") ?: ""
+        val rawReasoning = m.optSafe("reasoning") ?: ""
+        var textCount = 0
+        var singleText: String? = null
+        var thinkCount = 0
+        var singleThink: String? = null
+        var summedThinkingSec = 0.0
+        for (b in blocks) {
+            when (b) {
+                is ReplyBlock.Text -> {
+                    textCount += 1
+                    if (textCount == 1) singleText = b.text
+                }
+                is ReplyBlock.Thinking -> {
+                    if (b.text.isNotEmpty()) {
+                        thinkCount += 1
+                        if (thinkCount == 1) singleThink = b.text
+                    }
+                    b.elapsedSeconds?.takeIf { !it.isNaN() && it > 0.0 }?.let { summedThinkingSec += it }
+                }
+                else -> Unit
+            }
+        }
+        val restoredContent = when {
+            rawContent.isNotEmpty() || textCount == 0 -> rawContent
+            textCount == 1 -> singleText.orEmpty()
+            else -> buildString { for (b in blocks) if (b is ReplyBlock.Text) append(b.text) }
+        }
+        val restoredReasoning = when {
+            rawReasoning.isNotEmpty() || thinkCount == 0 -> rawReasoning
+            thinkCount == 1 -> singleThink.orEmpty()
+            else -> buildString {
+                var first = true
+                for (b in blocks) if (b is ReplyBlock.Thinking && b.text.isNotEmpty()) {
+                    if (!first) append('\n')
+                    append(b.text)
+                    first = false
+                }
+            }
+        }
+
+        val explicitThinkingSec = if (m.has("thinkingSeconds") && !m.isNull("thinkingSeconds")) {
+            m.optDouble("thinkingSeconds").takeIf { !it.isNaN() && it > 0.0 }
+        } else null
+        val thinkingSeconds = explicitThinkingSec ?: summedThinkingSec.takeIf { it > 0.0 }
+
+        // Legacy `usage` uses snake_case (`input_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens`, `output_tokens`)
+        val usageObj = m.optJSONObject("usage")
+        val usage = if (usageObj != null) {
+            val hasSnake = usageObj.has("input_tokens") || usageObj.has("output_tokens") || usageObj.has("cache_read_input_tokens")
+            if (hasSnake) {
+                val baseIn = usageObj.optInt("input_tokens", 0)
+                val cacheCreate = usageObj.optInt("cache_creation_input_tokens", 0)
+                val cacheRead = usageObj.optInt("cache_read_input_tokens", 0)
+                val totalIn = baseIn + cacheCreate + cacheRead
+                val outTok = if (usageObj.has("output_tokens") && !usageObj.isNull("output_tokens")) usageObj.optInt("output_tokens") else null
+                MessageTokenUsage(
+                    inputTokens = totalIn.takeIf { it > 0 } ?: if (usageObj.has("input_tokens")) baseIn else null,
+                    outputTokens = outTok,
+                    cachedInputTokens = cacheRead.takeIf { it > 0 },
+                )
+            } else {
+                MessageTokenUsage(
+                    inputTokens = if (usageObj.has("inputTokens") && !usageObj.isNull("inputTokens")) usageObj.optInt("inputTokens") else null,
+                    outputTokens = if (usageObj.has("outputTokens") && !usageObj.isNull("outputTokens")) usageObj.optInt("outputTokens") else null,
+                    cachedInputTokens = if (usageObj.has("cachedInputTokens") && !usageObj.isNull("cachedInputTokens")) usageObj.optInt("cachedInputTokens") else null,
+                )
+            }
+        } else null
+
+        val recalledObj = m.optJSONObject("recalledMemory")
+        val recalled = if (recalledObj != null) {
+            val rArr = recalledObj.optJSONArray("roundNumbers") ?: JSONArray()
+            val tArr = recalledObj.optJSONArray("spanTitles") ?: JSONArray()
+            RecalledMemory(
+                roundNumbers = List(rArr.length()) { rArr.optInt(it) },
+                spanTitles = List(tArr.length()) { tArr.optString(it) },
+                blockText = recalledObj.optSafe("blockText"),
+            )
+        } else null
+
+        // Legacy `error` is an object `{ message, kind, status }`; native uses `errorMessage` string
+        val errorMessage = m.optSafe("errorMessage")
+            ?: m.optJSONObject("error")?.optSafe("message")
+
+        val thinkingEnabled = when {
+            m.has("thinkingEnabled") -> m.optBoolean("thinkingEnabled", false)
+            m.has("thinking") -> m.optBoolean("thinking", false)
+            else -> thinkCount > 0
+        }
+        val searchEnabled = when {
+            m.has("searchEnabled") -> m.optBoolean("searchEnabled", false)
+            m.has("search") -> m.optBoolean("search", false)
+            else -> false
+        }
+        val prefixEnabled = when {
+            m.has("prefixEnabled") -> m.optBoolean("prefixEnabled", true)
+            m.has("prefix") -> m.optBoolean("prefix", true)
+            else -> true
+        }
+
+        return ChatMessage(
+            id = id,
+            parentId = m.optSafe("parentId"),
+            selectedChildId = m.optSafe("selectedChildId"),
+            role = role,
+            content = restoredContent,
+            reasoning = restoredReasoning,
+            thinkingSeconds = thinkingSeconds,
+            files = files,
+            blocks = blocks,
+            status = safeStatus,
+            stopReason = m.optSafe("stopReason"),
+            thinkingEnabled = thinkingEnabled,
+            searchEnabled = searchEnabled,
+            prefixEnabled = prefixEnabled,
+            latestReminder = m.optSafe("latestReminder"),
+            recalledMemory = recalled,
+            usage = usage,
+            model = m.optSafe("model"),
+            billingSource = m.optSafe("billingSource")?.takeIf { it == "rankai" || it == "deepseek" },
+            createdAt = createdAt,
+            errorMessage = errorMessage,
+        )
+    }
+
+    private fun decodeLegacyReplyBlock(o: JSONObject): ReplyBlock? {
+        val blockId = o.optSafe("id") ?: UUID.randomUUID().toString()
+        return when (o.optSafe("type")) {
+            "thinking" -> {
+                val text = o.optSafe("thinking") ?: o.optSafe("text") ?: ""
+                val started = when {
+                    o.has("startedAtMs") && !o.isNull("startedAtMs") -> o.optLong("startedAtMs")
+                    o.has("startedAt") && !o.isNull("startedAt") -> o.optLong("startedAt")
+                    else -> null
+                }
+                val ended = when {
+                    o.has("endedAtMs") && !o.isNull("endedAtMs") -> o.optLong("endedAtMs")
+                    o.has("endedAt") && !o.isNull("endedAt") -> o.optLong("endedAt")
+                    else -> null
+                }
+                val explicitElapsed = if (o.has("elapsedSeconds") && !o.isNull("elapsedSeconds")) {
+                    o.optDouble("elapsedSeconds").takeIf { !it.isNaN() && it >= 0.0 }
+                } else null
+                val computedElapsed = if (explicitElapsed == null && started != null && ended != null && ended >= started) {
+                    ((ended - started) / 1000.0).coerceAtLeast(0.1)
+                } else explicitElapsed
+                ReplyBlock.Thinking(
+                    id = blockId,
+                    text = text,
+                    signature = o.optSafe("signature"),
+                    startedAtMs = started,
+                    endedAtMs = ended,
+                    elapsedSeconds = computedElapsed,
+                )
+            }
+
+            "text" -> {
+                val cArr = o.optJSONArray("citations")
+                val citations = if (cArr != null && cArr.length() > 0) {
+                    val out = ArrayList<TextCitation>(cArr.length())
+                    for (i in 0 until cArr.length()) {
+                        val co = cArr.optJSONObject(i) ?: continue
+                        val url = co.optSafe("url") ?: continue
+                        out.add(
+                            TextCitation(
+                                url = url,
+                                title = co.optSafe("title"),
+                                citedText = co.optSafe("cited_text") ?: co.optSafe("citedText"),
+                            )
+                        )
+                    }
+                    out
+                } else emptyList()
+                ReplyBlock.Text(
+                    id = blockId,
+                    text = o.optSafe("text") ?: "",
+                    citations = citations,
+                    isTemplate = o.optBoolean("isTemplate", false),
+                )
+            }
+
+            "server_tool_use" -> {
+                val nativeInfo = o.optJSONObject("info")
+                if (nativeInfo != null) {
+                    val qArr = nativeInfo.optJSONArray("queries") ?: JSONArray()
+                    ReplyBlock.ServerToolUse(
+                        id = blockId,
+                        info = ServerToolUseInfo(
+                            id = nativeInfo.optSafe("id") ?: blockId,
+                            name = nativeInfo.optSafe("name") ?: "deepseek_web_search",
+                            kind = nativeInfo.optSafe("kind") ?: "search",
+                            action = nativeInfo.optSafe("action") ?: "search",
+                            queries = List(qArr.length()) { qArr.optString(it) }.filter { it.isNotBlank() },
+                            url = nativeInfo.optSafe("url"),
+                            pattern = nativeInfo.optSafe("pattern"),
+                        ),
+                    )
+                } else {
+                    // Legacy WebView flat Anthropic ServerToolUseBlock with `input: { action, queries, query, url, pattern }`
+                    val input = o.optJSONObject("input")
+                    val queries = mutableListOf<String>()
+                    input?.optJSONArray("queries")?.let { qa ->
+                        for (i in 0 until qa.length()) qa.optString(i).takeIf { it.isNotBlank() }?.let { queries.add(it) }
+                    }
+                    input?.optSafe("query")?.takeIf { it.isNotBlank() && it !in queries }?.let { queries.add(it) }
+                    val kind = o.optSafe("kind") ?: "search"
+                    val action = input?.optSafe("action") ?: if (kind == "read_link") "read_link" else "search"
+                    ReplyBlock.ServerToolUse(
+                        id = blockId,
+                        info = ServerToolUseInfo(
+                            id = o.optSafe("id") ?: blockId,
+                            name = o.optSafe("name") ?: "deepseek_web_search",
+                            kind = kind,
+                            action = action,
+                            queries = queries,
+                            url = input?.optSafe("url"),
+                            pattern = input?.optSafe("pattern"),
+                        ),
+                    )
+                }
+            }
+
+            "web_search_tool_result", "web_search_result" -> {
+                val toolUseId = o.optSafe("tool_use_id") ?: o.optSafe("toolUseId") ?: ""
+                val kind = o.optSafe("kind") ?: "search"
+                var errorCode = o.optSafe("errorCode")
+                val arr = o.optJSONArray("content") ?: o.optJSONArray("items") ?: JSONArray()
+                val items = ArrayList<WebSearchResultItem>(arr.length())
+                for (i in 0 until arr.length()) {
+                    val item = arr.optJSONObject(i) ?: continue
+                    if (item.optSafe("type") == "web_search_tool_result_error") {
+                        errorCode = item.optSafe("error_code") ?: errorCode ?: "unavailable"
+                        continue
+                    }
+                    val url = item.optSafe("url") ?: continue
+                    items.add(
+                        WebSearchResultItem(
+                            url = url,
+                            title = item.optSafe("title") ?: url,
+                            snippet = item.optSafe("snippet"),
+                            siteName = item.optSafe("site_name") ?: item.optSafe("siteName"),
+                            siteIcon = item.optSafe("site_icon") ?: item.optSafe("siteIcon"),
+                            pageAge = item.optSafe("page_age") ?: item.optSafe("pageAge"),
+                        )
+                    )
+                }
+                ReplyBlock.WebSearchResult(
+                    id = blockId,
+                    toolUseId = toolUseId,
+                    kind = kind,
+                    items = items,
+                    errorCode = errorCode,
+                )
+            }
+
+            "web_fetch_tool_result", "web_fetch_result" -> {
+                val toolUseId = o.optSafe("tool_use_id") ?: o.optSafe("toolUseId") ?: ""
+                val kind = o.optSafe("kind") ?: "open_page"
+                val signature = o.optSafe("signature")
+                val nativeRes = o.optJSONObject("result")
+                val info = if (nativeRes != null) {
+                    WebFetchResultInfo(
+                        url = nativeRes.optSafe("url"),
+                        title = nativeRes.optSafe("title"),
+                        publishedAt = nativeRes.optSafe("publishedAt"),
+                        errorCode = nativeRes.optSafe("errorCode"),
+                        documentText = nativeRes.optSafe("documentText"),
+                    )
+                } else {
+                    val contentObj = o.optJSONObject("content")
+                    if (contentObj?.optSafe("type") == "web_fetch_tool_result_error") {
+                        WebFetchResultInfo(errorCode = contentObj.optSafe("error_code") ?: "unavailable")
+                    } else {
+                        val docObj = contentObj?.optJSONObject("content")
+                        val sourceObj = docObj?.optJSONObject("source")
+                        WebFetchResultInfo(
+                            url = contentObj?.optSafe("url"),
+                            title = docObj?.optSafe("title"),
+                            publishedAt = contentObj?.optSafe("published_at"),
+                            documentText = sourceObj?.optSafe("data"),
+                        )
+                    }
+                }
+                ReplyBlock.WebFetchResult(
+                    id = blockId,
+                    toolUseId = toolUseId,
+                    kind = kind,
+                    result = info,
+                    signature = signature,
+                )
+            }
+
+            else -> null
+        }
+    }
+
+    private fun decodeLegacyLocation(raw: String?): UserLocation? {
+        if (raw.isNullOrBlank()) return null
+        return runCatching {
+            val o = JSONObject(raw)
+            val region = o.optSafe("region") ?: return null
+            UserLocation(
+                region = region,
+                province = o.optSafe("province"),
+                city = o.optSafe("city"),
+            )
+        }.getOrNull()
+    }
+
+    private fun JSONObject.optSafe(key: String): String? =
+        if (!has(key) || isNull(key)) null else optString(key)
+}

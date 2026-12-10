@@ -6,10 +6,14 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
@@ -17,6 +21,8 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -25,6 +31,7 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -34,11 +41,15 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -71,8 +82,6 @@ import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedTextField
@@ -81,31 +90,42 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.Stable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.util.VelocityTracker
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.TextStyle
@@ -190,6 +210,14 @@ fun SettingsScreenDialog(
     var showMigrationChooser by remember { mutableStateOf(false) }
     var showShareLinkDialog by remember { mutableStateOf(false) }
 
+    val focusManager = LocalFocusManager.current
+    val keyboard = LocalSoftwareKeyboardController.current
+    val dropdownHost = remember { SettingsDropdownHost() }
+
+    LaunchedEffect(page) {
+        dropdownHost.close()
+    }
+
     val pageTitle = when (page) {
         SettingsPage.ROOT -> L10n.t("settings", locale)
         SettingsPage.ACCOUNT -> L10n.t("accountManage", locale)
@@ -216,6 +244,7 @@ fun SettingsScreenDialog(
 
     fun dismissSmoothly(initialVelocity: Float = 0f) {
         if (closing) return
+        dropdownHost.close()
         closing = true
         scope.launch {
             sheetDismissProgress.animateTo(
@@ -231,10 +260,10 @@ fun SettingsScreenDialog(
     }
 
     BackHandler(enabled = !closing) {
-        if (page != SettingsPage.ROOT) {
-            page = SettingsPage.ROOT
-        } else {
-            dismissSmoothly()
+        when {
+            dropdownHost.active != null -> dropdownHost.close()
+            page != SettingsPage.ROOT -> page = SettingsPage.ROOT
+            else -> dismissSmoothly()
         }
     }
 
@@ -243,8 +272,15 @@ fun SettingsScreenDialog(
         val flingThresholdPxPerSec = with(density) { 420.dp.toPx() }
         val sheetShape = remember { RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp) }
 
-        // iOS .sheet pull-down-to-dismiss NestedScrollConnection:
-        // Works seamlessly anywhere on the scrollable body whenever scrolled to the top!
+        // Two-stage iOS .sheet pull-down-to-dismiss NestedScrollConnection:
+        // 1) Scrolling/flinging from bottom back up to top catches & stops cleanly at the top detent.
+        // 2) A subsequent downward swipe started while already at the top drags and dismisses the drawer.
+        val detentState = remember {
+            object {
+                var innerScrolledThisGesture = false
+                var sheetDraggedThisGesture = false
+            }
+        }
         val sheetNestedScroll = remember(fullHeightPx, flingThresholdPxPerSec) {
             object : NestedScrollConnection {
                 override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
@@ -252,11 +288,17 @@ fun SettingsScreenDialog(
                     val cur = sheetDismissProgress.value
                     // If sheet is currently pulled down and user drags back up, retract sheet first
                     if (cur > 0f && available.y < 0f) {
-                        val next = ((cur * fullHeightPx + available.y) / fullHeightPx).coerceIn(0f, 1f)
+                        val curPx = cur * fullHeightPx
+                        val nextPx = (curPx + available.y).coerceIn(0f, fullHeightPx)
+                        val next = (nextPx / fullHeightPx).coerceIn(0f, 1f)
+                        val consumedY = nextPx - curPx
                         scope.launch(start = CoroutineStart.UNDISPATCHED) {
                             sheetDismissProgress.snapTo(next)
                         }
-                        return Offset(0f, available.y)
+                        if (next <= 0.0001f) {
+                            detentState.sheetDraggedThisGesture = false
+                        }
+                        return Offset(0f, consumedY)
                     }
                     return Offset.Zero
                 }
@@ -266,9 +308,17 @@ fun SettingsScreenDialog(
                     available: Offset,
                     source: NestedScrollSource,
                 ): Offset {
-                    if (closing || source != NestedScrollSource.UserInput) return Offset.Zero
-                    // List reached top and user keeps pulling down -> drag sheet down 1:1
-                    if (available.y > 0f) {
+                    if (closing) return Offset.Zero
+                    if (kotlin.math.abs(consumed.y) > 0.5f) {
+                        // Inner scroll moved during this gesture -> latch top detent so hitting top stops instead of dismissing
+                        detentState.innerScrolledThisGesture = true
+                        detentState.sheetDraggedThisGesture = false
+                    }
+                    // Ignore fling inertia (SideEffect): flinging to top always stops at top!
+                    if (source != NestedScrollSource.UserInput) return Offset.Zero
+                    // Only drag the drawer down when the gesture started while already at the top
+                    if (available.y > 0f && !detentState.innerScrolledThisGesture) {
+                        detentState.sheetDraggedThisGesture = true
                         val next = ((sheetDismissProgress.value * fullHeightPx + available.y) / fullHeightPx).coerceIn(0f, 1f)
                         scope.launch(start = CoroutineStart.UNDISPATCHED) {
                             sheetDismissProgress.snapTo(next)
@@ -281,7 +331,8 @@ fun SettingsScreenDialog(
                 override suspend fun onPreFling(available: Velocity): Velocity {
                     if (closing) return Velocity.Zero
                     val cur = sheetDismissProgress.value
-                    if (cur > 0.001f) {
+                    if (detentState.sheetDraggedThisGesture && cur > 0f) {
+                        detentState.sheetDraggedThisGesture = false
                         val vy = available.y
                         val vNorm = (vy / fullHeightPx).coerceIn(-12f, 12f)
                         if (vy > flingThresholdPxPerSec || cur > 0.24f) {
@@ -303,7 +354,10 @@ fun SettingsScreenDialog(
                 override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
                     if (closing) return Velocity.Zero
                     val cur = sheetDismissProgress.value
-                    if (cur > 0.001f || available.y > flingThresholdPxPerSec * 1.35f) {
+                    // Only settle/dismiss if the sheet was actually pulled down from top in this gesture;
+                    // leftover fling momentum from scrolling back to top is cleanly absorbed at the top detent.
+                    if (detentState.sheetDraggedThisGesture && cur > 0f) {
+                        detentState.sheetDraggedThisGesture = false
                         val vy = available.y
                         val vNorm = (vy / fullHeightPx).coerceIn(-12f, 12f)
                         if (vy > flingThresholdPxPerSec || cur > 0.24f) {
@@ -356,6 +410,13 @@ fun SettingsScreenDialog(
                 .clip(sheetShape)
                 .background(palette.sheetBg)
                 .border(0.75.dp, palette.glassBorder, sheetShape)
+                .pointerInput(Unit) {
+                    awaitEachGesture {
+                        awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                        detentState.innerScrolledThisGesture = false
+                        detentState.sheetDraggedThisGesture = false
+                    }
+                }
                 .nestedScroll(sheetNestedScroll)
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
@@ -365,6 +426,14 @@ fun SettingsScreenDialog(
                 .navigationBarsPadding()
                 .imePadding(),
         ) {
+            BoxWithConstraints(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .onGloballyPositioned { dropdownHost.rootCoords = it },
+            ) {
+                val sheetContainerWidth = maxWidth
+                val sheetContainerHeight = maxHeight
+                CompositionLocalProvider(LocalSettingsDropdownHost provides dropdownHost) {
             Column(modifier = Modifier.fillMaxSize()) {
                 // Draggable Top Handle + Sheet Navigation Header (swipe down to dismiss with inertia!)
                 Column(
@@ -438,7 +507,10 @@ fun SettingsScreenDialog(
                                 modifier = Modifier
                                     .size(36.dp)
                                     .nuwaGlassSurface(palette, CircleShape, elevation = 4.dp)
-                                    .clickable { page = SettingsPage.ROOT },
+                                    .clickable {
+                                        dropdownHost.close()
+                                        page = SettingsPage.ROOT
+                                    },
                                 contentAlignment = Alignment.Center,
                             ) {
                                 Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "返回", tint = palette.labelPrimary, modifier = Modifier.size(18.dp))
@@ -538,6 +610,7 @@ fun SettingsScreenDialog(
                             SettingsDropdownRow(
                                 icon = Icons.Rounded.Language,
                                 title = L10n.t("language", locale),
+                                selectedValue = s.locale,
                                 selectedLabel = s.locale.label,
                                 options = AppLocale.entries.map { it to it.label },
                                 onSelect = { loc -> viewModel.updateSettings { it.copy(locale = loc) } },
@@ -546,6 +619,7 @@ fun SettingsScreenDialog(
                             SettingsDropdownRow(
                                 icon = Icons.Rounded.LightMode,
                                 title = L10n.t("appearance", locale),
+                                selectedValue = s.themeMode,
                                 selectedLabel = s.themeMode.label(locale),
                                 options = ThemeMode.entries.map { it to it.label(locale) },
                                 onSelect = { m -> viewModel.updateSettings { it.copy(themeMode = m) } },
@@ -560,6 +634,7 @@ fun SettingsScreenDialog(
                             SettingsDropdownRow(
                                 icon = Icons.Rounded.FormatSize,
                                 title = L10n.t("fontSize", locale),
+                                selectedValue = if (s.followSystemFontScale) -1f else s.chatFontSize,
                                 selectedLabel = if (s.followSystemFontScale) {
                                     "跟随系统"
                                 } else {
@@ -618,6 +693,7 @@ fun SettingsScreenDialog(
                             SettingsDropdownRow(
                                 icon = Icons.AutoMirrored.Rounded.VolumeUp,
                                 title = L10n.t("ttsVoice", locale),
+                                selectedValue = s.ttsVoice,
                                 selectedLabel = s.ttsVoice.label(locale),
                                 options = TtsVoice.entries.map { it to it.label(locale) },
                                 onSelect = { v -> viewModel.updateSettings { it.copy(ttsVoice = v) } },
@@ -626,6 +702,7 @@ fun SettingsScreenDialog(
                             SettingsDropdownRow(
                                 icon = Icons.Rounded.GraphicEq,
                                 title = L10n.t("speechEngine", locale),
+                                selectedValue = s.speechEngine,
                                 selectedLabel = s.speechEngine.label(locale),
                                 options = SpeechEngine.entries.map { it to it.label(locale) },
                                 onSelect = { eng -> viewModel.updateSettings { it.copy(speechEngine = eng) } },
@@ -789,6 +866,16 @@ fun SettingsScreenDialog(
                         .padding(horizontal = 18.dp, vertical = 10.dp),
                 ) {
                     Text(msg, fontSize = 13.5.sp, fontWeight = FontWeight.Medium, color = palette.labelPrimary)
+                }
+            }
+
+            // Unified 1:1 iOS-style Floating Dropdown Overlay (right-aligned, smart above/below flip, 18dp glass card)
+            SettingsDropdownOverlay(
+                dropdown = dropdownHost.active,
+                containerWidth = sheetContainerWidth,
+                containerHeight = sheetContainerHeight,
+                onDismiss = { dropdownHost.close() },
+            )
                 }
             }
         }
@@ -978,8 +1065,11 @@ private fun AccountSettingsSubpage(
     var showKey by remember { mutableStateOf(false) }
     var verifying by remember { mutableStateOf(false) }
     var verifyError by remember { mutableStateOf<String?>(null) }
-    var presetMenuOpen by remember { mutableStateOf(false) }
-    var protoMenuOpen by remember { mutableStateOf(false) }
+    val dropdownHost = LocalSettingsDropdownHost.current
+    val focusManager = LocalFocusManager.current
+    val keyboard = LocalSoftwareKeyboardController.current
+    var presetAnchorCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    var protoAnchorCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
 
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         // Card 1: Platform Accounts (1:1 iOS compact horizontal HStack layout — text ellipsizes on left, buttons pinned on right)
@@ -1259,7 +1349,7 @@ private fun AccountSettingsSubpage(
             }
         }
 
-        // Section Header + Provider Preset Dropdown (1:1 iOS style)
+        // Section Header + Provider Preset Dropdown (1:1 iOS unified glass menu)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1269,33 +1359,36 @@ private fun AccountSettingsSubpage(
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
             Text("自定义 API 配置", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = palette.labelTertiary)
-            Box {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(3.dp),
-                    modifier = Modifier
-                        .clickable { presetMenuOpen = true }
-                        .padding(vertical = 4.dp, horizontal = 4.dp),
-                ) {
-                    Text("填充模板", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = palette.brandText)
-                    Icon(Icons.Rounded.UnfoldMore, contentDescription = null, tint = palette.brandText, modifier = Modifier.size(14.dp))
-                }
-                DropdownMenu(expanded = presetMenuOpen, onDismissRequest = { presetMenuOpen = false }, containerColor = palette.cardBg) {
-                    NuwaProvideFontScale {
-                        for (preset in ProviderPreset.presets) {
-                            DropdownMenuItem(
-                                text = { Text(preset.label, color = palette.labelPrimary) },
-                                onClick = {
-                                    presetMenuOpen = false
-                                    protocol = preset.protocol
-                                    baseUrl = preset.baseUrl
-                                    model = preset.model
-                                    verifyError = null
-                                },
-                            )
-                        }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(3.dp),
+                modifier = Modifier
+                    .onGloballyPositioned { presetAnchorCoords = it }
+                    .clip(RoundedCornerShape(8.dp))
+                    .nuwaTactileClickable(pressedScale = 0.96f) {
+                        focusManager.clearFocus(force = true)
+                        keyboard?.hide()
+                        dropdownHost?.open(
+                            triggerCoords = presetAnchorCoords,
+                            options = ProviderPreset.presets.map { preset ->
+                                SettingsDropdownOption(
+                                    id = preset.id,
+                                    label = preset.label,
+                                    isSelected = baseUrl.trim().equals(preset.baseUrl, ignoreCase = true) && protocol == preset.protocol,
+                                    onSelect = {
+                                        protocol = preset.protocol
+                                        baseUrl = preset.baseUrl
+                                        model = preset.model
+                                        verifyError = null
+                                    },
+                                )
+                            },
+                        )
                     }
-                }
+                    .padding(vertical = 4.dp, horizontal = 4.dp),
+            ) {
+                Text("填充模板", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = palette.brandText)
+                Icon(Icons.Rounded.UnfoldMore, contentDescription = null, tint = palette.brandText, modifier = Modifier.size(14.dp))
             }
         }
 
@@ -1308,68 +1401,71 @@ private fun AccountSettingsSubpage(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            // Flat iOS-style Protocol Picker Row (no extra nested pill box)
-            Box {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable { protoMenuOpen = true }
-                        .padding(vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Text("接口协议", fontSize = 14.5.sp, color = palette.labelPrimary)
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text(protocol.label(locale), fontSize = 14.5.sp, color = palette.labelSecondary)
-                        Icon(Icons.Rounded.UnfoldMore, contentDescription = null, tint = palette.labelTertiary, modifier = Modifier.size(16.dp))
+            // Flat iOS-style Protocol Picker Row (1:1 unified glass dropdown)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .onGloballyPositioned { protoAnchorCoords = it }
+                    .clip(RoundedCornerShape(10.dp))
+                    .nuwaTactileClickable(pressedScale = 0.985f) {
+                        focusManager.clearFocus(force = true)
+                        keyboard?.hide()
+                        dropdownHost?.open(
+                            triggerCoords = protoAnchorCoords,
+                            options = ApiProtocol.entries.map { p ->
+                                SettingsDropdownOption(
+                                    id = p.key,
+                                    label = p.label(locale),
+                                    isSelected = protocol == p,
+                                    onSelect = {
+                                        protocol = p
+                                        val curBase = baseUrl.trim().lowercase()
+                                        val curModel = model.trim()
+                                        val isKnownOfficialBase = curBase.isEmpty() ||
+                                            curBase.contains("api.deepseek.com") ||
+                                            curBase.contains("api.openai.com") ||
+                                            curBase.contains("api.anthropic.com") ||
+                                            curBase.contains("generativelanguage.googleapis.com")
+                                        val isKnownOfficialModel = curModel.isEmpty() ||
+                                            curModel.startsWith("deepseek-", ignoreCase = true) ||
+                                            curModel.startsWith("gpt-", ignoreCase = true) ||
+                                            curModel.startsWith("claude-", ignoreCase = true) ||
+                                            curModel.startsWith("gemini-", ignoreCase = true)
+                                        when (p) {
+                                            ApiProtocol.GEMINI -> {
+                                                if (isKnownOfficialBase) baseUrl = NuwaDefaults.DEFAULT_GEMINI_BASE_URL
+                                                if (isKnownOfficialModel) model = NuwaDefaults.DEFAULT_GEMINI_MODEL
+                                            }
+                                            ApiProtocol.ANTHROPIC -> {
+                                                if (curBase.isEmpty() || curBase.contains("generativelanguage.googleapis.com") || curBase.contains("api.deepseek.com/v1")) {
+                                                    baseUrl = NuwaDefaults.DEEPSEEK_ORIGIN
+                                                }
+                                                if (curModel.isEmpty() || curModel == "deepseek-chat" || curModel.startsWith("gemini-", ignoreCase = true)) {
+                                                    model = NuwaDefaults.DEFAULT_ANTHROPIC_MODEL
+                                                }
+                                            }
+                                            ApiProtocol.OPENAI -> {
+                                                if (curBase.isEmpty() || curBase.contains("generativelanguage.googleapis.com")) {
+                                                    baseUrl = NuwaDefaults.DEFAULT_OPENAI_BASE_URL
+                                                }
+                                                if (curModel.isEmpty() || curModel == "deepseek-flash" || curModel.startsWith("gemini-", ignoreCase = true)) {
+                                                    model = NuwaDefaults.DEFAULT_OPENAI_MODEL
+                                                }
+                                            }
+                                        }
+                                    },
+                                )
+                            },
+                        )
                     }
-                }
-                DropdownMenu(expanded = protoMenuOpen, onDismissRequest = { protoMenuOpen = false }, containerColor = palette.cardBg) {
-                    NuwaProvideFontScale {
-                        for (p in ApiProtocol.entries) {
-                            DropdownMenuItem(
-                                text = { Text(p.label(locale), color = palette.labelPrimary) },
-                                onClick = {
-                                    protoMenuOpen = false
-                                    protocol = p
-                                    val curBase = baseUrl.trim().lowercase()
-                                    val curModel = model.trim()
-                                    val isKnownOfficialBase = curBase.isEmpty() ||
-                                        curBase.contains("api.deepseek.com") ||
-                                        curBase.contains("api.openai.com") ||
-                                        curBase.contains("api.anthropic.com") ||
-                                        curBase.contains("generativelanguage.googleapis.com")
-                                    val isKnownOfficialModel = curModel.isEmpty() ||
-                                        curModel.startsWith("deepseek-", ignoreCase = true) ||
-                                        curModel.startsWith("gpt-", ignoreCase = true) ||
-                                        curModel.startsWith("claude-", ignoreCase = true) ||
-                                        curModel.startsWith("gemini-", ignoreCase = true)
-                                    when (p) {
-                                        ApiProtocol.GEMINI -> {
-                                            if (isKnownOfficialBase) baseUrl = NuwaDefaults.DEFAULT_GEMINI_BASE_URL
-                                            if (isKnownOfficialModel) model = NuwaDefaults.DEFAULT_GEMINI_MODEL
-                                        }
-                                        ApiProtocol.ANTHROPIC -> {
-                                            if (curBase.isEmpty() || curBase.contains("generativelanguage.googleapis.com") || curBase.contains("api.deepseek.com/v1")) {
-                                                baseUrl = NuwaDefaults.DEEPSEEK_ORIGIN
-                                            }
-                                            if (curModel.isEmpty() || curModel == "deepseek-chat" || curModel.startsWith("gemini-", ignoreCase = true)) {
-                                                model = NuwaDefaults.DEFAULT_ANTHROPIC_MODEL
-                                            }
-                                        }
-                                        ApiProtocol.OPENAI -> {
-                                            if (curBase.isEmpty() || curBase.contains("generativelanguage.googleapis.com")) {
-                                                baseUrl = NuwaDefaults.DEFAULT_OPENAI_BASE_URL
-                                            }
-                                            if (curModel.isEmpty() || curModel == "deepseek-flash" || curModel.startsWith("gemini-", ignoreCase = true)) {
-                                                model = NuwaDefaults.DEFAULT_OPENAI_MODEL
-                                            }
-                                        }
-                                    }
-                                },
-                            )
-                        }
-                    }
+                    .padding(vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text("接口协议", fontSize = 14.5.sp, color = palette.labelPrimary)
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(protocol.label(locale), fontSize = 14.5.sp, color = palette.labelSecondary)
+                    Icon(Icons.Rounded.UnfoldMore, contentDescription = null, tint = palette.labelTertiary, modifier = Modifier.size(16.dp))
                 }
             }
 
@@ -1610,6 +1706,7 @@ private fun LocationSubpage(viewModel: ChatViewModel) {
             SettingsDropdownRow(
                 icon = Icons.Rounded.Language,
                 title = "国家 / 地区",
+                selectedValue = loc?.region,
                 selectedLabel = loc?.let { l -> LocationCatalog.regions.firstOrNull { it.code == l.region }?.label(locale) ?: l.region } ?: "不设置",
                 options = listOf<Pair<String?, String>>(null to "不设置") + LocationCatalog.regions.map { it.code to it.label(locale) },
                 onSelect = { code ->
@@ -1623,6 +1720,7 @@ private fun LocationSubpage(viewModel: ChatViewModel) {
                 SettingsDropdownRow(
                     icon = Icons.Rounded.AutoAwesome,
                     title = "省份 / 直辖市",
+                    selectedValue = loc.province,
                     selectedLabel = loc.province ?: "不设置",
                     options = listOf<Pair<String?, String>>(null to "不设置") + LocationCatalog.chinaProvinces.map { it.name to it.name },
                     onSelect = { provName ->
@@ -1636,6 +1734,7 @@ private fun LocationSubpage(viewModel: ChatViewModel) {
                     SettingsDropdownRow(
                         icon = Icons.Rounded.AutoAwesome,
                         title = "城市",
+                        selectedValue = loc.city,
                         selectedLabel = loc.city ?: "不设置",
                         options = listOf<Pair<String?, String>>(null to "不设置") + curProv.cities.map { it to it },
                         onSelect = { city ->
@@ -1969,72 +2068,295 @@ private fun SettingsNavRow(
     }
 }
 
+private data class SettingsDropdownOption(
+    val id: String,
+    val label: String,
+    val isSelected: Boolean,
+    val onSelect: () -> Unit,
+)
+
+private data class ActiveSettingsDropdown(
+    val id: String = java.util.UUID.randomUUID().toString(),
+    val anchorRect: Rect,
+    val options: List<SettingsDropdownOption>,
+)
+
+@Stable
+private class SettingsDropdownHost {
+    var rootCoords: LayoutCoordinates? = null
+    var active by mutableStateOf<ActiveSettingsDropdown?>(null)
+
+    fun open(triggerCoords: LayoutCoordinates?, options: List<SettingsDropdownOption>) {
+        val root = rootCoords
+        val rect = if (triggerCoords != null && triggerCoords.isAttached && root != null && root.isAttached) {
+            root.localBoundingBoxOf(triggerCoords, clipBounds = false)
+        } else {
+            Rect(16f, 120f, 360f, 172f)
+        }
+        active = ActiveSettingsDropdown(anchorRect = rect, options = options)
+    }
+
+    fun close() {
+        active = null
+    }
+}
+
+private val LocalSettingsDropdownHost = staticCompositionLocalOf<SettingsDropdownHost?> { null }
+
+internal data class SettingsDropdownPlacement(
+    val leftDp: Float,
+    val topDp: Float,
+    val widthDp: Float,
+    val heightDp: Float,
+    val rowHeightDp: Float,
+    val openBelow: Boolean,
+)
+
+/**
+ * 1:1 port of iOS `SettingsView.settingsDropdownOverlay` geometry:
+ * right-aligned to the trigger row/button, smartly flipping above when space below is tight,
+ * and clamped cleanly within the sheet container margins.
+ */
+internal fun computeSettingsDropdownPlacement(
+    anchorTopDp: Float,
+    anchorBottomDp: Float,
+    anchorRightDp: Float,
+    containerWidthDp: Float,
+    containerHeightDp: Float,
+    optionCount: Int,
+    fontScale: Float,
+): SettingsDropdownPlacement {
+    val horizontalMargin = 16f
+    val verticalMargin = 16f
+    val gap = 6f
+    val clampedFont = fontScale.coerceIn(0.85f, 1.4f)
+    val widthScale = clampedFont.coerceIn(1.0f, 1.25f)
+
+    val maxAvailWidth = (containerWidthDp - horizontalMargin * 2f).coerceAtLeast(160f)
+    val menuWidth = (236f * widthScale).coerceAtLeast(212f).coerceAtMost(maxAvailWidth)
+
+    val rowHeight = (28f + 16f * clampedFont).coerceAtLeast(44f)
+    val safeCount = optionCount.coerceAtLeast(1)
+    val dividersHeight = (safeCount - 1) * 0.5f
+    val contentHeight = safeCount * rowHeight + dividersHeight + 12f
+    val maxHeight = (containerHeightDp - 96f).coerceAtLeast(160f).coerceAtMost(310f)
+    val menuHeight = contentHeight.coerceAtMost(maxHeight)
+
+    val spaceBelow = containerHeightDp - anchorBottomDp - verticalMargin
+    val spaceAbove = anchorTopDp - verticalMargin
+    val openBelow = spaceBelow >= minOf(menuHeight, 160f) || spaceBelow >= spaceAbove
+
+    val rawTop = if (openBelow) anchorBottomDp + gap else anchorTopDp - gap - menuHeight
+    val maxTop = (containerHeightDp - menuHeight - verticalMargin).coerceAtLeast(verticalMargin)
+    val menuTop = rawTop.coerceIn(verticalMargin, maxTop)
+
+    val rawLeft = anchorRightDp - menuWidth
+    val maxLeft = (containerWidthDp - menuWidth - horizontalMargin).coerceAtLeast(horizontalMargin)
+    val menuLeft = rawLeft.coerceIn(horizontalMargin, maxLeft)
+
+    return SettingsDropdownPlacement(
+        leftDp = menuLeft,
+        topDp = menuTop,
+        widthDp = menuWidth,
+        heightDp = menuHeight,
+        rowHeightDp = rowHeight,
+        openBelow = openBelow,
+    )
+}
+
+@Composable
+private fun SettingsDropdownOverlay(
+    dropdown: ActiveSettingsDropdown?,
+    containerWidth: androidx.compose.ui.unit.Dp,
+    containerHeight: androidx.compose.ui.unit.Dp,
+    onDismiss: () -> Unit,
+) {
+    val palette = LocalNuwaPalette.current
+    val density = LocalDensity.current
+
+    var lastRendered by remember { mutableStateOf<ActiveSettingsDropdown?>(null) }
+    if (dropdown != null) {
+        lastRendered = dropdown
+    }
+    val shown = dropdown ?: lastRendered ?: return
+
+    val placement = computeSettingsDropdownPlacement(
+        anchorTopDp = with(density) { shown.anchorRect.top.toDp().value },
+        anchorBottomDp = with(density) { shown.anchorRect.bottom.toDp().value },
+        anchorRightDp = with(density) { shown.anchorRect.right.toDp().value },
+        containerWidthDp = containerWidth.value,
+        containerHeightDp = containerHeight.value,
+        optionCount = shown.options.size,
+        fontScale = density.fontScale,
+    )
+    val pivot = TransformOrigin(1f, if (placement.openBelow) 0f else 1f)
+    val menuShape = RoundedCornerShape(18.dp)
+
+    AnimatedVisibility(
+        visible = dropdown != null,
+        enter = fadeIn(tween(140)),
+        exit = fadeOut(tween(115)),
+        modifier = Modifier.fillMaxSize(),
+    ) {
+        Box(modifier = Modifier.fillMaxSize()) {
+            // Transparent backdrop: tapping or dragging outside immediately dismisses without falling through
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .pointerInput(shown.id) {
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false)
+                            down.consume()
+                            onDismiss()
+                        }
+                    },
+            )
+
+            val listState = rememberLazyListState()
+            LaunchedEffect(shown.id) {
+                val selIdx = shown.options.indexOfFirst { it.isSelected }
+                if (selIdx > 1) {
+                    listState.scrollToItem((selIdx - 1).coerceAtLeast(0))
+                }
+            }
+
+            val leftPx = with(density) { placement.leftDp.dp.roundToPx() }
+            val topPx = with(density) { placement.topDp.dp.roundToPx() }
+
+            Box(
+                modifier = Modifier
+                    .offset { IntOffset(leftPx, topPx) }
+                    .animateEnterExit(
+                        enter = scaleIn(
+                            animationSpec = tween(170, easing = FastOutSlowInEasing),
+                            initialScale = 0.94f,
+                            transformOrigin = pivot,
+                        ),
+                        exit = scaleOut(
+                            animationSpec = tween(115, easing = FastOutSlowInEasing),
+                            targetScale = 0.95f,
+                            transformOrigin = pivot,
+                        ),
+                    )
+                    .width(placement.widthDp.dp)
+                    .height(placement.heightDp.dp)
+                    .nuwaGlassSurface(palette, menuShape, elevation = 16.dp)
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = {},
+                    ),
+            ) {
+                LazyColumn(
+                    state = listState,
+                    contentPadding = PaddingValues(vertical = 6.dp),
+                    modifier = Modifier.fillMaxSize(),
+                ) {
+                    itemsIndexed(shown.options, key = { idx, opt -> "${idx}_${opt.id}" }) { idx, opt ->
+                        if (idx > 0) {
+                            HorizontalDivider(
+                                thickness = 0.5.dp,
+                                color = palette.labelPrimary.copy(alpha = if (palette.isDark) 0.08f else 0.06f),
+                                modifier = Modifier.padding(horizontal = 12.dp),
+                            )
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = placement.rowHeightDp.dp)
+                                .padding(horizontal = 4.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .nuwaTactileClickable(pressedScale = 0.985f) {
+                                    opt.onSelect()
+                                    onDismiss()
+                                }
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                text = opt.label,
+                                fontSize = 14.5.sp,
+                                fontWeight = if (opt.isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (opt.isSelected) palette.brandText else palette.labelPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            if (opt.isSelected) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Check,
+                                    contentDescription = null,
+                                    tint = palette.brandText,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 @Composable
 private fun <T> SettingsDropdownRow(
     icon: ImageVector,
     title: String,
+    selectedValue: T,
     selectedLabel: String,
     options: List<Pair<T, String>>,
     onSelect: (T) -> Unit,
 ) {
     val palette = LocalNuwaPalette.current
-    var expanded by remember { mutableStateOf(false) }
+    val dropdownHost = LocalSettingsDropdownHost.current
+    val focusManager = LocalFocusManager.current
+    val keyboard = LocalSoftwareKeyboardController.current
+    var anchorCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
 
-    Box {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(min = 52.dp)
-                .nuwaTactileClickable(pressedScale = 0.985f) { expanded = true }
-                .padding(horizontal = 16.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            Icon(icon, contentDescription = null, tint = palette.labelSecondary, modifier = Modifier.size(21.dp))
-            Text(
-                text = title,
-                fontSize = 15.5.sp,
-                color = palette.labelPrimary,
-                maxLines = 1,
-                softWrap = false,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Text(
-                text = selectedLabel,
-                fontSize = 14.5.sp,
-                color = palette.labelSecondary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                textAlign = TextAlign.End,
-                modifier = Modifier.weight(1f),
-            )
-            Icon(Icons.Rounded.UnfoldMore, contentDescription = null, tint = palette.labelTertiary, modifier = Modifier.size(16.dp))
-        }
-
-        DropdownMenu(
-            expanded = expanded,
-            onDismissRequest = { expanded = false },
-            containerColor = palette.cardBg,
-        ) {
-            NuwaProvideFontScale {
-                for ((value, label) in options) {
-                    DropdownMenuItem(
-                        text = {
-                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Text(label, fontSize = 15.sp, color = palette.labelPrimary, modifier = Modifier.weight(1f))
-                                if (label == selectedLabel) {
-                                    Icon(Icons.Rounded.Check, contentDescription = null, tint = palette.brandText, modifier = Modifier.size(16.dp))
-                                }
-                            }
-                        },
-                        onClick = {
-                            expanded = false
-                            onSelect(value)
-                        },
-                    )
-                }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 52.dp)
+            .onGloballyPositioned { anchorCoords = it }
+            .nuwaTactileClickable(pressedScale = 0.985f) {
+                focusManager.clearFocus(force = true)
+                keyboard?.hide()
+                dropdownHost?.open(
+                    triggerCoords = anchorCoords,
+                    options = options.mapIndexed { idx, (value, label) ->
+                        SettingsDropdownOption(
+                            id = "${idx}_$label",
+                            label = label,
+                            isSelected = value == selectedValue,
+                            onSelect = { onSelect(value) },
+                        )
+                    },
+                )
             }
-        }
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Icon(icon, contentDescription = null, tint = palette.labelSecondary, modifier = Modifier.size(21.dp))
+        Text(
+            text = title,
+            fontSize = 15.5.sp,
+            color = palette.labelPrimary,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Text(
+            text = selectedLabel,
+            fontSize = 14.5.sp,
+            color = palette.labelSecondary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            textAlign = TextAlign.End,
+            modifier = Modifier.weight(1f),
+        )
+        Icon(Icons.Rounded.UnfoldMore, contentDescription = null, tint = palette.labelTertiary, modifier = Modifier.size(16.dp))
     }
 }
 

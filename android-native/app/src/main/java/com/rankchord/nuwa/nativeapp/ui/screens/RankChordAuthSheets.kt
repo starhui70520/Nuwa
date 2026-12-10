@@ -73,8 +73,10 @@ import com.rankchord.nuwa.nativeapp.network.RankChordApiException
 import com.rankchord.nuwa.nativeapp.network.RankChordAuthResult
 import com.rankchord.nuwa.nativeapp.network.RankChordMfaChallenge
 import com.rankchord.nuwa.nativeapp.ui.theme.LocalNuwaPalette
+import com.rankchord.nuwa.nativeapp.ui.theme.NuwaBrandLogoImage
 import com.rankchord.nuwa.nativeapp.ui.theme.NuwaProvideFontScale
 import com.rankchord.nuwa.nativeapp.ui.theme.nuwaPillSurface
+import com.rankchord.nuwa.nativeapp.ui.theme.nuwaSheetTopDetent
 import com.rankchord.nuwa.nativeapp.viewmodel.ChatViewModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -110,6 +112,10 @@ private object AvatarImageLoader {
     fun evictAll(context: android.content.Context) {
         memCache.evictAll()
         runCatching { File(context.cacheDir, "avatars").deleteRecursively() }
+    }
+
+    fun trimMemory() {
+        memCache.evictAll()
     }
 
     suspend fun load(context: android.content.Context, url: String): Bitmap? = withContext(Dispatchers.IO) {
@@ -152,6 +158,10 @@ private object AvatarImageLoader {
     }
 }
 
+fun trimAvatarMemoryCache() {
+    AvatarImageLoader.trimMemory()
+}
+
 /**
  * Reusable circular RankChord account avatar backed by real `avatarUrl` with
  * memory+disk cache and crisp NuwaLogo fallback.
@@ -185,8 +195,7 @@ fun RankChordAvatarImage(
                 .clip(CircleShape),
         )
     } else {
-        Image(
-            painter = painterResource(R.drawable.nuwa_logo),
+        NuwaBrandLogoImage(
             contentDescription = null,
             contentScale = ContentScale.Crop,
             modifier = modifier
@@ -491,6 +500,7 @@ fun RankChordLoginSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .nuwaSheetTopDetent()
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 24.dp)
                 .padding(bottom = 32.dp),
@@ -514,8 +524,7 @@ fun RankChordLoginSheet(
                 }
             }
 
-            Image(
-                painter = painterResource(R.drawable.nuwa_logo),
+            NuwaBrandLogoImage(
                 contentDescription = "Nuwa",
                 modifier = Modifier
                     .size(56.dp)

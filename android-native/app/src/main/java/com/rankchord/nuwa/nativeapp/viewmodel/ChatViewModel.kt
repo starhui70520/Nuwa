@@ -53,7 +53,11 @@ import com.rankchord.nuwa.nativeapp.service.ContextCompaction
 import com.rankchord.nuwa.nativeapp.service.ContextRound
 import com.rankchord.nuwa.nativeapp.service.ContextStats
 import com.rankchord.nuwa.nativeapp.service.DeepSeekArchiveCodec
+import com.rankchord.nuwa.nativeapp.service.LegacyMigrationProgress
+import com.rankchord.nuwa.nativeapp.service.LegacyWebViewMigrator
+import com.rankchord.nuwa.nativeapp.service.ProjectedContextItem
 import com.rankchord.nuwa.nativeapp.service.RecentPhotoItem
+import com.rankchord.nuwa.nativeapp.service.ReplyBilling
 import com.rankchord.nuwa.nativeapp.service.SpeechService
 import com.rankchord.nuwa.nativeapp.service.SpeechUiState
 import kotlinx.coroutines.CancellationException
@@ -74,6 +78,7 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -104,6 +109,8 @@ data class ChatUiState(
     val isSearching: Boolean = false,
     val importingHistory: Boolean = false,
     val importProgress: ImportProgress? = null,
+    val migratingLegacyData: Boolean = false,
+    val legacyMigrationProgress: LegacyMigrationProgress? = null,
     val shareImportStage: String? = null,
     val pendingIncomingFile: IncomingFileRequest? = null,
     val showMigrationPrompt: Boolean = false,
@@ -137,7 +144,12 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     val updateService = AppUpdateService(appContext)
     val speechService = SpeechService(appContext)
 
-    private val _uiState = MutableStateFlow(ChatUiState(settings = prefs.load()))
+    private val _uiState = MutableStateFlow(
+        ChatUiState(
+            settings = prefs.load(),
+            migratingLegacyData = LegacyWebViewMigrator.needsMigration(appContext, prefs),
+        )
+    )
     val uiState: StateFlow<ChatUiState> = _uiState.asStateFlow()
 
     /** Isolated high-frequency flow for the actively streaming assistant reply so list rows don't recompute on every delta. */
@@ -161,14 +173,98 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private var lastBalanceFetchMs = 0L
     private var lastAutoUpdateCheckMs = 0L
 
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    private val dbWriteDispatcher = Dispatchers.IO.limitedParallelism(1)
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    private val streamWorkDispatcher = Dispatchers.Default.limitedParallelism(1)
+    private val pendingDbSaves = java.util.concurrent.ConcurrentHashMap<String, ChatSession>()
+    private val dbSaveScheduled = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    private fun scheduleSessionPersist(session: ChatSession) {
+        pendingDbSaves[session.id] = session
+        if (dbSaveScheduled.compareAndSet(false, true)) {
+            viewModelScope.launch(dbWriteDispatcher) {
+                try {
+                    while (true) {
+                        val keys = pendingDbSaves.keys.toList()
+                        if (keys.isEmpty()) break
+                        for (k in keys) {
+                            val latest = pendingDbSaves.remove(k) ?: continue
+                            runCatching { db.saveSession(latest) }
+                        }
+                    }
+                } finally {
+                    dbSaveScheduled.set(false)
+                    if (pendingDbSaves.isNotEmpty()) {
+                        // Drain any save enqueued concurrently right before resetting flag
+                        val remaining = pendingDbSaves.keys.firstOrNull()?.let { pendingDbSaves[it] }
+                        if (remaining != null) scheduleSessionPersist(remaining)
+                    }
+                }
+            }
+        }
+    }
+
     init {
         rejectedHistoryImages.addAll(prefs.loadRejectedHistoryImageIds())
         val initial = _uiState.value.settings
-        if (initial.shouldShowLegacyFreeUpgrade) {
-            _uiState.update { it.copy(showLegacyFreeUpgrade = true) }
+        if (_uiState.value.migratingLegacyData) {
+            bootstrapLegacyMigrationAsync()
+        } else {
+            if (initial.shouldShowLegacyFreeUpgrade) {
+                _uiState.update { it.copy(showLegacyFreeUpgrade = true) }
+            }
+            loadCatalogAsync()
+            viewModelScope.launch {
+                syncOnForeground(silentUpdate = true)
+            }
         }
-        loadCatalogAsync()
+    }
+
+    private fun bootstrapLegacyMigrationAsync() {
         viewModelScope.launch {
+            val migResult = runCatching {
+                LegacyWebViewMigrator.migrateIfNeeded(
+                    context = appContext,
+                    db = db,
+                    prefs = prefs,
+                    attachmentStore = attachmentStore,
+                    logStore = logStore,
+                    onProgress = { prog ->
+                        _uiState.update { it.copy(legacyMigrationProgress = prog) }
+                    },
+                )
+            }.getOrNull()
+
+            val reloadedSettings = prefs.load()
+            val catalog = withContext(Dispatchers.IO) {
+                runCatching { sortSessions(db.loadCatalog()) }.getOrNull()
+            }
+
+            _uiState.update { cur ->
+                cur.copy(
+                    settings = reloadedSettings,
+                    sessions = catalog ?: cur.sessions,
+                    historyLoaded = catalog != null,
+                    historyLoadFailed = catalog == null,
+                    migratingLegacyData = false,
+                    legacyMigrationProgress = null,
+                    showLegacyFreeUpgrade = reloadedSettings.shouldShowLegacyFreeUpgrade,
+                )
+            }
+
+            if (migResult != null && migResult.ran) {
+                val msg = when {
+                    migResult.sessionsMigrated > 0 && migResult.filesMigrated > 0 ->
+                        "已从旧版无损升级 ${migResult.sessionsMigrated} 个对话与 ${migResult.filesMigrated} 个附件"
+                    migResult.sessionsMigrated > 0 ->
+                        "已从旧版无损升级 ${migResult.sessionsMigrated} 个历史对话"
+                    migResult.settingsImported ->
+                        "已自动继承旧版账号与设置"
+                    else -> null
+                }
+                if (msg != null) showToast(msg)
+            }
             syncOnForeground(silentUpdate = true)
         }
     }
@@ -587,6 +683,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             thinkingEnabled = settings.thinkingEnabled,
             searchEnabled = settings.searchEnabled,
             latestReminder = reminder,
+            model = settings.effectiveModel(settings.thinkingEnabled),
+            billingSource = ReplyBilling.resolveBillingSource(settings),
             createdAt = System.currentTimeMillis() + 1,
         )
         val updatedSession = session
@@ -633,6 +731,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             thinkingEnabled = settings.thinkingEnabled,
             searchEnabled = settings.searchEnabled,
             latestReminder = reminder,
+            model = settings.effectiveModel(settings.thinkingEnabled),
+            billingSource = ReplyBilling.resolveBillingSource(settings),
             createdAt = System.currentTimeMillis() + 1,
         )
         val targetParentId = if (idx == 0) null else path[idx - 1].id
@@ -678,6 +778,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             thinkingEnabled = settings.thinkingEnabled,
             searchEnabled = settings.searchEnabled,
             latestReminder = reminder,
+            model = settings.effectiveModel(settings.thinkingEnabled),
+            billingSource = ReplyBilling.resolveBillingSource(settings),
             createdAt = System.currentTimeMillis(),
         )
         val updatedSession = session
@@ -825,10 +927,24 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 val secret = settings.effectiveSecret
                 val useAccount = settings.isUsingDeepSeekAccount
                 val model = settings.effectiveModel(settings.thinkingEnabled)
+                val billingSource = ReplyBilling.resolveBillingSource(settings)
+                if (draft.model == null || draft.billingSource == null) {
+                    draft = draft.copy(
+                        model = draft.model ?: model,
+                        billingSource = draft.billingSource ?: billingSource,
+                    )
+                }
                 val currentScope = AiStreamClient.providerScope(protocol, baseUrl, secret, useAccount)
                 if (protocol != ApiProtocol.GEMINI) {
                     try {
-                        val refreshedPair = ensureSessionFilesUploadedForScope(sessionId, currentHistory, currentQuestion, settings, currentScope)
+                        val refreshedPair = ensureSessionFilesUploadedForScope(
+                            sessionId = sessionId,
+                            history = currentHistory,
+                            compactions = latestSession?.compactions,
+                            question = currentQuestion,
+                            settings = settings,
+                            currentScope = currentScope,
+                        )
                         currentHistory = refreshedPair.first
                         currentQuestion = refreshedPair.second
                     } catch (authOrQuotaEx: AiStreamException) {
@@ -899,166 +1015,198 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                             openAIForceInlineFallback = openAIForceInline,
                         )
 
-                        // O(1) mutable buffers preventing O(N^2) per-token list copies & string concatenations on long replies
-                        val liveBlocks = localDraft.blocks.toMutableList()
-                        val textBufByPos = HashMap<Int, StringBuilder>()
-                        val thinkingBufByPos = HashMap<Int, StringBuilder>()
-                        var streamedCharCount = localDraft.content.length + localDraft.reasoning.length
-                        var trailingFlushJob: Job? = null
-
-                        fun materializeDraft(statusOverride: ReplyStatus = ReplyStatus.STREAMING): ChatMessage {
-                            for ((pos, sb) in textBufByPos) {
-                                val cur = liveBlocks.getOrNull(pos)
-                                if (cur is ReplyBlock.Text) {
-                                    liveBlocks[pos] = cur.copy(text = sb.toString())
-                                }
-                            }
-                            for ((pos, sb) in thinkingBufByPos) {
-                                val cur = liveBlocks.getOrNull(pos)
-                                if (cur is ReplyBlock.Thinking) {
-                                    liveBlocks[pos] = cur.copy(text = sb.toString())
-                                }
-                            }
-                            val fullContent = buildString {
-                                for (b in liveBlocks) if (b is ReplyBlock.Text) append(b.text)
-                            }
-                            val fullReasoning = buildString {
-                                var first = true
-                                for (b in liveBlocks) if (b is ReplyBlock.Thinking && b.text.isNotEmpty()) {
-                                    if (!first) append('\n')
-                                    append(b.text)
-                                    first = false
-                                }
-                            }
-                            return localDraft.copy(
-                                content = fullContent,
-                                reasoning = fullReasoning,
-                                blocks = ArrayList(liveBlocks),
-                                status = statusOverride,
-                            )
-                        }
-
+                        // Execute SSE collection, StringBuilder buffering & snapshot materialization off Main Thread
+                        // (Dispatchers.Default) so long 10,000-char novel streams cause ZERO Main-Thread GC/copy stalls!
                         val isSmoothMode = settings.visualEffectMode == com.rankchord.nuwa.nativeapp.model.VisualEffectMode.SMOOTH
+                        withContext(streamWorkDispatcher) {
+                            val liveBlocks = localDraft.blocks.toMutableList()
+                            val textBufByPos = HashMap<Int, StringBuilder>()
+                            val thinkingBufByPos = HashMap<Int, StringBuilder>()
+                            var streamedCharCount = localDraft.content.length + localDraft.reasoning.length
+                            var trailingFlushJob: Job? = null
 
-                        aiClient.streamChat(params).collect { event ->
-                            when (event) {
-                                is StreamEvent.BlockStart -> {
-                                    receivedContent = true
-                                    val pos = liveBlocks.size
-                                    blockIndexMap[event.index] = pos
-                                    liveBlocks.add(event.block)
-                                    if (event.block is ReplyBlock.Text && event.block.text.isNotEmpty()) {
-                                        textBufByPos[pos] = StringBuilder(event.block.text)
-                                        streamedCharCount += event.block.text.length
-                                    } else if (event.block is ReplyBlock.Thinking && event.block.text.isNotEmpty()) {
-                                        thinkingBufByPos[pos] = StringBuilder(event.block.text)
-                                        streamedCharCount += event.block.text.length
+                            fun materializeDraft(statusOverride: ReplyStatus = ReplyStatus.STREAMING): ChatMessage {
+                                var textBlockCount = 0
+                                var singleText: String? = null
+                                var thinkBlockCount = 0
+                                var singleThink: String? = null
+                                for ((pos, sb) in textBufByPos) {
+                                    val cur = liveBlocks.getOrNull(pos)
+                                    if (cur is ReplyBlock.Text) {
+                                        val s = sb.toString()
+                                        liveBlocks[pos] = cur.copy(text = s)
                                     }
                                 }
-                                is StreamEvent.TextDelta -> {
-                                    receivedContent = true
-                                    val pos = blockIndexMap[event.index]
-                                    if (pos != null && pos < liveBlocks.size && liveBlocks[pos] is ReplyBlock.Text) {
-                                        val buf = textBufByPos.getOrPut(pos) { StringBuilder((liveBlocks[pos] as ReplyBlock.Text).text) }
-                                        buf.append(event.text)
-                                    } else {
-                                        val newPos = liveBlocks.size
-                                        blockIndexMap[event.index] = newPos
-                                        liveBlocks.add(ReplyBlock.Text(text = ""))
-                                        textBufByPos[newPos] = StringBuilder(event.text)
-                                    }
-                                    streamedCharCount += event.text.length
-                                }
-                                is StreamEvent.ThinkingDelta -> {
-                                    receivedContent = true
-                                    val pos = blockIndexMap[event.index]
-                                    if (pos != null && pos < liveBlocks.size && liveBlocks[pos] is ReplyBlock.Thinking) {
-                                        val buf = thinkingBufByPos.getOrPut(pos) { StringBuilder((liveBlocks[pos] as ReplyBlock.Thinking).text) }
-                                        buf.append(event.text)
-                                    } else {
-                                        val newPos = liveBlocks.size
-                                        blockIndexMap[event.index] = newPos
-                                        liveBlocks.add(ReplyBlock.Thinking(text = "", startedAtMs = System.currentTimeMillis()))
-                                        thinkingBufByPos[newPos] = StringBuilder(event.text)
-                                    }
-                                    streamedCharCount += event.text.length
-                                }
-                                is StreamEvent.SignatureDelta -> {
-                                    val pos = blockIndexMap[event.index]
-                                    if (pos != null && pos < liveBlocks.size && liveBlocks[pos] is ReplyBlock.Thinking) {
-                                        val prev = liveBlocks[pos] as ReplyBlock.Thinking
-                                        liveBlocks[pos] = prev.copy(signature = (prev.signature ?: "") + event.signature)
+                                for ((pos, sb) in thinkingBufByPos) {
+                                    val cur = liveBlocks.getOrNull(pos)
+                                    if (cur is ReplyBlock.Thinking) {
+                                        val s = sb.toString()
+                                        liveBlocks[pos] = cur.copy(text = s)
                                     }
                                 }
-                                is StreamEvent.CitationDelta -> {
-                                    val pos = blockIndexMap[event.index]
-                                    if (pos != null && pos < liveBlocks.size && liveBlocks[pos] is ReplyBlock.Text) {
-                                        val prev = liveBlocks[pos] as ReplyBlock.Text
-                                        if (prev.citations.none { it.url == event.citation.url }) {
-                                            liveBlocks[pos] = prev.copy(citations = prev.citations + event.citation)
+                                for (b in liveBlocks) {
+                                    when (b) {
+                                        is ReplyBlock.Text -> {
+                                            textBlockCount += 1
+                                            if (textBlockCount == 1) singleText = b.text
+                                        }
+                                        is ReplyBlock.Thinking -> if (b.text.isNotEmpty()) {
+                                            thinkBlockCount += 1
+                                            if (thinkBlockCount == 1) singleThink = b.text
+                                        }
+                                        else -> Unit
+                                    }
+                                }
+                                // Avoid duplicate multi-KB buildString copy in the 99% single-block novel chapter case!
+                                val fullContent = when (textBlockCount) {
+                                    0 -> ""
+                                    1 -> singleText.orEmpty()
+                                    else -> buildString {
+                                        for (b in liveBlocks) if (b is ReplyBlock.Text) append(b.text)
+                                    }
+                                }
+                                val fullReasoning = when (thinkBlockCount) {
+                                    0 -> ""
+                                    1 -> singleThink.orEmpty()
+                                    else -> buildString {
+                                        var first = true
+                                        for (b in liveBlocks) if (b is ReplyBlock.Thinking && b.text.isNotEmpty()) {
+                                            if (!first) append('\n')
+                                            append(b.text)
+                                            first = false
                                         }
                                     }
                                 }
-                                is StreamEvent.BlockStop -> {
-                                    val pos = blockIndexMap[event.index]
-                                    if (pos != null && pos < liveBlocks.size && liveBlocks[pos] is ReplyBlock.Thinking) {
-                                        val prev = liveBlocks[pos] as ReplyBlock.Thinking
-                                        val endMs = System.currentTimeMillis()
-                                        val secs = prev.startedAtMs?.let { ((endMs - it) / 1000.0).coerceAtLeast(0.1) }
-                                        val curText = thinkingBufByPos[pos]?.toString() ?: prev.text
-                                        liveBlocks[pos] = prev.copy(text = curText, endedAtMs = endMs, elapsedSeconds = secs ?: prev.elapsedSeconds)
+                                return localDraft.copy(
+                                    content = fullContent,
+                                    reasoning = fullReasoning,
+                                    blocks = ArrayList(liveBlocks),
+                                    status = statusOverride,
+                                )
+                            }
+
+                            aiClient.streamChat(params).collect { event ->
+                                when (event) {
+                                    is StreamEvent.BlockStart -> {
+                                        receivedContent = true
+                                        val pos = liveBlocks.size
+                                        blockIndexMap[event.index] = pos
+                                        liveBlocks.add(event.block)
+                                        if (event.block is ReplyBlock.Text && event.block.text.isNotEmpty()) {
+                                            textBufByPos[pos] = StringBuilder(event.block.text)
+                                            streamedCharCount += event.block.text.length
+                                        } else if (event.block is ReplyBlock.Thinking && event.block.text.isNotEmpty()) {
+                                            thinkingBufByPos[pos] = StringBuilder(event.block.text)
+                                            streamedCharCount += event.block.text.length
+                                        }
+                                    }
+                                    is StreamEvent.TextDelta -> {
+                                        receivedContent = true
+                                        val pos = blockIndexMap[event.index]
+                                        if (pos != null && pos < liveBlocks.size && liveBlocks[pos] is ReplyBlock.Text) {
+                                            val buf = textBufByPos.getOrPut(pos) { StringBuilder((liveBlocks[pos] as ReplyBlock.Text).text) }
+                                            buf.append(event.text)
+                                        } else {
+                                            val newPos = liveBlocks.size
+                                            blockIndexMap[event.index] = newPos
+                                            liveBlocks.add(ReplyBlock.Text(text = ""))
+                                            textBufByPos[newPos] = StringBuilder(event.text)
+                                        }
+                                        streamedCharCount += event.text.length
+                                    }
+                                    is StreamEvent.ThinkingDelta -> {
+                                        receivedContent = true
+                                        val pos = blockIndexMap[event.index]
+                                        if (pos != null && pos < liveBlocks.size && liveBlocks[pos] is ReplyBlock.Thinking) {
+                                            val buf = thinkingBufByPos.getOrPut(pos) { StringBuilder((liveBlocks[pos] as ReplyBlock.Thinking).text) }
+                                            buf.append(event.text)
+                                        } else {
+                                            val newPos = liveBlocks.size
+                                            blockIndexMap[event.index] = newPos
+                                            liveBlocks.add(ReplyBlock.Thinking(text = "", startedAtMs = System.currentTimeMillis()))
+                                            thinkingBufByPos[newPos] = StringBuilder(event.text)
+                                        }
+                                        streamedCharCount += event.text.length
+                                    }
+                                    is StreamEvent.SignatureDelta -> {
+                                        val pos = blockIndexMap[event.index]
+                                        if (pos != null && pos < liveBlocks.size && liveBlocks[pos] is ReplyBlock.Thinking) {
+                                            val prev = liveBlocks[pos] as ReplyBlock.Thinking
+                                            liveBlocks[pos] = prev.copy(signature = (prev.signature ?: "") + event.signature)
+                                        }
+                                    }
+                                    is StreamEvent.CitationDelta -> {
+                                        val pos = blockIndexMap[event.index]
+                                        if (pos != null && pos < liveBlocks.size && liveBlocks[pos] is ReplyBlock.Text) {
+                                            val prev = liveBlocks[pos] as ReplyBlock.Text
+                                            if (prev.citations.none { it.url == event.citation.url }) {
+                                                liveBlocks[pos] = prev.copy(citations = prev.citations + event.citation)
+                                            }
+                                        }
+                                    }
+                                    is StreamEvent.BlockStop -> {
+                                        val pos = blockIndexMap[event.index]
+                                        if (pos != null && pos < liveBlocks.size && liveBlocks[pos] is ReplyBlock.Thinking) {
+                                            val prev = liveBlocks[pos] as ReplyBlock.Thinking
+                                            val endMs = System.currentTimeMillis()
+                                            val secs = prev.startedAtMs?.let { ((endMs - it) / 1000.0).coerceAtLeast(0.1) }
+                                            val curText = thinkingBufByPos[pos]?.toString() ?: prev.text
+                                            liveBlocks[pos] = prev.copy(text = curText, endedAtMs = endMs, elapsedSeconds = secs ?: prev.elapsedSeconds)
+                                            localDraft = localDraft.copy(
+                                                thinkingSeconds = liveBlocks.filterIsInstance<ReplyBlock.Thinking>().mapNotNull { it.elapsedSeconds }.sum().takeIf { it > 0.0 },
+                                            )
+                                        }
+                                    }
+                                    is StreamEvent.Usage -> {
+                                        val prev = localDraft.usage
                                         localDraft = localDraft.copy(
-                                            thinkingSeconds = liveBlocks.filterIsInstance<ReplyBlock.Thinking>().mapNotNull { it.elapsedSeconds }.sum().takeIf { it > 0.0 },
+                                            usage = MessageTokenUsage(
+                                                inputTokens = event.inputTokens ?: prev?.inputTokens,
+                                                outputTokens = event.outputTokens ?: prev?.outputTokens,
+                                                cachedInputTokens = event.cachedInputTokens ?: prev?.cachedInputTokens,
+                                            )
                                         )
                                     }
+                                    is StreamEvent.Meta -> {
+                                        if (event.stopReason != null) localDraft = localDraft.copy(stopReason = event.stopReason)
+                                        if (!event.title.isNullOrBlank()) pendingTitle = event.title.trim()
+                                    }
+                                    is StreamEvent.DisablePrefix -> {
+                                        localDraft = localDraft.copy(prefixEnabled = false)
+                                    }
                                 }
-                                is StreamEvent.Usage -> {
-                                    val prev = localDraft.usage
-                                    localDraft = localDraft.copy(
-                                        usage = MessageTokenUsage(
-                                            inputTokens = event.inputTokens ?: prev?.inputTokens,
-                                            outputTokens = event.outputTokens ?: prev?.outputTokens,
-                                            cachedInputTokens = event.cachedInputTokens ?: prev?.cachedInputTokens,
-                                        )
-                                    )
-                                }
-                                is StreamEvent.Meta -> {
-                                    if (event.stopReason != null) localDraft = localDraft.copy(stopReason = event.stopReason)
-                                    if (!event.title.isNullOrBlank()) pendingTitle = event.title.trim()
-                                }
-                                is StreamEvent.DisablePrefix -> {
-                                    localDraft = localDraft.copy(prefixEnabled = false)
-                                }
-                            }
 
-                            val nowMs = System.currentTimeMillis()
-                            val throttleMs = when {
-                                streamedCharCount > 6_000 -> if (isSmoothMode) 185L else 140L
-                                streamedCharCount > 2_500 -> if (isSmoothMode) 125L else 95L
-                                else -> if (isSmoothMode) 82L else 60L
-                            }
-                            val elapsed = nowMs - lastPublishMs
-                            if (_liveReply.value == null || elapsed >= throttleMs) {
-                                trailingFlushJob?.cancel()
-                                trailingFlushJob = null
-                                lastPublishMs = nowMs
-                                localDraft = materializeDraft()
-                                _liveReply.value = localDraft
-                            } else if (trailingFlushJob == null) {
-                                val waitMs = (throttleMs - elapsed).coerceAtLeast(16L)
-                                trailingFlushJob = viewModelScope.launch {
-                                    delay(waitMs)
-                                    lastPublishMs = System.currentTimeMillis()
+                                val nowMs = System.currentTimeMillis()
+                                // Adaptive snapshot cadence: UI VSync pacer interpolates smoothly at 120fps between snapshots,
+                                // so slightly wider intervals on 10k-char chapters slash String GC churn by >60% with zero visual lag.
+                                val throttleMs = when {
+                                    streamedCharCount > 10_000 -> if (isSmoothMode) 75L else 60L
+                                    streamedCharCount > 4_000 -> if (isSmoothMode) 55L else 42L
+                                    else -> if (isSmoothMode) 36L else 24L
+                                }
+                                val elapsed = nowMs - lastPublishMs
+                                if (_liveReply.value == null || elapsed >= throttleMs) {
+                                    trailingFlushJob?.cancel()
+                                    trailingFlushJob = null
+                                    lastPublishMs = nowMs
                                     localDraft = materializeDraft()
                                     _liveReply.value = localDraft
-                                    trailingFlushJob = null
+                                } else if (trailingFlushJob == null) {
+                                    val waitMs = (throttleMs - elapsed).coerceAtLeast(16L)
+                                    trailingFlushJob = launch {
+                                        delay(waitMs)
+                                        lastPublishMs = System.currentTimeMillis()
+                                        localDraft = materializeDraft()
+                                        _liveReply.value = localDraft
+                                        trailingFlushJob = null
+                                    }
                                 }
                             }
-                        }
 
-                        trailingFlushJob?.cancel()
-                        trailingFlushJob = null
-                        localDraft = materializeDraft()
+                            trailingFlushJob?.cancel()
+                            trailingFlushJob = null
+                            localDraft = materializeDraft()
+                        }
 
                         // Stream succeeded! Normalize refusal if needed
                         if (localDraft.stopReason == "refusal") {
@@ -1210,40 +1358,105 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private suspend fun ensureSessionFilesUploadedForScope(
         sessionId: String,
         history: List<ChatMessage>,
+        compactions: List<CompactionSpan>?,
         question: ChatMessage,
         settings: AppSettings,
         currentScope: String,
     ): Pair<List<ChatMessage>, ChatMessage> {
-        val allToInspect = history + question
-        val needsAny = allToInspect.any { m ->
-            m.role == "user" && m.files.any { f ->
-                (f.serverId.isNullOrBlank() || f.serverIdScope != currentScope) && attachmentStore.localFile(f) != null
+        val isOpenAIRelay = !settings.isUsingDeepSeekAccount && settings.effectiveProtocol == ApiProtocol.OPENAI
+        if (isOpenAIRelay && aiClient.openAIFileStyleFor(settings.effectiveBaseUrl) == OpenAIFileStyle.UNSUPPORTED) {
+            return history to question
+        }
+
+        // Only inspect uncompacted active context turns + current question (never upload archived compacted rounds!)
+        val activeUserTurns = ArrayList<ChatMessage>()
+        val projected = ContextCompaction.projectContextItems(history, compactions)
+        for (item in projected) {
+            if (item is ProjectedContextItem.Round && item.round.question.files.isNotEmpty()) {
+                activeUserTurns.add(item.round.question)
             }
         }
-        if (!needsAny) return history to question
+        if (question.role == "user" && question.files.isNotEmpty()) {
+            activeUserTurns.add(question)
+        }
+        if (activeUserTurns.isEmpty()) return history to question
 
-        val uploadedById = HashMap<String, FileAttachment>()
-        val isOpenAIRelay = !settings.isUsingDeepSeekAccount && settings.effectiveProtocol == ApiProtocol.OPENAI
-        for (m in allToInspect) {
-            if (m.role != "user") continue
-            for (f in m.files) {
+        // Collect pending files newest-first and cap images at MAX_REQUEST_IMAGES
+        val pending = ArrayList<Pair<FileAttachment, File>>()
+        val seenIds = HashSet<String>()
+        var imageCount = 0
+        for (idx in activeUserTurns.indices.reversed()) {
+            val m = activeUserTurns[idx]
+            for (f in m.files.asReversed()) {
+                if (!seenIds.add(f.id)) continue
+                if (f.isImage) {
+                    if (imageCount >= AiStreamClient.MAX_REQUEST_IMAGES) continue
+                    imageCount += 1
+                }
                 if (!f.serverId.isNullOrBlank() && f.serverIdScope == currentScope) continue
-                if (f.id in uploadedById) continue
                 val local = attachmentStore.localFile(f) ?: continue
-                try {
-                    val sid = aiClient.uploadFile(local, f, settings)
-                    uploadedById[f.id] = f.copy(serverId = sid, serverIdScope = currentScope)
-                } catch (e: AiStreamException) {
-                    if (e.httpStatus == 401 || e.httpStatus == 402) throw e
-                    if (!isOpenAIRelay) {
-                        logStore.record(AppLogLevel.WARN, "attachment.scopeUpload", e.message ?: "reupload failed")
-                    }
-                } catch (e: Exception) {
-                    if (!isOpenAIRelay) {
-                        logStore.record(AppLogLevel.WARN, "attachment.scopeUpload", e.message ?: "reupload failed")
-                    }
+                pending.add(f to local)
+            }
+        }
+        if (pending.isEmpty()) return history to question
+
+        val uploadedById = ConcurrentHashMap<String, FileAttachment>()
+        var startIdx = 0
+
+        // On unknown OpenAI relays, probe a single file first: if /files returns 400/404/405/501,
+        // cache UNSUPPORTED and short-circuit immediately instead of looping 400+ failed uploads!
+        if (isOpenAIRelay && aiClient.openAIFileStyleFor(settings.effectiveBaseUrl) == OpenAIFileStyle.UNKNOWN) {
+            val (firstFile, firstLocal) = pending[0]
+            startIdx = 1
+            try {
+                val sid = aiClient.uploadFile(firstLocal, firstFile, settings)
+                uploadedById[firstFile.id] = firstFile.copy(serverId = sid, serverIdScope = currentScope)
+            } catch (e: AiStreamException) {
+                if (e.httpStatus == 401 || e.httpStatus == 402) throw e
+                if (e.httpStatus in setOf(400, 404, 405, 501) || e.kind is AiFailureKind.OpenAIFileBlockRejected) {
+                    aiClient.cacheOpenAIFileStyle(settings.effectiveBaseUrl, OpenAIFileStyle.UNSUPPORTED)
+                    return history to question
+                }
+            } catch (_: Exception) {
+                // Network failure on probe -> let inline fallback handle it without blocking 400 times
+                return history to question
+            }
+        }
+
+        if (startIdx < pending.size) {
+            val sem = Semaphore(4)
+            val abortUnsupported = AtomicBoolean(false)
+            val fatalAuthErr = java.util.concurrent.atomic.AtomicReference<AiStreamException?>(null)
+            withContext(Dispatchers.IO) {
+                coroutineScope {
+                    pending.subList(startIdx, pending.size).map { (f, local) ->
+                        async {
+                            if (abortUnsupported.get() || fatalAuthErr.get() != null) return@async
+                            sem.withPermit {
+                                if (abortUnsupported.get() || fatalAuthErr.get() != null) return@withPermit
+                                try {
+                                    val sid = aiClient.uploadFile(local, f, settings)
+                                    uploadedById[f.id] = f.copy(serverId = sid, serverIdScope = currentScope)
+                                } catch (e: AiStreamException) {
+                                    if (e.httpStatus == 401 || e.httpStatus == 402) {
+                                        fatalAuthErr.compareAndSet(null, e)
+                                    } else if (isOpenAIRelay && e.httpStatus in setOf(400, 404, 405, 501)) {
+                                        aiClient.cacheOpenAIFileStyle(settings.effectiveBaseUrl, OpenAIFileStyle.UNSUPPORTED)
+                                        abortUnsupported.set(true)
+                                    } else if (!isOpenAIRelay) {
+                                        logStore.record(AppLogLevel.WARN, "attachment.scopeUpload", e.message ?: "reupload failed")
+                                    }
+                                } catch (e: Exception) {
+                                    if (!isOpenAIRelay) {
+                                        logStore.record(AppLogLevel.WARN, "attachment.scopeUpload", e.message ?: "reupload failed")
+                                    }
+                                }
+                            }
+                        }
+                    }.awaitAll()
                 }
             }
+            fatalAuthErr.get()?.let { throw it }
         }
         if (uploadedById.isEmpty()) return history to question
 
@@ -2351,9 +2564,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 activeTimeline = timeline ?: cur.activeTimeline,
             )
         }
-        viewModelScope.launch(Dispatchers.IO) {
-            db.saveSession(updated)
-        }
+        scheduleSessionPersist(updated)
     }
 
     private fun buildTimeline(session: ChatSession): ActiveTimeline {

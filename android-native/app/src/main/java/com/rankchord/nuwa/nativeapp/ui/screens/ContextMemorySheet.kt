@@ -63,6 +63,7 @@ import com.rankchord.nuwa.nativeapp.ui.theme.NuwaProvideFontScale
 import com.rankchord.nuwa.nativeapp.ui.theme.contextPressureColor
 import com.rankchord.nuwa.nativeapp.ui.theme.nuwaGlassSurface
 import com.rankchord.nuwa.nativeapp.ui.theme.nuwaPillSurface
+import com.rankchord.nuwa.nativeapp.ui.theme.nuwaSheetTopDetent
 import com.rankchord.nuwa.nativeapp.viewmodel.ChatViewModel
 import kotlin.math.max
 
@@ -135,6 +136,7 @@ fun ContextMemorySheet(
             Column(
                 modifier = Modifier
                     .then(if (hasSessionContext) Modifier.weight(1f) else Modifier)
+                    .nuwaSheetTopDetent()
                     .verticalScroll(rememberScrollState())
                     .padding(horizontal = 16.dp, vertical = 8.dp)
                     .padding(bottom = if (hasSessionContext) 0.dp else 16.dp),

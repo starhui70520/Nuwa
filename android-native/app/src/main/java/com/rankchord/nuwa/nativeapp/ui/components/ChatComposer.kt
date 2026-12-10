@@ -14,6 +14,7 @@ import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
@@ -108,6 +109,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
 import com.rankchord.nuwa.nativeapp.i18n.L10n
 import com.rankchord.nuwa.nativeapp.model.AppLocale
 import com.rankchord.nuwa.nativeapp.model.DraftAttachment
@@ -146,12 +148,9 @@ fun ChatComposer(
     onToggleAttachmentPanel: (Boolean) -> Unit,
     onToggleInlineCamera: (Boolean) -> Unit = {},
     onPickInlineCameraBytes: (ByteArray, String) -> Unit = { _, _ -> },
-    onStartVoice: () -> Unit,
     onStartHoldVoice: () -> Boolean = { false },
     onHoldCancelChange: (Boolean) -> Unit = {},
     onReleaseHoldVoice: () -> Unit = {},
-    onFinishVoice: () -> Unit,
-    onCancelVoice: () -> Unit,
     onPickCamera: () -> Unit,
     onPickGallery: () -> Unit,
     onPickFiles: () -> Unit,
@@ -195,8 +194,6 @@ fun ChatComposer(
     val onStartHoldVoiceState = rememberUpdatedState(onStartHoldVoice)
     val onHoldCancelChangeState = rememberUpdatedState(onHoldCancelChange)
     val onReleaseHoldVoiceState = rememberUpdatedState(onReleaseHoldVoice)
-    val onStartVoiceState = rememberUpdatedState(onStartVoice)
-    val onFinishVoiceState = rememberUpdatedState(onFinishVoice)
     val speechStateUpdated = rememberUpdatedState(speechState)
 
     val effectiveCanSend = canSend || (
@@ -365,22 +362,31 @@ fun ChatComposer(
                                     }
 
                                     var lastCancel = false
-                                    while (true) {
-                                        val ev = awaitPointerEvent()
-                                        val ch = ev.changes.firstOrNull { it.id == down.id }
-                                        if (ch == null || !ch.pressed) {
-                                            holdBarPressing = false
+                                    var released = false
+                                    try {
+                                        while (true) {
+                                            val ev = awaitPointerEvent()
+                                            val ch = ev.changes.firstOrNull { it.id == down.id }
+                                            if (ch == null || !ch.pressed) {
+                                                released = true
+                                                holdBarPressing = false
+                                                onReleaseHoldVoiceState.value()
+                                                break
+                                            }
+                                            val dy = ch.position.y - downPos.y
+                                            val cancelNow = dy < -cancelThresholdPx
+                                            if (cancelNow != lastCancel) {
+                                                lastCancel = cancelNow
+                                                if (hapticEnabled) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                onHoldCancelChangeState.value(cancelNow)
+                                            }
+                                            ch.consume()
+                                        }
+                                    } finally {
+                                        holdBarPressing = false
+                                        if (!released) {
                                             onReleaseHoldVoiceState.value()
-                                            break
                                         }
-                                        val dy = ch.position.y - downPos.y
-                                        val cancelNow = dy < -cancelThresholdPx
-                                        if (cancelNow != lastCancel) {
-                                            lastCancel = cancelNow
-                                            if (hapticEnabled) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                            onHoldCancelChangeState.value(cancelNow)
-                                        }
-                                        ch.consume()
                                     }
                                 }
                             },
@@ -400,14 +406,6 @@ fun ChatComposer(
                             .height(0.6.dp)
                             .background(palette.controlBorder),
                     )
-                } else if (speechState.isRecording && !speechState.isHoldToTalk) {
-                    Box(modifier = Modifier.padding(start = 12.dp, end = 12.dp, top = 12.dp)) {
-                        VoiceSpectrumBar(
-                            audioLevel = speechState.audioLevel,
-                            seconds = speechState.recordingSeconds,
-                            onCancel = onCancelVoice,
-                        )
-                    }
                 } else {
                     val enableInputHoldToTalk = !isTextFieldFocused && text.isEmpty() && !isGenerating &&
                         !speechState.isRecording && !speechState.isTranscribing
@@ -512,21 +510,29 @@ fun ChatComposer(
                                             if (!started) return@awaitEachGesture
 
                                             var lastCancel = false
-                                            while (true) {
-                                                val ev = awaitPointerEvent()
-                                                val ch = ev.changes.firstOrNull { it.id == down.id }
-                                                if (ch == null || !ch.pressed) {
+                                            var released = false
+                                            try {
+                                                while (true) {
+                                                    val ev = awaitPointerEvent()
+                                                    val ch = ev.changes.firstOrNull { it.id == down.id }
+                                                    if (ch == null || !ch.pressed) {
+                                                        released = true
+                                                        onReleaseHoldVoiceState.value()
+                                                        break
+                                                    }
+                                                    val dy = ch.position.y - downPos.y
+                                                    val cancelNow = dy < -cancelThresholdPx
+                                                    if (cancelNow != lastCancel) {
+                                                        lastCancel = cancelNow
+                                                        if (hapticEnabled) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                        onHoldCancelChangeState.value(cancelNow)
+                                                    }
+                                                    ch.consume()
+                                                }
+                                            } finally {
+                                                if (!released) {
                                                     onReleaseHoldVoiceState.value()
-                                                    break
                                                 }
-                                                val dy = ch.position.y - downPos.y
-                                                val cancelNow = dy < -cancelThresholdPx
-                                                if (cancelNow != lastCancel) {
-                                                    lastCancel = cancelNow
-                                                    if (hapticEnabled) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                    onHoldCancelChangeState.value(cancelNow)
-                                                }
-                                                ch.consume()
                                             }
                                         }
                                     },
@@ -625,219 +631,273 @@ fun ChatComposer(
                             )
                         }
 
-                        // 2. Voice (·)) / Keyboard (⌨️) button — exact 30.dp visible diameter:
-                        // - Single-tap on (·)) dismisses keyboard & enters "按住说话" bar mode (shows ⌨️ icon)
-                        // - Single-tap on (⌨️) exits "按住说话" bar mode & pops up keyboard
-                        // - Long-press on (·)) immediately enters Hold-to-Talk blue aurora, release immediately sends!
-                        AnimatedVisibility(
-                            visible = showVoiceOrKeyboardBtn,
-                            enter = expandHorizontally(expandFrom = Alignment.CenterHorizontally, animationSpec = tween(140)) +
-                                scaleIn(initialScale = 0.75f, animationSpec = tween(140)) + fadeIn(tween(140)),
-                            exit = shrinkHorizontally(shrinkTowards = Alignment.CenterHorizontally, animationSpec = tween(140)) +
-                                scaleOut(targetScale = 0.75f, animationSpec = tween(120)) + fadeOut(tween(120)),
-                        ) {
-                            val inlineRecording = speechState.isRecording && !speechState.isHoldToTalk
-                            val inlineTranscribing = speechState.isTranscribing && !speechState.isHoldToTalk
-                            val voiceBg by animateColorAsState(
-                                targetValue = if (inlineRecording) palette.brand else Color.Transparent,
-                                animationSpec = tween(180),
-                                label = "voiceBtnBg",
-                            )
-                            if (isHoldBarMode) {
-                                Box(
-                                    modifier = Modifier
-                                        .requiredSize(30.dp)
-                                        .clip(CircleShape)
-                                        .nuwaTactileClickable(pressedScale = 0.88f) {
-                                            if (hapticEnabled) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                            isHoldBarMode = false
-                                            requestKeyboardAfterExitHoldBar = true
-                                        },
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    NuwaCircledKeyboardIcon(
-                                        tint = palette.labelPrimary,
-                                        modifier = Modifier.size(30.dp),
-                                    )
-                                }
+                        // 2 & 3. Unified Morphing Action Slot (30.dp when single, smoothly springs to 70.dp when both shown):
+                        // - Typing "" <-> "text": width stays locked at 30.dp (zero jump on [⊕]!), Voice & Send morph in-place via GPU scale+alpha spring.
+                        // - Generating / Attachment-without-text: smoothly widens 30.dp <-> 70.dp without clipping or duplicating icons.
+                        val clusterWidth by animateDpAsState(
+                            targetValue = if (showVoiceOrKeyboardBtn && showSendOrStopBtn) 70.dp else 30.dp,
+                            animationSpec = spring(
+                                dampingRatio = 0.84f,
+                                stiffness = 520f,
+                            ),
+                            label = "actionClusterWidth",
+                        )
+                        val voiceScale by animateFloatAsState(
+                            targetValue = if (showVoiceOrKeyboardBtn) 1f else 0.56f,
+                            animationSpec = if (showVoiceOrKeyboardBtn) {
+                                spring(dampingRatio = 0.72f, stiffness = 620f)
                             } else {
+                                tween(durationMillis = 120)
+                            },
+                            label = "voiceBtnScale",
+                        )
+                        val voiceAlpha by animateFloatAsState(
+                            targetValue = if (showVoiceOrKeyboardBtn) 1f else 0f,
+                            animationSpec = tween(durationMillis = if (showVoiceOrKeyboardBtn) 150 else 100),
+                            label = "voiceBtnAlpha",
+                        )
+                        val sendScale by animateFloatAsState(
+                            targetValue = if (showSendOrStopBtn) 1f else 0.56f,
+                            animationSpec = if (showSendOrStopBtn) {
+                                spring(dampingRatio = 0.72f, stiffness = 620f)
+                            } else {
+                                tween(durationMillis = 120)
+                            },
+                            label = "sendBtnScale",
+                        )
+                        val sendAlpha by animateFloatAsState(
+                            targetValue = if (showSendOrStopBtn) 1f else 0f,
+                            animationSpec = tween(durationMillis = if (showSendOrStopBtn) 150 else 100),
+                            label = "sendBtnAlpha",
+                        )
+
+                        Box(
+                            modifier = Modifier
+                                .width(clusterWidth)
+                                .height(30.dp),
+                        ) {
+                            // Voice (·)) / Keyboard (⌨️) button — anchored CenterStart
+                            if (showVoiceOrKeyboardBtn || voiceAlpha > 0.02f) {
                                 Box(
                                     modifier = Modifier
+                                        .align(Alignment.CenterStart)
+                                        .zIndex(if (showVoiceOrKeyboardBtn) 1f else 0f)
                                         .requiredSize(30.dp)
-                                        .nuwaTactilePress(enabled = !inlineTranscribing, pressedScale = 0.88f)
-                                        .clip(CircleShape)
-                                        .background(voiceBg)
-                                        .pointerInput(isGenerating, cancelThresholdPx, hapticEnabled) {
-                                            val touchSlop = viewConfiguration.touchSlop
-                                            awaitEachGesture {
-                                                val down = awaitFirstDown(requireUnconsumed = false)
-                                                val curSpeech = speechStateUpdated.value
-                                                if (curSpeech.isTranscribing) return@awaitEachGesture
-                                                if (curSpeech.isRecording && !curSpeech.isHoldToTalk) {
-                                                    while (true) {
-                                                        val ev = awaitPointerEvent()
-                                                        val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
-                                                        if (!ch.pressed) {
-                                                            onFinishVoiceState.value()
-                                                            break
-                                                        }
-                                                    }
-                                                    return@awaitEachGesture
-                                                }
-
-                                                val downPos = down.position
-                                                var canceledByMove = false
-                                                val releasedEarly = withTimeoutOrNull(185L) {
-                                                    while (true) {
-                                                        val ev = awaitPointerEvent()
-                                                        val ch = ev.changes.firstOrNull { it.id == down.id } ?: return@withTimeoutOrNull true
-                                                        if (!ch.pressed) return@withTimeoutOrNull true
-                                                        val dx = ch.position.x - downPos.x
-                                                        val dy = ch.position.y - downPos.y
-                                                        if (dx * dx + dy * dy > touchSlop * touchSlop * 4f) {
-                                                            canceledByMove = true
-                                                            return@withTimeoutOrNull true
-                                                        }
-                                                    }
-                                                    @Suppress("UNREACHABLE_CODE")
-                                                    false
-                                                }
-
-                                                if (releasedEarly == true) {
-                                                    // Single-tap (< 185ms): collapse keyboard and switch to "按住说话" bar mode!
-                                                    if (!canceledByMove) {
-                                                        if (hapticEnabled) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                        focusManager.clearFocus(force = true)
-                                                        keyboard?.hide()
-                                                        if (isAttachmentPanelOpen) onToggleAttachmentPanel(false)
-                                                        if (isInlineCameraOpen) {
-                                                            val captured = pendingCapturedPhoto
-                                                            if (captured != null) {
-                                                                commitCapturedPhoto(captured, autoSend = false)
-                                                            } else {
-                                                                onToggleInlineCamera(false)
-                                                            }
-                                                        }
-                                                        isHoldBarMode = true
-                                                    }
-                                                    return@awaitEachGesture
-                                                }
-
-                                                if (isGenerating) return@awaitEachGesture
-
-                                                // Long-press (>= 185ms): enter Hold-to-Talk blue aurora, release immediately sends!
-                                                focusManager.clearFocus(force = true)
-                                                keyboard?.hide()
-                                                if (isAttachmentPanelOpen) onToggleAttachmentPanel(false)
-                                                if (isInlineCameraOpen) {
-                                                    val captured = pendingCapturedPhoto
-                                                    if (captured != null) {
-                                                        commitCapturedPhoto(captured, autoSend = false)
-                                                    } else {
-                                                        onToggleInlineCamera(false)
-                                                    }
-                                                }
-                                                if (hapticEnabled) haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                val started = onStartHoldVoiceState.value()
-                                                if (!started) return@awaitEachGesture
-
-                                                var lastCancel = false
-                                                while (true) {
-                                                    val ev = awaitPointerEvent()
-                                                    val ch = ev.changes.firstOrNull { it.id == down.id }
-                                                    if (ch == null || !ch.pressed) {
-                                                        onReleaseHoldVoiceState.value()
-                                                        break
-                                                    }
-                                                    val dy = ch.position.y - downPos.y
-                                                    val cancelNow = dy < -cancelThresholdPx
-                                                    if (cancelNow != lastCancel) {
-                                                        lastCancel = cancelNow
-                                                        if (hapticEnabled) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                        onHoldCancelChangeState.value(cancelNow)
-                                                    }
-                                                    ch.consume()
-                                                }
-                                            }
+                                        .graphicsLayer {
+                                            scaleX = voiceScale
+                                            scaleY = voiceScale
+                                            alpha = voiceAlpha
                                         },
                                     contentAlignment = Alignment.Center,
                                 ) {
-                                    when {
-                                        inlineTranscribing -> {
-                                            CircularProgressIndicator(
-                                                modifier = Modifier.size(18.dp),
-                                                strokeWidth = 2.dp,
-                                                color = palette.brand,
-                                            )
-                                        }
-                                        inlineRecording -> {
-                                            Icon(
-                                                imageVector = Icons.Rounded.Check,
-                                                contentDescription = "完成语音",
-                                                tint = Color.White,
-                                                modifier = Modifier.size(17.dp),
-                                            )
-                                        }
-                                        else -> {
-                                            NuwaCircledVoiceWaveIcon(
-                                                tint = if (isGenerating) palette.labelSecondary else palette.labelPrimary,
-                                                modifier = Modifier.size(30.dp),
-                                            )
+                                    AnimatedContent(
+                                        targetState = isHoldBarMode,
+                                        transitionSpec = {
+                                            (scaleIn(initialScale = 0.72f, animationSpec = spring(dampingRatio = 0.76f, stiffness = 620f)) +
+                                                fadeIn(tween(140))) togetherWith
+                                                (scaleOut(targetScale = 0.72f, animationSpec = tween(100)) + fadeOut(tween(100)))
+                                        },
+                                        label = "voiceKeyboardMorph",
+                                    ) { holdBar ->
+                                        if (holdBar) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .requiredSize(30.dp)
+                                                    .clip(CircleShape)
+                                                    .nuwaTactileClickable(enabled = showVoiceOrKeyboardBtn, pressedScale = 0.88f) {
+                                                        if (hapticEnabled) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                        isHoldBarMode = false
+                                                        requestKeyboardAfterExitHoldBar = true
+                                                    },
+                                                contentAlignment = Alignment.Center,
+                                            ) {
+                                                NuwaCircledKeyboardIcon(
+                                                    tint = palette.labelPrimary,
+                                                    modifier = Modifier.size(30.dp),
+                                                )
+                                            }
+                                        } else {
+                                            Box(
+                                                modifier = Modifier
+                                                    .requiredSize(30.dp)
+                                                    .nuwaTactilePress(enabled = showVoiceOrKeyboardBtn && !isBusySpeech, pressedScale = 0.88f)
+                                                    .clip(CircleShape)
+                                                    .then(
+                                                        if (showVoiceOrKeyboardBtn) {
+                                                            Modifier.pointerInput(isGenerating, cancelThresholdPx, hapticEnabled) {
+                                                                val touchSlop = viewConfiguration.touchSlop
+                                                                awaitEachGesture {
+                                                                    val down = awaitFirstDown(requireUnconsumed = false)
+                                                                    val curSpeech = speechStateUpdated.value
+                                                                    if (curSpeech.isRecording || curSpeech.isTranscribing) return@awaitEachGesture
+
+                                                                    val downPos = down.position
+                                                                    var canceledByMove = false
+                                                                    val releasedEarly = withTimeoutOrNull(185L) {
+                                                                        while (true) {
+                                                                            val ev = awaitPointerEvent()
+                                                                            val ch = ev.changes.firstOrNull { it.id == down.id } ?: return@withTimeoutOrNull true
+                                                                            if (!ch.pressed) return@withTimeoutOrNull true
+                                                                            val dx = ch.position.x - downPos.x
+                                                                            val dy = ch.position.y - downPos.y
+                                                                            if (dx * dx + dy * dy > touchSlop * touchSlop * 4f) {
+                                                                                canceledByMove = true
+                                                                                return@withTimeoutOrNull true
+                                                                            }
+                                                                        }
+                                                                        @Suppress("UNREACHABLE_CODE")
+                                                                        false
+                                                                    }
+
+                                                                    if (releasedEarly == true) {
+                                                                        // Single-tap (< 185ms): collapse keyboard and switch to "按住说话" bar mode!
+                                                                        if (!canceledByMove) {
+                                                                            if (hapticEnabled) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                                            focusManager.clearFocus(force = true)
+                                                                            keyboard?.hide()
+                                                                            if (isAttachmentPanelOpen) onToggleAttachmentPanel(false)
+                                                                            if (isInlineCameraOpen) {
+                                                                                val captured = pendingCapturedPhoto
+                                                                                if (captured != null) {
+                                                                                    commitCapturedPhoto(captured, autoSend = false)
+                                                                                } else {
+                                                                                    onToggleInlineCamera(false)
+                                                                                }
+                                                                            }
+                                                                            isHoldBarMode = true
+                                                                        }
+                                                                        return@awaitEachGesture
+                                                                    }
+
+                                                                    if (isGenerating) return@awaitEachGesture
+
+                                                                    // Long-press (>= 185ms): enter Hold-to-Talk blue aurora, release immediately sends!
+                                                                    focusManager.clearFocus(force = true)
+                                                                    keyboard?.hide()
+                                                                    if (isAttachmentPanelOpen) onToggleAttachmentPanel(false)
+                                                                    if (isInlineCameraOpen) {
+                                                                        val captured = pendingCapturedPhoto
+                                                                        if (captured != null) {
+                                                                            commitCapturedPhoto(captured, autoSend = false)
+                                                                        } else {
+                                                                            onToggleInlineCamera(false)
+                                                                        }
+                                                                    }
+                                                                    if (hapticEnabled) haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                                    val started = onStartHoldVoiceState.value()
+                                                                    if (!started) return@awaitEachGesture
+
+                                                                    var lastCancel = false
+                                                                    var released = false
+                                                                    try {
+                                                                        while (true) {
+                                                                            val ev = awaitPointerEvent()
+                                                                            val ch = ev.changes.firstOrNull { it.id == down.id }
+                                                                            if (ch == null || !ch.pressed) {
+                                                                                released = true
+                                                                                onReleaseHoldVoiceState.value()
+                                                                                break
+                                                                            }
+                                                                            val dy = ch.position.y - downPos.y
+                                                                            val cancelNow = dy < -cancelThresholdPx
+                                                                            if (cancelNow != lastCancel) {
+                                                                                lastCancel = cancelNow
+                                                                                if (hapticEnabled) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                                                onHoldCancelChangeState.value(cancelNow)
+                                                                            }
+                                                                            ch.consume()
+                                                                        }
+                                                                    } finally {
+                                                                        if (!released) {
+                                                                            onReleaseHoldVoiceState.value()
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                        } else {
+                                                            Modifier
+                                                        }
+                                                    ),
+                                                contentAlignment = Alignment.Center,
+                                            ) {
+                                                NuwaCircledVoiceWaveIcon(
+                                                    tint = if (isGenerating) palette.labelSecondary else palette.labelPrimary,
+                                                    modifier = Modifier.size(30.dp),
+                                                )
+                                            }
                                         }
                                     }
                                 }
                             }
-                        }
 
-                        // 3. Send / Stop button — exact 30.dp diameter matching [⊕], [(·))/⌨️], and 30.dp toggle pills!
-                        AnimatedVisibility(
-                            visible = showSendOrStopBtn,
-                            enter = expandHorizontally(expandFrom = Alignment.CenterHorizontally, animationSpec = tween(140)) +
-                                scaleIn(initialScale = 0.75f, animationSpec = tween(140)) + fadeIn(tween(140)),
-                            exit = shrinkHorizontally(shrinkTowards = Alignment.CenterHorizontally, animationSpec = tween(140)) +
-                                scaleOut(targetScale = 0.75f, animationSpec = tween(120)) + fadeOut(tween(120)),
-                        ) {
-                            val sendEnabled = isGenerating || (effectiveCanSend && !isBusySpeech)
-                            val sendBg by animateColorAsState(
-                                targetValue = if (sendEnabled) palette.brand else palette.brand.copy(alpha = 0.35f),
-                                animationSpec = tween(180),
-                                label = "sendBtnBg",
-                            )
-                            Box(
-                                modifier = Modifier
-                                    .requiredSize(30.dp)
-                                    .nuwaTactilePress(enabled = sendEnabled, pressedScale = 0.88f)
-                                    .clip(CircleShape)
-                                    .background(sendBg)
-                                    .clickable(enabled = sendEnabled) {
-                                        if (isGenerating) {
-                                            onStop()
-                                        } else {
-                                            val captured = pendingCapturedPhoto
-                                            if (captured != null) {
-                                                commitCapturedPhoto(captured, autoSend = true)
-                                            } else {
-                                                onToggleInlineCamera(false)
-                                                onSend()
-                                            }
+                            // Send (↑) / Stop (■) button — anchored CenterEnd (overlaps Voice in-place when width == 30.dp!)
+                            if (showSendOrStopBtn || sendAlpha > 0.02f) {
+                                val sendEnabled = showSendOrStopBtn && (isGenerating || (effectiveCanSend && !isBusySpeech))
+                                val sendBg by animateColorAsState(
+                                    targetValue = if (isGenerating || (effectiveCanSend && !isBusySpeech)) palette.brand else palette.brand.copy(alpha = 0.35f),
+                                    animationSpec = tween(180),
+                                    label = "sendBtnBg",
+                                )
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.CenterEnd)
+                                        .zIndex(if (showSendOrStopBtn) 1f else 0f)
+                                        .requiredSize(30.dp)
+                                        .graphicsLayer {
+                                            scaleX = sendScale
+                                            scaleY = sendScale
+                                            alpha = sendAlpha
+                                            translationY = (1f - sendScale).coerceAtLeast(0f) * 3.dp.toPx()
                                         }
-                                    },
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                if (isGenerating) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(10.5.dp)
-                                            .clip(RoundedCornerShape(2.5.dp))
-                                            .background(Color.White),
-                                    )
-                                } else {
-                                    Icon(
-                                        imageVector = Icons.Rounded.ArrowUpward,
-                                        contentDescription = "发送",
-                                        tint = Color.White,
-                                        modifier = Modifier.size(16.5.dp),
-                                    )
+                                        .nuwaTactilePress(enabled = sendEnabled, pressedScale = 0.88f)
+                                        .clip(CircleShape)
+                                        .background(sendBg)
+                                        .then(
+                                            if (showSendOrStopBtn) {
+                                                Modifier.clickable(enabled = sendEnabled) {
+                                                    if (isGenerating) {
+                                                        onStop()
+                                                    } else {
+                                                        val captured = pendingCapturedPhoto
+                                                        if (captured != null) {
+                                                            commitCapturedPhoto(captured, autoSend = true)
+                                                        } else {
+                                                            onToggleInlineCamera(false)
+                                                            onSend()
+                                                        }
+                                                    }
+                                                }
+                                            } else {
+                                                Modifier
+                                            }
+                                        ),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    AnimatedContent(
+                                        targetState = isGenerating,
+                                        transitionSpec = {
+                                            (scaleIn(initialScale = 0.65f, animationSpec = spring(dampingRatio = 0.76f, stiffness = 620f)) +
+                                                fadeIn(tween(130))) togetherWith
+                                                (scaleOut(targetScale = 0.65f, animationSpec = tween(90)) + fadeOut(tween(90)))
+                                        },
+                                        label = "sendStopIconMorph",
+                                    ) { generating ->
+                                        if (generating) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(10.5.dp)
+                                                    .clip(RoundedCornerShape(2.5.dp))
+                                                    .background(Color.White),
+                                            )
+                                        } else {
+                                            Icon(
+                                                imageVector = Icons.Rounded.ArrowUpward,
+                                                contentDescription = "发送",
+                                                tint = Color.White,
+                                                modifier = Modifier.size(16.5.dp),
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1129,59 +1189,6 @@ private fun hasGalleryReadPermission(context: Context): Boolean = when {
     }
     else -> {
         ContextCompat.checkSelfPermission(context, Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
-    }
-}
-
-@Composable
-private fun VoiceSpectrumBar(
-    audioLevel: Float,
-    seconds: Int,
-    onCancel: () -> Unit,
-) {
-    val palette = LocalNuwaPalette.current
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .heightIn(min = 40.dp)
-            .padding(horizontal = 4.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        Box(
-            modifier = Modifier
-                .size(28.dp)
-                .clip(CircleShape)
-                .background(palette.controlFill)
-                .clickable(onClick = onCancel),
-            contentAlignment = Alignment.Center,
-        ) {
-            Icon(Icons.Rounded.Close, contentDescription = "取消录音", tint = palette.labelSecondary, modifier = Modifier.size(14.dp))
-        }
-
-        Row(
-            modifier = Modifier.weight(1f),
-            horizontalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterHorizontally),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            for (i in 0 until 18) {
-                val factor = (0.55f + 0.45f * abs(sin(i * 0.65 + seconds * 1.4)).toFloat())
-                val h = (6f + 22f * audioLevel.coerceIn(0.1f, 1f) * factor).dp
-                Box(
-                    modifier = Modifier
-                        .width(3.dp)
-                        .height(h)
-                        .clip(CircleShape)
-                        .background(palette.brand)
-                )
-            }
-        }
-
-        Text(
-            text = "录音中 ${seconds}s",
-            fontSize = 12.sp,
-            color = palette.labelSecondary,
-            style = TextStyle(fontFeatureSettings = "tnum"),
-        )
     }
 }
 
