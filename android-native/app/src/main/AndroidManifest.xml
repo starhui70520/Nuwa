@@ -74,15 +74,17 @@
 
         <activity
             android:name=".platform.PlatformAuthActivity"
-            android:configChanges="orientation|keyboardHidden|keyboard|screenSize"
+            android:configChanges="orientation|keyboardHidden|keyboard|screenSize|uiMode"
             android:exported="false"
-            android:theme="@style/Theme.NuwaNative" />
+            android:theme="@style/Theme.NuwaNative"
+            android:windowSoftInputMode="adjustResize" />
 
         <activity
             android:name=".platform.MigrationWebViewActivity"
-            android:configChanges="orientation|keyboardHidden|keyboard|screenSize"
+            android:configChanges="orientation|keyboardHidden|keyboard|screenSize|uiMode"
             android:exported="false"
-            android:theme="@style/Theme.NuwaNative" />
+            android:theme="@style/Theme.NuwaNative"
+            android:windowSoftInputMode="adjustResize" />
 
         <service
             android:name=".platform.StreamKeepAliveService"

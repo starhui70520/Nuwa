@@ -4,13 +4,21 @@ import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.res.ColorStateList;
+import android.content.res.Configuration;
 import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.RippleDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.text.TextUtils;
 import android.util.Base64;
 import android.util.Log;
+import android.util.TypedValue;
 import android.view.Gravity;
+import android.view.View;
 import android.view.ViewGroup;
 import android.webkit.CookieManager;
 import android.webkit.WebChromeClient;
@@ -18,10 +26,15 @@ import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
-import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
+
+import androidx.core.graphics.Insets;
+import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowCompat;
+import androidx.core.view.WindowInsetsCompat;
+import androidx.core.view.WindowInsetsControllerCompat;
 
 import org.json.JSONObject;
 
@@ -59,57 +72,147 @@ public class PlatformAuthActivity extends Activity {
     private String redirectUri;
     private String authorizeId;
 
+    private boolean resolveDarkTheme() {
+        SharedPreferences sp = getSharedPreferences("nuwa_native_settings_v2", MODE_PRIVATE);
+        String mode = sp.getString("nuwa.themeMode", "system");
+        if ("dark".equals(mode)) return true;
+        if ("light".equals(mode)) return false;
+        int night = getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK;
+        return night == Configuration.UI_MODE_NIGHT_YES;
+    }
+
+    private RippleDrawable createPillDrawable(int fillColor, int borderColor, float radiusDp, int rippleColor) {
+        GradientDrawable bg = new GradientDrawable();
+        bg.setShape(GradientDrawable.RECTANGLE);
+        bg.setCornerRadius(radiusDp * getResources().getDisplayMetrics().density);
+        bg.setColor(fillColor);
+        if (borderColor != Color.TRANSPARENT) {
+            bg.setStroke(Math.max(1, Math.round(0.8f * getResources().getDisplayMetrics().density)), borderColor);
+        }
+        GradientDrawable mask = new GradientDrawable();
+        mask.setShape(GradientDrawable.RECTANGLE);
+        mask.setCornerRadius(radiusDp * getResources().getDisplayMetrics().density);
+        mask.setColor(Color.WHITE);
+        return new RippleDrawable(ColorStateList.valueOf(rippleColor), bg, mask);
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
 
+        final boolean isDark = resolveDarkTheme();
+        final int bgSurface = isDark ? Color.parseColor("#17171A") : Color.parseColor("#FFFFFF");
+        final int headerBg = isDark ? Color.parseColor("#1D1E22") : Color.parseColor("#FFFFFF");
+        final int guideStripBg = isDark ? Color.parseColor("#232A38") : Color.parseColor("#F3F6FF");
+        final int labelPrimary = isDark ? Color.parseColor("#F9FAFB") : Color.parseColor("#0F1115");
+        final int labelSecondary = isDark ? Color.parseColor("#CFD3D6") : Color.parseColor("#525866");
+        final int brandColor = isDark ? Color.parseColor("#5686FE") : Color.parseColor("#3964FE");
+        final int controlFill = isDark ? Color.parseColor("#14FFFFFF") : Color.parseColor("#0D0F172A");
+        final int controlBorder = isDark ? Color.parseColor("#1FFFFFFF") : Color.parseColor("#170F172A");
+        final int rippleColor = isDark ? Color.parseColor("#28FFFFFF") : Color.parseColor("#180F172A");
+
+        WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
+        getWindow().setStatusBarColor(Color.TRANSPARENT);
+        getWindow().setNavigationBarColor(Color.TRANSPARENT);
+        WindowInsetsControllerCompat insetsCtrl = WindowCompat.getInsetsController(getWindow(), getWindow().getDecorView());
+        if (insetsCtrl != null) {
+            insetsCtrl.setAppearanceLightStatusBars(!isDark);
+            insetsCtrl.setAppearanceLightNavigationBars(!isDark);
+        }
+
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(bgSurface);
         root.setLayoutParams(new ViewGroup.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.MATCH_PARENT
         ));
 
-        LinearLayout banner = new LinearLayout(this);
-        banner.setOrientation(LinearLayout.HORIZONTAL);
-        banner.setGravity(Gravity.CENTER_VERTICAL);
-        banner.setBackgroundColor(Color.parseColor("#18181B"));
-        int padH = dp(14);
-        int padV = dp(10);
-        int statusTop = 0;
-        int resId = getResources().getIdentifier("status_bar_height", "dimen", "android");
-        if (resId > 0) statusTop = getResources().getDimensionPixelSize(resId);
-        banner.setPadding(padH, padV + statusTop, padH, padV);
+        LinearLayout headerWrap = new LinearLayout(this);
+        headerWrap.setOrientation(LinearLayout.VERTICAL);
+        headerWrap.setBackgroundColor(headerBg);
 
-        statusView = new TextView(this);
-        statusView.setText("正在连接 DeepSeek 开放平台...");
-        statusView.setTextColor(Color.WHITE);
-        statusView.setTextSize(13f);
-        banner.addView(statusView, new LinearLayout.LayoutParams(
-            0,
-            ViewGroup.LayoutParams.WRAP_CONTENT,
-            1f
-        ));
+        LinearLayout navRow = new LinearLayout(this);
+        navRow.setOrientation(LinearLayout.HORIZONTAL);
+        navRow.setGravity(Gravity.CENTER_VERTICAL);
+        navRow.setPadding(dp(14), dp(8), dp(14), dp(8));
 
-        Button closeBtn = new Button(this);
-        closeBtn.setText("关闭");
-        closeBtn.setTextColor(Color.WHITE);
-        closeBtn.setTextSize(13f);
-        closeBtn.setBackgroundColor(Color.TRANSPARENT);
+        TextView closeBtn = new TextView(this);
+        closeBtn.setText("✕");
+        closeBtn.setTextColor(labelPrimary);
+        closeBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+        closeBtn.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        closeBtn.setGravity(Gravity.CENTER);
+        closeBtn.setContentDescription("关闭");
+        closeBtn.setBackground(createPillDrawable(controlFill, controlBorder, 17f, rippleColor));
+        closeBtn.setClickable(true);
+        closeBtn.setFocusable(true);
         closeBtn.setOnClickListener(v -> {
             setResult(RESULT_CANCELED);
             finish();
         });
-        banner.addView(closeBtn);
+        navRow.addView(closeBtn, new LinearLayout.LayoutParams(dp(34), dp(34)));
 
-        root.addView(banner, new LinearLayout.LayoutParams(
+        TextView titleView = new TextView(this);
+        titleView.setText("DeepSeek 账号登录");
+        titleView.setTextColor(labelPrimary);
+        titleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16.5f);
+        titleView.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        titleView.setSingleLine(true);
+        titleView.setEllipsize(TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        titleLp.setMarginStart(dp(10));
+        navRow.addView(titleView, titleLp);
+
+        headerWrap.addView(navRow, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        ));
+
+        LinearLayout statusRow = new LinearLayout(this);
+        statusRow.setOrientation(LinearLayout.HORIZONTAL);
+        statusRow.setGravity(Gravity.CENTER_VERTICAL);
+        statusRow.setBackgroundColor(guideStripBg);
+        statusRow.setPadding(dp(16), dp(7), dp(16), dp(7));
+
+        View dot = new View(this);
+        GradientDrawable dotBg = new GradientDrawable();
+        dotBg.setShape(GradientDrawable.OVAL);
+        dotBg.setColor(brandColor);
+        dot.setBackground(dotBg);
+        LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams(dp(6), dp(6));
+        dotLp.setMarginEnd(dp(8));
+        statusRow.addView(dot, dotLp);
+
+        statusView = new TextView(this);
+        statusView.setText("正在连接 DeepSeek 开放平台...");
+        statusView.setTextColor(labelSecondary);
+        statusView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        statusView.setSingleLine(true);
+        statusView.setEllipsize(TextUtils.TruncateAt.END);
+        statusRow.addView(statusView, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        headerWrap.addView(statusRow, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        ));
+
+        View divider = new View(this);
+        divider.setBackgroundColor(controlBorder);
+        headerWrap.addView(divider, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            Math.max(1, Math.round(0.75f * getResources().getDisplayMetrics().density))
+        ));
+
+        root.addView(headerWrap, new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT
         ));
 
         webView = new WebView(this);
-        WebView.setWebContentsDebuggingEnabled(true);
+        webView.setBackgroundColor(bgSurface);
+        WebView.setWebContentsDebuggingEnabled(com.rankchord.nuwa.nativeapp.BuildConfig.DEBUG);
         WebSettings settings = webView.getSettings();
         settings.setJavaScriptEnabled(true);
         settings.setDomStorageEnabled(true);
@@ -151,7 +254,16 @@ public class PlatformAuthActivity extends Activity {
             1f
         ));
 
+        ViewCompat.setOnApplyWindowInsetsListener(root, (v, insets) -> {
+            Insets sys = insets.getInsets(WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout());
+            Insets ime = insets.getInsets(WindowInsetsCompat.Type.ime());
+            headerWrap.setPadding(sys.left, sys.top, sys.right, 0);
+            root.setPadding(0, 0, 0, Math.max(sys.bottom, ime.bottom));
+            return insets;
+        });
+
         setContentView(root);
+        ViewCompat.requestApplyInsets(root);
         startPkceInit();
     }
 

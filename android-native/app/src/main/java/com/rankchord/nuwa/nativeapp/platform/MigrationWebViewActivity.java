@@ -4,14 +4,22 @@ import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.res.ColorStateList;
+import android.content.res.Configuration;
 import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.RippleDrawable;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.text.TextUtils;
 import android.util.Base64;
 import android.util.Log;
+import android.util.TypedValue;
 import android.view.Gravity;
+import android.view.View;
 import android.view.ViewGroup;
 import android.webkit.CookieManager;
 import android.webkit.DownloadListener;
@@ -22,10 +30,15 @@ import android.webkit.WebSettings;
 import android.webkit.WebStorage;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
-import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
+
+import androidx.core.graphics.Insets;
+import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowCompat;
+import androidx.core.view.WindowInsetsCompat;
+import androidx.core.view.WindowInsetsControllerCompat;
 
 import java.io.File;
 import java.io.FileOutputStream;
@@ -68,73 +81,226 @@ public class MigrationWebViewActivity extends Activity {
         }
     };
 
+    private boolean resolveDarkTheme() {
+        SharedPreferences sp = getSharedPreferences("nuwa_native_settings_v2", MODE_PRIVATE);
+        String mode = sp.getString("nuwa.themeMode", "system");
+        if ("dark".equals(mode)) return true;
+        if ("light".equals(mode)) return false;
+        int night = getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK;
+        return night == Configuration.UI_MODE_NIGHT_YES;
+    }
+
+    private boolean isEnglishLocale() {
+        SharedPreferences sp = getSharedPreferences("nuwa_native_settings_v2", MODE_PRIVATE);
+        return "en-US".equals(sp.getString("nuwa.locale", "zh-CN"));
+    }
+
+    private RippleDrawable createPillDrawable(int fillColor, int borderColor, float radiusDp, int rippleColor) {
+        GradientDrawable bg = new GradientDrawable();
+        bg.setShape(GradientDrawable.RECTANGLE);
+        bg.setCornerRadius(dpF(radiusDp));
+        bg.setColor(fillColor);
+        if (borderColor != Color.TRANSPARENT) {
+            bg.setStroke(Math.max(1, Math.round(0.8f * getResources().getDisplayMetrics().density)), borderColor);
+        }
+        GradientDrawable mask = new GradientDrawable();
+        mask.setShape(GradientDrawable.RECTANGLE);
+        mask.setCornerRadius(dpF(radiusDp));
+        mask.setColor(Color.WHITE);
+        return new RippleDrawable(ColorStateList.valueOf(rippleColor), bg, mask);
+    }
+
+    private TextView buildActionPill(
+        String label,
+        int textColor,
+        int fillColor,
+        int borderColor,
+        int rippleColor,
+        boolean bold,
+        View.OnClickListener onClick
+    ) {
+        TextView tv = new TextView(this);
+        tv.setText(label);
+        tv.setTextColor(textColor);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        tv.setTypeface(Typeface.DEFAULT, bold ? Typeface.BOLD : Typeface.NORMAL);
+        tv.setGravity(Gravity.CENTER);
+        tv.setSingleLine(true);
+        tv.setMinHeight(dp(30));
+        tv.setPadding(dp(12), dp(5), dp(12), dp(5));
+        tv.setBackground(createPillDrawable(fillColor, borderColor, 15f, rippleColor));
+        tv.setClickable(true);
+        tv.setFocusable(true);
+        tv.setOnClickListener(onClick);
+        return tv;
+    }
+
+    private float dpF(float value) {
+        return value * getResources().getDisplayMetrics().density;
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
 
+        final boolean isDark = resolveDarkTheme();
+        final boolean isEn = isEnglishLocale();
+
+        // Exact Nuwa light/dark palette tokens matching NuwaTheme.kt
+        final int bgSurface = isDark ? Color.parseColor("#17171A") : Color.parseColor("#FFFFFF");
+        final int headerBg = isDark ? Color.parseColor("#1D1E22") : Color.parseColor("#FFFFFF");
+        final int guideStripBg = isDark ? Color.parseColor("#232A38") : Color.parseColor("#F3F6FF");
+        final int labelPrimary = isDark ? Color.parseColor("#F9FAFB") : Color.parseColor("#0F1115");
+        final int labelSecondary = isDark ? Color.parseColor("#CFD3D6") : Color.parseColor("#525866");
+        final int brandColor = isDark ? Color.parseColor("#5686FE") : Color.parseColor("#3964FE");
+        final int brandText = isDark ? Color.parseColor("#679EFE") : Color.parseColor("#3964FE");
+        final int controlFill = isDark ? Color.parseColor("#14FFFFFF") : Color.parseColor("#0D0F172A");
+        final int controlBorder = isDark ? Color.parseColor("#1FFFFFFF") : Color.parseColor("#170F172A");
+        final int toggleActiveFill = isDark ? Color.parseColor("#283142") : Color.parseColor("#EDF3FE");
+        final int toggleActiveBorder = isDark ? Color.parseColor("#4868B2") : Color.parseColor("#B7C8FE");
+        final int rippleColor = isDark ? Color.parseColor("#28FFFFFF") : Color.parseColor("#180F172A");
+
+        WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
+        getWindow().setStatusBarColor(Color.TRANSPARENT);
+        getWindow().setNavigationBarColor(Color.TRANSPARENT);
+        WindowInsetsControllerCompat insetsCtrl = WindowCompat.getInsetsController(getWindow(), getWindow().getDecorView());
+        if (insetsCtrl != null) {
+            insetsCtrl.setAppearanceLightStatusBars(!isDark);
+            insetsCtrl.setAppearanceLightNavigationBars(!isDark);
+        }
+
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(bgSurface);
         root.setLayoutParams(new ViewGroup.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.MATCH_PARENT
         ));
 
-        LinearLayout banner = new LinearLayout(this);
-        banner.setOrientation(LinearLayout.HORIZONTAL);
-        banner.setGravity(Gravity.CENTER_VERTICAL);
-        banner.setBackgroundColor(Color.parseColor("#1D4ED8"));
-        int padH = dp(12);
-        int padV = dp(8);
-        int statusTop = 0;
-        int resId = getResources().getIdentifier("status_bar_height", "dimen", "android");
-        if (resId > 0) statusTop = getResources().getDimensionPixelSize(resId);
-        banner.setPadding(padH, padV + statusTop, padH, padV);
+        // Top container: adaptive Nuwa sheet header + full-width guide strip + crisp hairline divider
+        LinearLayout headerWrap = new LinearLayout(this);
+        headerWrap.setOrientation(LinearLayout.VERTICAL);
+        headerWrap.setBackgroundColor(headerBg);
 
-        guideView = new TextView(this);
-        guideView.setText("请先登录 DeepSeek 账号，登录成功后将自动辅助导出");
-        guideView.setTextColor(Color.WHITE);
-        guideView.setTextSize(12.5f);
-        LinearLayout.LayoutParams guideParams = new LinearLayout.LayoutParams(
-            0,
-            ViewGroup.LayoutParams.WRAP_CONTENT,
-            1f
-        );
-        banner.addView(guideView, guideParams);
+        // Row 1: Native Nuwa navigation bar (34dp circular close | Title | compact capsule actions)
+        LinearLayout navRow = new LinearLayout(this);
+        navRow.setOrientation(LinearLayout.HORIZONTAL);
+        navRow.setGravity(Gravity.CENTER_VERTICAL);
+        navRow.setPadding(dp(14), dp(8), dp(14), dp(8));
 
-        Button switchBtn = new Button(this);
-        switchBtn.setText("换号");
-        switchBtn.setTextColor(Color.WHITE);
-        switchBtn.setTextSize(12.5f);
-        switchBtn.setBackgroundColor(Color.TRANSPARENT);
-        switchBtn.setOnClickListener(v -> switchAccount());
-        banner.addView(switchBtn);
-
-        Button autoBtn = new Button(this);
-        autoBtn.setText("自动导出");
-        autoBtn.setTextColor(Color.WHITE);
-        autoBtn.setTextSize(12.5f);
-        autoBtn.setBackgroundColor(Color.TRANSPARENT);
-        autoBtn.setOnClickListener(v -> runAutoExportScript(true));
-        banner.addView(autoBtn);
-
-        Button closeBtn = new Button(this);
-        closeBtn.setText("关闭");
-        closeBtn.setTextColor(Color.WHITE);
-        closeBtn.setTextSize(12.5f);
-        closeBtn.setBackgroundColor(Color.TRANSPARENT);
+        TextView closeBtn = new TextView(this);
+        closeBtn.setText("✕");
+        closeBtn.setTextColor(labelPrimary);
+        closeBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+        closeBtn.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        closeBtn.setGravity(Gravity.CENTER);
+        closeBtn.setContentDescription(isEn ? "Close" : "关闭");
+        closeBtn.setBackground(createPillDrawable(controlFill, controlBorder, 17f, rippleColor));
+        closeBtn.setClickable(true);
+        closeBtn.setFocusable(true);
         closeBtn.setOnClickListener(v -> {
             setResult(RESULT_CANCELED);
             finish();
         });
-        banner.addView(closeBtn);
+        LinearLayout.LayoutParams closeLp = new LinearLayout.LayoutParams(dp(34), dp(34));
+        navRow.addView(closeBtn, closeLp);
 
-        root.addView(banner, new LinearLayout.LayoutParams(
+        TextView titleView = new TextView(this);
+        titleView.setText(isEn ? "DeepSeek Migration" : "一键迁移");
+        titleView.setTextColor(labelPrimary);
+        titleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16.5f);
+        titleView.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        titleView.setSingleLine(true);
+        titleView.setEllipsize(TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        titleLp.setMarginStart(dp(10));
+        titleLp.setMarginEnd(dp(8));
+        navRow.addView(titleView, titleLp);
+
+        TextView switchPill = buildActionPill(
+            isEn ? "Switch" : "换号",
+            labelPrimary,
+            controlFill,
+            controlBorder,
+            rippleColor,
+            false,
+            v -> switchAccount()
+        );
+        LinearLayout.LayoutParams switchLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        );
+        switchLp.setMarginEnd(dp(8));
+        navRow.addView(switchPill, switchLp);
+
+        TextView autoPill = buildActionPill(
+            isEn ? "Auto Export" : "自动导出",
+            brandText,
+            toggleActiveFill,
+            toggleActiveBorder,
+            rippleColor,
+            true,
+            v -> runAutoExportScript(true)
+        );
+        navRow.addView(autoPill, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        ));
+
+        headerWrap.addView(navRow, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        ));
+
+        // Row 2: Full-width subtle status guide banner (never squished by action buttons)
+        LinearLayout guideRow = new LinearLayout(this);
+        guideRow.setOrientation(LinearLayout.HORIZONTAL);
+        guideRow.setGravity(Gravity.CENTER_VERTICAL);
+        guideRow.setBackgroundColor(guideStripBg);
+        guideRow.setPadding(dp(16), dp(7), dp(16), dp(7));
+
+        View statusDot = new View(this);
+        GradientDrawable dotBg = new GradientDrawable();
+        dotBg.setShape(GradientDrawable.OVAL);
+        dotBg.setColor(brandColor);
+        statusDot.setBackground(dotBg);
+        LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams(dp(6), dp(6));
+        dotLp.setMarginEnd(dp(8));
+        guideRow.addView(statusDot, dotLp);
+
+        guideView = new TextView(this);
+        guideView.setText("请先登录 DeepSeek 账号，登录成功后将自动辅助导出");
+        guideView.setTextColor(labelSecondary);
+        guideView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        guideView.setMaxLines(2);
+        guideView.setEllipsize(TextUtils.TruncateAt.END);
+        guideView.setLineSpacing(0f, 1.22f);
+        guideRow.addView(guideView, new LinearLayout.LayoutParams(
+            0,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            1f
+        ));
+
+        headerWrap.addView(guideRow, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        ));
+
+        View divider = new View(this);
+        divider.setBackgroundColor(controlBorder);
+        headerWrap.addView(divider, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            Math.max(1, Math.round(0.75f * getResources().getDisplayMetrics().density))
+        ));
+
+        root.addView(headerWrap, new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT
         ));
 
         webView = new WebView(this);
+        webView.setBackgroundColor(bgSurface);
         WebView.setWebContentsDebuggingEnabled(com.rankchord.nuwa.nativeapp.BuildConfig.DEBUG);
         WebSettings settings = webView.getSettings();
         settings.setJavaScriptEnabled(true);
@@ -186,7 +352,17 @@ public class MigrationWebViewActivity extends Activity {
             1f
         ));
 
+        ViewCompat.setOnApplyWindowInsetsListener(root, (v, insets) -> {
+            Insets sys = insets.getInsets(WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout());
+            Insets ime = insets.getInsets(WindowInsetsCompat.Type.ime());
+            headerWrap.setPadding(sys.left, sys.top, sys.right, 0);
+            int bottomPad = Math.max(sys.bottom, ime.bottom);
+            root.setPadding(0, 0, 0, bottomPad);
+            return insets;
+        });
+
         setContentView(root);
+        ViewCompat.requestApplyInsets(root);
         boolean clearSession = getIntent().getBooleanExtra(EXTRA_CLEAR_SESSION, false);
         forceReExport = getIntent().getBooleanExtra(EXTRA_FORCE_RE_EXPORT, false);
         if (clearSession) {

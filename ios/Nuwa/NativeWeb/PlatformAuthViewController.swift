@@ -72,60 +72,148 @@ final class PlatformAuthViewController: UIViewController, WKNavigationDelegate {
         return created
     }
 
-    override var preferredStatusBarStyle: UIStatusBarStyle { .lightContent }
+    override var preferredStatusBarStyle: UIStatusBarStyle { .default }
+
+    private static func dynamicColor(light: UIColor, dark: UIColor) -> UIColor {
+        UIColor { traits in traits.userInterfaceStyle == .dark ? dark : light }
+    }
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = .systemBackground
 
-        let banner = UIView()
-        banner.backgroundColor = UIColor(red: 0x18 / 255, green: 0x18 / 255, blue: 0x1B / 255, alpha: 1)
-        banner.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(banner)
+        let bgSurface = Self.dynamicColor(
+            light: .white,
+            dark: UIColor(red: 0x17 / 255, green: 0x17 / 255, blue: 0x1A / 255, alpha: 1)
+        )
+        let headerBg = Self.dynamicColor(
+            light: .white,
+            dark: UIColor(red: 0x1D / 255, green: 0x1E / 255, blue: 0x22 / 255, alpha: 1)
+        )
+        let guideStripBg = Self.dynamicColor(
+            light: UIColor(red: 0xF3 / 255, green: 0xF6 / 255, blue: 0xFF / 255, alpha: 1),
+            dark: UIColor(red: 0x23 / 255, green: 0x2A / 255, blue: 0x38 / 255, alpha: 1)
+        )
+        let labelPrimary = Self.dynamicColor(
+            light: UIColor(red: 0x0F / 255, green: 0x11 / 255, blue: 0x15 / 255, alpha: 1),
+            dark: UIColor(red: 0xF9 / 255, green: 0xFA / 255, blue: 0xFB / 255, alpha: 1)
+        )
+        let labelSecondary = Self.dynamicColor(
+            light: UIColor(red: 0x52 / 255, green: 0x58 / 255, blue: 0x66 / 255, alpha: 1),
+            dark: UIColor(red: 0xCF / 255, green: 0xD3 / 255, blue: 0xD6 / 255, alpha: 1)
+        )
+        let brandColor = Self.dynamicColor(
+            light: UIColor(red: 0x39 / 255, green: 0x64 / 255, blue: 0xFE / 255, alpha: 1),
+            dark: UIColor(red: 0x56 / 255, green: 0x86 / 255, blue: 0xFE / 255, alpha: 1)
+        )
+        let controlFill = Self.dynamicColor(
+            light: UIColor(red: 0x0F / 255, green: 0x17 / 255, blue: 0x2A / 255, alpha: 0.05),
+            dark: UIColor.white.withAlphaComponent(0.08)
+        )
+        let controlBorder = Self.dynamicColor(
+            light: UIColor(red: 0x0F / 255, green: 0x17 / 255, blue: 0x2A / 255, alpha: 0.09),
+            dark: UIColor.white.withAlphaComponent(0.12)
+        )
 
-        let bannerContent = UIView()
-        bannerContent.translatesAutoresizingMaskIntoConstraints = false
-        banner.addSubview(bannerContent)
+        view.backgroundColor = bgSurface
+
+        let headerWrap = UIView()
+        headerWrap.backgroundColor = headerBg
+        headerWrap.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(headerWrap)
+
+        let navRow = UIView()
+        navRow.translatesAutoresizingMaskIntoConstraints = false
+        headerWrap.addSubview(navRow)
+
+        let closeButton = UIButton(type: .system)
+        closeButton.setImage(UIImage(systemName: "xmark", withConfiguration: UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold)), for: .normal)
+        closeButton.tintColor = labelPrimary
+        closeButton.backgroundColor = controlFill
+        closeButton.layer.cornerRadius = 17
+        closeButton.layer.masksToBounds = true
+        closeButton.translatesAutoresizingMaskIntoConstraints = false
+        closeButton.addTarget(self, action: #selector(closeTapped), for: .touchUpInside)
+        navRow.addSubview(closeButton)
+
+        let titleLabel = UILabel()
+        titleLabel.text = "DeepSeek 账号登录"
+        titleLabel.textColor = labelPrimary
+        titleLabel.font = .systemFont(ofSize: 16.5, weight: .semibold)
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+        navRow.addSubview(titleLabel)
+
+        let statusStrip = UIView()
+        statusStrip.backgroundColor = guideStripBg
+        statusStrip.translatesAutoresizingMaskIntoConstraints = false
+        headerWrap.addSubview(statusStrip)
+
+        let statusDot = UIView()
+        statusDot.backgroundColor = brandColor
+        statusDot.layer.cornerRadius = 3
+        statusDot.translatesAutoresizingMaskIntoConstraints = false
+        statusStrip.addSubview(statusDot)
 
         statusLabel = UILabel()
         statusLabel.text = "正在连接 DeepSeek 开放平台..."
-        statusLabel.textColor = .white
-        statusLabel.font = .systemFont(ofSize: 13)
+        statusLabel.textColor = labelSecondary
+        statusLabel.font = .systemFont(ofSize: 12.5)
         statusLabel.lineBreakMode = .byTruncatingTail
         statusLabel.translatesAutoresizingMaskIntoConstraints = false
-        bannerContent.addSubview(statusLabel)
+        statusStrip.addSubview(statusLabel)
 
-        let closeButton = UIButton(type: .system)
-        closeButton.setTitle("关闭", for: .normal)
-        closeButton.setTitleColor(.white, for: .normal)
-        closeButton.titleLabel?.font = .systemFont(ofSize: 13, weight: .medium)
-        closeButton.translatesAutoresizingMaskIntoConstraints = false
-        closeButton.addTarget(self, action: #selector(closeTapped), for: .touchUpInside)
-        closeButton.setContentCompressionResistancePriority(.required, for: .horizontal)
-        bannerContent.addSubview(closeButton)
+        let divider = UIView()
+        divider.backgroundColor = controlBorder
+        divider.translatesAutoresizingMaskIntoConstraints = false
+        headerWrap.addSubview(divider)
 
         let config = WKWebViewConfiguration()
         let wv = WKWebView(frame: .zero, configuration: config)
+        wv.backgroundColor = bgSurface
         wv.navigationDelegate = self
         wv.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(wv)
         webView = wv
 
         NSLayoutConstraint.activate([
-            banner.topAnchor.constraint(equalTo: view.topAnchor),
-            banner.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            banner.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            bannerContent.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 4),
-            bannerContent.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor),
-            bannerContent.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor),
-            bannerContent.bottomAnchor.constraint(equalTo: banner.bottomAnchor, constant: -2),
-            bannerContent.heightAnchor.constraint(equalToConstant: 44),
-            statusLabel.leadingAnchor.constraint(equalTo: bannerContent.leadingAnchor, constant: 16),
-            statusLabel.centerYAnchor.constraint(equalTo: bannerContent.centerYAnchor),
-            statusLabel.trailingAnchor.constraint(lessThanOrEqualTo: closeButton.leadingAnchor, constant: -10),
-            closeButton.trailingAnchor.constraint(equalTo: bannerContent.trailingAnchor, constant: -16),
-            closeButton.centerYAnchor.constraint(equalTo: bannerContent.centerYAnchor),
-            wv.topAnchor.constraint(equalTo: banner.bottomAnchor),
+            headerWrap.topAnchor.constraint(equalTo: view.topAnchor),
+            headerWrap.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            headerWrap.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+
+            navRow.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+            navRow.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor),
+            navRow.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor),
+            navRow.heightAnchor.constraint(equalToConstant: 50),
+
+            closeButton.leadingAnchor.constraint(equalTo: navRow.leadingAnchor, constant: 14),
+            closeButton.centerYAnchor.constraint(equalTo: navRow.centerYAnchor),
+            closeButton.widthAnchor.constraint(equalToConstant: 34),
+            closeButton.heightAnchor.constraint(equalToConstant: 34),
+
+            titleLabel.leadingAnchor.constraint(equalTo: closeButton.trailingAnchor, constant: 10),
+            titleLabel.centerYAnchor.constraint(equalTo: navRow.centerYAnchor),
+            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: navRow.trailingAnchor, constant: -14),
+
+            statusStrip.topAnchor.constraint(equalTo: navRow.bottomAnchor),
+            statusStrip.leadingAnchor.constraint(equalTo: headerWrap.leadingAnchor),
+            statusStrip.trailingAnchor.constraint(equalTo: headerWrap.trailingAnchor),
+
+            statusDot.leadingAnchor.constraint(equalTo: statusStrip.leadingAnchor, constant: 16),
+            statusDot.centerYAnchor.constraint(equalTo: statusStrip.centerYAnchor),
+            statusDot.widthAnchor.constraint(equalToConstant: 6),
+            statusDot.heightAnchor.constraint(equalToConstant: 6),
+
+            statusLabel.leadingAnchor.constraint(equalTo: statusDot.trailingAnchor, constant: 8),
+            statusLabel.trailingAnchor.constraint(equalTo: statusStrip.trailingAnchor, constant: -16),
+            statusLabel.topAnchor.constraint(equalTo: statusStrip.topAnchor, constant: 7),
+            statusLabel.bottomAnchor.constraint(equalTo: statusStrip.bottomAnchor, constant: -7),
+
+            divider.topAnchor.constraint(equalTo: statusStrip.bottomAnchor),
+            divider.leadingAnchor.constraint(equalTo: headerWrap.leadingAnchor),
+            divider.trailingAnchor.constraint(equalTo: headerWrap.trailingAnchor),
+            divider.bottomAnchor.constraint(equalTo: headerWrap.bottomAnchor),
+            divider.heightAnchor.constraint(equalToConstant: 1.0 / UIScreen.main.scale),
+
+            wv.topAnchor.constraint(equalTo: headerWrap.bottomAnchor),
             wv.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             wv.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             wv.bottomAnchor.constraint(equalTo: view.bottomAnchor),

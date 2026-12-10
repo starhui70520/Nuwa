@@ -870,6 +870,158 @@ fun SettingsScreenDialog(
                 }
             }
 
+            // One-click Migration Chooser Overlay (1:1 parity with iOS SettingsView.migrationChooser)
+            if (showMigrationChooser) {
+                BackHandler { showMigrationChooser = false }
+                val isEn = locale == AppLocale.EN_US
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color.Black.copy(alpha = 0.36f))
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            onClick = { showMigrationChooser = false },
+                        )
+                        .padding(20.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .widthIn(max = 380.dp)
+                            .fillMaxWidth()
+                            .shadow(
+                                elevation = 18.dp,
+                                shape = RoundedCornerShape(24.dp),
+                                ambientColor = palette.glassShadow,
+                                spotColor = palette.glassShadow,
+                            )
+                            .clip(RoundedCornerShape(24.dp))
+                            .background(palette.cardBg)
+                            .border(0.75.dp, palette.glassBorder, RoundedCornerShape(24.dp))
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                                onClick = {},
+                            )
+                            .padding(20.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                text = if (isEn) "Choose Migration Method" else "选择迁移方式",
+                                fontSize = 17.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = palette.labelPrimary,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .size(32.dp)
+                                    .clip(CircleShape)
+                                    .background(palette.controlFill)
+                                    .border(0.75.dp, palette.controlBorder, CircleShape)
+                                    .nuwaTactileClickable(pressedScale = 0.88f) {
+                                        showMigrationChooser = false
+                                    },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = L10n.t("cancel", locale),
+                                    tint = palette.labelSecondary,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            }
+                        }
+
+                        Text(
+                            text = if (isEn) {
+                                "You already have local conversations. Continue with the current account or switch accounts."
+                            } else {
+                                "检测到本地已有会话记录，请选择继续当前账号导出或切换账号（已导入内容将增量合并）。"
+                            },
+                            fontSize = 13.5.sp,
+                            color = palette.labelSecondary,
+                            lineHeight = 19.sp,
+                            modifier = Modifier.padding(bottom = 2.dp),
+                        )
+
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 46.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(palette.brand)
+                                .nuwaTactileClickable(pressedScale = 0.97f) {
+                                    showMigrationChooser = false
+                                    onLaunchOneClickMigration(false, true)
+                                }
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = if (isEn) "Re-export & Update (Recommended)" else "重新导出并更新（推荐）",
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color.White,
+                                textAlign = TextAlign.Center,
+                            )
+                        }
+
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 46.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(Color.Transparent)
+                                .border(0.85.dp, palette.controlBorder, RoundedCornerShape(14.dp))
+                                .nuwaTactileClickable(pressedScale = 0.97f) {
+                                    showMigrationChooser = false
+                                    onLaunchOneClickMigration(false, false)
+                                }
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = if (isEn) "Download Previous Export" else "直接下载上次导出（当前账号）",
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = palette.labelPrimary,
+                                textAlign = TextAlign.Center,
+                            )
+                        }
+
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 46.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(Color.Transparent)
+                                .border(0.85.dp, palette.controlBorder, RoundedCornerShape(14.dp))
+                                .nuwaTactileClickable(pressedScale = 0.97f) {
+                                    showMigrationChooser = false
+                                    onLaunchOneClickMigration(true, false)
+                                }
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = if (isEn) "Switch Account" else "切换其他账号",
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = palette.labelPrimary,
+                                textAlign = TextAlign.Center,
+                            )
+                        }
+                    }
+                }
+            }
+
             // Unified 1:1 iOS-style Floating Dropdown Overlay (right-aligned, smart above/below flip, 18dp glass card)
             SettingsDropdownOverlay(
                 dropdown = dropdownHost.active,
@@ -947,62 +1099,6 @@ fun SettingsScreenDialog(
             },
             dismissButton = {
                 TextButton(onClick = { showDisableAllCompactionsConfirm = false }) { Text("取消") }
-            },
-        )
-    }
-
-    if (showMigrationChooser) {
-        AlertDialog(
-            onDismissRequest = { showMigrationChooser = false },
-            title = { Text("一键迁移 DeepSeek 历史") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("请选择迁移方式（已导入的对话将增量合并，不会覆盖本地新内容）：", fontSize = 13.5.sp, color = palette.labelSecondary)
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(palette.brand)
-                            .clickable {
-                                showMigrationChooser = false
-                                onLaunchOneClickMigration(false, true)
-                            }
-                            .padding(vertical = 12.dp, horizontal = 14.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text("重新导出并更新（推荐）", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
-                    }
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .nuwaPillSurface(palette, shape = RoundedCornerShape(14.dp))
-                            .clickable {
-                                showMigrationChooser = false
-                                onLaunchOneClickMigration(false, false)
-                            }
-                            .padding(vertical = 12.dp, horizontal = 14.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text("直接下载上次导出（当前账号）", fontSize = 14.sp, color = palette.labelPrimary)
-                    }
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .nuwaPillSurface(palette, shape = RoundedCornerShape(14.dp))
-                            .clickable {
-                                showMigrationChooser = false
-                                onLaunchOneClickMigration(true, false)
-                            }
-                            .padding(vertical = 12.dp, horizontal = 14.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text("切换其他账号", fontSize = 14.sp, color = palette.labelPrimary)
-                    }
-                }
-            },
-            confirmButton = {},
-            dismissButton = {
-                TextButton(onClick = { showMigrationChooser = false }) { Text("取消") }
             },
         )
     }

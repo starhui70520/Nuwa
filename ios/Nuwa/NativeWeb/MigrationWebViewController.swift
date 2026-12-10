@@ -194,52 +194,130 @@ final class MigrationWebViewController: UIViewController, WKNavigationDelegate, 
     private var didReportResult = false
     private let blobWriter = MigrationBlobStreamWriter()
 
-    override var preferredStatusBarStyle: UIStatusBarStyle { .lightContent }
+    override var preferredStatusBarStyle: UIStatusBarStyle { .default }
+
+    private static func dynamicColor(light: UIColor, dark: UIColor) -> UIColor {
+        UIColor { traits in traits.userInterfaceStyle == .dark ? dark : light }
+    }
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = .systemBackground
 
-        let banner = UIView()
-        banner.backgroundColor = UIColor(red: 0x1D / 255, green: 0x4E / 255, blue: 0xD8 / 255, alpha: 1)
-        banner.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(banner)
+        let bgSurface = Self.dynamicColor(
+            light: .white,
+            dark: UIColor(red: 0x17 / 255, green: 0x17 / 255, blue: 0x1A / 255, alpha: 1)
+        )
+        let headerBg = Self.dynamicColor(
+            light: .white,
+            dark: UIColor(red: 0x1D / 255, green: 0x1E / 255, blue: 0x22 / 255, alpha: 1)
+        )
+        let guideStripBg = Self.dynamicColor(
+            light: UIColor(red: 0xF3 / 255, green: 0xF6 / 255, blue: 0xFF / 255, alpha: 1),
+            dark: UIColor(red: 0x23 / 255, green: 0x2A / 255, blue: 0x38 / 255, alpha: 1)
+        )
+        let labelPrimary = Self.dynamicColor(
+            light: UIColor(red: 0x0F / 255, green: 0x11 / 255, blue: 0x15 / 255, alpha: 1),
+            dark: UIColor(red: 0xF9 / 255, green: 0xFA / 255, blue: 0xFB / 255, alpha: 1)
+        )
+        let labelSecondary = Self.dynamicColor(
+            light: UIColor(red: 0x52 / 255, green: 0x58 / 255, blue: 0x66 / 255, alpha: 1),
+            dark: UIColor(red: 0xCF / 255, green: 0xD3 / 255, blue: 0xD6 / 255, alpha: 1)
+        )
+        let brandColor = Self.dynamicColor(
+            light: UIColor(red: 0x39 / 255, green: 0x64 / 255, blue: 0xFE / 255, alpha: 1),
+            dark: UIColor(red: 0x56 / 255, green: 0x86 / 255, blue: 0xFE / 255, alpha: 1)
+        )
+        let brandText = Self.dynamicColor(
+            light: UIColor(red: 0x39 / 255, green: 0x64 / 255, blue: 0xFE / 255, alpha: 1),
+            dark: UIColor(red: 0x67 / 255, green: 0x9E / 255, blue: 0xFE / 255, alpha: 1)
+        )
+        let controlFill = Self.dynamicColor(
+            light: UIColor(red: 0x0F / 255, green: 0x17 / 255, blue: 0x2A / 255, alpha: 0.05),
+            dark: UIColor.white.withAlphaComponent(0.08)
+        )
+        let controlBorder = Self.dynamicColor(
+            light: UIColor(red: 0x0F / 255, green: 0x17 / 255, blue: 0x2A / 255, alpha: 0.09),
+            dark: UIColor.white.withAlphaComponent(0.12)
+        )
+        let toggleActiveFill = Self.dynamicColor(
+            light: UIColor(red: 0xED / 255, green: 0xF3 / 255, blue: 0xFE / 255, alpha: 1),
+            dark: UIColor(red: 0x28 / 255, green: 0x31 / 255, blue: 0x42 / 255, alpha: 1)
+        )
 
-        let bannerContent = UIView()
-        bannerContent.translatesAutoresizingMaskIntoConstraints = false
-        banner.addSubview(bannerContent)
+        view.backgroundColor = bgSurface
 
-        guideLabel = UILabel()
-        guideLabel.text = "请先登录 DeepSeek 账号，登录成功后将自动辅助导出"
-        guideLabel.textColor = .white
-        guideLabel.font = .systemFont(ofSize: 12)
-        guideLabel.lineBreakMode = .byTruncatingTail
-        guideLabel.translatesAutoresizingMaskIntoConstraints = false
-        bannerContent.addSubview(guideLabel)
+        let headerWrap = UIView()
+        headerWrap.backgroundColor = headerBg
+        headerWrap.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(headerWrap)
+
+        let navRow = UIView()
+        navRow.translatesAutoresizingMaskIntoConstraints = false
+        headerWrap.addSubview(navRow)
+
+        let closeButton = UIButton(type: .system)
+        closeButton.setImage(UIImage(systemName: "xmark", withConfiguration: UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold)), for: .normal)
+        closeButton.tintColor = labelPrimary
+        closeButton.backgroundColor = controlFill
+        closeButton.layer.cornerRadius = 17
+        closeButton.layer.masksToBounds = true
+        closeButton.translatesAutoresizingMaskIntoConstraints = false
+        closeButton.addTarget(self, action: #selector(closeTapped), for: .touchUpInside)
+        navRow.addSubview(closeButton)
+
+        let titleLabel = UILabel()
+        titleLabel.text = "一键迁移"
+        titleLabel.textColor = labelPrimary
+        titleLabel.font = .systemFont(ofSize: 16.5, weight: .semibold)
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+        navRow.addSubview(titleLabel)
 
         let switchButton = UIButton(type: .system)
         switchButton.setTitle("换号", for: .normal)
-        switchButton.setTitleColor(.white, for: .normal)
+        switchButton.setTitleColor(labelPrimary, for: .normal)
         switchButton.titleLabel?.font = .systemFont(ofSize: 12.5, weight: .medium)
+        switchButton.backgroundColor = controlFill
+        switchButton.layer.cornerRadius = 15
+        switchButton.contentEdgeInsets = UIEdgeInsets(top: 5, left: 12, bottom: 5, right: 12)
         switchButton.translatesAutoresizingMaskIntoConstraints = false
         switchButton.addTarget(self, action: #selector(switchAccountTapped), for: .touchUpInside)
-        bannerContent.addSubview(switchButton)
+        navRow.addSubview(switchButton)
 
         let autoButton = UIButton(type: .system)
         autoButton.setTitle("自动导出", for: .normal)
-        autoButton.setTitleColor(.white, for: .normal)
-        autoButton.titleLabel?.font = .systemFont(ofSize: 12.5, weight: .medium)
+        autoButton.setTitleColor(brandText, for: .normal)
+        autoButton.titleLabel?.font = .systemFont(ofSize: 12.5, weight: .semibold)
+        autoButton.backgroundColor = toggleActiveFill
+        autoButton.layer.cornerRadius = 15
+        autoButton.contentEdgeInsets = UIEdgeInsets(top: 5, left: 12, bottom: 5, right: 12)
         autoButton.translatesAutoresizingMaskIntoConstraints = false
         autoButton.addTarget(self, action: #selector(autoExportTapped), for: .touchUpInside)
-        bannerContent.addSubview(autoButton)
+        navRow.addSubview(autoButton)
 
-        let closeButton = UIButton(type: .system)
-        closeButton.setTitle("关闭", for: .normal)
-        closeButton.setTitleColor(.white, for: .normal)
-        closeButton.titleLabel?.font = .systemFont(ofSize: 12.5, weight: .medium)
-        closeButton.translatesAutoresizingMaskIntoConstraints = false
-        closeButton.addTarget(self, action: #selector(closeTapped), for: .touchUpInside)
-        bannerContent.addSubview(closeButton)
+        let guideStrip = UIView()
+        guideStrip.backgroundColor = guideStripBg
+        guideStrip.translatesAutoresizingMaskIntoConstraints = false
+        headerWrap.addSubview(guideStrip)
+
+        let statusDot = UIView()
+        statusDot.backgroundColor = brandColor
+        statusDot.layer.cornerRadius = 3
+        statusDot.translatesAutoresizingMaskIntoConstraints = false
+        guideStrip.addSubview(statusDot)
+
+        guideLabel = UILabel()
+        guideLabel.text = "请先登录 DeepSeek 账号，登录成功后将自动辅助导出"
+        guideLabel.textColor = labelSecondary
+        guideLabel.font = .systemFont(ofSize: 12.5)
+        guideLabel.numberOfLines = 2
+        guideLabel.lineBreakMode = .byTruncatingTail
+        guideLabel.translatesAutoresizingMaskIntoConstraints = false
+        guideStrip.addSubview(guideLabel)
+
+        let divider = UIView()
+        divider.backgroundColor = controlBorder
+        divider.translatesAutoresizingMaskIntoConstraints = false
+        headerWrap.addSubview(divider)
 
         let config = WKWebViewConfiguration()
         config.userContentController.add(WeakMigrationScriptMessageHandler(self), name: "iOSMigrationBridge")
@@ -251,6 +329,7 @@ final class MigrationWebViewController: UIViewController, WKNavigationDelegate, 
         config.userContentController.addUserScript(clickHook)
 
         let wv = WKWebView(frame: .zero, configuration: config)
+        wv.backgroundColor = bgSurface
         if #available(iOS 16.4, *) { wv.isInspectable = true }
         wv.navigationDelegate = self
         wv.translatesAutoresizingMaskIntoConstraints = false
@@ -262,24 +341,53 @@ final class MigrationWebViewController: UIViewController, WKNavigationDelegate, 
         closeButton.setContentCompressionResistancePriority(.required, for: .horizontal)
 
         NSLayoutConstraint.activate([
-            banner.topAnchor.constraint(equalTo: view.topAnchor),
-            banner.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            banner.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            bannerContent.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 4),
-            bannerContent.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor),
-            bannerContent.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor),
-            bannerContent.bottomAnchor.constraint(equalTo: banner.bottomAnchor, constant: -2),
-            bannerContent.heightAnchor.constraint(equalToConstant: 44),
-            guideLabel.leadingAnchor.constraint(equalTo: bannerContent.leadingAnchor, constant: 16),
-            guideLabel.centerYAnchor.constraint(equalTo: bannerContent.centerYAnchor),
-            guideLabel.trailingAnchor.constraint(lessThanOrEqualTo: switchButton.leadingAnchor, constant: -8),
-            switchButton.trailingAnchor.constraint(equalTo: autoButton.leadingAnchor, constant: -10),
-            switchButton.centerYAnchor.constraint(equalTo: bannerContent.centerYAnchor),
-            autoButton.trailingAnchor.constraint(equalTo: closeButton.leadingAnchor, constant: -10),
-            autoButton.centerYAnchor.constraint(equalTo: bannerContent.centerYAnchor),
-            closeButton.trailingAnchor.constraint(equalTo: bannerContent.trailingAnchor, constant: -16),
-            closeButton.centerYAnchor.constraint(equalTo: bannerContent.centerYAnchor),
-            wv.topAnchor.constraint(equalTo: banner.bottomAnchor),
+            headerWrap.topAnchor.constraint(equalTo: view.topAnchor),
+            headerWrap.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            headerWrap.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+
+            navRow.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+            navRow.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor),
+            navRow.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor),
+            navRow.heightAnchor.constraint(equalToConstant: 50),
+
+            closeButton.leadingAnchor.constraint(equalTo: navRow.leadingAnchor, constant: 14),
+            closeButton.centerYAnchor.constraint(equalTo: navRow.centerYAnchor),
+            closeButton.widthAnchor.constraint(equalToConstant: 34),
+            closeButton.heightAnchor.constraint(equalToConstant: 34),
+
+            titleLabel.leadingAnchor.constraint(equalTo: closeButton.trailingAnchor, constant: 10),
+            titleLabel.centerYAnchor.constraint(equalTo: navRow.centerYAnchor),
+            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: switchButton.leadingAnchor, constant: -8),
+
+            switchButton.trailingAnchor.constraint(equalTo: autoButton.leadingAnchor, constant: -8),
+            switchButton.centerYAnchor.constraint(equalTo: navRow.centerYAnchor),
+            switchButton.heightAnchor.constraint(equalToConstant: 30),
+
+            autoButton.trailingAnchor.constraint(equalTo: navRow.trailingAnchor, constant: -14),
+            autoButton.centerYAnchor.constraint(equalTo: navRow.centerYAnchor),
+            autoButton.heightAnchor.constraint(equalToConstant: 30),
+
+            guideStrip.topAnchor.constraint(equalTo: navRow.bottomAnchor),
+            guideStrip.leadingAnchor.constraint(equalTo: headerWrap.leadingAnchor),
+            guideStrip.trailingAnchor.constraint(equalTo: headerWrap.trailingAnchor),
+
+            statusDot.leadingAnchor.constraint(equalTo: guideStrip.leadingAnchor, constant: 16),
+            statusDot.centerYAnchor.constraint(equalTo: guideStrip.centerYAnchor),
+            statusDot.widthAnchor.constraint(equalToConstant: 6),
+            statusDot.heightAnchor.constraint(equalToConstant: 6),
+
+            guideLabel.leadingAnchor.constraint(equalTo: statusDot.trailingAnchor, constant: 8),
+            guideLabel.trailingAnchor.constraint(equalTo: guideStrip.trailingAnchor, constant: -16),
+            guideLabel.topAnchor.constraint(equalTo: guideStrip.topAnchor, constant: 7),
+            guideLabel.bottomAnchor.constraint(equalTo: guideStrip.bottomAnchor, constant: -7),
+
+            divider.topAnchor.constraint(equalTo: guideStrip.bottomAnchor),
+            divider.leadingAnchor.constraint(equalTo: headerWrap.leadingAnchor),
+            divider.trailingAnchor.constraint(equalTo: headerWrap.trailingAnchor),
+            divider.bottomAnchor.constraint(equalTo: headerWrap.bottomAnchor),
+            divider.heightAnchor.constraint(equalToConstant: 1.0 / UIScreen.main.scale),
+
+            wv.topAnchor.constraint(equalTo: headerWrap.bottomAnchor),
             wv.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             wv.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             wv.bottomAnchor.constraint(equalTo: view.bottomAnchor),
