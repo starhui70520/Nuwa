@@ -35,7 +35,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -78,6 +77,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
@@ -89,8 +89,11 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.LineHeightStyle
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -112,13 +115,18 @@ import com.rankchord.nuwa.nativeapp.ui.theme.contextPressureColor
 import com.rankchord.nuwa.nativeapp.ui.theme.nuwaSheetTopDetent
 import com.rankchord.nuwa.nativeapp.ui.theme.nuwaGlassSurface
 import com.rankchord.nuwa.nativeapp.ui.theme.nuwaPillSurface
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.net.URI
@@ -340,7 +348,7 @@ fun ReplyProcessView(
                     modifier = Modifier
                         .fillMaxWidth()
                         .animateContentSize(animationSpec = tween(200)),
-                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     ThinkingStepsTimeline(
                         presentation = presentation,
@@ -424,7 +432,7 @@ private fun LiveThinkingPreviewWindow(
                 .fillMaxWidth()
                 .verticalScroll(previewScrollState, enabled = false)
                 .padding(top = 4.dp, bottom = 14.dp),
-            verticalArrangement = Arrangement.spacedBy(2.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             ThinkingStepsTimeline(
                 presentation = presentation,
@@ -491,16 +499,35 @@ private fun ThinkingStepsTimeline(
     presentation.steps.forEachIndexed { idx, step ->
         val isLast = idx == presentation.steps.lastIndex
         val hasNext = idx < presentation.steps.lastIndex
-        Box(modifier = Modifier.fillMaxWidth()) {
-            if (hasNext) {
-                Box(
-                    modifier = Modifier
-                        .padding(start = 7.5.dp, top = 22.dp)
-                        .width(1.dp)
-                        .matchParentSize()
-                        .background(palette.controlBorder)
-                )
-            }
+        val connectorColor = palette.controlBorder
+        val isSearchStep = step is ReplyStep.Search
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .then(
+                    if (hasNext) {
+                        Modifier.drawBehind {
+                            val lineX = 8.dp.toPx()
+                            val startY = if (isSearchStep) {
+                                (size.height / 2f + 10.dp.toPx()).coerceAtLeast(24.dp.toPx())
+                            } else {
+                                22.dp.toPx()
+                            }
+                            val endY = size.height + 4.dp.toPx()
+                            if (endY > startY) {
+                                drawLine(
+                                    color = connectorColor,
+                                    start = Offset(lineX, startY),
+                                    end = Offset(lineX, endY),
+                                    strokeWidth = 1.dp.toPx(),
+                                )
+                            }
+                        }
+                    } else {
+                        Modifier
+                    }
+                ),
+        ) {
             when (step) {
                 is ReplyStep.Thought -> {
                     ThoughtStepRow(
@@ -539,6 +566,24 @@ private fun ThinkingStepsTimeline(
     }
 }
 
+@Suppress("DEPRECATION")
+private fun nuwaCenteredSingleLineStyle(
+    fontSizeSp: Float,
+    fontWeight: FontWeight = FontWeight.Normal,
+    lineHeightSp: Float = fontSizeSp * 1.15f,
+    textAlign: TextAlign = TextAlign.Unspecified,
+): TextStyle = TextStyle(
+    fontSize = fontSizeSp.sp,
+    lineHeight = lineHeightSp.sp,
+    fontWeight = fontWeight,
+    textAlign = textAlign,
+    platformStyle = PlatformTextStyle(includeFontPadding = false),
+    lineHeightStyle = LineHeightStyle(
+        alignment = LineHeightStyle.Alignment.Center,
+        trim = LineHeightStyle.Trim.Both,
+    ),
+)
+
 @Composable
 internal fun ActivityShimmerText(
     text: String,
@@ -547,11 +592,11 @@ internal fun ActivityShimmerText(
     fontWeight: FontWeight = FontWeight.Normal,
 ) {
     val palette = LocalNuwaPalette.current
+    val baseStyle = nuwaCenteredSingleLineStyle(fontSizeSp = fontSizeSp, fontWeight = fontWeight)
     if (!shimmering) {
         Text(
             text = text,
-            fontSize = fontSizeSp.sp,
-            fontWeight = fontWeight,
+            style = baseStyle,
             color = palette.labelSecondary,
         )
         return
@@ -567,8 +612,7 @@ internal fun ActivityShimmerText(
         )
         Text(
             text = text,
-            fontSize = fontSizeSp.sp,
-            fontWeight = fontWeight,
+            style = baseStyle,
             color = palette.labelSecondary,
             modifier = Modifier.graphicsLayer { this.alpha = alpha },
         )
@@ -588,11 +632,7 @@ internal fun ActivityShimmerText(
     )
     Text(
         text = text,
-        style = TextStyle(
-            brush = brush,
-            fontSize = fontSizeSp.sp,
-            fontWeight = fontWeight,
-        ),
+        style = baseStyle.copy(brush = brush),
     )
 }
 
@@ -747,6 +787,12 @@ private fun SearchStepRow(
         }
     }
 
+    LaunchedEffect(step.status, step.results) {
+        if (step.status == ToolStepStatus.DONE && step.results.isNotEmpty()) {
+            prefetchFavicons(step.results.take(8))
+        }
+    }
+
     val clickableModifier = if (step.status == ToolStepStatus.DONE && step.results.isNotEmpty()) {
         Modifier
             .clip(RoundedCornerShape(8.dp))
@@ -788,7 +834,7 @@ private fun SearchStepRow(
             ToolStepStatus.FAILED -> {
                 Text(
                     text = L10n.t("toolSearchFail", locale),
-                    fontSize = fontSizeSp.sp,
+                    style = nuwaCenteredSingleLineStyle(fontSizeSp = fontSizeSp),
                     color = palette.labelSecondary,
                 )
             }
@@ -796,13 +842,13 @@ private fun SearchStepRow(
                 if (step.results.isEmpty()) {
                     Text(
                         text = L10n.t("toolSearchNoResult", locale),
-                        fontSize = fontSizeSp.sp,
+                        style = nuwaCenteredSingleLineStyle(fontSizeSp = fontSizeSp),
                         color = palette.labelSecondary,
                     )
                 } else {
                     Text(
                         text = L10n.count(step.results.size, "toolSearch1Result", "toolSearchResults", locale),
-                        fontSize = fontSizeSp.sp,
+                        style = nuwaCenteredSingleLineStyle(fontSizeSp = fontSizeSp),
                         color = palette.labelSecondary,
                     )
                     SourceBadgesOverlap(items = step.results.take(4))
@@ -899,8 +945,8 @@ private val failedFaviconLock = Any()
 
 private val faviconHttpClient: OkHttpClient by lazy {
     OkHttpClient.Builder()
-        .connectTimeout(4, TimeUnit.SECONDS)
-        .readTimeout(5, TimeUnit.SECONDS)
+        .connectTimeout(2500, TimeUnit.MILLISECONDS)
+        .readTimeout(3500, TimeUnit.MILLISECONDS)
         .followRedirects(true)
         .followSslRedirects(true)
         .retryOnConnectionFailure(true)
@@ -1220,6 +1266,8 @@ private fun fetchFaviconBitmap(url: String): Bitmap? {
             val bytes = body.bytes()
             decodeFaviconBitmap(bytes)
         }
+    }.onFailure { err ->
+        if (err is CancellationException) throw err
     }.getOrNull()
     if (bmp == null) markFaviconFailed(url)
     return bmp
@@ -1227,6 +1275,27 @@ private fun fetchFaviconBitmap(url: String): Bitmap? {
 
 private fun faviconHostKey(pageUrl: String): String? =
     extractHostFromUrl(pageUrl)?.let { "host:$it" }
+
+private fun cacheFavicon(cacheKey: String, hostKey: String?, sourceUrl: String?, bmp: Bitmap): Bitmap {
+    sourceUrl?.let { faviconBitmapCache.put(it, bmp) }
+    faviconBitmapCache.put(cacheKey, bmp)
+    hostKey?.let { faviconBitmapCache.put(it, bmp) }
+    return bmp
+}
+
+private fun prefetchFavicons(items: List<WebSearchResultItem>) {
+    for (item in items) {
+        val candidates = buildFaviconCandidateUrls(item.siteIcon, item.url)
+        val hostKey = faviconHostKey(item.url)
+        val cacheKey = candidates.firstOrNull() ?: hostKey ?: item.url
+        val cached = faviconBitmapCache.get(cacheKey)
+            ?: hostKey?.let { faviconBitmapCache.get(it) }
+            ?: candidates.firstNotNullOfOrNull { faviconBitmapCache.get(it) }
+        if (cached == null && (candidates.isNotEmpty() || !item.siteIcon.isNullOrBlank())) {
+            loadFaviconCoalesced(cacheKey, hostKey, item.siteIcon, candidates)
+        }
+    }
+}
 
 private fun loadFaviconCoalesced(
     cacheKey: String,
@@ -1238,25 +1307,72 @@ private fun loadFaviconCoalesced(
         faviconScope.async {
             try {
                 decodeDataUriFavicon(siteIcon)?.let { bmp ->
-                    faviconBitmapCache.put(cacheKey, bmp)
-                    hostKey?.let { faviconBitmapCache.put(it, bmp) }
-                    return@async bmp
+                    return@async cacheFavicon(cacheKey, hostKey, null, bmp)
                 }
                 for (url in candidates) {
                     faviconBitmapCache.get(url)?.let { bmp ->
-                        faviconBitmapCache.put(cacheKey, bmp)
-                        hostKey?.let { faviconBitmapCache.put(it, bmp) }
-                        return@async bmp
-                    }
-                    val bmp = fetchFaviconBitmap(url)
-                    if (bmp != null) {
-                        faviconBitmapCache.put(url, bmp)
-                        faviconBitmapCache.put(cacheKey, bmp)
-                        hostKey?.let { faviconBitmapCache.put(it, bmp) }
-                        return@async bmp
+                        return@async cacheFavicon(cacheKey, hostKey, url, bmp)
                     }
                 }
-                null
+                val (fallbackCandidates, directCandidates) = candidates.partition {
+                    it.startsWith("https://favicon.im/", ignoreCase = true)
+                }
+                if (directCandidates.isEmpty() || fallbackCandidates.isEmpty()) {
+                    for (url in candidates) {
+                        val bmp = fetchFaviconBitmap(url)
+                        if (bmp != null) return@async cacheFavicon(cacheKey, hostKey, url, bmp)
+                    }
+                    return@async null
+                }
+                coroutineScope {
+                    val winner = CompletableDeferred<Bitmap?>()
+                    val directDone = CompletableDeferred<Unit>()
+                    val fallbackDone = CompletableDeferred<Unit>()
+
+                    val directJob = launch {
+                        try {
+                            for (url in directCandidates) {
+                                if (winner.isCompleted) return@launch
+                                val bmp = fetchFaviconBitmap(url)
+                                if (bmp != null) {
+                                    winner.complete(cacheFavicon(cacheKey, hostKey, url, bmp))
+                                    return@launch
+                                }
+                            }
+                        } finally {
+                            directDone.complete(Unit)
+                        }
+                    }
+
+                    val fallbackJob = launch {
+                        try {
+                            withTimeoutOrNull(350L) { directDone.await() }
+                            if (winner.isCompleted) return@launch
+                            for (url in fallbackCandidates) {
+                                if (winner.isCompleted) return@launch
+                                val bmp = fetchFaviconBitmap(url)
+                                if (bmp != null) {
+                                    winner.complete(cacheFavicon(cacheKey, hostKey, url, bmp))
+                                    return@launch
+                                }
+                            }
+                        } finally {
+                            fallbackDone.complete(Unit)
+                        }
+                    }
+
+                    val closerJob = launch {
+                        directDone.await()
+                        fallbackDone.await()
+                        winner.complete(null)
+                    }
+
+                    val resolved = winner.await()
+                    directJob.cancel()
+                    fallbackJob.cancel()
+                    closerJob.cancel()
+                    resolved
+                }
             } finally {
                 faviconInFlight.remove(cacheKey)
             }
@@ -1267,7 +1383,8 @@ private fun loadFaviconCoalesced(
 @Composable
 private fun SourceFaviconBadge(
     item: WebSearchResultItem,
-    sizeDp: Int = 17,
+    sizeDp: Int = 18,
+    ringColor: Color = LocalNuwaPalette.current.chatBackground,
     modifier: Modifier = Modifier,
 ) {
     val palette = LocalNuwaPalette.current
@@ -1276,39 +1393,42 @@ private fun SourceFaviconBadge(
     }
     val hostKey = remember(item.url) { faviconHostKey(item.url) }
     val cacheKey = candidates.firstOrNull() ?: hostKey ?: item.url
-    var bitmap by remember(cacheKey) {
-        mutableStateOf(
-            faviconBitmapCache.get(cacheKey)
-                ?: hostKey?.let { faviconBitmapCache.get(it) }
-                ?: candidates.firstNotNullOfOrNull { faviconBitmapCache.get(it) }
-        )
+    val initialBitmap = remember(cacheKey) {
+        faviconBitmapCache.get(cacheKey)
+            ?: hostKey?.let { faviconBitmapCache.get(it) }
+            ?: candidates.firstNotNullOfOrNull { faviconBitmapCache.get(it) }
+    }
+    var bitmap by remember(cacheKey) { mutableStateOf(initialBitmap) }
+    var loading by remember(cacheKey) {
+        mutableStateOf(initialBitmap == null && (candidates.isNotEmpty() || !item.siteIcon.isNullOrBlank()))
     }
 
     LaunchedEffect(cacheKey) {
         if (bitmap == null && (candidates.isNotEmpty() || !item.siteIcon.isNullOrBlank())) {
+            loading = true
             val loaded = loadFaviconCoalesced(cacheKey, hostKey, item.siteIcon, candidates).await()
             if (loaded != null) {
                 bitmap = loaded
             }
+            loading = false
+        } else {
+            loading = false
         }
     }
 
-    val hostInitial = remember(item.url, item.siteName) {
-        val base = item.siteName?.takeIf { it.isNotBlank() }
-            ?: runCatching { URI(item.url).host?.removePrefix("www.") }.getOrNull()
-            ?: "W"
-        base.trim().firstOrNull()?.uppercase() ?: "W"
-    }
+    val neutralPlaceholderBg = if (palette.isDark) Color.White.copy(alpha = 0.09f) else Color(0xFFECEFF4)
+    val hasRing = ringColor != Color.Transparent
+    val bmp = bitmap
 
     Box(
         modifier = modifier
             .size(sizeDp.dp)
             .clip(CircleShape)
-            .background(if (bitmap != null) Color.White else palette.toggleActiveFill)
-            .border(1.dp, palette.chatBackground, CircleShape),
+            .background(if (hasRing) ringColor else Color.Transparent)
+            .then(if (hasRing) Modifier.padding(1.dp).clip(CircleShape) else Modifier)
+            .background(if (bmp != null) Color.White else neutralPlaceholderBg),
         contentAlignment = Alignment.Center,
     ) {
-        val bmp = bitmap
         if (bmp != null) {
             Image(
                 bitmap = bmp.asImageBitmap(),
@@ -1317,11 +1437,24 @@ private fun SourceFaviconBadge(
                 modifier = Modifier.fillMaxSize(),
             )
         } else {
-            Text(
-                text = hostInitial,
-                fontSize = 9.sp,
-                fontWeight = FontWeight.Bold,
-                color = palette.brandText,
+            val visualTier = com.rankchord.nuwa.nativeapp.ui.theme.LocalNuwaVisualTier.current
+            val iconAlpha = if (loading && visualTier != com.rankchord.nuwa.nativeapp.model.NuwaVisualTier.SMOOTH) {
+                val pulse = rememberInfiniteTransition(label = "faviconPulse")
+                val animated by pulse.animateFloat(
+                    initialValue = 0.35f,
+                    targetValue = 0.78f,
+                    animationSpec = infiniteRepeatable(tween(800, easing = LinearEasing), RepeatMode.Reverse),
+                    label = "faviconPulseAlpha",
+                )
+                animated
+            } else {
+                0.78f
+            }
+            Icon(
+                imageVector = Icons.Rounded.Link,
+                contentDescription = null,
+                tint = palette.labelTertiary.copy(alpha = iconAlpha),
+                modifier = Modifier.size((sizeDp * 0.56f).dp),
             )
         }
     }
@@ -1329,12 +1462,16 @@ private fun SourceFaviconBadge(
 
 @Composable
 fun SourceBadgesOverlap(items: List<WebSearchResultItem>) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        items.forEachIndexed { idx, item ->
+    val palette = LocalNuwaPalette.current
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy((-4).dp),
+    ) {
+        items.forEach { item ->
             SourceFaviconBadge(
                 item = item,
-                sizeDp = 17,
-                modifier = Modifier.offset(x = (-4 * idx).dp),
+                sizeDp = 18,
+                ringColor = palette.chatBackground,
             )
         }
     }
@@ -1354,12 +1491,12 @@ fun SearchSourcesSummaryButton(
             .clickable(onClick = onClick)
             .padding(horizontal = 4.dp, vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        horizontalArrangement = Arrangement.spacedBy(7.dp),
     ) {
         SourceBadgesOverlap(results.take(4))
         Text(
             text = L10n.count(results.size, "messageSearchSummary", "messageSearchSummaries", locale),
-            fontSize = 13.sp,
+            style = nuwaCenteredSingleLineStyle(fontSizeSp = 13f),
             color = palette.labelSecondary,
         )
     }
@@ -1455,22 +1592,31 @@ fun SearchSourcesSheet(
                         ) {
                             Box(
                                 modifier = Modifier
-                                    .size(18.dp)
+                                    .size(19.dp)
                                     .clip(CircleShape)
                                     .background(if (isHighlighted) palette.brand else palette.brand.copy(alpha = 0.14f)),
                                 contentAlignment = Alignment.Center,
                             ) {
                                 Text(
                                     text = num.toString(),
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.Bold,
+                                    style = nuwaCenteredSingleLineStyle(
+                                        fontSizeSp = 10.5f,
+                                        fontWeight = FontWeight.Bold,
+                                        lineHeightSp = 10.5f,
+                                        textAlign = TextAlign.Center,
+                                    ),
                                     color = if (isHighlighted) Color.White else palette.brandText,
+                                    maxLines = 1,
                                 )
                             }
-                            SourceFaviconBadge(item = item, sizeDp = 16)
+                            SourceFaviconBadge(
+                                item = item,
+                                sizeDp = 17,
+                                ringColor = Color.Transparent,
+                            )
                             Text(
                                 text = listOfNotNull(host, item.pageAge?.takeIf { it.isNotBlank() }).joinToString(" · "),
-                                fontSize = 12.sp,
+                                style = nuwaCenteredSingleLineStyle(fontSizeSp = 12f),
                                 color = palette.labelTertiary,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,

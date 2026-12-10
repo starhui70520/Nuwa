@@ -6,6 +6,7 @@ import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.text.SpannableStringBuilder
@@ -73,11 +74,15 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.Placeholder
 import androidx.compose.ui.text.PlaceholderVerticalAlign
+import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.LineHeightStyle
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -1649,6 +1654,7 @@ private class CitationBubbleSpan(
         typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
         textAlign = Paint.Align.CENTER
     }
+    private val textBounds = Rect()
     var lastMeasuredWidth: Float = 0f
         private set
 
@@ -1678,18 +1684,20 @@ private class CitationBubbleSpan(
         val textW = textPaint.measureText(label)
         val pillW = max(pillH, ceil(textW) + 8f * density)
         val left = x + 2f * density
-        val baselineRaise = paint.textSize * 0.24f
-        val rectTop = (y - paint.textSize * 0.85f - baselineRaise * 0.35f).coerceAtLeast(top.toFloat())
+        val bodyFm = paint.fontMetrics
+        val lineMid = y + (bodyFm.ascent + bodyFm.descent) / 2f
+        val maxTop = (bottom - pillH).coerceAtLeast(top.toFloat())
+        val rectTop = (lineMid - pillH / 2f).coerceIn(top.toFloat(), maxTop)
         val rect = RectF(left, rectTop, left + pillW, rectTop + pillH)
-        val r = (pillH / 2f).coerceAtMost(7f * density)
-        val bl = 2f * density
+        val r = (pillH / 2f).coerceAtMost(7.5f * density)
+        val bl = 2.5f * density
         val radii = floatArrayOf(r, r, r, r, r, r, bl, bl)
         val path = Path().apply { addRoundRect(rect, radii, Path.Direction.CW) }
         canvas.drawPath(path, bgPaint)
         canvas.drawPath(path, borderPaint)
 
-        val fm = textPaint.fontMetrics
-        val textBaseline = rect.centerY() - (fm.ascent + fm.descent) / 2f
+        textPaint.getTextBounds(label, 0, label.length, textBounds)
+        val textBaseline = rect.centerY() - textBounds.exactCenterY()
         canvas.drawText(label, rect.centerX(), textBaseline, textPaint)
     }
 }
@@ -1708,6 +1716,7 @@ private fun citationBubbleBorderColor(palette: NuwaPalette): Color =
 private fun citationBubbleTextColor(palette: NuwaPalette): Color =
     if (palette.isDark) Color(0xFFE5E7EB) else Color(0xFF404C5C)
 
+@Suppress("DEPRECATION")
 private fun buildCitationInlineContentMap(
     citationNumbers: List<Int>,
     palette: NuwaPalette,
@@ -1717,22 +1726,22 @@ private fun buildCitationInlineContentMap(
     val bgColor = citationBubbleBgColor(palette)
     val borderColor = citationBubbleBorderColor(palette)
     val textColor = citationBubbleTextColor(palette)
-    val bubbleShape = RoundedCornerShape(topStart = 7.dp, topEnd = 7.dp, bottomEnd = 7.dp, bottomStart = 2.dp)
+    val bubbleShape = RoundedCornerShape(topStart = 7.5.dp, topEnd = 7.5.dp, bottomEnd = 7.5.dp, bottomStart = 2.5.dp)
     val map = LinkedHashMap<String, InlineTextContent>(citationNumbers.size)
     for (num in citationNumbers) {
         val id = "cite_$num"
-        val widthSp = if (num >= 100) 28.sp else if (num >= 10) 23.sp else 19.sp
+        val widthSp = if (num >= 100) 27.sp else if (num >= 10) 22.sp else 18.sp
         map[id] = InlineTextContent(
             placeholder = Placeholder(
                 width = widthSp,
-                height = 19.sp,
+                height = 16.sp,
                 placeholderVerticalAlign = PlaceholderVerticalAlign.TextCenter,
             ),
         ) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(start = 1.5.dp, end = 1.5.dp, bottom = 3.dp)
+                    .padding(horizontal = 1.5.dp, vertical = 0.5.dp)
                     .clip(bubbleShape)
                     .background(bgColor)
                     .border(0.65.dp, borderColor, bubbleShape)
@@ -1741,10 +1750,18 @@ private fun buildCitationInlineContentMap(
             ) {
                 Text(
                     text = num.toString(),
-                    fontSize = 9.5.sp,
-                    lineHeight = 11.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    fontFamily = FontFamily.Monospace,
+                    style = TextStyle(
+                        fontSize = 9.5.sp,
+                        lineHeight = 9.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        fontFamily = FontFamily.Monospace,
+                        textAlign = TextAlign.Center,
+                        platformStyle = PlatformTextStyle(includeFontPadding = false),
+                        lineHeightStyle = LineHeightStyle(
+                            alignment = LineHeightStyle.Alignment.Center,
+                            trim = LineHeightStyle.Trim.Both,
+                        ),
+                    ),
                     color = textColor,
                     maxLines = 1,
                 )
