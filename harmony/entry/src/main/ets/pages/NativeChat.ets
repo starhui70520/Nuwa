@@ -110,7 +110,7 @@ import {
   toNativeCompactionMessagePair, updateNativeCompactionSummary, upsertNativeCompactionSpan,
 } from '../native/NativeContextCompaction';
 import {
-  NativeCompactionTimelineCard, NativeContextMemorySheet, NativeMessageTextSelectSheet, NativeRecalledMemoryPill,
+  NativeCompactionTimelineCard, NativeContextMemorySheet, NativeRecalledMemoryPill,
 } from '../native/NativeContextMemorySheet';
 import { NativeMarkdown } from '../native/NativeMarkdown';
 import { clearNativeMarkdownBlockCache } from '../native/NativeMarkdownStructure';
@@ -306,8 +306,6 @@ struct NativeChat {
   @State private settingsVisible: boolean = false;
   @State private settingsDragOffset: number = 0;
   @State private contextSheetVisible: boolean = false;
-  @State private textSelectVisible: boolean = false;
-  @State private textSelectContent: string = '';
   @State private billingSheetVisible: boolean = false;
   @State private billingSheetEstimate: NativeBillingEstimate | null = null;
   @State private activeCompactSessionId: string = '';
@@ -830,9 +828,6 @@ struct NativeChat {
     } else if (this.billingSheetVisible) {
       this.billingSheetVisible = false;
       this.billingSheetEstimate = null;
-    } else if (this.textSelectVisible) {
-      this.textSelectVisible = false;
-      this.textSelectContent = '';
     } else if (this.contextSheetVisible) {
       this.contextSheetVisible = false;
     } else if (this.settingsVisible) {
@@ -2372,7 +2367,6 @@ struct NativeChat {
       !this.editId &&
       !this.settingsVisible &&
       !this.contextSheetVisible &&
-      !this.textSelectVisible &&
       this.laterCount === 0;
   }
 
@@ -4612,15 +4606,6 @@ struct NativeChat {
     this.contextSheetVisible = true;
   }
 
-  private openTextSelectSheet(text: string): void {
-    const trimmed = text.trim();
-    if (!trimmed) return;
-    this.dismissComposerTooltip();
-    this.getUIContext().getFocusController().clearFocus();
-    this.textSelectContent = trimmed;
-    this.textSelectVisible = true;
-  }
-
   private ensureActiveSessionForContextSettings(): NativeConversation {
     const existing = this.session();
     if (existing) return existing;
@@ -5558,7 +5543,7 @@ struct NativeChat {
 
   private canPanDrawer(): boolean {
     return !this.wide() && this.authenticated() && !this.settingsVisible && !this.contextSheetVisible &&
-      !this.textSelectVisible && !this.editId && !this.renamingId && !this.authorizing &&
+      !this.editId && !this.renamingId && !this.authorizing &&
       !this.imagePreview && !this.shareImportVisible && !this.sourcePanelEntry && !this.migrationPromptVisible &&
       !this.migrationChoice && !this.deleteNotice && !this.updateNotice && !this.chatLinkUrl;
   }
@@ -6724,10 +6709,6 @@ struct NativeChat {
           Row({ space: 10 }) {
             if (message.content) {
               NativeMessageCopyButton({ text: message.content, locale: this.settings.locale })
-              this.symbolIconButton($r('sys.symbol.text_alignleft'), this.label('自由选择文本', 'Select text'), () => {
-                triggerNativeHaptic('light');
-                this.openTextSelectSheet(message.content);
-              }, 28, 15, $r('app.color.native_chat_action'))
             }
             this.iconButton($r('app.media.native_edit'), this.label('编辑消息', 'Edit message'), () => { this.openMessageEditor(message); },
               28, 16, $r('app.color.native_chat_action'), Color.Transparent, () => !this.reply() && this.canModifyHistory())
@@ -7048,10 +7029,6 @@ struct NativeChat {
       Row({ space: 6 }) {
         if (this.copyableReply(message)) {
           NativeMessageCopyButton({ text: this.copyableReply(message), locale: this.settings.locale })
-          this.symbolIconButton($r('sys.symbol.text_alignleft'), this.label('自由选择文本', 'Select text'), () => {
-            triggerNativeHaptic('light');
-            this.openTextSelectSheet(this.copyableReply(message));
-          }, 28, 15, $r('app.color.native_chat_action'))
         }
         if (this.assistantResponseText(message)) {
           Button({ type: ButtonType.Circle }) {
@@ -9956,20 +9933,6 @@ struct NativeChat {
     })
   }
 
-  @Builder
-  private textSelectSheetPage() {
-    NativeMessageTextSelectSheet({
-      text: this.textSelectContent,
-      locale: this.settings.locale,
-      fontScale: this.appFontScale(),
-      onClose: (): void => {
-        this.textSelectVisible = false;
-        this.textSelectContent = '';
-      },
-      onToast: (msg: string): void => { this.toast(msg); },
-    })
-  }
-
   private auxiliarySheetOptions(maxHeightRatio: number = 0.86): SheetOptions {
     const wide = this.wide();
     return {
@@ -10215,7 +10178,6 @@ struct NativeChat {
       .bindSheet($$this.contextSheetVisible, this.contextMemorySheetPage(), this.auxiliarySheetOptions(0.86))
     }
     .width('100%').height('100%')
-    .bindSheet($$this.textSelectVisible, this.textSelectSheetPage(), this.auxiliarySheetOptions(0.82))
   }
 
   @Builder

@@ -30,6 +30,7 @@ interface RawSearchItem {
   snippet?: string | null;
   site_name?: string | null;
   site_icon?: string | null;
+  favicon?: string | null;
   page_age?: string | null;
 }
 
@@ -156,6 +157,8 @@ function sourceSeed(value?: string, title?: string | null, publishedAt?: string 
   }
   const address = value.trim();
   const host = parsed.hostname.replace(/^www\./i, '');
+  const primaryIcon = safeNativeSourceUrl(metadata?.site_icon) || safeNativeSourceUrl(metadata?.favicon);
+  const fallbackIcon = parsed.hostname ? `https://${parsed.hostname}/favicon.ico` : '';
   return {
     url: address,
     title: clean(title, 320) || address,
@@ -163,7 +166,7 @@ function sourceSeed(value?: string, title?: string | null, publishedAt?: string 
     siteName: clean(metadata?.site_name, 120) || host,
     snippet: clean(metadata?.snippet, 1_600) || null,
     publishedAt: clean(publishedAt, 120) || null,
-    siteIcon: safeNativeSourceUrl(metadata?.site_icon) || null,
+    siteIcon: primaryIcon || fallbackIcon || null,
   };
 }
 
