@@ -1466,6 +1466,7 @@ struct ChatView: View {
                                     .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                             }
                             .buttonStyle(NuwaTactileButtonStyle())
+                            .accessibilityIdentifier("nuwa.message.imageThumbnail")
                         } else {
                             HStack(spacing: 6) {
                                 Image(systemName: file.isImage ? "photo" : "doc.text.fill")

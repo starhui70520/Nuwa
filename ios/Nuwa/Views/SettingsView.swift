@@ -513,6 +513,7 @@ struct SettingsView: View {
                     }
                 }
             )
+            .accessibilityIdentifier("nuwa.settings.row.appearance")
             rowDivider
             visualEffectSwitchRow(locale: loc)
             rowDivider
@@ -530,6 +531,7 @@ struct SettingsView: View {
                     }
                 }
             )
+            .accessibilityIdentifier("nuwa.settings.row.fontSize")
             rowDivider
             navRow(
                 icon: "sparkles",
@@ -1565,6 +1567,7 @@ struct SettingsView: View {
                                 .contentShape(Capsule())
                         }
                         .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.92))
+                        .accessibilityIdentifier("nuwa.settings.visualMode.\(mode.rawValue)")
                     }
                 }
                 .fixedSize(horizontal: true, vertical: false)
@@ -1739,6 +1742,7 @@ struct SettingsView: View {
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.985, showHighlightFill: true, highlightCornerRadius: 10))
+                            .accessibilityIdentifier("nuwa.settings.dropdown.\(opt.id)")
                             .id(opt.id)
                         }
                     }

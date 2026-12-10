@@ -1,11 +1,18 @@
 import XCTest
 
-/// Real-device high-pressure XCUITest suite for Nuwa iOS (designed for GitHub Actions + Firebase Test Lab).
+/// Extreme real-device XCUITest torture & performance benchmark suite for Nuwa iOS.
 ///
-/// Uses `-NUWA_UI_TEST_STRESS` launch argument to boot offline into a deterministic 24-session
-/// dataset including a 12-turn (~70k-char) long-novel conversation with thinking traces, Markdown tables,
-/// fenced code blocks, LaTeX, and compacted memory blocks — ensuring 100% production UI coverage on
-/// wiped Firebase Test Lab devices without network or credential flakiness.
+/// Launched with `-NUWA_UI_TEST_STRESS`, the app boots offline into an extreme production-scale
+/// dataset:
+///   - Primary session #0: 1,200 turns (2,400 messages, ~2M+ chars) with thinking traces,
+///     Markdown tables, fenced code blocks, inline/block LaTeX, 16+ local 1440×1080 JPEG attachments,
+///     and 12 compacted memory spans.
+///   - Secondary session #1: 600 turns (1,200 messages, ~1M chars) for violent cross-session swaps.
+///   - 50,000 total historical sessions in the drawer across all date buckets (representing
+///     hundreds of thousands of historical messages).
+///
+/// Designed to run across a progressive hardware downgrade ladder on Firebase Test Lab:
+///   Tier 1 (iPhone 16 Pro / iOS 18.3, 8GB) -> Tier 2 (iPhone SE 3 / iOS 18.4, 4GB) -> Tier 3 (iPhone SE 3 / iOS 26.3, 4GB).
 final class StressTests: XCTestCase {
     private var app: XCUIApplication!
 
@@ -18,8 +25,8 @@ final class StressTests: XCTestCase {
 
         let timeline = app.collectionViews["nuwa.timeline.collectionView"]
         XCTAssertTrue(
-            timeline.waitForExistence(timeout: 15),
-            "Chat timeline failed to appear in stress test mode."
+            timeline.waitForExistence(timeout: 25),
+            "Chat timeline failed to appear under 1,200-turn + 50,000-session extreme load."
         )
     }
 
@@ -29,23 +36,46 @@ final class StressTests: XCTestCase {
         try super.tearDownWithError()
     }
 
-    // MARK: - 1. High-Frequency Long-Novel Scrolling, Thinking Toggles & Bottom Pull-Up New Chat
+    // MARK: - 1. 1,200-Turn Mega Novel Violent Scroll, Image Lightbox, Thinking Toggles & Pull-Up New Chat
 
-    func test01_LongNovelHighFrequencyScrollAndThinkingStress() {
+    func test01_Extreme1200TurnNovelScrollImageAndDisclosureTorture() {
         let timeline = app.collectionViews["nuwa.timeline.collectionView"]
-        XCTAssertTrue(timeline.waitForExistence(timeout: 10))
+        XCTAssertTrue(timeline.waitForExistence(timeout: 15))
 
-        // Rapid alternating high-velocity up/down flings across the 12-chapter novel.
-        for cycle in 0..<12 {
+        // Open & zoom MULTIPLE distinct real 1600x1200 JPEG attachment thumbnails across turns to stress ImageLightboxOverlay + AttachmentStore.
+        for lightCycle in 0..<3 {
+            let thumbs = app.buttons.matching(identifier: "nuwa.message.imageThumbnail")
+            if thumbs.count > 0 {
+                let targetIdx = min(lightCycle, thumbs.count - 1)
+                let thumb = thumbs.element(boundBy: targetIdx)
+                if thumb.waitForExistence(timeout: 4) && thumb.isHittable {
+                    thumb.tap()
+                    let zoomBtn = app.buttons["nuwa.lightbox.zoomButton"]
+                    let closeBtn = app.buttons["nuwa.lightbox.closeButton"]
+                    if zoomBtn.waitForExistence(timeout: 4) && zoomBtn.isHittable {
+                        zoomBtn.tap()
+                        assertAppAlive("Zoomed full-res image lightbox #\(lightCycle)")
+                        zoomBtn.tap()
+                    }
+                    if closeBtn.waitForExistence(timeout: 4) && closeBtn.isHittable {
+                        closeBtn.tap()
+                    }
+                    assertAppAlive("Dismissed image lightbox #\(lightCycle)")
+                }
+            }
+            timeline.swipeDown(velocity: .fast)
+        }
+
+        // 24 rapid alternating violent up/down flings across 2,400 cells + periodic thinking toggles.
+        for cycle in 0..<18 {
             timeline.swipeDown(velocity: .fast)
             timeline.swipeDown(velocity: .fast)
-            assertAppAlive("Scroll down burst #\(cycle)")
+            assertAppAlive("1200-turn scroll down burst #\(cycle)")
 
-            // Periodically expand & collapse visible thinking disclosure while scrolling.
-            if cycle % 3 == 0 {
-                let thinkingToggles = app.buttons.matching(identifier: "nuwa.reply.thinkingToggle")
-                if thinkingToggles.count > 0 {
-                    let toggle = thinkingToggles.element(boundBy: 0)
+            if cycle % 4 == 0 {
+                let toggles = app.buttons.matching(identifier: "nuwa.reply.thinkingToggle")
+                if toggles.count > 0 {
+                    let toggle = toggles.element(boundBy: 0)
                     if toggle.exists && toggle.isHittable {
                         toggle.tap()
                         assertAppAlive("Expand thinking disclosure #\(cycle)")
@@ -57,157 +87,201 @@ final class StressTests: XCTestCase {
 
             timeline.swipeUp(velocity: .fast)
             timeline.swipeUp(velocity: .fast)
-            assertAppAlive("Scroll up burst #\(cycle)")
+            assertAppAlive("1200-turn scroll up burst #\(cycle)")
         }
 
-        // Exercise jump-to-top (double-tap header title) & jump-to-bottom button cycles.
+        // Double-tap header title jump-to-top <-> floating scroll-to-bottom sweeps across 2,400 cells.
         let headerTitle = app.staticTexts["nuwa.header.title"]
         let scrollToBottomBtn = app.buttons["nuwa.timeline.scrollToBottomButton"]
         for round in 0..<3 {
             if headerTitle.exists && headerTitle.isHittable {
                 headerTitle.doubleTap()
-                assertAppAlive("Double-tap title to top #\(round)")
+                assertAppAlive("Double-tap jump-to-top across 2,400 cells #\(round)")
             } else {
                 timeline.swipeDown(velocity: .fast)
                 timeline.swipeDown(velocity: .fast)
             }
 
-            if scrollToBottomBtn.waitForExistence(timeout: 3) && scrollToBottomBtn.isHittable {
+            if scrollToBottomBtn.waitForExistence(timeout: 4) && scrollToBottomBtn.isHittable {
                 scrollToBottomBtn.tap()
-                assertAppAlive("Tap scroll-to-bottom button #\(round)")
+                assertAppAlive("Tap scroll-to-bottom across 2,400 cells #\(round)")
             } else {
                 timeline.swipeUp(velocity: .fast)
                 timeline.swipeUp(velocity: .fast)
             }
         }
 
-        // Settle at bottom and exercise viscous pull-up-at-bottom to create a new chat.
+        // Viscous pull-up-at-bottom new chat gesture & bottom-to-top push-up transition.
         for _ in 0..<3 {
             timeline.swipeUp(velocity: .fast)
         }
         let start = timeline.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.78))
-        let end = timeline.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.22))
+        let end = timeline.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.20))
         start.press(forDuration: 0.05, thenDragTo: end)
-        assertAppAlive("Pull-up-at-bottom new chat gesture")
+        assertAppAlive("Viscous pull-up-at-bottom new chat gesture")
 
         let welcome = app.otherElements["nuwa.welcome.container"]
         if !welcome.waitForExistence(timeout: 3) {
-            // Fallback: verify header '+' new chat push-up animation works reliably as well.
             let newChatBtn = app.buttons["nuwa.header.newChatButton"]
             XCTAssertTrue(newChatBtn.waitForExistence(timeout: 5))
             newChatBtn.tap()
-            XCTAssertTrue(welcome.waitForExistence(timeout: 5), "Welcome screen should appear after creating new chat.")
+            XCTAssertTrue(welcome.waitForExistence(timeout: 5), "Welcome screen failed to appear after creating new chat.")
         }
         assertAppAlive("Post pull-up / push-up new chat")
     }
 
-    // MARK: - 2. Repeated Core Screen, Drawer, Session Switching & Settings Subpage Stress Loop
+    // MARK: - 2. 1,200-Turn <-> 600-Turn Mega Session Ping-Pong & 50,000-Session Drawer/Search Torture
 
-    func test02_CoreNavigationDrawerSessionsAndSettingsStressLoop() {
+    func test02_MegaSessionPingPongAnd50kDrawerSearchTorture() {
         let drawerBtn = app.buttons["nuwa.header.drawerButton"]
-        let newChatBtn = app.buttons["nuwa.header.newChatButton"]
         let contextBtn = app.buttons["nuwa.header.contextButton"]
-        let ttsBtn = app.buttons["nuwa.header.ttsButton"]
-        let thinkingPill = app.buttons["nuwa.composer.thinkingToggle"]
-        let searchPill = app.buttons["nuwa.composer.searchToggle"]
+        let newChatBtn = app.buttons["nuwa.header.newChatButton"]
 
         for iteration in 0..<6 {
-            // 1. Open Session Drawer (if not already open), scroll sessions, and switch conversations.
-            openDrawerIfNeeded(drawerButton: drawerBtn, context: "iteration \(iteration)")
+            openDrawerIfNeeded(drawerButton: drawerBtn, context: "50k drawer iteration \(iteration)")
 
             let sessionRows = app.buttons.matching(identifier: "nuwa.drawer.sessionRow")
             XCTAssertTrue(
-                sessionRows.element(boundBy: 0).waitForExistence(timeout: 5),
-                "Drawer session list failed to appear on iteration \(iteration)"
+                sessionRows.element(boundBy: 0).waitForExistence(timeout: 8),
+                "50,000-session drawer failed to appear on iteration \(iteration)"
             )
 
-            // Switch to a secondary session on odd iterations, back to the 12-chapter novel on even iterations.
-            let targetIndex = (iteration % 2 == 0) ? min(1 + (iteration % 4), max(0, sessionRows.count - 1)) : 0
-            let targetRow = sessionRows.element(boundBy: targetIndex)
-            if targetRow.exists && targetRow.isHittable {
-                targetRow.tap()
+            // Stress scrolling inside the 50,000-session sidebar on iteration 0 & 3.
+            if iteration == 0 || iteration == 3 {
+                let drawerStart = app.coordinate(withNormalizedOffset: CGVector(dx: 0.35, dy: 0.72))
+                let drawerUp = app.coordinate(withNormalizedOffset: CGVector(dx: 0.35, dy: 0.25))
+                for _ in 0..<3 {
+                    drawerStart.press(forDuration: 0.02, thenDragTo: drawerUp)
+                }
+                assertAppAlive("Scroll 50,000-session drawer iteration #\(iteration)")
+                for _ in 0..<3 {
+                    drawerUp.press(forDuration: 0.02, thenDragTo: drawerStart)
+                }
+            }
+
+            // Ping-pong between Session #1 (600 turns / 1,200 msgs), archived metadataOnly session, and Session #0 (1,200 turns / 2,400 msgs).
+            let targetIndex: Int
+            switch iteration % 3 {
+            case 0: targetIndex = 1 // 600-turn mega session
+            case 1: targetIndex = min(3, max(0, sessionRows.count - 1)) // lazy-materialized archive session
+            default: targetIndex = 0 // 1,200-turn mega session
+            }
+            let row = sessionRows.element(boundBy: targetIndex)
+            if row.exists && row.isHittable {
+                row.tap()
             } else {
                 sessionRows.element(boundBy: 0).tap()
             }
-            assertAppAlive("Switch session iteration #\(iteration)")
+            assertAppAlive("Mega session switch iteration #\(iteration)")
 
             let timeline = app.collectionViews["nuwa.timeline.collectionView"]
-            XCTAssertTrue(timeline.waitForExistence(timeout: 8), "Timeline did not render after switching session")
+            XCTAssertTrue(timeline.waitForExistence(timeout: 12), "Timeline failed to load after mega session switch")
             timeline.swipeDown(velocity: .fast)
             timeline.swipeUp(velocity: .fast)
 
-            // 2. Open Context Memory / Session Settings sheet, scroll, and dismiss.
-            if contextBtn.waitForExistence(timeout: 3) && contextBtn.isHittable {
+            // Open Context Memory sheet with 12 compaction spans on even loops.
+            if iteration % 2 == 0, contextBtn.waitForExistence(timeout: 4), contextBtn.isHittable {
                 contextBtn.tap()
                 let closeContext = app.buttons["nuwa.contextSheet.closeButton"]
-                XCTAssertTrue(closeContext.waitForExistence(timeout: 5), "Context sheet failed to open")
+                XCTAssertTrue(closeContext.waitForExistence(timeout: 6), "Context sheet failed to open")
                 app.swipeUp()
                 app.swipeDown()
                 closeContext.tap()
-                assertAppAlive("Dismiss context sheet iteration #\(iteration)")
+                assertAppAlive("Dismiss 12-span context sheet iteration #\(iteration)")
             }
 
-            // 3. Open Drawer -> Settings -> cycle through core Settings subpages & close.
-            openDrawerIfNeeded(drawerButton: drawerBtn, context: "before settings iteration \(iteration)")
-            let settingsBtn = app.buttons["nuwa.drawer.settingsButton"]
-            XCTAssertTrue(settingsBtn.waitForExistence(timeout: 5), "Drawer settings button missing")
-            settingsBtn.tap()
+            if iteration == 2 && newChatBtn.exists && newChatBtn.isHittable {
+                newChatBtn.tap()
+                let welcome = app.otherElements["nuwa.welcome.container"]
+                XCTAssertTrue(welcome.waitForExistence(timeout: 5))
+                assertAppAlive("Push-up new chat during mega ping-pong")
+            }
+        }
 
-            let settingsClose = app.buttons["nuwa.settings.closeButton"]
-            XCTAssertTrue(settingsClose.waitForExistence(timeout: 6), "Settings sheet failed to open")
+        // Exercise live search across 50,000 sessions in the drawer.
+        openDrawerIfNeeded(drawerButton: drawerBtn, context: "before 50k search")
+        let searchField = app.textFields["nuwa.drawer.searchField"]
+        if searchField.waitForExistence(timeout: 5) && searchField.isHittable {
+            searchField.tap()
+            searchField.typeText("SwiftUI")
+            RunLoop.current.run(until: Date().addingTimeInterval(0.6))
+            assertAppAlive("Search across 50,000 sessions")
+        }
+        closeDrawerIfOpen(drawerButton: drawerBtn)
+        assertAppAlive("Close drawer after 50,000-session search")
+    }
 
-            let subpageIDs: [String] = [
-                "nuwa.settings.row.account",
-                "nuwa.settings.row.data",
-                "nuwa.settings.row.location",
-            ]
-            let subpageID = subpageIDs[iteration % subpageIDs.count]
-            let rowBtn = app.buttons[subpageID]
-            if rowBtn.waitForExistence(timeout: 3) && rowBtn.isHittable {
-                rowBtn.tap()
+    // MARK: - 3. Dynamic Visual Mode (Liquid Glass / Smooth), Theme & Font-Size Re-Layout Torture on 1,200 Turns
+
+    func test03_DynamicVisualTierThemeAndFontSizeReLayoutTorture() {
+        let drawerBtn = app.buttons["nuwa.header.drawerButton"]
+        let timeline = app.collectionViews["nuwa.timeline.collectionView"]
+
+        // 1. Switch Visual Mode: visual (Liquid Glass) -> violent scroll -> smooth -> violent scroll -> auto.
+        for mode in ["visual", "smooth", "auto"] {
+            openSettings(drawerButton: drawerBtn)
+            let modeBtn = app.buttons["nuwa.settings.visualMode.\(mode)"]
+            if modeBtn.waitForExistence(timeout: 4) && modeBtn.isHittable {
+                modeBtn.tap()
+                assertAppAlive("Selected visual mode \(mode)")
+            }
+            closeSettingsAndDrawer(drawerButton: drawerBtn)
+
+            XCTAssertTrue(timeline.waitForExistence(timeout: 10))
+            for _ in 0..<4 {
+                timeline.swipeDown(velocity: .fast)
+                timeline.swipeUp(velocity: .fast)
+            }
+            assertAppAlive("Violent scroll on 1,200 turns under visual mode \(mode)")
+        }
+
+        // 2. Switch Font Size (22px -> scroll -> 12px -> scroll -> 16px) & Dark/Light Appearance on 1,200 turns.
+        for fontId in ["22", "12", "16"] {
+            openSettings(drawerButton: drawerBtn)
+            selectSettingsDropdown(rowIdentifier: "nuwa.settings.row.fontSize", optionId: fontId)
+            closeSettingsAndDrawer(drawerButton: drawerBtn)
+
+            XCTAssertTrue(timeline.waitForExistence(timeout: 10))
+            timeline.swipeDown(velocity: .fast)
+            timeline.swipeUp(velocity: .fast)
+            assertAppAlive("Re-layout 1,200 turns at font size \(fontId)px")
+        }
+
+        for themeId in ["dark", "light", "system"] {
+            openSettings(drawerButton: drawerBtn)
+            selectSettingsDropdown(rowIdentifier: "nuwa.settings.row.appearance", optionId: themeId)
+            closeSettingsAndDrawer(drawerButton: drawerBtn)
+
+            XCTAssertTrue(timeline.waitForExistence(timeout: 10))
+            timeline.swipeDown(velocity: .fast)
+            timeline.swipeUp(velocity: .fast)
+            assertAppAlive("Re-render 1,200 turns under appearance \(themeId)")
+        }
+
+        // 3. Cycle through Settings subpages (Account / Data / Location / Feedback).
+        openSettings(drawerButton: drawerBtn)
+        for subpage in ["nuwa.settings.row.account", "nuwa.settings.row.data", "nuwa.settings.row.location"] {
+            let row = app.buttons[subpage]
+            if row.waitForExistence(timeout: 3) && row.isHittable {
+                row.tap()
                 let backBtn = app.buttons["nuwa.settings.backButton"]
                 if backBtn.waitForExistence(timeout: 4) {
                     app.swipeUp()
                     backBtn.tap()
                 }
             }
-            assertAppAlive("Settings subpage navigation iteration #\(iteration)")
-
-            settingsClose.tap()
-            assertAppAlive("Dismiss settings iteration #\(iteration)")
-
-            // Closing Settings returns to the open Drawer; close Drawer cleanly before interacting with main chat.
-            closeDrawerIfOpen(drawerButton: drawerBtn)
-            assertAppAlive("Close drawer after settings iteration #\(iteration)")
-
-            // 4. Toggle composer mode pills & TTS header toggle.
-            if thinkingPill.exists && thinkingPill.isHittable { thinkingPill.tap() }
-            if searchPill.exists && searchPill.isHittable { searchPill.tap() }
-            if ttsBtn.exists && ttsBtn.isHittable { ttsBtn.tap() }
-            assertAppAlive("Toggle pills iteration #\(iteration)")
-
-            // 5. Trigger New Chat push-up transition on every 3rd loop.
-            if iteration % 3 == 2 && newChatBtn.exists && newChatBtn.isHittable {
-                newChatBtn.tap()
-                let welcome = app.otherElements["nuwa.welcome.container"]
-                XCTAssertTrue(welcome.waitForExistence(timeout: 5))
-                assertAppAlive("Push-up new chat iteration #\(iteration)")
-            }
+            assertAppAlive("Settings subpage \(subpage)")
         }
+        closeSettingsAndDrawer(drawerButton: drawerBtn)
     }
 
-    // MARK: - 3. Live Simulated Streaming, Thinking Preview Window & Stop/Complete Stress
+    // MARK: - 4. Concurrent Heavy Streaming + Mid-Stream Violent Scroll, Thinking Preview & Stop Stress
 
-    func test03_LiveStreamingThinkingPreviewAndComposerStress() {
+    func test04_ConcurrentStreamingScrollPreviewAndComposerTorture() {
         let thinkingPill = app.buttons["nuwa.composer.thinkingToggle"]
-        let newChatBtn = app.buttons["nuwa.header.newChatButton"]
+        let timeline = app.collectionViews["nuwa.timeline.collectionView"]
 
-        // Start from a clean new chat so composer typing, sparkles, and live preview are clearly visible.
-        if newChatBtn.waitForExistence(timeout: 5) && newChatBtn.isHittable {
-            newChatBtn.tap()
-        }
-
-        // Ensure DeepThink is enabled so live thinking preview + tri-sparkle animation run.
+        // Stream directly onto the bottom of the 1,200-turn mega session to maximize layout pressure!
         if thinkingPill.waitForExistence(timeout: 5),
            thinkingPill.isHittable,
            (thinkingPill.value as? String) != "on" {
@@ -216,47 +290,74 @@ final class StressTests: XCTestCase {
 
         for round in 1...3 {
             let input = composerInputElement()
-            XCTAssertTrue(input.waitForExistence(timeout: 6), "Composer input not found on round \(round)")
+            XCTAssertTrue(input.waitForExistence(timeout: 8), "Composer input missing on round \(round)")
             input.tap()
-            input.typeText("Stress stream verification round \(round)")
+            input.typeText("Extreme 1200-turn stream stress round \(round)")
 
             let sendBtn = app.buttons["nuwa.composer.sendButton"]
-            XCTAssertTrue(sendBtn.waitForExistence(timeout: 5), "Send button did not appear after typing")
+            XCTAssertTrue(sendBtn.waitForExistence(timeout: 5), "Send button missing after typing")
             sendBtn.tap()
-            assertAppAlive("Started simulated stream round \(round)")
+            assertAppAlive("Started heavy stream onto 1,200-turn session round \(round)")
 
-            // On round 2, test tapping live thinking preview (if visible) or interrupting with Stop.
+            if round == 1 {
+                // Violently scroll up & down WHILE tokens are actively streaming onto a 2,400-message timeline!
+                if timeline.exists {
+                    timeline.swipeDown(velocity: .fast)
+                    timeline.swipeUp(velocity: .fast)
+                }
+                assertAppAlive("Concurrent scroll during active streaming")
+            }
+
             if round == 2 {
+                // Tap live 144pt thinking preview mid-stream to expand, then interrupt with Stop.
                 let preview = app.buttons["nuwa.reply.thinkingPreview"]
                 if preview.waitForExistence(timeout: 3) && preview.isHittable {
                     preview.tap()
                     assertAppAlive("Expanded live thinking preview mid-stream")
                 }
                 let stopBtn = app.buttons["nuwa.composer.stopButton"]
-                if stopBtn.waitForExistence(timeout: 2) && stopBtn.isHittable {
+                if stopBtn.waitForExistence(timeout: 3) && stopBtn.isHittable {
                     stopBtn.tap()
-                    assertAppAlive("Stopped live stream mid-flight")
+                    assertAppAlive("Interrupted live stream mid-flight")
                 }
             } else {
-                // Wait for simulated stream to finish cleanly (stop button disappears).
                 let stopBtn = app.buttons["nuwa.composer.stopButton"]
-                let deadline = Date().addingTimeInterval(10)
+                let deadline = Date().addingTimeInterval(15)
                 while stopBtn.exists && Date() < deadline {
                     RunLoop.current.run(until: Date().addingTimeInterval(0.25))
                 }
-                assertAppAlive("Completed simulated stream round \(round)")
+                assertAppAlive("Completed heavy stream round \(round)")
             }
         }
     }
 
-    // MARK: - 4. Performance Baseline (Clock / CPU / Memory)
+    // MARK: - 5. Performance Baseline #1: 1,200-Turn Scroll + 50,000-Session Drawer + 600-Turn Swap (Auto Tier)
 
-    func test04_PerformanceBaselineScrollAndNavigation() {
-        let timeline = app.collectionViews["nuwa.timeline.collectionView"]
+    func test05_PerformanceBaseline1200TurnsAnd50kHistory() {
+        runPerformanceBenchmark(forceVisualLiquidGlass: false)
+    }
+
+    // MARK: - 6. Performance Baseline #2: Forced Liquid Glass ('visual') Extreme Stress Comparison
+
+    func test06_PerformanceBaselineForcedVisualLiquidGlass() {
+        runPerformanceBenchmark(forceVisualLiquidGlass: true)
+    }
+
+    private func runPerformanceBenchmark(forceVisualLiquidGlass: Bool) {
         let drawerBtn = app.buttons["nuwa.header.drawerButton"]
+        let timeline = app.collectionViews["nuwa.timeline.collectionView"]
         let contextBtn = app.buttons["nuwa.header.contextButton"]
 
-        XCTAssertTrue(timeline.waitForExistence(timeout: 10))
+        XCTAssertTrue(timeline.waitForExistence(timeout: 15))
+
+        if forceVisualLiquidGlass {
+            openSettings(drawerButton: drawerBtn)
+            let visualBtn = app.buttons["nuwa.settings.visualMode.visual"]
+            if visualBtn.waitForExistence(timeout: 4) && visualBtn.isHittable {
+                visualBtn.tap()
+            }
+            closeSettingsAndDrawer(drawerButton: drawerBtn)
+        }
 
         let options = XCTMeasureOptions()
         options.iterationCount = 3
@@ -268,31 +369,80 @@ final class StressTests: XCTestCase {
         ]
 
         measure(metrics: metrics, options: options) {
+            // 1. Rapidly scroll the 1,200-turn mega novel.
             timeline.swipeDown(velocity: .fast)
             timeline.swipeDown(velocity: .fast)
             timeline.swipeUp(velocity: .fast)
             timeline.swipeUp(velocity: .fast)
 
-            if drawerBtn.exists && drawerBtn.isHittable {
-                drawerBtn.tap()
-                let rows = app.buttons.matching(identifier: "nuwa.drawer.sessionRow")
-                if rows.element(boundBy: 0).waitForExistence(timeout: 3) {
-                    rows.element(boundBy: 0).tap()
-                }
+            // 2. Open 50,000-session drawer & switch to 600-turn mega session #1, then switch back to #0.
+            openDrawerIfNeeded(drawerButton: drawerBtn, context: "benchmark switch #1")
+            let rows = app.buttons.matching(identifier: "nuwa.drawer.sessionRow")
+            if rows.element(boundBy: 1).waitForExistence(timeout: 6) && rows.element(boundBy: 1).isHittable {
+                rows.element(boundBy: 1).tap()
+            } else if rows.element(boundBy: 0).exists {
+                rows.element(boundBy: 0).tap()
             }
+            _ = timeline.waitForExistence(timeout: 8)
+            timeline.swipeDown(velocity: .fast)
 
-            if contextBtn.waitForExistence(timeout: 3) && contextBtn.isHittable {
+            openDrawerIfNeeded(drawerButton: drawerBtn, context: "benchmark switch #0")
+            if rows.element(boundBy: 0).waitForExistence(timeout: 6) && rows.element(boundBy: 0).isHittable {
+                rows.element(boundBy: 0).tap()
+            }
+            _ = timeline.waitForExistence(timeout: 8)
+
+            // 3. Open & dismiss 12-span Context Memory sheet.
+            if contextBtn.waitForExistence(timeout: 4) && contextBtn.isHittable {
                 contextBtn.tap()
                 let closeBtn = app.buttons["nuwa.contextSheet.closeButton"]
-                if closeBtn.waitForExistence(timeout: 3) {
+                if closeBtn.waitForExistence(timeout: 4) {
                     closeBtn.tap()
                 }
             }
         }
-        assertAppAlive("Post performance baseline measurement")
+
+        if forceVisualLiquidGlass {
+            openSettings(drawerButton: drawerBtn)
+            let autoBtn = app.buttons["nuwa.settings.visualMode.auto"]
+            if autoBtn.waitForExistence(timeout: 4) && autoBtn.isHittable {
+                autoBtn.tap()
+            }
+            closeSettingsAndDrawer(drawerButton: drawerBtn)
+        }
+        assertAppAlive("Post performance benchmark (forceVisual=\(forceVisualLiquidGlass))")
     }
 
     // MARK: - Helpers
+
+    private func openSettings(drawerButton: XCUIElement) {
+        openDrawerIfNeeded(drawerButton: drawerButton, context: "openSettings")
+        let settingsBtn = app.buttons["nuwa.drawer.settingsButton"]
+        XCTAssertTrue(settingsBtn.waitForExistence(timeout: 6), "Drawer settings button missing")
+        settingsBtn.tap()
+        let closeBtn = app.buttons["nuwa.settings.closeButton"]
+        XCTAssertTrue(closeBtn.waitForExistence(timeout: 6), "Settings sheet failed to open")
+    }
+
+    private func closeSettingsAndDrawer(drawerButton: XCUIElement) {
+        let closeBtn = app.buttons["nuwa.settings.closeButton"]
+        if closeBtn.waitForExistence(timeout: 3) && closeBtn.isHittable {
+            closeBtn.tap()
+        }
+        closeDrawerIfOpen(drawerButton: drawerButton)
+    }
+
+    private func selectSettingsDropdown(rowIdentifier: String, optionId: String) {
+        let row = app.buttons[rowIdentifier]
+        guard row.waitForExistence(timeout: 4) else { return }
+        if !row.isHittable { app.swipeUp() }
+        guard row.isHittable else { return }
+        row.tap()
+        let opt = app.buttons["nuwa.settings.dropdown.\(optionId)"]
+        if opt.waitForExistence(timeout: 3) && opt.isHittable {
+            opt.tap()
+        }
+    }
 
     private func openDrawerIfNeeded(drawerButton: XCUIElement, context: String) {
         let settingsBtn = app.buttons["nuwa.drawer.settingsButton"]
@@ -301,7 +451,7 @@ final class StressTests: XCTestCase {
         }
         XCTAssertTrue(drawerButton.waitForExistence(timeout: 8), "Drawer button missing (\(context))")
         drawerButton.tap()
-        _ = settingsBtn.waitForExistence(timeout: 4)
+        _ = settingsBtn.waitForExistence(timeout: 6)
     }
 
     private func closeDrawerIfOpen(drawerButton: XCUIElement) {
@@ -313,7 +463,7 @@ final class StressTests: XCTestCase {
             let rightEdge = app.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.5))
             rightEdge.tap()
         }
-        let deadline = Date().addingTimeInterval(3)
+        let deadline = Date().addingTimeInterval(4)
         while settingsBtn.exists && settingsBtn.isHittable && Date() < deadline {
             RunLoop.current.run(until: Date().addingTimeInterval(0.15))
         }

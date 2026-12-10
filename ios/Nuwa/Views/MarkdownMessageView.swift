@@ -1303,6 +1303,7 @@ struct ImageLightboxOverlay: View {
                                 .contentShape(Circle())
                         }
                         .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.88))
+                        .accessibilityIdentifier("nuwa.lightbox.closeButton")
                     }
                     .padding(.top, 14)
                     .padding(.trailing, 18)
@@ -1320,6 +1321,7 @@ struct ImageLightboxOverlay: View {
                                 .contentShape(Capsule())
                         }
                         .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.94))
+                        .accessibilityIdentifier("nuwa.lightbox.zoomButton")
 
                         Button(action: onDismiss) {
                             Text("关闭")

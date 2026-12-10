@@ -3661,6 +3661,24 @@ final class ChatStore: ObservableObject {
             scheduleSave(immediate: true)
         }
         guard let record = activeSession, !record.hasLoadedMessages else { return }
+        if NuwaUITestMode.isStressTestEnabled {
+            let loadRev = nextRevision
+            nextRevision &+= 1
+            let capturedRecord = record
+            sessionLoadTask = Task { [weak self] in
+                let loaded = await Task.detached(priority: .userInitiated) {
+                    let session = NuwaUITestMode.materializeSession(from: capturedRecord)
+                    return (session, Self.buildTimeline(for: session, version: loadRev))
+                }.value
+                guard !Task.isCancelled, let self, self.activeSessionId == capturedRecord.id,
+                      let index = self.sessions.firstIndex(where: { $0.id == capturedRecord.id && !$0.hasLoadedMessages })
+                else { return }
+                self.sessionRevisions[capturedRecord.id] = loadRev
+                self.sessions[index] = loaded.0
+                self.activeTimelineCache = loaded.1
+            }
+            return
+        }
         let url = Self.storageURL
         let loadRev = nextRevision
         nextRevision &+= 1
@@ -3695,14 +3713,24 @@ final class ChatStore: ObservableObject {
 
     private func loadAsync() {
         if NuwaUITestMode.isStressTestEnabled {
-            let seeded = NuwaUITestMode.buildStressSessions()
-            self.sessions = seeded
-            for session in seeded {
-                _ = self.bumpSessionRevision(session.id)
+            Task.detached(priority: .userInitiated) { [weak self] in
+                let seeded = NuwaUITestMode.buildStressSessions()
+                let firstTimeline = seeded.first.map { Self.buildTimeline(for: $0, version: 1) }
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    self.sessions = seeded
+                    if let first = seeded.first {
+                        self.sessionRevisions[first.id] = 1
+                        self.nextRevision = 2
+                    }
+                    self.listStore.sync(from: seeded)
+                    self.historyLoaded = true
+                    if let first = seeded.first {
+                        self.activeSessionId = first.id
+                        self.activeTimelineCache = firstTimeline
+                    }
+                }
             }
-            self.listStore.sync(from: seeded)
-            self.historyLoaded = true
-            self.activeSessionId = seeded.first?.id
             return
         }
         let targetURL = Self.storageURL

@@ -3,20 +3,28 @@ name: iOS Firebase Test Lab Stress Tests
 on:
   workflow_dispatch:
     inputs:
+      run_mode:
+        description: 'Execution mode: staged-downgrade (Tier 1 -> Tier 2 -> Tier 3) or single-device'
+        required: false
+        default: 'staged-downgrade'
+        type: choice
+        options:
+          - staged-downgrade
+          - single-device
       device_model:
-        description: 'Firebase Test Lab iOS model ID (leave blank to auto-pick latest available physical iPhone)'
+        description: 'Optional custom model ID (used in single-device mode; blank = auto-pick flagship)'
         required: false
         default: ''
         type: string
       os_version:
-        description: 'iOS version ID (leave blank to auto-pick latest supported version for the chosen model)'
+        description: 'Optional custom OS version ID (used in single-device mode; blank = latest supported)'
         required: false
         default: ''
         type: string
       timeout:
-        description: 'Firebase Test Lab execution timeout (e.g. 15m, 25m)'
+        description: 'Firebase Test Lab per-device execution timeout (e.g. 25m, 30m, 45m)'
         required: false
-        default: '15m'
+        default: '30m'
         type: string
 
 permissions:
@@ -27,9 +35,10 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  firebase-test-lab-ios:
+  build-xcuitest:
+    name: Build & Package XCUITest Bundle (macos-latest)
     runs-on: macos-latest
-    timeout-minutes: 45
+    timeout-minutes: 35
 
     steps:
       - name: Checkout repository
@@ -74,7 +83,7 @@ jobs:
           IOS_SHARE_EXTENSION_PROFILE_BASE64: ${{ secrets.IOS_SHARE_EXTENSION_PROFILE_BASE64 }}
         run: |
           if [ -z "$IOS_DIST_CERT_P12_BASE64" ] || [ -z "$IOS_APPSTORE_PROFILE_BASE64" ] || [ -z "$IOS_SHARE_EXTENSION_PROFILE_BASE64" ]; then
-            echo "Missing required iOS signing secrets (IOS_DIST_CERT_P12_BASE64 / IOS_APPSTORE_PROFILE_BASE64 / IOS_SHARE_EXTENSION_PROFILE_BASE64)."
+            echo "Missing required iOS signing secrets."
             exit 1
           fi
 
@@ -173,155 +182,14 @@ jobs:
             zip -qry "../../ios-tests.zip" Release-iphoneos *.xctestrun
           )
           ls -lh DerivedData/ios-tests.zip
-          unzip -l DerivedData/ios-tests.zip | head -n 40
 
-      - name: Authenticate to Google Cloud
-        uses: google-github-actions/auth@v2
+      - name: Upload ios-tests.zip artifact for tiered real-device runs
+        uses: actions/upload-artifact@v4
         with:
-          credentials_json: ${{ secrets.GCP_SA_KEY }}
-
-      - name: Set up Google Cloud SDK
-        uses: google-github-actions/setup-gcloud@v2
-        with:
-          project_id: nuwa-app
-
-      - name: List Firebase Test Lab iOS models & select real iPhone target
-        id: ftl_device
-        shell: bash
-        env:
-          INPUT_MODEL: ${{ inputs.device_model }}
-          INPUT_VERSION: ${{ inputs.os_version }}
-        run: |
-          echo "=== Available Firebase Test Lab iOS Models ==="
-          gcloud firebase test ios models list --project nuwa-app
-
-          MODELS_JSON="${RUNNER_TEMP}/ftl_ios_models.json"
-          gcloud firebase test ios models list --project nuwa-app --format=json > "$MODELS_JSON"
-
-          RESOLVED=$(python3 - "$MODELS_JSON" "$INPUT_MODEL" "$INPUT_VERSION" <<'PY'
-          import json, sys
-
-          with open(sys.argv[1], "r", encoding="utf-8") as f:
-              models = json.load(f)
-
-          req_model = sys.argv[2].strip()
-          req_ver = sys.argv[3].strip()
-
-          def version_key(v: str):
-              parts = []
-              for tok in v.replace("-", ".").split("."):
-                  try:
-                      parts.append(int(tok))
-                  except ValueError:
-                      parts.append(0)
-              return tuple(parts)
-
-          def valid_versions(m):
-              vers = m.get("supportedVersionIds") or []
-              return [v for v in vers if v]
-
-          def is_iphone(m):
-              mid = (m.get("id") or "").lower()
-              name = (m.get("name") or "").lower()
-              form = (m.get("formFactor") or "").upper()
-              return ("iphone" in mid or "iphone" in name) and form != "TABLET"
-
-          def is_deprecated(m):
-              tags = [t.lower() for t in (m.get("tags") or [])]
-              return any("deprecated" in t for t in tags)
-
-          preferred_order = [
-              "iphone15",
-              "iphone15pro",
-              "iphone16",
-              "iphone16pro",
-              "iphone14pro",
-              "iphone14",
-              "iphone13pro",
-              "iphone13",
-              "iphone12pro",
-              "iphone12",
-              "iphone11pro",
-              "iphone11",
-          ]
-
-          chosen = None
-          if req_model:
-              for m in models:
-                  if (m.get("id") or "").lower() == req_model.lower():
-                      chosen = m
-                      break
-              if chosen is None:
-                  sys.stderr.write(f"Requested model '{req_model}' not found in Firebase Test Lab catalog.\n")
-                  sys.exit(1)
-          else:
-              candidates = [m for m in models if is_iphone(m) and valid_versions(m)]
-              active = [m for m in candidates if not is_deprecated(m)] or candidates
-              by_id = {(m.get("id") or "").lower(): m for m in active}
-              for pref in preferred_order:
-                  if pref in by_id:
-                      chosen = by_id[pref]
-                      break
-              if chosen is None:
-                  # Fallback: pick any default-tagged iPhone or highest-version iPhone
-                  defaults = [m for m in active if any("default" in t.lower() for t in (m.get("tags") or []))]
-                  pool = defaults or active
-                  if not pool:
-                      sys.stderr.write("No available iPhone models with supported OS versions found.\n")
-                      sys.exit(1)
-                  pool.sort(key=lambda m: max((version_key(v) for v in valid_versions(m)), default=(0,)), reverse=True)
-                  chosen = pool[0]
-
-          vers = valid_versions(chosen)
-          if req_ver:
-              if req_ver not in vers:
-                  sys.stderr.write(f"Requested OS version '{req_ver}' not supported for {chosen.get('id')} (supported: {vers}).\n")
-                  sys.exit(1)
-              chosen_ver = req_ver
-          else:
-              chosen_ver = sorted(vers, key=version_key)[-1]
-
-          print(f"{chosen['id']}|{chosen_ver}")
-          PY
-          )
-
-          MODEL_ID="${RESOLVED%%|*}"
-          OS_VERSION="${RESOLVED#*|}"
-          echo "Selected Firebase Test Lab target: model=${MODEL_ID}, version=${OS_VERSION}"
-          echo "model_id=${MODEL_ID}" >> "$GITHUB_OUTPUT"
-          echo "os_version=${OS_VERSION}" >> "$GITHUB_OUTPUT"
-
-      - name: Run XCUITest stress suite on real iPhone (Firebase Test Lab)
-        shell: bash
-        env:
-          MODEL_ID: ${{ steps.ftl_device.outputs.model_id }}
-          OS_VERSION: ${{ steps.ftl_device.outputs.os_version }}
-          TIMEOUT: ${{ inputs.timeout || '15m' }}
-        run: |
-          set +e
-          gcloud firebase test ios run \
-            --project nuwa-app \
-            --test DerivedData/ios-tests.zip \
-            --device "model=${MODEL_ID},version=${OS_VERSION},locale=zh_CN,orientation=portrait" \
-            --timeout "${TIMEOUT}" 2>&1 | tee "${RUNNER_TEMP}/ftl_run.log"
-          FTL_EXIT=${PIPESTATUS[0]}
-          set -e
-
-          GCS_BROWSER_URL=$(grep -Eo 'https://console\.developers\.google\.com/storage/browser/[^]]+' "${RUNNER_TEMP}/ftl_run.log" | head -n 1 || true)
-          if [ -n "$GCS_BROWSER_URL" ]; then
-            GCS_PATH="gs://${GCS_BROWSER_URL#https://console.developers.google.com/storage/browser/}"
-            echo "=== Firebase Test Lab JUnit XML & Performance Metrics ==="
-            for XML_OBJ in $(gcloud storage ls "${GCS_PATH}**/test_result_*.xml" 2>/dev/null || true); do
-              echo "--- ${XML_OBJ} ---"
-              gcloud storage cat "${XML_OBJ}" || true
-            done
-            for LOG_OBJ in $(gcloud storage ls "${GCS_PATH}**/xcodebuild_output.log" 2>/dev/null || true); do
-              echo "--- Metrics & Test Summary (${LOG_OBJ}) ---"
-              gcloud storage cat "${LOG_OBJ}" | grep -E "Test Case '|measured \[|Assertion Failure|error: -\[" || true
-            done
-          fi
-
-          exit "${FTL_EXIT}"
+          name: ios-xcuitest-bundle
+          path: DerivedData/ios-tests.zip
+          retention-days: 1
+          if-no-files-found: error
 
       - name: Cleanup temporary keychain & provisioning profiles
         if: always()
@@ -339,3 +207,416 @@ jobs:
           if [ -n "$SHARE_PROFILE_UUID" ]; then
             rm -f ~/Library/MobileDevice/Provisioning\ Profiles/"${SHARE_PROFILE_UUID}.mobileprovision"
           fi
+
+  tier1-flagship:
+    name: "Tier 1 (Flagship 8GB): iPhone 16 Pro / iOS 18.3"
+    needs: build-xcuitest
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+
+    steps:
+      - name: Download ios-tests.zip
+        uses: actions/download-artifact@v4
+        with:
+          name: ios-xcuitest-bundle
+          path: DerivedData
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - name: Set up Google Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+        with:
+          project_id: nuwa-app
+
+      - name: List models & run Tier 1 extreme stress test
+        shell: bash
+        env:
+          TIER_KEY: tier1
+          TIER_LABEL: "Tier 1 · iPhone 16 Pro (8GB)"
+          REQ_MODE: ${{ inputs.run_mode || 'staged-downgrade' }}
+          INPUT_MODEL: ${{ inputs.device_model }}
+          INPUT_VERSION: ${{ inputs.os_version }}
+          DEFAULT_MODEL: iphone16pro
+          DEFAULT_VERSION: "18.3"
+          TIMEOUT: ${{ inputs.timeout || '30m' }}
+        run: |
+          echo "=== Available Firebase Test Lab iOS Models ==="
+          gcloud firebase test ios models list --project nuwa-app
+
+          MODEL_ID="${DEFAULT_MODEL}"
+          OS_VERSION="${DEFAULT_VERSION}"
+          if [ "${REQ_MODE}" = "single-device" ]; then
+            if [ -n "${INPUT_MODEL}" ]; then MODEL_ID="${INPUT_MODEL}"; fi
+            if [ -n "${INPUT_VERSION}" ]; then OS_VERSION="${INPUT_VERSION}"; fi
+          fi
+
+          echo "Running ${TIER_LABEL} -> model=${MODEL_ID}, version=${OS_VERSION}, timeout=${TIMEOUT}"
+          set +e
+          gcloud firebase test ios run \
+            --project nuwa-app \
+            --test DerivedData/ios-tests.zip \
+            --device "model=${MODEL_ID},version=${OS_VERSION},locale=zh_CN,orientation=portrait" \
+            --timeout "${TIMEOUT}" 2>&1 | tee "${RUNNER_TEMP}/ftl_run.log"
+          FTL_EXIT=${PIPESTATUS[0]}
+          set -e
+
+          GCS_BROWSER_URL=$(grep -Eo 'https://console\.developers\.google\.com/storage/browser/[^]]+' "${RUNNER_TEMP}/ftl_run.log" | head -n 1 || true)
+          CONSOLE_URL=$(grep -Eo 'https://console\.firebase\.google\.com/project/[^ ]+' "${RUNNER_TEMP}/ftl_run.log" | head -n 1 || true)
+          XML_OUT="${RUNNER_TEMP}/junit.xml"
+          LOG_OUT="${RUNNER_TEMP}/xcodebuild.log"
+          : > "${XML_OUT}"
+          : > "${LOG_OUT}"
+
+          if [ -n "$GCS_BROWSER_URL" ]; then
+            GCS_PATH="gs://${GCS_BROWSER_URL#https://console.developers.google.com/storage/browser/}"
+            for XML_OBJ in $(gcloud storage ls "${GCS_PATH}**/test_result_*.xml" 2>/dev/null || true); do
+              gcloud storage cat "${XML_OBJ}" > "${XML_OUT}" || true
+              cat "${XML_OUT}"
+            done
+            for LOG_OBJ in $(gcloud storage ls "${GCS_PATH}**/xcodebuild_output.log" 2>/dev/null || true); do
+              gcloud storage cat "${LOG_OBJ}" > "${LOG_OUT}" || true
+              echo "--- Test Cases & Performance Metrics ---"
+              grep -E "Test Case '|measured \[|Assertion Failure|error: -\[" "${LOG_OUT}" || true
+            done
+          fi
+
+          python3 - "${TIER_KEY}" "${TIER_LABEL}" "${MODEL_ID}" "${OS_VERSION}" "${FTL_EXIT}" "${CONSOLE_URL}" "${XML_OUT}" "${LOG_OUT}" <<'PY'
+          import json, re, sys, xml.etree.ElementTree as ET
+          tier_key, tier_label, model, version, exit_code, console_url, xml_path, log_path = sys.argv[1:9]
+          cases = []
+          try:
+              tree = ET.parse(xml_path)
+              for tc in tree.findall(".//testcase"):
+                  fail = tc.find("failure")
+                  cases.append({
+                      "name": tc.attrib.get("name", ""),
+                      "time": float(tc.attrib.get("time", "0") or 0),
+                      "passed": fail is None,
+                      "failure": (fail.text or "").strip() if fail is not None else "",
+                  })
+          except Exception:
+              pass
+          metrics = {}
+          try:
+              text = open(log_path, encoding="utf-8", errors="replace").read()
+              pat = re.compile(r"Test Case '-\[NuwaUITests\.StressTests ([^\]]+)\]' measured \[([^\]]+)\] average: ([-0-9.]+), relative standard deviation: ([-0-9.]+)%")
+              for m in pat.finditer(text):
+                  tc_name, metric_name, avg, rsd = m.group(1), m.group(2), float(m.group(3)), float(m.group(4))
+                  metrics.setdefault(tc_name, {})[metric_name] = {"avg": avg, "rsd": rsd}
+          except Exception:
+              pass
+          out = {
+              "tier_key": tier_key,
+              "tier_label": tier_label,
+              "model": model,
+              "version": version,
+              "exit_code": int(exit_code),
+              "console_url": console_url,
+              "cases": cases,
+              "metrics": metrics,
+          }
+          with open(f"metrics-{tier_key}.json", "w", encoding="utf-8") as f:
+              json.dump(out, f, ensure_ascii=False, indent=2)
+          PY
+
+          exit "${FTL_EXIT}"
+
+      - name: Upload Tier 1 metrics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: metrics-tier1
+          path: metrics-tier1.json
+          retention-days: 7
+          if-no-files-found: ignore
+
+  tier2-downgrade-4gb-ios18:
+    name: "Tier 2 (Downgrade 4GB): iPhone SE 3 / iOS 18.4"
+    needs: tier1-flagship
+    if: ${{ (inputs.run_mode || 'staged-downgrade') != 'single-device' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+
+    steps:
+      - name: Download ios-tests.zip
+        uses: actions/download-artifact@v4
+        with:
+          name: ios-xcuitest-bundle
+          path: DerivedData
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - name: Set up Google Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+        with:
+          project_id: nuwa-app
+
+      - name: Run Tier 2 downgrade extreme stress test (4GB RAM / iOS 18.4)
+        shell: bash
+        env:
+          TIER_KEY: tier2
+          TIER_LABEL: "Tier 2 · iPhone SE 3 (4GB / iOS 18.4)"
+          MODEL_ID: iphonese3
+          OS_VERSION: "18.4"
+          TIMEOUT: ${{ inputs.timeout || '30m' }}
+        run: |
+          echo "Tier 1 passed! Downgrading to ${TIER_LABEL} (model=${MODEL_ID}, version=${OS_VERSION})"
+          set +e
+          gcloud firebase test ios run \
+            --project nuwa-app \
+            --test DerivedData/ios-tests.zip \
+            --device "model=${MODEL_ID},version=${OS_VERSION},locale=zh_CN,orientation=portrait" \
+            --timeout "${TIMEOUT}" 2>&1 | tee "${RUNNER_TEMP}/ftl_run.log"
+          FTL_EXIT=${PIPESTATUS[0]}
+          set -e
+
+          GCS_BROWSER_URL=$(grep -Eo 'https://console\.developers\.google\.com/storage/browser/[^]]+' "${RUNNER_TEMP}/ftl_run.log" | head -n 1 || true)
+          CONSOLE_URL=$(grep -Eo 'https://console\.firebase\.google\.com/project/[^ ]+' "${RUNNER_TEMP}/ftl_run.log" | head -n 1 || true)
+          XML_OUT="${RUNNER_TEMP}/junit.xml"
+          LOG_OUT="${RUNNER_TEMP}/xcodebuild.log"
+          : > "${XML_OUT}"
+          : > "${LOG_OUT}"
+
+          if [ -n "$GCS_BROWSER_URL" ]; then
+            GCS_PATH="gs://${GCS_BROWSER_URL#https://console.developers.google.com/storage/browser/}"
+            for XML_OBJ in $(gcloud storage ls "${GCS_PATH}**/test_result_*.xml" 2>/dev/null || true); do
+              gcloud storage cat "${XML_OBJ}" > "${XML_OUT}" || true
+              cat "${XML_OUT}"
+            done
+            for LOG_OBJ in $(gcloud storage ls "${GCS_PATH}**/xcodebuild_output.log" 2>/dev/null || true); do
+              gcloud storage cat "${LOG_OBJ}" > "${LOG_OUT}" || true
+              echo "--- Test Cases & Performance Metrics ---"
+              grep -E "Test Case '|measured \[|Assertion Failure|error: -\[" "${LOG_OUT}" || true
+            done
+          fi
+
+          python3 - "${TIER_KEY}" "${TIER_LABEL}" "${MODEL_ID}" "${OS_VERSION}" "${FTL_EXIT}" "${CONSOLE_URL}" "${XML_OUT}" "${LOG_OUT}" <<'PY'
+          import json, re, sys, xml.etree.ElementTree as ET
+          tier_key, tier_label, model, version, exit_code, console_url, xml_path, log_path = sys.argv[1:9]
+          cases = []
+          try:
+              tree = ET.parse(xml_path)
+              for tc in tree.findall(".//testcase"):
+                  fail = tc.find("failure")
+                  cases.append({
+                      "name": tc.attrib.get("name", ""),
+                      "time": float(tc.attrib.get("time", "0") or 0),
+                      "passed": fail is None,
+                      "failure": (fail.text or "").strip() if fail is not None else "",
+                  })
+          except Exception:
+              pass
+          metrics = {}
+          try:
+              text = open(log_path, encoding="utf-8", errors="replace").read()
+              pat = re.compile(r"Test Case '-\[NuwaUITests\.StressTests ([^\]]+)\]' measured \[([^\]]+)\] average: ([-0-9.]+), relative standard deviation: ([-0-9.]+)%")
+              for m in pat.finditer(text):
+                  tc_name, metric_name, avg, rsd = m.group(1), m.group(2), float(m.group(3)), float(m.group(4))
+                  metrics.setdefault(tc_name, {})[metric_name] = {"avg": avg, "rsd": rsd}
+          except Exception:
+              pass
+          out = {
+              "tier_key": tier_key,
+              "tier_label": tier_label,
+              "model": model,
+              "version": version,
+              "exit_code": int(exit_code),
+              "console_url": console_url,
+              "cases": cases,
+              "metrics": metrics,
+          }
+          with open(f"metrics-{tier_key}.json", "w", encoding="utf-8") as f:
+              json.dump(out, f, ensure_ascii=False, indent=2)
+          PY
+
+          exit "${FTL_EXIT}"
+
+      - name: Upload Tier 2 metrics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: metrics-tier2
+          path: metrics-tier2.json
+          retention-days: 7
+          if-no-files-found: ignore
+
+  tier3-extreme-4gb-ios26:
+    name: "Tier 3 (Extreme 4GB + iOS 26): iPhone SE 3 / iOS 26.3"
+    needs: tier2-downgrade-4gb-ios18
+    if: ${{ (inputs.run_mode || 'staged-downgrade') != 'single-device' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+
+    steps:
+      - name: Download ios-tests.zip
+        uses: actions/download-artifact@v4
+        with:
+          name: ios-xcuitest-bundle
+          path: DerivedData
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - name: Set up Google Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+        with:
+          project_id: nuwa-app
+
+      - name: Run Tier 3 extreme downgrade stress test (4GB RAM / iOS 26.3)
+        shell: bash
+        env:
+          TIER_KEY: tier3
+          TIER_LABEL: "Tier 3 · iPhone SE 3 (4GB / iOS 26.3)"
+          MODEL_ID: iphonese3
+          OS_VERSION: "26.3"
+          TIMEOUT: ${{ inputs.timeout || '30m' }}
+        run: |
+          echo "Tier 2 passed! Downgrading to extreme tier ${TIER_LABEL} (model=${MODEL_ID}, version=${OS_VERSION})"
+          set +e
+          gcloud firebase test ios run \
+            --project nuwa-app \
+            --test DerivedData/ios-tests.zip \
+            --device "model=${MODEL_ID},version=${OS_VERSION},locale=zh_CN,orientation=portrait" \
+            --timeout "${TIMEOUT}" 2>&1 | tee "${RUNNER_TEMP}/ftl_run.log"
+          FTL_EXIT=${PIPESTATUS[0]}
+          set -e
+
+          GCS_BROWSER_URL=$(grep -Eo 'https://console\.developers\.google\.com/storage/browser/[^]]+' "${RUNNER_TEMP}/ftl_run.log" | head -n 1 || true)
+          CONSOLE_URL=$(grep -Eo 'https://console\.firebase\.google\.com/project/[^ ]+' "${RUNNER_TEMP}/ftl_run.log" | head -n 1 || true)
+          XML_OUT="${RUNNER_TEMP}/junit.xml"
+          LOG_OUT="${RUNNER_TEMP}/xcodebuild.log"
+          : > "${XML_OUT}"
+          : > "${LOG_OUT}"
+
+          if [ -n "$GCS_BROWSER_URL" ]; then
+            GCS_PATH="gs://${GCS_BROWSER_URL#https://console.developers.google.com/storage/browser/}"
+            for XML_OBJ in $(gcloud storage ls "${GCS_PATH}**/test_result_*.xml" 2>/dev/null || true); do
+              gcloud storage cat "${XML_OBJ}" > "${XML_OUT}" || true
+              cat "${XML_OUT}"
+            done
+            for LOG_OBJ in $(gcloud storage ls "${GCS_PATH}**/xcodebuild_output.log" 2>/dev/null || true); do
+              gcloud storage cat "${LOG_OBJ}" > "${LOG_OUT}" || true
+              echo "--- Test Cases & Performance Metrics ---"
+              grep -E "Test Case '|measured \[|Assertion Failure|error: -\[" "${LOG_OUT}" || true
+            done
+          fi
+
+          python3 - "${TIER_KEY}" "${TIER_LABEL}" "${MODEL_ID}" "${OS_VERSION}" "${FTL_EXIT}" "${CONSOLE_URL}" "${XML_OUT}" "${LOG_OUT}" <<'PY'
+          import json, re, sys, xml.etree.ElementTree as ET
+          tier_key, tier_label, model, version, exit_code, console_url, xml_path, log_path = sys.argv[1:9]
+          cases = []
+          try:
+              tree = ET.parse(xml_path)
+              for tc in tree.findall(".//testcase"):
+                  fail = tc.find("failure")
+                  cases.append({
+                      "name": tc.attrib.get("name", ""),
+                      "time": float(tc.attrib.get("time", "0") or 0),
+                      "passed": fail is None,
+                      "failure": (fail.text or "").strip() if fail is not None else "",
+                  })
+          except Exception:
+              pass
+          metrics = {}
+          try:
+              text = open(log_path, encoding="utf-8", errors="replace").read()
+              pat = re.compile(r"Test Case '-\[NuwaUITests\.StressTests ([^\]]+)\]' measured \[([^\]]+)\] average: ([-0-9.]+), relative standard deviation: ([-0-9.]+)%")
+              for m in pat.finditer(text):
+                  tc_name, metric_name, avg, rsd = m.group(1), m.group(2), float(m.group(3)), float(m.group(4))
+                  metrics.setdefault(tc_name, {})[metric_name] = {"avg": avg, "rsd": rsd}
+          except Exception:
+              pass
+          out = {
+              "tier_key": tier_key,
+              "tier_label": tier_label,
+              "model": model,
+              "version": version,
+              "exit_code": int(exit_code),
+              "console_url": console_url,
+              "cases": cases,
+              "metrics": metrics,
+          }
+          with open(f"metrics-{tier_key}.json", "w", encoding="utf-8") as f:
+              json.dump(out, f, ensure_ascii=False, indent=2)
+          PY
+
+          exit "${FTL_EXIT}"
+
+      - name: Upload Tier 3 metrics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: metrics-tier3
+          path: metrics-tier3.json
+          retention-days: 7
+          if-no-files-found: ignore
+
+  downgrade-report:
+    name: Cross-Tier Degradation Summary Report
+    needs: [tier1-flagship, tier2-downgrade-4gb-ios18, tier3-extreme-4gb-ios26]
+    if: always()
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download tier metrics
+        uses: actions/download-artifact@v4
+        with:
+          pattern: metrics-tier*
+          path: tier-metrics
+          merge-multiple: true
+
+      - name: Generate side-by-side downgrade benchmark report
+        shell: bash
+        run: |
+          python3 - <<'PY' | tee -a "${GITHUB_STEP_SUMMARY}"
+          import glob, json
+
+          files = sorted(glob.glob("tier-metrics/metrics-tier*.json"))
+          print("## iOS Progressive Downgrade Extreme Stress Report")
+          print("")
+          print("Workload: **1,200 turns (2,400 msgs) + 500 distinct 1600×1200 images + 240 files + 600-turn/150-img secondary session + 50,000 archive sessions**")
+          print("")
+          if not files:
+              print("_No tier metric artifacts produced._")
+              raise SystemExit(0)
+
+          rows = [json.load(open(f, encoding="utf-8")) for f in files]
+          print("| Tier | Device / OS | Pass/Total | Auto Peak RAM | Auto CPU Time | Auto Clock | Forced Visual Peak RAM | Forced Visual CPU | Report |")
+          print("| --- | --- | :---: | ---: | ---: | ---: | ---: | ---: | --- |")
+          for r in rows:
+              cases = r.get("cases") or []
+              passed = sum(1 for c in cases if c.get("passed"))
+              total = len(cases)
+              m_auto = (r.get("metrics") or {}).get("test05_PerformanceBaseline1200TurnsAnd50kHistory", {})
+              m_vis = (r.get("metrics") or {}).get("test06_PerformanceBaselineForcedVisualLiquidGlass", {})
+              def fmt_mb(d, k):
+                  v = d.get(k, {}).get("avg")
+                  return f"{v/1024:.1f} MB" if isinstance(v, (int, float)) else "-"
+              def fmt_s(d, k):
+                  v = d.get(k, {}).get("avg")
+                  return f"{v:.2f} s" if isinstance(v, (int, float)) else "-"
+              url = r.get("console_url") or ""
+              link = f"[Console]({url})" if url else "-"
+              status_icon = "✅" if r.get("exit_code") == 0 else "❌"
+              print(
+                  f"| {status_icon} {r['tier_label']} | `{r['model']} / {r['version']}` | {passed}/{total} | "
+                  f"{fmt_mb(m_auto, 'Memory Peak Physical (nuwa), kB')} | {fmt_s(m_auto, 'CPU Time (nuwa), s')} | {fmt_s(m_auto, 'Clock Monotonic Time, s')} | "
+                  f"{fmt_mb(m_vis, 'Memory Peak Physical (nuwa), kB')} | {fmt_s(m_vis, 'CPU Time (nuwa), s')} | {link} |"
+              )
+          print("")
+          for r in rows:
+              fails = [c for c in (r.get("cases") or []) if not c.get("passed")]
+              if fails:
+                  print(f"### Failures in {r['tier_label']}")
+                  for f in fails:
+                      print(f"- `{f['name']}` ({f['time']:.1f}s): {f['failure']}")
+                  print("")
+          PY
