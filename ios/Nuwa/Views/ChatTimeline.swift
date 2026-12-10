@@ -219,7 +219,9 @@ private struct TimelineCollection<Row: View>: UIViewRepresentable {
         #if compiler(>=6.2)
         if #available(iOS 26.0, *), usesSystemSafeAreaBars {
             view.contentInsetAdjustmentBehavior = .scrollableAxes
-            let useSoftEdge = visualTier == .visual
+            // On ≤4GB devices, keep native Liquid Glass chrome buttons while skipping dual full-width
+            // soft edge-blur passes during scrolling to prevent iOS 26 GPU/CPU spikes.
+            let useSoftEdge = visualTier == .visual && !ChatMemoryBudget.isConstrainedDevice
             view.topEdgeEffect.isHidden = !useSoftEdge
             view.topEdgeEffect.style = useSoftEdge ? .soft : .hard
             view.bottomEdgeEffect.isHidden = !useSoftEdge
@@ -349,7 +351,7 @@ private struct TimelineCollection<Row: View>: UIViewRepresentable {
             #if compiler(>=6.2)
             if #available(iOS 26.0, *), updated.usesSystemSafeAreaBars, renderedVisualTier != updated.visualTier {
                 renderedVisualTier = updated.visualTier
-                let useSoftEdge = updated.visualTier == .visual
+                let useSoftEdge = updated.visualTier == .visual && !ChatMemoryBudget.isConstrainedDevice
                 view.topEdgeEffect.isHidden = !useSoftEdge
                 view.topEdgeEffect.style = useSoftEdge ? .soft : .hard
                 view.bottomEdgeEffect.isHidden = !useSoftEdge

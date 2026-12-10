@@ -54,6 +54,7 @@ struct NuwaApp: App {
                 AttachmentStore.purgeThumbnailCache()
                 MarkdownMessageView.purgeRenderCaches()
                 LatexParser.purgeCache()
+                ContextCompaction.purgeTokenCache()
                 URLCache.shared.removeAllCachedResponses()
                 chatStore.handleMemoryWarning()
             }

@@ -218,7 +218,7 @@ final class DraftStore: ObservableObject {
 }
 
 /// Lightweight sidebar metadata (mirrors Android SessionSummary) — NEVER changes during streaming deltas!
-struct SessionSummaryItem: Identifiable, Equatable {
+struct SessionSummaryItem: Identifiable, Equatable, Sendable {
     let id: UUID
     let title: String
     let updatedAt: Date
@@ -226,28 +226,225 @@ struct SessionSummaryItem: Identifiable, Equatable {
     let pinnedAt: Date?
 }
 
+/// Pre-grouped sidebar bucket computed once per list mutation using O(1)-amortized monotonic month tracking
+/// (zero per-render `DateFormatter` storms across 50,000+ historical sessions).
+struct SessionBucket: Identifiable, Equatable, Sendable {
+    enum Kind: Hashable, Sendable {
+        case pinned
+        case today
+        case yesterday
+        case last7Days
+        case last30Days
+        case month(String)
+
+        var id: String {
+            switch self {
+            case .pinned: return "pinned"
+            case .today: return "today"
+            case .yesterday: return "yesterday"
+            case .last7Days: return "7days"
+            case .last30Days: return "30days"
+            case .month(let ym): return "month-\(ym)"
+            }
+        }
+
+        func localizedTitle(locale: AppLocale) -> String {
+            let isEn = locale == .enUS
+            switch self {
+            case .pinned: return isEn ? "Pinned" : "置顶"
+            case .today: return isEn ? "Today" : "今天"
+            case .yesterday: return isEn ? "Yesterday" : "昨天"
+            case .last7Days: return isEn ? "Last 7 Days" : "7 天内"
+            case .last30Days: return isEn ? "Last 30 Days" : "30 天内"
+            case .month(let ym): return ym
+            }
+        }
+    }
+
+    let kind: Kind
+    let sessions: [SessionSummaryItem]
+    var id: String { kind.id }
+}
+
+struct SessionListSnapshot: Sendable {
+    let summaries: [SessionSummaryItem]
+    let buckets: [SessionBucket]
+}
+
 /// Isolated sidebar list store so streaming tokens NEVER trigger sidebar re-sorts or date grouping!
 @MainActor
 final class SessionListStore: ObservableObject {
     @Published private(set) var summaries: [SessionSummaryItem] = []
+    private(set) var defaultBuckets: [SessionBucket] = []
+    @Published private(set) var revision: UInt64 = 0
 
-    func sync(from sessions: [ChatSession]) {
-        let next = sessions.sorted { lhs, rhs in
-            let pinA = lhs.isPinned ? (lhs.pinnedAt ?? lhs.updatedAt).timeIntervalSince1970 : 0
-            let pinB = rhs.isPinned ? (rhs.pinnedAt ?? rhs.updatedAt).timeIntervalSince1970 : 0
-            if pinA != pinB { return pinA > pinB }
-            return lhs.updatedAt.timeIntervalSinceReferenceDate > rhs.updatedAt.timeIntervalSinceReferenceDate
-        }.map { s in
-            SessionSummaryItem(
+    private var syncGeneration: UInt64 = 0
+    private static let syncQueue = DispatchQueue(label: "com.rankchord.nuwa.sessionListSync", qos: .userInitiated)
+
+    nonisolated private static func sortKey(_ item: SessionSummaryItem) -> (pin: TimeInterval, updated: TimeInterval) {
+        let pin = item.isPinned ? (item.pinnedAt ?? item.updatedAt).timeIntervalSince1970 : 0
+        return (pin, item.updatedAt.timeIntervalSinceReferenceDate)
+    }
+
+    nonisolated private static func isOrderedBefore(_ lhs: SessionSummaryItem, _ rhs: SessionSummaryItem) -> Bool {
+        let a = sortKey(lhs)
+        let b = sortKey(rhs)
+        if a.pin != b.pin { return a.pin > b.pin }
+        return a.updated > b.updated
+    }
+
+    /// Groups pre-sorted summaries into Pinned / Today / Yesterday / 7d / 30d / yyyy-MM buckets.
+    /// Caches the active Gregorian month interval so 50,000 sorted sessions across 48 months
+    /// invoke `Calendar` ~48 times total instead of calling `DateFormatter` ~47,000 times.
+    nonisolated static func groupSummaries(_ items: [SessionSummaryItem], now: Date = Date()) -> [SessionBucket] {
+        guard !items.isEmpty else { return [] }
+        let localCal = Calendar.current
+        let todayStart = localCal.startOfDay(for: now)
+        let yesterdayStart = localCal.date(byAdding: .day, value: -1, to: todayStart) ?? todayStart
+        let weekStart = localCal.date(byAdding: .day, value: -7, to: todayStart) ?? todayStart
+        let monthStart = localCal.date(byAdding: .day, value: -30, to: todayStart) ?? todayStart
+        let todayStartTs = todayStart.timeIntervalSinceReferenceDate
+        let yesterdayStartTs = yesterdayStart.timeIntervalSinceReferenceDate
+        let weekStartTs = weekStart.timeIntervalSinceReferenceDate
+        let monthStartTs = monthStart.timeIntervalSinceReferenceDate
+
+        var pinned: [SessionSummaryItem] = []
+        var today: [SessionSummaryItem] = []
+        var yesterday: [SessionSummaryItem] = []
+        var last7Days: [SessionSummaryItem] = []
+        var last30Days: [SessionSummaryItem] = []
+
+        var monthlyLabels: [String] = []
+        var monthlyLists: [[SessionSummaryItem]] = []
+        var monthlyIndexByLabel: [String: Int] = [:]
+
+        var gregorian = Calendar(identifier: .gregorian)
+        gregorian.timeZone = localCal.timeZone
+        var cachedMonthStartTs = Double.greatestFiniteMagnitude
+        var cachedMonthEndTs = -Double.greatestFiniteMagnitude
+        var cachedMonthLabel = ""
+        var cachedMonthBucketIdx = -1
+
+        for s in items {
+            if s.isPinned {
+                pinned.append(s)
+                continue
+            }
+            let updatedTs = s.updatedAt.timeIntervalSinceReferenceDate
+            if updatedTs >= todayStartTs {
+                today.append(s)
+            } else if updatedTs >= yesterdayStartTs {
+                yesterday.append(s)
+            } else if updatedTs >= weekStartTs {
+                last7Days.append(s)
+            } else if updatedTs >= monthStartTs {
+                last30Days.append(s)
+            } else {
+                if updatedTs >= cachedMonthStartTs && updatedTs < cachedMonthEndTs && cachedMonthBucketIdx >= 0 {
+                    monthlyLists[cachedMonthBucketIdx].append(s)
+                } else {
+                    let comps = gregorian.dateComponents([.year, .month], from: s.updatedAt)
+                    let year = comps.year ?? 1970
+                    let month = comps.month ?? 1
+                    let label = month < 10 ? "\(year)-0\(month)" : "\(year)-\(month)"
+                    if let mStart = gregorian.date(from: DateComponents(year: year, month: month, day: 1)),
+                       let mEnd = gregorian.date(byAdding: .month, value: 1, to: mStart) {
+                        cachedMonthStartTs = mStart.timeIntervalSinceReferenceDate
+                        cachedMonthEndTs = mEnd.timeIntervalSinceReferenceDate
+                    } else {
+                        cachedMonthStartTs = Double.greatestFiniteMagnitude
+                        cachedMonthEndTs = -Double.greatestFiniteMagnitude
+                    }
+                    cachedMonthLabel = label
+                    if let existingIdx = monthlyIndexByLabel[label] {
+                        monthlyLists[existingIdx].append(s)
+                        cachedMonthBucketIdx = existingIdx
+                    } else {
+                        let newIdx = monthlyLists.count
+                        monthlyLabels.append(label)
+                        monthlyLists.append([s])
+                        monthlyIndexByLabel[label] = newIdx
+                        cachedMonthBucketIdx = newIdx
+                    }
+                }
+            }
+        }
+        _ = cachedMonthLabel
+
+        var buckets: [SessionBucket] = []
+        buckets.reserveCapacity(5 + monthlyLabels.count)
+        if !pinned.isEmpty { buckets.append(SessionBucket(kind: .pinned, sessions: pinned)) }
+        if !today.isEmpty { buckets.append(SessionBucket(kind: .today, sessions: today)) }
+        if !yesterday.isEmpty { buckets.append(SessionBucket(kind: .yesterday, sessions: yesterday)) }
+        if !last7Days.isEmpty { buckets.append(SessionBucket(kind: .last7Days, sessions: last7Days)) }
+        if !last30Days.isEmpty { buckets.append(SessionBucket(kind: .last30Days, sessions: last30Days)) }
+        for idx in monthlyLabels.indices where !monthlyLists[idx].isEmpty {
+            buckets.append(SessionBucket(kind: .month(monthlyLabels[idx]), sessions: monthlyLists[idx]))
+        }
+        return buckets
+    }
+
+    nonisolated static func buildSnapshot(from sessions: [ChatSession]) -> SessionListSnapshot {
+        var items: [SessionSummaryItem] = []
+        items.reserveCapacity(sessions.count)
+        var alreadySorted = true
+        var prevPin = Double.greatestFiniteMagnitude
+        var prevUpdated = Double.greatestFiniteMagnitude
+
+        for s in sessions {
+            let item = SessionSummaryItem(
                 id: s.id,
                 title: s.title,
                 updatedAt: s.updatedAt,
                 isPinned: s.isPinned,
                 pinnedAt: s.pinnedAt
             )
+            if alreadySorted {
+                let k = sortKey(item)
+                if k.pin > prevPin || (k.pin == prevPin && k.updated > prevUpdated) {
+                    alreadySorted = false
+                }
+                prevPin = k.pin
+                prevUpdated = k.updated
+            }
+            items.append(item)
         }
-        if next != summaries {
-            summaries = next
+
+        if !alreadySorted {
+            items.sort(by: isOrderedBefore)
+        }
+        let buckets = groupSummaries(items)
+        return SessionListSnapshot(summaries: items, buckets: buckets)
+    }
+
+    func applySnapshot(_ snapshot: SessionListSnapshot) {
+        syncGeneration &+= 1
+        summaries = snapshot.summaries
+        defaultBuckets = snapshot.buckets
+        revision &+= 1
+    }
+
+    func sync(from sessions: [ChatSession]) {
+        syncGeneration &+= 1
+        let gen = syncGeneration
+        if sessions.count <= 512 {
+            let snap = Self.buildSnapshot(from: sessions)
+            if snap.summaries != summaries || defaultBuckets.isEmpty != snap.buckets.isEmpty {
+                summaries = snap.summaries
+                defaultBuckets = snap.buckets
+                revision &+= 1
+            }
+            return
+        }
+        let captured = sessions
+        Self.syncQueue.async { [weak self] in
+            let snap = Self.buildSnapshot(from: captured)
+            Task { @MainActor [weak self] in
+                guard let self, self.syncGeneration == gen else { return }
+                self.summaries = snap.summaries
+                self.defaultBuckets = snap.buckets
+                self.revision &+= 1
+            }
         }
     }
 }
@@ -285,7 +482,6 @@ final class ChatStore: ObservableObject {
         didSet {
             guard oldValue != activeSessionId else { return }
             cachedActiveIndex = nil
-            activeTimelineCache = nil
             loadActiveSessionIfNeeded()
         }
     }
@@ -323,8 +519,12 @@ final class ChatStore: ObservableObject {
     private var consumedShareTokens = Set<String>()
     private var committingImport = false
     private var saveDeferredByImport = false
-    private var activeTimelineCache: ActiveTimeline?
+    private var timelineCache: [UUID: ActiveTimeline] = [:]
+    private var timelineCacheOrder: [UUID] = []
+    private static let maxCachedTimelines = ChatMemoryBudget.isConstrainedDevice ? 2 : 4
     private var cachedActiveIndex: Int?
+    private var sessionIndexById: [UUID: Int] = [:]
+    private var loadedSessionIds: Set<UUID> = []
     private var sessionRevisions: [UUID: UInt64] = [:]
     private var persistedRevisions: [UUID: UInt64] = [:]
     private var nextRevision: UInt64 = 1
@@ -421,6 +621,80 @@ final class ChatStore: ObservableObject {
         return true
     }
 
+    private func rebuildSessionIndexMap() {
+        var map = [UUID: Int](minimumCapacity: sessions.count)
+        var loaded = Set<UUID>()
+        for (i, s) in sessions.enumerated() {
+            map[s.id] = i
+            if s.hasLoadedMessages {
+                loaded.insert(s.id)
+            }
+        }
+        sessionIndexById = map
+        loadedSessionIds = loaded
+    }
+
+    func sessionIndex(for id: UUID) -> Int? {
+        if let idx = sessionIndexById[id],
+           sessions.indices.contains(idx),
+           sessions[idx].id == id {
+            return idx
+        }
+        if sessionIndexById.count != sessions.count || sessionIndexById[id] != nil {
+            rebuildSessionIndexMap()
+            if let idx = sessionIndexById[id],
+               sessions.indices.contains(idx),
+               sessions[idx].id == id {
+                return idx
+            }
+            return nil
+        }
+        if let found = sessions.firstIndex(where: { $0.id == id }) {
+            rebuildSessionIndexMap()
+            return found
+        }
+        return nil
+    }
+
+    func session(withId id: UUID) -> ChatSession? {
+        guard let idx = sessionIndex(for: id) else { return nil }
+        return sessions[idx]
+    }
+
+    private func cacheTimeline(_ timeline: ActiveTimeline) {
+        let id = timeline.sessionId
+        timelineCache[id] = timeline
+        if let existingIdx = timelineCacheOrder.firstIndex(of: id) {
+            timelineCacheOrder.remove(at: existingIdx)
+        }
+        timelineCacheOrder.append(id)
+        while timelineCacheOrder.count > Self.maxCachedTimelines {
+            if let evictIdx = timelineCacheOrder.firstIndex(where: { $0 != activeSessionId }) {
+                let evictedId = timelineCacheOrder.remove(at: evictIdx)
+                timelineCache.removeValue(forKey: evictedId)
+            } else {
+                break
+            }
+        }
+    }
+
+    private func invalidateTimelineCache(for id: UUID) {
+        timelineCache.removeValue(forKey: id)
+        if let idx = timelineCacheOrder.firstIndex(of: id) {
+            timelineCacheOrder.remove(at: idx)
+        }
+    }
+
+    private func clearTimelineCache(keepingActive: Bool = false) {
+        if keepingActive, let activeSessionId, let active = timelineCache[activeSessionId] {
+            timelineCache = [activeSessionId: active]
+            timelineCacheOrder = [activeSessionId]
+        } else {
+            timelineCache.removeAll()
+            timelineCacheOrder.removeAll()
+        }
+    }
+
     private var activeSessionIndex: Int? {
         guard let activeSessionId else { return nil }
         if let idx = cachedActiveIndex,
@@ -428,7 +702,7 @@ final class ChatStore: ObservableObject {
            sessions[idx].id == activeSessionId {
             return idx
         }
-        let found = sessions.firstIndex { $0.id == activeSessionId }
+        let found = sessionIndex(for: activeSessionId)
         cachedActiveIndex = found
         return found
     }
@@ -451,7 +725,7 @@ final class ChatStore: ObservableObject {
     }
 
     func sessionForSharing(_ id: UUID) async throws -> ChatSession {
-        guard let record = sessions.first(where: { $0.id == id }) else { throw CocoaError(.fileReadNoSuchFile) }
+        guard let record = session(withId: id) else { throw CocoaError(.fileReadNoSuchFile) }
         if record.hasLoadedMessages { return record }
         let url = Self.storageURL
         return try await Task.detached(priority: .userInitiated) {
@@ -468,32 +742,35 @@ final class ChatStore: ObservableObject {
         let rev = nextRevision
         nextRevision &+= 1
         sessionRevisions[id] = rev
-        if activeSessionId == id {
-            activeTimelineCache = nil
-        }
+        invalidateTimelineCache(for: id)
         return rev
     }
 
     func handleMemoryWarning() {
         evictCleanNonActiveSessions()
-        if activeSessionId == nil {
-            activeTimelineCache = nil
-        }
+        clearTimelineCache(keepingActive: activeSessionId != nil)
     }
 
     private func evictCleanNonActiveSessions() {
         guard !NuwaUITestMode.isStressTestEnabled else { return }
-        var next = sessions
-        var evicted = false
-        for index in next.indices where next[index].hasLoadedMessages && next[index].id != activeSessionId {
-            let id = next[index].id
+        guard !loadedSessionIds.isEmpty else { return }
+        var toEvict: [(Int, UUID)] = []
+        for id in loadedSessionIds where id != activeSessionId {
             let curRev = sessionRevisions[id] ?? 0
-            if curRev > 0 && persistedRevisions[id] == curRev {
-                next[index] = next[index].metadataOnly
-                evicted = true
+            if curRev > 0 && persistedRevisions[id] == curRev,
+               let idx = sessionIndex(for: id),
+               sessions[idx].hasLoadedMessages {
+                toEvict.append((idx, id))
             }
         }
-        if evicted { sessions = next }
+        guard !toEvict.isEmpty else { return }
+        var next = sessions
+        for (idx, id) in toEvict {
+            next[idx] = next[idx].metadataOnly
+            loadedSessionIds.remove(id)
+            invalidateTimelineCache(for: id)
+        }
+        sessions = next
     }
 
     struct ActiveTimeline {
@@ -530,13 +807,11 @@ final class ChatStore: ObservableObject {
     var activeTimeline: ActiveTimeline? {
         guard let session = activeSession, session.hasLoadedMessages else { return nil }
         let rev = sessionRevisions[session.id] ?? 0
-        if let cached = activeTimelineCache,
-           cached.sessionId == session.id,
-           cached.version == rev {
+        if let cached = timelineCache[session.id], cached.version == rev {
             return cached
         }
         let timeline = Self.buildTimeline(for: session, version: rev)
-        activeTimelineCache = timeline
+        cacheTimeline(timeline)
         return timeline
     }
 
@@ -544,25 +819,29 @@ final class ChatStore: ObservableObject {
         guard historyLoaded else { return [] }
         let snapshot = sessions
         let url = Self.storageURL
+        let skipDiskSearch = NuwaUITestMode.isStressTestEnabled
+        let compareOpts: String.CompareOptions = query.allSatisfy(\.isASCII)
+            ? [.caseInsensitive]
+            : [.caseInsensitive, .diacriticInsensitive]
         let lookup = Task.detached(priority: .userInitiated) {
             var matches = Set<UUID>()
             var diskCandidateIDs: [UUID] = []
             for record in snapshot {
                 if Task.isCancelled { return matches }
-                if record.title.localizedCaseInsensitiveContains(query) {
+                if record.title.range(of: query, options: compareOpts) != nil {
                     matches.insert(record.id)
                 } else if record.hasLoadedMessages {
                     if record.messages.contains(where: {
-                        $0.content.localizedCaseInsensitiveContains(query)
-                            || $0.reasoning.localizedCaseInsensitiveContains(query)
+                        $0.content.range(of: query, options: compareOpts) != nil
+                            || $0.reasoning.range(of: query, options: compareOpts) != nil
                     }) {
                         matches.insert(record.id)
                     }
-                } else {
+                } else if !skipDiskSearch {
                     diskCandidateIDs.append(record.id)
                 }
             }
-            if !Task.isCancelled && !diskCandidateIDs.isEmpty {
+            if !Task.isCancelled && !skipDiskSearch && !diskCandidateIDs.isEmpty {
                 matches.formUnion(
                     ChatHistoryPersistence.searchDiskSessions(
                         query: query,
@@ -609,7 +888,7 @@ final class ChatStore: ObservableObject {
 
     func togglePin(_ id: UUID) {
         guard !committingImport else { return }
-        guard let idx = sessions.firstIndex(where: { $0.id == id }) else { return }
+        guard let idx = sessionIndex(for: id) else { return }
         sessions[idx].isPinned.toggle()
         sessions[idx].pinnedAt = sessions[idx].isPinned ? Date() : nil
         listStore.sync(from: sessions)
@@ -636,7 +915,7 @@ final class ChatStore: ObservableObject {
     func renameSession(_ id: UUID, title: String) {
         guard !committingImport else { return }
         let clean = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !clean.isEmpty, let idx = sessions.firstIndex(where: { $0.id == id }) else { return }
+        guard !clean.isEmpty, let idx = sessionIndex(for: id) else { return }
         manuallyRenamedSessions.insert(id)
         sessions[idx].title = clean
         sessions[idx].updatedAt = Date()
@@ -666,6 +945,8 @@ final class ChatStore: ObservableObject {
             stopGenerating()
             bumpSessionRevision(branched.id)
             sessions.insert(branched, at: 0)
+            loadedSessionIds.insert(branched.id)
+            rebuildSessionIndexMap()
             activeSessionId = branched.id
             listStore.sync(from: sessions)
             scheduleSave(immediate: true)
@@ -688,7 +969,12 @@ final class ChatStore: ObservableObject {
             stopGenerating()
             activeSessionId = nil
         }
-        sessions.removeAll { $0.id == id }
+        if let idx = sessionIndex(for: id) {
+            sessions.remove(at: idx)
+            rebuildSessionIndexMap()
+        }
+        loadedSessionIds.remove(id)
+        invalidateTimelineCache(for: id)
         sessionRevisions.removeValue(forKey: id)
         persistedRevisions.removeValue(forKey: id)
         draftStore.removeDraft(for: id)
@@ -704,7 +990,10 @@ final class ChatStore: ObservableObject {
             activeSessionId = nil
         }
         sessions.removeAll { ids.contains($0.id) }
+        rebuildSessionIndexMap()
         for id in ids {
+            loadedSessionIds.remove(id)
+            invalidateTimelineCache(for: id)
             sessionRevisions.removeValue(forKey: id)
             persistedRevisions.removeValue(forKey: id)
             draftStore.removeDraft(for: id)
@@ -718,9 +1007,11 @@ final class ChatStore: ObservableObject {
         for id in Array(compactionTasks.keys) { stopCompaction(id) }
         stopGenerating()
         sessions.removeAll()
+        sessionIndexById.removeAll()
+        loadedSessionIds.removeAll()
         sessionRevisions.removeAll()
         persistedRevisions.removeAll()
-        activeTimelineCache = nil
+        clearTimelineCache(keepingActive: false)
         draftStore.clearAll()
         activeSessionId = nil
         listStore.sync(from: sessions)
@@ -739,7 +1030,7 @@ final class ChatStore: ObservableObject {
         activeTask?.cancel()
         activeTask = nil
         isGenerating = false
-        if let sIdx = sessions.firstIndex(where: { $0.id == activeSessionId }) {
+        if let activeSessionId, let sIdx = sessionIndex(for: activeSessionId) {
             var session = sessions[sIdx]
             let streamingIndices = session.messages.indices.filter { session.messages[$0].isStreaming }
             for mIdx in streamingIndices {
@@ -769,13 +1060,15 @@ final class ChatStore: ObservableObject {
         let trimmed = d.text.trimmingCharacters(in: .whitespacesAndNewlines)
         let files = d.attachments.map(\.file)
 
-        if activeSessionId == nil || !sessions.contains(where: { $0.id == activeSessionId }) {
+        if activeSessionId == nil || (activeSessionId.flatMap { sessionIndex(for: $0) } == nil) {
             let fresh = ChatSession(title: "")
             sessions.insert(fresh, at: 0)
+            loadedSessionIds.insert(fresh.id)
+            rebuildSessionIndexMap()
             activeSessionId = fresh.id
         }
         guard let sessionId = activeSessionId,
-              let sIdx = sessions.firstIndex(where: { $0.id == sessionId })
+              let sIdx = sessionIndex(for: sessionId)
         else { return }
 
         let visible = currentVisibleMessages(for: sIdx)
@@ -2312,6 +2605,8 @@ final class ChatStore: ObservableObject {
             isPinned: false
         )
         sessions.insert(created, at: 0)
+        loadedSessionIds.insert(created.id)
+        rebuildSessionIndexMap()
         bumpSessionRevision(created.id)
         activeSessionId = created.id
         listStore.sync(from: sessions)
@@ -3314,11 +3609,10 @@ final class ChatStore: ObservableObject {
                     sessionRevisions[record.id] = rev
                     persistedRevisions[record.id] = rev
                 }
-                if record.id == activeSessionId {
-                    activeTimelineCache = nil
-                }
+                invalidateTimelineCache(for: record.id)
             }
             sessions = current
+            rebuildSessionIndexMap()
             listStore.sync(from: sessions)
             let changedIDs = Set(changes.map(\.id))
             let cleanRevs = baseRevisions.filter { !changedIDs.contains($0.key) }
@@ -3564,14 +3858,16 @@ final class ChatStore: ObservableObject {
         var revisionsToSave = sessionRevisions
         var forcedDirty = Set<UUID>()
         if checkpoint, let reply = liveReply.message, let activeSessionId,
-           let sIdx = sessionsToSave.firstIndex(where: { $0.id == activeSessionId }),
+           let sIdx = sessionIndex(for: activeSessionId),
            let mIdx = sessionsToSave[sIdx].messages.firstIndex(where: { $0.id == reply.id }) {
             sessionsToSave[sIdx].messages[mIdx] = reply
             forcedDirty.insert(activeSessionId)
         }
-        for s in sessionsToSave where s.hasLoadedMessages && revisionsToSave[s.id] == nil {
-            let rev = bumpSessionRevision(s.id)
-            revisionsToSave[s.id] = rev
+        for id in loadedSessionIds where revisionsToSave[id] == nil {
+            if let sIdx = sessionIndex(for: id), sessionsToSave[sIdx].hasLoadedMessages {
+                let rev = bumpSessionRevision(id)
+                revisionsToSave[id] = rev
+            }
         }
         let snapshot = sessionsToSave
         let revSnapshot = revisionsToSave
@@ -3632,16 +3928,24 @@ final class ChatStore: ObservableObject {
     }
 
     private func evictSavedSessions(savedRevisions: [UUID: UInt64]) {
-        var next = sessions
-        var evicted = false
-        for index in next.indices where next[index].hasLoadedMessages && next[index].id != activeSessionId {
-            let id = next[index].id
-            if let savedRev = savedRevisions[id], (sessionRevisions[id] ?? 0) == savedRev {
-                next[index] = next[index].metadataOnly
-                evicted = true
+        guard !loadedSessionIds.isEmpty else { return }
+        var toEvict: [(Int, UUID)] = []
+        for id in loadedSessionIds where id != activeSessionId {
+            if let savedRev = savedRevisions[id],
+               (sessionRevisions[id] ?? 0) == savedRev,
+               let idx = sessionIndex(for: id),
+               sessions[idx].hasLoadedMessages {
+                toEvict.append((idx, id))
             }
         }
-        if evicted { sessions = next }
+        guard !toEvict.isEmpty else { return }
+        var next = sessions
+        for (idx, id) in toEvict {
+            next[idx] = next[idx].metadataOnly
+            loadedSessionIds.remove(id)
+            invalidateTimelineCache(for: id)
+        }
+        sessions = next
     }
 
     private func loadActiveSessionIfNeeded() {
@@ -3652,13 +3956,15 @@ final class ChatStore: ObservableObject {
         // through long conversations never holds 2 giant histories in RAM or queues a redundant write.
         evictCleanNonActiveSessions()
 
-        let hasDirtyNonActive = sessions.contains { s in
-            guard s.id != activeSessionId && s.hasLoadedMessages else { return false }
-            let curRev = sessionRevisions[s.id] ?? 0
-            return curRev == 0 || persistedRevisions[s.id] != curRev
-        }
-        if hasDirtyNonActive {
-            scheduleSave(immediate: true)
+        if !NuwaUITestMode.isStressTestEnabled {
+            let hasDirtyNonActive = loadedSessionIds.contains { id in
+                guard id != activeSessionId else { return false }
+                let curRev = sessionRevisions[id] ?? 0
+                return curRev == 0 || persistedRevisions[id] != curRev
+            }
+            if hasDirtyNonActive {
+                scheduleSave(immediate: true)
+            }
         }
         guard let record = activeSession, !record.hasLoadedMessages else { return }
         if NuwaUITestMode.isStressTestEnabled {
@@ -3671,11 +3977,13 @@ final class ChatStore: ObservableObject {
                     return (session, Self.buildTimeline(for: session, version: loadRev))
                 }.value
                 guard !Task.isCancelled, let self, self.activeSessionId == capturedRecord.id,
-                      let index = self.sessions.firstIndex(where: { $0.id == capturedRecord.id && !$0.hasLoadedMessages })
+                      let index = self.sessionIndex(for: capturedRecord.id),
+                      !self.sessions[index].hasLoadedMessages
                 else { return }
                 self.sessionRevisions[capturedRecord.id] = loadRev
                 self.sessions[index] = loaded.0
-                self.activeTimelineCache = loaded.1
+                self.loadedSessionIds.insert(capturedRecord.id)
+                self.cacheTimeline(loaded.1)
             }
             return
         }
@@ -3695,7 +4003,8 @@ final class ChatStore: ObservableObject {
                 }
             }
             guard !Task.isCancelled, let self, self.activeSessionId == record.id,
-                  let index = self.sessions.firstIndex(where: { $0.id == record.id && !$0.hasLoadedMessages })
+                  let index = self.sessionIndex(for: record.id),
+                  !self.sessions[index].hasLoadedMessages
             else { return }
             switch result {
             case .success((var session, let timeline)):
@@ -3703,7 +4012,8 @@ final class ChatStore: ObservableObject {
                 self.sessionRevisions[record.id] = loadRev
                 self.persistedRevisions[record.id] = loadRev
                 self.sessions[index] = session
-                self.activeTimelineCache = timeline
+                self.loadedSessionIds.insert(record.id)
+                self.cacheTimeline(timeline)
             case .failure(let error):
                 AppLogStore.shared.record(.error, source: "chatStore.loadSession", message: error.localizedDescription)
                 self.activeSessionLoadFailed = true
@@ -3715,19 +4025,38 @@ final class ChatStore: ObservableObject {
         if NuwaUITestMode.isStressTestEnabled {
             Task.detached(priority: .userInitiated) { [weak self] in
                 let seeded = NuwaUITestMode.buildStressSessions()
+                let listSnapshot = SessionListStore.buildSnapshot(from: seeded)
+                var indexMap = [UUID: Int](minimumCapacity: seeded.count)
+                var loadedIds = Set<UUID>()
+                for (i, s) in seeded.enumerated() {
+                    indexMap[s.id] = i
+                    if s.hasLoadedMessages { loadedIds.insert(s.id) }
+                }
                 let firstTimeline = seeded.first.map { Self.buildTimeline(for: $0, version: 1) }
+                let secondTimeline = seeded.count > 1 ? Self.buildTimeline(for: seeded[1], version: 2) : nil
                 await MainActor.run { [weak self] in
                     guard let self else { return }
                     self.sessions = seeded
+                    self.sessionIndexById = indexMap
+                    self.loadedSessionIds = loadedIds
                     if let first = seeded.first {
                         self.sessionRevisions[first.id] = 1
                         self.nextRevision = 2
                     }
-                    self.listStore.sync(from: seeded)
+                    if seeded.count > 1 {
+                        self.sessionRevisions[seeded[1].id] = 2
+                        self.nextRevision = 3
+                    }
+                    self.listStore.applySnapshot(listSnapshot)
                     self.historyLoaded = true
+                    if let secondTimeline {
+                        self.cacheTimeline(secondTimeline)
+                    }
                     if let first = seeded.first {
                         self.activeSessionId = first.id
-                        self.activeTimelineCache = firstTimeline
+                        if let firstTimeline {
+                            self.cacheTimeline(firstTimeline)
+                        }
                     }
                 }
             }
@@ -3735,13 +4064,25 @@ final class ChatStore: ObservableObject {
         }
         let targetURL = Self.storageURL
         Self.persistenceQueue.async { [weak self] in
-            let history = Result { try Self.persistence.load(legacyURL: targetURL) }
+            let history = Result { () -> ([ChatSession], SessionListSnapshot, [UUID: Int], Set<UUID>) in
+                let readySessions = try Self.persistence.load(legacyURL: targetURL)
+                let listSnapshot = SessionListStore.buildSnapshot(from: readySessions)
+                var indexMap = [UUID: Int](minimumCapacity: readySessions.count)
+                var loadedIds = Set<UUID>()
+                for (i, s) in readySessions.enumerated() {
+                    indexMap[s.id] = i
+                    if s.hasLoadedMessages { loadedIds.insert(s.id) }
+                }
+                return (readySessions, listSnapshot, indexMap, loadedIds)
+            }
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 switch history {
-                case .success(let readySessions):
+                case .success(let (readySessions, listSnapshot, indexMap, loadedIds)):
                     self.sessions = readySessions
-                    self.listStore.sync(from: readySessions)
+                    self.sessionIndexById = indexMap
+                    self.loadedSessionIds = loadedIds
+                    self.listStore.applySnapshot(listSnapshot)
                     self.historyLoaded = true
                     self.consumePendingAutoImports()
                 case .failure(let error):

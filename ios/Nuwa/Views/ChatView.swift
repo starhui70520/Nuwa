@@ -220,7 +220,11 @@ struct ChatView: View {
                         }
 
                         if let previewImage {
-                            ImageLightboxOverlay(image: previewImage) {
+                            ImageLightboxOverlay(
+                                image: previewImage,
+                                topSafeInset: topSafe,
+                                bottomSafeInset: bottomSafe
+                            ) {
                                 withAnimation(.easeOut(duration: 0.16)) {
                                     self.previewImage = nil
                                 }
@@ -1720,6 +1724,8 @@ private struct ChatDrawerLayout<Sidebar: View, Surface: View>: View {
         let borderOpacity = wide ? 0 : min(1, Double(progress) * 6)
         let scrimOpacity = wide ? 0 : (colorScheme == .dark ? 0.34 : 0.14) * Double(progress)
 
+        let showVisualCard = !wide && !isSmooth && progress > 0.001
+
         return ZStack(alignment: .leading) {
             if shouldRenderSidebar {
                 sidebar
@@ -1738,29 +1744,28 @@ private struct ChatDrawerLayout<Sidebar: View, Surface: View>: View {
                     )
             }
 
-            if isSmooth {
-                surface
-                    .frame(width: surfaceWidth, height: size.height)
-                    .background(Color.nuwaChatBackground)
-                    .overlay(alignment: .leading) {
+            // Single stable structural surface branch across `.smooth` and `.visual` so switching
+            // Visual Mode never tears down TimelineCollectionView, and zero offscreen shadow/stroke
+            // layers render while scrolling with the drawer closed (`progress == 0`).
+            surface
+                .frame(width: surfaceWidth, height: size.height)
+                .background(Color.nuwaChatBackground)
+                .clipShape(cardShape)
+                .overlay(alignment: .leading) {
+                    if isSmooth && borderOpacity > 0.001 {
                         Rectangle()
                             .fill(Color.nuwaControlBorder)
                             .frame(width: 0.75)
                             .opacity(borderOpacity)
                             .allowsHitTesting(false)
                     }
-                    .overlay {
+                }
+                .overlay {
+                    if isSmooth && scrimOpacity > 0.001 {
                         Color.black
                             .opacity(scrimOpacity)
                             .allowsHitTesting(false)
-                    }
-                    .position(x: offset + surfaceWidth / 2, y: size.height / 2)
-            } else {
-                surface
-                    .frame(width: surfaceWidth, height: size.height)
-                    .background(Color.nuwaChatBackground)
-                    .clipShape(cardShape)
-                    .overlay {
+                    } else if showVisualCard {
                         cardShape
                             .strokeBorder(
                                 colorScheme == .dark
@@ -1771,11 +1776,13 @@ private struct ChatDrawerLayout<Sidebar: View, Surface: View>: View {
                             .opacity(borderOpacity)
                             .allowsHitTesting(false)
                     }
-                    .background {
+                }
+                .background {
+                    if showVisualCard {
                         cardShape
                             .fill(Color.nuwaChatBackground)
                             .shadow(
-                                color: Color.black.opacity(wide ? 0 : (colorScheme == .dark ? 0.42 : 0.10) * Double(progress)),
+                                color: Color.black.opacity((colorScheme == .dark ? 0.42 : 0.10) * Double(progress)),
                                 radius: 18 * progress,
                                 x: -6 * progress,
                                 y: 0
@@ -1783,10 +1790,10 @@ private struct ChatDrawerLayout<Sidebar: View, Surface: View>: View {
                             .opacity(borderOpacity)
                             .allowsHitTesting(false)
                     }
-                    .scaleEffect(cardScale, anchor: .leading)
-                    .nuwaGeometryGroup()
-                    .position(x: offset + surfaceWidth / 2, y: size.height / 2)
-            }
+                }
+                .scaleEffect(cardScale, anchor: .leading)
+                .nuwaGeometryGroup()
+                .position(x: offset + surfaceWidth / 2, y: size.height / 2)
         }
         .frame(width: size.width, height: size.height)
         .nuwaOnChange(of: wide) { _ in dragOffset = nil }
@@ -2188,87 +2195,89 @@ private struct ChatHeaderView: View {
     @Environment(\.nuwaFontScale) private var fontScale
 
     var body: some View {
-        HStack(spacing: 10) {
-            Button(action: onOpenDrawer) {
-                VStack(alignment: .leading, spacing: 5.5) {
-                    Capsule().frame(width: 16, height: 1.7)
-                    Capsule().frame(width: 10, height: 1.7)
-                }
-                .foregroundStyle(Color.nuwaLabelPrimary)
-                .frame(width: 42, height: 42)
-                .nuwaGlass(in: Circle(), interactive: true)
-                .contentShape(Circle())
-            }
-            .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.90))
-            .accessibilityIdentifier("nuwa.header.drawerButton")
-            .accessibilityLabel(settings.locale == .enUS
-                ? (sidebarShown ? "Hide sidebar" : "Show sidebar")
-                : (sidebarShown ? "隐藏边栏" : "打开边栏"))
-
-            if hasMessages {
-                let displayTitle = sessionTitle.isEmpty ? L10n.t("untitledChat", locale: settings.locale) : sessionTitle
-                Text(displayTitle)
-                    .font(NuwaFont.navTitle(fontScale))
-                    .foregroundStyle(Color.nuwaLabelPrimary)
-                    .lineLimit(1)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .contentShape(Rectangle())
-                    .onTapGesture(count: 2, perform: onScrollToTop)
-                    .accessibilityIdentifier("nuwa.header.title")
-                    .accessibilityAction(named: Text(settings.locale == .enUS ? "Scroll to top" : "回到顶部"), onScrollToTop)
-                    .allowsHitTesting(!drawerModal)
-                    .accessibilityHidden(drawerModal)
-            } else {
-                Spacer(minLength: 0)
-            }
-
-            HStack(spacing: 2) {
-                if let stats = contextStats,
-                   stats.totalRounds >= 1 || !stats.activeCompactions.isEmpty || compactProgress != nil || autoCompactEnabled {
-                    ContextStatusTriggerButton(
-                        stats: stats,
-                        compactProgress: compactProgress,
-                        locale: settings.locale,
-                        onTap: onOpenContextMemory
-                    )
-                }
-
-                Button {
-                    if speech.isSpeaking {
-                        speech.stopSpeaking()
-                        settings.ttsMuted = true
-                    } else {
-                        settings.ttsMuted.toggle()
-                        onToast(settings.ttsMuted ? "已静音朗读" : "已取消朗读静音")
+        NuwaGlassGroup(spacing: 10) {
+            HStack(spacing: 10) {
+                Button(action: onOpenDrawer) {
+                    VStack(alignment: .leading, spacing: 5.5) {
+                        Capsule().frame(width: 16, height: 1.7)
+                        Capsule().frame(width: 10, height: 1.7)
                     }
-                } label: {
-                    Image(systemName: (speech.isSpeaking || !settings.ttsMuted) ? "speaker.wave.2" : "speaker.slash")
-                        .font(.system(size: 16, weight: .medium))
-                        .foregroundStyle(speech.isSpeaking ? Color.nuwaBrandText : Color.nuwaLabelPrimary)
-                        .frame(width: 36, height: 36)
-                        .contentShape(Rectangle())
+                    .foregroundStyle(Color.nuwaLabelPrimary)
+                    .frame(width: 42, height: 42)
+                    .nuwaGlass(in: Circle(), interactive: true)
+                    .contentShape(Circle())
                 }
-                .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.88))
-                .accessibilityIdentifier("nuwa.header.ttsButton")
-                .accessibilityLabel("朗读开关")
+                .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.90))
+                .accessibilityIdentifier("nuwa.header.drawerButton")
+                .accessibilityLabel(settings.locale == .enUS
+                    ? (sidebarShown ? "Hide sidebar" : "Show sidebar")
+                    : (sidebarShown ? "隐藏边栏" : "打开边栏"))
 
-                Button(action: onCreateNewSession) {
-                    Image(systemName: "plus.bubble")
-                        .font(.system(size: 16, weight: .medium))
+                if hasMessages {
+                    let displayTitle = sessionTitle.isEmpty ? L10n.t("untitledChat", locale: settings.locale) : sessionTitle
+                    Text(displayTitle)
+                        .font(NuwaFont.navTitle(fontScale))
                         .foregroundStyle(Color.nuwaLabelPrimary)
-                        .frame(width: 36, height: 36)
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                         .contentShape(Rectangle())
+                        .onTapGesture(count: 2, perform: onScrollToTop)
+                        .accessibilityIdentifier("nuwa.header.title")
+                        .accessibilityAction(named: Text(settings.locale == .enUS ? "Scroll to top" : "回到顶部"), onScrollToTop)
+                        .allowsHitTesting(!drawerModal)
+                        .accessibilityHidden(drawerModal)
+                } else {
+                    Spacer(minLength: 0)
                 }
-                .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.88))
-                .keyboardShortcut("n", modifiers: .command)
-                .accessibilityIdentifier("nuwa.header.newChatButton")
-                .accessibilityLabel(L10n.t("newChat", locale: settings.locale))
+
+                HStack(spacing: 2) {
+                    if let stats = contextStats,
+                       stats.totalRounds >= 1 || !stats.activeCompactions.isEmpty || compactProgress != nil || autoCompactEnabled {
+                        ContextStatusTriggerButton(
+                            stats: stats,
+                            compactProgress: compactProgress,
+                            locale: settings.locale,
+                            onTap: onOpenContextMemory
+                        )
+                    }
+
+                    Button {
+                        if speech.isSpeaking {
+                            speech.stopSpeaking()
+                            settings.ttsMuted = true
+                        } else {
+                            settings.ttsMuted.toggle()
+                            onToast(settings.ttsMuted ? "已静音朗读" : "已取消朗读静音")
+                        }
+                    } label: {
+                        Image(systemName: (speech.isSpeaking || !settings.ttsMuted) ? "speaker.wave.2" : "speaker.slash")
+                            .font(.system(size: 16, weight: .medium))
+                            .foregroundStyle(speech.isSpeaking ? Color.nuwaBrandText : Color.nuwaLabelPrimary)
+                            .frame(width: 36, height: 36)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.88))
+                    .accessibilityIdentifier("nuwa.header.ttsButton")
+                    .accessibilityLabel("朗读开关")
+
+                    Button(action: onCreateNewSession) {
+                        Image(systemName: "plus.bubble")
+                            .font(.system(size: 16, weight: .medium))
+                            .foregroundStyle(Color.nuwaLabelPrimary)
+                            .frame(width: 36, height: 36)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.88))
+                    .keyboardShortcut("n", modifiers: .command)
+                    .accessibilityIdentifier("nuwa.header.newChatButton")
+                    .accessibilityLabel(L10n.t("newChat", locale: settings.locale))
+                }
+                .padding(.horizontal, 4)
+                .frame(height: 42)
+                .nuwaGlass(in: Capsule(), interactive: true)
+                .allowsHitTesting(!drawerModal)
+                .accessibilityHidden(drawerModal)
             }
-            .padding(.horizontal, 4)
-            .frame(height: 42)
-            .nuwaGlass(in: Capsule(), interactive: true)
-            .allowsHitTesting(!drawerModal)
-            .accessibilityHidden(drawerModal)
         }
         .padding(.horizontal, 16)
         .padding(.top, 8)

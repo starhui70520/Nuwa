@@ -184,25 +184,124 @@ enum ContextCompaction {
 
     // MARK: - Token Estimation & Formatting
 
+    private static let tokenEstimateCache: NSCache<NSString, NSNumber> = {
+        let cache = NSCache<NSString, NSNumber>()
+        cache.countLimit = ChatMemoryBudget.isConstrainedDevice ? 2048 : 4096
+        return cache
+    }()
+
+    static func purgeTokenCache() {
+        tokenEstimateCache.removeAllObjects()
+    }
+
+    /// Fast UTF-8 byte-level token estimator matching the exact CJK/other heuristic without UTF-16 transcoding.
     static func estimateTextTokens(_ text: String) -> Int {
         guard !text.isEmpty else { return 0 }
+        let counts: (cjk: Int, other: Int) = text.utf8.withContiguousStorageIfAvailable { buf in
+            countTokenUnits(buf)
+        } ?? countTokenUnits(Array(text.utf8))
+        return max(1, Int(ceil(Double(counts.cjk) * 1.5 + Double(counts.other) * 0.3)))
+    }
+
+    private static func countTokenUnits<C: RandomAccessCollection>(_ bytes: C) -> (cjk: Int, other: Int)
+    where C.Element == UInt8, C.Index == Int {
         var cjk = 0
         var other = 0
-        for code in text.utf16 {
-            if (code >= 0x4E00 && code <= 0x9FFF)
-                || (code >= 0x3400 && code <= 0x4DBF)
-                || (code >= 0x3000 && code <= 0x303F)
-                || (code >= 0xFF00 && code <= 0xFFEF) {
-                cjk += 1
-            } else {
+        let count = bytes.count
+        var i = bytes.startIndex
+        let end = bytes.endIndex
+        while i < end {
+            let b0 = bytes[i]
+            if b0 < 0x80 {
                 other += 1
+                i += 1
+            } else if b0 < 0xE0 {
+                other += 1
+                i += 2
+            } else if b0 < 0xF0 {
+                if i + 2 < end {
+                    let b1 = bytes[i + 1]
+                    let b2 = bytes[i + 2]
+                    // Exact UTF-8 equivalents of:
+                    //   U+3000..U+303F (E3 80 80 .. E3 80 BF)
+                    //   U+3400..U+4DBF (E3 90 80 .. E4 B6 BF)
+                    //   U+4E00..U+9FFF (E4 B8 80 .. E9 BF BF)
+                    //   U+FF00..U+FFEF (EF BC 80 .. EF BF AF)
+                    let isCJK: Bool
+                    if b0 >= 0xE5 && b0 <= 0xE9 {
+                        isCJK = true
+                    } else if b0 == 0xE4 {
+                        isCJK = (b1 <= 0xB6) || (b1 >= 0xB8)
+                    } else if b0 == 0xE3 {
+                        isCJK = (b1 == 0x80) || (b1 >= 0x90)
+                    } else if b0 == 0xEF {
+                        isCJK = (b1 >= 0xBC) && (b1 < 0xBF || b2 <= 0xAF)
+                    } else {
+                        isCJK = false
+                    }
+                    if isCJK {
+                        cjk += 1
+                    } else {
+                        other += 1
+                    }
+                } else {
+                    other += 1
+                }
+                i += 3
+            } else {
+                // 4-byte UTF-8 scalar = UTF-16 surrogate pair (2 code units).
+                other += 2
+                i += 4
             }
         }
-        return max(1, Int(ceil(Double(cjk) * 1.5 + Double(other) * 0.3)))
+        _ = count
+        return (cjk, other)
+    }
+
+    private static func fastContentSignature(_ text: String) -> UInt64 {
+        let utf8Count = text.utf8.count
+        var h: UInt64 = 0xcbf29ce484222325 ^ UInt64(utf8Count)
+        func mix(_ byte: UInt8) {
+            h = (h ^ UInt64(byte)) &* 0x100000001b3
+        }
+        let sampled = text.utf8.withContiguousStorageIfAvailable { buf -> Bool in
+            let n = buf.count
+            guard n > 0 else { return true }
+            let strideStep = max(1, n / 16)
+            var idx = 0
+            while idx < n {
+                mix(buf[idx])
+                idx += strideStep
+            }
+            mix(buf[n - 1])
+            return true
+        }
+        if sampled == nil {
+            for b in text.utf8.prefix(16) { mix(b) }
+            for b in text.utf8.suffix(8) { mix(b) }
+        }
+        return h
+    }
+
+    private static func cachedTokens(for message: ChatMessage, isReply: Bool) -> Int {
+        let text = isReply ? message.fullTextContent : message.content
+        guard !text.isEmpty else { return 0 }
+        let utf8Count = text.utf8.count
+        if message.isStreaming || utf8Count < 64 {
+            return estimateTextTokens(text)
+        }
+        let sig = fastContentSignature(text)
+        let key = "\(message.id.uuidString):\(isReply ? 1 : 0):\(utf8Count):\(sig)" as NSString
+        if let hit = tokenEstimateCache.object(forKey: key) {
+            return hit.intValue
+        }
+        let estimated = estimateTextTokens(text)
+        tokenEstimateCache.setObject(NSNumber(value: estimated), forKey: key)
+        return estimated
     }
 
     static func estimateRoundTokens(_ round: (question: ChatMessage, reply: ChatMessage)) -> Int {
-        estimateTextTokens(round.question.content) + estimateTextTokens(round.reply.fullTextContent) + 16
+        cachedTokens(for: round.question, isReply: false) + cachedTokens(for: round.reply, isReply: true) + 16
     }
 
     static func formatTokens(_ tokens: Int) -> String {

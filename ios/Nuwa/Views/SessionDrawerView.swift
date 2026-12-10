@@ -1,12 +1,6 @@
 import SwiftUI
 import UIKit
 
-private struct SessionGroup: Identifiable {
-    let id: String
-    let title: String
-    let sessions: [SessionSummaryItem]
-}
-
 struct SessionDrawerView: View {
     @ObservedObject var listStore: SessionListStore
     @ObservedObject var settings: SettingsStore
@@ -35,7 +29,8 @@ struct SessionDrawerView: View {
     @Environment(\.nuwaFontScale) private var fontScale
     @FocusState private var isSearchFocused: Bool
     @State private var searchText = ""
-    @State private var searchResult: (query: String, ids: Set<UUID>)?
+    @State private var searchResult: (query: String, buckets: [SessionBucket], totalCount: Int)?
+    @State private var visibleRowLimit = 120
     @State private var selectMode = false
     @State private var selectedIds: Set<UUID> = []
     @State private var showBatchDeleteConfirm = false
@@ -43,14 +38,9 @@ struct SessionDrawerView: View {
     @State private var renamingSession: SessionSummaryItem?
     @State private var renameDraft = ""
 
+    private static let initialVisibleRows = 120
+    private static let visibleRowsStep = 120
     private static let selectImpact = UIImpactFeedbackGenerator(style: .light)
-    private static let monthBucketFormatter: DateFormatter = {
-        let df = DateFormatter()
-        df.calendar = Calendar(identifier: .gregorian)
-        df.locale = Locale(identifier: "en_US_POSIX")
-        df.dateFormat = "yyyy-MM"
-        return df
-    }()
     private let topUpURL = URL(string: "https://platform.deepseek.com/top_up")!
 
     private var loc: AppLocale { settings.locale }
@@ -59,9 +49,7 @@ struct SessionDrawerView: View {
 
     private struct SearchInput: Equatable {
         let query: String
-        let summariesCount: Int
-        let topSessionId: UUID?
-        let topUpdatedAt: Date?
+        let listRevision: UInt64
     }
 
     private struct SelectionStateSnapshot {
@@ -85,61 +73,36 @@ struct SessionDrawerView: View {
         return SelectionStateSnapshot(validIds: valid, allPinned: !valid.isEmpty && allPinned)
     }
 
-    private var groupedSessions: [SessionGroup] {
-        let calendar = Calendar.current
-        let todayStart = calendar.startOfDay(for: Date())
-        let yesterdayStart = calendar.date(byAdding: .day, value: -1, to: todayStart) ?? todayStart
-        let weekStart = calendar.date(byAdding: .day, value: -7, to: todayStart) ?? todayStart
-        let monthStart = calendar.date(byAdding: .day, value: -30, to: todayStart) ?? todayStart
-        let todayStartTs = todayStart.timeIntervalSinceReferenceDate
-        let yesterdayStartTs = yesterdayStart.timeIntervalSinceReferenceDate
-        let weekStartTs = weekStart.timeIntervalSinceReferenceDate
-        let monthStartTs = monthStart.timeIntervalSinceReferenceDate
-        var pinned: [SessionSummaryItem] = []
-        var today: [SessionSummaryItem] = []
-        var yesterday: [SessionSummaryItem] = []
-        var last7Days: [SessionSummaryItem] = []
-        var last30Days: [SessionSummaryItem] = []
-        var monthlyOrder: [String] = []
-        var monthlyBuckets: [String: [SessionSummaryItem]] = [:]
+    private struct WindowedGroups {
+        let buckets: [SessionBucket]
+        let renderedCount: Int
+        let totalCount: Int
+    }
 
-        let matches = searchResult?.query == query ? searchResult?.ids : nil
-        for s in listStore.summaries where query.isEmpty || matches?.contains(s.id) == true {
-            let updatedTs = s.updatedAt.timeIntervalSinceReferenceDate
-            if s.isPinned {
-                pinned.append(s)
-            } else if updatedTs >= todayStartTs {
-                today.append(s)
-            } else if updatedTs >= yesterdayStartTs {
-                yesterday.append(s)
-            } else if updatedTs >= weekStartTs {
-                last7Days.append(s)
-            } else if updatedTs >= monthStartTs {
-                last30Days.append(s)
+    /// Slices pre-grouped buckets to `visibleRowLimit` in O(visibleRowLimit) time (~0.02ms),
+    /// preventing SwiftUI `LazyVStack` from building/diffing 50,000 `ForEach` identities on every open.
+    private func windowedGroups(from sourceBuckets: [SessionBucket], totalCount: Int) -> WindowedGroups {
+        guard !sourceBuckets.isEmpty else {
+            return WindowedGroups(buckets: [], renderedCount: 0, totalCount: 0)
+        }
+        let cap = max(Self.initialVisibleRows, visibleRowLimit)
+        if totalCount <= cap {
+            return WindowedGroups(buckets: sourceBuckets, renderedCount: totalCount, totalCount: totalCount)
+        }
+        var result: [SessionBucket] = []
+        var remaining = cap
+        for bucket in sourceBuckets {
+            if remaining <= 0 { break }
+            if bucket.sessions.count <= remaining {
+                result.append(bucket)
+                remaining -= bucket.sessions.count
             } else {
-                let ym = Self.monthBucketFormatter.string(from: s.updatedAt)
-                if monthlyBuckets[ym] == nil {
-                    monthlyOrder.append(ym)
-                    monthlyBuckets[ym] = [s]
-                } else {
-                    monthlyBuckets[ym]?.append(s)
-                }
+                result.append(SessionBucket(kind: bucket.kind, sessions: Array(bucket.sessions.prefix(remaining))))
+                remaining = 0
+                break
             }
         }
-
-        let isEn = loc == .enUS
-        var groups: [SessionGroup] = []
-        if !pinned.isEmpty { groups.append(SessionGroup(id: "pinned", title: isEn ? "Pinned" : "置顶", sessions: pinned)) }
-        if !today.isEmpty { groups.append(SessionGroup(id: "today", title: isEn ? "Today" : "今天", sessions: today)) }
-        if !yesterday.isEmpty { groups.append(SessionGroup(id: "yesterday", title: isEn ? "Yesterday" : "昨天", sessions: yesterday)) }
-        if !last7Days.isEmpty { groups.append(SessionGroup(id: "7days", title: isEn ? "Last 7 Days" : "7 天内", sessions: last7Days)) }
-        if !last30Days.isEmpty { groups.append(SessionGroup(id: "30days", title: isEn ? "Last 30 Days" : "30 天内", sessions: last30Days)) }
-        for ym in monthlyOrder {
-            if let list = monthlyBuckets[ym], !list.isEmpty {
-                groups.append(SessionGroup(id: "month-\(ym)", title: ym, sessions: list))
-            }
-        }
-        return groups
+        return WindowedGroups(buckets: result, renderedCount: cap - remaining, totalCount: totalCount)
     }
 
     private func triggerLightHaptic() {
@@ -161,16 +124,20 @@ struct SessionDrawerView: View {
     }
 
     var body: some View {
-        let groups = groupedSessions
+        let activeSourceBuckets: [SessionBucket] = query.isEmpty
+            ? listStore.defaultBuckets
+            : (searchResult?.query == query ? (searchResult?.buckets ?? []) : [])
+        let activeTotalCount = query.isEmpty
+            ? listStore.summaries.count
+            : (searchResult?.query == query ? (searchResult?.totalCount ?? 0) : 0)
+        let windowed = windowedGroups(from: activeSourceBuckets, totalCount: activeTotalCount)
+        let groups = windowed.buckets
         let selection = computeSelectionSnapshot()
         let validSelectedIds = selection.validIds
         let allSelectedPinned = selection.allPinned
-        let topSummary = listStore.summaries.first
         let searchInput = SearchInput(
             query: isOpen ? query : "",
-            summariesCount: isOpen && !query.isEmpty ? listStore.summaries.count : 0,
-            topSessionId: isOpen && !query.isEmpty ? topSummary?.id : nil,
-            topUpdatedAt: isOpen && !query.isEmpty ? topSummary?.updatedAt : nil
+            listRevision: isOpen && !query.isEmpty ? listStore.revision : 0
         )
         VStack(spacing: 0) {
             // Top Header: Multi-Select Header OR 44pt Search Pill (1:1 Android 0.1.31 mobile sider)
@@ -314,7 +281,7 @@ struct SessionDrawerView: View {
                         LazyVStack(alignment: .leading, spacing: 2) {
                             ForEach(Array(groups.enumerated()), id: \.element.id) { groupIdx, group in
                                 HStack(alignment: .center) {
-                                    Text(group.title)
+                                    Text(group.kind.localizedTitle(locale: loc))
                                         .font(NuwaFont.sectionHeader(fontScale))
                                         .foregroundStyle(Color.nuwaLabelTertiary)
                                     Spacer()
@@ -345,6 +312,25 @@ struct SessionDrawerView: View {
 
                                 ForEach(group.sessions) { session in
                                     sessionRow(session)
+                                }
+                            }
+
+                            if windowed.renderedCount < windowed.totalCount {
+                                HStack {
+                                    Spacer()
+                                    Text(loc == .enUS
+                                        ? "Showing \(windowed.renderedCount) of \(windowed.totalCount) conversations…"
+                                        : "已加载 \(windowed.renderedCount) / \(windowed.totalCount) 个对话…")
+                                        .font(NuwaFont.caption(fontScale))
+                                        .foregroundStyle(Color.nuwaLabelTertiary)
+                                    Spacer()
+                                }
+                                .padding(.vertical, 12)
+                                .onAppear {
+                                    let nextCap = min(windowed.totalCount, visibleRowLimit + Self.visibleRowsStep)
+                                    if nextCap > visibleRowLimit {
+                                        visibleRowLimit = nextCap
+                                    }
                                 }
                             }
 
@@ -546,10 +532,23 @@ struct SessionDrawerView: View {
                 searchResult = nil
                 return
             }
+            visibleRowLimit = Self.initialVisibleRows
             try? await Task.sleep(nanoseconds: 180_000_000)
             guard !Task.isCancelled else { return }
             let ids = await onSearch(searchInput.query)
-            if !Task.isCancelled { searchResult = (searchInput.query, ids) }
+            guard !Task.isCancelled else { return }
+            let summariesSnapshot = listStore.summaries
+            let grouped = await Task.detached(priority: .userInitiated) { () -> ([SessionBucket], Int) in
+                var matched: [SessionSummaryItem] = []
+                matched.reserveCapacity(min(ids.count, summariesSnapshot.count))
+                for item in summariesSnapshot where ids.contains(item.id) {
+                    matched.append(item)
+                }
+                return (SessionListStore.groupSummaries(matched), matched.count)
+            }.value
+            if !Task.isCancelled {
+                searchResult = (searchInput.query, grouped.0, grouped.1)
+            }
         }
         .nuwaOnChange(of: isSearchFocused) { focused in
             if focused && suppressSearchFocus {
@@ -574,6 +573,9 @@ struct SessionDrawerView: View {
             } else {
                 dismissSearchFocus()
                 exitSelectMode()
+                if visibleRowLimit != Self.initialVisibleRows {
+                    visibleRowLimit = Self.initialVisibleRows
+                }
             }
         }
         .alert(L10n.t("rename", locale: loc), isPresented: Binding(

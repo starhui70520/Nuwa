@@ -1185,6 +1185,8 @@ struct BranchSwitcherView: View {
 /// smooth scrolling for super-tall / super-wide images, and reliable dismissal.
 struct ImageLightboxOverlay: View {
     let image: UIImage
+    var topSafeInset: CGFloat = 0
+    var bottomSafeInset: CGFloat = 0
     let onDismiss: () -> Void
 
     @State private var isZoomed = false
@@ -1305,7 +1307,7 @@ struct ImageLightboxOverlay: View {
                         .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.88))
                         .accessibilityIdentifier("nuwa.lightbox.closeButton")
                     }
-                    .padding(.top, 14)
+                    .padding(.top, max(14, topSafeInset + 10))
                     .padding(.trailing, 18)
 
                     Spacer()
@@ -1334,7 +1336,7 @@ struct ImageLightboxOverlay: View {
                         }
                         .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.94))
                     }
-                    .padding(.bottom, 24)
+                    .padding(.bottom, max(24, bottomSafeInset + 16))
                 }
             }
         }

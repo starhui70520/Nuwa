@@ -73,7 +73,80 @@ enum AttachmentStore {
         return cache
     }()
 
+    /// Bounded, cancellable thumbnail decode queue so flinging past 500 distinct JPEGs never spawns
+    /// unbounded concurrent ImageIO decode threads or transient bitmap memory spikes on 4GB devices.
+    private static let thumbnailDecodeQueue: OperationQueue = {
+        let queue = OperationQueue()
+        queue.name = "com.rankchord.nuwa.thumbnailDecode"
+        queue.qualityOfService = .utility
+        queue.maxConcurrentOperationCount = ChatMemoryBudget.isConstrainedDevice ? 2 : 4
+        return queue
+    }()
+
+    private final class CancellableDecodeGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<UIImage?, Never>?
+        private var operation: Operation?
+        private var completed = false
+        private var cancelled = false
+
+        var isCancelled: Bool {
+            lock.lock()
+            let flag = cancelled
+            lock.unlock()
+            return flag
+        }
+
+        func attach(continuation: CheckedContinuation<UIImage?, Never>, operation: Operation) {
+            var shouldResumeNil = false
+            lock.lock()
+            if cancelled {
+                completed = true
+                shouldResumeNil = true
+            } else {
+                self.continuation = continuation
+                self.operation = operation
+            }
+            lock.unlock()
+            if shouldResumeNil {
+                operation.cancel()
+                continuation.resume(returning: nil)
+            }
+        }
+
+        func cancel() {
+            var cont: CheckedContinuation<UIImage?, Never>?
+            var op: Operation?
+            lock.lock()
+            cancelled = true
+            if !completed {
+                completed = true
+                cont = continuation
+                continuation = nil
+            }
+            op = operation
+            operation = nil
+            lock.unlock()
+            op?.cancel()
+            cont?.resume(returning: nil)
+        }
+
+        func finish(_ image: UIImage?) {
+            var cont: CheckedContinuation<UIImage?, Never>?
+            lock.lock()
+            if !completed {
+                completed = true
+                cont = continuation
+                continuation = nil
+            }
+            operation = nil
+            lock.unlock()
+            cont?.resume(returning: image)
+        }
+    }
+
     static func purgeThumbnailCache() {
+        thumbnailDecodeQueue.cancelAllOperations()
         thumbnailCache.removeAllObjects()
     }
 
@@ -120,25 +193,52 @@ enum AttachmentStore {
         if let cached = thumbnailCache.object(forKey: key) {
             return cached
         }
-        guard let url = localURL(for: attachment),
-              let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
-              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
-                  kCGImageSourceCreateThumbnailFromImageAlways: true,
-                  kCGImageSourceCreateThumbnailWithTransform: true,
-                  kCGImageSourceShouldCacheImmediately: true,
-                  kCGImageSourceThumbnailMaxPixelSize: maxPixels
-              ] as CFDictionary)
-        else { return nil }
+        return autoreleasepool {
+            guard let url = localURL(for: attachment),
+                  let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
+                  let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                      kCGImageSourceCreateThumbnailFromImageAlways: true,
+                      kCGImageSourceCreateThumbnailWithTransform: true,
+                      kCGImageSourceShouldCacheImmediately: true,
+                      kCGImageSourceThumbnailMaxPixelSize: maxPixels
+                  ] as CFDictionary)
+            else { return nil }
 
-        let thumb = UIImage(cgImage: image)
-        thumbnailCache.setObject(thumb, forKey: key, cost: image.bytesPerRow * image.height)
-        return thumb
+            let thumb = UIImage(cgImage: image)
+            thumbnailCache.setObject(thumb, forKey: key, cost: image.bytesPerRow * image.height)
+            return thumb
+        }
     }
 
     static func thumbnail(for attachment: FileAttachment, maxPixels: Int) async -> UIImage? {
-        await Task.detached(priority: .utility) {
-            loadThumbnail(for: attachment, maxPixels: maxPixels)
-        }.value
+        if let cached = cachedThumbnail(for: attachment, maxPixels: maxPixels) {
+            return cached
+        }
+        if Task.isCancelled { return nil }
+        let gate = CancellableDecodeGate()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                let op = BlockOperation()
+                op.addExecutionBlock { [weak op] in
+                    guard let op, !op.isCancelled, !gate.isCancelled else {
+                        gate.finish(nil)
+                        return
+                    }
+                    let decoded = loadThumbnail(for: attachment, maxPixels: maxPixels)
+                    gate.finish(decoded)
+                }
+                op.completionBlock = {
+                    // Ensures continuation always resumes even if queue.cancelAllOperations() drops an unstarted op.
+                    gate.finish(nil)
+                }
+                gate.attach(continuation: continuation, operation: op)
+                if !gate.isCancelled {
+                    thumbnailDecodeQueue.addOperation(op)
+                }
+            }
+        } onCancel: {
+            gate.cancel()
+        }
     }
 
     /// Display-capped image for Lightbox preview so 48MP photos never allocate 192MB RGBA bitmaps on 4GB devices.

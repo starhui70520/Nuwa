@@ -122,7 +122,7 @@ struct ContextMemorySheetView: View {
 
     var body: some View {
         let resolvedSessionId = sessionId ?? chatStore.activeSessionId
-        let session = resolvedSessionId.flatMap { sid in chatStore.sessions.first(where: { $0.id == sid }) }
+        let session = resolvedSessionId.flatMap { chatStore.session(withId: $0) }
         let cachedTimeline = (resolvedSessionId != nil && chatStore.activeSessionId == resolvedSessionId) ? chatStore.activeTimeline : nil
         let visible: [ChatMessage] = cachedTimeline?.messages
             ?? (session?.hasLoadedMessages == true ? (session?.visibleMessages() ?? []) : [])
