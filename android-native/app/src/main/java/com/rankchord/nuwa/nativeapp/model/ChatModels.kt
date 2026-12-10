@@ -1,5 +1,6 @@
 package com.rankchord.nuwa.nativeapp.model
 
+import androidx.compose.runtime.Immutable
 import java.util.UUID
 
 enum class AppLocale(val key: String, val label: String) {
@@ -157,18 +158,21 @@ object NuwaDefaults {
     val FONT_SIZE_OPTIONS = listOf(12f, 14f, 16f, 18f, 20f, 22f)
 }
 
+@Immutable
 data class UserLocation(
     val region: String,
     val province: String? = null,
     val city: String? = null,
 )
 
+@Immutable
 data class TextCitation(
     val url: String,
     val title: String? = null,
     val citedText: String? = null,
 )
 
+@Immutable
 data class WebSearchResultItem(
     val url: String,
     val title: String,
@@ -178,6 +182,7 @@ data class WebSearchResultItem(
     val pageAge: String? = null,
 )
 
+@Immutable
 data class WebFetchResultInfo(
     val url: String? = null,
     val title: String? = null,
@@ -186,6 +191,7 @@ data class WebFetchResultInfo(
     val documentText: String? = null,
 )
 
+@Immutable
 data class ServerToolUseInfo(
     val id: String,
     val name: String,
@@ -196,9 +202,11 @@ data class ServerToolUseInfo(
     val pattern: String? = null,
 )
 
+@Immutable
 sealed class ReplyBlock {
     abstract val id: String
 
+    @Immutable
     data class Thinking(
         override val id: String = UUID.randomUUID().toString(),
         val text: String = "",
@@ -208,6 +216,7 @@ sealed class ReplyBlock {
         val elapsedSeconds: Double? = null,
     ) : ReplyBlock()
 
+    @Immutable
     data class Text(
         override val id: String = UUID.randomUUID().toString(),
         val text: String = "",
@@ -215,11 +224,13 @@ sealed class ReplyBlock {
         val isTemplate: Boolean = false,
     ) : ReplyBlock()
 
+    @Immutable
     data class ServerToolUse(
         override val id: String = UUID.randomUUID().toString(),
         val info: ServerToolUseInfo,
     ) : ReplyBlock()
 
+    @Immutable
     data class WebSearchResult(
         override val id: String = UUID.randomUUID().toString(),
         val toolUseId: String,
@@ -228,6 +239,7 @@ sealed class ReplyBlock {
         val errorCode: String? = null,
     ) : ReplyBlock()
 
+    @Immutable
     data class WebFetchResult(
         override val id: String = UUID.randomUUID().toString(),
         val toolUseId: String,
@@ -237,6 +249,7 @@ sealed class ReplyBlock {
     ) : ReplyBlock()
 }
 
+@Immutable
 data class FileAttachment(
     val id: String = UUID.randomUUID().toString(),
     val serverId: String? = null,
@@ -250,6 +263,7 @@ data class FileAttachment(
 
 enum class DraftAttachmentStatus { UPLOADING, READY, FAILED }
 
+@Immutable
 data class DraftAttachment(
     val id: String,
     val file: FileAttachment,
@@ -258,18 +272,21 @@ data class DraftAttachment(
     val sourcePhotoId: Long? = null,
 )
 
+@Immutable
 data class RecalledMemory(
     val roundNumbers: List<Int>,
     val spanTitles: List<String>,
     val blockText: String? = null,
 )
 
+@Immutable
 data class MessageTokenUsage(
     val inputTokens: Int? = null,
     val outputTokens: Int? = null,
     val cachedInputTokens: Int? = null,
 )
 
+@Immutable
 data class CompactionSpan(
     val id: String = UUID.randomUUID().toString(),
     val startMessageId: String,
@@ -288,6 +305,7 @@ data class CompactionSpan(
     val updatedAt: Long = System.currentTimeMillis(),
 )
 
+@Immutable
 data class ChatMessage(
     val id: String = UUID.randomUUID().toString(),
     val parentId: String? = null,
@@ -410,6 +428,7 @@ data class ChatMessage(
         }
 }
 
+@Immutable
 data class MessageVersionInfo(
     val ids: List<String>,
     val index: Int,
@@ -421,6 +440,34 @@ data class MessageVersionInfo(
     val nextId: String? get() = if (canGoNext) ids[index + 1] else null
 }
 
+/**
+ * Lightweight, Compose-immutable sidebar catalog entry (mirrors iOS `SessionSummaryItem`).
+ * Decouples the 2,000+ session drawer catalog from active session message payloads so
+ * selecting a session or streaming replies never copies or re-groups the entire catalog.
+ */
+@Immutable
+data class SessionSummary(
+    val id: String,
+    val title: String,
+    val createdAt: Long,
+    val updatedAt: Long,
+    val isPinned: Boolean,
+    val pinnedAt: Long?,
+    val autoCompact: Boolean? = null,
+) {
+    fun toMetadataSession(): ChatSession = ChatSession(
+        id = id,
+        title = title,
+        createdAt = createdAt,
+        updatedAt = updatedAt,
+        isPinned = isPinned,
+        pinnedAt = pinnedAt,
+        autoCompact = autoCompact,
+        hasLoadedMessages = false,
+    )
+}
+
+@Immutable
 data class ChatSession(
     val id: String = UUID.randomUUID().toString(),
     val title: String = "",
@@ -435,6 +482,16 @@ data class ChatSession(
     val pinnedAt: Long? = null,
     val hasLoadedMessages: Boolean = true,
 ) {
+    fun toSummary(): SessionSummary = SessionSummary(
+        id = id,
+        title = title,
+        createdAt = createdAt,
+        updatedAt = updatedAt,
+        isPinned = isPinned,
+        pinnedAt = pinnedAt,
+        autoCompact = autoCompact,
+    )
+
     fun metadataOnly(): ChatSession = copy(
         messages = emptyList(),
         compactions = null,
@@ -631,6 +688,7 @@ fun makeUniqueBranchTitle(
     return "$first $idx"
 }
 
+@Immutable
 data class RankChordAccountUser(
     val id: String,
     val username: String = "",
@@ -652,6 +710,7 @@ data class RankChordAccountUser(
         get() = nickname.ifBlank { username.ifBlank { primaryEmail.ifBlank { "RankChord 用户" } } }
 }
 
+@Immutable
 data class GrantedCreditLot(
     val id: String,
     val remainingBalance: String,
@@ -659,6 +718,7 @@ data class GrantedCreditLot(
     val channelScope: String = "",
 )
 
+@Immutable
 data class AccountBalance(
     val currency: String,
     val totalBalance: String,
@@ -703,6 +763,7 @@ data class IncomingFileRequest(
     val localTempPath: String? = null,
 )
 
+@Immutable
 data class AppSettings(
     val authMode: AuthMode = AuthMode.API_KEY,
     val apiKey: String = "",

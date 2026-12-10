@@ -599,7 +599,7 @@ fun SettingsScreenDialog(
                             SettingsNavRow(
                                 icon = Icons.Rounded.Storage,
                                 title = L10n.t("dataManage", locale),
-                                trailingValue = "${state.sessions.size} 条对话",
+                                trailingValue = "${state.sessionCount} 条对话",
                                 onClick = { page = SettingsPage.DATA },
                             )
                         }
@@ -825,7 +825,7 @@ fun SettingsScreenDialog(
                         DataManagementSubpage(
                             viewModel = viewModel,
                             onTriggerMigration = {
-                                if (state.sessions.isNotEmpty() || state.settings.oneClickMigrationUsed) {
+                                if (state.sessionCount > 0 || state.settings.oneClickMigrationUsed) {
                                     showMigrationChooser = true
                                 } else {
                                     onLaunchOneClickMigration(false, false)
@@ -857,7 +857,8 @@ fun SettingsScreenDialog(
             }
 
             // Floating Toast overlay inside Settings Sheet Drawer
-            state.toastMessage?.let { msg ->
+            val settingsToast by viewModel.toastState.collectAsState()
+            settingsToast?.message?.let { msg ->
                 Box(
                     modifier = Modifier
                         .align(Alignment.TopCenter)
@@ -1596,7 +1597,7 @@ private fun DataManagementSubpage(
                 title = L10n.t("exportHistory", locale),
                 subtitle = "生成标准 DeepSeek/Nuwa v3 ZIP 备份包",
                 buttonLabel = "导出",
-                enabled = state.sessions.isNotEmpty(),
+                enabled = state.sessionCount > 0,
                 onClick = onRequestExportAll,
             )
         }

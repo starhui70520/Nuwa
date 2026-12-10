@@ -432,6 +432,7 @@ private val CITATION_TAG_REGEX = Regex("""\[citation:(\d+)\]""")
 private val ORDERED_LIST_REGEX = Regex("""^(\d+\.)\s+(.*)$""")
 private val TABLE_SEP_REGEX = Regex("""^\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?$""")
 private val HR_REGEX = Regex("""^(?:---+|___+|\*\*\*+)$""")
+private val WHITESPACE_REGEX = Regex("""\s+""")
 
 internal fun cleanCitationTags(raw: String): String =
     CITATION_TAG_REGEX.replace(raw) { m -> " [${m.groupValues[1]}]" }
@@ -477,7 +478,7 @@ internal fun parseMarkdownBlocks(rawInput: String): List<NuwaMdBlock> {
                 }
                 if (fenceChar == '~' || !afterOpen.contains('`')) {
                     flushPara()
-                    val lang = afterOpen.trim().split(Regex("\\s+")).firstOrNull().orEmpty()
+                    val lang = afterOpen.trim().split(WHITESPACE_REGEX).firstOrNull().orEmpty()
                     val codeBuf = mutableListOf<String>()
                     i += 1
                     while (i < lines.size) {
@@ -764,6 +765,22 @@ object LatexFormatter {
         '+' to '₊', '-' to '₋', '=' to '₌', '(' to '₍', ')' to '₎', 'a' to 'ₐ', 'e' to 'ₑ', 'i' to 'ᵢ', 'n' to 'ₙ', 'x' to 'ₓ',
     )
 
+    private val FCOLORBOX_REGEX = Regex("""^\\fcolorbox\{([^}]*)\}\{([^}]*)\}\{([\s\S]+)\}$""")
+    private val COLORBOX_REGEX = Regex("""^\\colorbox\{([^}]*)\}\{([\s\S]+)\}$""")
+    private val CASES_REGEX = Regex("""\\begin\{cases\}([\s\S]*?)\\end\{cases\}""")
+    private val MATRIX_REGEX = Regex("""\\begin\{(pmatrix|bmatrix|matrix|array)\}(?:\{[^}]*\})?([\s\S]*?)\\end\{\1\}""")
+    private val BEGIN_ENV_REGEX = Regex("""\\begin\{(?:aligned|align\*?|equation\*?|gather\*?)\}(?:\{[^}]*\})?""")
+    private val END_ENV_REGEX = Regex("""\\end\{(?:aligned|align\*?|equation\*?|gather\*?)\}""")
+    private val COLOR_CMD_REGEX = Regex("""\\(?:colorbox|textcolor|fcolorbox)\{[^}]*\}(?:\{[^}]*\})?\{([^{}]*)\}""")
+    private val TEXT_CMD_REGEX = Regex("""\\(?:text|textbf|textit|mathrm|mathbf|mathit|mathbb|mathcal|operatorname|fbox|underline|overline)\{([^{}]*)\}""")
+    private val FRAC_REGEX = Regex("""\\(?:d|t|c)?frac\{([^{}]+)\}\{([^{}]+)\}""")
+    private val SQRT_REGEX = Regex("""\\sqrt(?:\[([^\]]+)\])?\{([^{}]+)\}""")
+    private val SYMBOL_CMD_REGEX = Regex("""\\([A-Za-z]+|[,; ])""")
+    private val SUP_BRACE_REGEX = Regex("""\^\{([^{}]+)\}""")
+    private val SUP_SINGLE_REGEX = Regex("""\^([0-9n+-])""")
+    private val SUB_BRACE_REGEX = Regex("""_\{([^{}]+)\}""")
+    private val SUB_SINGLE_REGEX = Regex("""_([0-9ainx+-])""")
+
     data class ColorboxCard(
         val accentHex: String?,
         val body: String,
@@ -774,14 +791,14 @@ object LatexFormatter {
             .removePrefix("$$").removeSuffix("$$")
             .removePrefix("\\[").removeSuffix("\\]")
             .trim()
-        val fMatch = Regex("""^\\fcolorbox\{([^}]*)\}\{([^}]*)\}\{([\s\S]+)\}$""").matchEntire(clean)
+        val fMatch = FCOLORBOX_REGEX.matchEntire(clean)
         if (fMatch != null) {
             return ColorboxCard(
                 accentHex = fMatch.groupValues[1].ifBlank { fMatch.groupValues[2] },
                 body = toReadableMath(fMatch.groupValues[3]),
             )
         }
-        val cMatch = Regex("""^\\colorbox\{([^}]*)\}\{([\s\S]+)\}$""").matchEntire(clean)
+        val cMatch = COLORBOX_REGEX.matchEntire(clean)
         if (cMatch != null) {
             return ColorboxCard(
                 accentHex = cMatch.groupValues[1],
@@ -797,68 +814,89 @@ object LatexFormatter {
             .removePrefix("\\[").removeSuffix("\\]")
             .removePrefix("\\(").removeSuffix("\\)")
 
-        // Format cases environment with left brace prefix per row
-        s = Regex("""\\begin\{cases\}([\s\S]*?)\\end\{cases\}""").replace(s) { m ->
-            m.groupValues[1].trim().split("\\\\")
-                .map { row -> "⎧ " + row.replace("&", "  ").trim() }
-                .joinToString("\n")
-        }
-        // Format matrix/array environments with bracketed rows
-        s = Regex("""\\begin\{(pmatrix|bmatrix|matrix|array)\}(?:\{[^}]*\})?([\s\S]*?)\\end\{\1\}""").replace(s) { m ->
-            val env = m.groupValues[1]
-            val (lBr, rBr) = when (env) {
-                "pmatrix" -> "(" to ")"
-                "bmatrix" -> "[" to "]"
-                else -> "│" to "│"
+        if (s.contains("\\begin{cases}")) {
+            // Format cases environment with left brace prefix per row
+            s = CASES_REGEX.replace(s) { m ->
+                m.groupValues[1].trim().split("\\\\")
+                    .map { row -> "⎧ " + row.replace("&", "  ").trim() }
+                    .joinToString("\n")
             }
-            m.groupValues[2].trim().split("\\\\")
-                .filter { it.isNotBlank() }
-                .map { row -> "$lBr " + row.split("&").joinToString("   ") { it.trim() } + " $rBr" }
-                .joinToString("\n")
+        }
+        if (s.contains("\\begin{")) {
+            // Format matrix/array environments with bracketed rows
+            s = MATRIX_REGEX.replace(s) { m ->
+                val env = m.groupValues[1]
+                val (lBr, rBr) = when (env) {
+                    "pmatrix" -> "(" to ")"
+                    "bmatrix" -> "[" to "]"
+                    else -> "│" to "│"
+                }
+                m.groupValues[2].trim().split("\\\\")
+                    .filter { it.isNotBlank() }
+                    .map { row -> "$lBr " + row.split("&").joinToString("   ") { it.trim() } + " $rBr" }
+                    .joinToString("\n")
+            }
+            s = s.replace(BEGIN_ENV_REGEX, "").replace(END_ENV_REGEX, "")
         }
 
-        s = s.replace(Regex("""\\begin\{(?:aligned|align\*?|equation\*?|gather\*?)\}(?:\{[^}]*\})?"""), "")
-            .replace(Regex("""\\end\{(?:aligned|align\*?|equation\*?|gather\*?)\}"""), "")
-            .replace("\\\\", "\n")
-            .replace("&", "  ")
-            .replace("\\left", "")
-            .replace("\\right", "")
+        if (s.contains('\\')) {
+            s = s.replace("\\\\", "\n")
+                .replace("&", "  ")
+                .replace("\\left", "")
+                .replace("\\right", "")
 
-        // Iteratively unwrap nested \text{...}, \textbf{...}, \mathrm{...}, \colorbox{c}{...}, \textcolor{c}{...}
-        repeat(4) {
-            s = Regex("""\\(?:colorbox|textcolor|fcolorbox)\{[^}]*\}(?:\{[^}]*\})?\{([^{}]*)\}""").replace(s) { it.groupValues[1] }
-            s = Regex("""\\(?:text|textbf|textit|mathrm|mathbf|mathit|mathbb|mathcal|operatorname|fbox|underline|overline)\{([^{}]*)\}""").replace(s) { it.groupValues[1] }
-        }
-        // Fractions \frac{a}{b} -> (a)/(b) across nested levels
-        repeat(4) {
-            s = Regex("""\\(?:d|t|c)?frac\{([^{}]+)\}\{([^{}]+)\}""").replace(s) { m ->
-                val a = m.groupValues[1].trim()
-                val b = m.groupValues[2].trim()
-                val aWrap = if (a.length > 2 && !a.startsWith("(")) "($a)" else a
-                val bWrap = if (b.length > 2 && !b.startsWith("(")) "($b)" else b
-                "$aWrap / $bWrap"
+            // Iteratively unwrap nested \text{...}, \textbf{...}, \mathrm{...}, \colorbox{c}{...}, \textcolor{c}{...}
+            if (s.contains('{')) {
+                repeat(4) {
+                    val prev = s
+                    s = COLOR_CMD_REGEX.replace(s) { it.groupValues[1] }
+                    s = TEXT_CMD_REGEX.replace(s) { it.groupValues[1] }
+                    if (s == prev) return@repeat
+                }
+                // Fractions \frac{a}{b} -> (a)/(b) across nested levels
+                if (s.contains("frac{")) {
+                    repeat(4) {
+                        val prev = s
+                        s = FRAC_REGEX.replace(s) { m ->
+                            val a = m.groupValues[1].trim()
+                            val b = m.groupValues[2].trim()
+                            val aWrap = if (a.length > 2 && !a.startsWith("(")) "($a)" else a
+                            val bWrap = if (b.length > 2 && !b.startsWith("(")) "($b)" else b
+                            "$aWrap / $bWrap"
+                        }
+                        if (s == prev) return@repeat
+                    }
+                }
+                // Sqrt \sqrt{x} -> √(x) across nested levels
+                if (s.contains("\\sqrt")) {
+                    repeat(3) {
+                        val prev = s
+                        s = SQRT_REGEX.replace(s) { m ->
+                            val deg = m.groupValues[1]
+                            val inner = m.groupValues[2]
+                            val prefix = if (deg.isNotBlank()) "${toSup(deg)}√" else "√"
+                            if (inner.length <= 2) "$prefix$inner" else "$prefix($inner)"
+                        }
+                        if (s == prev) return@repeat
+                    }
+                }
             }
-        }
-        // Sqrt \sqrt{x} -> √(x) across nested levels
-        repeat(3) {
-            s = Regex("""\\sqrt(?:\[([^\]]+)\])?\{([^{}]+)\}""").replace(s) { m ->
-                val deg = m.groupValues[1]
-                val inner = m.groupValues[2]
-                val prefix = if (deg.isNotBlank()) "${toSup(deg)}√" else "√"
-                if (inner.length <= 2) "$prefix$inner" else "$prefix($inner)"
+            // Replace \command symbols
+            s = SYMBOL_CMD_REGEX.replace(s) { m ->
+                val cmd = m.groupValues[1]
+                SYMBOLS[cmd] ?: cmd
             }
-        }
-        // Replace \command symbols
-        s = Regex("""\\([A-Za-z]+|[,; ])""").replace(s) { m ->
-            val cmd = m.groupValues[1]
-            SYMBOLS[cmd] ?: cmd
         }
         // Superscripts ^{...} or ^x
-        s = Regex("""\^\{([^{}]+)\}""").replace(s) { toSup(it.groupValues[1]) }
-        s = Regex("""\^([0-9n+-])""").replace(s) { toSup(it.groupValues[1]) }
+        if (s.contains('^')) {
+            s = SUP_BRACE_REGEX.replace(s) { toSup(it.groupValues[1]) }
+            s = SUP_SINGLE_REGEX.replace(s) { toSup(it.groupValues[1]) }
+        }
         // Subscripts _{...} or _x
-        s = Regex("""_\{([^{}]+)\}""").replace(s) { toSub(it.groupValues[1]) }
-        s = Regex("""_([0-9ainx+-])""").replace(s) { toSub(it.groupValues[1]) }
+        if (s.contains('_')) {
+            s = SUB_BRACE_REGEX.replace(s) { toSub(it.groupValues[1]) }
+            s = SUB_SINGLE_REGEX.replace(s) { toSub(it.groupValues[1]) }
+        }
 
         return s.replace("{", "").replace("}", "").trim()
     }

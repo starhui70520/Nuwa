@@ -1,5 +1,7 @@
 package com.rankchord.nuwa.nativeapp.model
 
+import androidx.compose.runtime.Immutable
+
 enum class ToolStepStatus { ACTIVE, DONE, FAILED }
 
 enum class PageAction(val key: String) {
@@ -8,6 +10,7 @@ enum class PageAction(val key: String) {
     READ("read_link");
 }
 
+@Immutable
 data class PageStepItem(
     val id: String,
     val label: String,
@@ -15,19 +18,23 @@ data class PageStepItem(
     val status: ToolStepStatus,
 )
 
+@Immutable
 sealed class ReplyStep {
     abstract val id: String
 
+    @Immutable
     data class Thought(
         override val id: String,
         val text: String,
     ) : ReplyStep()
 
+    @Immutable
     data class Preamble(
         override val id: String,
         val text: String,
     ) : ReplyStep()
 
+    @Immutable
     data class Search(
         override val id: String,
         val kind: String, // search | deep_search | image_search | deep_image_search
@@ -39,6 +46,7 @@ sealed class ReplyStep {
         val isImage: Boolean get() = kind == "image_search" || kind == "deep_image_search"
     }
 
+    @Immutable
     data class Pages(
         override val id: String,
         val action: PageAction,
@@ -46,6 +54,7 @@ sealed class ReplyStep {
     ) : ReplyStep()
 }
 
+@Immutable
 data class ReplyPresentation(
     val answer: String,
     val citations: List<TextCitation>,

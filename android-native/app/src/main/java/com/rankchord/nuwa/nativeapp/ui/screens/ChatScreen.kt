@@ -154,6 +154,7 @@ import com.rankchord.nuwa.nativeapp.model.NuwaVisualTier
 import com.rankchord.nuwa.nativeapp.model.ReplyPresentation
 import com.rankchord.nuwa.nativeapp.model.AppSettings
 import com.rankchord.nuwa.nativeapp.model.ReplyStep
+import com.rankchord.nuwa.nativeapp.model.SessionSummary
 import com.rankchord.nuwa.nativeapp.model.WebSearchResultItem
 import com.rankchord.nuwa.nativeapp.service.AttachmentStore
 import com.rankchord.nuwa.nativeapp.service.CompactionProgress
@@ -322,7 +323,7 @@ private fun buildFlatChatRowsMemoized(
         if (msg.role == "user") {
             msgRows.add(ChatListRow.User(msg, versionInfo, msgTopPad))
         } else {
-            val pres = ReplyPresentation.build(msg)
+            val pres = timeline?.prebuiltPresentations?.get(msg.id) ?: ReplyPresentation.build(msg)
             val compactingBefore = isLast && msg.isStreaming && effectiveCompact != null
             val showHeader = msg.recalledMemory != null ||
                 pres.hasDisclosure ||
@@ -405,7 +406,7 @@ fun ChatScreen(
     onOpenRankChordLogin: () -> Unit,
     onOpenUrl: (String) -> Unit,
     onRequestExportSessions: (Set<String>?, String) -> Unit,
-    onShareSessionDirectly: (ChatSession) -> Unit,
+    onShareSessionDirectly: (String) -> Unit,
     onPickCamera: () -> Unit,
     onPickGallery: () -> Unit,
     onPickFiles: () -> Unit,
@@ -414,7 +415,6 @@ fun ChatScreen(
     val state by viewModel.uiState.collectAsState()
     val speechState by viewModel.speechState.collectAsState()
     val palette = LocalNuwaPalette.current
-    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val keyboard = LocalSoftwareKeyboardController.current
     val focusManager = LocalFocusManager.current
@@ -432,27 +432,24 @@ fun ChatScreen(
     var searchSourcesToShow by remember { mutableStateOf<List<WebSearchResultItem>?>(null) }
     var searchSourcesHighlightIndex by remember { mutableStateOf<Int?>(null) }
     var previewBitmap by remember { mutableStateOf<Bitmap?>(null) }
-    var renameTarget by remember { mutableStateOf<ChatSession?>(null) }
+    var renameTarget by remember { mutableStateOf<SessionSummary?>(null) }
     var billingEstimateToShow by remember { mutableStateOf<ReplyBillingEstimate?>(null) }
 
     // Interactive Nuwa drawer reveal progress (0f = closed, 1f = open).
-    // IMPORTANT: Never read `drawerProgress.value` directly in ChatScreen's composition body!
+    // IMPORTANT: Never read `drawerProgress.value` or `drawerVisible` directly in ChatScreen's composition body!
     val visualTier = com.rankchord.nuwa.nativeapp.ui.theme.LocalNuwaVisualTier.current
     val haptics = androidx.compose.ui.platform.LocalHapticFeedback.current
     val drawerProgress = remember { Animatable(0f) }
-    val drawerVisible by remember { derivedStateOf { drawerProgress.value > 0.002f } }
-    var keepDrawerMounted by remember { mutableStateOf(false) }
+    var drawerMounted by remember { mutableStateOf(false) }
     var wideSidebarOpen by remember { mutableStateOf(true) }
     var drawerAnimJob by remember { mutableStateOf<Job?>(null) }
 
-    LaunchedEffect(drawerVisible) {
-        if (drawerVisible) {
-            keepDrawerMounted = true
-        } else {
-            kotlinx.coroutines.delay(380L)
-            if (drawerProgress.value <= 0.002f) {
-                keepDrawerMounted = false
-            }
+    // Lazily pre-warm the drawer once after startup settles so even the very first swipe has zero cold-mount jank,
+    // and keep it warm-mounted (with alpha = 0f when closed -> zero overdraw) so scroll position & LazyColumn pool stay hot!
+    LaunchedEffect(state.historyLoaded) {
+        if (state.historyLoaded && !drawerMounted) {
+            kotlinx.coroutines.delay(260L)
+            drawerMounted = true
         }
     }
 
@@ -460,7 +457,7 @@ fun ChatScreen(
         val wasOpen = drawerProgress.value > 0.5f
         val willOpen = target > 0.5f
         if (willOpen) {
-            keepDrawerMounted = true
+            if (!drawerMounted) drawerMounted = true
             focusManager.clearFocus(force = true)
             keyboard?.hide()
             isAttachmentPanelOpen = false
@@ -496,19 +493,17 @@ fun ChatScreen(
         val parallaxPx = with(density) { 24.dp.toPx() }
         val maxShadowPx = with(density) { 20.dp.toPx() }
 
-        BackHandler(enabled = !isWide && drawerVisible) {
-            closeDrawer()
+        if (!isWide) {
+            DrawerBackHandler(
+                drawerProgress = drawerProgress,
+                onCloseDrawer = { closeDrawer() },
+            )
         }
 
         val renderDrawer: @Composable () -> Unit = {
-            SessionDrawer(
-                sessions = state.sessions,
-                activeSessionId = state.activeSessionId,
-                searchQuery = state.searchQuery,
-                searchMatchedIds = state.searchMatchedIds,
-                isSearching = state.isSearching,
+            SessionDrawerHost(
+                viewModel = viewModel,
                 settings = state.settings,
-                onSearchChange = viewModel::updateSearchQuery,
                 onNewChat = {
                     viewModel.newChat()
                     if (!isWide) closeDrawer()
@@ -518,8 +513,6 @@ fun ChatScreen(
                     viewModel.selectSession(id)
                     if (!isWide) closeDrawer()
                 },
-                onTogglePin = viewModel::togglePin,
-                onBatchSetPinned = viewModel::setSessionsPinned,
                 onBranchSession = { id ->
                     viewModel.branchSession(id)
                     if (!isWide) closeDrawer()
@@ -535,17 +528,15 @@ fun ChatScreen(
                 },
                 onShareSession = { s ->
                     if (!isWide) closeDrawer()
-                    onShareSessionDirectly(s)
+                    onShareSessionDirectly(s.id)
                 },
-                onDeleteSession = viewModel::deleteSession,
-                onBatchDelete = viewModel::deleteSessions,
                 onOpenSettings = {
                     if (!isWide) closeDrawer()
                     onOpenSettings(SettingsPage.ROOT)
                 },
                 onOpenBalance = {
                     if (!isWide) closeDrawer()
-                    if (state.settings.isUsingRankAIFree) {
+                    if (viewModel.uiState.value.settings.isUsingRankAIFree) {
                         onOpenSettings(SettingsPage.BALANCE)
                     } else {
                         onOpenUrl(NuwaDefaults.DEEPSEEK_TOP_UP_URL)
@@ -568,9 +559,7 @@ fun ChatScreen(
                     state = state,
                     speechState = speechState,
                     isWide = true,
-                    drawerVisible = false,
                     drawerProgress = drawerProgress,
-                    drawerWidthPx = drawerWidthPx,
                     isAttachmentPanelOpen = isAttachmentPanelOpen,
                     isInlineCameraOpen = isInlineCameraOpen,
                     editingMessageId = editingMessageId,
@@ -657,6 +646,7 @@ fun ChatScreen(
                                         val canEngage = (currentProgress > 0.01f) || (totalDx > 0f)
                                         if (!canEngage) break
                                         locked = true
+                                        if (!drawerMounted) drawerMounted = true
                                         drawerAnimJob?.cancel()
                                         keyboard?.hide()
                                         isAttachmentPanelOpen = false
@@ -680,15 +670,16 @@ fun ChatScreen(
                         }
                     },
             ) {
-                // Keep drawer mounted for 380ms after closing so quick re-swipes never rebuild the drawer mid-gesture
-                if (drawerVisible || keepDrawerMounted) {
+                // Keep drawer warm-mounted once ready; alpha=0f when closed skips GPU draw with zero overdraw
+                // and eliminates 100% of frame-1 cold-mount jank on drawer swipe!
+                if (drawerMounted) {
                     Box(
                         modifier = Modifier
                             .fillMaxHeight()
                             .graphicsLayer {
                                 val p = drawerProgress.value
                                 translationX = (p - 1f) * effectiveParallaxPx
-                                alpha = if (isSmooth) 1f else (0.35f + 0.65f * p)
+                                alpha = if (p <= 0.001f) 0f else if (isSmooth) 1f else (0.35f + 0.65f * p)
                             },
                     ) {
                         renderDrawer()
@@ -728,9 +719,7 @@ fun ChatScreen(
                     state = state,
                     speechState = speechState,
                     isWide = false,
-                    drawerVisible = drawerVisible,
                     drawerProgress = drawerProgress,
-                    drawerWidthPx = drawerWidthPx,
                     isAttachmentPanelOpen = isAttachmentPanelOpen,
                     isInlineCameraOpen = isInlineCameraOpen,
                     editingMessageId = editingMessageId,
@@ -832,14 +821,233 @@ fun ChatScreen(
 }
 
 @Composable
+private fun DrawerBackHandler(
+    drawerProgress: Animatable<Float, *>,
+    onCloseDrawer: () -> Unit,
+) {
+    val drawerOpen by remember(drawerProgress) { derivedStateOf { drawerProgress.value > 0.002f } }
+    BackHandler(enabled = drawerOpen, onBack = onCloseDrawer)
+}
+
+/**
+ * Isolated drawer host: collects `viewModel.drawerState` ONLY here so searching,
+ * active highlight switching, or catalog updates never recompose ChatScreen or ChatTimelinePane.
+ */
+@Composable
+private fun SessionDrawerHost(
+    viewModel: ChatViewModel,
+    settings: AppSettings,
+    onNewChat: () -> Unit,
+    onSelectSession: (String) -> Unit,
+    onBranchSession: (String) -> Unit,
+    onRequestRename: (SessionSummary) -> Unit,
+    onExportSession: (SessionSummary) -> Unit,
+    onBatchExport: (Set<String>) -> Unit,
+    onShareSession: (SessionSummary) -> Unit,
+    onOpenSettings: () -> Unit,
+    onOpenBalance: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val drawer by viewModel.drawerState.collectAsState()
+    SessionDrawer(
+        snapshot = drawer.snapshot,
+        totalSessionCount = drawer.totalSessionCount,
+        activeSessionId = drawer.activeSessionId,
+        searchQuery = drawer.searchQuery,
+        isSearching = drawer.isSearching,
+        settings = settings,
+        onSearchChange = viewModel::updateSearchQuery,
+        onNewChat = onNewChat,
+        onSelectSession = onSelectSession,
+        onTogglePin = viewModel::togglePin,
+        onBatchSetPinned = viewModel::setSessionsPinned,
+        onBranchSession = onBranchSession,
+        onRequestRename = onRequestRename,
+        onExportSession = onExportSession,
+        onBatchExport = onBatchExport,
+        onShareSession = onShareSession,
+        onDeleteSession = viewModel::deleteSession,
+        onBatchDelete = viewModel::deleteSessions,
+        onOpenSettings = onOpenSettings,
+        onOpenBalance = onOpenBalance,
+        modifier = modifier,
+    )
+}
+
+/**
+ * Isolated composer host: collects `viewModel.composerDraft` ONLY here so typing
+ * keystrokes or staging attachments NEVER recomposes ChatMainSurface, Header, Drawer, or Timeline!
+ */
+@Composable
+private fun ChatComposerHost(
+    viewModel: ChatViewModel,
+    settings: AppSettings,
+    isGenerating: Boolean,
+    importingHistory: Boolean,
+    isAttachmentPanelOpen: Boolean,
+    isInlineCameraOpen: Boolean,
+    speechState: com.rankchord.nuwa.nativeapp.service.SpeechUiState,
+    onOpenSettings: (SettingsPage) -> Unit,
+    onSetAttachmentPanelOpen: (Boolean) -> Unit,
+    onSetInlineCameraOpen: (Boolean) -> Unit,
+    onPickCamera: () -> Unit,
+    onPickGallery: () -> Unit,
+    onPickFiles: () -> Unit,
+    onStartHoldVoiceWithPermission: () -> Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val draft by viewModel.composerDraft.collectAsState()
+    ChatComposer(
+        text = draft.text,
+        attachments = draft.attachments,
+        thinkingEnabled = settings.thinkingEnabled,
+        searchEnabled = settings.searchEnabled,
+        isAttachmentPanelOpen = isAttachmentPanelOpen,
+        isInlineCameraOpen = isInlineCameraOpen,
+        locale = settings.locale,
+        hasActiveCredential = settings.hasActiveCredential,
+        canSend = draft.canSend(isGenerating, importingHistory),
+        isGenerating = isGenerating,
+        speechState = speechState,
+        hapticEnabled = settings.hapticFeedbackEnabled,
+        attachmentStore = viewModel.attachmentStore,
+        onTextChange = viewModel::updateComposerText,
+        onSend = viewModel::sendCurrentDraft,
+        onStop = viewModel::stopGenerating,
+        onToggleThinking = viewModel::toggleThinking,
+        onToggleSearch = viewModel::toggleSearch,
+        onToggleAttachmentPanel = { open ->
+            if (open && !settings.hasActiveCredential) {
+                onOpenSettings(SettingsPage.ACCOUNT)
+            } else {
+                if (open) onSetInlineCameraOpen(false)
+                onSetAttachmentPanelOpen(open)
+            }
+        },
+        onToggleInlineCamera = { open ->
+            if (open && !settings.hasActiveCredential) {
+                onOpenSettings(SettingsPage.ACCOUNT)
+            } else {
+                if (open) onSetAttachmentPanelOpen(false)
+                onSetInlineCameraOpen(open)
+            }
+        },
+        onPickInlineCameraBytes = { bytes, name ->
+            viewModel.addCameraPhotoBytes(bytes, name)
+        },
+        onStartHoldVoice = onStartHoldVoiceWithPermission,
+        onHoldCancelChange = { viewModel.speechService.setHoldCanceling(it) },
+        onReleaseHoldVoice = { viewModel.speechService.releaseHoldRecording() },
+        onPickCamera = {
+            onSetAttachmentPanelOpen(false)
+            onPickCamera()
+        },
+        onPickGallery = {
+            onSetAttachmentPanelOpen(false)
+            onPickGallery()
+        },
+        onPickFiles = {
+            onSetAttachmentPanelOpen(false)
+            onPickFiles()
+        },
+        onPickRecentPhoto = viewModel::toggleRecentPhoto,
+        onRetryAttachment = viewModel::retryDraftAttachment,
+        onRemoveAttachment = viewModel::removeDraftAttachment,
+        modifier = modifier,
+    )
+}
+
+@Composable
+private fun FloatingToastOverlay(
+    viewModel: ChatViewModel,
+    modifier: Modifier = Modifier,
+) {
+    val toast by viewModel.toastState.collectAsState()
+    val palette = LocalNuwaPalette.current
+    AnimatedVisibility(
+        visible = toast != null,
+        enter = fadeIn() + slideInVertically { -it / 2 },
+        exit = fadeOut() + slideOutVertically { -it / 2 },
+        modifier = modifier,
+    ) {
+        Box(
+            modifier = Modifier
+                .nuwaGlassSurface(palette, CircleShape, elevation = 10.dp)
+                .padding(horizontal = 16.dp, vertical = 9.dp),
+        ) {
+            Text(
+                text = toast?.message.orEmpty(),
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Medium,
+                color = palette.labelPrimary,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Composable
+private fun BottomComposerEdgeFade(
+    composerTotalHeightPx: Int,
+    isPushingUpNewChat: Boolean,
+    pushUpProgress: Animatable<Float, *>,
+    modifier: Modifier = Modifier,
+) {
+    val density = LocalDensity.current
+    val bottomInsets = WindowInsets.navigationBars.union(WindowInsets.ime)
+    val composerAboveInsetsDp = with(density) {
+        (composerTotalHeightPx - bottomInsets.getBottom(density)).coerceAtLeast(0).toDp()
+    }
+    NuwaEdgeFade(
+        topToBottom = false,
+        modifier = modifier
+            .fillMaxWidth()
+            .windowInsetsPadding(bottomInsets)
+            .height(composerAboveInsetsDp + 18.dp)
+            .graphicsLayer {
+                if (isPushingUpNewChat) alpha = (1f - pushUpProgress.value).coerceIn(0f, 1f)
+            },
+    )
+}
+
+@Composable
+private fun DrawerScrimOverlay(
+    drawerProgress: Animatable<Float, *>,
+    onCloseDrawer: () -> Unit,
+) {
+    val visible by remember(drawerProgress) { derivedStateOf { drawerProgress.value > 0.002f } }
+    if (!visible) return
+    val palette = LocalNuwaPalette.current
+    val maxScrimAlpha = if (palette.isDark) 0.34f else 0.14f
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .graphicsLayer { alpha = drawerProgress.value }
+            .background(Color.Black.copy(alpha = maxScrimAlpha))
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onCloseDrawer,
+            ),
+    ) {
+        Box(
+            modifier = Modifier
+                .align(Alignment.CenterStart)
+                .width(0.75.dp)
+                .fillMaxHeight()
+                .background(palette.controlBorder),
+        )
+    }
+}
+
+@Composable
 private fun ChatMainSurface(
     viewModel: ChatViewModel,
     state: ChatUiState,
     speechState: com.rankchord.nuwa.nativeapp.service.SpeechUiState,
     isWide: Boolean,
-    drawerVisible: Boolean,
     drawerProgress: Animatable<Float, *>,
-    drawerWidthPx: Float,
     isAttachmentPanelOpen: Boolean,
     isInlineCameraOpen: Boolean,
     editingMessageId: String?,
@@ -1172,8 +1380,9 @@ private fun ChatMainSurface(
                         bottomContentPadding = composerTotalHeightDp + 16.dp,
                         editingMessageId = if (isPushingUpNewChat) null else editingMessageId,
                         isAtBottom = isAtBottom,
-                        canPullUpNewChat = hasMessages && !isPushingUpNewChat && !state.isGenerating && !drawerVisible &&
+                        canPullUpNewChat = hasMessages && !isPushingUpNewChat && !state.isGenerating &&
                             !isAttachmentPanelOpen && !isInlineCameraOpen && editingMessageId == null,
+                        isDrawerOpenProvider = { !isWide && drawerProgress.value > 0.002f },
                         isPushingUpOut = isPushingUpNewChat,
                         pushUpStartOffsetPx = pushUpStartOffsetPx,
                         contentAreaHeightPx = contentAreaHeightPx,
@@ -1200,10 +1409,6 @@ private fun ChatMainSurface(
 
         // Top & bottom progressive edge fades tracking live header and IME/composer position
         if (hasMessages || isPushingUpNewChat) {
-            val bottomInsets = WindowInsets.navigationBars.union(WindowInsets.ime)
-            val composerAboveInsetsDp = with(density) {
-                (composerTotalHeightPx - bottomInsets.getBottom(density)).coerceAtLeast(0).toDp()
-            }
             NuwaEdgeFade(
                 topToBottom = true,
                 modifier = Modifier
@@ -1214,16 +1419,11 @@ private fun ChatMainSurface(
                         if (isPushingUpNewChat) alpha = (1f - pushUpProgress.value).coerceIn(0f, 1f)
                     },
             )
-            NuwaEdgeFade(
-                topToBottom = false,
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .fillMaxWidth()
-                    .windowInsetsPadding(bottomInsets)
-                    .height(composerAboveInsetsDp + 18.dp)
-                    .graphicsLayer {
-                        if (isPushingUpNewChat) alpha = (1f - pushUpProgress.value).coerceIn(0f, 1f)
-                    },
+            BottomComposerEdgeFade(
+                composerTotalHeightPx = composerTotalHeightPx,
+                isPushingUpNewChat = isPushingUpNewChat,
+                pushUpProgress = pushUpProgress,
+                modifier = Modifier.align(Alignment.BottomCenter),
             )
         }
 
@@ -1324,63 +1524,22 @@ private fun ChatMainSurface(
             }
         }
 
-        // Bottom Floating Composer
-        ChatComposer(
-            text = state.composerText,
-            attachments = state.draftAttachments,
-            thinkingEnabled = state.settings.thinkingEnabled,
-            searchEnabled = state.settings.searchEnabled,
+        // Bottom Floating Composer (isolated from ChatUiState so typing never recomposes the timeline or drawer!)
+        ChatComposerHost(
+            viewModel = viewModel,
+            settings = state.settings,
+            isGenerating = state.isGenerating,
+            importingHistory = state.importingHistory,
             isAttachmentPanelOpen = isAttachmentPanelOpen,
             isInlineCameraOpen = isInlineCameraOpen,
-            locale = locale,
-            hasActiveCredential = state.settings.hasActiveCredential,
-            canSend = state.canSend,
-            isGenerating = state.isGenerating,
             speechState = speechState,
-            hapticEnabled = state.settings.hapticFeedbackEnabled,
-            attachmentStore = viewModel.attachmentStore,
-            onTextChange = viewModel::updateComposerText,
-            onSend = viewModel::sendCurrentDraft,
-            onStop = viewModel::stopGenerating,
-            onToggleThinking = viewModel::toggleThinking,
-            onToggleSearch = viewModel::toggleSearch,
-            onToggleAttachmentPanel = { open ->
-                if (open && !state.settings.hasActiveCredential) {
-                    onOpenSettings(SettingsPage.ACCOUNT)
-                } else {
-                    if (open) onSetInlineCameraOpen(false)
-                    onSetAttachmentPanelOpen(open)
-                }
-            },
-            onToggleInlineCamera = { open ->
-                if (open && !state.settings.hasActiveCredential) {
-                    onOpenSettings(SettingsPage.ACCOUNT)
-                } else {
-                    if (open) onSetAttachmentPanelOpen(false)
-                    onSetInlineCameraOpen(open)
-                }
-            },
-            onPickInlineCameraBytes = { bytes, name ->
-                viewModel.addCameraPhotoBytes(bytes, name)
-            },
-            onStartHoldVoice = onStartHoldVoiceWithPermission,
-            onHoldCancelChange = { viewModel.speechService.setHoldCanceling(it) },
-            onReleaseHoldVoice = { viewModel.speechService.releaseHoldRecording() },
-            onPickCamera = {
-                onSetAttachmentPanelOpen(false)
-                onPickCamera()
-            },
-            onPickGallery = {
-                onSetAttachmentPanelOpen(false)
-                onPickGallery()
-            },
-            onPickFiles = {
-                onSetAttachmentPanelOpen(false)
-                onPickFiles()
-            },
-            onPickRecentPhoto = viewModel::toggleRecentPhoto,
-            onRetryAttachment = viewModel::retryDraftAttachment,
-            onRemoveAttachment = viewModel::removeDraftAttachment,
+            onOpenSettings = onOpenSettings,
+            onSetAttachmentPanelOpen = onSetAttachmentPanelOpen,
+            onSetInlineCameraOpen = onSetInlineCameraOpen,
+            onPickCamera = onPickCamera,
+            onPickGallery = onPickGallery,
+            onPickFiles = onPickFiles,
+            onStartHoldVoiceWithPermission = onStartHoldVoiceWithPermission,
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .onSizeChanged { if (it.height > 0) composerTotalHeightPx = it.height },
@@ -1393,54 +1552,21 @@ private fun ChatMainSurface(
             modifier = Modifier.align(Alignment.BottomCenter),
         )
 
-        // Floating Glass Toast Pill
-        AnimatedVisibility(
-            visible = state.toastMessage != null,
-            enter = fadeIn() + slideInVertically { -it / 2 },
-            exit = fadeOut() + slideOutVertically { -it / 2 },
+        // Floating Glass Toast Pill (isolated flow so toasts never recompose the chat tree)
+        FloatingToastOverlay(
+            viewModel = viewModel,
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .statusBarsPadding()
                 .padding(top = 64.dp, start = 20.dp, end = 20.dp),
-        ) {
-            Box(
-                modifier = Modifier
-                    .nuwaGlassSurface(palette, CircleShape, elevation = 10.dp)
-                    .padding(horizontal = 16.dp, vertical = 9.dp),
-            ) {
-                Text(
-                    text = state.toastMessage.orEmpty(),
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.Medium,
-                    color = palette.labelPrimary,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-        }
+        )
 
         // Dimmed tap-to-close overlay + crisp hairline border when drawer is open on compact screens
-        if (!isWide && drawerVisible) {
-            val maxScrimAlpha = if (palette.isDark) 0.34f else 0.14f
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .graphicsLayer { alpha = drawerProgress.value }
-                    .background(Color.Black.copy(alpha = maxScrimAlpha))
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                        onClick = onCloseDrawer,
-                    ),
-            ) {
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.CenterStart)
-                        .width(0.75.dp)
-                        .fillMaxHeight()
-                        .background(palette.controlBorder),
-                )
-            }
+        if (!isWide) {
+            DrawerScrimOverlay(
+                drawerProgress = drawerProgress,
+                onCloseDrawer = onCloseDrawer,
+            )
         }
     }
 }
@@ -1709,8 +1835,8 @@ private class LiveStreamUiState {
     var footerRow by mutableStateOf<ChatListRow.AssistantFooter?>(null)
 }
 
-private const val VISIBLE_HISTORY_INITIAL = 60
-private const val VISIBLE_HISTORY_PAGE_SIZE = 60
+private const val VISIBLE_HISTORY_INITIAL = 40
+private const val VISIBLE_HISTORY_PAGE_SIZE = 40
 
 internal data class ChatHistoryWindowRange(
     val startIndex: Int,
@@ -1793,6 +1919,7 @@ private fun ChatTimelinePane(
     editingMessageId: String?,
     isAtBottom: Boolean,
     canPullUpNewChat: Boolean,
+    isDrawerOpenProvider: () -> Boolean,
     isPushingUpOut: Boolean,
     pushUpStartOffsetPx: Float,
     contentAreaHeightPx: Int,
@@ -2425,6 +2552,7 @@ private fun ChatTimelinePane(
     val scrollLatchSlopPx = with(density) { 18.dp.toPx() }
     val rawPullUpAnim = remember(activeSessionId) { Animatable(0f) }
     val canPullUpNewChatState = rememberUpdatedState(canPullUpNewChat)
+    val isDrawerOpenProviderState = rememberUpdatedState(isDrawerOpenProvider)
     val hapticEnabledState = rememberUpdatedState(hapticEnabled)
     val onPullUpNewChatState = rememberUpdatedState(onPullUpNewChat)
     val pullState = remember(activeSessionId) {
@@ -2461,7 +2589,7 @@ private fun ChatTimelinePane(
         if (curRaw <= 0.5f && !pullState.pullingUpActive) return
         pullState.handledRelease = true
         pullState.consumedPullFlingThisGesture = true
-        val shouldCreate = allowTrigger && canPullUpNewChatState.value && curRaw >= triggerRawPullPx
+        val shouldCreate = allowTrigger && canPullUpNewChatState.value && !isDrawerOpenProviderState.value() && curRaw >= triggerRawPullPx
         pullState.pullingUpActive = false
         pullState.wasReady = false
         if (shouldCreate) {
@@ -2520,7 +2648,7 @@ private fun ChatTimelinePane(
                     }
                 }
                 if (source != NestedScrollSource.UserInput) return Offset.Zero
-                if (canPullUpNewChatState.value && !pullState.innerScrolledThisGesture && available.y < 0f) {
+                if (canPullUpNewChatState.value && !isDrawerOpenProviderState.value() && !pullState.innerScrolledThisGesture && available.y < 0f) {
                     pullState.pullingUpActive = true
                     val next = (rawPullUpAnim.value - available.y).coerceAtMost(triggerRawPullPx * 2.8f)
                     scope.launch(start = CoroutineStart.UNDISPATCHED) {

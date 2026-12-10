@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.Intent
 import android.net.Uri
 import android.provider.OpenableColumns
+import androidx.compose.runtime.Immutable
 import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -14,6 +15,7 @@ import com.rankchord.nuwa.nativeapp.data.LocationCatalog
 import com.rankchord.nuwa.nativeapp.data.SettingsPrefs
 import com.rankchord.nuwa.nativeapp.i18n.L10n
 import com.rankchord.nuwa.nativeapp.model.ApiProtocol
+import com.rankchord.nuwa.nativeapp.model.AppLocale
 import com.rankchord.nuwa.nativeapp.model.AppSettings
 import com.rankchord.nuwa.nativeapp.model.AuthMode
 import com.rankchord.nuwa.nativeapp.model.ChatMessage
@@ -31,8 +33,13 @@ import com.rankchord.nuwa.nativeapp.model.NuwaDefaults
 import com.rankchord.nuwa.nativeapp.model.RankChordAccountUser
 import com.rankchord.nuwa.nativeapp.model.RecalledMemory
 import com.rankchord.nuwa.nativeapp.model.ReplyBlock
+import com.rankchord.nuwa.nativeapp.model.ReplyPresentation
 import com.rankchord.nuwa.nativeapp.model.ReplyStatus
 import com.rankchord.nuwa.nativeapp.model.SessionImportOutcome
+import com.rankchord.nuwa.nativeapp.model.SessionSummary
+import com.rankchord.nuwa.nativeapp.ui.components.DrawerRowsSnapshot
+import com.rankchord.nuwa.nativeapp.ui.components.buildDrawerRowsSnapshot
+import com.rankchord.nuwa.nativeapp.ui.components.parseMarkdownBlocksCached
 import com.rankchord.nuwa.nativeapp.network.AiFailureKind
 import com.rankchord.nuwa.nativeapp.network.AiStreamClient
 import com.rankchord.nuwa.nativeapp.network.AiStreamException
@@ -86,6 +93,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
+@Immutable
 data class ActiveTimeline(
     val sessionId: String,
     val version: Long,
@@ -93,24 +101,52 @@ data class ActiveTimeline(
     val versions: Map<String, MessageVersionInfo>,
     val contextStats: ContextStats,
     val compactionAfterMessage: Map<String, CompactionSpan>,
+    val prebuiltPresentations: Map<String, ReplyPresentation> = emptyMap(),
 )
 
+/** Isolated high-frequency composer draft flow so typing NEVER recomposes ChatScreen, Drawer, or Timeline! */
+@Immutable
+data class ComposerDraftState(
+    val text: String = "",
+    val attachments: List<DraftAttachment> = emptyList(),
+) {
+    fun canSend(isGenerating: Boolean, importingHistory: Boolean): Boolean =
+        !isGenerating &&
+            !importingHistory &&
+            attachments.none { it.status == DraftAttachmentStatus.UPLOADING } &&
+            (text.trim().isNotEmpty() || attachments.any { it.status == DraftAttachmentStatus.READY })
+}
+
+/** Isolated toast notification flow so transient pills never recompose the main chat tree. */
+@Immutable
+data class ToastState(
+    val message: String,
+    val tick: Long,
+)
+
+/** Isolated sidebar drawer flow backed by pre-grouped immutable rows (zero main-thread DateFormatter / 2,000-item copies). */
+@Immutable
+data class DrawerUiState(
+    val snapshot: DrawerRowsSnapshot = DrawerRowsSnapshot.EMPTY,
+    val activeSessionId: String? = null,
+    val searchQuery: String = "",
+    val isSearching: Boolean = false,
+    val totalSessionCount: Int = 0,
+)
+
+@Immutable
 data class ChatUiState(
     val settings: AppSettings = AppSettings(),
     val historyLoaded: Boolean = false,
     val historyLoadFailed: Boolean = false,
-    val sessions: List<ChatSession> = emptyList(),
+    val sessionCount: Int = 0,
     val activeSessionId: String? = null,
+    val activeSession: ChatSession? = null,
     val activeSessionLoading: Boolean = false,
     val activeSessionLoadFailed: Boolean = false,
     val activeTimeline: ActiveTimeline? = null,
-    val composerText: String = "",
-    val draftAttachments: List<DraftAttachment> = emptyList(),
     val isGenerating: Boolean = false,
     val compactingProgress: Map<String, CompactionProgress> = emptyMap(),
-    val searchQuery: String = "",
-    val searchMatchedIds: Set<String>? = null,
-    val isSearching: Boolean = false,
     val importingHistory: Boolean = false,
     val importProgress: ImportProgress? = null,
     val migratingLegacyData: Boolean = false,
@@ -123,18 +159,7 @@ data class ChatUiState(
     val checkingUpdate: Boolean = false,
     val downloadingUpdate: Boolean = false,
     val updateDownloadProgress: Float = 0f,
-    val toastMessage: String? = null,
-    val toastTick: Long = 0L,
-) {
-    val activeSession: ChatSession?
-        get() = activeSessionId?.let { id -> sessions.firstOrNull { it.id == id } }
-
-    val canSend: Boolean
-        get() = !isGenerating &&
-            !importingHistory &&
-            draftAttachments.none { it.status == DraftAttachmentStatus.UPLOADING } &&
-            (composerText.trim().isNotEmpty() || draftAttachments.any { it.status == DraftAttachmentStatus.READY })
-}
+)
 
 class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private val appContext = application.applicationContext
@@ -160,7 +185,26 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private val _liveReply = MutableStateFlow<ChatMessage?>(null)
     val liveReply: StateFlow<ChatMessage?> = _liveReply.asStateFlow()
 
+    /** Isolated high-frequency composer draft flow (mirrors iOS `DraftStore`). */
+    private val _composerDraft = MutableStateFlow(ComposerDraftState())
+    val composerDraft: StateFlow<ComposerDraftState> = _composerDraft.asStateFlow()
+
+    /** Isolated toast flow so transient toast ticks never recompose the main chat surface. */
+    private val _toastState = MutableStateFlow<ToastState?>(null)
+    val toastState: StateFlow<ToastState?> = _toastState.asStateFlow()
+
+    /** Isolated sidebar drawer flow with pre-grouped flat rows (never mutated on session tap or keystrokes). */
+    private val _drawerState = MutableStateFlow(DrawerUiState())
+    val drawerState: StateFlow<DrawerUiState> = _drawerState.asStateFlow()
+
     val speechState: StateFlow<SpeechUiState> = speechService.state
+
+    @Volatile
+    private var catalogSummaries: List<SessionSummary> = emptyList()
+    private var catalogById: HashMap<String, SessionSummary> = HashMap()
+    private var searchMatchedIdsCache: Set<String>? = null
+    private var drawerSnapshotVersion = 0L
+    private var drawerRebuildJob: Job? = null
 
     private val draftTextBySession = HashMap<String, String>()
     private val draftFilesBySession = HashMap<String, List<DraftAttachment>>()
@@ -176,6 +220,107 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private var activeKeepAliveCount = 0
     private var lastBalanceFetchMs = 0L
     private var lastAutoUpdateCheckMs = 0L
+
+    private fun loadedSessionById(sessionId: String): ChatSession? =
+        _uiState.value.activeSession?.takeIf { it.id == sessionId && it.hasLoadedMessages }
+
+    private fun filterSummariesForDrawer(
+        summaries: List<SessionSummary>,
+        query: String,
+        matchedIds: Set<String>?,
+    ): List<SessionSummary> {
+        if (query.isBlank()) return summaries
+        if (matchedIds != null) {
+            return summaries.filter { it.id in matchedIds }
+        }
+        val q = query.trim().lowercase()
+        return summaries.filter { it.title.lowercase().contains(q) }
+    }
+
+    private fun rebuildCatalogIndex(summaries: List<SessionSummary>) {
+        catalogSummaries = summaries
+        val index = HashMap<String, SessionSummary>(summaries.size * 2)
+        for (s in summaries) index[s.id] = s
+        catalogById = index
+    }
+
+    private fun publishCatalogSummaries(
+        sortedSummaries: List<SessionSummary>,
+        prebuiltSnapshot: DrawerRowsSnapshot? = null,
+        activeIdOverride: String? = null,
+        updateActiveId: Boolean = false,
+    ) {
+        rebuildCatalogIndex(sortedSummaries)
+        _uiState.update { cur ->
+            if (cur.sessionCount == sortedSummaries.size) cur else cur.copy(sessionCount = sortedSummaries.size)
+        }
+        val curDrawer = _drawerState.value
+        val nextActiveId = if (updateActiveId) activeIdOverride else curDrawer.activeSessionId
+        if (prebuiltSnapshot != null && curDrawer.searchQuery.isBlank()) {
+            drawerRebuildJob?.cancel()
+            _drawerState.value = curDrawer.copy(
+                snapshot = prebuiltSnapshot,
+                activeSessionId = nextActiveId,
+                totalSessionCount = sortedSummaries.size,
+            )
+            return
+        }
+        scheduleDrawerSnapshotRebuild(
+            summaries = sortedSummaries,
+            query = curDrawer.searchQuery,
+            matchedIds = searchMatchedIdsCache,
+            locale = _uiState.value.settings.locale,
+            activeSessionId = nextActiveId,
+            isSearching = curDrawer.isSearching,
+        )
+    }
+
+    private fun scheduleDrawerSnapshotRebuild(
+        summaries: List<SessionSummary>,
+        query: String,
+        matchedIds: Set<String>?,
+        locale: AppLocale,
+        activeSessionId: String? = _drawerState.value.activeSessionId,
+        isSearching: Boolean = _drawerState.value.isSearching,
+    ) {
+        drawerRebuildJob?.cancel()
+        val version = ++drawerSnapshotVersion
+        if (summaries.size <= 250) {
+            val filtered = filterSummariesForDrawer(summaries, query, matchedIds)
+            val snap = buildDrawerRowsSnapshot(filtered, locale, version = version)
+            _drawerState.value = DrawerUiState(
+                snapshot = snap,
+                activeSessionId = activeSessionId,
+                searchQuery = query,
+                isSearching = isSearching,
+                totalSessionCount = summaries.size,
+            )
+            return
+        }
+        // Update immediate metadata (searchQuery / activeSessionId / totalSessionCount) synchronously,
+        // and build the grouped rows snapshot off the Main Thread on Dispatchers.Default (<0.3ms).
+        _drawerState.update { cur ->
+            cur.copy(
+                activeSessionId = activeSessionId,
+                searchQuery = query,
+                isSearching = isSearching,
+                totalSessionCount = summaries.size,
+            )
+        }
+        drawerRebuildJob = viewModelScope.launch(Dispatchers.Default) {
+            val filtered = filterSummariesForDrawer(summaries, query, matchedIds)
+            val snap = buildDrawerRowsSnapshot(filtered, locale, version = version)
+            withContext(Dispatchers.Main) {
+                if (drawerSnapshotVersion != version) return@withContext
+                _drawerState.update { cur ->
+                    cur.copy(
+                        snapshot = snap,
+                        totalSessionCount = summaries.size,
+                    )
+                }
+            }
+        }
+    }
 
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     private val dbWriteDispatcher = Dispatchers.IO.limitedParallelism(1)
@@ -218,7 +363,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun buildLiveCheckpointSession(sessionId: String, liveMsg: ChatMessage): ChatSession? {
-        val cur = _uiState.value.sessions.firstOrNull { it.id == sessionId && it.hasLoadedMessages } ?: return null
+        val cur = loadedSessionById(sessionId) ?: return null
         val persistedMsg = liveMsg.copy(status = ReplyStatus.STOPPED)
         val hasTarget = cur.messages.any { it.id == persistedMsg.id }
         val nextMsgs = if (hasTarget) {
@@ -292,16 +437,27 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             }.getOrNull()
 
             val reloadedSettings = prefs.load()
-            val catalog = withContext(Dispatchers.IO) {
-                runCatching { sortSessions(db.loadCatalog()) }.getOrNull()
+            val loadedPair = withContext(Dispatchers.IO) {
+                runCatching {
+                    val sorted = sortSummaries(db.loadCatalog().map { it.toSummary() })
+                    val ver = ++drawerSnapshotVersion
+                    val snap = buildDrawerRowsSnapshot(sorted, reloadedSettings.locale, version = ver)
+                    sorted to snap
+                }.getOrNull()
             }
 
+            if (loadedPair != null) {
+                publishCatalogSummaries(
+                    sortedSummaries = loadedPair.first,
+                    prebuiltSnapshot = loadedPair.second,
+                )
+            }
             _uiState.update { cur ->
                 cur.copy(
                     settings = reloadedSettings,
-                    sessions = catalog ?: cur.sessions,
-                    historyLoaded = catalog != null,
-                    historyLoadFailed = catalog == null,
+                    sessionCount = loadedPair?.first?.size ?: cur.sessionCount,
+                    historyLoaded = loadedPair != null,
+                    historyLoadFailed = loadedPair == null,
                     migratingLegacyData = false,
                     legacyMigrationProgress = null,
                     showLegacyFreeUpgrade = reloadedSettings.shouldShowLegacyFreeUpgrade,
@@ -387,11 +543,18 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private fun loadCatalogAsync() {
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                val catalog = sortSessions(db.loadCatalog())
+                val locale = _uiState.value.settings.locale
+                val summaries = sortSummaries(db.loadCatalog().map { it.toSummary() })
+                val ver = ++drawerSnapshotVersion
+                val prebuiltSnap = buildDrawerRowsSnapshot(summaries, locale, version = ver)
                 withContext(Dispatchers.Main) {
+                    publishCatalogSummaries(
+                        sortedSummaries = summaries,
+                        prebuiltSnapshot = prebuiltSnap,
+                    )
                     _uiState.update {
                         it.copy(
-                            sessions = catalog,
+                            sessionCount = summaries.size,
                             historyLoaded = true,
                             historyLoadFailed = false,
                         )
@@ -413,37 +576,40 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         stopGenerating()
         speechService.stopSpeaking()
 
-        // Evict previous non-active sessions to metadataOnly to keep RAM lean
-        val evicted = st.sessions.map { s ->
-            if (s.id != id && s.hasLoadedMessages) s.metadataOnly() else s
-        }
-        val target = evicted.firstOrNull { it.id == id }
-        val nextTimeline = if (target != null && target.hasLoadedMessages) buildTimeline(target) else null
+        val alreadyLoaded = st.activeSession?.takeIf { it.id == id && it.hasLoadedMessages }
+        val meta = catalogById[id]
+        val initialSession = alreadyLoaded ?: meta?.toMetadataSession()
+        val nextTimeline = if (alreadyLoaded != null) buildTimeline(alreadyLoaded) else null
 
+        _drawerState.update { if (it.activeSessionId == id) it else it.copy(activeSessionId = id) }
+        _composerDraft.value = ComposerDraftState(
+            text = draftTextBySession[id].orEmpty(),
+            attachments = draftFilesBySession[id].orEmpty(),
+        )
         _uiState.update {
             it.copy(
-                sessions = evicted,
                 activeSessionId = id,
-                activeSessionLoading = target != null && !target.hasLoadedMessages,
+                activeSession = initialSession,
+                activeSessionLoading = initialSession != null && !initialSession.hasLoadedMessages,
                 activeSessionLoadFailed = false,
                 activeTimeline = nextTimeline,
-                composerText = draftTextBySession[id].orEmpty(),
-                draftAttachments = draftFilesBySession[id].orEmpty(),
             )
         }
 
-        if (target != null && !target.hasLoadedMessages) {
+        if (initialSession != null && !initialSession.hasLoadedMessages) {
             loadSessionJob?.cancel()
             loadSessionJob = viewModelScope.launch(Dispatchers.IO) {
                 try {
                     val loaded = db.loadSession(id) ?: throw IllegalStateException("Session missing")
-                    val timeline = buildTimeline(loaded)
+                    val merged = catalogById[id]?.let { loaded.applyMetadataFrom(it.toMetadataSession()) } ?: loaded
+                    val timeline = buildTimeline(merged, prewarmInitialWindow = true)
                     withContext(Dispatchers.Main) {
                         _uiState.update { cur ->
                             if (cur.activeSessionId != id) return@update cur
-                            val updated = cur.sessions.map { if (it.id == id) loaded.applyMetadataFrom(it) else it }
+                            val latestMeta = catalogById[id]
+                            val resolved = if (latestMeta != null) merged.applyMetadataFrom(latestMeta.toMetadataSession()) else merged
                             cur.copy(
-                                sessions = updated,
+                                activeSession = resolved,
                                 activeSessionLoading = false,
                                 activeSessionLoadFailed = false,
                                 activeTimeline = timeline,
@@ -473,29 +639,30 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         stopGenerating()
         speechService.stopSpeaking()
         val cur = _uiState.value
-        val alreadyEmpty = cur.activeSessionId == null || (cur.activeSession?.hasLoadedMessages == true && cur.activeSession?.messages?.isEmpty() == true)
+        val alreadyEmpty = cur.activeSessionId == null || (cur.activeSession?.hasLoadedMessages == true && cur.activeSession.messages.isEmpty())
+        _drawerState.update { if (it.activeSessionId == null) it else it.copy(activeSessionId = null) }
+        _composerDraft.value = ComposerDraftState(
+            text = draftTextBySession[NEW_CHAT_DRAFT_KEY].orEmpty(),
+            attachments = draftFilesBySession[NEW_CHAT_DRAFT_KEY].orEmpty(),
+        )
         if (alreadyEmpty) {
             if (!silentIfAlreadyNew) showToast("已在最新对话中")
             _uiState.update {
                 it.copy(
                     activeSessionId = null,
+                    activeSession = null,
                     activeTimeline = null,
-                    composerText = draftTextBySession[NEW_CHAT_DRAFT_KEY].orEmpty(),
-                    draftAttachments = draftFilesBySession[NEW_CHAT_DRAFT_KEY].orEmpty(),
                 )
             }
             return
         }
-        val evicted = cur.sessions.map { if (it.hasLoadedMessages) it.metadataOnly() else it }
         _uiState.update {
             it.copy(
-                sessions = evicted,
                 activeSessionId = null,
+                activeSession = null,
                 activeTimeline = null,
                 activeSessionLoading = false,
                 activeSessionLoadFailed = false,
-                composerText = draftTextBySession[NEW_CHAT_DRAFT_KEY].orEmpty(),
-                draftAttachments = draftFilesBySession[NEW_CHAT_DRAFT_KEY].orEmpty(),
             )
         }
     }
@@ -506,13 +673,13 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun saveCurrentDraftToMemory() {
         val key = currentDraftKey()
-        val st = _uiState.value
-        if (st.composerText.isEmpty()) draftTextBySession.remove(key) else draftTextBySession[key] = st.composerText
-        if (st.draftAttachments.isEmpty()) draftFilesBySession.remove(key) else draftFilesBySession[key] = st.draftAttachments
+        val draft = _composerDraft.value
+        if (draft.text.isEmpty()) draftTextBySession.remove(key) else draftTextBySession[key] = draft.text
+        if (draft.attachments.isEmpty()) draftFilesBySession.remove(key) else draftFilesBySession[key] = draft.attachments
     }
 
     fun updateComposerText(text: String) {
-        _uiState.update { it.copy(composerText = text) }
+        _composerDraft.update { if (it.text == text) it else it.copy(text = text) }
         val key = currentDraftKey()
         if (text.isEmpty()) draftTextBySession.remove(key) else draftTextBySession[key] = text
     }
@@ -520,7 +687,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     fun appendTranscriptToComposer(transcript: String) {
         val clean = transcript.trim()
         if (clean.isEmpty()) return
-        val prev = _uiState.value.composerText
+        val prev = _composerDraft.value.text
         val next = if (prev.isBlank()) clean else "$prev $clean"
         updateComposerText(next)
     }
@@ -528,10 +695,11 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     fun sendHoldVoiceTranscript(transcript: String) {
         val clean = transcript.trim()
         if (clean.isEmpty()) return
-        val prev = _uiState.value.composerText
+        val prev = _composerDraft.value.text
         val next = if (prev.isBlank()) clean else "$prev $clean"
         updateComposerText(next)
-        if (_uiState.value.canSend) {
+        val st = _uiState.value
+        if (_composerDraft.value.canSend(st.isGenerating, st.importingHistory)) {
             sendCurrentDraft()
         }
     }
@@ -540,7 +708,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         if (uris.isEmpty()) return
         val draftKey = currentDraftKey()
         viewModelScope.launch {
-            val currentCount = _uiState.value.draftAttachments.size
+            val currentCount = _composerDraft.value.attachments.size
             val slots = (AttachmentStore.MAX_COUNT - currentCount).coerceAtLeast(0)
             if (slots <= 0) {
                 showToast("单次最多添加 ${AttachmentStore.MAX_COUNT} 个附件")
@@ -562,14 +730,14 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun toggleRecentPhoto(item: RecentPhotoItem) {
-        val existing = _uiState.value.draftAttachments.firstOrNull { it.sourcePhotoId == item.id }
+        val existing = _composerDraft.value.attachments.firstOrNull { it.sourcePhotoId == item.id }
         if (existing != null) {
             removeDraftAttachment(existing.id)
             return
         }
         val draftKey = currentDraftKey()
         viewModelScope.launch {
-            val currentCount = _uiState.value.draftAttachments.size
+            val currentCount = _composerDraft.value.attachments.size
             if (currentCount >= AttachmentStore.MAX_COUNT) {
                 showToast("单次最多添加 ${AttachmentStore.MAX_COUNT} 个附件")
                 return@launch
@@ -600,7 +768,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     fun addCameraPhotoBytes(bytes: ByteArray, fileName: String = "camera_${System.currentTimeMillis()}.jpg") {
         val draftKey = currentDraftKey()
-        val currentCount = _uiState.value.draftAttachments.size
+        val currentCount = _composerDraft.value.attachments.size
         if (currentCount >= AttachmentStore.MAX_COUNT) {
             showToast("单次最多添加 ${AttachmentStore.MAX_COUNT} 个附件")
             return
@@ -635,7 +803,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun uploadDraftAttachment(draftKey: String, attachmentId: String) {
-        val target = (draftFilesBySession[draftKey] ?: _uiState.value.draftAttachments).firstOrNull { it.id == attachmentId } ?: return
+        val target = (draftFilesBySession[draftKey] ?: _composerDraft.value.attachments).firstOrNull { it.id == attachmentId } ?: return
         val localFile = attachmentStore.localFile(target.file) ?: return
         val settings = _uiState.value.settings
         mutateDraftAttachments(draftKey) { list ->
@@ -682,7 +850,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     fun removeDraftAttachment(id: String) {
         val key = currentDraftKey()
-        val removed = _uiState.value.draftAttachments.firstOrNull { it.id == id }
+        val removed = _composerDraft.value.attachments.firstOrNull { it.id == id }
         mutateDraftAttachments(key) { list -> list.filterNot { it.id == id } }
         removed?.file?.serverId?.let { sid ->
             val s = _uiState.value.settings
@@ -691,11 +859,11 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun mutateDraftAttachments(draftKey: String, transform: (List<DraftAttachment>) -> List<DraftAttachment>) {
-        val prev = if (draftKey == currentDraftKey()) _uiState.value.draftAttachments else draftFilesBySession[draftKey].orEmpty()
+        val prev = if (draftKey == currentDraftKey()) _composerDraft.value.attachments else draftFilesBySession[draftKey].orEmpty()
         val next = transform(prev)
         if (next.isEmpty()) draftFilesBySession.remove(draftKey) else draftFilesBySession[draftKey] = next
         if (draftKey == currentDraftKey()) {
-            _uiState.update { it.copy(draftAttachments = next) }
+            _composerDraft.update { it.copy(attachments = next) }
         }
     }
 
@@ -703,20 +871,21 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     fun sendCurrentDraft() {
         val st = _uiState.value
-        if (!st.canSend) return
+        val draftNow = _composerDraft.value
+        if (!draftNow.canSend(st.isGenerating, st.importingHistory)) return
         if (!st.settings.hasActiveCredential) {
             showToast("请先登录账号或配置 API Key")
             return
         }
-        val text = st.composerText.trim()
-        val files = st.draftAttachments.filter { it.status == DraftAttachmentStatus.READY }.map { it.file }
+        val text = draftNow.text.trim()
+        val files = draftNow.attachments.filter { it.status == DraftAttachmentStatus.READY }.map { it.file }
         if (text.isEmpty() && files.isEmpty()) return
 
         speechService.stopSpeaking()
         val draftKey = currentDraftKey()
         draftTextBySession.remove(draftKey)
         draftFilesBySession.remove(draftKey)
-        _uiState.update { it.copy(composerText = "", draftAttachments = emptyList()) }
+        _composerDraft.value = ComposerDraftState()
 
         var session = st.activeSession
         val isBrandNew = session == null
@@ -906,7 +1075,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         _liveReply.value = null
         val activeId = _uiState.value.activeSessionId
         if (activeId != null) {
-            val session = _uiState.value.sessions.firstOrNull { it.id == activeId && it.hasLoadedMessages }
+            val session = loadedSessionById(activeId)
             if (session != null) {
                 var changed = false
                 val nextMsgs = session.messages.map { m ->
@@ -949,13 +1118,13 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             var currentHistory = history
             var currentQuestion = question
             var draft = prefixReply?.copy(status = ReplyStatus.STREAMING, stopReason = null, errorMessage = null)
-                ?: _uiState.value.sessions.firstOrNull { it.id == sessionId }?.messages?.firstOrNull { it.id == assistantId }
+                ?: loadedSessionById(sessionId)?.messages?.firstOrNull { it.id == assistantId }
                 ?: ChatMessage(id = assistantId, role = "assistant", status = ReplyStatus.STREAMING)
             var pendingTitle: String? = null
 
             try {
                 // 1. Auto-compact check (when enabled both globally & per-session, and not continuing)
-                val curSession = _uiState.value.sessions.firstOrNull { it.id == sessionId }
+                val curSession = loadedSessionById(sessionId)
                 val settingsNow = _uiState.value.settings
                 if (prefixReply == null && curSession != null && settingsNow.autoCompactEnabled && curSession.autoCompact == true) {
                     val stats = ContextCompaction.inspectContextStats(currentHistory, curSession.compactions, curSession.compactionsUpdatedAt)
@@ -965,7 +1134,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 }
 
                 // 2. Pure-local 0ms historical detail recall over active compactions
-                val latestSession = _uiState.value.sessions.firstOrNull { it.id == sessionId }
+                val latestSession = loadedSessionById(sessionId)
                 if (prefixReply == null && latestSession != null && !latestSession.compactions.isNullOrEmpty()) {
                     val recalled = ContextCompaction.recallRelevantHistory(
                         query = currentQuestion.content,
@@ -1024,7 +1193,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 }
 
                 // Proactive 1M context switch
-                val refreshedSession = _uiState.value.sessions.firstOrNull { it.id == sessionId }
+                val refreshedSession = loadedSessionById(sessionId)
                 var omitExtendedFor1M = sessionId in sessionsRequiring1M
                 if (!omitExtendedFor1M && !settings.searchEnabled && !Regex("https?://", RegexOption.IGNORE_CASE).containsMatchIn(currentQuestion.content)) {
                     val stats = ContextCompaction.inspectContextStats(currentHistory, refreshedSession?.compactions, refreshedSession?.compactionsUpdatedAt)
@@ -1063,7 +1232,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                             model = model,
                             systemPrompt = settings.systemPrompt,
                             history = currentHistory,
-                            compactions = _uiState.value.sessions.firstOrNull { it.id == sessionId }?.compactions,
+                            compactions = loadedSessionById(sessionId)?.compactions,
                             question = qWithRecall,
                             prefixReply = prefixReply,
                             thinkingEnabled = settings.thinkingEnabled,
@@ -1410,7 +1579,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                                         if (reuploaded) {
                                             fileRetryCount += 1
                                             delay(fileRetryCount * 1000L)
-                                            val updatedSess = _uiState.value.sessions.firstOrNull { it.id == sessionId }
+                                            val updatedSess = loadedSessionById(sessionId)
                                             if (updatedSess != null) {
                                                 val vis = updatedSess.visibleMessages()
                                                 val qIdx = vis.indexOfFirst { it.id == currentQuestion.id }
@@ -1564,7 +1733,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
         if (uploadedById.isEmpty()) return history to question
 
-        val session = _uiState.value.sessions.firstOrNull { it.id == sessionId && it.hasLoadedMessages }
+        val session = loadedSessionById(sessionId)
         if (session != null) {
             val patchedSessionMsgs = session.messages.map { m ->
                 if (m.role != "user" || m.files.isEmpty()) m
@@ -1588,7 +1757,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         settings: AppSettings,
         currentScope: String,
     ): Boolean {
-        val session = _uiState.value.sessions.firstOrNull { it.id == sessionId && it.hasLoadedMessages } ?: return false
+        val session = loadedSessionById(sessionId) ?: return false
         var anyReuploaded = false
         val updatedMsgs = session.messages.map { m ->
             if (m.role != "user" || m.files.isEmpty()) return@map m
@@ -1609,7 +1778,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun commitLiveReply(sessionId: String, reply: ChatMessage, title: String?) {
-        val session = _uiState.value.sessions.firstOrNull { it.id == sessionId && it.hasLoadedMessages } ?: return
+        val session = loadedSessionById(sessionId) ?: return
         val updatedMsgs = session.messages.map { if (it.id == reply.id) reply else it }
         val allowAutoTitle = sessionId !in manuallyRenamedSessions && session.title.isBlank()
         val nextTitle = if (!title.isNullOrBlank() && allowAutoTitle) title else session.title
@@ -1633,7 +1802,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private suspend fun runCompactionInternal(sessionId: String, isAuto: Boolean, purgeDisabled: Boolean) {
-        val session = _uiState.value.sessions.firstOrNull { it.id == sessionId && it.hasLoadedMessages } ?: return
+        val session = loadedSessionById(sessionId) ?: return
         val visible = session.visibleMessages()
         val existingCompactions = if (purgeDisabled) session.compactions?.filterNot { it.disabled == true } else session.compactions
         val targets = ContextCompaction.selectBatchCompactionTargets(visible, existingCompactions, isAuto)
@@ -1686,7 +1855,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                                     withContext(Dispatchers.Main) {
                                         val doPurge = pendingPurge
                                         pendingPurge = false
-                                        val latest = _uiState.value.sessions.firstOrNull { it.id == sessionId && it.hasLoadedMessages }
+                                        val latest = loadedSessionById(sessionId)
                                         if (latest != null) {
                                             val updatedSpans = ContextCompaction.upsertSpan(span, latest.compactions, purgeDisabled = doPurge)
                                             commitSessionUpdate(latest.copy(compactions = updatedSpans, compactionsUpdatedAt = System.currentTimeMillis()))
@@ -1808,7 +1977,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun updateCompactionSummary(sessionId: String, spanId: String, newSummary: String) {
-        val session = _uiState.value.sessions.firstOrNull { it.id == sessionId && it.hasLoadedMessages } ?: return
+        val session = loadedSessionById(sessionId) ?: return
         val clean = newSummary.trim()
         if (clean.isEmpty()) return
         val now = System.currentTimeMillis()
@@ -1827,7 +1996,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun disableCompactionSpan(sessionId: String, spanId: String) {
-        val session = _uiState.value.sessions.firstOrNull { it.id == sessionId && it.hasLoadedMessages } ?: return
+        val session = loadedSessionById(sessionId) ?: return
         val (next, changed) = ContextCompaction.disableSpan(spanId, session.compactions)
         if (!changed) return
         commitSessionUpdate(session.copy(compactions = next, compactionsUpdatedAt = System.currentTimeMillis()))
@@ -1835,7 +2004,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun disableAllCompactions(sessionId: String) {
-        val session = _uiState.value.sessions.firstOrNull { it.id == sessionId && it.hasLoadedMessages } ?: return
+        val session = loadedSessionById(sessionId) ?: return
         val (next, count) = ContextCompaction.disableAllSpans(session.compactions)
         if (count <= 0) return
         commitSessionUpdate(session.copy(compactions = next, autoCompact = false, compactionsUpdatedAt = System.currentTimeMillis()))
@@ -1843,7 +2012,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun enableDisabledCompactions(sessionId: String) {
-        val session = _uiState.value.sessions.firstOrNull { it.id == sessionId && it.hasLoadedMessages } ?: return
+        val session = loadedSessionById(sessionId) ?: return
         val (next, count) = ContextCompaction.enableDisabledSpans(session.compactions)
         if (count <= 0) return
         stopCompaction(sessionId)
@@ -1852,7 +2021,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setSessionAutoCompact(sessionId: String, enabled: Boolean) {
-        val session = _uiState.value.sessions.firstOrNull { it.id == sessionId && it.hasLoadedMessages } ?: return
+        val session = loadedSessionById(sessionId) ?: return
         if (enabled && !_uiState.value.settings.autoCompactEnabled) {
             updateSettings { it.copy(autoCompactEnabled = true) }
         }
@@ -1865,10 +2034,12 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         updateSettings { it.copy(autoCompactEnabled = enabled) }
         if (!enabled) {
             compactionJobs.keys.toList().forEach { compactionJobs.remove(it)?.cancel() }
+            val nextSummaries = catalogSummaries.map { if (it.autoCompact == true) it.copy(autoCompact = false) else it }
+            publishCatalogSummaries(nextSummaries)
             _uiState.update { cur ->
                 cur.copy(
                     compactingProgress = emptyMap(),
-                    sessions = cur.sessions.map { if (it.autoCompact == true) it.copy(autoCompact = false) else it },
+                    activeSession = cur.activeSession?.let { if (it.autoCompact == true) it.copy(autoCompact = false) else it },
                 )
             }
             viewModelScope.launch(Dispatchers.IO) { db.disableAllCompactions(disableSpans = false) }
@@ -1880,8 +2051,10 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         updateSettings { it.copy(autoCompactEnabled = false) }
         compactionJobs.keys.toList().forEach { compactionJobs.remove(it)?.cancel() }
         val now = System.currentTimeMillis()
+        val nextSummaries = catalogSummaries.map { if (it.autoCompact == true) it.copy(autoCompact = false) else it }
+        publishCatalogSummaries(nextSummaries)
         _uiState.update { cur ->
-            val nextSessions = cur.sessions.map { s ->
+            val nextActive = cur.activeSession?.let { s ->
                 val (spans, _) = ContextCompaction.disableAllSpans(s.compactions)
                 s.copy(
                     autoCompact = false,
@@ -1889,11 +2062,10 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     compactionsUpdatedAt = if (s.hasLoadedMessages) now else s.compactionsUpdatedAt,
                 )
             }
-            val nextActive = cur.activeSessionId?.let { id -> nextSessions.firstOrNull { it.id == id && it.hasLoadedMessages } }
             cur.copy(
                 compactingProgress = emptyMap(),
-                sessions = nextSessions,
-                activeTimeline = nextActive?.let { buildTimeline(it) } ?: cur.activeTimeline,
+                activeSession = nextActive,
+                activeTimeline = nextActive?.takeIf { it.hasLoadedMessages }?.let { buildTimeline(it) } ?: cur.activeTimeline,
             )
         }
         viewModelScope.launch(Dispatchers.IO) {
@@ -1905,7 +2077,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun buildHandoffText(sessionId: String): String? {
-        val session = _uiState.value.sessions.firstOrNull { it.id == sessionId && it.hasLoadedMessages } ?: return null
+        val session = loadedSessionById(sessionId) ?: return null
         return ContextCompaction.buildHandoffPrompt(session.title, session.visibleMessages(), session.compactions)
     }
 
@@ -1919,23 +2091,46 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     // MARK: - Session Management & Drawer Search
 
     fun updateSearchQuery(query: String) {
-        _uiState.update { it.copy(searchQuery = query) }
         searchJob?.cancel()
         val trimmed = query.trim()
+        val locale = _uiState.value.settings.locale
         if (trimmed.isEmpty()) {
-            _uiState.update { it.copy(searchMatchedIds = null, isSearching = false) }
+            searchMatchedIdsCache = null
+            scheduleDrawerSnapshotRebuild(
+                summaries = catalogSummaries,
+                query = query,
+                matchedIds = null,
+                locale = locale,
+                isSearching = false,
+            )
             return
         }
-        _uiState.update { it.copy(isSearching = true) }
+        searchMatchedIdsCache = null
+        // Immediately filter by title off-main-thread while debouncing full SQLite body search
+        scheduleDrawerSnapshotRebuild(
+            summaries = catalogSummaries,
+            query = query,
+            matchedIds = null,
+            locale = locale,
+            isSearching = true,
+        )
         searchJob = viewModelScope.launch {
             delay(180)
             val ids = withContext(Dispatchers.IO) { db.searchSessionIds(trimmed) }
-            _uiState.update { it.copy(searchMatchedIds = ids, isSearching = false) }
+            if (_drawerState.value.searchQuery.trim() != trimmed) return@launch
+            searchMatchedIdsCache = ids
+            scheduleDrawerSnapshotRebuild(
+                summaries = catalogSummaries,
+                query = _drawerState.value.searchQuery,
+                matchedIds = ids,
+                locale = _uiState.value.settings.locale,
+                isSearching = false,
+            )
         }
     }
 
     fun togglePin(id: String) {
-        val target = _uiState.value.sessions.firstOrNull { it.id == id } ?: return
+        val target = loadedSessionById(id) ?: catalogById[id]?.toMetadataSession() ?: return
         val nextPinned = !target.isPinned
         val updated = target.copy(isPinned = nextPinned, pinnedAt = if (nextPinned) System.currentTimeMillis() else null)
         commitSessionUpdate(updated)
@@ -1943,23 +2138,36 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setSessionsPinned(ids: Set<String>, pinned: Boolean) {
         val now = System.currentTimeMillis()
-        val changed = mutableListOf<ChatSession>()
-        val nextList = _uiState.value.sessions.map { s ->
+        val changed = ArrayList<ChatSession>(ids.size)
+        val curActive = _uiState.value.activeSession
+        var updatedActive: ChatSession? = null
+        val nextSummaries = catalogSummaries.map { s ->
             if (s.id in ids && s.isPinned != pinned) {
-                val u = s.copy(isPinned = pinned, pinnedAt = if (pinned) now else null)
-                changed.add(u)
-                u
+                val nextSummary = s.copy(isPinned = pinned, pinnedAt = if (pinned) now else null)
+                val full = if (curActive != null && curActive.id == s.id && curActive.hasLoadedMessages) {
+                    curActive.copy(isPinned = pinned, pinnedAt = nextSummary.pinnedAt).also { updatedActive = it }
+                } else {
+                    nextSummary.toMetadataSession()
+                }
+                changed.add(full)
+                nextSummary
             } else s
         }
         if (changed.isEmpty()) return
-        _uiState.update { it.copy(sessions = sortSessions(nextList)) }
+        val sorted = sortSummaries(nextSummaries)
+        publishCatalogSummaries(sorted)
+        if (updatedActive != null) {
+            _uiState.update { cur ->
+                if (cur.activeSessionId == updatedActive!!.id) cur.copy(activeSession = updatedActive) else cur
+            }
+        }
         viewModelScope.launch(Dispatchers.IO) { db.saveSessionsBatch(changed) }
     }
 
     fun renameSession(id: String, newTitle: String) {
         val clean = newTitle.trim()
         if (clean.isEmpty()) return
-        val target = _uiState.value.sessions.firstOrNull { it.id == id } ?: return
+        val target = loadedSessionById(id) ?: catalogById[id]?.toMetadataSession() ?: return
         manuallyRenamedSessions.add(id)
         commitSessionUpdate(target.copy(title = clean, updatedAt = System.currentTimeMillis()))
     }
@@ -1977,7 +2185,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 source.copy(messages = source.messages.map { if (it.id == live.id) live else it })
             } else source
             stopGenerating()
-            val existingTitles = _uiState.value.sessions.map { it.title }.toSet()
+            val existingTitles = catalogSummaries.mapTo(HashSet(catalogSummaries.size)) { it.title }
             val branched = prepared.clonedAsBranch(
                 existingTitles = existingTitles,
                 untitledFallback = L10n.t("untitledChat", locale),
@@ -1996,15 +2204,23 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         compactionJobs.remove(id)?.cancel()
         draftTextBySession.remove(id)
         draftFilesBySession.remove(id)
+        val clearedActive = _uiState.value.activeSessionId == id
+        val nextSummaries = catalogSummaries.filterNot { it.id == id }
+        if (clearedActive) {
+            _composerDraft.value = ComposerDraftState()
+        }
+        publishCatalogSummaries(
+            sortedSummaries = nextSummaries,
+            activeIdOverride = if (clearedActive) null else _drawerState.value.activeSessionId,
+            updateActiveId = clearedActive,
+        )
         _uiState.update { cur ->
-            val next = cur.sessions.filterNot { it.id == id }
-            val clearedActive = cur.activeSessionId == id
+            val clearNow = cur.activeSessionId == id
             cur.copy(
-                sessions = next,
-                activeSessionId = if (clearedActive) null else cur.activeSessionId,
-                activeTimeline = if (clearedActive) null else cur.activeTimeline,
-                composerText = if (clearedActive) "" else cur.composerText,
-                draftAttachments = if (clearedActive) emptyList() else cur.draftAttachments,
+                sessionCount = nextSummaries.size,
+                activeSessionId = if (clearNow) null else cur.activeSessionId,
+                activeSession = if (clearNow) null else cur.activeSession,
+                activeTimeline = if (clearNow) null else cur.activeTimeline,
             )
         }
         viewModelScope.launch(Dispatchers.IO) { db.deleteSession(id) }
@@ -2021,13 +2237,23 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             draftTextBySession.remove(it)
             draftFilesBySession.remove(it)
         }
+        val clearedActive = _uiState.value.activeSessionId in ids
+        val nextSummaries = catalogSummaries.filterNot { it.id in ids }
+        if (clearedActive) {
+            _composerDraft.value = ComposerDraftState()
+        }
+        publishCatalogSummaries(
+            sortedSummaries = nextSummaries,
+            activeIdOverride = if (clearedActive) null else _drawerState.value.activeSessionId,
+            updateActiveId = clearedActive,
+        )
         _uiState.update { cur ->
-            val next = cur.sessions.filterNot { it.id in ids }
-            val clearedActive = cur.activeSessionId in ids
+            val clearNow = cur.activeSessionId in ids
             cur.copy(
-                sessions = next,
-                activeSessionId = if (clearedActive) null else cur.activeSessionId,
-                activeTimeline = if (clearedActive) null else cur.activeTimeline,
+                sessionCount = nextSummaries.size,
+                activeSessionId = if (clearNow) null else cur.activeSessionId,
+                activeSession = if (clearNow) null else cur.activeSession,
+                activeTimeline = if (clearNow) null else cur.activeTimeline,
             )
         }
         viewModelScope.launch(Dispatchers.IO) { db.deleteSessions(ids) }
@@ -2040,13 +2266,20 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         compactionJobs.clear()
         draftTextBySession.clear()
         draftFilesBySession.clear()
+        searchMatchedIdsCache = null
+        _composerDraft.value = ComposerDraftState()
+        publishCatalogSummaries(
+            sortedSummaries = emptyList(),
+            prebuiltSnapshot = DrawerRowsSnapshot.EMPTY,
+            activeIdOverride = null,
+            updateActiveId = true,
+        )
         _uiState.update {
             it.copy(
-                sessions = emptyList(),
+                sessionCount = 0,
                 activeSessionId = null,
+                activeSession = null,
                 activeTimeline = null,
-                composerText = "",
-                draftAttachments = emptyList(),
                 compactingProgress = emptyMap(),
             )
         }
@@ -2209,8 +2442,13 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         _uiState.update { it.copy(importProgress = ImportProgress("saving", incoming.size, 0)) }
-        val existingSnapshot = _uiState.value.sessions
-        val merge = withContext(Dispatchers.IO) {
+        val activeSnap = _uiState.value.activeSession
+        val activeId = _uiState.value.activeSessionId
+        val locale = _uiState.value.settings.locale
+        val existingSnapshot = catalogSummaries.map { s ->
+            if (activeSnap != null && activeSnap.id == s.id && activeSnap.hasLoadedMessages) activeSnap else s.toMetadataSession()
+        }
+        val (merge, sortedSummaries, prebuiltSnap, updatedActiveSession, updatedActiveTimeline) = withContext(Dispatchers.IO) {
             val res = DeepSeekArchiveCodec.mergeSessions(
                 incoming = incoming,
                 existing = existingSnapshot,
@@ -2221,19 +2459,22 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             toSave.chunked(100).forEach { chunk ->
                 db.saveSessionsBatch(chunk)
             }
-            res
+            val summaries = sortSummaries(res.mergedSessions.map { it.toSummary() })
+            val ver = ++drawerSnapshotVersion
+            val snap = buildDrawerRowsSnapshot(summaries, locale, version = ver)
+            val nextAct = activeId?.let { id -> res.mergedSessions.firstOrNull { it.id == id && it.hasLoadedMessages } }
+            val nextTl = nextAct?.let { buildTimeline(it, prewarmInitialWindow = true) }
+            ImportCommitBundle(res, summaries, snap, nextAct, nextTl)
         }
-        val activeId = _uiState.value.activeSessionId
-        val nextCatalog = sortSessions(
-            merge.mergedSessions.map { s ->
-                if (s.id == activeId || s.id == merge.outcome.focusSessionId) s else s.metadataOnly()
-            }
+        publishCatalogSummaries(
+            sortedSummaries = sortedSummaries,
+            prebuiltSnapshot = prebuiltSnap,
         )
         _uiState.update { cur ->
-            val curActive = cur.activeSessionId?.let { id -> nextCatalog.firstOrNull { it.id == id && it.hasLoadedMessages } }
             cur.copy(
-                sessions = nextCatalog,
-                activeTimeline = curActive?.let { buildTimeline(it) } ?: cur.activeTimeline,
+                sessionCount = sortedSummaries.size,
+                activeSession = updatedActiveSession ?: cur.activeSession,
+                activeTimeline = updatedActiveTimeline ?: cur.activeTimeline,
                 showMigrationPrompt = false,
             )
         }
@@ -2251,7 +2492,10 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     suspend fun exportSessionsToTempZip(sessionIds: Set<String>? = null): Pair<String, File> = withContext(Dispatchers.IO) {
-        val all = _uiState.value.sessions
+        val active = _uiState.value.activeSession
+        val all = catalogSummaries.map { s ->
+            if (active != null && active.id == s.id && active.hasLoadedMessages) active else s.toMetadataSession()
+        }
         val targets = if (sessionIds == null) all else all.filter { it.id in sessionIds }
         if (targets.isEmpty()) throw IllegalStateException("暂无可导出的对话")
         val fileName = if (targets.size == 1) {
@@ -2351,7 +2595,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update {
             it.copy(
                 showLegacyFreeUpgrade = false,
-                showMigrationPrompt = !wasConfigured && !it.settings.migrationPromptHandled && it.sessions.isEmpty(),
+                showMigrationPrompt = !wasConfigured && !it.settings.migrationPromptHandled && it.sessionCount == 0,
             )
         }
         val locale = _uiState.value.settings.locale
@@ -2457,7 +2701,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
         _uiState.update {
-            it.copy(showMigrationPrompt = !wasConfigured && !it.settings.migrationPromptHandled && it.sessions.isEmpty())
+            it.copy(showMigrationPrompt = !wasConfigured && !it.settings.migrationPromptHandled && it.sessionCount == 0)
         }
         showToast("已登录 DeepSeek API 账号")
         viewModelScope.launch { refreshBalance(force = true) }
@@ -2495,7 +2739,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
         _uiState.update {
-            it.copy(showMigrationPrompt = !wasConfigured && !it.settings.migrationPromptHandled && it.sessions.isEmpty())
+            it.copy(showMigrationPrompt = !wasConfigured && !it.settings.migrationPromptHandled && it.sessionCount == 0)
         }
         showToast("API 配置已验证并保存")
         refreshBalance(force = true)
@@ -2617,9 +2861,18 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     // MARK: - Settings Updates & Helpers
 
     fun updateSettings(transform: (AppSettings) -> AppSettings) {
-        val updated = transform(_uiState.value.settings)
+        val prev = _uiState.value.settings
+        val updated = transform(prev)
         prefs.save(updated)
         _uiState.update { it.copy(settings = updated) }
+        if (prev.locale != updated.locale && catalogSummaries.isNotEmpty()) {
+            scheduleDrawerSnapshotRebuild(
+                summaries = catalogSummaries,
+                query = _drawerState.value.searchQuery,
+                matchedIds = searchMatchedIdsCache,
+                locale = updated.locale,
+            )
+        }
     }
 
     fun toggleThinking() = updateSettings { it.copy(thinkingEnabled = !it.thinkingEnabled) }
@@ -2640,18 +2893,19 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     fun showToast(message: String) {
         toastJob?.cancel()
         val tick = System.currentTimeMillis()
-        _uiState.update { it.copy(toastMessage = message, toastTick = tick) }
+        _toastState.value = ToastState(message, tick)
         toastJob = viewModelScope.launch {
             delay(2400)
-            _uiState.update { if (it.toastTick == tick) it.copy(toastMessage = null) else it }
+            _toastState.update { if (it?.tick == tick) null else it }
         }
     }
 
     private suspend fun loadFullSession(id: String): ChatSession? {
-        val inMem = _uiState.value.sessions.firstOrNull { it.id == id }
-        if (inMem != null && inMem.hasLoadedMessages) return inMem
+        val inMem = loadedSessionById(id)
+        if (inMem != null) return inMem
+        val meta = catalogById[id]?.toMetadataSession()
         return withContext(Dispatchers.IO) {
-            db.loadSession(id)?.let { loaded -> inMem?.let { loaded.applyMetadataFrom(it) } ?: loaded }
+            db.loadSession(id)?.let { loaded -> meta?.let { loaded.applyMetadataFrom(it) } ?: loaded }
         }
     }
 
@@ -2660,27 +2914,40 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         insertIfNew: Boolean = false,
         makeActive: Boolean = false,
     ) {
-        val timeline = if (updated.hasLoadedMessages && (makeActive || _uiState.value.activeSessionId == updated.id)) {
+        val isTargetActive = makeActive || _uiState.value.activeSessionId == updated.id
+        val timeline = if (updated.hasLoadedMessages && isTargetActive) {
             buildTimeline(updated)
         } else null
 
+        val summary = updated.toSummary()
+        val exists = updated.id in catalogById
+        val nextSummaries = when {
+            exists -> upsertSummarySorted(catalogSummaries, summary)
+            insertIfNew -> upsertSummarySorted(catalogSummaries, summary)
+            else -> catalogSummaries
+        }
+
+        if (nextSummaries !== catalogSummaries || makeActive) {
+            publishCatalogSummaries(
+                sortedSummaries = nextSummaries,
+                activeIdOverride = if (makeActive) updated.id else _drawerState.value.activeSessionId,
+                updateActiveId = makeActive,
+            )
+        }
+
         _uiState.update { cur ->
-            val exists = cur.sessions.any { it.id == updated.id }
-            val nextList = when {
-                exists -> cur.sessions.map { if (it.id == updated.id) updated else it }
-                insertIfNew -> listOf(updated) + cur.sessions
-                else -> cur.sessions
-            }
+            val updateActiveNow = makeActive || cur.activeSessionId == updated.id
             cur.copy(
-                sessions = sortSessions(nextList),
+                sessionCount = nextSummaries.size,
                 activeSessionId = if (makeActive) updated.id else cur.activeSessionId,
+                activeSession = if (updateActiveNow) updated else cur.activeSession,
                 activeTimeline = timeline ?: cur.activeTimeline,
             )
         }
         scheduleSessionPersist(updated)
     }
 
-    private fun buildTimeline(session: ChatSession): ActiveTimeline {
+    private fun buildTimeline(session: ChatSession, prewarmInitialWindow: Boolean = false): ActiveTimeline {
         val version = ++timelineVersionCounter
         val messages = session.visibleMessages()
         val versions = session.messageVersions()
@@ -2689,6 +2956,23 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         for (a in stats.activeCompactions) {
             afterMap.putIfAbsent(a.span.endMessageId, a.span)
         }
+        val prebuilt = if (prewarmInitialWindow && messages.isNotEmpty()) {
+            val startIdx = (messages.size - PREWARM_HISTORY_WINDOW).coerceAtLeast(0)
+            val map = HashMap<String, ReplyPresentation>((messages.size - startIdx) * 2)
+            for (i in startIdx until messages.size) {
+                val m = messages[i]
+                if (m.role != "user") {
+                    val pres = ReplyPresentation.build(m)
+                    map[m.id] = pres
+                    if (pres.answer.isNotEmpty()) {
+                        parseMarkdownBlocksCached(pres.answer)
+                    }
+                }
+            }
+            map
+        } else {
+            emptyMap()
+        }
         return ActiveTimeline(
             sessionId = session.id,
             version = version,
@@ -2696,15 +2980,48 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             versions = versions,
             contextStats = stats,
             compactionAfterMessage = afterMap,
+            prebuiltPresentations = prebuilt,
         )
     }
 
-    private fun sortSessions(list: List<ChatSession>): List<ChatSession> =
-        list.sortedWith(
-            compareByDescending<ChatSession> { it.isPinned }
-                .thenByDescending { if (it.isPinned) (it.pinnedAt ?: it.updatedAt) else it.updatedAt }
-                .thenByDescending { it.updatedAt }
-        )
+    private data class ImportCommitBundle(
+        val merge: com.rankchord.nuwa.nativeapp.service.MergeSessionsResult,
+        val sortedSummaries: List<SessionSummary>,
+        val prebuiltSnapshot: DrawerRowsSnapshot,
+        val activeSession: ChatSession?,
+        val activeTimeline: ActiveTimeline?,
+    )
+
+    private fun compareSummariesDesc(a: SessionSummary, b: SessionSummary): Int {
+        if (a.isPinned != b.isPinned) return if (a.isPinned) -1 else 1
+        if (a.isPinned) {
+            val pa = a.pinnedAt ?: a.updatedAt
+            val pb = b.pinnedAt ?: b.updatedAt
+            if (pa != pb) return pb.compareTo(pa)
+        }
+        return b.updatedAt.compareTo(a.updatedAt)
+    }
+
+    private fun sortSummaries(list: List<SessionSummary>): List<SessionSummary> =
+        list.sortedWith(::compareSummariesDesc)
+
+    /**
+     * O(N) insertion into an already-sorted catalog list without O(N log N) TimSort Comparator allocations.
+     */
+    private fun upsertSummarySorted(list: List<SessionSummary>, item: SessionSummary): List<SessionSummary> {
+        val out = ArrayList<SessionSummary>(list.size + 1)
+        var inserted = false
+        for (cur in list) {
+            if (cur.id == item.id) continue
+            if (!inserted && compareSummariesDesc(item, cur) <= 0) {
+                out.add(item)
+                inserted = true
+            }
+            out.add(cur)
+        }
+        if (!inserted) out.add(item)
+        return out
+    }
 
     override fun onCleared() {
         flushPersistenceForBackground(blocking = true)
@@ -2716,5 +3033,6 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     companion object {
         private const val NEW_CHAT_DRAFT_KEY = "__new__"
+        private const val PREWARM_HISTORY_WINDOW = 40
     }
 }

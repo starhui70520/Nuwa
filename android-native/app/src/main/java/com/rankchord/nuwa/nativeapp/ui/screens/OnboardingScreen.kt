@@ -376,7 +376,8 @@ fun OnboardingScreen(
         }
 
         // Floating Toast overlay during Onboarding (e.g., OTP sent confirmation)
-        state.toastMessage?.let { msg ->
+        val onboardingToast by viewModel.toastState.collectAsState()
+        onboardingToast?.message?.let { msg ->
             Box(
                 modifier = Modifier
                     .align(Alignment.TopCenter)

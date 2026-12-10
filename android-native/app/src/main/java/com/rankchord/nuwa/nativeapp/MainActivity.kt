@@ -233,7 +233,7 @@ class MainActivity : ComponentActivity() {
 
             NuwaNativeTheme(settings = state.settings) {
                 Box(modifier = Modifier.fillMaxSize()) {
-                val showOnboarding = !state.migratingLegacyData && !state.settings.hasActiveCredential && state.sessions.isEmpty() && state.historyLoaded
+                val showOnboarding = !state.migratingLegacyData && !state.settings.hasActiveCredential && state.sessionCount == 0 && state.historyLoaded
                 if (state.migratingLegacyData) {
                     val palette = LocalNuwaPalette.current
                     val prog = state.legacyMigrationProgress
@@ -300,10 +300,10 @@ class MainActivity : ComponentActivity() {
                         onOpenRankChordLogin = { showRankChordLogin = true },
                         onOpenUrl = ::openUrl,
                         onRequestExportSessions = { ids, title -> pendingExportSheet = ids to title },
-                        onShareSessionDirectly = { sess ->
+                        onShareSessionDirectly = { sessionId ->
                             scope.launch {
                                 try {
-                                    val (name, file) = viewModel.exportSessionsToTempZip(setOf(sess.id))
+                                    val (name, file) = viewModel.exportSessionsToTempZip(setOf(sessionId))
                                     val share = viewModel.buildShareIntentForFile(file, "application/zip")
                                     startActivity(Intent.createChooser(share, "分享 $name"))
                                 } catch (e: Exception) {
@@ -331,7 +331,7 @@ class MainActivity : ComponentActivity() {
                         onStartHoldVoiceWithPermission = {
                             if (ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
                                 viewModel.speechService.startRecording(
-                                    settings = state.settings,
+                                    settings = viewModel.uiState.value.settings,
                                     onTranscript = { viewModel.sendHoldVoiceTranscript(it) },
                                     onError = { viewModel.showToast(it) },
                                     holdToTalk = true,

@@ -610,39 +610,43 @@ fun NuwaNativeTheme(
         (settings.chatFontSize / 16f).coerceIn(0.75f, 1.50f)
     }
 
-    val colorScheme = if (darkTheme) {
-        darkColorScheme(
-            primary = palette.brand,
-            onPrimary = Color.White,
-            background = palette.chatBackground,
-            onBackground = palette.labelPrimary,
-            surface = palette.cardBg,
-            onSurface = palette.labelPrimary,
-            surfaceVariant = palette.drawerCardFill,
-            onSurfaceVariant = palette.labelSecondary,
-            outline = palette.controlBorder,
-            error = palette.error,
-        )
-    } else {
-        lightColorScheme(
-            primary = palette.brand,
-            onPrimary = Color.White,
-            background = palette.chatBackground,
-            onBackground = palette.labelPrimary,
-            surface = palette.cardBg,
-            onSurface = palette.labelPrimary,
-            surfaceVariant = palette.sheetBg,
-            onSurfaceVariant = palette.labelSecondary,
-            outline = palette.controlBorder,
-            error = palette.error,
-        )
+    val colorScheme = remember(darkTheme) {
+        if (darkTheme) {
+            darkColorScheme(
+                primary = palette.brand,
+                onPrimary = Color.White,
+                background = palette.chatBackground,
+                onBackground = palette.labelPrimary,
+                surface = palette.cardBg,
+                onSurface = palette.labelPrimary,
+                surfaceVariant = palette.drawerCardFill,
+                onSurfaceVariant = palette.labelSecondary,
+                outline = palette.controlBorder,
+                error = palette.error,
+            )
+        } else {
+            lightColorScheme(
+                primary = palette.brand,
+                onPrimary = Color.White,
+                background = palette.chatBackground,
+                onBackground = palette.labelPrimary,
+                surface = palette.cardBg,
+                onSurface = palette.labelPrimary,
+                surfaceVariant = palette.sheetBg,
+                onSurfaceVariant = palette.labelSecondary,
+                outline = palette.controlBorder,
+                error = palette.error,
+            )
+        }
     }
 
     val currentDensity = LocalDensity.current
-    val controlledDensity = Density(
-        density = currentDensity.density,
-        fontScale = effectiveScale,
-    )
+    val controlledDensity = remember(currentDensity.density, effectiveScale) {
+        Density(
+            density = currentDensity.density,
+            fontScale = effectiveScale,
+        )
+    }
 
     CompositionLocalProvider(
         LocalNuwaPalette provides palette,
