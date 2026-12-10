@@ -410,21 +410,7 @@ final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelega
         }
     }
 
-    // MARK: - Voice Recording (Native SFSpeechRecognizer + Cloud ASR + Live Metering)
-
-    func toggleRecording(settings: SettingsStore, onTranscript: @escaping @MainActor (String) -> Void) {
-        if isRecording {
-            finishRecording()
-            return
-        }
-        guard !isStartingRecording && !isTranscribing else { return }
-        isHoldToTalk = false
-        isHoldCanceling = false
-        holdFingerDown = false
-        Task {
-            await startRecording(settings: settings, holdMode: false, onTranscript: onTranscript)
-        }
-    }
+    // MARK: - Voice Recording (Hold-to-Talk: Native SFSpeechRecognizer + Cloud ASR + Live Metering)
 
     func startHoldRecording(settings: SettingsStore, onFinalTranscript: @escaping @MainActor (String) -> Void) {
         guard !isRecording && !isStartingRecording && !isTranscribing else { return }
@@ -437,7 +423,7 @@ final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelega
         isHoldToTalk = true
         isHoldCanceling = false
         Task {
-            await startRecording(settings: settings, holdMode: true, onTranscript: onFinalTranscript)
+            await startRecording(settings: settings, onTranscript: onFinalTranscript)
         }
     }
 
@@ -472,7 +458,6 @@ final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelega
 
     private func startRecording(
         settings: SettingsStore,
-        holdMode: Bool,
         onTranscript: @escaping @MainActor (String) -> Void
     ) async {
         guard !isStartingRecording && !isRecording else { return }
@@ -483,6 +468,16 @@ final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelega
         let canCloud = settings.speechEngine == .cloud && !settings.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             || (settings.speechEngine == .auto && hasDeepSeekKey)
 
+        let speechWasAuthorized = canCloud || SFSpeechRecognizer.authorizationStatus() == .authorized
+        let micWasAuthorized: Bool = {
+            if #available(iOS 17.0, *) {
+                return AVAudioApplication.shared.recordPermission == .granted
+            } else {
+                return AVAudioSession.sharedInstance().recordPermission == .granted
+            }
+        }()
+        let neededPermissionPrompt = !speechWasAuthorized || !micWasAuthorized
+
         if !canCloud {
             let authStatus = await withCheckedContinuation { continuation in
                 SFSpeechRecognizer.requestAuthorization { status in
@@ -490,9 +485,14 @@ final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelega
                 }
             }
             guard authStatus == .authorized else {
+                holdFingerDown = false
+                holdReleasedEarly = false
+                holdCancelEarly = false
                 isHoldToTalk = false
                 isHoldCanceling = false
-                errorMessage = "请在系统设置中开启语音识别权限。"
+                errorMessage = settings.locale == .enUS
+                    ? "Please enable Speech Recognition in Settings."
+                    : "请在系统设置中开启语音识别权限。"
                 return
             }
         }
@@ -508,13 +508,33 @@ final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelega
             }
         }
         guard micGranted else {
+            holdFingerDown = false
+            holdReleasedEarly = false
+            holdCancelEarly = false
             isHoldToTalk = false
             isHoldCanceling = false
-            errorMessage = "请在系统设置中开启麦克风权限。"
+            errorMessage = settings.locale == .enUS
+                ? "Please enable Microphone permission in Settings."
+                : "请在系统设置中开启麦克风权限。"
             return
         }
 
-        if holdMode && holdReleasedEarly {
+        // First-time system permission dialogs interrupt the long-press touch sequence —
+        // never auto-start a stuck recording after permission is granted; ask user to hold again.
+        if neededPermissionPrompt {
+            holdFingerDown = false
+            holdReleasedEarly = false
+            holdCancelEarly = false
+            isHoldToTalk = false
+            isHoldCanceling = false
+            errorMessage = settings.locale == .enUS
+                ? "Voice permission granted — hold again to speak"
+                : "语音权限已开启，请重新按住说话"
+            return
+        }
+
+        if holdReleasedEarly {
+            holdFingerDown = false
             holdReleasedEarly = false
             holdCancelEarly = false
             isHoldToTalk = false
@@ -523,14 +543,11 @@ final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelega
         }
 
         stopSpeaking()
-        let savedHoldMode = holdMode
         let savedHoldCancel = holdCancelEarly
         cancelRecording()
-        if savedHoldMode {
-            isHoldToTalk = true
-            isHoldCanceling = savedHoldCancel
-            holdFingerDown = true
-        }
+        isHoldToTalk = true
+        isHoldCanceling = savedHoldCancel
+        holdFingerDown = true
 
         do {
             let session = AVAudioSession.sharedInstance()
@@ -602,29 +619,21 @@ final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelega
                         let isFinal = result.isFinal
                         Task { @MainActor [weak self] in
                             guard let self else { return }
-                            if savedHoldMode {
-                                self.latestNativeHoldPartial = transcript
-                                if isFinal && !self.holdFingerDown && self.isTranscribing {
-                                    self.completeNativeHoldTranscription(callback: onTranscript)
-                                }
-                            } else {
-                                onTranscript(transcript)
+                            self.latestNativeHoldPartial = transcript
+                            if isFinal && !self.holdFingerDown && self.isTranscribing {
+                                self.completeNativeHoldTranscription(callback: onTranscript)
                             }
                         }
                     }
                     if error != nil || (result?.isFinal ?? false) {
                         Task { @MainActor [weak self] in
                             guard let self else { return }
-                            if savedHoldMode {
-                                if !self.holdFingerDown && self.isTranscribing {
-                                    self.completeNativeHoldTranscription(callback: onTranscript)
-                                } else if !self.holdFingerDown {
-                                    self.cleanupAudioEngine()
-                                    self.isHoldToTalk = false
-                                    self.isHoldCanceling = false
-                                }
-                            } else {
+                            if !self.holdFingerDown && self.isTranscribing {
+                                self.completeNativeHoldTranscription(callback: onTranscript)
+                            } else if !self.holdFingerDown {
                                 self.cleanupAudioEngine()
+                                self.isHoldToTalk = false
+                                self.isHoldCanceling = false
                             }
                         }
                     }
@@ -634,7 +643,7 @@ final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelega
             audioEngine.prepare()
             try audioEngine.start()
             isRecording = true
-            if savedHoldMode && holdReleasedEarly {
+            if holdReleasedEarly {
                 holdReleasedEarly = false
                 if holdCancelEarly {
                     cancelRecording()

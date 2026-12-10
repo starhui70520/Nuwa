@@ -34,7 +34,7 @@ struct NuwaApp: App {
                     )
                 }
             }
-            .environment(\.nuwaFontScale, CGFloat(settings.chatFontSize / 16.0))
+            .environment(\.nuwaFontScale, settings.effectiveFontScale)
             .environment(\.nuwaVisualTier, settings.effectiveVisualTier)
             .preferredColorScheme(settings.themePreference.colorScheme)
             .tint(Color.nuwaBrand)

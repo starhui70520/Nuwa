@@ -8,7 +8,7 @@ enum AIStreamEvent {
     case citationDelta(index: Int, citation: TextCitation)
     case blockStop(index: Int)
     case messageDelta(stopReason: String?, title: String?)
-    case usage(inputTokens: Int?, outputTokens: Int?)
+    case usage(inputTokens: Int?, outputTokens: Int?, cachedInputTokens: Int?)
     case disablePrefix
 }
 
@@ -1268,8 +1268,9 @@ enum AIClient {
                         ? (rawInput ?? 0) + (cacheCreate ?? 0) + (cacheRead ?? 0)
                         : nil
                     let outputTokens = usageObj["output_tokens"] as? Int
-                    if totalInput != nil || outputTokens != nil {
-                        continuation.yield(.usage(inputTokens: totalInput, outputTokens: outputTokens))
+                    let cachedTokens: Int? = cacheRead.flatMap { ($0 > 0 || (totalInput ?? 0) > 0) ? $0 : nil }
+                    if totalInput != nil || outputTokens != nil || cachedTokens != nil {
+                        continuation.yield(.usage(inputTokens: totalInput, outputTokens: outputTokens, cachedInputTokens: cachedTokens))
                     }
                 }
 
@@ -1331,8 +1332,9 @@ enum AIClient {
                         ? (rawInput ?? 0) + (cacheCreate ?? 0) + (cacheRead ?? 0)
                         : nil
                     let outputTokens = usageObj["output_tokens"] as? Int
-                    if totalInput != nil || outputTokens != nil {
-                        continuation.yield(.usage(inputTokens: totalInput, outputTokens: outputTokens))
+                    let cachedTokens: Int? = cacheRead.flatMap { ($0 > 0 || (totalInput ?? 0) > 0) ? $0 : nil }
+                    if totalInput != nil || outputTokens != nil || cachedTokens != nil {
+                        continuation.yield(.usage(inputTokens: totalInput, outputTokens: outputTokens, cachedInputTokens: cachedTokens))
                     }
                 }
                 if let delta = obj["delta"] as? [String: Any] {
@@ -2003,8 +2005,12 @@ enum AIClient {
             if let usageObj = obj["usage"] as? [String: Any] {
                 let promptTokens = usageObj["prompt_tokens"] as? Int
                 let completionTokens = usageObj["completion_tokens"] as? Int
-                if promptTokens != nil || completionTokens != nil {
-                    continuation.yield(.usage(inputTokens: promptTokens, outputTokens: completionTokens))
+                let details = usageObj["prompt_tokens_details"] as? [String: Any]
+                let cachedFromDetails = (details?["cached_tokens"] as? Int).flatMap { $0 > 0 ? $0 : nil }
+                let cachedFromDeepSeek = (usageObj["prompt_cache_hit_tokens"] as? Int).flatMap { $0 > 0 ? $0 : nil }
+                let cachedTokens = cachedFromDetails ?? cachedFromDeepSeek
+                if promptTokens != nil || completionTokens != nil || cachedTokens != nil {
+                    continuation.yield(.usage(inputTokens: promptTokens, outputTokens: completionTokens, cachedInputTokens: cachedTokens))
                 }
             }
             if let topEvent = obj["server_tool_event"] as? [String: Any] {
@@ -2426,13 +2432,14 @@ enum AIClient {
                 }
                 if let usageObj = obj["usageMetadata"] as? [String: Any] {
                     let promptTokens = usageObj["promptTokenCount"] as? Int
+                    let cachedTokens = (usageObj["cachedContentTokenCount"] as? Int).flatMap { $0 > 0 ? $0 : nil }
                     let candTokens = usageObj["candidatesTokenCount"] as? Int
                     let thoughtTokens = usageObj["thoughtsTokenCount"] as? Int
                     let outTokens: Int? = (candTokens != nil || thoughtTokens != nil)
                         ? ((candTokens ?? 0) + (thoughtTokens ?? 0))
                         : nil
-                    if promptTokens != nil || outTokens != nil {
-                        continuation.yield(.usage(inputTokens: promptTokens, outputTokens: outTokens))
+                    if promptTokens != nil || outTokens != nil || cachedTokens != nil {
+                        continuation.yield(.usage(inputTokens: promptTokens, outputTokens: outTokens, cachedInputTokens: cachedTokens))
                     }
                 }
 

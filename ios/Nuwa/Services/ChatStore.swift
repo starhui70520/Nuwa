@@ -498,6 +498,9 @@ final class ChatStore: ObservableObject {
     @Published private(set) var historyLoaded = false
     @Published private(set) var historyLoadFailed = false
 
+    /// Wired by `ChatView` so settled assistant replies auto-speak when `!settings.ttsMuted`.
+    var onAutoReadAloudReply: ((UUID, String) -> Void)?
+
     /// Dedicated isolated sub-stores so typing and streaming NEVER cause whole-app redraws.
     let draftStore = DraftStore()
     let listStore = SessionListStore()
@@ -1083,7 +1086,9 @@ final class ChatStore: ObservableObject {
             status: .pending,
             thinkingEnabled: settings.thinkingEnabled,
             searchEnabled: settings.searchEnabled,
-            latestReminder: LocationCatalog.createLatestReminder(locale: settings.locale, location: settings.location)
+            latestReminder: LocationCatalog.createLatestReminder(locale: settings.locale, location: settings.location),
+            model: settings.effectiveModel,
+            billingSource: ReplyBilling.resolveBillingSource(settings)
         )
 
         sessions[sIdx].appendBranch(parentId: visible.last?.id, newMessages: [userMsg, assistantMsg])
@@ -1124,7 +1129,9 @@ final class ChatStore: ObservableObject {
             status: .pending,
             thinkingEnabled: settings.thinkingEnabled,
             searchEnabled: settings.searchEnabled,
-            latestReminder: LocationCatalog.createLatestReminder(locale: settings.locale, location: settings.location)
+            latestReminder: LocationCatalog.createLatestReminder(locale: settings.locale, location: settings.location),
+            model: settings.effectiveModel,
+            billingSource: ReplyBilling.resolveBillingSource(settings)
         )
 
         let targetParentId: UUID? = idx == 0 ? nil : path[idx - 1].id
@@ -1172,7 +1179,9 @@ final class ChatStore: ObservableObject {
             status: .pending,
             thinkingEnabled: settings.thinkingEnabled,
             searchEnabled: settings.searchEnabled,
-            latestReminder: LocationCatalog.createLatestReminder(locale: settings.locale, location: settings.location)
+            latestReminder: LocationCatalog.createLatestReminder(locale: settings.locale, location: settings.location),
+            model: settings.effectiveModel,
+            billingSource: ReplyBilling.resolveBillingSource(settings)
         )
 
         sessions[sIdx].appendBranch(parentId: question.id, newMessages: [assistantMsg])
@@ -1451,6 +1460,7 @@ final class ChatStore: ObservableObject {
         let baseUrl = settings.effectiveBaseUrl
         let secret = settings.activeSecret
         let model = settings.effectiveModel
+        let billingSource = ReplyBilling.resolveBillingSource(settings)
         let customSystemPrompt = settings.systemPrompt
         let thinkingEnabled = prefixReply?.thinkingEnabled ?? settings.thinkingEnabled
         let searchEnabled = prefixReply?.searchEnabled ?? settings.searchEnabled
@@ -1639,6 +1649,8 @@ final class ChatStore: ObservableObject {
                           let initMIdx = sessions[initSIdx].messages.firstIndex(where: { $0.id == assistantId })
                     else { break }
                     var draft = sessions[initSIdx].messages[initMIdx]
+                    if draft.model == nil { draft.model = model }
+                    if draft.billingSource == nil { draft.billingSource = billingSource }
                     var pendingTitle: String?
                     var blockIndexMap: [Int: Int] = [:]
                     var liveBlockTexts: [Int: String] = [:]
@@ -1915,10 +1927,11 @@ final class ChatStore: ObservableObject {
                                     pendingTitle = autoTitle.trimmingCharacters(in: .whitespacesAndNewlines)
                                 }
 
-                            case .usage(let inputTokens, let outputTokens):
+                            case .usage(let inputTokens, let outputTokens, let cachedInputTokens):
                                 var usage = draft.usage ?? MessageTokenUsage()
                                 if let inputTokens, inputTokens > 0 { usage.inputTokens = inputTokens }
                                 if let outputTokens, outputTokens > 0 { usage.outputTokens = outputTokens }
+                                if let cachedInputTokens, cachedInputTokens > 0 { usage.cachedInputTokens = cachedInputTokens }
                                 draft.usage = usage
 
                             case .disablePrefix:
@@ -1959,6 +1972,12 @@ final class ChatStore: ObservableObject {
                     draft.status = .done
                     let fallbackTitle = question.content.trimmingCharacters(in: .whitespacesAndNewlines)
                     commitReply(draft, sessionId: sessionId, title: pendingTitle ?? (fallbackTitle.isEmpty ? "新对话" : String(fallbackTitle.prefix(24))))
+                    if !settings.ttsMuted && draft.stopReason != "refusal" && UIApplication.shared.applicationState == .active {
+                        let spokenAnswer = draft.fullTextContent.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !spokenAnswer.isEmpty {
+                            onAutoReadAloudReply?(draft.id, spokenAnswer)
+                        }
+                    }
                     break
                 } catch AIClientError.openAISearchParamRejected where !receivedContent && isOpenAIMode && activeOpenAISearchMode != .none {
                     triedOpenAISearchModes.insert(activeOpenAISearchMode)

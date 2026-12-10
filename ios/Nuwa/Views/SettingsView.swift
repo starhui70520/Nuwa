@@ -136,7 +136,7 @@ struct SettingsView: View {
     private let privacyPolicyURL = URL(string: "https://rankchord.com/nuwa/privacy")!
 
     private var fontScale: CGFloat {
-        CGFloat(settings.chatFontSize / 16.0)
+        settings.effectiveFontScale
     }
 
     private var sheetBg: Color {
@@ -520,13 +520,24 @@ struct SettingsView: View {
             selectRow(
                 icon: "textformat.size",
                 label: L10n.t("fontSize", locale: loc),
-                value: fontSizeLabel(settings.chatFontSize, locale: loc),
-                options: SettingsStore.fontSizeOptions.map { size in
+                value: settings.followSystemFontSize
+                    ? L10n.t("fontSizeFollowSystem", locale: loc)
+                    : fontSizeLabel(settings.chatFontSize, locale: loc),
+                options: [
+                    SettingsDropdownOption(
+                        id: "system",
+                        label: L10n.t("fontSizeFollowSystem", locale: loc),
+                        isSelected: settings.followSystemFontSize
+                    ) {
+                        settings.followSystemFontSize = true
+                    }
+                ] + SettingsStore.fontSizeOptions.map { size in
                     SettingsDropdownOption(
                         id: String(Int(size)),
                         label: fontSizeLabel(size, locale: loc),
-                        isSelected: settings.chatFontSize == size
+                        isSelected: !settings.followSystemFontSize && settings.chatFontSize == size
                     ) {
+                        settings.followSystemFontSize = false
                         settings.chatFontSize = size
                     }
                 }

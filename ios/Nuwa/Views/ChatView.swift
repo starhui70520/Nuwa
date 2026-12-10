@@ -35,6 +35,7 @@ struct ChatView: View {
 
     @State private var editingMessageId: UUID?
     @State private var selectingTextTarget: MessageTextSelectSheetView?
+    @State private var billingSheetTarget: ReplyBillingEstimate?
     @State private var searchPanelResults: [WebSearchResultItem]?
     @State private var previewImage: UIImage?
 
@@ -105,7 +106,7 @@ struct ChatView: View {
                             compactOpen: $drawerOpen,
                             gestureEnabled: !settings.showMigrationPrompt && !showSettings &&
                                 !showContextMemory && exportingSessionTarget == nil && exportingBatchIds == nil &&
-                                selectingTextTarget == nil && editingMessageId == nil && previewImage == nil,
+                                selectingTextTarget == nil && billingSheetTarget == nil && editingMessageId == nil && previewImage == nil,
                             hapticEnabled: UIDevice.current.userInterfaceIdiom == .phone && settings.hapticFeedbackEnabled,
                             dismissKeyboard: dismissKeyboardAndPanels
                         ) {
@@ -302,6 +303,9 @@ struct ChatView: View {
             }
             .onAppear {
                 syncProximityShare()
+                chatStore.onAutoReadAloudReply = { messageId, text in
+                    speech.toggleSpeak(messageId: messageId, text: text, settings: settings)
+                }
             }
             .onDisappear {
                 proximityShareCoordinator.purgeCachedConfiguration()
@@ -323,7 +327,7 @@ struct ChatView: View {
 
     private func attachSheetsAndImporters<V: View>(to content: V) -> some View {
         let incomingBinding = Binding<IncomingFileRequest?>(
-            get: { (showSettings || showMigrationWeb || showContextMemory || exportingSessionTarget != nil || searchPanelResults != nil) ? nil : chatStore.pendingIncomingFile },
+            get: { (showSettings || showMigrationWeb || showContextMemory || exportingSessionTarget != nil || billingSheetTarget != nil || searchPanelResults != nil) ? nil : chatStore.pendingIncomingFile },
             set: { if $0 == nil { chatStore.dismissPendingIncomingFile() } }
         )
         let searchResultsBinding = Binding<Bool>(
@@ -375,6 +379,11 @@ struct ChatView: View {
             }
             .sheet(item: $selectingTextTarget) { target in
                 target
+                    .environment(\.nuwaFontScale, fontScale)
+                    .environment(\.nuwaVisualTier, visualTierValue)
+            }
+            .sheet(item: $billingSheetTarget) { estimate in
+                ReplyBillingSheetView(estimate: estimate, locale: settings.locale)
                     .environment(\.nuwaFontScale, fontScale)
                     .environment(\.nuwaVisualTier, visualTierValue)
             }
@@ -517,6 +526,7 @@ struct ChatView: View {
         if showSettings { showSettings = false }
         if showContextMemory { showContextMemory = false }
         if exportingSessionTarget != nil { exportingSessionTarget = nil }
+        if billingSheetTarget != nil { billingSheetTarget = nil }
         if searchPanelResults != nil { searchPanelResults = nil }
         if previewImage != nil { previewImage = nil }
     }
@@ -1017,7 +1027,7 @@ struct ChatView: View {
             messages: messages,
             versions: versions,
             appearance: ChatTimelineAppearance(
-                fontSize: settings.chatFontSize,
+                fontSize: settings.effectiveChatFontSize,
                 locale: settings.locale,
                 isGenerating: chatStore.isGenerating,
                 editingMessageID: editingMessageId,
@@ -1102,7 +1112,7 @@ struct ChatView: View {
                     InlineUserMessageEditor(
                         initialText: message.content,
                         hasFiles: !message.files.isEmpty,
-                        fontSize: settings.chatFontSize,
+                        fontSize: settings.effectiveChatFontSize,
                         locale: settings.locale,
                         isGenerating: chatStore.isGenerating,
                         onCancel: {
@@ -1120,7 +1130,7 @@ struct ChatView: View {
                         HStack {
                             Spacer(minLength: 68)
                             Text(message.content)
-                                .font(.system(size: settings.chatFontSize))
+                                .font(.system(size: settings.effectiveChatFontSize))
                                 .foregroundStyle(Color.nuwaLabelPrimary)
                                 .textSelection(.enabled)
                                 .padding(.horizontal, 16)
@@ -1215,7 +1225,7 @@ struct ChatView: View {
                 if !compactingBeforeReply && (reply.hasDisclosure || !reply.steps.isEmpty) {
                     ReplyProcessView(
                         reply: reply,
-                        fontSize: settings.chatFontSize,
+                        fontSize: settings.effectiveChatFontSize,
                         locale: settings.locale,
                         expandedOverride: disclosureOverrides[message.id],
                         onToggleExpanded: { next in
@@ -1237,7 +1247,7 @@ struct ChatView: View {
                     MarkdownMessageView(
                         text: displayText,
                         citations: reply.citations,
-                        fontSize: settings.chatFontSize,
+                        fontSize: settings.effectiveChatFontSize,
                         isStreaming: message.isStreaming,
                         onCopyCode: { _ in chatStore.showToast(L10n.t("copied", locale: settings.locale)) }
                     )
@@ -1259,7 +1269,7 @@ struct ChatView: View {
                 } else if message.isStreaming && !reply.hasDisclosure && reply.steps.isEmpty {
                     HStack(spacing: 8) {
                         NuwaThinkingSparklesView(
-                            size: max(16, min(20, CGFloat(settings.chatFontSize) * 1.12)),
+                            size: max(16, min(20, CGFloat(settings.effectiveChatFontSize) * 1.12)),
                             animating: true
                         )
                         Text(L10n.t("thinkingNow", locale: settings.locale))
@@ -1369,6 +1379,19 @@ struct ChatView: View {
                                     settings: settings
                                 )
                             }
+                        }
+
+                        if let billingEstimate = ReplyBilling.estimateForMessage(message, settings: settings) {
+                            Button {
+                                billingSheetTarget = billingEstimate
+                            } label: {
+                                CoinsOutlineIcon(tint: Color.nuwaLabelTertiary, size: 16)
+                                    .frame(width: 30, height: 30)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(NuwaTactileButtonStyle())
+                            .accessibilityIdentifier("nuwa.message.billingButton")
+                            .accessibilityLabel(L10n.t("replyBillingTitle", locale: settings.locale))
                         }
 
                         if isLast && message.canContinueReply {
@@ -2302,8 +2325,6 @@ private struct ChatComposerContainer: View {
     let onRequireCredential: () -> Void
     let onToast: (String) -> Void
 
-    @State private var voiceDraftPrefix = ""
-
     private var textBinding: Binding<String> {
         Binding(
             get: { draftStore.draft(for: sessionId).text },
@@ -2327,26 +2348,10 @@ private struct ChatComposerContainer: View {
             isRecording: speech.isRecording,
             isTranscribing: speech.isTranscribing,
             isHoldToTalk: speech.isHoldToTalk,
-            speechMeter: speech.meter,
             hapticFeedbackEnabled: UIDevice.current.userInterfaceIdiom == .phone && settings.hapticFeedbackEnabled,
             allowPressEffect: allowPressEffect,
             onSend: onSend,
             onStop: onStop,
-            onToggleVoice: {
-                if !speech.isRecording {
-                    voiceDraftPrefix = draftStore.draft(for: sessionId).text.trimmingCharacters(in: .whitespacesAndNewlines)
-                }
-                let capturedPrefix = voiceDraftPrefix
-                speech.toggleRecording(settings: settings) { transcript in
-                    let clean = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !clean.isEmpty else { return }
-                    if capturedPrefix.isEmpty {
-                        draftStore.setText(clean, for: sessionId)
-                    } else {
-                        draftStore.setText("\(capturedPrefix) \(clean)", for: sessionId)
-                    }
-                }
-            },
             onStartHoldVoice: {
                 guard settings.hasActiveCredential else {
                     onRequireCredential()
@@ -2366,7 +2371,6 @@ private struct ChatComposerContainer: View {
             },
             onHoldCancelChange: { speech.setHoldCanceling($0) },
             onReleaseHoldVoice: { speech.releaseHoldRecording() },
-            onCancelVoice: { speech.cancelRecording() },
             onPickPhotos: { items in handlePickedPhotos(items) },
             onPickRecentPhoto: { data, fileName, assetId in
                 draftStore.addFile(

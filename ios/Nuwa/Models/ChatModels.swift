@@ -327,6 +327,7 @@ struct RecalledMemory: Codable, Equatable {
 struct MessageTokenUsage: Codable, Equatable {
     var inputTokens: Int?
     var outputTokens: Int?
+    var cachedInputTokens: Int? = nil
 }
 
 enum ReplyStatus: String, Codable {
@@ -361,6 +362,8 @@ struct ChatMessage: Identifiable, Codable, Equatable {
     var latestReminder: String?
     var recalledMemory: RecalledMemory?
     var usage: MessageTokenUsage?
+    var model: String?
+    var billingSource: String?
     var createdAt: Date
     var errorMessage: String?
 
@@ -436,6 +439,8 @@ struct ChatMessage: Identifiable, Codable, Equatable {
         latestReminder: String? = nil,
         recalledMemory: RecalledMemory? = nil,
         usage: MessageTokenUsage? = nil,
+        model: String? = nil,
+        billingSource: String? = nil,
         createdAt: Date = Date(),
         isStreaming: Bool = false,
         errorMessage: String? = nil
@@ -457,6 +462,8 @@ struct ChatMessage: Identifiable, Codable, Equatable {
         self.latestReminder = latestReminder
         self.recalledMemory = recalledMemory
         self.usage = usage
+        self.model = model
+        self.billingSource = billingSource
         self.createdAt = createdAt
         self.errorMessage = errorMessage
     }
@@ -464,7 +471,7 @@ struct ChatMessage: Identifiable, Codable, Equatable {
     enum CodingKeys: String, CodingKey {
         case id, parentId, selectedChildId, role, content, reasoning, thinkingSeconds
         case files, blocks, status, stopReason, thinkingEnabled, searchEnabled, prefixEnabled
-        case latestReminder, recalledMemory, usage, createdAt, errorMessage
+        case latestReminder, recalledMemory, usage, model, billingSource, createdAt, errorMessage
     }
 
     init(from decoder: Decoder) throws {
@@ -487,6 +494,8 @@ struct ChatMessage: Identifiable, Codable, Equatable {
         latestReminder = try c.decodeIfPresent(String.self, forKey: .latestReminder)
         recalledMemory = try c.decodeIfPresent(RecalledMemory.self, forKey: .recalledMemory)
         usage = try c.decodeIfPresent(MessageTokenUsage.self, forKey: .usage)
+        model = try c.decodeIfPresent(String.self, forKey: .model)
+        billingSource = try c.decodeIfPresent(String.self, forKey: .billingSource)
         createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
         errorMessage = try c.decodeIfPresent(String.self, forKey: .errorMessage)
     }
@@ -718,6 +727,8 @@ struct ChatSession: Identifiable, Codable, Equatable {
                 latestReminder: msg.latestReminder,
                 recalledMemory: msg.recalledMemory,
                 usage: msg.usage,
+                model: msg.model,
+                billingSource: msg.billingSource,
                 createdAt: msg.createdAt,
                 errorMessage: msg.errorMessage
             )

@@ -17,16 +17,13 @@ struct ChatComposerView: View {
     let isRecording: Bool
     let isTranscribing: Bool
     let isHoldToTalk: Bool
-    let speechMeter: SpeechMeterStore
     let hapticFeedbackEnabled: Bool
     let allowPressEffect: Bool
     let onSend: () -> Void
     let onStop: () -> Void
-    let onToggleVoice: () -> Void
     let onStartHoldVoice: () -> Void
     let onHoldCancelChange: (Bool) -> Void
     let onReleaseHoldVoice: () -> Void
-    let onCancelVoice: () -> Void
     let onPickPhotos: ([NuwaLegacyPickedImage]) -> Void
     let onPickRecentPhoto: (Data, String, String) -> Void
     let onPickFiles: () -> Void
@@ -97,18 +94,13 @@ struct ChatComposerView: View {
                     }
                 }
 
-                // Dedicated "按住说话" bar mode OR inline recording spectrum OR TextField
+                // Dedicated "按住说话" bar mode OR TextField
                 if isHoldBarMode {
                     holdToTalkBar
                     Rectangle()
                         .fill(Color.nuwaControlBorder)
                         .frame(height: 0.6)
                         .frame(maxWidth: .infinity)
-                } else if isRecording && !isHoldToTalk {
-                    VoiceSpectrumBar(meter: speechMeter, onCancel: onCancelVoice)
-                        .frame(minHeight: 40)
-                        .padding(.horizontal, 12)
-                        .padding(.top, 12)
                 } else if #available(iOS 16.0, *) {
                     let canHoldInput = allowPressEffect && !isFocused && text.isEmpty && !isGenerating && !isRecording && !isTranscribing
                     TextField(L10n.t("placeholder", locale: locale), text: $text, axis: .vertical)
@@ -208,9 +200,6 @@ struct ChatComposerView: View {
                     let actionModeKey: Int = {
                         if isGenerating { return 4 }
                         if isHoldBarMode { return hasAttachmentOrPendingPhoto ? 3 : 0 }
-                        if (isRecording || isTranscribing) && !isHoldToTalk {
-                            return (hasAttachmentOrPendingPhoto || hasTextContent) ? 3 : 0
-                        }
                         if hasTextContent { return 1 }
                         if hasAttachmentOrPendingPhoto { return 2 }
                         return 0
@@ -227,13 +216,6 @@ struct ChatComposerView: View {
                             voiceOrKeyboardButton
                                 .transition(morphTransition)
                             if hasAttachmentOrPendingPhoto {
-                                sendButton
-                                    .transition(morphTransition)
-                            }
-                        } else if (isRecording || isTranscribing) && !isHoldToTalk {
-                            voiceOrKeyboardButton
-                                .transition(morphTransition)
-                            if hasAttachmentOrPendingPhoto || hasTextContent {
                                 sendButton
                                     .transition(morphTransition)
                             }
@@ -808,36 +790,22 @@ struct ChatComposerView: View {
             .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.90))
             .accessibilityLabel(locale == .enUS ? "Switch to keyboard" : "切换键盘输入")
         } else {
-            let inlineRecording = isRecording && !isHoldToTalk
-            let inlineTranscribing = isTranscribing && !isHoldToTalk
-            Group {
-                if inlineTranscribing {
-                    ProgressView().controlSize(.mini)
-                } else if inlineRecording {
-                    Image(systemName: "checkmark")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(.white)
-                } else {
-                    NuwaCircledComposerGlyph(
-                        kind: .voice,
-                        color: isGenerating ? Color.nuwaLabelSecondary : Color.nuwaLabelPrimary
-                    )
-                }
-            }
+            NuwaCircledComposerGlyph(
+                kind: .voice,
+                color: isGenerating ? Color.nuwaLabelSecondary : Color.nuwaLabelPrimary
+            )
             .frame(width: 30, height: 30)
-            .background(inlineRecording ? Color.nuwaBrand : Color.clear, in: Circle())
             .scaleEffect(voiceBtnTouchActive && !reduceMotion ? 0.90 : 1.0)
             .animation(.spring(response: 0.18, dampingFraction: 0.72), value: voiceBtnTouchActive)
             .contentShape(Circle())
             .gesture(
                 DragGesture(minimumDistance: 0, coordinateSpace: .global)
                     .onChanged { value in
-                        guard !inlineTranscribing else { return }
                         if !voiceBtnTouchActive {
                             voiceBtnTouchActive = true
                             voiceBtnHolding = false
                             voiceBtnLastCancel = false
-                            if !inlineRecording && !isGenerating {
+                            if !isGenerating && !isRecording && !isTranscribing {
                                 let work = DispatchWorkItem {
                                     guard voiceBtnTouchActive else { return }
                                     voiceBtnHolding = true
@@ -867,26 +835,22 @@ struct ChatComposerView: View {
                         voiceBtnHolding = false
                         voiceBtnHoldWorkItem?.cancel()
                         voiceBtnHoldWorkItem = nil
-                        guard wasActive && !inlineTranscribing else { return }
+                        guard wasActive else { return }
                         if wasHolding {
                             onReleaseHoldVoice()
                         } else if hypot(value.translation.width, value.translation.height) <= 24 {
-                            if inlineRecording {
-                                onToggleVoice()
-                            } else {
-                                // Single-tap: dismiss keyboard and switch to "按住说话" bar mode
-                                if hapticFeedbackEnabled { Self.lightImpact.impactOccurred() }
-                                dismissEditorKeyboard()
-                                isAttachmentPanelOpen = false
-                                if isInlineCameraOpen {
-                                    if let captured = pendingCapturedPhoto {
-                                        commitCapturedPhoto(captured, autoSendAfterReady: false)
-                                    } else {
-                                        isInlineCameraOpen = false
-                                    }
+                            // Single-tap: dismiss keyboard and switch to "按住说话" bar mode
+                            if hapticFeedbackEnabled { Self.lightImpact.impactOccurred() }
+                            dismissEditorKeyboard()
+                            isAttachmentPanelOpen = false
+                            if isInlineCameraOpen {
+                                if let captured = pendingCapturedPhoto {
+                                    commitCapturedPhoto(captured, autoSendAfterReady: false)
+                                } else {
+                                    isInlineCameraOpen = false
                                 }
-                                isHoldBarMode = true
                             }
+                            isHoldBarMode = true
                         }
                     }
             )
@@ -1017,47 +981,6 @@ private struct NuwaCircledComposerGlyph: View {
                 context.stroke(barPath, with: .color(color), style: StrokeStyle(lineWidth: stroke * 0.88, lineCap: .round))
             }
         }
-    }
-}
-
-/// Live animated audio waveform bar matching chat-demo/src/components/chatInput/Spectrum.tsx
-private struct VoiceSpectrumBar: View {
-    @ObservedObject var meter: SpeechMeterStore
-    let onCancel: () -> Void
-    @Environment(\.nuwaFontScale) private var fontScale
-
-    var body: some View {
-        let level = meter.audioLevel
-        let seconds = meter.recordingSeconds
-        HStack(spacing: 12) {
-            Button(action: onCancel) {
-                Image(systemName: "xmark")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(Color.nuwaLabelSecondary)
-                    .frame(width: 28, height: 28)
-                    .background(Color.nuwaControlFill, in: Circle())
-                    .contentShape(Circle())
-            }
-            .buttonStyle(NuwaTactileButtonStyle())
-
-            HStack(spacing: 3) {
-                ForEach(0..<18, id: \.self) { i in
-                    let wave = sin(Double(i) * 0.65 + Double(seconds) * 1.4)
-                    let factor = max(0.18, min(1.0, Double(level) * (0.55 + 0.45 * abs(wave))))
-                    Capsule()
-                        .fill(Color.nuwaBrand)
-                        .frame(width: 3, height: 26)
-                        .scaleEffect(x: 1, y: CGFloat(0.22 + 0.78 * factor), anchor: .center)
-                        .animation(.easeOut(duration: 0.12), value: level)
-                }
-            }
-            .frame(maxWidth: .infinity)
-
-            Text("录音中 \(seconds)s")
-                .font(NuwaFont.badge(fontScale).monospacedDigit())
-                .foregroundStyle(Color.nuwaLabelSecondary)
-        }
-        .padding(.horizontal, 4)
     }
 }
 

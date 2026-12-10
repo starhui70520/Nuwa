@@ -1,5 +1,6 @@
 import Foundation
 import SwiftUI
+import UIKit
 
 enum AuthMode: String, Codable {
     case deepseekAccount = "deepseek-account"
@@ -88,6 +89,7 @@ final class SettingsStore: ObservableObject {
         static let themePreference = "nuwa.themePreference"
         static let visualEffectMode = "nuwa.visualEffectMode"
         static let chatFontSize = "nuwa.chatFontSize"
+        static let followSystemFontSize = "nuwa.followSystemFontSize"
         static let systemPrompt = "nuwa.systemPrompt"
         static let cachedBalance = "nuwa.cachedBalance"
     }
@@ -236,6 +238,15 @@ final class SettingsStore: ObservableObject {
 
     @Published private(set) var isLowPowerMode: Bool = ProcessInfo.processInfo.isLowPowerModeEnabled
     @Published private(set) var isReduceTransparency: Bool = UIAccessibility.isReduceTransparencyEnabled
+    @Published private(set) var systemFontScale: Double = SettingsStore.computeSystemFontScale(UIApplication.shared.preferredContentSizeCategory)
+
+    nonisolated static func computeSystemFontScale(_ category: UIContentSizeCategory) -> Double {
+        let traits = UITraitCollection(preferredContentSizeCategory: category)
+        let scaled = Double(UIFontMetrics.default.scaledValue(for: 16.0, compatibleWith: traits))
+        let ratio = scaled / 16.0
+        guard ratio.isFinite else { return 1.0 }
+        return min(1.45, max(0.80, ratio))
+    }
 
     var effectiveVisualTier: NuwaVisualTier {
         switch visualEffectMode {
@@ -253,6 +264,21 @@ final class SettingsStore: ObservableObject {
 
     @Published var chatFontSize: Double {
         didSet { UserDefaults.standard.set(chatFontSize, forKey: Keys.chatFontSize) }
+    }
+
+    @Published var followSystemFontSize: Bool {
+        didSet { UserDefaults.standard.set(followSystemFontSize, forKey: Keys.followSystemFontSize) }
+    }
+
+    var effectiveChatFontSize: Double {
+        if followSystemFontSize {
+            return (16.0 * systemFontScale * 10.0).rounded() / 10.0
+        }
+        return chatFontSize
+    }
+
+    var effectiveFontScale: CGFloat {
+        CGFloat(effectiveChatFontSize / 16.0)
     }
 
     @Published var systemPrompt: String {
@@ -356,6 +382,7 @@ final class SettingsStore: ObservableObject {
         visualEffectMode = VisualEffectMode(rawValue: defaults.string(forKey: Keys.visualEffectMode) ?? "") ?? .auto
         let storedSize = defaults.double(forKey: Keys.chatFontSize)
         chatFontSize = storedSize >= 12 && storedSize <= 22 ? storedSize : 16
+        followSystemFontSize = defaults.bool(forKey: Keys.followSystemFontSize)
         systemPrompt = defaults.string(forKey: Keys.systemPrompt) ?? ""
 
         if let balData = defaults.data(forKey: Keys.cachedBalance),
@@ -391,7 +418,20 @@ final class SettingsStore: ObservableObject {
                 }
             }
         }
-        notificationBag.store([powerToken, reduceToken])
+        let contentSizeToken = NotificationCenter.default.addObserver(
+            forName: UIContentSizeCategory.didChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let nextScale = SettingsStore.computeSystemFontScale(UIApplication.shared.preferredContentSizeCategory)
+                if abs(self.systemFontScale - nextScale) >= 0.001 {
+                    self.systemFontScale = nextScale
+                }
+            }
+        }
+        notificationBag.store([powerToken, reduceToken, contentSizeToken])
     }
 
     var deepSeekBalanceText: String? { accountBalance?.formatted }
@@ -483,6 +523,10 @@ final class SettingsStore: ObservableObject {
     }
 
     var effectiveModel: String {
+        effectiveModel(thinkingEnabled: thinkingEnabled)
+    }
+
+    func effectiveModel(thinkingEnabled isThinking: Bool) -> String {
         if isUsingDeepSeekAccount {
             return "deepseek-flash"
         }
@@ -490,7 +534,7 @@ final class SettingsStore: ObservableObject {
             return Self.rankAIModel
         }
         let trimmed = apiModel.trimmingCharacters(in: .whitespacesAndNewlines)
-        if effectiveProtocol == .openai && thinkingEnabled && isDeepSeekOfficial && (trimmed.isEmpty || trimmed == "deepseek-chat") {
+        if effectiveProtocol == .openai && isThinking && isDeepSeekOfficial && (trimmed.isEmpty || trimmed == "deepseek-chat") {
             return "deepseek-reasoner"
         }
         if !trimmed.isEmpty {

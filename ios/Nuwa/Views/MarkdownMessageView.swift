@@ -934,19 +934,29 @@ private struct MarkdownBlockRowView: View, Equatable {
         switch block.kind {
         case .heading(let level, let attributed):
             let size: CGFloat = level == 1 ? fontSize * 1.5 : (level == 2 ? fontSize * 1.375 : (level == 3 ? fontSize * 1.25 : fontSize))
-            Text(attributed)
-                .font(.system(size: size, weight: level <= 3 ? .bold : .semibold))
-                .foregroundStyle(Color.nuwaLabelPrimary)
-                .padding(.top, 4)
-                .modifier(ConditionalTextSelection(enabled: selectionEnabled))
+            StreamingFadeTextView(
+                attributed: attributed,
+                signature: block.signature,
+                baseColor: Color.nuwaLabelPrimary,
+                isLiveTail: blockIsLiveTail
+            )
+            .font(.system(size: size, weight: level <= 3 ? .bold : .semibold))
+            .foregroundStyle(Color.nuwaLabelPrimary)
+            .padding(.top, 4)
+            .modifier(ConditionalTextSelection(enabled: selectionEnabled))
 
         case .paragraph(let attributed):
-            Text(attributed)
-                .font(.system(size: fontSize))
-                .foregroundStyle(Color.nuwaLabelPrimary)
-                .lineSpacing(max(4, fontSize * 0.375))
-                .modifier(ConditionalTextSelection(enabled: selectionEnabled))
-                .fixedSize(horizontal: false, vertical: true)
+            StreamingFadeTextView(
+                attributed: attributed,
+                signature: block.signature,
+                baseColor: Color.nuwaLabelPrimary,
+                isLiveTail: blockIsLiveTail
+            )
+            .font(.system(size: fontSize))
+            .foregroundStyle(Color.nuwaLabelPrimary)
+            .lineSpacing(max(4, fontSize * 0.375))
+            .modifier(ConditionalTextSelection(enabled: selectionEnabled))
+            .fixedSize(horizontal: false, vertical: true)
 
         case .listItem(let marker, let attributed):
             HStack(alignment: .top, spacing: 8) {
@@ -954,12 +964,17 @@ private struct MarkdownBlockRowView: View, Equatable {
                     .font(.system(size: fontSize, weight: .semibold))
                     .foregroundStyle(Color.nuwaLabelSecondary)
                     .frame(minWidth: 16, alignment: .trailing)
-                Text(attributed)
-                    .font(.system(size: fontSize))
-                    .foregroundStyle(Color.nuwaLabelPrimary)
-                    .lineSpacing(max(4, fontSize * 0.375))
-                    .modifier(ConditionalTextSelection(enabled: selectionEnabled))
-                    .fixedSize(horizontal: false, vertical: true)
+                StreamingFadeTextView(
+                    attributed: attributed,
+                    signature: block.signature,
+                    baseColor: Color.nuwaLabelPrimary,
+                    isLiveTail: blockIsLiveTail
+                )
+                .font(.system(size: fontSize))
+                .foregroundStyle(Color.nuwaLabelPrimary)
+                .lineSpacing(max(4, fontSize * 0.375))
+                .modifier(ConditionalTextSelection(enabled: selectionEnabled))
+                .fixedSize(horizontal: false, vertical: true)
             }
 
         case .blockquote(let attributed):
@@ -967,12 +982,17 @@ private struct MarkdownBlockRowView: View, Equatable {
                 RoundedRectangle(cornerRadius: 2)
                     .fill(Color.nuwaBrand.opacity(0.6))
                     .frame(width: 3)
-                Text(attributed)
-                    .font(.system(size: fontSize * 0.9375))
-                    .foregroundStyle(Color.nuwaLabelSecondary)
-                    .lineSpacing(max(3, fontSize * 0.25))
-                    .modifier(ConditionalTextSelection(enabled: selectionEnabled))
-                    .fixedSize(horizontal: false, vertical: true)
+                StreamingFadeTextView(
+                    attributed: attributed,
+                    signature: block.signature,
+                    baseColor: Color.nuwaLabelSecondary,
+                    isLiveTail: blockIsLiveTail
+                )
+                .font(.system(size: fontSize * 0.9375))
+                .foregroundStyle(Color.nuwaLabelSecondary)
+                .lineSpacing(max(3, fontSize * 0.25))
+                .modifier(ConditionalTextSelection(enabled: selectionEnabled))
+                .fixedSize(horizontal: false, vertical: true)
             }
             .fixedSize(horizontal: false, vertical: true)
             .padding(.vertical, 4)
@@ -990,6 +1010,114 @@ private struct MarkdownBlockRowView: View, Equatable {
             Divider()
                 .padding(.vertical, 4)
         }
+    }
+}
+
+private struct StreamFadeWave: Equatable {
+    let start: Int
+    let end: Int
+    let born: TimeInterval
+}
+
+/// Zero-layout-jitter gentle 210ms foreground alpha wave for newly appended streaming tail text
+/// (matching Android `NativeMarkdownView` & HarmonyOS streaming reveal). Automatically disabled
+/// for settled blocks, `.smooth` visual tier, and Reduce Motion.
+private struct StreamingFadeTextView: View {
+    let attributed: AttributedString
+    let signature: UInt64
+    let baseColor: Color
+    let isLiveTail: Bool
+
+    @Environment(\.nuwaVisualTier) private var visualTier
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    @State private var prevCharCount: Int = 0
+    @State private var waves: [StreamFadeWave] = []
+    @State private var waveGen: Int = 0
+
+    private static let fadeDuration: TimeInterval = 0.21
+
+    private var animateFade: Bool {
+        isLiveTail && visualTier == .visual && !reduceMotion
+    }
+
+    var body: some View {
+        Group {
+            if animateFade && !waves.isEmpty {
+                TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { context in
+                    Text(renderedAttributed(at: context.date.timeIntervalSinceReferenceDate))
+                }
+            } else {
+                Text(attributed)
+            }
+        }
+        .onAppear {
+            let count = attributed.characters.count
+            if animateFade && count > 0 && count <= 160 {
+                let now = Date.timeIntervalSinceReferenceDate
+                waves = [StreamFadeWave(start: 0, end: count, born: now)]
+                scheduleWaveCleanup()
+            }
+            prevCharCount = count
+        }
+        .nuwaOnChange(of: signature) { _ in
+            let newCount = attributed.characters.count
+            guard animateFade else {
+                prevCharCount = newCount
+                if !waves.isEmpty { waves.removeAll() }
+                return
+            }
+            let now = Date.timeIntervalSinceReferenceDate
+            var next = waves.filter { (now - $0.born) < Self.fadeDuration }
+            if newCount > prevCharCount {
+                next.append(StreamFadeWave(start: prevCharCount, end: newCount, born: now))
+                if next.count > 16 {
+                    next.removeFirst(next.count - 16)
+                }
+                waves = next
+                scheduleWaveCleanup()
+            } else if newCount < prevCharCount {
+                waves.removeAll()
+            }
+            prevCharCount = newCount
+        }
+        .nuwaOnChange(of: isLiveTail) { live in
+            if !live && !waves.isEmpty {
+                waves.removeAll()
+            }
+        }
+    }
+
+    private func scheduleWaveCleanup() {
+        waveGen &+= 1
+        let targetGen = waveGen
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.fadeDuration + 0.03) {
+            guard waveGen == targetGen else { return }
+            let now = Date.timeIntervalSinceReferenceDate
+            let remaining = waves.filter { (now - $0.born) < Self.fadeDuration }
+            if remaining.count != waves.count {
+                waves = remaining
+            }
+        }
+    }
+
+    private func renderedAttributed(at now: TimeInterval) -> AttributedString {
+        var styled = attributed
+        let totalCount = styled.characters.count
+        guard totalCount > 0 else { return styled }
+        for wave in waves {
+            let s = max(0, min(wave.start, totalCount))
+            let e = max(0, min(wave.end, totalCount))
+            guard e > s else { continue }
+            let progress = max(0.0, min(1.0, (now - wave.born) / Self.fadeDuration))
+            guard progress < 1.0 else { continue }
+            let eased = 1.0 - (1.0 - progress) * (1.0 - progress)
+            let alpha = max(0.08, min(1.0, 0.08 + 0.92 * eased))
+            let lower = styled.characters.index(styled.startIndex, offsetBy: s)
+            let upper = styled.characters.index(styled.startIndex, offsetBy: e)
+            styled[lower..<upper].foregroundColor = baseColor.opacity(alpha)
+        }
+        return styled
     }
 }
 
