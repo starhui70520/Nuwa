@@ -9,6 +9,7 @@ import { NativePrefillBlock, copyNativePrefillBlocks } from './NativeReplyPrefil
 export interface NativeMessageUsage {
   inputTokens: number;
   outputTokens: number;
+  cachedInputTokens?: number;
 }
 
 export interface NativeRecalledMemory {
@@ -46,6 +47,7 @@ export interface NativeConversationMessage extends NativeStoredMessage {
   status?: string;
   failure?: NativeReplyFailure;
   model?: string;
+  billingSource?: string;
   stopReason?: string;
   canPrefill?: boolean;
   prefillBlocks?: NativePrefillBlock[];
@@ -185,6 +187,7 @@ function copyMessage(message: NativeConversationMessage): NativeConversationMess
     status: message.status,
     failure: message.failure,
     model: message.model,
+    billingSource: message.billingSource,
     stopReason: message.stopReason,
     canPrefill: message.canPrefill,
     prefillBlocks: copyNativePrefillBlocks(message.prefillBlocks),
@@ -198,7 +201,11 @@ function copyMessage(message: NativeConversationMessage): NativeConversationMess
     citations: message.citations,
     files: message.files,
     usage: message.usage
-      ? { inputTokens: message.usage.inputTokens, outputTokens: message.usage.outputTokens }
+      ? {
+          inputTokens: message.usage.inputTokens,
+          outputTokens: message.usage.outputTokens,
+          cachedInputTokens: message.usage.cachedInputTokens,
+        }
       : undefined,
     recalledMemory: message.recalledMemory
       ? {

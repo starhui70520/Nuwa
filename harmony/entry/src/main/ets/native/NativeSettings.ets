@@ -18,6 +18,58 @@ export const RANKAI_BASE_URL: string = 'https://api.rankai.rankchord.com/v1';
 export const RANKAI_MODEL: string = 'deepseek-v4.1-flash';
 export const RANKAI_API_KEY: string = 'chd_cm6J1GxDVbfPvFKycJGi74TtbJbsmrpXi_HSpF3p1lc';
 
+export interface NativeProviderPreset {
+  id: string;
+  nameZh: string;
+  nameEn: string;
+  protocol: NativeApiProtocol;
+  baseUrl: string;
+  defaultModel: string;
+}
+
+export const NATIVE_PROVIDER_PRESETS: NativeProviderPreset[] = [
+  {
+    id: 'deepseek',
+    nameZh: 'DeepSeek 官方 (Anthropic)',
+    nameEn: 'DeepSeek Official (Anthropic)',
+    protocol: 'anthropic',
+    baseUrl: 'https://api.deepseek.com',
+    defaultModel: 'deepseek-flash',
+  },
+  {
+    id: 'deepseek-openai',
+    nameZh: 'DeepSeek (OpenAI 兼容)',
+    nameEn: 'DeepSeek (OpenAI)',
+    protocol: 'openai',
+    baseUrl: 'https://api.deepseek.com',
+    defaultModel: 'deepseek-chat',
+  },
+  {
+    id: 'openai',
+    nameZh: 'OpenAI 兼容中转',
+    nameEn: 'OpenAI Compatible',
+    protocol: 'openai',
+    baseUrl: 'https://api.openai.com/v1',
+    defaultModel: 'gpt-4o-mini',
+  },
+  {
+    id: 'anthropic',
+    nameZh: 'Anthropic 官方',
+    nameEn: 'Anthropic Official',
+    protocol: 'anthropic',
+    baseUrl: 'https://api.anthropic.com',
+    defaultModel: 'claude-sonnet-4-20250514',
+  },
+  {
+    id: 'gemini',
+    nameZh: 'Google Gemini 官方',
+    nameEn: 'Google Gemini Official',
+    protocol: 'gemini',
+    baseUrl: 'https://generativelanguage.googleapis.com',
+    defaultModel: 'gemini-flash-latest',
+  },
+];
+
 export interface NativeApiCredentialDraft {
   baseUrl: string;
   model: string;
@@ -38,6 +90,7 @@ export interface NativeSettings {
   theme: NativeTheme;
   visualEffectMode: NativeVisualEffectMode;
   chatFontSize: number;
+  followSystemFontSize: boolean;
   attachmentBinding: string;
   thinking: boolean;
   search: boolean;
@@ -173,6 +226,7 @@ export class NativeSettingsController {
     const visualEffectMode = normalizeHarmonyVisualEffectMode(visualEffectRaw);
     setHarmonyVisualEffectMode(visualEffectMode);
     const chatFontSize = await store.get('chatFontSize', 16) as number;
+    const followSystemFontSize = await store.get('followSystemFontSize', false) === true;
     const binding = await store.get('attachmentBinding', '') as string;
     const thinking = await store.get('thinking', false) as boolean;
     const search = await store.get('search', false) as boolean;
@@ -203,6 +257,7 @@ export class NativeSettingsController {
       theme: theme === 'dark' || theme === 'light' ? theme : 'system',
       visualEffectMode,
       chatFontSize: NATIVE_CHAT_FONT_SIZES.includes(chatFontSize) ? chatFontSize : 16,
+      followSystemFontSize,
       attachmentBinding: binding || util.generateRandomUUID(true),
       thinking,
       search,
@@ -270,6 +325,7 @@ export class NativeSettingsController {
           store.put('theme', settings.theme),
           store.put('visualEffectMode', settings.visualEffectMode),
           store.put('chatFontSize', settings.chatFontSize),
+          store.put('followSystemFontSize', settings.followSystemFontSize),
           store.put('attachmentBinding', settings.attachmentBinding),
           store.put('thinking', settings.thinking),
           store.put('search', settings.search),

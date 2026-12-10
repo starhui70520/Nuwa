@@ -63,6 +63,7 @@ export async function migrateNativeLegacyPreferences(context: common.UIAbilityCo
     theme: current.theme,
     visualEffectMode: current.visualEffectMode,
     chatFontSize: current.chatFontSize,
+    followSystemFontSize: current.followSystemFontSize,
     attachmentBinding: current.attachmentBinding,
     thinking: current.thinking,
     search: current.search,

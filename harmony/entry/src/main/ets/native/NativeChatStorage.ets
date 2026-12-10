@@ -244,7 +244,9 @@ function validReplyFailure(failure: NativeReplyFailure): boolean {
 
 function validMessageUsage(usage: NativeMessageUsage): boolean {
   return !!usage && Number.isSafeInteger(usage.inputTokens) && usage.inputTokens >= 0 &&
-    Number.isSafeInteger(usage.outputTokens) && usage.outputTokens >= 0;
+    Number.isSafeInteger(usage.outputTokens) && usage.outputTokens >= 0 &&
+    (usage.cachedInputTokens === undefined ||
+      (Number.isSafeInteger(usage.cachedInputTokens) && usage.cachedInputTokens >= 0));
 }
 
 function validRecalledMemory(recalled: NativeRecalledMemory): boolean {
@@ -291,6 +293,7 @@ function validateConversation(session: NativeConversation): boolean {
       (message.readLinks !== undefined && !validNativeReadLinks(message.readLinks, message.content.length)) ||
       (message.toolTimeline !== undefined && !isValidNativeToolTimeline(message.toolTimeline)) ||
       (message.model !== undefined && typeof message.model !== 'string') ||
+      (message.billingSource !== undefined && typeof message.billingSource !== 'string') ||
       (message.stopReason !== undefined && typeof message.stopReason !== 'string') ||
       (message.canPrefill !== undefined && typeof message.canPrefill !== 'boolean') ||
       (message.prefillBlocks !== undefined && (message.role !== 'assistant' ||

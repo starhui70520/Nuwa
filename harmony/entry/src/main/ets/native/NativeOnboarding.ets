@@ -1,5 +1,5 @@
 import { LengthMetrics } from '@kit.ArkUI';
-import { NativeApiProtocol } from './NativeSettings';
+import { NATIVE_PROVIDER_PRESETS, NativeApiProtocol, NativeProviderPreset } from './NativeSettings';
 import { allowsKeylessNativeApi, NativeApiCredential, verifyNativeApiCredential } from './NativeApiCredential';
 import { NATIVE_CARD_CLICK_EFFECT, triggerNativeHaptic } from './NativeImmersiveUI';
 import { NativeLocale } from './NativeLocation';
@@ -150,6 +150,46 @@ export struct NativeOnboarding {
   private form() {
     Column({ space: this.compact ? 8 : 10 }) {
       if (this.view === 'third-party') {
+        Column({ space: 6 }) {
+          Text(this.text('快捷预设', 'Quick Presets'))
+            .width('100%')
+            .fontSize(this.fontSize(12))
+            .fontColor($r('app.color.native_chat_secondary'))
+            .padding({ left: 6 })
+          Scroll() {
+            Row({ space: 6 }) {
+              ForEach(NATIVE_PROVIDER_PRESETS, (preset: NativeProviderPreset) => {
+                Button(this.locale === 'en-US' ? preset.nameEn : preset.nameZh, { type: ButtonType.Capsule })
+                  .height(30)
+                  .padding({ left: 10, right: 10 })
+                  .fontSize(this.fontSize(12))
+                  .fontColor(this.protocol === preset.protocol && this.baseUrl.trim() === preset.baseUrl
+                    ? $r('app.color.native_chat_blue_text')
+                    : $r('app.color.native_chat_primary'))
+                  .backgroundColor(this.protocol === preset.protocol && this.baseUrl.trim() === preset.baseUrl
+                    ? $r('app.color.native_chat_selected')
+                    : $r('app.color.native_chat_field'))
+                  .border({
+                    width: 0.75,
+                    color: this.protocol === preset.protocol && this.baseUrl.trim() === preset.baseUrl
+                      ? $r('app.color.native_chat_blue')
+                      : $r('app.color.native_chat_stroke'),
+                  })
+                  .onClick(() => {
+                    triggerNativeHaptic('selection');
+                    this.protocol = preset.protocol;
+                    this.baseUrl = preset.baseUrl;
+                    this.model = preset.defaultModel;
+                    this.failure = '';
+                  })
+              }, (preset: NativeProviderPreset): string => preset.id)
+            }
+          }
+          .scrollable(ScrollDirection.Horizontal)
+          .scrollBar(BarState.Off)
+          .width('100%')
+        }
+        .width('100%')
         Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.SpaceBetween, alignItems: ItemAlign.Center,
           space: { main: LengthMetrics.vp(8), cross: LengthMetrics.vp(6) } }) {
           Text(this.text('接口协议', 'API Protocol')).fontSize(this.fontSize(12))

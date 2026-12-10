@@ -120,9 +120,15 @@ interface ChatError {
   message?: string;
 }
 
+interface OpenAIPromptTokensDetails {
+  cached_tokens?: number;
+}
+
 interface OpenAIChunkUsage {
   prompt_tokens?: number;
   completion_tokens?: number;
+  prompt_cache_hit_tokens?: number;
+  prompt_tokens_details?: OpenAIPromptTokensDetails;
 }
 
 interface ChatChunk {
@@ -203,6 +209,8 @@ interface GeminiErrorBody {
 interface GeminiUsageMetadata {
   promptTokenCount?: number;
   candidatesTokenCount?: number;
+  thoughtsTokenCount?: number;
+  cachedContentTokenCount?: number;
 }
 
 interface GeminiResponseChunk {
@@ -1031,19 +1039,32 @@ class ChatStream {
       prefillBlocks: this.outcome.stopReason === 'refusal' ? [] : this.prefillBlocks.slice(),
       title: this.outcome.title,
       usage: this.outcome.usage
-        ? { inputTokens: this.outcome.usage.inputTokens, outputTokens: this.outcome.usage.outputTokens }
+        ? {
+            inputTokens: this.outcome.usage.inputTokens,
+            outputTokens: this.outcome.usage.outputTokens,
+            cachedInputTokens: this.outcome.usage.cachedInputTokens,
+          }
         : undefined,
     };
     return current;
   }
 
-  private recordUsage(inputTokens: number, outputTokens: number): void {
+  private recordUsage(inputTokens: number, outputTokens: number, cachedInputTokens?: number): void {
     const prevInput = this.outcome.usage?.inputTokens ?? 0;
     const prevOutput = this.outcome.usage?.outputTokens ?? 0;
+    const prevCached = this.outcome.usage?.cachedInputTokens;
     const nextInput = Number.isSafeInteger(inputTokens) && inputTokens > 0 ? inputTokens : prevInput;
     const nextOutput = Number.isSafeInteger(outputTokens) && outputTokens > 0 ? outputTokens : prevOutput;
-    if (nextInput > 0 || nextOutput > 0) {
-      this.outcome.usage = { inputTokens: nextInput, outputTokens: nextOutput };
+    const hasValidCached = cachedInputTokens !== undefined && Number.isSafeInteger(cachedInputTokens) && cachedInputTokens >= 0;
+    const nextCached: number | undefined = hasValidCached && (cachedInputTokens > 0 || nextInput > 0)
+      ? cachedInputTokens
+      : prevCached;
+    if (nextInput > 0 || nextOutput > 0 || (nextCached !== undefined && nextCached > 0)) {
+      this.outcome.usage = {
+        inputTokens: nextInput,
+        outputTokens: nextOutput,
+        cachedInputTokens: nextCached,
+      };
     }
   }
 
@@ -1165,7 +1186,9 @@ class ChatStream {
       throw new ChatStreamError('stream', typeof message === 'string' && message ? message : '服务端报告了流式错误');
     }
     if (chunk.usage) {
-      this.recordUsage(chunk.usage.prompt_tokens ?? 0, chunk.usage.completion_tokens ?? 0);
+      const cachedRaw = chunk.usage.prompt_tokens_details?.cached_tokens ?? chunk.usage.prompt_cache_hit_tokens;
+      const cached = typeof cachedRaw === 'number' && cachedRaw > 0 ? cachedRaw : undefined;
+      this.recordUsage(chunk.usage.prompt_tokens ?? 0, chunk.usage.completion_tokens ?? 0, cached);
     }
     const choice = chunk.choices?.[0];
     const finish = choice?.finish_reason;
@@ -1206,9 +1229,14 @@ class ChatStream {
       throw new ChatStreamError('stream', typeof message === 'string' && message ? message : '服务端报告了流式错误');
     }
     if (chunk.usageMetadata) {
+      const cand = chunk.usageMetadata.candidatesTokenCount ?? 0;
+      const thought = chunk.usageMetadata.thoughtsTokenCount ?? 0;
+      const cachedRaw = chunk.usageMetadata.cachedContentTokenCount;
+      const cached = typeof cachedRaw === 'number' && cachedRaw > 0 ? cachedRaw : undefined;
       this.recordUsage(
         chunk.usageMetadata.promptTokenCount ?? 0,
-        chunk.usageMetadata.candidatesTokenCount ?? 0
+        cand + thought,
+        cached
       );
     }
     if (chunk.promptFeedback?.blockReason && (!chunk.candidates || chunk.candidates.length === 0)) {
@@ -1365,10 +1393,11 @@ class ChatStream {
     const delta = event.delta;
     if (event.type === 'message_delta') {
       if (event.usage) {
+        const cacheRead = event.usage.cache_read_input_tokens;
         const inTok = (event.usage.input_tokens ?? 0) +
           (event.usage.cache_creation_input_tokens ?? 0) +
-          (event.usage.cache_read_input_tokens ?? 0);
-        this.recordUsage(inTok, event.usage.output_tokens ?? 0);
+          (cacheRead ?? 0);
+        this.recordUsage(inTok, event.usage.output_tokens ?? 0, cacheRead);
       }
       const reason = delta?.stop_reason;
       if (typeof reason === 'string' && ANTHROPIC_STOP_REASONS.has(reason)) {
@@ -1389,10 +1418,11 @@ class ChatStream {
       if (isRecord(event.message)) {
         const started = event.message as AnthropicStartedMessage;
         if (started.usage) {
+          const cacheRead = started.usage.cache_read_input_tokens;
           const inTok = (started.usage.input_tokens ?? 0) +
             (started.usage.cache_creation_input_tokens ?? 0) +
-            (started.usage.cache_read_input_tokens ?? 0);
-          this.recordUsage(inTok, started.usage.output_tokens ?? 0);
+            (cacheRead ?? 0);
+          this.recordUsage(inTok, started.usage.output_tokens ?? 0, cacheRead);
         }
         this.emitAnthropicEvent(data);
       }

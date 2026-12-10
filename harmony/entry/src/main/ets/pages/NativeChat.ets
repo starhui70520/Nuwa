@@ -19,7 +19,7 @@ import { filePreview } from '@kit.PreviewKit';
 import {
   CollaborationServiceFilter, CollaborationServiceStateDialog, createCollaborationServiceMenuItems,
 } from '@kit.ServiceCollaborationKit';
-import { NUWA_MAIN_WINDOW_ID_KEY } from '../entryability/EntryAbility';
+import { NUWA_MAIN_WINDOW_ID_KEY, NUWA_SYSTEM_FONT_SCALE_KEY } from '../entryability/EntryAbility';
 import {
   ImmersiveComposerModifier, ImmersiveGlassCapsuleModifier, ImmersiveGlassControlModifier, ImmersiveSurfaceModifier,
   isImmersiveMaterialAvailable, NATIVE_CARD_CLICK_EFFECT, NATIVE_ICON_CLICK_EFFECT, NATIVE_PILL_CLICK_EFFECT,
@@ -135,9 +135,13 @@ import {
   nativeProvinceOptions, nativeRegionOptions, NativeUserLocation, usesChineseLocationPicker,
 } from '../native/NativeLocation';
 import {
-  NativeApiCredentialDraft, NativeApiProtocol, NativeSettings, NativeSettingsController, NATIVE_CHAT_FONT_SIZES,
-  RANKAI_API_KEY, RANKAI_BASE_URL, RANKAI_MODEL,
+  NATIVE_CHAT_FONT_SIZES, NATIVE_PROVIDER_PRESETS, NativeApiCredentialDraft, NativeApiProtocol, NativeProviderPreset,
+  NativeSettings, NativeSettingsController, RANKAI_API_KEY, RANKAI_BASE_URL, RANKAI_MODEL,
 } from '../native/NativeSettings';
+import {
+  NativeBillingEstimate, NativeCoinsOutlineIcon, NativeReplyBillingSheet, estimateNativeReplyBilling,
+  resolveNativeBillingSource,
+} from '../native/NativeReplyBilling';
 import {
   createSidebarRows, createSidebarSections, filterSidebarGroups, matchesSidebarBody, NativeSidebarRow, NativeSidebarSearch,
   NativeSidebarSection, NativeSidebarSession, normalizeSidebarQuery, SIDEBAR_HISTORY_PAGE_SIZE, visibleSidebarRowIndex,
@@ -268,7 +272,7 @@ struct NativeChat {
     baseUrl: 'https://api.deepseek.com', model: 'deepseek-flash', apiKey: '', protocol: 'anthropic', authMode: 'api-key',
     credentialDraft: null,
     signedOut: false,
-    theme: 'system', visualEffectMode: 'auto', chatFontSize: 16, attachmentBinding: '',
+    theme: 'system', visualEffectMode: 'auto', chatFontSize: 16, followSystemFontSize: false, attachmentBinding: '',
     thinking: false, search: false, autoCompactEnabled: false, ttsMuted: true,
     speechEngine: 'auto', speechVoice: 'stella', hapticFeedback: true, migrationPromptHandled: false,
     desktopSidebarCollapsed: false,
@@ -279,8 +283,15 @@ struct NativeChat {
   @State private uploadQuotaText: string = '';
   @State private attachmentIntakeDraftId: string | null = null;
   @State private fileDropHint: 'attachment' | 'history' | null = null;
+  @StorageProp(NUWA_SYSTEM_FONT_SCALE_KEY) private systemFontScale: number = 1.0;
   @State private imagePreview: NativeImagePreview | null = null;
   @State private imagePreviewZoomed: boolean = false;
+  @State private imagePreviewScale: number = 1.0;
+  @State private imagePreviewOffsetX: number = 0;
+  @State private imagePreviewOffsetY: number = 0;
+  private imagePreviewPinchStartScale: number = 1.0;
+  private imagePreviewPanStartX: number = 0;
+  private imagePreviewPanStartY: number = 0;
   @State private loaded: boolean = false;
   @State private retryingConversationIds: string[] = [];
   @State private status: string = '';
@@ -297,6 +308,8 @@ struct NativeChat {
   @State private contextSheetVisible: boolean = false;
   @State private textSelectVisible: boolean = false;
   @State private textSelectContent: string = '';
+  @State private billingSheetVisible: boolean = false;
+  @State private billingSheetEstimate: NativeBillingEstimate | null = null;
   @State private activeCompactSessionId: string = '';
   @State private activeCompactProgress: NativeCompactionProgress | null = null;
   private readonly compactionRunners: Map<string, NativeCompactionRunner> = new Map<string, NativeCompactionRunner>();
@@ -797,8 +810,7 @@ struct NativeChat {
     } else if (this.updateNotice) {
       this.closeUpdateNotice(true);
     } else if (this.imagePreview) {
-      this.imagePreview = null;
-      this.imagePreviewZoomed = false;
+      this.closeImagePreview();
     } else if (this.authorizing) {
       this.cancelAuthorization();
     } else if (this.rcProfileVisible) {
@@ -815,6 +827,9 @@ struct NativeChat {
       this.closeMigrationChoice();
     } else if (this.migrationPromptVisible) {
       if (!this.backupBusy) this.dismissMigrationPrompt();
+    } else if (this.billingSheetVisible) {
+      this.billingSheetVisible = false;
+      this.billingSheetEstimate = null;
     } else if (this.textSelectVisible) {
       this.textSelectVisible = false;
       this.textSelectContent = '';
@@ -1073,6 +1088,7 @@ struct NativeChat {
       desktopSidebarCollapsed: this.settings.desktopSidebarCollapsed,
       theme: this.settings.theme, visualEffectMode: this.settings.visualEffectMode,
       chatFontSize: this.settings.chatFontSize,
+      followSystemFontSize: this.settings.followSystemFontSize,
       attachmentBinding: this.settings.attachmentBinding,
       locale: this.settings.locale, location: this.settings.location,
     };
@@ -3095,7 +3111,7 @@ struct NativeChat {
     if (this.isUsingRankAIFree()) {
       return {
         baseUrl: RANKAI_BASE_URL, model: RANKAI_MODEL, apiKey: this.activeRankAISecret(),
-        protocol: 'openai', thinking: this.settings.thinking, search: false,
+        protocol: 'openai', thinking: this.settings.thinking, search: this.settings.search,
         accountToken: '',
       };
     }
@@ -3878,6 +3894,7 @@ struct NativeChat {
     }
     const message = createConversationMessage('assistant', '', '', Date.now(), 'pending',
       config.accountToken ? 'deepseek-flash' : config.model);
+    message.billingSource = resolveNativeBillingSource(this.settings, this.isUsingRankAIFree(), !!config.accountToken);
     message.thinking = config.thinking;
     message.search = config.search;
     message.canPrefill = true;
@@ -5468,6 +5485,10 @@ struct NativeChat {
   }
 
   private fontPreferenceScale(): number {
+    if (this.settings.followSystemFontSize) {
+      const s = Number.isFinite(this.systemFontScale) && this.systemFontScale > 0 ? this.systemFontScale : 1.0;
+      return Math.max(0.80, Math.min(1.45, s));
+    }
     return this.settings.chatFontSize / 16;
   }
 
@@ -6074,7 +6095,7 @@ struct NativeChat {
   }
 
   private showAttachmentPreview(item: NativeAttachment, uri: string): void {
-    this.imagePreviewZoomed = false;
+    this.resetImagePreviewTransform();
     this.imagePreview = { uri: uri, originalPath: this.attachmentAvifPath(item, uri) };
   }
 
@@ -6931,6 +6952,85 @@ struct NativeChat {
     .parallelGesture(TapGesture().onAction(() => { this.messageActionsId = message().id; }))
   }
 
+  private resetImagePreviewTransform(): void {
+    this.imagePreviewZoomed = false;
+    this.imagePreviewScale = 1.0;
+    this.imagePreviewOffsetX = 0;
+    this.imagePreviewOffsetY = 0;
+    this.imagePreviewPinchStartScale = 1.0;
+    this.imagePreviewPanStartX = 0;
+    this.imagePreviewPanStartY = 0;
+  }
+
+  private closeImagePreview(): void {
+    this.imagePreview = null;
+    this.resetImagePreviewTransform();
+  }
+
+  private toggleImagePreviewZoom(): void {
+    const nextZoomed = this.imagePreviewScale <= 1.05;
+    this.getUIContext().animateTo({ duration: 220, curve: Curve.EaseOut }, () => {
+      if (nextZoomed) {
+        this.imagePreviewScale = 2.2;
+        this.imagePreviewOffsetX = 0;
+        this.imagePreviewOffsetY = 0;
+        this.imagePreviewZoomed = true;
+      } else {
+        this.resetImagePreviewTransform();
+      }
+    });
+  }
+
+  private replyBillingFor(message: NativeConversationMessage): NativeBillingEstimate | null {
+    return estimateNativeReplyBilling(
+      message,
+      this.settings,
+      this.isUsingRankAIFree(),
+      !!this.accountToken()
+    );
+  }
+
+  private openReplyBilling(message: NativeConversationMessage): void {
+    const estimate = this.replyBillingFor(message);
+    if (!estimate) {
+      return;
+    }
+    this.billingSheetEstimate = estimate;
+    this.billingSheetVisible = true;
+  }
+
+  @Builder
+  private billingSheetPage() {
+    if (this.billingSheetEstimate) {
+      NativeReplyBillingSheet({
+        estimate: this.billingSheetEstimate,
+        locale: this.settings.locale,
+        fontScale: this.appFontScale(),
+        dark: this.isDarkEffective(),
+        onClose: (): void => {
+          this.billingSheetVisible = false;
+          this.billingSheetEstimate = null;
+        },
+      })
+    }
+  }
+
+  private billingSheetOptions(): SheetOptions {
+    const wide = this.wide();
+    const targetHeight = Math.max(340, Math.min(440, Math.round(this.viewportHeight * 0.58)));
+    return {
+      preferType: wide ? SheetType.CENTER : SheetType.BOTTOM,
+      width: wide ? 440 : undefined,
+      height: wide ? Math.min(460, Math.max(320, this.viewportHeight - 40)) : targetHeight,
+      blurStyle: getEffectiveHarmonyVisualTier() === 'visual' ? BlurStyle.Thick : BlurStyle.NONE,
+      backgroundColor: getEffectiveHarmonyVisualTier() === 'visual' && isImmersiveMaterialAvailable()
+        ? Color.Transparent
+        : $r('app.color.native_chat_sidebar'),
+      dragBar: false,
+      showClose: false,
+    };
+  }
+
   @Builder
   private settledReplyControls(message: NativeConversationMessage, index: number) {
     if (message.stopReason !== 'refusal') {
@@ -6944,9 +7044,8 @@ struct NativeChat {
     if (message.status === 'error' && message.stopReason !== 'refusal' && this.replyNotice(message).text) {
       this.replyErrorNotice(message)
     }
-    Row({ space: 10 }) {
-      this.branchControls(message)
-      Row({ space: 10 }) {
+    Row({ space: 8 }) {
+      Row({ space: 6 }) {
         if (this.copyableReply(message)) {
           NativeMessageCopyButton({ text: this.copyableReply(message), locale: this.settings.locale })
           this.symbolIconButton($r('sys.symbol.text_alignleft'), this.label('自由选择文本', 'Select text'), () => {
@@ -6972,17 +7071,25 @@ struct NativeChat {
             this.readMessage(message);
           })
         }
-        this.iconButton($r('app.media.native_retry'), this.label('重新生成', 'Regenerate'), () => {
-          triggerNativeHaptic('light');
-          this.retry(message);
-        },
-          28, 16, $r('app.color.native_chat_action'), Color.Transparent,
-          () => this.canChangeVersion() && message.stopReason !== 'refusal')
+        if (this.replyBillingFor(message) !== null) {
+          Button({ type: ButtonType.Circle }) {
+            NativeCoinsOutlineIcon({
+              iconColor: this.isDarkEffective() ? '#ADB2B8' : '#81858C',
+              iconSize: 16,
+            })
+          }
+          .id(`nuwa-billing-${message.id}`).width(28).height(28).padding(0).backgroundColor(Color.Transparent)
+          .clickEffect(NATIVE_ICON_CLICK_EFFECT)
+          .accessibilityText(this.label('本轮消耗额度', 'Reply Cost'))
+          .onClick(() => {
+            triggerNativeHaptic('light');
+            this.openReplyBilling(message);
+          })
+        }
       }
       .opacity(this.showMessageActions(message, index) ? 1 : 0)
       .onFocus(() => { this.messageActionsId = message.id; })
       if (this.canContinue(message)) {
-        Blank().layoutWeight(1)
         Button(this.label('继续生成', 'Continue'), { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
           .height(28).fontSize(this.appFontSize(13)).border({ width: 1, color: $r('app.color.native_chat_stroke') })
           .clickEffect(NATIVE_PILL_CLICK_EFFECT)
@@ -6991,6 +7098,17 @@ struct NativeChat {
             this.continueReply(message);
           })
       }
+      this.branchControls(message)
+      Blank().layoutWeight(1)
+      Row() {
+        this.iconButton($r('app.media.native_retry'), this.label('重新生成', 'Regenerate'), () => {
+          triggerNativeHaptic('light');
+          this.retry(message);
+        },
+          28, 16, $r('app.color.native_chat_action'), Color.Transparent,
+          () => this.canChangeVersion() && message.stopReason !== 'refusal')
+      }
+      .opacity(this.showMessageActions(message, index) ? 1 : 0)
     }
     .width('100%').offset({ x: -6 }).padding({ top: 12, bottom: 10 })
   }
@@ -8231,8 +8349,8 @@ struct NativeChat {
               'Always enables Immersive Light glass blur, specular highlights, and 3D drawer depth transitions.'
             )
             : this.label(
-              '根据设备内存与负载智能调节：6GB 及以下或低内存压力时自动切换为流畅模式',
-              'Adapts automatically: switches to zero-blur Smooth mode on <=6GB RAM or under memory pressure.'
+              '根据设备内存与负载智能调节：8GB 及以下或低内存压力时自动切换为流畅模式',
+              'Adapts automatically: switches to zero-blur Smooth mode on <=8GB RAM or under memory pressure.'
             )))
           .width('100%')
           .fontSize(this.appFontSize(12))
@@ -8245,17 +8363,31 @@ struct NativeChat {
       Row({ space: 12 }) {
         this.settingsIcon($r('app.media.native_settings_font_size'))
         Text(this.label('字体大小', "Font size")).layoutWeight(1).fontSize(this.appFontSize(15)).fontColor($r('app.color.native_chat_primary'))
-        Select([{ value: '12px' }, { value: '14px' }, { value: this.label('16px（默认）', "16px (default)") },
-          { value: '18px' }, { value: '20px' }, { value: '22px' }])
+        Select([
+          { value: this.label('跟随系统', 'Follow System') },
+          { value: '12px' },
+          { value: '14px' },
+          { value: this.label('16px（默认）', "16px (default)") },
+          { value: '18px' },
+          { value: '20px' },
+          { value: '22px' },
+        ])
           .font({ size: this.appFontSize(14) })
           .optionFont({ size: this.appFontSize(14) })
           .selectedOptionFont({ size: this.appFontSize(14) })
-          .selected(NATIVE_CHAT_FONT_SIZES.indexOf(this.settings.chatFontSize))
-          .value(this.settings.chatFontSize === 16 ? this.label('16px（默认）', "16px (default)") : `${this.settings.chatFontSize}px`)
+          .selected(this.settings.followSystemFontSize ? 0 : (Math.max(0, NATIVE_CHAT_FONT_SIZES.indexOf(this.settings.chatFontSize)) + 1))
+          .value(this.settings.followSystemFontSize
+            ? this.label('跟随系统', 'Follow System')
+            : (this.settings.chatFontSize === 16 ? this.label('16px（默认）', "16px (default)") : `${this.settings.chatFontSize}px`))
           .accessibilityText(this.label('字体大小', 'Font size'))
           .onSelect((index: number) => {
             triggerNativeHaptic('selection');
-            this.settings.chatFontSize = NATIVE_CHAT_FONT_SIZES[index] ?? 16;
+            if (index === 0) {
+              this.settings.followSystemFontSize = true;
+            } else {
+              this.settings.followSystemFontSize = false;
+              this.settings.chatFontSize = NATIVE_CHAT_FONT_SIZES[index - 1] ?? 16;
+            }
             void this.saveSettings();
           })
       }
@@ -8530,6 +8662,40 @@ struct NativeChat {
       }
       .width('100%').padding(14).borderRadius(16).backgroundColor($r('app.color.native_chat_surface'))
     }
+    Column({ space: 8 }) {
+      Text(this.label('快捷服务商预设', 'Quick Provider Presets'))
+        .width('100%').fontSize(this.appFontSize(13)).fontWeight(FontWeight.Medium)
+        .fontColor($r('app.color.native_chat_secondary'))
+      Scroll() {
+        Row({ space: 8 }) {
+          ForEach(NATIVE_PROVIDER_PRESETS, (preset: NativeProviderPreset) => {
+            Button(this.settings.locale === 'en-US' ? preset.nameEn : preset.nameZh, { type: ButtonType.Capsule })
+              .height(32).padding({ left: 12, right: 12 }).fontSize(this.appFontSize(12.5))
+              .fontColor(this.settingsProtocol === preset.protocol && this.settingsBase.trim() === preset.baseUrl
+                ? $r('app.color.native_chat_blue_text') : $r('app.color.native_chat_primary'))
+              .backgroundColor(this.settingsProtocol === preset.protocol && this.settingsBase.trim() === preset.baseUrl
+                ? $r('app.color.native_chat_selected') : $r('app.color.native_chat_field'))
+              .border({
+                width: 0.75,
+                color: this.settingsProtocol === preset.protocol && this.settingsBase.trim() === preset.baseUrl
+                  ? $r('app.color.native_chat_blue') : $r('app.color.native_chat_stroke'),
+              })
+              .clickEffect(NATIVE_PILL_CLICK_EFFECT)
+              .enabled(!this.settingsVerifying)
+              .onClick(() => {
+                triggerNativeHaptic('selection');
+                this.settingsProtocol = preset.protocol;
+                this.settingsBase = preset.baseUrl;
+                this.settingsModel = preset.defaultModel;
+                this.settingsError = '';
+                this.commitSettingsModel();
+              })
+          }, (preset: NativeProviderPreset): string => preset.id)
+        }
+      }
+      .scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off).width('100%')
+    }
+    .width('100%').padding(14).borderRadius(16).backgroundColor($r('app.color.native_chat_surface'))
     Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.SpaceBetween, alignItems: ItemAlign.Center,
       space: { main: LengthMetrics.vp(10), cross: LengthMetrics.vp(8) } }) {
       Text(this.label('接口协议', 'API Protocol')).fontSize(this.appFontSize(14)).fontWeight(FontWeight.Medium)
@@ -10040,6 +10206,10 @@ struct NativeChat {
           level: this.voiceLevel,
           locale: this.settings.locale,
         })
+
+        Column()
+          .width(0).height(0)
+          .bindSheet($$this.billingSheetVisible, this.billingSheetPage(), this.billingSheetOptions())
       }
       .width('100%').height('100%')
       .bindSheet($$this.contextSheetVisible, this.contextMemorySheetPage(), this.auxiliarySheetOptions(0.86))
@@ -10209,52 +10379,83 @@ struct NativeChat {
       }
       if (this.imagePreview) {
         Stack({ alignContent: Alignment.TopEnd }) {
-          if (this.imagePreviewZoomed) {
-            Scroll() {
-              Column() {
-                NativeAvifImage({ uri: this.imagePreview.uri, originalPath: this.imagePreview.originalPath,
-                  fit: ImageFit.Contain, active: this.visible, autoHeight: true })
-                  .onClick(() => {
-                    triggerNativeHaptic('light');
-                    this.imagePreviewZoomed = false;
-                  })
-              }
-              .width('100%').padding({ top: 68, bottom: 88 })
-            }
-            .width('100%').height('100%').backgroundColor('#F0000000')
-            .scrollable(ScrollDirection.Vertical).scrollBar(BarState.Auto)
-          } else {
-            Stack() {
-              NativeAvifImage({ uri: this.imagePreview.uri, originalPath: this.imagePreview.originalPath,
-                fit: ImageFit.Contain, active: this.visible })
-                .onClick(() => {
-                  triggerNativeHaptic('light');
-                  this.imagePreviewZoomed = true;
-                })
-            }
-            .width('100%').height('100%').padding({ top: 60, bottom: 76 }).backgroundColor('#F0000000')
-            .onClick(() => {
-              this.imagePreview = null;
-              this.imagePreviewZoomed = false;
-            })
+          Stack() {
+            NativeAvifImage({ uri: this.imagePreview.uri, originalPath: this.imagePreview.originalPath,
+              fit: ImageFit.Contain, active: this.visible })
+              .scale({ x: this.imagePreviewScale, y: this.imagePreviewScale })
+              .translate({ x: this.imagePreviewOffsetX, y: this.imagePreviewOffsetY })
           }
+          .width('100%').height('100%').padding({ top: 60, bottom: 76 }).backgroundColor('#F0000000')
+          .clip(true)
+          .gesture(
+            GestureGroup(GestureMode.Parallel,
+              PinchGesture({ fingers: 2 })
+                .onActionStart(() => {
+                  this.imagePreviewPinchStartScale = this.imagePreviewScale;
+                })
+                .onActionUpdate((event: GestureEvent) => {
+                  const next = Math.max(1.0, Math.min(4.0, this.imagePreviewPinchStartScale * event.scale));
+                  this.imagePreviewScale = next;
+                  this.imagePreviewZoomed = next > 1.05;
+                  if (next <= 1.02) {
+                    this.imagePreviewOffsetX = 0;
+                    this.imagePreviewOffsetY = 0;
+                  }
+                })
+                .onActionEnd(() => {
+                  if (this.imagePreviewScale < 1.05) {
+                    this.getUIContext().animateTo({ duration: 180, curve: Curve.EaseOut }, () => {
+                      this.resetImagePreviewTransform();
+                    });
+                  }
+                }),
+              PanGesture({ fingers: 1 })
+                .onActionStart(() => {
+                  this.imagePreviewPanStartX = this.imagePreviewOffsetX;
+                  this.imagePreviewPanStartY = this.imagePreviewOffsetY;
+                })
+                .onActionUpdate((event: GestureEvent) => {
+                  if (this.imagePreviewScale <= 1.05) {
+                    return;
+                  }
+                  const maxX = Math.max(120, this.viewportWidth * (this.imagePreviewScale - 1) * 0.55);
+                  const maxY = Math.max(160, this.viewportHeight * (this.imagePreviewScale - 1) * 0.55);
+                  this.imagePreviewOffsetX = Math.max(-maxX, Math.min(maxX, this.imagePreviewPanStartX + event.offsetX));
+                  this.imagePreviewOffsetY = Math.max(-maxY, Math.min(maxY, this.imagePreviewPanStartY + event.offsetY));
+                }),
+              GestureGroup(GestureMode.Exclusive,
+                TapGesture({ count: 2 })
+                  .onAction(() => {
+                    triggerNativeHaptic('light');
+                    this.toggleImagePreviewZoom();
+                  }),
+                TapGesture({ count: 1 })
+                  .onAction(() => {
+                    if (this.imagePreviewScale <= 1.05) {
+                      this.closeImagePreview();
+                    }
+                  })
+              )
+            )
+          )
           Row() {
             this.iconButton($r('app.media.native_close'), this.label('关闭图片', "Close image"), () => {
               triggerNativeHaptic('light');
-              this.imagePreview = null;
-              this.imagePreviewZoomed = false;
+              this.closeImagePreview();
             }, 42, 22, Color.White, '#660F1115')
           }
           .padding(14)
           Row({ space: 12 }) {
-            Button(this.imagePreviewZoomed ? this.label('适应屏幕', 'Fit screen') : this.label('放大查看', 'Zoom in'),
+            Button(this.imagePreviewZoomed
+              ? this.label(`适应屏幕 (${this.imagePreviewScale.toFixed(1)}×)`, `Fit (${this.imagePreviewScale.toFixed(1)}×)`)
+              : this.label('放大查看', 'Zoom in'),
               { type: ButtonType.Capsule })
               .height(38).padding({ left: 16, right: 16 }).fontSize(this.appFontSize(14)).fontColor(Color.White)
               .backgroundColor('#7A1A1D24').border({ width: 0.75, color: '#33FFFFFF' })
               .clickEffect(NATIVE_PILL_CLICK_EFFECT)
               .onClick(() => {
                 triggerNativeHaptic('selection');
-                this.imagePreviewZoomed = !this.imagePreviewZoomed;
+                this.toggleImagePreviewZoom();
               })
             Button(this.label('关闭', 'Close'), { type: ButtonType.Capsule })
               .height(38).padding({ left: 16, right: 16 }).fontSize(this.appFontSize(14)).fontColor(Color.White)
@@ -10262,8 +10463,7 @@ struct NativeChat {
               .clickEffect(NATIVE_PILL_CLICK_EFFECT)
               .onClick(() => {
                 triggerNativeHaptic('light');
-                this.imagePreview = null;
-                this.imagePreviewZoomed = false;
+                this.closeImagePreview();
               })
           }
           .position({ x: 0, y: '100%' }).markAnchor({ x: 0, y: '100%' })
