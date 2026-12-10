@@ -77,7 +77,6 @@ import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.SelectAll
 import androidx.compose.material.icons.rounded.StopCircle
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
@@ -174,7 +173,6 @@ import com.rankchord.nuwa.nativeapp.ui.components.CitationChipsStrip
 import com.rankchord.nuwa.nativeapp.ui.components.CompactionDividerCard
 import com.rankchord.nuwa.nativeapp.ui.components.ContextStatusRing
 import com.rankchord.nuwa.nativeapp.ui.components.ImageLightboxDialog
-import com.rankchord.nuwa.nativeapp.ui.components.MessageTextSelectSheet
 import com.rankchord.nuwa.nativeapp.ui.components.NuwaMdBlock
 import com.rankchord.nuwa.nativeapp.ui.components.RecalledMemoryPill
 import com.rankchord.nuwa.nativeapp.ui.components.RenderNuwaMdBlock
@@ -245,6 +243,7 @@ private sealed class ChatListRow {
         val block: NuwaMdBlock,
         val topPadding: Dp,
         val isStreamingTail: Boolean = false,
+        val searchSources: List<WebSearchResultItem> = emptyList(),
     ) : ChatListRow() {
         override val key: String get() = "ab_${messageId}_$blockIndex"
         override val contentType: String get() = block.typeTag
@@ -356,6 +355,7 @@ private fun buildFlatChatRowsMemoized(
                         blockIndex = bIdx,
                         block = block,
                         topPadding = pad,
+                        searchSources = pres.sources,
                     )
                 )
             }
@@ -430,9 +430,9 @@ fun ChatScreen(
         isInlineCameraOpen = false
     }
     var searchSourcesToShow by remember { mutableStateOf<List<WebSearchResultItem>?>(null) }
+    var searchSourcesHighlightIndex by remember { mutableStateOf<Int?>(null) }
     var previewBitmap by remember { mutableStateOf<Bitmap?>(null) }
     var renameTarget by remember { mutableStateOf<ChatSession?>(null) }
-    var textToSelect by remember { mutableStateOf<String?>(null) }
     var billingEstimateToShow by remember { mutableStateOf<ReplyBillingEstimate?>(null) }
 
     // Interactive Nuwa drawer reveal progress (0f = closed, 1f = open).
@@ -581,9 +581,11 @@ fun ChatScreen(
                     onCloseDrawer = { wideSidebarOpen = false },
                     onOpenSettings = onOpenSettings,
                     onOpenContextSheet = onOpenContextSheet,
-                    onOpenSources = { searchSourcesToShow = it },
+                    onOpenSources = { list, hi ->
+                        searchSourcesHighlightIndex = hi
+                        searchSourcesToShow = list
+                    },
                     onPreviewBitmap = { previewBitmap = it },
-                    onSelectText = { textToSelect = it },
                     onOpenBilling = { billingEstimateToShow = it },
                     onOpenUrl = onOpenUrl,
                     onPickCamera = onPickCamera,
@@ -594,7 +596,7 @@ fun ChatScreen(
                 )
             }
         } else {
-            val swipeEnabled = editingMessageId == null && previewBitmap == null && textToSelect == null && billingEstimateToShow == null
+            val swipeEnabled = editingMessageId == null && previewBitmap == null && billingEstimateToShow == null
             val isSmooth = visualTier == NuwaVisualTier.SMOOTH
             val effectiveParallaxPx = if (isSmooth) with(density) { 16.dp.toPx() } else parallaxPx
             // Stationary gesture container: handles full-screen right-swipe to open drawer AND
@@ -739,9 +741,11 @@ fun ChatScreen(
                     onCloseDrawer = { closeDrawer() },
                     onOpenSettings = onOpenSettings,
                     onOpenContextSheet = onOpenContextSheet,
-                    onOpenSources = { searchSourcesToShow = it },
+                    onOpenSources = { list, hi ->
+                        searchSourcesHighlightIndex = hi
+                        searchSourcesToShow = list
+                    },
                     onPreviewBitmap = { previewBitmap = it },
-                    onSelectText = { textToSelect = it },
                     onOpenBilling = { billingEstimateToShow = it },
                     onOpenUrl = onOpenUrl,
                     onPickCamera = onPickCamera,
@@ -758,24 +762,17 @@ fun ChatScreen(
         SearchSourcesSheet(
             results = list,
             locale = locale,
-            onDismiss = { searchSourcesToShow = null },
+            highlightedIndex = searchSourcesHighlightIndex,
+            onDismiss = {
+                searchSourcesToShow = null
+                searchSourcesHighlightIndex = null
+            },
             onOpenUrl = onOpenUrl,
         )
     }
 
     previewBitmap?.let { bmp ->
         ImageLightboxDialog(bitmap = bmp, onDismiss = { previewBitmap = null })
-    }
-
-    textToSelect?.let { sel ->
-        MessageTextSelectSheet(
-            text = sel,
-            onDismiss = { textToSelect = null },
-            onCopyAll = {
-                copyToClipboard(context, sel)
-                viewModel.showToast(L10n.t("copied", locale))
-            },
-        )
     }
 
     billingEstimateToShow?.let { estimate ->
@@ -853,9 +850,8 @@ private fun ChatMainSurface(
     onCloseDrawer: () -> Unit,
     onOpenSettings: (SettingsPage) -> Unit,
     onOpenContextSheet: () -> Unit,
-    onOpenSources: (List<WebSearchResultItem>) -> Unit,
+    onOpenSources: (List<WebSearchResultItem>, Int?) -> Unit,
     onPreviewBitmap: (Bitmap?) -> Unit,
-    onSelectText: (String) -> Unit,
     onOpenBilling: (ReplyBillingEstimate) -> Unit,
     onOpenUrl: (String) -> Unit,
     onPickCamera: () -> Unit,
@@ -1189,7 +1185,6 @@ private fun ChatMainSurface(
                         onSetEditingMessageId = onSetEditingMessageId,
                         onOpenSources = onOpenSources,
                         onPreviewBitmap = onPreviewBitmap,
-                        onSelectText = onSelectText,
                         onOpenBilling = onOpenBilling,
                         onOpenUrl = onOpenUrl,
                         onOpenApiKeySettings = { onOpenSettings(SettingsPage.ACCOUNT) },
@@ -1656,13 +1651,34 @@ private fun pacingSpeedForBacklog(backlog: Int): Float = when {
     else -> backlog * 6.5f
 }
 
+private fun safePacedAnswerLength(answer: String, rawLen: Int): Int {
+    val clamped = rawLen.coerceIn(0, answer.length)
+    if (clamped >= answer.length) return clamped
+    // Never slice mid-way through a `[citation:N]` token while streaming character-by-character.
+    val lookbackStart = (clamped - 15).coerceAtLeast(0)
+    val openIdx = answer.lastIndexOf('[', clamped - 1)
+    if (openIdx >= lookbackStart) {
+        val afterOpen = answer.substring(openIdx)
+        val isCitationPrefix = "[citation:".startsWith(afterOpen.take(clamped - openIdx)) ||
+            afterOpen.startsWith("[citation:")
+        if (isCitationPrefix) {
+            val closeIdx = answer.indexOf(']', openIdx)
+            if (closeIdx in openIdx until (openIdx + 16)) {
+                return openIdx
+            }
+        }
+    }
+    return clamped
+}
+
 private fun buildPacedReplyPresentation(
     target: ReplyPresentation,
     displayedAnswerLen: Int,
     displayedThoughtLen: Int,
 ): ReplyPresentation {
-    val pacedAnswer = if (displayedAnswerLen < target.answer.length) {
-        target.answer.substring(0, displayedAnswerLen.coerceAtLeast(0))
+    val safeLen = safePacedAnswerLength(target.answer, displayedAnswerLen)
+    val pacedAnswer = if (safeLen < target.answer.length) {
+        target.answer.substring(0, safeLen)
     } else {
         target.answer
     }
@@ -1784,9 +1800,8 @@ private fun ChatTimelinePane(
     hapticEnabled: Boolean,
     onPullUpNewChat: (Float) -> Unit,
     onSetEditingMessageId: (String?) -> Unit,
-    onOpenSources: (List<WebSearchResultItem>) -> Unit,
+    onOpenSources: (List<WebSearchResultItem>, Int?) -> Unit,
     onPreviewBitmap: (Bitmap?) -> Unit,
-    onSelectText: (String) -> Unit,
     onOpenBilling: (ReplyBillingEstimate) -> Unit,
     onOpenUrl: (String) -> Unit,
     onOpenApiKeySettings: () -> Unit,
@@ -1992,6 +2007,7 @@ private fun ChatTimelinePane(
                                 block = block,
                                 topPadding = pad,
                                 isStreamingTail = false,
+                                searchSources = pres.sources,
                             )
                         }
                         liveStreamState.stableBlockRows = liveStreamState.stableBlockRows + addedRows
@@ -2010,6 +2026,7 @@ private fun ChatTimelinePane(
                             block = block,
                             topPadding = pad,
                             isStreamingTail = false,
+                            searchSources = pres.sources,
                         )
                     }
                 }
@@ -2035,6 +2052,7 @@ private fun ChatTimelinePane(
                     block = block,
                     topPadding = pad,
                     isStreamingTail = offset == tailBlocks.lastIndex,
+                    searchSources = pres.sources,
                 )
             }
 
@@ -2273,7 +2291,6 @@ private fun ChatTimelinePane(
                                     onPreviewBitmap(viewModel.attachmentStore.loadDisplayImage(att))
                                 }
                             },
-                            onSelectText = { onSelectText(row.message.content) },
                             onCopyToast = { viewModel.showToast(L10n.t("copied", locale)) },
                         )
                     }
@@ -2292,7 +2309,7 @@ private fun ChatTimelinePane(
                             baseFontSizeSp = 16f,
                             modeOverride = disclosureOverrides[row.message.id],
                             onChangeMode = { disclosureOverrides[row.message.id] = it },
-                            onOpenSources = onOpenSources,
+                            onOpenSources = { onOpenSources(it, null) },
                             onOpenUrl = onOpenUrl,
                         )
 
@@ -2344,6 +2361,10 @@ private fun ChatTimelinePane(
                             textColor = palette.labelPrimary,
                             selectable = false,
                             isStreamingTail = row.isStreamingTail,
+                            validCitationCount = row.searchSources.size,
+                            onCitationClick = if (row.searchSources.isNotEmpty()) {
+                                { citationIndex -> onOpenSources(row.searchSources, citationIndex) }
+                            } else null,
                         )
                     }
                 }
@@ -2359,14 +2380,14 @@ private fun ChatTimelinePane(
                             locale = locale,
                             isGenerating = isGenerating,
                             speakingMessageId = speakingMessageId,
-                            onOpenSources = onOpenSources,
+                            onOpenSources = { onOpenSources(it, null) },
                             onOpenUrl = onOpenUrl,
                             onToggleSpeak = {
-                                viewModel.speechService.toggleSpeak(row.message.id, row.message.fullTextContent, viewModel.uiState.value.settings) {
+                                val speakText = row.presentation.copyAnswer.ifBlank { row.message.fullTextContent }
+                                viewModel.speechService.toggleSpeak(row.message.id, speakText, viewModel.uiState.value.settings) {
                                     viewModel.showToast(it)
                                 }
                             },
-                            onSelectText = { onSelectText(row.presentation.answer) },
                             onOpenBilling = onOpenBilling,
                             onRegenerate = { viewModel.regenerateReply(row.message.id) },
                             onContinue = { viewModel.continueReply(row.message.id) },
@@ -3078,7 +3099,6 @@ private fun UserMessageRow(
     onSubmitEdit: (String) -> Unit,
     onSelectVersion: (String) -> Unit,
     onPreviewImage: (FileAttachment) -> Unit,
-    onSelectText: () -> Unit,
     onCopyToast: () -> Unit,
 ) {
     val palette = LocalNuwaPalette.current
@@ -3145,13 +3165,10 @@ private fun UserMessageRow(
                         modifier = Modifier
                             .clip(RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp, bottomStart = 22.dp, bottomEnd = 6.dp))
                             .background(palette.bubbleFill)
-                            .combinedClickable(
-                                onClick = {
-                                    bubbleFocusManager.clearFocus(force = true)
-                                    bubbleKeyboard?.hide()
-                                },
-                                onLongClick = onSelectText,
-                            )
+                            .clickable {
+                                bubbleFocusManager.clearFocus(force = true)
+                                bubbleKeyboard?.hide()
+                            }
                             .padding(horizontal = 16.dp, vertical = 10.dp),
                     ) {
                         AdaptiveNuwaText(
@@ -3333,7 +3350,6 @@ private fun AssistantFooterRow(
     onOpenSources: (List<WebSearchResultItem>) -> Unit,
     onOpenUrl: (String) -> Unit,
     onToggleSpeak: () -> Unit,
-    onSelectText: () -> Unit,
     onOpenBilling: (ReplyBillingEstimate) -> Unit,
     onRegenerate: () -> Unit,
     onContinue: () -> Unit,
@@ -3366,7 +3382,7 @@ private fun AssistantFooterRow(
         modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        if (presentation.citations.isNotEmpty()) {
+        if (presentation.results.isEmpty() && presentation.citations.isNotEmpty()) {
             CitationChipsStrip(
                 citations = presentation.citations.take(8),
                 onOpenUrl = onOpenUrl,
@@ -3448,21 +3464,12 @@ private fun AssistantFooterRow(
                             .size(30.dp)
                             .clip(CircleShape)
                             .clickable {
-                                copyToClipboard(context, presentation.answer)
+                                copyToClipboard(context, presentation.copyAnswer.ifBlank { presentation.answer })
                                 onCopyToast()
                             },
                         contentAlignment = Alignment.Center,
                     ) {
                         Icon(Icons.Rounded.ContentCopy, contentDescription = "复制", tint = palette.labelTertiary, modifier = Modifier.size(16.dp))
-                    }
-                    Box(
-                        modifier = Modifier
-                            .size(30.dp)
-                            .clip(CircleShape)
-                            .clickable(onClick = onSelectText),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(Icons.Rounded.SelectAll, contentDescription = "自由选择文本", tint = palette.labelTertiary, modifier = Modifier.size(17.dp))
                     }
                     if (!presentation.refused) {
                         val isSpeakingThis = speakingMessageId == message.id

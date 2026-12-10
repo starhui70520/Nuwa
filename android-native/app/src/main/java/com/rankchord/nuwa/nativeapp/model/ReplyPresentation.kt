@@ -56,13 +56,193 @@ data class ReplyPresentation(
     val processing: Boolean,
     val totalThinkingSeconds: Double?,
     val refused: Boolean,
+    val sources: List<WebSearchResultItem> = results,
+    val copyAnswer: String = answer,
 ) {
+    private class SourceRegistry {
+        val list = mutableListOf<WebSearchResultItem>()
+        private val indexByUrl = HashMap<String, Int>()
+
+        fun add(item: WebSearchResultItem): Int {
+            val trimmedUrl = item.url.trim()
+            if (trimmedUrl.isEmpty()) return 0
+            val existingIdx = indexByUrl[trimmedUrl]
+            if (existingIdx != null) {
+                val prev = list[existingIdx]
+                list[existingIdx] = WebSearchResultItem(
+                    url = prev.url,
+                    title = if (prev.title == prev.url && item.title.isNotBlank() && item.title != trimmedUrl) item.title else prev.title,
+                    snippet = prev.snippet?.takeIf { it.isNotBlank() } ?: item.snippet?.takeIf { it.isNotBlank() },
+                    siteName = prev.siteName?.takeIf { it.isNotBlank() } ?: item.siteName?.takeIf { it.isNotBlank() },
+                    siteIcon = prev.siteIcon?.takeIf { it.isNotBlank() } ?: item.siteIcon?.takeIf { it.isNotBlank() },
+                    pageAge = prev.pageAge?.takeIf { it.isNotBlank() } ?: item.pageAge?.takeIf { it.isNotBlank() },
+                )
+                return existingIdx + 1
+            }
+            val normalized = WebSearchResultItem(
+                url = trimmedUrl,
+                title = item.title.trim().ifEmpty { trimmedUrl },
+                snippet = item.snippet?.takeIf { it.isNotBlank() },
+                siteName = item.siteName?.takeIf { it.isNotBlank() },
+                siteIcon = item.siteIcon?.takeIf { it.isNotBlank() },
+                pageAge = item.pageAge?.takeIf { it.isNotBlank() },
+            )
+            list.add(normalized)
+            indexByUrl[trimmedUrl] = list.lastIndex
+            return list.size
+        }
+    }
+
+    private data class PendingTextChunk(
+        val id: String,
+        val text: String,
+        val citations: List<TextCitation>,
+    )
+
     companion object {
+        private val CITATION_TAG_REGEX = Regex("""\[citation:\d+\]""")
+
+        private fun stripCitationTags(input: String): String =
+            if (input.contains("[citation:")) CITATION_TAG_REGEX.replace(input, "") else input
+
+        /**
+         * Mirrors `chat-demo/src/services/chat/view.ts#convertInlineNumericCitations`:
+         * Converts bare `[N]` (`1 <= N <= maxIndex`) outside code fences, inline code, identifiers,
+         * and Markdown links into `[citation:N]` badges, and removes them from plain copy/TTS text.
+         */
+        fun convertInlineNumericCitations(input: String, maxIndex: Int): Pair<String, String> {
+            if (maxIndex <= 0 || !input.contains('[')) return input to input
+            val len = input.length
+            val mdOut = StringBuilder(len + 32)
+            val txtOut = StringBuilder(len)
+            var i = 0
+            var inFence = false
+            var fenceChar = '`'
+            var fenceLen = 0
+            var inlineTicks = 0
+
+            fun isIdentChar(ch: Char): Boolean =
+                ch in 'a'..'z' || ch in 'A'..'Z' || ch in '0'..'9' || ch == '_' || ch == '$'
+
+            while (i < len) {
+                val atLineStart = i == 0 || input[i - 1] == '\n'
+                if (inlineTicks == 0 && atLineStart) {
+                    var j = i
+                    while (j < len && input[j] == ' ') j += 1
+                    if (j < len && (input[j] == '`' || input[j] == '~')) {
+                        val ch = input[j]
+                        var k = j
+                        while (k < len && input[k] == ch) k += 1
+                        val run = k - j
+                        if (!inFence && run >= 3) {
+                            inFence = true
+                            fenceChar = ch
+                            fenceLen = run
+                            var eol = input.indexOf('\n', k)
+                            eol = if (eol == -1) len else eol + 1
+                            val line = input.substring(i, eol)
+                            mdOut.append(line)
+                            txtOut.append(line)
+                            i = eol
+                            continue
+                        }
+                        if (inFence && ch == fenceChar && run >= fenceLen) {
+                            var rest = k
+                            while (rest < len && (input[rest] == ' ' || input[rest] == '\r')) rest += 1
+                            if (rest == len || input[rest] == '\n') {
+                                inFence = false
+                                val end = if (rest < len) rest + 1 else len
+                                val line = input.substring(i, end)
+                                mdOut.append(line)
+                                txtOut.append(line)
+                                i = end
+                                continue
+                            }
+                        }
+                    }
+                }
+                if (inFence) {
+                    var eol = input.indexOf('\n', i)
+                    eol = if (eol == -1) len else eol + 1
+                    val line = input.substring(i, eol)
+                    mdOut.append(line)
+                    txtOut.append(line)
+                    i = eol
+                    continue
+                }
+                if (input[i] == '`') {
+                    var k = i
+                    while (k < len && input[k] == '`') k += 1
+                    val run = k - i
+                    if (inlineTicks == 0) {
+                        inlineTicks = run
+                    } else if (inlineTicks == run) {
+                        inlineTicks = 0
+                    }
+                    val chunk = input.substring(i, k)
+                    mdOut.append(chunk)
+                    txtOut.append(chunk)
+                    i = k
+                    continue
+                }
+                if (inlineTicks == 0) {
+                    val prevChar = if (i > 0) input[i - 1] else '\u0000'
+                    var scan = i
+                    while (scan < len && (input[scan] == ' ' || input[scan] == '\t')) scan += 1
+                    if (scan < len && input[scan] == '[' && (scan > i || prevChar == '\u0000' || !isIdentChar(prevChar))) {
+                        var cursor = scan
+                        val nums = ArrayList<Int>(4)
+                        while (cursor < len && input[cursor] == '[') {
+                            val numStart = cursor + 1
+                            var numEnd = numStart
+                            while (numEnd < len && input[numEnd] in '0'..'9') numEnd += 1
+                            if (numEnd == numStart || numEnd - numStart > 3 || numEnd >= len || input[numEnd] != ']') {
+                                break
+                            }
+                            val nextAfter = if (numEnd + 1 < len) input[numEnd + 1] else '\u0000'
+                            if (nextAfter == '(' || nextAfter == ':') break
+                            val value = input.substring(numStart, numEnd).toIntOrNull() ?: break
+                            if (value !in 1..maxIndex) break
+                            nums.add(value)
+                            cursor = numEnd + 1
+                            var ws = cursor
+                            while (ws < len && input[ws] == ' ') ws += 1
+                            if (ws < len && input[ws] == '[') {
+                                var p = ws + 1
+                                while (p < len && input[p] in '0'..'9') p += 1
+                                if (p > ws + 1 && p - (ws + 1) <= 3 && p < len && input[p] == ']') {
+                                    val pNext = if (p + 1 < len) input[p + 1] else '\u0000'
+                                    if (pNext != '(' && pNext != ':') {
+                                        val nextVal = input.substring(ws + 1, p).toIntOrNull()
+                                        if (nextVal != null && nextVal in 1..maxIndex) {
+                                            cursor = ws
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if (nums.isNotEmpty() && (!atLineStart || scan > i)) {
+                            for (n in nums) {
+                                mdOut.append("[citation:").append(n).append(']')
+                            }
+                            i = cursor
+                            continue
+                        }
+                    }
+                }
+                mdOut.append(input[i])
+                txtOut.append(input[i])
+                i += 1
+            }
+            return mdOut.toString() to txtOut.toString()
+        }
+
         fun build(message: ChatMessage): ReplyPresentation {
             val refused = message.stopReason == "refusal"
             if (refused) {
+                val full = message.fullTextContent
                 return ReplyPresentation(
-                    answer = message.fullTextContent,
+                    answer = full,
                     citations = emptyList(),
                     steps = emptyList(),
                     results = emptyList(),
@@ -71,51 +251,126 @@ data class ReplyPresentation(
                     processing = false,
                     totalThinkingSeconds = null,
                     refused = true,
+                    sources = emptyList(),
+                    copyAnswer = full,
                 )
             }
 
             val searchResultsByToolId = HashMap<String, ReplyBlock.WebSearchResult>()
             val fetchResultsByToolId = HashMap<String, ReplyBlock.WebFetchResult>()
-            val allResults = mutableListOf<WebSearchResultItem>()
-            val seenResultUrls = LinkedHashSet<String>()
 
             for (block in message.blocks) {
                 when (block) {
-                    is ReplyBlock.WebSearchResult -> {
-                        searchResultsByToolId[block.toolUseId] = block
-                        for (item in block.items) {
-                            if (item.url.isNotBlank() && seenResultUrls.add(item.url)) {
-                                allResults.add(item)
-                            }
+                    is ReplyBlock.WebSearchResult -> searchResultsByToolId[block.toolUseId] = block
+                    is ReplyBlock.WebFetchResult -> fetchResultsByToolId[block.toolUseId] = block
+                    else -> Unit
+                }
+            }
+
+            val registry = SourceRegistry()
+            val orderedSearchResults = mutableListOf<WebSearchResultItem>()
+            val seenSearchUrls = LinkedHashSet<String>()
+
+            // Register sources in tool-call order first (matching chat-demo SourceRegistry)
+            for (block in message.blocks) {
+                if (block !is ReplyBlock.ServerToolUse) continue
+                val searchRes = searchResultsByToolId[block.info.id]
+                if (searchRes != null) {
+                    for (item in searchRes.items) {
+                        val idx = registry.add(item)
+                        if (idx > 0 && seenSearchUrls.add(item.url.trim())) {
+                            orderedSearchResults.add(registry.list[idx - 1])
                         }
                     }
-                    is ReplyBlock.WebFetchResult -> {
-                        fetchResultsByToolId[block.toolUseId] = block
+                } else {
+                    val fetchRes = fetchResultsByToolId[block.info.id]
+                    val fetchedUrl = fetchRes?.result?.url?.trim()
+                    if (fetchRes != null && block.info.kind == "deep_search" &&
+                        fetchRes.result.errorCode == null && !fetchedUrl.isNullOrEmpty()
+                    ) {
+                        registry.add(
+                            WebSearchResultItem(
+                                url = fetchedUrl,
+                                title = fetchRes.result.title ?: fetchedUrl,
+                                pageAge = fetchRes.result.publishedAt,
+                            )
+                        )
                     }
-                    else -> Unit
+                }
+            }
+            // Include any orphan WebSearchResult blocks not paired with ServerToolUse
+            for (block in message.blocks) {
+                if (block is ReplyBlock.WebSearchResult) {
+                    for (item in block.items) {
+                        val idx = registry.add(item)
+                        if (idx > 0 && seenSearchUrls.add(item.url.trim())) {
+                            orderedSearchResults.add(registry.list[idx - 1])
+                        }
+                    }
                 }
             }
 
             val steps = mutableListOf<ReplyStep>()
             val ordinarySearches = HashMap<String, Int>()
-            val answerBuf = StringBuilder()
-            val citations = mutableListOf<TextCitation>()
-            val seenCitationUrls = LinkedHashSet<String>()
-            var firstTextId: String? = null
+            val pendingText = mutableListOf<PendingTextChunk>()
             var hasThinking = false
             var totalThinkingSec = 0.0
             var hasAnyThinkingSec = false
             var hasAnyTextBlock = false
 
-            fun flushPreamble() {
-                val trimmed = answerBuf.toString().trim()
-                if (trimmed.isNotEmpty()) {
-                    steps.add(ReplyStep.Preamble(id = firstTextId ?: "preamble-${steps.size}", text = trimmed))
+            fun joinChunks(chunks: List<PendingTextChunk>): Triple<String, String, List<TextCitation>> {
+                val hasStructuredCitations = chunks.any { it.citations.isNotEmpty() }
+                val mdBuf = StringBuilder()
+                val plainBuf = StringBuilder()
+                val flatCitations = mutableListOf<TextCitation>()
+                val seenCiteUrls = LinkedHashSet<String>()
+
+                for (chunk in chunks) {
+                    plainBuf.append(chunk.text)
+                    val indices = mutableListOf<Int>()
+                    val seenIdx = LinkedHashSet<Int>()
+                    for (c in chunk.citations) {
+                        if (c.url.isNotBlank() && seenCiteUrls.add(c.url)) {
+                            flatCitations.add(c)
+                        }
+                        val idx = registry.add(WebSearchResultItem(url = c.url, title = c.title ?: c.url))
+                        if (idx > 0 && seenIdx.add(idx)) {
+                            indices.add(idx)
+                        }
+                    }
+                    if (indices.isEmpty()) {
+                        mdBuf.append(chunk.text)
+                    } else {
+                        var bodyEnd = chunk.text.length
+                        while (bodyEnd > 0 && chunk.text[bodyEnd - 1].isWhitespace()) {
+                            bodyEnd -= 1
+                        }
+                        mdBuf.append(chunk.text, 0, bodyEnd)
+                        for (idx in indices) {
+                            mdBuf.append("[citation:").append(idx).append(']')
+                        }
+                        mdBuf.append(chunk.text, bodyEnd, chunk.text.length)
+                    }
                 }
-                answerBuf.clear()
-                citations.clear()
-                seenCitationUrls.clear()
-                firstTextId = null
+                val rawMd = mdBuf.toString()
+                val rawPlain = plainBuf.toString()
+                if (!hasStructuredCitations && registry.list.isNotEmpty()) {
+                    val (convertedMd, convertedPlain) = convertInlineNumericCitations(rawMd, registry.list.size)
+                    return Triple(convertedMd, stripCitationTags(convertedPlain), flatCitations)
+                }
+                val cleanPlain = if (registry.list.isEmpty()) rawPlain else stripCitationTags(rawPlain)
+                return Triple(rawMd, cleanPlain, flatCitations)
+            }
+
+            fun flushPreamble() {
+                if (pendingText.isEmpty()) return
+                val firstId = pendingText.first().id
+                val (joinedMd, _, _) = joinChunks(pendingText)
+                val trimmed = joinedMd.trim()
+                if (trimmed.isNotEmpty()) {
+                    steps.add(ReplyStep.Preamble(id = firstId, text = trimmed))
+                }
+                pendingText.clear()
             }
 
             for (block in message.blocks) {
@@ -123,13 +378,7 @@ data class ReplyPresentation(
                     is ReplyBlock.Text -> {
                         if (block.isTemplate) continue
                         hasAnyTextBlock = true
-                        if (firstTextId == null) firstTextId = block.id
-                        answerBuf.append(block.text)
-                        for (c in block.citations) {
-                            if (c.url.isNotBlank() && seenCitationUrls.add(c.url)) {
-                                citations.add(c)
-                            }
-                        }
+                        pendingText.add(PendingTextChunk(block.id, block.text, block.citations))
                     }
 
                     is ReplyBlock.Thinking -> {
@@ -241,25 +490,48 @@ data class ReplyPresentation(
                 }
             }
 
-            val finalAnswer = if (hasAnyTextBlock) answerBuf.toString() else message.content
+            val finalAnswer: String
+            val finalCopyAnswer: String
+            val finalCitations: List<TextCitation>
+            if (hasAnyTextBlock) {
+                val (md, plain, cites) = joinChunks(pendingText)
+                finalAnswer = md
+                finalCopyAnswer = plain
+                finalCitations = cites
+            } else {
+                finalCitations = emptyList()
+                if (registry.list.isNotEmpty()) {
+                    val (md, plain) = convertInlineNumericCitations(message.content, registry.list.size)
+                    finalAnswer = md
+                    finalCopyAnswer = stripCitationTags(plain)
+                } else {
+                    finalAnswer = message.content
+                    finalCopyAnswer = message.content
+                }
+            }
+
             if (!hasThinking && message.reasoning.isNotBlank()) {
                 hasThinking = true
                 steps.add(0, ReplyStep.Thought(id = "legacy-reasoning", text = message.reasoning))
             }
             val thinkingDuration = if (hasAnyThinkingSec) totalThinkingSec else message.thinkingSeconds
             val processing = message.isStreaming && finalAnswer.isEmpty()
-            val hasDisclosure = (message.thinkingEnabled || hasThinking) && (steps.isNotEmpty() || processing)
+            val hasDisclosure = (hasThinking || (message.thinkingEnabled && processing)) && (steps.isNotEmpty() || processing)
+            val finalSources = registry.list.toList()
+            val finalResults = if (orderedSearchResults.isNotEmpty()) orderedSearchResults else finalSources
 
             return ReplyPresentation(
                 answer = finalAnswer,
-                citations = citations,
+                citations = finalCitations,
                 steps = steps,
-                results = allResults,
+                results = finalResults,
                 hasDisclosure = hasDisclosure,
                 hasThinking = hasThinking,
                 processing = processing,
                 totalThinkingSeconds = thinkingDuration,
                 refused = false,
+                sources = finalSources,
+                copyAnswer = finalCopyAnswer,
             )
         }
     }

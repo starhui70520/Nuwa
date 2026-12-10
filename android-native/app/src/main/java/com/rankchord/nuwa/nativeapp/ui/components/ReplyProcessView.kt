@@ -42,6 +42,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -113,7 +114,10 @@ import com.rankchord.nuwa.nativeapp.ui.theme.nuwaGlassSurface
 import com.rankchord.nuwa.nativeapp.ui.theme.nuwaPillSurface
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import java.net.URI
+import java.util.concurrent.TimeUnit
 import kotlin.math.max
 import kotlin.math.roundToInt
 
@@ -341,6 +345,18 @@ fun ReplyProcessView(
                         onOpenUrl = onOpenUrl,
                     )
                 }
+            }
+        }
+
+        if (presentation.hasDisclosure && effectiveMode == ThinkingDisplayMode.COLLAPSED) {
+            val collapsedSearches = presentation.steps.filterIsInstance<ReplyStep.Search>()
+            for (searchStep in collapsedSearches) {
+                SearchStepRow(
+                    step = searchStep,
+                    locale = locale,
+                    fontSizeSp = baseFontSizeSp * 0.875f,
+                    onOpenSources = { onOpenSources(searchStep.results) },
+                )
             }
         }
     }
@@ -867,10 +883,281 @@ private fun PageStepRow(
     }
 }
 
-private val faviconBitmapCache = object : LruCache<String, Bitmap>(64) {}
+private val faviconBitmapCache = object : LruCache<String, Bitmap>(96) {}
+private val failedFaviconUrls = object : LinkedHashMap<String, Long>(128, 0.75f, true) {
+    override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Long>?): Boolean = size > 256
+}
+private val failedFaviconLock = Any()
+
+private val faviconHttpClient: OkHttpClient by lazy {
+    OkHttpClient.Builder()
+        .connectTimeout(4, TimeUnit.SECONDS)
+        .readTimeout(5, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .followSslRedirects(true)
+        .retryOnConnectionFailure(true)
+        .build()
+}
+
+private const val FAVICON_USER_AGENT =
+    "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
 
 fun trimFaviconMemoryCache() {
     faviconBitmapCache.evictAll()
+    synchronized(failedFaviconLock) { failedFaviconUrls.clear() }
+}
+
+private fun isFaviconMarkedFailed(url: String): Boolean = synchronized(failedFaviconLock) {
+    val failedAt = failedFaviconUrls[url] ?: return false
+    if (System.currentTimeMillis() - failedAt > 5 * 60_000L) {
+        failedFaviconUrls.remove(url)
+        return false
+    }
+    true
+}
+
+private fun markFaviconFailed(url: String) = synchronized(failedFaviconLock) {
+    failedFaviconUrls[url] = System.currentTimeMillis()
+}
+
+internal fun buildFaviconCandidateUrls(siteIcon: String?, pageUrl: String): List<String> {
+    val candidates = ArrayList<String>(3)
+    val rawIcon = siteIcon?.trim()
+    if (!rawIcon.isNullOrEmpty()) {
+        val normalized = if (rawIcon.startsWith("//")) "https:$rawIcon" else rawIcon
+        if (normalized.startsWith("http://") || normalized.startsWith("https://")) {
+            candidates.add(normalized)
+        }
+    }
+    val host = runCatching { URI(pageUrl.trim()).host?.trim() }.getOrNull()
+    if (!host.isNullOrEmpty()) {
+        val ico = "https://$host/favicon.ico"
+        if (ico !in candidates) candidates.add(ico)
+        val png = "https://$host/favicon.png"
+        if (png !in candidates) candidates.add(png)
+    }
+    return candidates
+}
+
+private fun readU16Le(bytes: ByteArray, offset: Int): Int =
+    (bytes[offset].toInt() and 0xFF) or ((bytes[offset + 1].toInt() and 0xFF) shl 8)
+
+private fun readU32Le(bytes: ByteArray, offset: Int): Int =
+    (bytes[offset].toInt() and 0xFF) or
+        ((bytes[offset + 1].toInt() and 0xFF) shl 8) or
+        ((bytes[offset + 2].toInt() and 0xFF) shl 16) or
+        ((bytes[offset + 3].toInt() and 0xFF) shl 24)
+
+internal data class ParsedIcoPayload(
+    val isPng: Boolean,
+    val width: Int,
+    val height: Int,
+    val offset: Int,
+    val size: Int,
+)
+
+/**
+ * Pure-Kotlin Windows `.ico` directory parser (extracts best embedded PNG or uncompressed DIB entry).
+ * Separated from Android `BitmapFactory` so it can be unit-tested cleanly on JVM.
+ */
+internal fun selectBestIcoEntry(bytes: ByteArray): ParsedIcoPayload? {
+    if (bytes.size < 22) return null
+    val reserved = readU16Le(bytes, 0)
+    val iconType = readU16Le(bytes, 2)
+    val count = readU16Le(bytes, 4).coerceAtMost(32)
+    if (reserved != 0 || iconType != 1 || count <= 0) return null
+
+    var best: ParsedIcoPayload? = null
+    var bestScore = Int.MIN_VALUE
+    for (idx in 0 until count) {
+        val entryOff = 6 + idx * 16
+        if (entryOff + 16 > bytes.size) break
+        val w = (bytes[entryOff].toInt() and 0xFF).let { if (it == 0) 256 else it }
+        val h = (bytes[entryOff + 1].toInt() and 0xFF).let { if (it == 0) 256 else it }
+        val bpp = readU16Le(bytes, entryOff + 6)
+        val imgSize = readU32Le(bytes, entryOff + 8)
+        val imgOffset = readU32Le(bytes, entryOff + 12)
+        if (imgSize <= 0 || imgOffset < 6 || imgOffset + imgSize > bytes.size) continue
+
+        val isPng = imgSize >= 8 &&
+            (bytes[imgOffset].toInt() and 0xFF) == 0x89 &&
+            bytes[imgOffset + 1] == 0x50.toByte() &&
+            bytes[imgOffset + 2] == 0x4E.toByte() &&
+            bytes[imgOffset + 3] == 0x47.toByte()
+        // Prefer PNG entries, then sweet-spot 32..64px icons with higher color depth.
+        val sizeScore = when {
+            w in 32..64 -> 1000 + w
+            w in 16..128 -> 600 + w
+            else -> 200
+        }
+        val score = (if (isPng) 2000 else 0) + sizeScore + bpp * 4
+        if (score > bestScore) {
+            bestScore = score
+            best = ParsedIcoPayload(isPng = isPng, width = w, height = h, offset = imgOffset, size = imgSize)
+        }
+    }
+    return best
+}
+
+/**
+ * Decodes uncompressed BI_RGB DIB payload from a Windows `.ico` entry into ARGB_8888 pixels.
+ * Supports 32bpp BGRA, 24bpp BGR, 8bpp/4bpp/1bpp palette + 1bpp AND transparency mask.
+ */
+internal fun decodeIcoDibToArgb(bytes: ByteArray, entry: ParsedIcoPayload): Triple<Int, Int, IntArray>? {
+    val off = entry.offset
+    if (entry.size < 40 || off + 40 > bytes.size) return null
+    val headerSize = readU32Le(bytes, off)
+    if (headerSize < 40 || off + headerSize > bytes.size) return null
+    val biWidth = readU32Le(bytes, off + 4)
+    val biHeight = readU32Le(bytes, off + 8)
+    val bpp = readU16Le(bytes, off + 14)
+    val compression = readU32Le(bytes, off + 16)
+    val clrUsed = readU32Le(bytes, off + 32)
+    if (compression != 0) return null
+
+    val w = if (biWidth > 0) biWidth else entry.width
+    val h = if (biHeight > 0) (biHeight / 2).coerceAtLeast(1) else entry.height
+    if (w !in 1..256 || h !in 1..256) return null
+
+    val paletteCount = when {
+        bpp <= 8 -> if (clrUsed > 0) clrUsed.coerceAtMost(1 shl bpp) else (1 shl bpp)
+        else -> 0
+    }
+    val paletteStart = off + headerSize
+    val xorStart = paletteStart + paletteCount * 4
+    val xorRowStride = ((w * bpp + 31) / 32) * 4
+    val andStart = xorStart + xorRowStride * h
+    val andRowStride = ((w + 31) / 32) * 4
+    if (xorStart + xorRowStride * h > off + entry.size) return null
+    val hasAndMask = andStart + andRowStride * h <= off + entry.size
+
+    val pixels = IntArray(w * h)
+    var anyAlphaNonZero = false
+    for (y in 0 until h) {
+        val srcRow = h - 1 - y // Bottom-up DIB
+        val rowOff = xorStart + srcRow * xorRowStride
+        val andRowOff = andStart + srcRow * andRowStride
+        for (x in 0 until w) {
+            val maskedOut = if (hasAndMask) {
+                val maskByte = bytes[andRowOff + (x ushr 3)].toInt() and 0xFF
+                ((maskByte ushr (7 - (x and 7))) and 1) != 0
+            } else false
+
+            val argb = when (bpp) {
+                32 -> {
+                    val p = rowOff + x * 4
+                    val b = bytes[p].toInt() and 0xFF
+                    val g = bytes[p + 1].toInt() and 0xFF
+                    val r = bytes[p + 2].toInt() and 0xFF
+                    val a = bytes[p + 3].toInt() and 0xFF
+                    if (a != 0) anyAlphaNonZero = true
+                    (a shl 24) or (r shl 16) or (g shl 8) or b
+                }
+                24 -> {
+                    val p = rowOff + x * 3
+                    val b = bytes[p].toInt() and 0xFF
+                    val g = bytes[p + 1].toInt() and 0xFF
+                    val r = bytes[p + 2].toInt() and 0xFF
+                    val a = if (maskedOut) 0 else 0xFF
+                    (a shl 24) or (r shl 16) or (g shl 8) or b
+                }
+                8 -> {
+                    val idx = bytes[rowOff + x].toInt() and 0xFF
+                    if (idx < paletteCount) {
+                        val p = paletteStart + idx * 4
+                        val b = bytes[p].toInt() and 0xFF
+                        val g = bytes[p + 1].toInt() and 0xFF
+                        val r = bytes[p + 2].toInt() and 0xFF
+                        val a = if (maskedOut) 0 else 0xFF
+                        (a shl 24) or (r shl 16) or (g shl 8) or b
+                    } else 0
+                }
+                4 -> {
+                    val byteVal = bytes[rowOff + (x ushr 1)].toInt() and 0xFF
+                    val idx = if ((x and 1) == 0) (byteVal ushr 4) else (byteVal and 0x0F)
+                    if (idx < paletteCount) {
+                        val p = paletteStart + idx * 4
+                        val b = bytes[p].toInt() and 0xFF
+                        val g = bytes[p + 1].toInt() and 0xFF
+                        val r = bytes[p + 2].toInt() and 0xFF
+                        val a = if (maskedOut) 0 else 0xFF
+                        (a shl 24) or (r shl 16) or (g shl 8) or b
+                    } else 0
+                }
+                1 -> {
+                    val byteVal = bytes[rowOff + (x ushr 3)].toInt() and 0xFF
+                    val idx = (byteVal ushr (7 - (x and 7))) and 1
+                    if (idx < paletteCount) {
+                        val p = paletteStart + idx * 4
+                        val b = bytes[p].toInt() and 0xFF
+                        val g = bytes[p + 1].toInt() and 0xFF
+                        val r = bytes[p + 2].toInt() and 0xFF
+                        val a = if (maskedOut) 0 else 0xFF
+                        (a shl 24) or (r shl 16) or (g shl 8) or b
+                    } else 0
+                }
+                else -> return null
+            }
+            pixels[y * w + x] = argb
+        }
+    }
+    // Legacy 32bpp ICOs sometimes leave alpha channel = 0 everywhere and rely on the AND mask.
+    if (bpp == 32 && !anyAlphaNonZero) {
+        for (y in 0 until h) {
+            val srcRow = h - 1 - y
+            val andRowOff = andStart + srcRow * andRowStride
+            for (x in 0 until w) {
+                val maskedOut = if (hasAndMask) {
+                    val maskByte = bytes[andRowOff + (x ushr 3)].toInt() and 0xFF
+                    ((maskByte ushr (7 - (x and 7))) and 1) != 0
+                } else false
+                pixels[y * w + x] = if (maskedOut) 0 else (pixels[y * w + x] or (0xFF shl 24))
+            }
+        }
+    }
+    return Triple(w, h, pixels)
+}
+
+private fun decodeFaviconBitmap(bytes: ByteArray): Bitmap? {
+    if (bytes.isEmpty() || bytes.size > 512 * 1024) return null
+    val rawBmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: run {
+        val ico = selectBestIcoEntry(bytes) ?: return null
+        if (ico.isPng) {
+            BitmapFactory.decodeByteArray(bytes, ico.offset, ico.size)
+        } else {
+            val (w, h, pixels) = decodeIcoDibToArgb(bytes, ico) ?: return null
+            Bitmap.createBitmap(pixels, w, h, Bitmap.Config.ARGB_8888)
+        }
+    } ?: return null
+    return if (rawBmp.width > 96 || rawBmp.height > 96) {
+        val scaled = Bitmap.createScaledBitmap(rawBmp, 64, 64, true)
+        if (scaled !== rawBmp) rawBmp.recycle()
+        scaled
+    } else {
+        rawBmp
+    }
+}
+
+private fun fetchFaviconBitmap(url: String): Bitmap? {
+    if (isFaviconMarkedFailed(url)) return null
+    val bmp = runCatching {
+        val req = Request.Builder()
+            .url(url)
+            .header("User-Agent", FAVICON_USER_AGENT)
+            .header("Accept", "image/avif,image/webp,image/png,image/x-icon,image/*;q=0.8")
+            .get()
+            .build()
+        faviconHttpClient.newCall(req).execute().use { res ->
+            if (!res.isSuccessful) return@use null
+            val body = res.body ?: return@use null
+            val contentLen = body.contentLength()
+            if (contentLen > 512 * 1024) return@use null
+            val bytes = body.bytes()
+            decodeFaviconBitmap(bytes)
+        }
+    }.getOrNull()
+    if (bmp == null) markFaviconFailed(url)
+    return bmp
 }
 
 @Composable
@@ -880,28 +1167,29 @@ private fun SourceFaviconBadge(
     modifier: Modifier = Modifier,
 ) {
     val palette = LocalNuwaPalette.current
-    val iconUrl = item.siteIcon?.trim()?.takeIf { it.startsWith("http://") || it.startsWith("https://") }
-    var bitmap by remember(iconUrl) { mutableStateOf(iconUrl?.let { faviconBitmapCache.get(it) }) }
+    val candidates = remember(item.siteIcon, item.url) {
+        buildFaviconCandidateUrls(item.siteIcon, item.url)
+    }
+    val cacheKey = candidates.firstOrNull() ?: item.url
+    var bitmap by remember(cacheKey) {
+        mutableStateOf(candidates.firstNotNullOfOrNull { faviconBitmapCache.get(it) })
+    }
 
-    LaunchedEffect(iconUrl) {
-        if (iconUrl != null && bitmap == null) {
+    LaunchedEffect(cacheKey) {
+        if (bitmap == null && candidates.isNotEmpty()) {
             val loaded = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                runCatching {
-                    val conn = (java.net.URL(iconUrl).openConnection() as java.net.HttpURLConnection).apply {
-                        connectTimeout = 3500
-                        readTimeout = 3500
-                        instanceFollowRedirects = true
+                for (url in candidates) {
+                    faviconBitmapCache.get(url)?.let { return@withContext it }
+                    val bmp = fetchFaviconBitmap(url)
+                    if (bmp != null) {
+                        faviconBitmapCache.put(url, bmp)
+                        faviconBitmapCache.put(cacheKey, bmp)
+                        return@withContext bmp
                     }
-                    conn.inputStream.use { stream ->
-                        val bytes = stream.readBytes()
-                        if (bytes.size <= 512 * 1024) {
-                            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                        } else null
-                    }
-                }.getOrNull()
+                }
+                null
             }
             if (loaded != null) {
-                faviconBitmapCache.put(iconUrl, loaded)
                 bitmap = loaded
             }
         }
@@ -918,7 +1206,7 @@ private fun SourceFaviconBadge(
         modifier = modifier
             .size(sizeDp.dp)
             .clip(CircleShape)
-            .background(palette.toggleActiveFill)
+            .background(if (bitmap != null) Color.White else palette.toggleActiveFill)
             .border(1.dp, palette.chatBackground, CircleShape),
         contentAlignment = Alignment.Center,
     ) {
@@ -986,10 +1274,18 @@ fun SearchSourcesSummaryButton(
 fun SearchSourcesSheet(
     results: List<WebSearchResultItem>,
     locale: AppLocale,
+    highlightedIndex: Int? = null,
     onDismiss: () -> Unit,
     onOpenUrl: (String) -> Unit,
 ) {
     val palette = LocalNuwaPalette.current
+    val listState = rememberLazyListState()
+    LaunchedEffect(highlightedIndex, results.size) {
+        val idx = highlightedIndex?.minus(1)
+        if (idx != null && idx in results.indices) {
+            listState.scrollToItem(idx)
+        }
+    }
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
@@ -1027,12 +1323,15 @@ fun SearchSourcesSheet(
             }
 
             LazyColumn(
+                state = listState,
                 verticalArrangement = Arrangement.spacedBy(10.dp),
                 modifier = Modifier
                     .heightIn(max = 520.dp)
                     .nuwaSheetTopDetent(),
             ) {
                 itemsIndexed(results) { index, item ->
+                    val num = index + 1
+                    val isHighlighted = highlightedIndex == num
                     val host = remember(item.url, item.siteName) {
                         item.siteName?.takeIf { it.isNotBlank() }
                             ?: runCatching { URI(item.url).host?.removePrefix("www.") }.getOrNull()
@@ -1042,8 +1341,12 @@ fun SearchSourcesSheet(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(16.dp))
-                            .background(palette.cardBg)
-                            .border(0.75.dp, palette.controlBorder, RoundedCornerShape(16.dp))
+                            .background(if (isHighlighted) palette.brand.copy(alpha = 0.08f) else palette.cardBg)
+                            .border(
+                                width = if (isHighlighted) 1.dp else 0.75.dp,
+                                color = if (isHighlighted) palette.brand.copy(alpha = 0.45f) else palette.controlBorder,
+                                shape = RoundedCornerShape(16.dp),
+                            )
                             .clickable { onOpenUrl(item.url) }
                             .padding(14.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -1056,16 +1359,17 @@ fun SearchSourcesSheet(
                                 modifier = Modifier
                                     .size(18.dp)
                                     .clip(CircleShape)
-                                    .background(palette.brand.copy(alpha = 0.14f)),
+                                    .background(if (isHighlighted) palette.brand else palette.brand.copy(alpha = 0.14f)),
                                 contentAlignment = Alignment.Center,
                             ) {
                                 Text(
-                                    text = (index + 1).toString(),
+                                    text = num.toString(),
                                     fontSize = 10.sp,
                                     fontWeight = FontWeight.Bold,
-                                    color = palette.brandText,
+                                    color = if (isHighlighted) Color.White else palette.brandText,
                                 )
                             }
+                            SourceFaviconBadge(item = item, sizeDp = 16)
                             Text(
                                 text = listOfNotNull(host, item.pageAge?.takeIf { it.isNotBlank() }).joinToString(" · "),
                                 fontSize = 12.sp,

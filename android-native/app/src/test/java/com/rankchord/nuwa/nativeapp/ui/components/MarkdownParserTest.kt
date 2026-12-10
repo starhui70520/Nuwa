@@ -134,4 +134,81 @@ class MarkdownParserTest {
         trimMarkdownMemoryCaches(aggressive = true)
         assertEquals(first, parseMarkdownBlocksCached(chapter))
     }
+
+    @Test
+    fun parseInlineParts_preservesCitationBubblesWithoutBracketFallback() {
+        val line = "今日天气晴朗[citation:1][citation:2]，参考[3]和`[citation:4]`"
+        assertEquals(
+            listOf(
+                InlinePart.Plain("今日天气晴朗"),
+                InlinePart.Citation(1),
+                InlinePart.Citation(2),
+                InlinePart.Plain("，参考[3]和"),
+                InlinePart.Code("[citation:4]"),
+            ),
+            parseInlineParts(line),
+        )
+        val blocks = parseMarkdownBlocks("搜索结论[citation:1]")
+        assertEquals(listOf(NuwaMdBlock.Paragraph("搜索结论[citation:1]")), blocks)
+    }
+
+    @Test
+    fun replyPresentation_convertsBareNumericCitationsAndStripsCopyAnswer() {
+        val raw = "最新数据显示增长 12% [1] [2]，代码 `arr[1]` 与链接 [1](https://example.com) 不受影响，数组 a[2] 也不变。"
+        val (md, plain) = com.rankchord.nuwa.nativeapp.model.ReplyPresentation.convertInlineNumericCitations(raw, 3)
+        assertEquals(
+            "最新数据显示增长 12%[citation:1][citation:2]，代码 `arr[1]` 与链接 [1](https://example.com) 不受影响，数组 a[2] 也不变。",
+            md,
+        )
+        assertEquals(
+            "最新数据显示增长 12%，代码 `arr[1]` 与链接 [1](https://example.com) 不受影响，数组 a[2] 也不变。",
+            plain,
+        )
+    }
+
+    @Test
+    fun faviconHelper_buildsFallbackCandidatesAndDecodesIcoPayloads() {
+        val urls = buildFaviconCandidateUrls("//cdn.example.com/icon.png", "https://news.example.com/article/1")
+        assertEquals(
+            listOf(
+                "https://cdn.example.com/icon.png",
+                "https://news.example.com/favicon.ico",
+                "https://news.example.com/favicon.png",
+            ),
+            urls,
+        )
+        val urlsNoSiteIcon = buildFaviconCandidateUrls(null, "https://www.zhihu.com/question/1")
+        assertEquals(
+            listOf("https://www.zhihu.com/favicon.ico", "https://www.zhihu.com/favicon.png"),
+            urlsNoSiteIcon,
+        )
+
+        // Synthetic 1x1 32bpp DIB inside a valid Windows .ico container (BGRA = 0x11, 0x22, 0x33, 0xFF)
+        val dibSize = 40 + 4 + 4 // BITMAPINFOHEADER (40) + 1x1 XOR pixel (4) + 1x1 AND mask padded to 4 bytes
+        val ico = ByteArray(6 + 16 + dibSize)
+        // ICONDIR: reserved=0, type=1, count=1
+        ico[2] = 1; ico[4] = 1
+        // ICONDIRENTRY: 1x1, 32bpp, size=dibSize, offset=22
+        ico[6] = 1; ico[7] = 1
+        ico[12] = 32
+        ico[14] = (dibSize and 0xFF).toByte()
+        ico[18] = 22
+        // BITMAPINFOHEADER at offset 22: size=40, width=1, height=2 (XOR+AND), planes=1, bpp=32, compression=0
+        ico[22] = 40
+        ico[26] = 1
+        ico[30] = 2
+        ico[34] = 1
+        ico[36] = 32
+        // Pixel at offset 62: B=0x11, G=0x22, R=0x33, A=0xFF
+        ico[62] = 0x11; ico[63] = 0x22; ico[64] = 0x33; ico[65] = 0xFF.toByte()
+
+        val entry = selectBestIcoEntry(ico)
+        assertTrue(entry != null)
+        assertEquals(false, entry!!.isPng)
+        val decoded = decodeIcoDibToArgb(ico, entry)
+        assertTrue(decoded != null)
+        assertEquals(1, decoded!!.first)
+        assertEquals(1, decoded.second)
+        assertEquals(0xFF332211.toInt(), decoded.third[0])
+    }
 }

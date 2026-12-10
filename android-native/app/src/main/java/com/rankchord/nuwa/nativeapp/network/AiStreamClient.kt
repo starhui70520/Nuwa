@@ -55,6 +55,7 @@ sealed class StreamEvent {
     data class SignatureDelta(val index: Int, val signature: String) : StreamEvent()
     data class CitationDelta(val index: Int, val citation: TextCitation) : StreamEvent()
     data class BlockStop(val index: Int) : StreamEvent()
+    data class PrependToolBlocks(val blocks: List<ReplyBlock>) : StreamEvent()
     data class Usage(val inputTokens: Int?, val outputTokens: Int?, val cachedInputTokens: Int? = null) : StreamEvent()
     data class Meta(val stopReason: String? = null, val title: String? = null) : StreamEvent()
     data object DisablePrefix : StreamEvent()
@@ -636,10 +637,10 @@ class AiStreamClient(private val attachmentStore: AttachmentStore? = null) {
                                     WebSearchResultItem(
                                         url = u,
                                         title = entry.optString("title", u).ifBlank { u },
-                                        snippet = entry.optNullable("snippet"),
-                                        siteName = entry.optNullable("site_name"),
-                                        siteIcon = entry.optNullable("site_icon"),
-                                        pageAge = entry.optNullable("page_age"),
+                                        snippet = entry.optNullable("snippet") ?: entry.optNullable("content"),
+                                        siteName = entry.optNullable("site_name") ?: entry.optNullable("siteName"),
+                                        siteIcon = entry.optNullable("site_icon") ?: entry.optNullable("favicon") ?: entry.optNullable("icon"),
+                                        pageAge = entry.optNullable("page_age") ?: entry.optNullable("published_at") ?: entry.optNullable("date"),
                                     )
                                 )
                             }
@@ -843,6 +844,9 @@ class AiStreamClient(private val attachmentStore: AttachmentStore? = null) {
         var emittedToolSearch = false
         val pendingUrlCitations = mutableListOf<WebSearchResultItem>()
         val seenToolUseIds = HashSet<String>()
+        val emittedToolResultIds = HashSet<String>()
+        var emittedAnyText = false
+        val deferredToolBlocks = mutableListOf<ReplyBlock>()
         val dataLines = mutableListOf<String>()
 
         fun closeThinking() {
@@ -859,60 +863,112 @@ class AiStreamClient(private val attachmentStore: AttachmentStore? = null) {
             }
         }
 
+        fun emitOrDeferToolBlock(block: ReplyBlock) {
+            if (emittedAnyText) {
+                deferredToolBlocks.add(block)
+            } else {
+                closeThinking(); closeText()
+                val idx = nextBlockIdx++
+                emit(StreamEvent.BlockStart(idx, block))
+                emit(StreamEvent.BlockStop(idx))
+            }
+        }
+
         fun emitToolEventObject(ev: JSONObject) {
             // Anthropic-style content_block inside server_tool_event
             ev.optJSONObject("content_block")?.let { cb ->
                 val block = parseAnthropicContentBlock(cb) ?: return
-                closeThinking(); closeText()
-                val idx = nextBlockIdx++
-                if (block is ReplyBlock.ServerToolUse || block is ReplyBlock.WebSearchResult) emittedToolSearch = true
-                emit(StreamEvent.BlockStart(idx, block))
-                emit(StreamEvent.BlockStop(idx))
+                when (block) {
+                    is ReplyBlock.ServerToolUse -> if (seenToolUseIds.add(block.info.id)) {
+                        emittedToolSearch = true
+                        emitOrDeferToolBlock(block)
+                    }
+                    is ReplyBlock.WebSearchResult -> if (emittedToolResultIds.add(block.toolUseId)) {
+                        emittedToolSearch = true
+                        emitOrDeferToolBlock(block)
+                    }
+                    is ReplyBlock.WebFetchResult -> if (emittedToolResultIds.add(block.toolUseId)) {
+                        emitOrDeferToolBlock(block)
+                    }
+                    else -> emitOrDeferToolBlock(block)
+                }
                 return
             }
             val call = ev.optJSONObject("call") ?: ev
             val id = call.optString("id", "").ifBlank { "srvtool_${nextBlockIdx}" }
             val name = call.optString("name", "").ifBlank { call.optString("type", "deepseek_web_search") }
-            val kind = call.optString("kind", "search").ifBlank { "search" }
             val actionObj = call.optJSONObject("action")
-            val action = actionObj?.optString("action", "")?.ifBlank { actionObj.optString("type", "search") }
-                ?: call.optString("action", "search").ifBlank { "search" }
-            val queries = mutableListOf<String>()
-            actionObj?.optJSONArray("queries")?.let { qa ->
-                for (i in 0 until qa.length()) qa.optString(i).takeIf { it.isNotBlank() }?.let { queries.add(it) }
+            val rawAction = (actionObj?.optString("action", "")?.ifBlank { actionObj.optString("type", "") }
+                ?: call.optString("action", "")).lowercase()
+            val isReadUrl = name == "deepseek_read_url" || call.optString("type", "") == "deepseek_read_url" || rawAction == "read_link"
+            val validKinds = setOf("search", "deep_search", "image_search", "deep_image_search", "read_link")
+            val rawKind = call.optString("kind", "").ifBlank { ev.optString("kind", "") }
+            val kind = if (rawKind in validKinds) rawKind else if (isReadUrl) "read_link" else "search"
+            val action = when {
+                isReadUrl || rawAction == "read_link" -> "read_link"
+                rawAction == "open_page" -> "open_page"
+                rawAction == "find_in_page" -> "find_in_page"
+                else -> "search"
             }
-            actionObj?.optNullable("query")?.let { if (it !in queries) queries.add(it) }
+            val queries = mutableListOf<String>()
+            (actionObj?.optJSONArray("queries") ?: call.optJSONArray("queries"))?.let { qa ->
+                for (i in 0 until qa.length()) qa.optString(i).trim().takeIf { it.isNotEmpty() }?.let { if (it !in queries) queries.add(it) }
+            }
+            (actionObj?.optNullable("query") ?: call.optNullable("query"))?.let { if (it !in queries) queries.add(it) }
+            val actionUrl = actionObj?.optNullable("url") ?: call.optNullable("url")
+            val actionPattern = actionObj?.optNullable("pattern") ?: call.optNullable("pattern")
+            val status = (call.optString("status", "").ifBlank { ev.optString("status", "") }).lowercase()
+
             if (seenToolUseIds.add(id)) {
-                closeThinking(); closeText()
-                val idx = nextBlockIdx++
                 emittedToolSearch = true
-                emit(
-                    StreamEvent.BlockStart(
-                        idx,
-                        ReplyBlock.ServerToolUse(
-                            info = ServerToolUseInfo(
-                                id = id,
-                                name = name,
-                                kind = kind,
-                                action = action,
-                                queries = queries,
-                                url = actionObj?.optNullable("url") ?: call.optNullable("url"),
-                                pattern = actionObj?.optNullable("pattern") ?: call.optNullable("pattern"),
-                            )
+                emitOrDeferToolBlock(
+                    ReplyBlock.ServerToolUse(
+                        info = ServerToolUseInfo(
+                            id = id,
+                            name = if (isReadUrl) "deepseek_read_url" else "deepseek_web_search",
+                            kind = kind,
+                            action = action,
+                            queries = queries,
+                            url = actionUrl,
+                            pattern = actionPattern,
                         )
                     )
                 )
-                emit(StreamEvent.BlockStop(idx))
             }
-            val sourcesArr = call.optJSONArray("sources") ?: call.optJSONArray("results") ?: ev.optJSONArray("sources")
-            if (sourcesArr != null && sourcesArr.length() > 0) {
-                val items = parseSearchItemsArray(sourcesArr)
-                if (items.isNotEmpty()) {
-                    closeThinking(); closeText()
-                    val idx = nextBlockIdx++
-                    emittedToolSearch = true
-                    emit(StreamEvent.BlockStart(idx, ReplyBlock.WebSearchResult(toolUseId = id, kind = kind, items = items)))
-                    emit(StreamEvent.BlockStop(idx))
+
+            if (action == "search") {
+                val searchKind = if (kind == "read_link") "search" else kind
+                val sourcesArr = call.optJSONArray("sources")
+                    ?: call.optJSONArray("results")
+                    ?: ev.optJSONArray("sources")
+                    ?: ev.optJSONArray("results")
+                if (status == "failed") {
+                    if (emittedToolResultIds.add(id)) {
+                        emittedToolSearch = true
+                        emitOrDeferToolBlock(ReplyBlock.WebSearchResult(toolUseId = id, kind = searchKind, items = emptyList(), errorCode = "unavailable"))
+                    }
+                } else if (sourcesArr != null || status == "completed") {
+                    val items = sourcesArr?.let { parseSearchItemsArray(it) }.orEmpty()
+                    if ((items.isNotEmpty() || status == "completed") && emittedToolResultIds.add(id)) {
+                        emittedToolSearch = true
+                        emitOrDeferToolBlock(ReplyBlock.WebSearchResult(toolUseId = id, kind = searchKind, items = items))
+                    }
+                }
+            } else {
+                val resObj = call.optJSONObject("result") ?: ev.optJSONObject("result")
+                if ((status == "completed" || status == "failed" || resObj != null) && emittedToolResultIds.add(id)) {
+                    val fetchKind = if (kind == "read_link") "read_link" else "deep_search"
+                    val errCode = resObj?.optNullable("error_code") ?: if (status == "failed") "unavailable" else null
+                    val info = if (errCode != null) {
+                        WebFetchResultInfo(errorCode = errCode)
+                    } else {
+                        WebFetchResultInfo(
+                            url = resObj?.optNullable("url") ?: actionUrl,
+                            title = resObj?.optNullable("title"),
+                            publishedAt = resObj?.optNullable("published_at"),
+                        )
+                    }
+                    emitOrDeferToolBlock(ReplyBlock.WebFetchResult(toolUseId = id, kind = fetchKind, result = info))
                 }
             }
         }
@@ -943,14 +999,11 @@ class AiStreamClient(private val attachmentStore: AttachmentStore? = null) {
             if (topSearch != null && topSearch.length() > 0 && !emittedToolSearch) {
                 val items = parseSearchItemsArray(topSearch)
                 if (items.isNotEmpty()) {
-                    closeThinking(); closeText()
                     val tid = "srvtoolu_openai_search_0"
-                    val i1 = nextBlockIdx++
-                    emit(StreamEvent.BlockStart(i1, ReplyBlock.ServerToolUse(info = ServerToolUseInfo(tid, "deepseek_web_search", "search", "search"))))
-                    emit(StreamEvent.BlockStop(i1))
-                    val i2 = nextBlockIdx++
-                    emit(StreamEvent.BlockStart(i2, ReplyBlock.WebSearchResult(toolUseId = tid, kind = "search", items = items)))
-                    emit(StreamEvent.BlockStop(i2))
+                    seenToolUseIds.add(tid)
+                    emittedToolResultIds.add(tid)
+                    emitOrDeferToolBlock(ReplyBlock.ServerToolUse(info = ServerToolUseInfo(tid, "deepseek_web_search", "search", "search")))
+                    emitOrDeferToolBlock(ReplyBlock.WebSearchResult(toolUseId = tid, kind = "search", items = items))
                     emittedToolSearch = true
                 }
             }
@@ -973,6 +1026,7 @@ class AiStreamClient(private val attachmentStore: AttachmentStore? = null) {
                 }
                 val content = delta.optNullable("content")
                 if (!content.isNullOrEmpty()) {
+                    emittedAnyText = true
                     closeThinking()
                     if (activeTextIdx == null) {
                         activeTextIdx = nextBlockIdx++
@@ -1024,14 +1078,13 @@ class AiStreamClient(private val attachmentStore: AttachmentStore? = null) {
         }
         closeThinking()
         closeText()
-        if (!emittedToolSearch && pendingUrlCitations.isNotEmpty()) {
+        if (emittedToolResultIds.isEmpty() && pendingUrlCitations.isNotEmpty()) {
             val tid = "srvtoolu_openai_ann_0"
-            val i1 = nextBlockIdx++
-            emit(StreamEvent.BlockStart(i1, ReplyBlock.ServerToolUse(info = ServerToolUseInfo(tid, "deepseek_web_search", "search", "search"))))
-            emit(StreamEvent.BlockStop(i1))
-            val i2 = nextBlockIdx++
-            emit(StreamEvent.BlockStart(i2, ReplyBlock.WebSearchResult(toolUseId = tid, kind = "search", items = pendingUrlCitations.distinctBy { it.url })))
-            emit(StreamEvent.BlockStop(i2))
+            deferredToolBlocks.add(ReplyBlock.ServerToolUse(info = ServerToolUseInfo(tid, "deepseek_web_search", "search", "search")))
+            deferredToolBlocks.add(ReplyBlock.WebSearchResult(toolUseId = tid, kind = "search", items = pendingUrlCitations.distinctBy { it.url }))
+        }
+        if (deferredToolBlocks.isNotEmpty()) {
+            emit(StreamEvent.PrependToolBlocks(deferredToolBlocks.toList()))
         }
         if (!sawDoneOrFinish) {
             throw AiStreamException("连接意外中断，未能完整接收回复。", kind = AiFailureKind.InterruptedStream)
@@ -1280,12 +1333,14 @@ class AiStreamClient(private val attachmentStore: AttachmentStore? = null) {
         closeThinking(); closeText()
         if (queries.isNotEmpty() || results.isNotEmpty()) {
             val tid = "srvtoolu_gemini_search_0"
-            val i1 = nextBlockIdx++
-            emit(StreamEvent.BlockStart(i1, ReplyBlock.ServerToolUse(info = ServerToolUseInfo(tid, "deepseek_web_search", "search", "search", queries.toList()))))
-            emit(StreamEvent.BlockStop(i1))
-            val i2 = nextBlockIdx++
-            emit(StreamEvent.BlockStart(i2, ReplyBlock.WebSearchResult(toolUseId = tid, kind = "search", items = results.values.toList())))
-            emit(StreamEvent.BlockStop(i2))
+            emit(
+                StreamEvent.PrependToolBlocks(
+                    listOf(
+                        ReplyBlock.ServerToolUse(info = ServerToolUseInfo(tid, "deepseek_web_search", "search", "search", queries.toList())),
+                        ReplyBlock.WebSearchResult(toolUseId = tid, kind = "search", items = results.values.toList()),
+                    )
+                )
+            )
         }
     }
 
@@ -1575,10 +1630,10 @@ class AiStreamClient(private val attachmentStore: AttachmentStore? = null) {
                         WebSearchResultItem(
                             url = u,
                             title = raw.optString("title", u).ifBlank { u },
-                            snippet = raw.optNullable("snippet"),
-                            siteName = raw.optNullable("site_name"),
-                            siteIcon = raw.optNullable("site_icon"),
-                            pageAge = raw.optNullable("page_age") ?: raw.optNullable("published_at"),
+                            snippet = raw.optNullable("snippet") ?: raw.optNullable("content"),
+                            siteName = raw.optNullable("site_name") ?: raw.optNullable("siteName"),
+                            siteIcon = raw.optNullable("site_icon") ?: raw.optNullable("favicon") ?: raw.optNullable("icon"),
+                            pageAge = raw.optNullable("page_age") ?: raw.optNullable("published_at") ?: raw.optNullable("date"),
                         )
                     )
                 }

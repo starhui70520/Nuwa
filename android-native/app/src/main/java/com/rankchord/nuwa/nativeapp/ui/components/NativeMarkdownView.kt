@@ -3,12 +3,17 @@ package com.rankchord.nuwa.nativeapp.ui.components
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.RectF
 import android.graphics.Typeface
 import android.text.SpannableStringBuilder
 import android.text.Spanned
 import android.text.style.BackgroundColorSpan
 import android.text.style.ForegroundColorSpan
 import android.text.style.RelativeSizeSpan
+import android.text.style.ReplacementSpan
 import android.text.style.StrikethroughSpan
 import android.text.style.StyleSpan
 import android.text.style.SubscriptSpan
@@ -16,6 +21,7 @@ import android.text.style.SuperscriptSpan
 import android.text.style.TypefaceSpan
 import android.text.style.UnderlineSpan
 import android.util.TypedValue
+import android.view.MotionEvent
 import android.widget.TextView
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -26,10 +32,9 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -37,18 +42,15 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.InlineTextContent
+import androidx.compose.foundation.text.appendInlineContent
 import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Check
-import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
@@ -69,6 +71,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.Placeholder
+import androidx.compose.ui.text.PlaceholderVerticalAlign
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
@@ -85,13 +89,13 @@ import com.rankchord.nuwa.nativeapp.ui.theme.LocalNuwaFontScale
 import com.rankchord.nuwa.nativeapp.ui.theme.LocalNuwaPalette
 import com.rankchord.nuwa.nativeapp.ui.theme.LocalUseClassicTextView
 import com.rankchord.nuwa.nativeapp.ui.theme.NuwaPalette
-import com.rankchord.nuwa.nativeapp.ui.theme.NuwaProvideFontScale
 import com.rankchord.nuwa.nativeapp.ui.theme.NuwaSystemThemeFonts
-import com.rankchord.nuwa.nativeapp.ui.theme.nuwaGlassSurface
 import com.rankchord.nuwa.nativeapp.ui.theme.nuwaPillSurface
-import com.rankchord.nuwa.nativeapp.ui.theme.nuwaSheetTopDetent
 import kotlinx.coroutines.delay
 import java.net.URI
+import kotlin.math.ceil
+import kotlin.math.max
+import kotlin.math.roundToInt
 
 fun copyToClipboard(context: Context, text: String) {
     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
@@ -114,6 +118,7 @@ internal sealed class InlinePart {
     data class Strike(val text: String) : InlinePart()
     data class Link(val label: String, val url: String) : InlinePart()
     data class Math(val formula: String) : InlinePart()
+    data class Citation(val index: Int) : InlinePart()
 }
 
 internal fun splitMarkdownSegments(raw: String): List<MdSegment> {
@@ -428,7 +433,7 @@ internal fun cleanCitationTags(raw: String): String =
 
 internal fun parseMarkdownBlocks(rawInput: String): List<NuwaMdBlock> {
     if (rawInput.isEmpty()) return emptyList()
-    val cleaned = cleanCitationTags(rawInput).replace("\r\n", "\n").replace('\r', '\n')
+    val cleaned = rawInput.replace("\r\n", "\n").replace('\r', '\n')
     val lines = cleaned.split('\n')
     val result = mutableListOf<NuwaMdBlock>()
     val paraBuf = mutableListOf<String>()
@@ -673,6 +678,21 @@ internal fun parseInlineParts(text: String): List<InlinePart> {
                 continue
             }
         }
+        // Inline citation badge [citation:N]
+        if (c == '[' && text.startsWith("[citation:", i)) {
+            val numStart = i + 10
+            var numEnd = numStart
+            while (numEnd < n && text[numEnd] in '0'..'9') numEnd += 1
+            if (numEnd > numStart && numEnd < n && text[numEnd] == ']') {
+                val num = text.substring(numStart, numEnd).toIntOrNull()
+                if (num != null && num > 0) {
+                    flushPlain()
+                    out.add(InlinePart.Citation(num))
+                    i = numEnd + 1
+                    continue
+                }
+            }
+        }
         // Link [label](url)
         if (c == '[') {
             val closeBracket = text.indexOf(']', i + 1)
@@ -884,6 +904,7 @@ private class ClassicTextState(
     var bold: Boolean? = null,
     var maxLines: Int = -1,
     var selectable: Boolean? = null,
+    var onCitationClick: ((Int) -> Unit)? = null,
 )
 
 @Composable
@@ -896,6 +917,7 @@ fun ClassicAndroidText(
     selectable: Boolean = false,
     maxLines: Int = Int.MAX_VALUE,
     lineSpacingMultiplier: Float = 1.42f,
+    onCitationClick: ((Int) -> Unit)? = null,
 ) {
     val scale = LocalNuwaFontScale.current
     val argb = color.toArgb()
@@ -917,11 +939,13 @@ fun ClassicAndroidText(
                     lineSpacing = lineSpacingMultiplier,
                     maxLines = maxLines,
                     selectable = selectable,
+                    onCitationClick = onCitationClick,
                 )
             }
         },
         update = { tv ->
             val st = (tv.tag as? ClassicTextState) ?: ClassicTextState().also { tv.tag = it }
+            st.onCitationClick = onCitationClick
             if (st.bold != bold) {
                 st.bold = bold
                 tv.setTypeface(Typeface.DEFAULT, if (bold) Typeface.BOLD else Typeface.NORMAL)
@@ -955,6 +979,43 @@ fun ClassicAndroidText(
             if (st.textRef !== text && (text is Spanned || tv.text.toString() != text.toString())) {
                 st.textRef = text
                 tv.text = text
+            }
+            val hasCitationSpans = text is Spanned &&
+                text.getSpans(0, text.length, CitationBubbleSpan::class.java).isNotEmpty()
+            if (hasCitationSpans && onCitationClick != null) {
+                tv.setOnTouchListener { v, event ->
+                    val view = v as TextView
+                    val spanned = view.text as? Spanned ?: return@setOnTouchListener false
+                    val layout = view.layout ?: return@setOnTouchListener false
+                    val x = (event.x - view.totalPaddingLeft + view.scrollX).toInt().coerceAtLeast(0)
+                    val y = (event.y - view.totalPaddingTop + view.scrollY).toInt().coerceAtLeast(0)
+                    val line = layout.getLineForVertical(y)
+                    val offset = layout.getOffsetForHorizontal(line, x.toFloat())
+                    val spans = spanned.getSpans(
+                        (offset - 1).coerceAtLeast(0),
+                        (offset + 1).coerceAtMost(spanned.length),
+                        CitationBubbleSpan::class.java,
+                    )
+                    val hit = spans.firstOrNull { span ->
+                        val spanStart = spanned.getSpanStart(span)
+                        if (spanStart < 0) return@firstOrNull false
+                        val charX = layout.getPrimaryHorizontal(spanStart)
+                        val slop = view.resources.displayMetrics.density * 8f
+                        x >= charX - slop && x <= charX + span.lastMeasuredWidth + slop
+                    }
+                    when (event.actionMasked) {
+                        MotionEvent.ACTION_DOWN -> hit != null
+                        MotionEvent.ACTION_UP -> {
+                            if (hit != null) {
+                                (view.tag as? ClassicTextState)?.onCitationClick?.invoke(hit.citationNumber)
+                                true
+                            } else false
+                        }
+                        else -> false
+                    }
+                }
+            } else {
+                tv.setOnTouchListener(null)
             }
         },
     )
@@ -1056,6 +1117,8 @@ fun RenderNuwaMdBlock(
     textColor: Color = LocalNuwaPalette.current.labelPrimary,
     selectable: Boolean = false,
     isStreamingTail: Boolean = false,
+    validCitationCount: Int = 0,
+    onCitationClick: ((Int) -> Unit)? = null,
 ) {
     val palette = LocalNuwaPalette.current
     when (block) {
@@ -1074,6 +1137,8 @@ fun RenderNuwaMdBlock(
                 bold = true,
                 selectable = selectable,
                 streamingFade = isStreamingTail,
+                validCitationCount = validCitationCount,
+                onCitationClick = onCitationClick,
                 modifier = Modifier.padding(top = 4.dp),
             )
         }
@@ -1086,6 +1151,8 @@ fun RenderNuwaMdBlock(
                 textColor = textColor,
                 selectable = selectable,
                 streamingFade = isStreamingTail,
+                validCitationCount = validCitationCount,
+                onCitationClick = onCitationClick,
             )
         }
 
@@ -1112,6 +1179,8 @@ fun RenderNuwaMdBlock(
                     textColor = palette.labelSecondary,
                     selectable = selectable,
                     streamingFade = isStreamingTail,
+                    validCitationCount = validCitationCount,
+                    onCitationClick = onCitationClick,
                 )
             }
         }
@@ -1137,6 +1206,8 @@ fun RenderNuwaMdBlock(
                     textColor = textColor,
                     selectable = selectable,
                     streamingFade = isStreamingTail,
+                    validCitationCount = validCitationCount,
+                    onCitationClick = onCitationClick,
                     modifier = Modifier.weight(1f),
                 )
             }
@@ -1166,6 +1237,8 @@ fun RenderNuwaMdBlock(
                 fontSizeSp = baseTextSizeSp * 0.9375f,
                 useClassicTextView = useClassicTextView,
                 selectable = selectable,
+                validCitationCount = validCitationCount,
+                onCitationClick = onCitationClick,
             )
         }
 
@@ -1188,12 +1261,16 @@ internal fun InlineMarkdownText(
     bold: Boolean = false,
     selectable: Boolean = false,
     streamingFade: Boolean = false,
+    validCitationCount: Int = 0,
+    onCitationClick: ((Int) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val palette = LocalNuwaPalette.current
+    val context = LocalContext.current
     if (useClassicTextView) {
-        val spanned = remember(raw, palette.isDark, textColor, bold) {
-            buildInlineSpanned(raw, palette, textColor, bold)
+        val density = context.resources.displayMetrics.density
+        val spanned = remember(raw, palette.isDark, textColor, bold, validCitationCount, density) {
+            buildInlineSpanned(raw, palette, textColor, bold, validCitationCount, density)
         }
         ClassicAndroidText(
             text = spanned,
@@ -1202,10 +1279,15 @@ internal fun InlineMarkdownText(
             color = textColor,
             bold = bold,
             selectable = selectable,
+            onCitationClick = onCitationClick,
         )
     } else if (streamingFade) {
-        val baseAnnotated = remember(raw, palette.isDark, bold) {
-            buildInlineAnnotated(raw, palette, bold, useCache = false)
+        val built = remember(raw, palette.isDark, bold, validCitationCount) {
+            buildInlineAnnotatedWithCitations(raw, palette, bold, validCitationCount, useCache = false)
+        }
+        val baseAnnotated = built.annotated
+        val inlineContentMap = remember(built.citationNumbers, palette.isDark, onCitationClick) {
+            buildCitationInlineContentMap(built.citationNumbers, palette, onCitationClick)
         }
         val fadeState = remember {
             object {
@@ -1272,6 +1354,7 @@ internal fun InlineMarkdownText(
 
         Text(
             text = displayText,
+            inlineContent = inlineContentMap,
             modifier = modifier.fillMaxWidth(),
             color = textColor,
             fontSize = baseTextSizeSp.sp,
@@ -1280,12 +1363,16 @@ internal fun InlineMarkdownText(
             fontFamily = if (bold) NuwaSystemThemeFonts.bold else NuwaSystemThemeFonts.regular,
         )
     } else {
-        val annotated = remember(raw, palette.isDark, bold) {
-            buildInlineAnnotated(raw, palette, bold, useCache = true)
+        val built = remember(raw, palette.isDark, bold, validCitationCount) {
+            buildInlineAnnotatedWithCitations(raw, palette, bold, validCitationCount, useCache = true)
+        }
+        val inlineContentMap = remember(built.citationNumbers, palette.isDark, onCitationClick) {
+            buildCitationInlineContentMap(built.citationNumbers, palette, onCitationClick)
         }
         val textNode: @Composable () -> Unit = {
             Text(
-                text = annotated,
+                text = built.annotated,
+                inlineContent = inlineContentMap,
                 modifier = modifier.fillMaxWidth(),
                 color = textColor,
                 fontSize = baseTextSizeSp.sp,
@@ -1424,6 +1511,8 @@ private fun MarkdownTableView(
     fontSizeSp: Float,
     useClassicTextView: Boolean,
     selectable: Boolean = false,
+    validCitationCount: Int = 0,
+    onCitationClick: ((Int) -> Unit)? = null,
 ) {
     val palette = LocalNuwaPalette.current
     val colCount = maxOf(headers.size, rows.maxOfOrNull { it.size } ?: 0)
@@ -1453,6 +1542,8 @@ private fun MarkdownTableView(
                             textColor = palette.labelPrimary,
                             bold = true,
                             selectable = selectable,
+                            validCitationCount = validCitationCount,
+                            onCitationClick = onCitationClick,
                         )
                     }
                 }
@@ -1473,6 +1564,8 @@ private fun MarkdownTableView(
                                 baseTextSizeSp = fontSizeSp,
                                 textColor = palette.labelPrimary,
                                 selectable = selectable,
+                                validCitationCount = validCitationCount,
+                                onCitationClick = onCitationClick,
                             )
                         }
                     }
@@ -1534,19 +1627,195 @@ fun CitationChipsStrip(
     }
 }
 
+private class CitationBubbleSpan(
+    val citationNumber: Int,
+    private val bgArgb: Int,
+    private val borderArgb: Int,
+    private val textArgb: Int,
+    private val density: Float,
+) : ReplacementSpan() {
+    private val label = citationNumber.toString()
+    private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = bgArgb
+        style = Paint.Style.FILL
+    }
+    private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = borderArgb
+        style = Paint.Style.STROKE
+        strokeWidth = 0.65f * density
+    }
+    private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = textArgb
+        typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+        textAlign = Paint.Align.CENTER
+    }
+    var lastMeasuredWidth: Float = 0f
+        private set
+
+    override fun getSize(paint: Paint, text: CharSequence?, start: Int, end: Int, fm: Paint.FontMetricsInt?): Int {
+        textPaint.textSize = (paint.textSize * 0.60f).coerceIn(9.5f * density, 13.5f * density)
+        val pillH = max(15f * density, ceil(textPaint.textSize * 1.48f))
+        val textW = textPaint.measureText(label)
+        val pillW = max(pillH, ceil(textW) + 8f * density)
+        val total = pillW + 4f * density
+        lastMeasuredWidth = total
+        return total.roundToInt()
+    }
+
+    override fun draw(
+        canvas: Canvas,
+        text: CharSequence?,
+        start: Int,
+        end: Int,
+        x: Float,
+        top: Int,
+        y: Int,
+        bottom: Int,
+        paint: Paint,
+    ) {
+        textPaint.textSize = (paint.textSize * 0.60f).coerceIn(9.5f * density, 13.5f * density)
+        val pillH = max(15f * density, ceil(textPaint.textSize * 1.48f))
+        val textW = textPaint.measureText(label)
+        val pillW = max(pillH, ceil(textW) + 8f * density)
+        val left = x + 2f * density
+        val baselineRaise = paint.textSize * 0.24f
+        val rectTop = (y - paint.textSize * 0.85f - baselineRaise * 0.35f).coerceAtLeast(top.toFloat())
+        val rect = RectF(left, rectTop, left + pillW, rectTop + pillH)
+        val r = (pillH / 2f).coerceAtMost(7f * density)
+        val bl = 2f * density
+        val radii = floatArrayOf(r, r, r, r, r, r, bl, bl)
+        val path = Path().apply { addRoundRect(rect, radii, Path.Direction.CW) }
+        canvas.drawPath(path, bgPaint)
+        canvas.drawPath(path, borderPaint)
+
+        val fm = textPaint.fontMetrics
+        val textBaseline = rect.centerY() - (fm.ascent + fm.descent) / 2f
+        canvas.drawText(label, rect.centerX(), textBaseline, textPaint)
+    }
+}
+
+private data class AnnotatedWithCitations(
+    val annotated: AnnotatedString,
+    val citationNumbers: List<Int>,
+)
+
+private fun citationBubbleBgColor(palette: NuwaPalette): Color =
+    if (palette.isDark) Color.White.copy(alpha = 0.15f) else Color(0xFFECEFF5)
+
+private fun citationBubbleBorderColor(palette: NuwaPalette): Color =
+    if (palette.isDark) Color.White.copy(alpha = 0.20f) else Color.Black.copy(alpha = 0.10f)
+
+private fun citationBubbleTextColor(palette: NuwaPalette): Color =
+    if (palette.isDark) Color(0xFFE5E7EB) else Color(0xFF404C5C)
+
+private fun buildCitationInlineContentMap(
+    citationNumbers: List<Int>,
+    palette: NuwaPalette,
+    onCitationClick: ((Int) -> Unit)?,
+): Map<String, InlineTextContent> {
+    if (citationNumbers.isEmpty()) return emptyMap()
+    val bgColor = citationBubbleBgColor(palette)
+    val borderColor = citationBubbleBorderColor(palette)
+    val textColor = citationBubbleTextColor(palette)
+    val bubbleShape = RoundedCornerShape(topStart = 7.dp, topEnd = 7.dp, bottomEnd = 7.dp, bottomStart = 2.dp)
+    val map = LinkedHashMap<String, InlineTextContent>(citationNumbers.size)
+    for (num in citationNumbers) {
+        val id = "cite_$num"
+        val widthSp = if (num >= 100) 28.sp else if (num >= 10) 23.sp else 19.sp
+        map[id] = InlineTextContent(
+            placeholder = Placeholder(
+                width = widthSp,
+                height = 19.sp,
+                placeholderVerticalAlign = PlaceholderVerticalAlign.TextCenter,
+            ),
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(start = 1.5.dp, end = 1.5.dp, bottom = 3.dp)
+                    .clip(bubbleShape)
+                    .background(bgColor)
+                    .border(0.65.dp, borderColor, bubbleShape)
+                    .clickable(enabled = onCitationClick != null) { onCitationClick?.invoke(num) },
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = num.toString(),
+                    fontSize = 9.5.sp,
+                    lineHeight = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    fontFamily = FontFamily.Monospace,
+                    color = textColor,
+                    maxLines = 1,
+                )
+            }
+        }
+    }
+    return map
+}
+
+private fun appendTextWithNestedCitationsToSpanned(
+    sb: SpannableStringBuilder,
+    text: String,
+    styleSpans: () -> List<Any>,
+    validCitationCount: Int,
+    bgArgb: Int,
+    borderArgb: Int,
+    textArgb: Int,
+    density: Float,
+) {
+    if (!text.contains("[citation:")) {
+        val start = sb.length
+        sb.append(text)
+        for (span in styleSpans()) sb.setSpan(span, start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        return
+    }
+    var cursor = 0
+    for (m in CITATION_TAG_REGEX.findAll(text)) {
+        if (m.range.first > cursor) {
+            val segStart = sb.length
+            sb.append(text, cursor, m.range.first)
+            for (span in styleSpans()) sb.setSpan(span, segStart, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
+        val num = m.groupValues[1].toIntOrNull() ?: 0
+        if (validCitationCount > 0 && num in 1..validCitationCount) {
+            val cStart = sb.length
+            sb.append("\uFFFC")
+            sb.setSpan(CitationBubbleSpan(num, bgArgb, borderArgb, textArgb, density), cStart, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
+        cursor = m.range.last + 1
+    }
+    if (cursor < text.length) {
+        val segStart = sb.length
+        sb.append(text, cursor, text.length)
+        for (span in styleSpans()) sb.setSpan(span, segStart, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+    }
+}
+
 private fun buildInlineSpanned(
     raw: String,
     palette: NuwaPalette,
     textColor: Color,
     isBoldBase: Boolean,
+    validCitationCount: Int = 0,
+    density: Float = 2.5f,
 ): SpannableStringBuilder {
     val sb = SpannableStringBuilder()
     val inlineCodeBg = palette.inlineCodeFill.toArgb()
     val brandArgb = palette.brandText.toArgb()
+    val citeBg = citationBubbleBgColor(palette).toArgb()
+    val citeBorder = citationBubbleBorderColor(palette).toArgb()
+    val citeText = citationBubbleTextColor(palette).toArgb()
     for (part in parseInlineParts(raw)) {
         val start = sb.length
         when (part) {
             is InlinePart.Plain -> sb.append(part.text)
+            is InlinePart.Citation -> {
+                if (validCitationCount > 0 && part.index in 1..validCitationCount) {
+                    sb.append("\uFFFC")
+                    sb.setSpan(CitationBubbleSpan(part.index, citeBg, citeBorder, citeText, density), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                }
+            }
             is InlinePart.Code -> {
                 sb.append("\u2009").append(part.text).append("\u2009")
                 sb.setSpan(TypefaceSpan("monospace"), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
@@ -1558,22 +1827,18 @@ private fun buildInlineSpanned(
                 sb.setSpan(TypefaceSpan("serif"), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                 sb.setSpan(StyleSpan(Typeface.ITALIC), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             }
-            is InlinePart.BoldItalic -> {
-                sb.append(part.text)
-                sb.setSpan(StyleSpan(Typeface.BOLD_ITALIC), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-            }
-            is InlinePart.Bold -> {
-                sb.append(part.text)
-                sb.setSpan(StyleSpan(Typeface.BOLD), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-            }
-            is InlinePart.Italic -> {
-                sb.append(part.text)
-                sb.setSpan(StyleSpan(Typeface.ITALIC), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-            }
-            is InlinePart.Strike -> {
-                sb.append(part.text)
-                sb.setSpan(StrikethroughSpan(), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-            }
+            is InlinePart.BoldItalic -> appendTextWithNestedCitationsToSpanned(
+                sb, part.text, { listOf(StyleSpan(Typeface.BOLD_ITALIC)) }, validCitationCount, citeBg, citeBorder, citeText, density,
+            )
+            is InlinePart.Bold -> appendTextWithNestedCitationsToSpanned(
+                sb, part.text, { listOf(StyleSpan(Typeface.BOLD)) }, validCitationCount, citeBg, citeBorder, citeText, density,
+            )
+            is InlinePart.Italic -> appendTextWithNestedCitationsToSpanned(
+                sb, part.text, { listOf(StyleSpan(Typeface.ITALIC)) }, validCitationCount, citeBg, citeBorder, citeText, density,
+            )
+            is InlinePart.Strike -> appendTextWithNestedCitationsToSpanned(
+                sb, part.text, { listOf(StrikethroughSpan()) }, validCitationCount, citeBg, citeBorder, citeText, density,
+            )
             is InlinePart.Link -> {
                 sb.append(part.label)
                 sb.setSpan(ForegroundColorSpan(brandArgb), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
@@ -1587,21 +1852,63 @@ private fun buildInlineSpanned(
     return sb
 }
 
-private fun buildInlineAnnotated(
+private fun AnnotatedString.Builder.appendStyledWithNestedCitations(
+    text: String,
+    style: SpanStyle,
+    validCitationCount: Int,
+    citationSet: LinkedHashSet<Int>,
+) {
+    if (!text.contains("[citation:")) {
+        val start = length
+        append(text)
+        addStyle(style, start, length)
+        return
+    }
+    var cursor = 0
+    for (m in CITATION_TAG_REGEX.findAll(text)) {
+        if (m.range.first > cursor) {
+            val segStart = length
+            append(text.substring(cursor, m.range.first))
+            addStyle(style, segStart, length)
+        }
+        val num = m.groupValues[1].toIntOrNull() ?: 0
+        if (validCitationCount > 0 && num in 1..validCitationCount) {
+            citationSet.add(num)
+            appendInlineContent("cite_$num", "[$num]")
+        }
+        cursor = m.range.last + 1
+    }
+    if (cursor < text.length) {
+        val segStart = length
+        append(text.substring(cursor))
+        addStyle(style, segStart, length)
+    }
+}
+
+private fun buildInlineAnnotatedWithCitations(
     raw: String,
     palette: NuwaPalette,
     isBoldBase: Boolean,
+    validCitationCount: Int,
     useCache: Boolean = true,
-): AnnotatedString {
-    val cacheKey = if (useCache && raw.length <= 4096) "${palette.isDark}|$isBoldBase|$raw" else null
+): AnnotatedWithCitations {
+    val hasCitationTag = raw.contains("[citation:")
+    val cacheKey = if (useCache && !hasCitationTag && raw.length <= 4096) "${palette.isDark}|$isBoldBase|$raw" else null
     if (cacheKey != null) {
-        inlineAnnotatedCache.get(cacheKey)?.let { return it }
+        inlineAnnotatedCache.get(cacheKey)?.let { return AnnotatedWithCitations(it, emptyList()) }
     }
+    val citationSet = LinkedHashSet<Int>()
     val built = buildAnnotatedString {
         for (part in parseInlineParts(raw)) {
             val start = length
             when (part) {
                 is InlinePart.Plain -> append(part.text)
+                is InlinePart.Citation -> {
+                    if (validCitationCount > 0 && part.index in 1..validCitationCount) {
+                        citationSet.add(part.index)
+                        appendInlineContent("cite_${part.index}", "[${part.index}]")
+                    }
+                }
                 is InlinePart.Code -> {
                     append("\u2009${part.text}\u2009")
                     addStyle(
@@ -1618,22 +1925,30 @@ private fun buildInlineAnnotated(
                     append(LatexFormatter.toReadableMath(part.formula))
                     addStyle(SpanStyle(fontFamily = FontFamily.Serif, fontStyle = FontStyle.Italic), start, length)
                 }
-                is InlinePart.BoldItalic -> {
-                    append(part.text)
-                    addStyle(SpanStyle(fontFamily = NuwaSystemThemeFonts.boldItalic, fontWeight = FontWeight.Bold, fontStyle = FontStyle.Italic), start, length)
-                }
-                is InlinePart.Bold -> {
-                    append(part.text)
-                    addStyle(SpanStyle(fontFamily = NuwaSystemThemeFonts.bold, fontWeight = FontWeight.Bold), start, length)
-                }
-                is InlinePart.Italic -> {
-                    append(part.text)
-                    addStyle(SpanStyle(fontFamily = NuwaSystemThemeFonts.italic, fontStyle = FontStyle.Italic), start, length)
-                }
-                is InlinePart.Strike -> {
-                    append(part.text)
-                    addStyle(SpanStyle(textDecoration = TextDecoration.LineThrough), start, length)
-                }
+                is InlinePart.BoldItalic -> appendStyledWithNestedCitations(
+                    part.text,
+                    SpanStyle(fontFamily = NuwaSystemThemeFonts.boldItalic, fontWeight = FontWeight.Bold, fontStyle = FontStyle.Italic),
+                    validCitationCount,
+                    citationSet,
+                )
+                is InlinePart.Bold -> appendStyledWithNestedCitations(
+                    part.text,
+                    SpanStyle(fontFamily = NuwaSystemThemeFonts.bold, fontWeight = FontWeight.Bold),
+                    validCitationCount,
+                    citationSet,
+                )
+                is InlinePart.Italic -> appendStyledWithNestedCitations(
+                    part.text,
+                    SpanStyle(fontFamily = NuwaSystemThemeFonts.italic, fontStyle = FontStyle.Italic),
+                    validCitationCount,
+                    citationSet,
+                )
+                is InlinePart.Strike -> appendStyledWithNestedCitations(
+                    part.text,
+                    SpanStyle(textDecoration = TextDecoration.LineThrough),
+                    validCitationCount,
+                    citationSet,
+                )
                 is InlinePart.Link -> {
                     append(part.label)
                     addStyle(SpanStyle(color = palette.brandText, textDecoration = TextDecoration.Underline), start, length)
@@ -1647,83 +1962,5 @@ private fun buildInlineAnnotated(
     if (cacheKey != null) {
         inlineAnnotatedCache.put(cacheKey, built)
     }
-    return built
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-fun MessageTextSelectSheet(
-    text: String,
-    onDismiss: () -> Unit,
-    onCopyAll: () -> Unit,
-) {
-    val palette = LocalNuwaPalette.current
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = sheetState,
-        containerColor = palette.sheetBg,
-        dragHandle = null,
-    ) {
-        NuwaProvideFontScale {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(max = 560.dp)
-                .navigationBarsPadding()
-                .padding(horizontal = 20.dp, vertical = 14.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Text("自由选择文本", fontSize = 17.sp, fontWeight = FontWeight.SemiBold, color = palette.labelPrimary)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Box(
-                        modifier = Modifier
-                            .nuwaPillSurface(palette, selected = true)
-                            .clickable {
-                                onCopyAll()
-                                onDismiss()
-                            }
-                            .padding(horizontal = 12.dp, vertical = 6.dp),
-                    ) {
-                        Text("复制全部", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = palette.brandText)
-                    }
-                    Box(
-                        modifier = Modifier
-                            .size(34.dp)
-                            .nuwaGlassSurface(palette, CircleShape, elevation = 4.dp)
-                            .clickable(onClick = onDismiss),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(Icons.Rounded.Close, contentDescription = "关闭", tint = palette.labelPrimary, modifier = Modifier.size(18.dp))
-                    }
-                }
-            }
-            Box(
-                modifier = Modifier
-                    .weight(1f, fill = false)
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(palette.cardBg)
-                    .nuwaSheetTopDetent()
-                    .verticalScroll(rememberScrollState())
-                    .padding(16.dp),
-            ) {
-                SelectionContainer {
-                    Text(
-                        text = text,
-                        fontSize = 16.sp,
-                        lineHeight = 25.sp,
-                        color = palette.labelPrimary,
-                        fontFamily = NuwaSystemThemeFonts.regular,
-                    )
-                }
-            }
-        }
-        }
-    }
+    return AnnotatedWithCitations(built, citationSet.toList())
 }

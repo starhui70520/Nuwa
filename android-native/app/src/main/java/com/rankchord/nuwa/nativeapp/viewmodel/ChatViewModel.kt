@@ -1100,6 +1100,32 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                                             streamedCharCount += event.block.text.length
                                         }
                                     }
+                                    is StreamEvent.PrependToolBlocks -> {
+                                        if (event.blocks.isNotEmpty()) {
+                                            receivedContent = true
+                                            val insertAt = liveBlocks.indexOfFirst { it is ReplyBlock.Text }
+                                                .let { if (it >= 0) it else liveBlocks.size }
+                                            liveBlocks.addAll(insertAt, event.blocks)
+                                            val delta = event.blocks.size
+                                            if (insertAt < liveBlocks.size - delta) {
+                                                for ((k, v) in blockIndexMap.entries.toList()) {
+                                                    if (v >= insertAt) blockIndexMap[k] = v + delta
+                                                }
+                                                val shiftedText = HashMap<Int, StringBuilder>(textBufByPos.size)
+                                                for ((k, v) in textBufByPos) {
+                                                    shiftedText[if (k >= insertAt) k + delta else k] = v
+                                                }
+                                                textBufByPos.clear()
+                                                textBufByPos.putAll(shiftedText)
+                                                val shiftedThinking = HashMap<Int, StringBuilder>(thinkingBufByPos.size)
+                                                for ((k, v) in thinkingBufByPos) {
+                                                    shiftedThinking[if (k >= insertAt) k + delta else k] = v
+                                                }
+                                                thinkingBufByPos.clear()
+                                                thinkingBufByPos.putAll(shiftedThinking)
+                                            }
+                                        }
+                                    }
                                     is StreamEvent.TextDelta -> {
                                         receivedContent = true
                                         val pos = blockIndexMap[event.index]
