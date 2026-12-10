@@ -14,8 +14,8 @@ android {
         applicationId = resolvedAppId
         minSdk = 26
         targetSdk = 36
-        versionCode = System.getenv("NUWA_VERSION_CODE")?.toIntOrNull() ?: 20005
-        versionName = System.getenv("NUWA_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "0.2.5"
+        versionCode = System.getenv("NUWA_VERSION_CODE")?.toIntOrNull() ?: 30000
+        versionName = System.getenv("NUWA_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "0.3.0"
         manifestPlaceholders["appLabel"] = System.getenv("NUWA_APP_LABEL")?.takeIf { it.isNotBlank() }
             ?: if (resolvedAppId == "com.rankchord.nuwa") "Nuwa" else "Nuwa 原生"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
