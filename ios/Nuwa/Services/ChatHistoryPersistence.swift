@@ -21,15 +21,30 @@ final class ChatHistoryPersistence {
         if version == 0 {
             let legacy: [ChatSession]
             do {
-                legacy = try decoder.decode([ChatSession].self, from: Data(contentsOf: legacyURL))
+                let rawData = try Data(contentsOf: legacyURL)
+                if let decoded = try? decoder.decode([ChatSession].self, from: rawData) {
+                    legacy = decoded
+                } else {
+                    // Per-session salvage when one element in legacy sessions.json is corrupted
+                    legacy = Self.salvageLegacySessionsArray(from: rawData, decoder: decoder)
+                }
             } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
                 legacy = []
             }
-            var seen = Set<UUID>()
-            let restored = legacy.map(Self.restored)
-            guard restored.allSatisfy({ seen.insert($0.id).inserted }) else {
-                throw CocoaError(.fileReadCorruptFile)
+            // Deduplicate by UUID keeping the most recently updated snapshot instead of failing whole migration
+            var dedupedById: [UUID: ChatSession] = [:]
+            var orderedIds: [UUID] = []
+            for session in legacy.map(Self.restored) {
+                if let existing = dedupedById[session.id] {
+                    if session.updatedAt >= existing.updatedAt {
+                        dedupedById[session.id] = session
+                    }
+                } else {
+                    dedupedById[session.id] = session
+                    orderedIds.append(session.id)
+                }
             }
+            let restored = orderedIds.compactMap { dedupedById[$0] }
             try db.transaction {
                 try db.run("CREATE TABLE sessions (id TEXT PRIMARY KEY NOT NULL, payload BLOB NOT NULL)")
                 try write(restored, removing: [], to: db)
@@ -69,25 +84,54 @@ final class ChatHistoryPersistence {
                 FROM sessions WHERE rowid = ?
                 """) { statement in
                 for row in missing {
-                    try db.check(sqlite3_bind_int64(statement, 1, row))
-                    try db.check(sqlite3_step(statement), expecting: SQLITE_DONE)
-                    // Reset between rows so SQLite drops each parsed message payload.
-                    try db.check(sqlite3_reset(statement))
+                    defer {
+                        sqlite3_reset(statement)
+                        sqlite3_clear_bindings(statement)
+                    }
+                    do {
+                        try db.check(sqlite3_bind_int64(statement, 1, row))
+                        try db.check(sqlite3_step(statement), expecting: SQLITE_DONE)
+                    } catch {
+                        // Skip only the corrupted payload row instead of failing whole catalog rebuild.
+                        Task { @MainActor in
+                            AppLogStore.shared.record(.warn, source: "chatPersistence.catalog", message: "Skipped corrupt rowid=\(row): \(error.localizedDescription)")
+                        }
+                    }
                 }
             }
         }
-        let loaded: [ChatSession] = try db.statement("SELECT metadata FROM session_catalog") { statement in
+        var corruptCatalogSkipped = 0
+        let loaded: [ChatSession] = try db.statement("SELECT id, metadata FROM session_catalog") { statement in
             var sessions = [ChatSession]()
             while true {
                 let result = sqlite3_step(statement)
                 if result == SQLITE_DONE { return sessions }
                 try db.check(result, expecting: SQLITE_ROW)
-                guard let bytes = sqlite3_column_blob(statement, 0) else { throw CocoaError(.fileReadCorruptFile) }
-                let session = try autoreleasepool {
-                    let data = Data(bytes: bytes, count: Int(sqlite3_column_bytes(statement, 0)))
-                    return try decoder.decode(ChatSession.self, from: data).metadataOnly
+                let idText = sqlite3_column_text(statement, 0).map { String(cString: $0) }
+                let decodedSession: ChatSession? = autoreleasepool {
+                    if let bytes = sqlite3_column_blob(statement, 1) {
+                        let data = Data(bytes: bytes, count: Int(sqlite3_column_bytes(statement, 1)))
+                        if let session = try? decoder.decode(ChatSession.self, from: data) {
+                            return session.metadataOnly
+                        }
+                    }
+                    if let idText, let uuid = UUID(uuidString: idText),
+                       let rescued = try? Self.readSession(uuid, from: db) {
+                        return rescued.metadataOnly
+                    }
+                    return nil
                 }
-                sessions.append(session)
+                if let session = decodedSession {
+                    sessions.append(session)
+                } else {
+                    corruptCatalogSkipped += 1
+                }
+            }
+        }
+        if corruptCatalogSkipped > 0 {
+            let skipped = corruptCatalogSkipped
+            Task { @MainActor in
+                AppLogStore.shared.record(.warn, source: "chatPersistence.load", message: "Skipped \(skipped) unreadable session_catalog row(s)")
             }
         }
         // The schema version prevents re-importing the old snapshot even if cleanup fails.
@@ -127,6 +171,35 @@ final class ChatHistoryPersistence {
         for session in changed where session.hasLoadedMessages {
             savedRevisions[session.id] = revisions[session.id] ?? 0
         }
+    }
+
+    func checkpointWalPassive(legacyURL: URL) {
+        if let db = try? Database(url: Self.databaseURL(for: legacyURL)) {
+            _ = try? db.run("PRAGMA wal_checkpoint(PASSIVE)")
+        }
+    }
+
+    private static func salvageLegacySessionsArray(from rawData: Data, decoder: JSONDecoder) -> [ChatSession] {
+        guard let arr = (try? JSONSerialization.jsonObject(with: rawData)) as? [Any] else {
+            return []
+        }
+        var salvaged: [ChatSession] = []
+        var skipped = 0
+        for item in arr {
+            if let itemData = try? JSONSerialization.data(withJSONObject: item),
+               let session = try? decoder.decode(ChatSession.self, from: itemData) {
+                salvaged.append(session)
+            } else {
+                skipped += 1
+            }
+        }
+        if skipped > 0 {
+            let count = skipped
+            Task { @MainActor in
+                AppLogStore.shared.record(.warn, source: "chatPersistence.legacy", message: "Salvaged \(salvaged.count) sessions, skipped \(count) corrupt legacy entries")
+            }
+        }
+        return salvaged
     }
 
     func retainSavedRevision(for id: UUID?) {
@@ -342,9 +415,19 @@ final class ChatHistoryPersistence {
                     if record.hasLoadedMessages {
                         session = record
                     } else {
-                        var loaded = try Self.readSession(record.id, from: db)
-                        loaded.applyMetadata(from: record)
-                        session = loaded
+                        do {
+                            var loaded = try Self.readSession(record.id, from: db)
+                            loaded.applyMetadata(from: record)
+                            session = loaded
+                        } catch {
+                            // CRITICAL SAFETY GUARD: never overwrite an unreadable/corrupt payload with an empty shell
+                            // and never fail the batch for healthy sessions. Keep original blob intact; catalog updates below.
+                            let sid = record.id.uuidString
+                            Task { @MainActor in
+                                AppLogStore.shared.record(.warn, source: "chatPersistence.write", message: "Preserved original payload for unreadable metadata-only session \(sid)")
+                            }
+                            return
+                        }
                     }
                     try db.check(sqlite3_bind_text(statement, 1, session.id.uuidString, -1, transient))
                     let data = try encoder.encode(session)

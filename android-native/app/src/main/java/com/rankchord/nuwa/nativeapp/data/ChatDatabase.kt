@@ -238,26 +238,48 @@ class ChatDatabase(context: Context) : SQLiteOpenHelper(
         return result
     }
 
+    private fun hasSessionRow(db: SQLiteDatabase, id: String): Boolean =
+        db.rawQuery("SELECT 1 FROM sessions WHERE id = ? LIMIT 1", arrayOf(id)).use { it.moveToFirst() }
+
+    private fun saveSingleSessionInTx(db: SQLiteDatabase, session: ChatSession) {
+        val resolved = if (session.hasLoadedMessages) {
+            session
+        } else {
+            val existing = loadSession(session.id)
+            if (existing != null) {
+                existing.applyMetadataFrom(session)
+            } else if (hasSessionRow(db, session.id)) {
+                // CRITICAL SAFETY GUARD: never clobber an existing (potentially corrupted/unreadable) payload_json
+                // with an empty messages=[] shell! Update only indexed metadata columns so original payload survives.
+                val metaValues = ContentValues().apply {
+                    put("title", session.title)
+                    if (session.pinnedAt != null) put("pinned_at", session.pinnedAt) else putNull("pinned_at")
+                    put("updated_at", session.updatedAt)
+                }
+                db.update("sessions", metaValues, "id = ?", arrayOf(session.id))
+                upsertCatalogRow(db, session)
+                return
+            } else {
+                session
+            }
+        }
+        val values = ContentValues().apply {
+            put("id", resolved.id)
+            put("title", resolved.title)
+            if (resolved.pinnedAt != null) put("pinned_at", resolved.pinnedAt) else putNull("pinned_at")
+            put("updated_at", resolved.updatedAt)
+            put("payload_json", encodeSession(resolved))
+        }
+        db.insertWithOnConflict("sessions", null, values, SQLiteDatabase.CONFLICT_REPLACE)
+        upsertCatalogRow(db, resolved)
+        upsertSearchRow(db, resolved)
+    }
+
     fun saveSession(session: ChatSession) {
         val db = writableDatabase
         db.beginTransaction()
         try {
-            val resolved = if (session.hasLoadedMessages) {
-                session
-            } else {
-                val existing = loadSession(session.id)
-                existing?.applyMetadataFrom(session) ?: session
-            }
-            val values = ContentValues().apply {
-                put("id", resolved.id)
-                put("title", resolved.title)
-                if (resolved.pinnedAt != null) put("pinned_at", resolved.pinnedAt) else putNull("pinned_at")
-                put("updated_at", resolved.updatedAt)
-                put("payload_json", encodeSession(resolved))
-            }
-            db.insertWithOnConflict("sessions", null, values, SQLiteDatabase.CONFLICT_REPLACE)
-            upsertCatalogRow(db, resolved)
-            upsertSearchRow(db, resolved)
+            saveSingleSessionInTx(db, session)
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
@@ -270,25 +292,17 @@ class ChatDatabase(context: Context) : SQLiteOpenHelper(
         db.beginTransaction()
         try {
             for (session in sessions) {
-                val resolved = if (session.hasLoadedMessages) {
-                    session
-                } else {
-                    loadSession(session.id)?.applyMetadataFrom(session) ?: session
-                }
-                val values = ContentValues().apply {
-                    put("id", resolved.id)
-                    put("title", resolved.title)
-                    if (resolved.pinnedAt != null) put("pinned_at", resolved.pinnedAt) else putNull("pinned_at")
-                    put("updated_at", resolved.updatedAt)
-                    put("payload_json", encodeSession(resolved))
-                }
-                db.insertWithOnConflict("sessions", null, values, SQLiteDatabase.CONFLICT_REPLACE)
-                upsertCatalogRow(db, resolved)
-                upsertSearchRow(db, resolved)
+                saveSingleSessionInTx(db, session)
             }
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
+        }
+    }
+
+    fun checkpointWalPassive() {
+        runCatching {
+            writableDatabase.rawQuery("PRAGMA wal_checkpoint(PASSIVE)", null).use { it.moveToFirst() }
         }
     }
 
@@ -812,11 +826,13 @@ class ChatDatabase(context: Context) : SQLiteOpenHelper(
             val messages = ArrayList<ChatMessage>(mArr.length())
             for (i in 0 until mArr.length()) {
                 val m = mArr.optJSONObject(i) ?: continue
-                messages.add(decodeMessage(m))
+                runCatching { decodeMessage(m) }.getOrNull()?.let { messages.add(it) }
             }
             val cArr = obj.optJSONArray("compactions")
             val compactions = if (cArr != null) {
-                List(cArr.length()) { idx -> cArr.optJSONObject(idx)?.let { decodeCompactionSpan(it) } }.filterNotNull()
+                List(cArr.length()) { idx ->
+                    cArr.optJSONObject(idx)?.let { runCatching { decodeCompactionSpan(it) }.getOrNull() }
+                }.filterNotNull()
             } else null
 
             val pinnedAt = if (obj.has("pinnedAt") && !obj.isNull("pinnedAt")) obj.optLong("pinnedAt") else null

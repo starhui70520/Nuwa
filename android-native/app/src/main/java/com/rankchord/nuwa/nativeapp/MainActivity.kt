@@ -512,6 +512,11 @@ class MainActivity : ComponentActivity() {
         viewModel.onForeground()
     }
 
+    override fun onStop() {
+        super.onStop()
+        viewModel.flushPersistenceForBackground(blocking = true)
+    }
+
     @Suppress("DEPRECATION")
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)

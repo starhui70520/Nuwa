@@ -82,6 +82,8 @@ private object NuwaSecretVault {
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, iv))
             String(cipher.doFinal(cipherBytes), Charsets.UTF_8) to false
+        }.onFailure { err ->
+            android.util.Log.w("NuwaSecretVault", "AES-GCM decrypt failed (keystore mismatch or corrupted ciphertext): ${err.javaClass.simpleName}")
         }.getOrDefault("" to false)
     }
 }
@@ -175,16 +177,17 @@ class SettingsPrefs(context: Context) {
         )
     }
 
-    fun save(settings: AppSettings) {
-        secrets.edit()
+    fun save(settings: AppSettings, sync: Boolean = false) {
+        val secretEditor = secrets.edit()
             .putString("nuwa_api_key", NuwaSecretVault.encrypt(settings.apiKey))
             .putString("nuwa_dsh_token", NuwaSecretVault.encrypt(settings.dshToken))
             .putString("nuwa_rc_access_token", NuwaSecretVault.encrypt(settings.rcAccessToken))
             .putString("nuwa_rc_refresh_token", NuwaSecretVault.encrypt(settings.rcRefreshToken))
             .putString("nuwa_rc_rankai_api_key", NuwaSecretVault.encrypt(settings.rcRankaiApiKey))
-            .apply()
+        // Secrets always commit synchronously so crash/kill immediately after login or key edit never loses credentials.
+        secretEditor.commit()
 
-        prefs.edit()
+        val prefsEditor = prefs.edit()
             .putString("nuwa.authMode", settings.authMode.key)
             .putString("nuwa.dshAccountLabel", settings.dshAccountLabel)
             .putLong("nuwa.rcAccessExpiresAt", settings.rcAccessExpiresAtSec)
@@ -215,7 +218,7 @@ class SettingsPrefs(context: Context) {
             .putBoolean("nuwa.useClassicTextViewV2", settings.useClassicTextViewForThemeFont)
             .putString("nuwa.cachedBalance", encodeBalance(settings.cachedBalance))
             .putBoolean("nuwa.legacyFreeNoticeDismissed", settings.legacyFreeNoticeDismissed)
-            .apply()
+        if (sync) prefsEditor.commit() else prefsEditor.apply()
     }
 
     fun getLastCheckinDate(userId: String): String =
@@ -256,7 +259,21 @@ class SettingsPrefs(context: Context) {
         prefs.getBoolean("nuwa.legacyWebViewMigratedV1", false)
 
     fun setLegacyWebViewMigrated(done: Boolean) {
-        prefs.edit().putBoolean("nuwa.legacyWebViewMigratedV1", done).apply()
+        prefs.edit().putBoolean("nuwa.legacyWebViewMigratedV1", done).commit()
+    }
+
+    fun isLegacyWebViewOriginMigrated(): Boolean =
+        prefs.getBoolean("nuwa.legacyWebViewOriginMigratedV1", false)
+
+    fun setLegacyWebViewOriginMigrated(done: Boolean) {
+        prefs.edit().putBoolean("nuwa.legacyWebViewOriginMigratedV1", done).commit()
+    }
+
+    fun isLegacyVaultMigrated(): Boolean =
+        prefs.getBoolean("nuwa.legacyVaultMigratedV1", false)
+
+    fun setLegacyVaultMigrated(done: Boolean) {
+        prefs.edit().putBoolean("nuwa.legacyVaultMigratedV1", done).commit()
     }
 
     companion object {

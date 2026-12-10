@@ -18,6 +18,7 @@ android {
         versionName = System.getenv("NUWA_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "0.2.5"
         manifestPlaceholders["appLabel"] = System.getenv("NUWA_APP_LABEL")?.takeIf { it.isNotBlank() }
             ?: if (resolvedAppId == "com.rankchord.nuwa") "Nuwa" else "Nuwa 原生"
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
     val keystoreFileEnv = System.getenv("NUWA_KEYSTORE_FILE")?.takeIf { it.isNotBlank() }?.let { file(it) }
@@ -100,6 +101,8 @@ dependencies {
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")
+    androidTestImplementation("androidx.test.ext:junit:1.2.1")
+    androidTestImplementation("androidx.test:runner:1.6.2")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
 }

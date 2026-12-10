@@ -178,6 +178,22 @@ targets:
         CODE_SIGNING_ALLOWED: $(NUWA_UITEST_SIGN_ALLOWED)
         SWIFT_EMIT_LOC_STRINGS: NO
 
+  NuwaTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: NuwaTests
+    dependencies:
+      - target: Nuwa
+    settings:
+      base:
+        PRODUCT_NAME: NuwaTests
+        PRODUCT_BUNDLE_IDENTIFIER: com.rankchord.nuwa.tests
+        GENERATE_INFOPLIST_FILE: YES
+        CODE_SIGNING_REQUIRED: NO
+        CODE_SIGNING_ALLOWED: NO
+        SWIFT_EMIT_LOC_STRINGS: NO
+
 schemes:
   Nuwa:
     build:
@@ -196,3 +212,13 @@ schemes:
       config: Debug
     archive:
       config: Release
+
+  NuwaTests:
+    build:
+      targets:
+        Nuwa: [build, test]
+        NuwaTests: [test]
+    test:
+      config: Debug
+      targets:
+        - name: NuwaTests

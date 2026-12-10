@@ -537,6 +537,7 @@ final class ChatStore: ObservableObject {
     private var sessionLoadTask: Task<Void, Never>?
     private var activeKeepAliveCount = 0
     private var backgroundTaskId: UIBackgroundTaskIdentifier = .invalid
+    private var flushBackgroundTaskId: UIBackgroundTaskIdentifier = .invalid
 
     private static let persistenceQueue = DispatchQueue(label: "com.rankchord.nuwa.persistence", qos: .utility)
     nonisolated(unsafe) private static let persistence = ChatHistoryPersistence()
@@ -558,6 +559,38 @@ final class ChatStore: ObservableObject {
         if activeKeepAliveCount > 0 {
             armBackgroundTaskIfNeeded()
         }
+        flushPersistenceForBackground()
+    }
+
+    /// Cancels any debounced save timer and forces immediate SQLite WAL flush + active streaming checkpoint
+    /// inside a short-lived UIKit background task so iOS does not suspend the app before disk commit completes.
+    private func flushPersistenceForBackground() {
+        guard !NuwaUITestMode.isStressTestEnabled, historyLoaded else { return }
+        let hasLive = liveReply.message != nil
+        let hasPendingWork = saveWorkItem != nil
+        guard hasLive || hasPendingWork else { return }
+
+        endFlushBackgroundTask()
+        flushBackgroundTaskId = UIApplication.shared.beginBackgroundTask(withName: "NuwaPersistenceFlush") { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.endFlushBackgroundTask()
+            }
+        }
+        scheduleSave(immediate: true, checkpoint: hasLive)
+        let targetURL = Self.storageURL
+        Self.persistenceQueue.async { [weak self] in
+            Self.persistence.checkpointWalPassive(legacyURL: targetURL)
+            Task { @MainActor [weak self] in
+                self?.endFlushBackgroundTask()
+            }
+        }
+    }
+
+    private func endFlushBackgroundTask() {
+        guard flushBackgroundTaskId != .invalid else { return }
+        let taskId = flushBackgroundTaskId
+        flushBackgroundTaskId = .invalid
+        UIApplication.shared.endBackgroundTask(taskId)
     }
 
     func handleForegroundActive() {
@@ -584,6 +617,7 @@ final class ChatStore: ObservableObject {
         guard backgroundTaskId == .invalid else { return }
         backgroundTaskId = UIApplication.shared.beginBackgroundTask(withName: "NuwaStreamReply") { [weak self] in
             Task { @MainActor [weak self] in
+                self?.flushPersistenceForBackground()
                 self?.endBackgroundTaskOnly()
             }
         }

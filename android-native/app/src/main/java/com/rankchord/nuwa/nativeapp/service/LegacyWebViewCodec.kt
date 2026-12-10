@@ -248,7 +248,9 @@ object LegacyWebViewCodec {
         val compactions = if (cArr != null && cArr.length() > 0) {
             val out = ArrayList<CompactionSpan>(cArr.length())
             for (i in 0 until cArr.length()) {
-                cArr.optJSONObject(i)?.let { out.add(decodeLegacyCompactionSpan(it, createdAt)) }
+                cArr.optJSONObject(i)?.let {
+                    runCatching { decodeLegacyCompactionSpan(it, createdAt) }.getOrNull()?.let { span -> out.add(span) }
+                }
             }
             out.takeIf { it.isNotEmpty() }
         } else null
@@ -257,7 +259,7 @@ object LegacyWebViewCodec {
         val messages = ArrayList<ChatMessage>(mArr.length())
         for (i in 0 until mArr.length()) {
             val m = mArr.optJSONObject(i) ?: continue
-            messages.add(decodeLegacyMessage(m, fileNameById, createdAt))
+            runCatching { decodeLegacyMessage(m, fileNameById, createdAt) }.getOrNull()?.let { messages.add(it) }
         }
 
         ChatSession(
@@ -644,6 +646,42 @@ object LegacyWebViewCodec {
 
             else -> null
         }
+    }
+
+    /**
+     * Backfills missing `localFileName` entries on an already-migrated session when a later resumed
+     * pass recovers legacy binary files that were unavailable during an earlier vault-only rescue.
+     * Returns `null` if no missing attachments were filled.
+     */
+    fun backfillMissingAttachments(existing: ChatSession, candidate: ChatSession): ChatSession? {
+        val candidateFilesById = HashMap<String, String>()
+        for (m in candidate.messages) {
+            for (f in m.files) {
+                val local = f.localFileName?.takeIf { it.isNotBlank() }
+                if (local != null) candidateFilesById[f.id] = local
+            }
+        }
+        if (candidateFilesById.isEmpty()) return null
+        var anyChanged = false
+        val updatedMessages = existing.messages.map { m ->
+            if (m.files.isEmpty()) {
+                m
+            } else {
+                var msgChanged = false
+                val nextFiles = m.files.map { f ->
+                    if (f.localFileName.isNullOrBlank()) {
+                        val recovered = candidateFilesById[f.id]
+                        if (recovered != null) {
+                            msgChanged = true
+                            anyChanged = true
+                            f.copy(localFileName = recovered)
+                        } else f
+                    } else f
+                }
+                if (msgChanged) m.copy(files = nextFiles) else m
+            }
+        }
+        return if (anyChanged) existing.copy(messages = updatedMessages, hasLoadedMessages = true) else null
     }
 
     private fun decodeLegacyLocation(raw: String?): UserLocation? {

@@ -85,7 +85,7 @@ class AttachmentStore(private val appContext: Context) {
         val ext = finalName.substringAfterLast('.', "").lowercase().ifBlank { extFromMime(finalMime) }
         val localName = "${sha256Hex(finalBytes).take(24)}_${UUID.randomUUID().toString().take(8)}${if (ext.isNotEmpty()) ".$ext" else ""}"
         val target = File(filesDirectory, localName)
-        FileOutputStream(target).use { it.write(finalBytes) }
+        writeBytesAtomically(target, finalBytes)
         return FileAttachment(
             id = UUID.randomUUID().toString(),
             name = finalName,
@@ -100,15 +100,33 @@ class AttachmentStore(private val appContext: Context) {
         val ext = sniffImageExtension(bytes) ?: hintName.substringAfterLast('.', "jpg").lowercase().ifBlank { "jpg" }
         val name = "${sha256Hex(bytes)}.$ext"
         val target = File(filesDirectory, name)
-        if (!target.exists()) {
-            val tmp = File(filesDirectory, "$name.tmp.${UUID.randomUUID()}")
-            FileOutputStream(tmp).use { it.write(bytes) }
+        if (!target.exists() || target.length() <= 0L) {
+            writeBytesAtomically(target, bytes)
+        }
+        return name
+    }
+
+    private fun writeBytesAtomically(target: File, bytes: ByteArray) {
+        val parent = target.parentFile ?: filesDirectory
+        parent.mkdirs()
+        val tmp = File(parent, "${target.name}.tmp.${UUID.randomUUID()}")
+        try {
+            FileOutputStream(tmp).use { fos ->
+                fos.write(bytes)
+                fos.flush()
+                runCatching { fos.fd.sync() }
+            }
+            if (target.exists() && !tmp.renameTo(target)) {
+                target.delete()
+            }
             if (!tmp.renameTo(target)) {
                 tmp.copyTo(target, overwrite = true)
                 tmp.delete()
             }
+        } catch (t: Throwable) {
+            runCatching { tmp.delete() }
+            throw t
         }
-        return name
     }
 
     suspend fun importFromUri(uri: Uri): FileAttachment = withContext(Dispatchers.IO) {

@@ -93,6 +93,35 @@ jobs:
             echo "can_upload=false" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Run iOS durability unit tests on Simulator
+        working-directory: ios
+        run: |
+          SIM_ID=$(xcrun simctl list devices available -j | python3 -c "
+          import json, sys
+          data = json.load(sys.stdin)
+          for runtime, devs in sorted(data.get('devices', {}).items(), reverse=True):
+              if 'iOS' not in runtime: continue
+              for d in devs:
+                  if d.get('isAvailable') and 'iPhone' in d.get('name', ''):
+                      print(d['udid'])
+                      sys.exit(0)
+          ")
+          if [ -z "$SIM_ID" ]; then
+            echo "No available iPhone Simulator found"
+            exit 1
+          fi
+          echo "Running NuwaTests on Simulator UDID=$SIM_ID"
+          xcodebuild \
+            -project Nuwa.xcodeproj \
+            -scheme NuwaTests \
+            -configuration Debug \
+            -destination "id=${SIM_ID}" \
+            -derivedDataPath build/sim-tests \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            test
+
       - name: Build unsigned native iOS app
         working-directory: ios
         run: |

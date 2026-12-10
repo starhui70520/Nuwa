@@ -47,6 +47,10 @@ data class LegacyMigrationResult(
     val filesMigrated: Int = 0,
     val sessionsMigrated: Int = 0,
     val vaultRescued: Int = 0,
+    val filesFailed: Int = 0,
+    val sessionsFailed: Int = 0,
+    val vaultCorruptSkipped: Int = 0,
+    val webViewIncomplete: Boolean = false,
     val error: String? = null,
 )
 
@@ -102,10 +106,24 @@ object LegacyWebViewMigrator {
         val hasVault = hasVaultFiles(context)
         val hasWv = hasWebViewStorage(context)
         if (!hasVault && !hasWv) {
+            prefs.setLegacyWebViewOriginMigrated(true)
+            prefs.setLegacyVaultMigrated(true)
+            prefs.setLegacyWebViewMigrated(true)
+            return false
+        }
+        val needWv = hasWv && !prefs.isLegacyWebViewOriginMigrated()
+        val needVault = hasVault && !prefs.isLegacyVaultMigrated()
+        if (!needWv && !needVault) {
             prefs.setLegacyWebViewMigrated(true)
             return false
         }
         return true
+    }
+
+    fun resetMigrationFlags(prefs: SettingsPrefs) {
+        prefs.setLegacyWebViewOriginMigrated(false)
+        prefs.setLegacyVaultMigrated(false)
+        prefs.setLegacyWebViewMigrated(false)
     }
 
     suspend fun migrateIfNeeded(
@@ -123,34 +141,42 @@ object LegacyWebViewMigrator {
         val appCtx = context.applicationContext
         val hasWv = hasWebViewStorage(appCtx)
         val hasVault = hasVaultFiles(appCtx)
+        val needWv = hasWv && !prefs.isLegacyWebViewOriginMigrated()
+        val needVault = hasVault && !prefs.isLegacyVaultMigrated()
         logStore.record(
             AppLogLevel.INFO,
             "legacyMigration",
-            "Starting legacy WebView upgrade migration (hasWebView=$hasWv, hasVault=$hasVault)",
+            "Starting legacy WebView upgrade migration (hasWebView=$hasWv needWv=$needWv, hasVault=$hasVault needVault=$needVault)",
         )
         onProgress(LegacyMigrationProgress(stage = "checking"))
 
-        // Pre-index any already-migrated `legacy_<safeKey>.*` files for stateless crash-resume!
+        // Clean up any partial `.tmp` files from an earlier crashed run & pre-index intact `legacy_<stem>.*` files!
         val migratedFileMap = ConcurrentHashMap<String, String>()
         val existingByStem = ConcurrentHashMap<String, String>()
         withContext(Dispatchers.IO) {
             attachmentStore.filesDirectory.listFiles()?.forEach { f ->
-                if (f.isFile && f.name.startsWith("legacy_") && !f.name.endsWith(".tmp")) {
-                    val noPrefix = f.name.removePrefix("legacy_")
-                    val stem = noPrefix.substringBeforeLast('.', noPrefix)
-                    existingByStem[stem] = f.name
+                if (!f.isFile || !f.name.startsWith("legacy_")) return@forEach
+                if (f.name.endsWith(".tmp") || f.length() <= 0L) {
+                    runCatching { f.delete() }
+                    return@forEach
                 }
+                val noPrefix = f.name.removePrefix("legacy_")
+                val stem = noPrefix.substringBeforeLast('.', noPrefix)
+                existingByStem[stem] = f.name
             }
         }
 
         var settingsImported = false
         val filesMigrated = AtomicInteger(0)
         val sessionsMigrated = AtomicInteger(0)
+        val filesFailed = AtomicInteger(0)
+        val sessionsFailed = AtomicInteger(0)
         var webViewError: String? = null
-        var webViewSucceeded = !hasWv
+        var webViewSucceeded = !needWv
 
-        if (hasWv) {
+        if (needWv) {
             val origins = resolveOriginsToProbe(appCtx)
+            var allOriginsOk = true
             for (origin in origins) {
                 val res = extractFromWebViewOrigin(
                     context = appCtx,
@@ -163,20 +189,27 @@ object LegacyWebViewMigrator {
                     existingByStem = existingByStem,
                     filesMigrated = filesMigrated,
                     sessionsMigrated = sessionsMigrated,
+                    filesFailed = filesFailed,
+                    sessionsFailed = sessionsFailed,
                     onProgress = onProgress,
                 )
                 if (res.settingsImported) settingsImported = true
-                if (res.succeeded) {
-                    webViewSucceeded = true
-                } else if (res.error != null) {
-                    webViewError = res.error
+                if (!res.succeeded) {
+                    allOriginsOk = false
+                    if (res.error != null) webViewError = res.error
                 }
+            }
+            webViewSucceeded = allOriginsOk
+            if (webViewSucceeded) {
+                prefs.setLegacyWebViewOriginMigrated(true)
             }
         }
 
         // Dual-source merger & safety net: sweep native `files/nuwa_vault/sessions/*.json.gz`
         var vaultRescued = 0
-        if (hasVault) {
+        var vaultCorruptSkipped = 0
+        var vaultSucceeded = !needVault
+        if (needVault || (needWv && webViewSucceeded && existingByStem.isNotEmpty())) {
             onProgress(
                 LegacyMigrationProgress(
                     stage = "vault",
@@ -184,36 +217,53 @@ object LegacyWebViewMigrator {
                     sessionsDone = sessionsMigrated.get(),
                 )
             )
-            vaultRescued = withContext(Dispatchers.IO) {
-                migrateFromSessionVault(
-                    context = appCtx,
-                    db = db,
-                    migratedFileMap = migratedFileMap,
-                    existingByStem = existingByStem,
-                    logStore = logStore,
-                ) { done, total ->
-                    onProgress(
-                        LegacyMigrationProgress(
-                            stage = "vault",
-                            filesDone = filesMigrated.get(),
-                            sessionsDone = sessionsMigrated.get() + done,
-                            sessionsTotal = sessionsMigrated.get() + total,
+            val vaultOutcome = withContext(Dispatchers.IO) {
+                runCatching {
+                    migrateFromSessionVault(
+                        context = appCtx,
+                        db = db,
+                        migratedFileMap = migratedFileMap,
+                        existingByStem = existingByStem,
+                        logStore = logStore,
+                    ) { done, total ->
+                        onProgress(
+                            LegacyMigrationProgress(
+                                stage = "vault",
+                                filesDone = filesMigrated.get(),
+                                sessionsDone = sessionsMigrated.get() + done,
+                                sessionsTotal = sessionsMigrated.get() + total,
+                            )
                         )
-                    )
+                    }
                 }
+            }
+            vaultOutcome.onSuccess { (rescued, corruptSkipped) ->
+                vaultRescued = rescued
+                vaultCorruptSkipped = corruptSkipped
+                vaultSucceeded = true
+                prefs.setLegacyVaultMigrated(true)
+            }.onFailure { e ->
+                vaultSucceeded = false
+                logStore.record(AppLogLevel.ERROR, "legacyMigration.vault", e.message ?: "vault sweep failed")
             }
         }
 
         val totalSessions = sessionsMigrated.get() + vaultRescued
-        val shouldMarkDone = webViewSucceeded || vaultRescued > 0 || !hasWv
-        if (shouldMarkDone) {
+        // CRITICAL SAFETY RULE: NEVER mark full migration complete if WebView extraction failed/crashed!
+        // Vault-only rescue recovers text immediately while keeping WebView eligible to resume on next launch
+        // so user credentials & IndexedDB image attachments are never permanently abandoned.
+        val allRequiredDone = (!hasWv || prefs.isLegacyWebViewOriginMigrated()) &&
+            (!hasVault || prefs.isLegacyVaultMigrated())
+        if (allRequiredDone) {
             prefs.setLegacyWebViewMigrated(true)
         }
         logStore.record(
             AppLogLevel.INFO,
             "legacyMigration",
             "Legacy migration finished: settings=$settingsImported files=${filesMigrated.get()} " +
-                "idbSessions=${sessionsMigrated.get()} vaultRescued=$vaultRescued webViewOk=$webViewSucceeded err=$webViewError",
+                "filesFailed=${filesFailed.get()} idbSessions=${sessionsMigrated.get()} " +
+                "sessionsFailed=${sessionsFailed.get()} vaultRescued=$vaultRescued " +
+                "vaultCorrupt=$vaultCorruptSkipped webViewOk=$webViewSucceeded allDone=$allRequiredDone err=$webViewError",
         )
         return LegacyMigrationResult(
             ran = true,
@@ -221,6 +271,10 @@ object LegacyWebViewMigrator {
             filesMigrated = filesMigrated.get(),
             sessionsMigrated = totalSessions,
             vaultRescued = vaultRescued,
+            filesFailed = filesFailed.get(),
+            sessionsFailed = sessionsFailed.get(),
+            vaultCorruptSkipped = vaultCorruptSkipped,
+            webViewIncomplete = hasWv && !prefs.isLegacyWebViewOriginMigrated(),
             error = webViewError,
         )
     }
@@ -265,6 +319,8 @@ object LegacyWebViewMigrator {
         private val existingByStem: ConcurrentHashMap<String, String>,
         private val filesMigrated: AtomicInteger,
         private val sessionsMigrated: AtomicInteger,
+        private val filesFailed: AtomicInteger,
+        private val sessionsFailed: AtomicInteger,
         private val settingsImportedFlag: AtomicBoolean,
         private val lastActivityMs: AtomicLong,
         private val doneSignal: CompletableDeferred<Pair<Boolean, String?>>,
@@ -274,6 +330,7 @@ object LegacyWebViewMigrator {
         private val totalFilesHint = AtomicInteger(0)
         private val totalSessionsHint = AtomicInteger(0)
         private val openFileStreams = HashMap<String, Pair<File, FileOutputStream>>()
+        private val failedFileIds = HashSet<String>()
         private val fileMetaMime = HashMap<String, String>()
         private val openSessionBuffers = HashMap<String, StringBuilder>()
 
@@ -294,10 +351,21 @@ object LegacyWebViewMigrator {
                 override val entries: Set<Map.Entry<String, String>> get() = emptySet()
                 override fun get(key: String): String? = resolveKnownFileName(key)
             }
-            val converted = LegacyWebViewCodec.convertLegacySession(rawJson, lookup) ?: return
+            val converted = LegacyWebViewCodec.convertLegacySession(rawJson, lookup)
+            if (converted == null) {
+                sessionsFailed.incrementAndGet()
+                return
+            }
             val existingUpdatedAt = db.getSessionUpdatedAt(converted.id)
             if (existingUpdatedAt == null || converted.updatedAt > existingUpdatedAt) {
                 db.saveSession(converted)
+            } else {
+                // If an earlier vault-only rescue saved this session without attachments, backfill recovered localFileNames!
+                val existingSession = db.loadSession(converted.id)
+                val backfilled = existingSession?.let { LegacyWebViewCodec.backfillMissingAttachments(it, converted) }
+                if (backfilled != null) {
+                    db.saveSession(backfilled)
+                }
             }
             val done = sessionsMigrated.incrementAndGet()
             onProgress(
@@ -320,6 +388,7 @@ object LegacyWebViewMigrator {
                 openFileStreams.clear()
                 openSessionBuffers.clear()
                 fileMetaMime.clear()
+                failedFileIds.clear()
             }
         }
 
@@ -339,7 +408,7 @@ object LegacyWebViewMigrator {
                         val cur = prefs.load()
                         val (merged, changed) = LegacyWebViewCodec.mergeLegacySettings(cur, map)
                         if (changed) {
-                            prefs.save(merged)
+                            prefs.save(merged, sync = true)
                             settingsImportedFlag.set(true)
                         }
                         onProgress(LegacyMigrationProgress(stage = "settings"))
@@ -376,14 +445,20 @@ object LegacyWebViewMigrator {
         fun beginFile(fileId: String, mimeType: String) {
             touch()
             synchronized(lock) {
+                failedFileIds.remove(fileId)
                 runCatching {
                     val stem = LegacyWebViewCodec.safeLegacyFileKey(fileId)
                     val tmp = File(attachmentStore.filesDirectory, "legacy_$stem.tmp")
-                    openFileStreams.remove(fileId)?.second?.let { runCatching { it.close() } }
+                    openFileStreams.remove(fileId)?.let { (oldTmp, oldFos) ->
+                        runCatching { oldFos.close() }
+                        runCatching { oldTmp.delete() }
+                    }
                     fileMetaMime[fileId] = mimeType
                     openFileStreams[fileId] = tmp to FileOutputStream(tmp)
                 }.onFailure { e ->
-                    logStore.record(AppLogLevel.WARN, "legacyMigration.file", e.message ?: "beginFile err")
+                    failedFileIds.add(fileId)
+                    filesFailed.incrementAndGet()
+                    logStore.record(AppLogLevel.WARN, "legacyMigration.file", "beginFile($fileId): ${e.message}")
                 }
             }
         }
@@ -393,26 +468,60 @@ object LegacyWebViewMigrator {
             touch()
             if (base64Chunk.isEmpty()) return
             synchronized(lock) {
+                if (fileId in failedFileIds) return
                 val pair = openFileStreams[fileId] ?: return
                 runCatching {
+                    require(isValidBase64Chunk(base64Chunk)) { "malformed base64 chunk" }
                     val bytes = Base64.decode(base64Chunk, Base64.DEFAULT)
                     if (bytes.isNotEmpty()) pair.second.write(bytes)
                 }.onFailure { e ->
-                    logStore.record(AppLogLevel.WARN, "legacyMigration.file", e.message ?: "writeChunk err")
+                    // Abort immediately so a truncated/corrupted `.tmp` can NEVER be promoted by finishFile()!
+                    failedFileIds.add(fileId)
+                    openFileStreams.remove(fileId)
+                    fileMetaMime.remove(fileId)
+                    runCatching { pair.second.close() }
+                    runCatching { pair.first.delete() }
+                    filesFailed.incrementAndGet()
+                    logStore.record(AppLogLevel.WARN, "legacyMigration.file", "writeChunk($fileId): ${e.message}")
                 }
             }
+        }
+
+        private fun isValidBase64Chunk(chunk: String): Boolean {
+            if (chunk.length % 4 != 0) return false
+            for (i in 0 until chunk.length) {
+                val c = chunk[i]
+                val ok = (c in 'A'..'Z') || (c in 'a'..'z') || (c in '0'..'9') || c == '+' || c == '/' || c == '='
+                if (!ok) return false
+            }
+            return true
         }
 
         @JavascriptInterface
         fun finishFile(fileId: String) {
             touch()
             synchronized(lock) {
+                if (failedFileIds.remove(fileId)) {
+                    openFileStreams.remove(fileId)?.let { (t, s) ->
+                        runCatching { s.close() }
+                        runCatching { t.delete() }
+                    }
+                    fileMetaMime.remove(fileId)
+                    return
+                }
                 val pair = openFileStreams.remove(fileId) ?: return
                 val mime = fileMetaMime.remove(fileId).orEmpty()
                 val (tmp, fos) = pair
                 runCatching {
                     fos.flush()
+                    runCatching { fos.fd.sync() }
                     fos.close()
+                    if (!tmp.exists() || tmp.length() <= 0L) {
+                        runCatching { tmp.delete() }
+                        filesFailed.incrementAndGet()
+                        logStore.record(AppLogLevel.WARN, "legacyMigration.file", "finishFile($fileId): empty output rejected")
+                        return@runCatching
+                    }
                     val header = ByteArray(16)
                     val readLen = FileInputStream(tmp).use { it.read(header) }.coerceAtLeast(0)
                     val sniffedExt = sniffExtensionFromHeader(header, readLen)
@@ -441,9 +550,29 @@ object LegacyWebViewMigrator {
                 }.onFailure { e ->
                     runCatching { fos.close() }
                     runCatching { tmp.delete() }
-                    logStore.record(AppLogLevel.WARN, "legacyMigration.file", e.message ?: "finishFile err")
+                    filesFailed.incrementAndGet()
+                    logStore.record(AppLogLevel.WARN, "legacyMigration.file", "finishFile($fileId): ${e.message}")
                 }
             }
+        }
+
+        @JavascriptInterface
+        fun onRecordError(kind: String, key: String, msg: String) {
+            touch()
+            if (kind == "file") {
+                synchronized(lock) {
+                    failedFileIds.add(key)
+                    openFileStreams.remove(key)?.let { (t, s) ->
+                        runCatching { s.close() }
+                        runCatching { t.delete() }
+                    }
+                    fileMetaMime.remove(key)
+                }
+                filesFailed.incrementAndGet()
+            } else {
+                sessionsFailed.incrementAndGet()
+            }
+            logStore.record(AppLogLevel.WARN, "legacyMigration.$kind", "$key: $msg")
         }
 
         @JavascriptInterface
@@ -451,7 +580,8 @@ object LegacyWebViewMigrator {
             touch()
             synchronized(lock) {
                 runCatching { persistLegacySession(rawJson) }.onFailure { e ->
-                    logStore.record(AppLogLevel.WARN, "legacyMigration.sess", e.message ?: "saveSession err")
+                    sessionsFailed.incrementAndGet()
+                    logStore.record(AppLogLevel.WARN, "legacyMigration.sess", "saveSession($sessionId): ${e.message}")
                 }
             }
         }
@@ -478,7 +608,8 @@ object LegacyWebViewMigrator {
             synchronized(lock) {
                 val sb = openSessionBuffers.remove(sessionId) ?: return
                 runCatching { persistLegacySession(sb.toString()) }.onFailure { e ->
-                    logStore.record(AppLogLevel.WARN, "legacyMigration.sess", e.message ?: "finishSession err")
+                    sessionsFailed.incrementAndGet()
+                    logStore.record(AppLogLevel.WARN, "legacyMigration.sess", "finishSession($sessionId): ${e.message}")
                 }
             }
         }
@@ -508,6 +639,8 @@ object LegacyWebViewMigrator {
         existingByStem: ConcurrentHashMap<String, String>,
         filesMigrated: AtomicInteger,
         sessionsMigrated: AtomicInteger,
+        filesFailed: AtomicInteger,
+        sessionsFailed: AtomicInteger,
         onProgress: (LegacyMigrationProgress) -> Unit,
     ): OriginExtractResult {
         val doneSignal = CompletableDeferred<Pair<Boolean, String?>>()
@@ -523,6 +656,8 @@ object LegacyWebViewMigrator {
             existingByStem = existingByStem,
             filesMigrated = filesMigrated,
             sessionsMigrated = sessionsMigrated,
+            filesFailed = filesFailed,
+            sessionsFailed = sessionsFailed,
             settingsImportedFlag = settingsImportedFlag,
             lastActivityMs = lastActivityMs,
             doneSignal = doneSignal,
@@ -610,10 +745,10 @@ object LegacyWebViewMigrator {
         existingByStem: ConcurrentHashMap<String, String>,
         logStore: AppLogStore,
         onProgress: (done: Int, total: Int) -> Unit,
-    ): Int {
+    ): Pair<Int, Int> {
         val dir = vaultSessionsDir(context)
         val gzFiles = dir.listFiles()?.filter { it.isFile && it.name.endsWith(".json.gz") }.orEmpty()
-        if (gzFiles.isEmpty()) return 0
+        if (gzFiles.isEmpty()) return 0 to 0
 
         val lookup = object : AbstractMap<String, String>() {
             override val entries: Set<Map.Entry<String, String>> get() = emptySet()
@@ -625,21 +760,40 @@ object LegacyWebViewMigrator {
         }
 
         var rescued = 0
+        var corruptSkipped = 0
         gzFiles.forEachIndexed { idx, file ->
             runCatching {
-                val rawJson = readGzipUtf8(file) ?: return@runCatching
-                val converted = LegacyWebViewCodec.convertLegacySession(rawJson, lookup) ?: return@runCatching
+                val rawJson = readGzipUtf8(file)
+                if (rawJson.isNullOrBlank()) {
+                    corruptSkipped += 1
+                    logStore.record(AppLogLevel.WARN, "legacyMigration.vault", "${file.name}: unreadable or empty gzip")
+                    return@runCatching
+                }
+                val converted = LegacyWebViewCodec.convertLegacySession(rawJson, lookup)
+                if (converted == null) {
+                    corruptSkipped += 1
+                    logStore.record(AppLogLevel.WARN, "legacyMigration.vault", "${file.name}: invalid session json")
+                    return@runCatching
+                }
                 val existingUpdatedAt = db.getSessionUpdatedAt(converted.id)
                 if (existingUpdatedAt == null || converted.updatedAt > existingUpdatedAt) {
                     db.saveSession(converted)
                     rescued += 1
+                } else {
+                    val existingSession = db.loadSession(converted.id)
+                    val backfilled = existingSession?.let { LegacyWebViewCodec.backfillMissingAttachments(it, converted) }
+                    if (backfilled != null) {
+                        db.saveSession(backfilled)
+                        rescued += 1
+                    }
                 }
             }.onFailure { e ->
+                corruptSkipped += 1
                 logStore.record(AppLogLevel.WARN, "legacyMigration.vault", "${file.name}: ${e.message}")
             }
             onProgress(idx + 1, gzFiles.size)
         }
-        return rescued
+        return rescued to corruptSkipped
     }
 
     private fun readGzipUtf8(file: File): String? = runCatching {
@@ -727,20 +881,31 @@ object LegacyWebViewMigrator {
           }
 
           async function getAllKeys(db, storeName) {
-            const tx = db.transaction(storeName, 'readonly');
-            const store = tx.objectStore(storeName);
-            if (typeof store.getAllKeys === 'function') {
-              return await reqToPromise(store.getAllKeys());
-            }
-            return await new Promise((resolve, reject) => {
+            try {
+              const tx = db.transaction(storeName, 'readonly');
+              const store = tx.objectStore(storeName);
+              if (typeof store.getAllKeys === 'function') {
+                return await reqToPromise(store.getAllKeys());
+              }
+            } catch (_) {}
+            return await new Promise((resolve) => {
               const out = [];
-              const curReq = store.openKeyCursor();
-              curReq.onsuccess = (e) => {
-                const cur = e.target.result;
-                if (cur) { out.push(cur.key); cur.continue(); }
-                else resolve(out);
-              };
-              curReq.onerror = () => reject(curReq.error || new Error('key cursor failed'));
+              try {
+                const tx = db.transaction(storeName, 'readonly');
+                const curReq = tx.objectStore(storeName).openKeyCursor();
+                curReq.onsuccess = (e) => {
+                  const cur = e.target.result;
+                  if (cur) {
+                    out.push(cur.key);
+                    try { cur.continue(); } catch (_) { resolve(out); }
+                  } else {
+                    resolve(out);
+                  }
+                };
+                curReq.onerror = () => resolve(out);
+              } catch (_) {
+                resolve(out);
+              }
             });
           }
 
@@ -795,7 +960,9 @@ object LegacyWebViewMigrator {
                     }
                   }
                   bridge.finishFile(key);
-                } catch (_) {}
+                } catch (err) {
+                  bridge.onRecordError('file', key, String(err && err.message ? err.message : err));
+                }
               }
 
               // 4. Stream sessions one by one (chunked if > 400K chars to handle 1,000-round mega sessions!)
@@ -814,7 +981,9 @@ object LegacyWebViewMigrator {
                     }
                     bridge.finishSession(key);
                   }
-                } catch (_) {}
+                } catch (err) {
+                  bridge.onRecordError('session', key, String(err && err.message ? err.message : err));
+                }
               }
             } finally {
               try { db.close(); } catch (_) {}

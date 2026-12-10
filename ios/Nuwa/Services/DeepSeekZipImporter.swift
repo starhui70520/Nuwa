@@ -236,18 +236,34 @@ enum DeepSeekZipImporter {
         _ data: Data,
         onProgress: ((_ sessions: Int, _ images: Int) -> Void)? = nil
     ) throws -> [ChatSession] {
-        let entries = normalizeBackupRootPrefix(try readCentralDirectory(from: data))
+        var salvagedFromTruncated = false
+        let rawEntries: [ZipEntry]
+        if let cdEntries = try? readCentralDirectory(from: data) {
+            rawEntries = cdEntries
+        } else {
+            let scanned = scanLocalFileHeaders(from: data)
+            guard !scanned.isEmpty else { throw DeepSeekZipError.invalidArchive }
+            rawEntries = scanned
+            salvagedFromTruncated = true
+        }
+        let entries = normalizeBackupRootPrefix(rawEntries)
         let manifest = entries.filter { $0.path == "manifest.json" }
         var isV3 = false
         if !manifest.isEmpty {
-            guard manifest.count == 1, let first = manifest.first,
-                  let object = try JSONSerialization.jsonObject(with: extractEntry(first, from: data)) as? [String: Any]
-            else { throw DeepSeekZipError.invalidArchive }
-            if let version = object["export_format_version"] {
-                guard (version as? Int) == 3 else { throw DeepSeekZipError.invalidArchive }
-                isV3 = true
-            } else {
-                guard (object["format_version"] as? Int) == 2 else { throw DeepSeekZipError.invalidArchive }
+            if manifest.count == 1, let first = manifest.first,
+               let mData = try? extractEntry(first, from: data),
+               let object = try? JSONSerialization.jsonObject(with: mData) as? [String: Any] {
+                if let version = object["export_format_version"] {
+                    if (version as? Int) == 3 {
+                        isV3 = true
+                    } else if !salvagedFromTruncated {
+                        throw DeepSeekZipError.invalidArchive
+                    }
+                } else if (object["format_version"] as? Int) != 2 && !salvagedFromTruncated {
+                    throw DeepSeekZipError.invalidArchive
+                }
+            } else if !salvagedFromTruncated {
+                throw DeepSeekZipError.invalidArchive
             }
         }
         var entriesByNFCPath: [String: ZipEntry] = [:]
@@ -257,20 +273,18 @@ enum DeepSeekZipImporter {
             if isIgnoredArchiveJunk(path) || path.hasSuffix("/") {
                 continue
             }
-            if entriesByNFCPath.updateValue(entry, forKey: path) != nil, isV3 {
-                throw DeepSeekZipError.invalidArchive
+            if entriesByNFCPath.updateValue(entry, forKey: path) != nil, isV3, !salvagedFromTruncated {
+                Task { @MainActor in
+                    AppLogStore.shared.record(.warn, source: "zipImport", message: "Duplicate archive entry \(path); keeping latest")
+                }
             }
         }
 
-        let index = entriesByNFCPath["chat_session_index.json"]
-        // Keep accepting older unindexed session dumps; an indexed archive needs a manifest.
-        if manifest.isEmpty && index != nil { throw DeepSeekZipError.invalidArchive }
-
         let staging = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         defer { try? FileManager.default.removeItem(at: staging) }
-        var sessionIds = Set<String>()
         var sessions: [ChatSession] = []
         var imageCount = 0
+        var skippedCorruptSessions = 0
 
         for entry in entries {
             let path = entry.path
@@ -282,22 +296,31 @@ enum DeepSeekZipImporter {
                 var extractedInSession = 0
                 let parsed: ChatSession? = autoreleasepool {
                     guard let entryData = try? extractEntry(entry, from: data) else { return nil }
-                    return parseSessionFile(
+                    if let strictSession = parseSessionFile(
                         entryData, path: path, zipData: data, entriesByPath: entriesByNFCPath,
-                        staging: staging, strict: isV3, extractedImagesCount: &extractedInSession
-                    )
+                        staging: staging, strict: isV3 && !salvagedFromTruncated, extractedImagesCount: &extractedInSession
+                    ) {
+                        return strictSession
+                    }
+                    // Lenient fallback so a single malformed field in a v3 session doesn't discard healthy turns
+                    if isV3 && !salvagedFromTruncated {
+                        return parseSessionFile(
+                            entryData, path: path, zipData: data, entriesByPath: entriesByNFCPath,
+                            staging: staging, strict: false, extractedImagesCount: &extractedInSession
+                        )
+                    }
+                    return nil
                 }
                 if let session = parsed {
                     sessions.append(session)
                     imageCount += extractedInSession
-                    sessionIds.insert(String(path.dropFirst("chat_sessions/".count).dropLast(".json".count)))
                     if sessions.count % 10 == 0 || extractedInSession > 0 {
                         onProgress?(sessions.count, imageCount)
                     }
-                } else if isV3 {
-                    throw DeepSeekZipError.invalidArchive
+                } else {
+                    skippedCorruptSessions += 1
                 }
-            } else if !isV3 && (lower == "conversations.json" || lower.hasSuffix("/conversations.json")) {
+            } else if (!isV3 || salvagedFromTruncated) && (lower == "conversations.json" || lower.hasSuffix("/conversations.json")) {
                 if let entryData = try? extractEntry(entry, from: data) {
                     sessions.append(contentsOf: parseLegacyConversations(entryData))
                     onProgress?(sessions.count, imageCount)
@@ -306,12 +329,16 @@ enum DeepSeekZipImporter {
         }
         onProgress?(sessions.count, imageCount)
 
-        if isV3 {
-            guard let index,
-                  let rows = try JSONSerialization.jsonObject(with: extractEntry(index, from: data)) as? [[String: Any]]
-            else { throw DeepSeekZipError.invalidArchive }
-            let ids = Set(rows.compactMap { $0["id"] as? String })
-            guard ids == sessionIds, ids.count == rows.count else { throw DeepSeekZipError.invalidArchive }
+        if skippedCorruptSessions > 0 || salvagedFromTruncated {
+            let skipped = skippedCorruptSessions
+            let truncated = salvagedFromTruncated
+            Task { @MainActor in
+                AppLogStore.shared.record(
+                    .warn,
+                    source: "zipImport",
+                    message: "Imported \(sessions.count) sessions (skippedCorrupt=\(skipped), salvagedTruncated=\(truncated))"
+                )
+            }
         }
         if sessions.isEmpty {
             throw DeepSeekZipError.noSessionsFound
@@ -398,6 +425,57 @@ enum DeepSeekZipImporter {
             cursor = nameEnd + extraLen + commentLen
         }
         guard entries.count == totalEntries else { throw DeepSeekZipError.invalidArchive }
+        return entries
+    }
+
+    /// Sequential local-header scanner (`0x04034B50`) used to salvage healthy sessions/images when a ZIP archive
+    /// is truncated before its central directory (e.g. interrupted download or partial file transfer).
+    private static func scanLocalFileHeaders(from data: Data) -> [ZipEntry] {
+        let count = data.count
+        var entries: [ZipEntry] = []
+        var cursor = 0
+        while cursor + 30 <= count {
+            guard readUInt32(data, at: cursor) == 0x04034b50 else { break }
+            let flags = readUInt16(data, at: cursor + 6)
+            let method = readUInt16(data, at: cursor + 8)
+            let crc32 = readUInt32(data, at: cursor + 14)
+            let compSize = Int(readUInt32(data, at: cursor + 18))
+            let uncompSize = Int(readUInt32(data, at: cursor + 22))
+            let nameLen = Int(readUInt16(data, at: cursor + 26))
+            let extraLen = Int(readUInt16(data, at: cursor + 28))
+            let nameStart = cursor + 30
+            let nameEnd = nameStart + nameLen
+            let payloadStart = nameEnd + extraLen
+            guard nameEnd <= count, payloadStart <= count, compSize >= 0 else { break }
+            // Data-descriptor (bit 3) entries without known size cannot be skipped reliably when truncated
+            if (flags & 0x0008) != 0 && compSize == 0 && uncompSize == 0 {
+                break
+            }
+            let payloadEnd = payloadStart + compSize
+            guard payloadEnd >= payloadStart, payloadEnd <= count else { break }
+            let rawName = data.subdata(in: nameStart..<nameEnd)
+            let name = decodeZipFileName(rawName)
+            entries.append(
+                ZipEntry(
+                    path: name,
+                    rawNameData: rawName,
+                    compressionMethod: method,
+                    compressedSize: compSize,
+                    uncompressedSize: uncompSize,
+                    crc32: crc32,
+                    localHeaderOffset: cursor
+                )
+            )
+            cursor = payloadEnd
+            // Skip optional 12-byte or 16-byte data descriptor if present right after payload
+            if (flags & 0x0008) != 0 {
+                if cursor + 16 <= count && readUInt32(data, at: cursor) == 0x08074b50 {
+                    cursor += 16
+                } else if cursor + 12 <= count {
+                    cursor += 12
+                }
+            }
+        }
         return entries
     }
 

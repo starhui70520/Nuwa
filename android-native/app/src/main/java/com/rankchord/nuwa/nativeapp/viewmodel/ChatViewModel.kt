@@ -61,8 +61,10 @@ import com.rankchord.nuwa.nativeapp.service.ReplyBilling
 import com.rankchord.nuwa.nativeapp.service.SpeechService
 import com.rankchord.nuwa.nativeapp.service.SpeechUiState
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -72,9 +74,11 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.io.FileOutputStream
 import java.util.UUID
@@ -175,32 +179,83 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     private val dbWriteDispatcher = Dispatchers.IO.limitedParallelism(1)
+    private val persistScope = CoroutineScope(SupervisorJob() + dbWriteDispatcher)
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     private val streamWorkDispatcher = Dispatchers.Default.limitedParallelism(1)
     private val pendingDbSaves = java.util.concurrent.ConcurrentHashMap<String, ChatSession>()
     private val dbSaveScheduled = java.util.concurrent.atomic.AtomicBoolean(false)
+    @Volatile
+    private var streamingSessionId: String? = null
+
+    private fun drainPendingDbSavesNow() {
+        while (true) {
+            val keys = pendingDbSaves.keys.toList()
+            if (keys.isEmpty()) break
+            for (k in keys) {
+                val latest = pendingDbSaves.remove(k) ?: continue
+                runCatching { db.saveSession(latest) }.onFailure { err ->
+                    logStore.record(AppLogLevel.ERROR, "chatDb.save", "session=$k: ${err.message}")
+                }
+            }
+        }
+    }
 
     private fun scheduleSessionPersist(session: ChatSession) {
         pendingDbSaves[session.id] = session
         if (dbSaveScheduled.compareAndSet(false, true)) {
-            viewModelScope.launch(dbWriteDispatcher) {
+            persistScope.launch {
                 try {
-                    while (true) {
-                        val keys = pendingDbSaves.keys.toList()
-                        if (keys.isEmpty()) break
-                        for (k in keys) {
-                            val latest = pendingDbSaves.remove(k) ?: continue
-                            runCatching { db.saveSession(latest) }
-                        }
-                    }
+                    drainPendingDbSavesNow()
                 } finally {
                     dbSaveScheduled.set(false)
                     if (pendingDbSaves.isNotEmpty()) {
-                        // Drain any save enqueued concurrently right before resetting flag
                         val remaining = pendingDbSaves.keys.firstOrNull()?.let { pendingDbSaves[it] }
                         if (remaining != null) scheduleSessionPersist(remaining)
                     }
                 }
+            }
+        }
+    }
+
+    private fun buildLiveCheckpointSession(sessionId: String, liveMsg: ChatMessage): ChatSession? {
+        val cur = _uiState.value.sessions.firstOrNull { it.id == sessionId && it.hasLoadedMessages } ?: return null
+        val persistedMsg = liveMsg.copy(status = ReplyStatus.STOPPED)
+        val hasTarget = cur.messages.any { it.id == persistedMsg.id }
+        val nextMsgs = if (hasTarget) {
+            cur.messages.map { if (it.id == persistedMsg.id) persistedMsg else it }
+        } else {
+            cur.messages + persistedMsg
+        }
+        return cur.copy(messages = nextMsgs, updatedAt = System.currentTimeMillis())
+    }
+
+    /**
+     * Crash-safe lifecycle flush invoked on Activity `onStop()` and ViewModel `onCleared()`:
+     * snapshots any actively streaming reply (marked STOPPED on disk so users can resume cleanly after kill)
+     * and drains `pendingDbSaves` to SQLite WAL before the OS can suspend or reclaim the process.
+     */
+    fun flushPersistenceForBackground(blocking: Boolean = false) {
+        val live = _liveReply.value
+        val activeStreamSid = streamingSessionId ?: _uiState.value.activeSessionId
+        if (live != null && activeStreamSid != null) {
+            buildLiveCheckpointSession(activeStreamSid, live)?.let { snap ->
+                pendingDbSaves[snap.id] = snap
+            }
+        }
+        if (pendingDbSaves.isEmpty() && !dbSaveScheduled.get()) return
+        if (blocking) {
+            runBlocking {
+                withTimeoutOrNull(2500L) {
+                    withContext(dbWriteDispatcher) {
+                        drainPendingDbSavesNow()
+                        db.checkpointWalPassive()
+                    }
+                }
+            }
+        } else {
+            persistScope.launch {
+                drainPendingDbSavesNow()
+                db.checkpointWalPassive()
             }
         }
     }
@@ -254,13 +309,21 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             if (migResult != null && migResult.ran) {
+                val skippedTotal = migResult.filesFailed + migResult.sessionsFailed + migResult.vaultCorruptSkipped
+                val suffix = when {
+                    migResult.webViewIncomplete -> "（旧版数据尚未全部迁移，下次启动将自动续传）"
+                    skippedTotal > 0 -> "（跳过 $skippedTotal 项损坏数据，旧数据已保留）"
+                    else -> ""
+                }
                 val msg = when {
                     migResult.sessionsMigrated > 0 && migResult.filesMigrated > 0 ->
-                        "已从旧版无损升级 ${migResult.sessionsMigrated} 个对话与 ${migResult.filesMigrated} 个附件"
+                        "已从旧版升级 ${migResult.sessionsMigrated} 个对话与 ${migResult.filesMigrated} 个附件$suffix"
                     migResult.sessionsMigrated > 0 ->
-                        "已从旧版无损升级 ${migResult.sessionsMigrated} 个历史对话"
+                        "已从旧版升级 ${migResult.sessionsMigrated} 个历史对话$suffix"
                     migResult.settingsImported ->
-                        "已自动继承旧版账号与设置"
+                        "已自动继承旧版账号与设置$suffix"
+                    migResult.webViewIncomplete ->
+                        "旧版数据迁移中断，下次打开将自动继续恢复"
                     else -> null
                 }
                 if (msg != null) showToast(msg)
@@ -878,6 +941,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         wantsTitle: Boolean,
     ) {
         streamJob?.cancel()
+        streamingSessionId = sessionId
         _uiState.update { it.copy(isGenerating = true) }
         acquireKeepAlive()
 
@@ -1023,6 +1087,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                             val textBufByPos = HashMap<Int, StringBuilder>()
                             val thinkingBufByPos = HashMap<Int, StringBuilder>()
                             var streamedCharCount = localDraft.content.length + localDraft.reasoning.length
+                            var lastCheckpointMs = System.currentTimeMillis()
+                            var lastCheckpointChars = streamedCharCount
                             var trailingFlushJob: Job? = null
 
                             fun materializeDraft(statusOverride: ReplyStatus = ReplyStatus.STREAMING): ChatMessage {
@@ -1217,6 +1283,15 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                                     lastPublishMs = nowMs
                                     localDraft = materializeDraft()
                                     _liveReply.value = localDraft
+                                    val sinceCkptMs = nowMs - lastCheckpointMs
+                                    val deltaChars = streamedCharCount - lastCheckpointChars
+                                    if (receivedContent && (sinceCkptMs >= 3000L || (deltaChars >= 600 && sinceCkptMs >= 1500L))) {
+                                        lastCheckpointMs = nowMs
+                                        lastCheckpointChars = streamedCharCount
+                                        buildLiveCheckpointSession(sessionId, localDraft)?.let { snap ->
+                                            scheduleSessionPersist(snap)
+                                        }
+                                    }
                                 } else if (trailingFlushJob == null) {
                                     val waitMs = (throttleMs - elapsed).coerceAtLeast(16L)
                                     trailingFlushJob = launch {
@@ -1373,6 +1448,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             } catch (_: CancellationException) {
                 // Handled by stopGenerating
             } finally {
+                if (streamingSessionId == sessionId) {
+                    streamingSessionId = null
+                }
                 if (_uiState.value.isGenerating) {
                     _uiState.update { it.copy(isGenerating = false) }
                     releaseKeepAlive()
@@ -1986,11 +2064,12 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(importingHistory = true, importProgress = ImportProgress("reading")) }
         viewModelScope.launch {
             try {
-                val incoming = withContext(Dispatchers.IO) {
+                val report = withContext(Dispatchers.IO) {
                     if (file.name.lowercase().endsWith(".json")) {
-                        DeepSeekArchiveCodec.importFromJsonBytes(file.readBytes())
+                        val (sessions, skipped) = DeepSeekArchiveCodec.importFromJsonBytesWithStats(file.readBytes())
+                        com.rankchord.nuwa.nativeapp.service.ArchiveImportReport(sessions, skippedSessions = skipped)
                     } else {
-                        DeepSeekArchiveCodec.importFromZipFile(file, attachmentStore) { sessCount, attCount ->
+                        DeepSeekArchiveCodec.importFromZipFileDetailed(file, attachmentStore) { sessCount, attCount ->
                             _uiState.update { it.copy(importProgress = ImportProgress("reading", sessCount, attCount)) }
                         }
                     }
@@ -1998,7 +2077,11 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 if (fromOneClickMigration) {
                     updateSettings { it.copy(oneClickMigrationUsed = true, migrationPromptHandled = true) }
                 }
-                commitImportedSessions(incoming)
+                val extraNotes = mutableListOf<String>()
+                if (report.recoveredFromTruncatedZip) extraNotes.add("已从受损压缩包抢救")
+                if (report.skippedSessions > 0) extraNotes.add("跳过 ${report.skippedSessions} 条损坏对话")
+                if (report.skippedAttachments > 0) extraNotes.add("跳过 ${report.skippedAttachments} 个损坏附件")
+                commitImportedSessions(report.sessions, extraNotes.joinToString("，").ifEmpty { null })
             } catch (e: Exception) {
                 logStore.record(AppLogLevel.ERROR, "import.file", e.message ?: "import failed")
                 showToast(e.message ?: "导入失败，请确认文件为 DeepSeek / Nuwa 导出包")
@@ -2120,7 +2203,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private suspend fun commitImportedSessions(incoming: List<ChatSession>) {
+    private suspend fun commitImportedSessions(incoming: List<ChatSession>, extraNote: String? = null) {
         if (incoming.isEmpty()) {
             showToast("未发现可导入的对话")
             return
@@ -2134,7 +2217,10 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 loadExisting = { s -> db.loadSession(s.id) ?: s },
             )
             val toSave = res.mergedSessions.filter { it.id in res.changedIds }
-            db.saveSessionsBatch(toSave)
+            // Save in bounded chunks so a 2,000-session import never risks giant transaction rollback / OOM
+            toSave.chunked(100).forEach { chunk ->
+                db.saveSessionsBatch(chunk)
+            }
             res
         }
         val activeId = _uiState.value.activeSessionId
@@ -2157,7 +2243,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         if (o.updatedCount > 0) parts.add("更新 ${o.updatedCount}")
         if (o.branchedCount > 0) parts.add("分叉保留 ${o.branchedCount}")
         if (o.skippedCount > 0) parts.add("跳过已有 ${o.skippedCount}")
-        showToast("导入完成：" + parts.joinToString("，").ifEmpty { "已是最新" })
+        val baseMsg = "导入完成：" + parts.joinToString("，").ifEmpty { "已是最新" }
+        showToast(if (!extraNote.isNullOrBlank()) "$baseMsg（$extraNote）" else baseMsg)
         if (o.focusSessionId != null && o.totalChanged > 0) {
             selectSession(o.focusSessionId)
         }
@@ -2620,6 +2707,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         )
 
     override fun onCleared() {
+        flushPersistenceForBackground(blocking = true)
         super.onCleared()
         streamJob?.cancel()
         speechService.release()
