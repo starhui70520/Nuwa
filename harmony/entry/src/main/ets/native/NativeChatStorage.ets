@@ -11,7 +11,7 @@ import { validNativeReadLinks } from './NativeReadLinks';
 import { validNativePrefillBlocks } from './NativeReplyPrefill';
 import { isValidNativeToolTimeline, settleInterruptedNativeToolTimeline } from './NativeToolTimeline';
 import { backupImageIds, pruneBackupImages, removeBackupImage } from './NativeBackupFiles';
-import { yieldNativeTurn } from './NativeDevicePerf';
+import { isHarmonyLowPerfDevice, yieldNativeTurn } from './NativeDevicePerf';
 import {
   NativeCompactionSpan,
   NativeConversation,
@@ -890,6 +890,47 @@ export class NativeChatStorage {
     if (ids.length === 0) return Promise.resolve([]);
     const directory = `${context.filesDir}/${HISTORY_DIRECTORY}`;
     const escapeSensitive = JSON_ESCAPE_SENSITIVE_PATTERN.test(query);
+    // Fast 3-stage zero-false-negative pre-filter using native C++ String.includes (avoids slow ArkJS RegExp
+    // AND avoids multi-MB raw.toLowerCase() full-file string clones in ArkTS heap!):
+    // 1. Caseless query (CJK / digits / symbols): direct raw.includes(query).
+    // 2. Mixed query with a >=2-char caseless anchor (e.g. "_42", "v4.1", CJK+English): check raw.includes(anchor) first!
+    // 3. Cased confirmation: fast raw.includes(query) hit, else 64KB chunked toLowerCase().includes(query) (<=64KB temp heap).
+    const caselessQuery = query === query.toUpperCase();
+    let caselessAnchor = '';
+    if (!escapeSensitive && !caselessQuery) {
+      let runStart = -1;
+      for (let idx = 0; idx <= query.length; idx++) {
+        const ch = idx < query.length ? query.charAt(idx) : '';
+        const isCaseless = idx < query.length && ch === ch.toUpperCase();
+        if (isCaseless) {
+          if (runStart < 0) runStart = idx;
+        } else if (runStart >= 0) {
+          if (idx - runStart > caselessAnchor.length) {
+            caselessAnchor = query.slice(runStart, idx);
+          }
+          runStart = -1;
+        }
+      }
+      if (caselessAnchor.length < 2) {
+        caselessAnchor = '';
+      }
+    }
+    const CHUNK_SCAN_SIZE = 65536;
+    const chunkedCaseInsensitiveIncludes = (text: string, needleLower: string): boolean => {
+      if (text.includes(needleLower)) return true;
+      const nLen = needleLower.length;
+      if (text.length <= CHUNK_SCAN_SIZE) {
+        return text.toLowerCase().includes(needleLower);
+      }
+      const step = Math.max(1024, CHUNK_SCAN_SIZE - nLen);
+      for (let pos = 0; pos < text.length; pos += step) {
+        if (text.slice(pos, Math.min(text.length, pos + CHUNK_SCAN_SIZE)).toLowerCase().includes(needleLower)) {
+          return true;
+        }
+      }
+      return false;
+    };
+    const concurrency = isHarmonyLowPerfDevice() ? 2 : SEARCH_READ_CONCURRENCY;
     return queueStorageOperation<string[]>(async (): Promise<string[]> => {
       let byId = committedIndexById.get(directory);
       if (!byId) {
@@ -900,6 +941,7 @@ export class NativeChatStorage {
         if (!byId) return [];
       }
       const matchedIds: string[] = [];
+      let largeFileReadInBatch = false;
       const checkOne = async (id: string): Promise<void> => {
         const entry = byId?.get(id);
         if (!entry) return;
@@ -909,8 +951,16 @@ export class NativeChatStorage {
         } catch {
           return;
         }
-        if (!escapeSensitive && !raw.toLowerCase().includes(query)) {
-          return;
+        if (raw.length > 1_000_000) {
+          largeFileReadInBatch = true;
+        }
+        if (!escapeSensitive) {
+          if (caselessQuery) {
+            if (!raw.includes(query)) return;
+          } else {
+            if (caselessAnchor && !raw.includes(caselessAnchor)) return;
+            if (!chunkedCaseInsensitiveIncludes(raw, query)) return;
+          }
         }
         try {
           if (sessionDigest(raw) !== entry.digest) return;
@@ -923,13 +973,17 @@ export class NativeChatStorage {
           // 单个损坏快照不阻断其余会话检索。
         }
       };
-      for (let i = 0; i < ids.length; i += SEARCH_READ_CONCURRENCY) {
-        const end = Math.min(i + SEARCH_READ_CONCURRENCY, ids.length);
+      for (let i = 0; i < ids.length; i += concurrency) {
+        largeFileReadInBatch = false;
+        const end = Math.min(i + concurrency, ids.length);
         const batch: Promise<void>[] = [];
         for (let k = i; k < end; k++) {
           batch.push(checkOne(ids[k]));
         }
         await Promise.all(batch);
+        if (largeFileReadInBatch) {
+          await yieldNativeTurn();
+        }
       }
       return matchedIds;
     });

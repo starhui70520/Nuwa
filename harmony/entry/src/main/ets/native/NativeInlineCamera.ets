@@ -4,7 +4,7 @@ import { BusinessError } from '@kit.BasicServicesKit';
 import { camera, cameraPicker } from '@kit.CameraKit';
 import { fileIo, fileUri } from '@kit.CoreFileKit';
 import { image } from '@kit.ImageKit';
-import { NATIVE_BUTTON_CLICK_EFFECT, NATIVE_ICON_CLICK_EFFECT, nativeSpringCurve, triggerNativeHaptic } from './NativeImmersiveUI';
+import { NATIVE_PILL_CLICK_EFFECT, NATIVE_ICON_CLICK_EFFECT, nativeSpringCurve, triggerNativeHaptic } from './NativeImmersiveUI';
 
 const CAMERA_PERMISSION = 'ohos.permission.CAMERA';
 const MAX_CAPTURE_DIMENSION = 2560;
@@ -711,7 +711,7 @@ export struct NativeInlineCameraCard {
           .padding(0)
           .backgroundColor(Color.Transparent)
           .shadow({ radius: 14, offsetY: 4, color: '#3D000000' })
-          .clickEffect(NATIVE_BUTTON_CLICK_EFFECT)
+          .clickEffect(NATIVE_PILL_CLICK_EFFECT)
           .enabled(!this.isCapturing)
           .accessibilityText(this.text('拍照', 'Take photo'))
           .onClick(() => {
@@ -757,7 +757,7 @@ export struct NativeInlineCameraCard {
             .fontWeight(FontWeight.Medium)
             .fontColor('#141413')
             .backgroundColor(Color.White)
-            .clickEffect(NATIVE_BUTTON_CLICK_EFFECT)
+            .clickEffect(NATIVE_PILL_CLICK_EFFECT)
             .onClick(() => {
               this.openAppPermissionSettings();
             })
@@ -769,7 +769,7 @@ export struct NativeInlineCameraCard {
             .fontColor(Color.White)
             .backgroundColor('#A8211B18')
             .border({ width: 0.75, color: '#29FFFFFF' })
-            .clickEffect(NATIVE_BUTTON_CLICK_EFFECT)
+            .clickEffect(NATIVE_PILL_CLICK_EFFECT)
             .onClick(() => {
               this.onOpenSystemCamera(false);
             })
@@ -795,7 +795,7 @@ export struct NativeInlineCameraCard {
           .fontWeight(FontWeight.Medium)
           .fontColor('#141413')
           .backgroundColor(Color.White)
-          .clickEffect(NATIVE_BUTTON_CLICK_EFFECT)
+          .clickEffect(NATIVE_PILL_CLICK_EFFECT)
           .onClick(() => {
             this.onOpenSystemCamera(false);
           })
@@ -834,7 +834,7 @@ export struct NativeInlineCameraCard {
           .fontColor(Color.White)
           .backgroundColor('#B8291F1A')
           .border({ width: 0.75, color: '#24FFFFFF' })
-          .clickEffect(NATIVE_BUTTON_CLICK_EFFECT)
+          .clickEffect(NATIVE_PILL_CLICK_EFFECT)
           .onClick(() => {
             triggerNativeHaptic('light');
             const old = this.capturedPhoto;
@@ -855,7 +855,7 @@ export struct NativeInlineCameraCard {
           .fontColor('#141413')
           .backgroundColor(Color.White)
           .shadow({ radius: 16, offsetY: 4, color: '#33000000' })
-          .clickEffect(NATIVE_BUTTON_CLICK_EFFECT)
+          .clickEffect(NATIVE_PILL_CLICK_EFFECT)
           .onClick(() => {
             triggerNativeHaptic('light');
             this.onUsePhoto(captured);

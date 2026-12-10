@@ -12,7 +12,6 @@ import {
 } from './NativeContextCompaction';
 import { NativeCompactionSpan, NativeConversation, NativeRecalledMemory } from './NativeConversation';
 import {
-  ImmersiveGlassControlModifier,
   NATIVE_CARD_CLICK_EFFECT,
   NATIVE_ICON_CLICK_EFFECT,
   NATIVE_PILL_CLICK_EFFECT,
@@ -48,8 +47,10 @@ export struct NativeCompactionTimelineCard {
             .fontColor($r('app.color.native_chat_secondary'))
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .flexShrink(1)
         }
       }
+      .constraintSize({ maxWidth: '86%' })
       .height(28)
       .padding({ left: 10, right: 10 })
       .borderRadius(999)
@@ -94,8 +95,10 @@ export struct NativeRecalledMemoryPill {
             .fontColor($r('app.color.native_chat_blue_text'))
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .flexShrink(1)
         }
       }
+      .constraintSize({ maxWidth: '100%' })
       .height(26)
       .padding({ left: 9, right: 10 })
       .borderRadius(999)
@@ -117,8 +120,6 @@ export struct NativeMessageTextSelectSheet {
   @Prop fontScale: number = 1;
   onClose: () => void = () => {};
   onToast: (msg: string) => void = (_msg: string) => {};
-
-  private readonly closeModifier = new ImmersiveGlassControlModifier();
 
   private label(zh: string, en: string): string {
     return this.locale === 'en-US' ? en : zh;
@@ -157,7 +158,8 @@ export struct NativeMessageTextSelectSheet {
           Text('✕').fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.native_chat_primary'))
         }
         .width(34).height(34).padding(0)
-        .attributeModifier(this.closeModifier)
+        .backgroundColor($r('app.color.native_chat_surface'))
+        .border({ width: 0.75, color: $r('app.color.native_chat_stroke') })
         .clickEffect(NATIVE_ICON_CLICK_EFFECT)
         .accessibilityText(this.label('关闭', 'Close'))
         .onClick(() => {
@@ -190,6 +192,8 @@ export struct NativeMessageTextSelectSheet {
       }
       .width('100%')
       .layoutWeight(1)
+      .clip(true)
+      .nestedScroll({ scrollForward: NestedScrollMode.SELF_ONLY, scrollBackward: NestedScrollMode.SELF_ONLY })
       .scrollBar(BarState.Auto)
     }
     .width('100%')
@@ -241,8 +245,6 @@ export struct NativeContextMemorySheet {
   @State private expandedSpanIds: string[] = [];
   @State private editingSpanId: string = '';
   @State private editingSummaryText: string = '';
-
-  private readonly closeModifier = new ImmersiveGlassControlModifier();
 
   private label(zh: string, en: string): string {
     return this.locale === 'en-US' ? en : zh;
@@ -324,7 +326,8 @@ export struct NativeContextMemorySheet {
           Text('‹').fontSize(20).fontWeight(FontWeight.Medium).fontColor($r('app.color.native_chat_primary'))
         }
         .width(34).height(34).padding(0)
-        .attributeModifier(this.closeModifier)
+        .backgroundColor($r('app.color.native_chat_surface'))
+        .border({ width: 0.75, color: $r('app.color.native_chat_stroke') })
         .clickEffect(NATIVE_ICON_CLICK_EFFECT)
         .accessibilityText(this.label('返回', 'Back'))
         .onClick(() => {
@@ -350,7 +353,8 @@ export struct NativeContextMemorySheet {
         Text('✕').fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.native_chat_primary'))
       }
       .width(34).height(34).padding(0)
-      .attributeModifier(this.closeModifier)
+      .backgroundColor($r('app.color.native_chat_surface'))
+      .border({ width: 0.75, color: $r('app.color.native_chat_stroke') })
       .clickEffect(NATIVE_ICON_CLICK_EFFECT)
       .accessibilityText(this.label('关闭', 'Close'))
       .onClick(() => {
@@ -501,7 +505,7 @@ export struct NativeContextMemorySheet {
   @Builder
   private sessionActionsCard() {
     Column({ space: 0 }) {
-      Row({ space: 10 }) {
+      Column({ space: 10 }) {
         Column({ space: 3 }) {
           Text(this.label('带记忆开新对话', 'Handoff to New Chat'))
             .fontSize(this.scaled(14))
@@ -509,15 +513,16 @@ export struct NativeContextMemorySheet {
             .fontColor($r('app.color.native_chat_primary'))
           Text(this.label('汇总阶段记忆与近期原文衔接，平滑接力新窗口', 'Carry compacted memories & recent turns into a fresh chat'))
             .fontSize(this.scaled(12))
+            .lineHeight(this.scaled(17))
             .fontColor($r('app.color.native_chat_secondary'))
         }
-        .layoutWeight(1)
+        .width('100%')
         .alignItems(HorizontalAlign.Start)
 
-        Row({ space: 6 }) {
+        Row({ space: 8 }) {
           Button(this.label('复制记忆', 'Copy'), { type: ButtonType.Capsule })
             .height(32)
-            .padding({ left: 11, right: 11 })
+            .padding({ left: 13, right: 13 })
             .fontSize(this.scaled(12))
             .fontWeight(FontWeight.Medium)
             .fontColor($r('app.color.native_chat_primary'))
@@ -532,7 +537,7 @@ export struct NativeContextMemorySheet {
 
           Button(this.label('开新对话', 'New Chat'), { type: ButtonType.Capsule })
             .height(32)
-            .padding({ left: 12, right: 12 })
+            .padding({ left: 14, right: 14 })
             .fontSize(this.scaled(12))
             .fontWeight(FontWeight.Medium)
             .fontColor(Color.White)
@@ -545,6 +550,8 @@ export struct NativeContextMemorySheet {
               this.onStartHandoffChat();
             })
         }
+        .width('100%')
+        .justifyContent(FlexAlign.End)
       }
       .width('100%')
       .padding(14)
@@ -898,6 +905,8 @@ export struct NativeContextMemorySheet {
       }
       .width('100%')
       .layoutWeight(1)
+      .clip(true)
+      .nestedScroll({ scrollForward: NestedScrollMode.SELF_ONLY, scrollBackward: NestedScrollMode.SELF_ONLY })
       .scrollBar(BarState.Auto)
 
       Row({ space: 10 }) {
@@ -962,6 +971,8 @@ export struct NativeContextMemorySheet {
         }
         .width('100%')
         .layoutWeight(1)
+        .clip(true)
+        .nestedScroll({ scrollForward: NestedScrollMode.SELF_ONLY, scrollBackward: NestedScrollMode.SELF_ONLY })
         .scrollBar(BarState.Off)
 
         this.stickyCompactFooter()

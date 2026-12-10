@@ -1086,7 +1086,7 @@ export struct NativeRankAIBalanceView {
 
   private modeBadgeText(): string {
     if (!this.wallet || this.wallet.unlimited || this.wallet.billingMode === 'unlimited') {
-      return this.text('限时免费体验中', 'Limited-time free preview');
+      return this.text('免费使用中', 'Free access');
     }
     if (isRankAIDailyGrantMode(this.wallet.billingMode)) {
       return this.text('每日签到赠金模式', 'Daily check-in grant mode');

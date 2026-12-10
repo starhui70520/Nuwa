@@ -202,8 +202,37 @@ export function nativeContextStatusColor(pressure: number, autoCompactOn: boolea
   return '#22C55E';
 }
 
+const TOKEN_ESTIMATE_CACHE_LIMIT = 256;
+const tokenEstimateCache: Map<string, number> = new Map<string, number>();
+
+export function clearNativeTokenEstimateCache(): void {
+  tokenEstimateCache.clear();
+}
+
+function fastTokenTextHash(text: string): number {
+  let hash = 2166136261;
+  const len = text.length;
+  // Sample all chars for short/medium strings, stride-sample huge chapters while keeping exact length+endpoints in key.
+  const step = len > 4096 ? Math.floor(len / 2048) : 1;
+  for (let i = 0; i < len; i += step) {
+    hash = Math.imul(hash ^ text.charCodeAt(i), 16777619);
+  }
+  return hash >>> 0;
+}
+
 export function estimateNativeTextTokens(text: string): number {
   if (!text) return 0;
+  const cacheKey = text.length >= 64
+    ? `${text.length}:${fastTokenTextHash(text)}:${text.charCodeAt(0)}:${text.charCodeAt(text.length - 1)}`
+    : '';
+  if (cacheKey) {
+    const cached = tokenEstimateCache.get(cacheKey);
+    if (cached !== undefined) {
+      tokenEstimateCache.delete(cacheKey);
+      tokenEstimateCache.set(cacheKey, cached);
+      return cached;
+    }
+  }
   let cjk = 0;
   let other = 0;
   for (let i = 0; i < text.length; i++) {
@@ -217,7 +246,15 @@ export function estimateNativeTextTokens(text: string): number {
       other += 1;
     }
   }
-  return Math.max(1, Math.ceil(cjk * 1.5 + other * 0.3));
+  const est = Math.max(1, Math.ceil(cjk * 1.5 + other * 0.3));
+  if (cacheKey) {
+    tokenEstimateCache.set(cacheKey, est);
+    if (tokenEstimateCache.size > TOKEN_ESTIMATE_CACHE_LIMIT) {
+      const oldest = tokenEstimateCache.keys().next();
+      if (!oldest.done) tokenEstimateCache.delete(oldest.value);
+    }
+  }
+  return est;
 }
 
 export function assistantContextText(message: NativeConversationMessage): string {

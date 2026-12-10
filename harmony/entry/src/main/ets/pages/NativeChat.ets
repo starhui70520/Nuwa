@@ -1,11 +1,11 @@
 import { nativeIconTint } from '../native/NativeIconTint';
 import { NativeMessageCopyButton } from '../native/NativeMessageCopyButton';
 import { NativeReadAloudIndicator } from '../native/NativeReadAloudIndicator';
-import { NativeRecordingIndicator } from '../native/NativeRecordingIndicator';
 import {
   NativeDocumentCard, NATIVE_DOCUMENT_CARD_HEIGHT, NATIVE_DOCUMENT_CARD_WIDTH,
 } from '../native/NativeDocumentCard';
-import { common, ConfigurationConstant, wantConstant } from '@kit.AbilityKit';
+import { abilityAccessCtrl, bundleManager, common, ConfigurationConstant, Permissions, wantConstant } from '@kit.AbilityKit';
+import { displaySync } from '@kit.ArkGraphics2D';
 import { pasteboard } from '@kit.BasicServicesKit';
 import { FrameCallback, KeyboardAvoidMode, LengthMetrics, window } from '@kit.ArkUI';
 import { backgroundTaskManager } from '@kit.BackgroundTasksKit';
@@ -78,13 +78,13 @@ import {
 import { NativeSourcesPanel } from '../native/NativeSourcesPanel';
 import { NativeSourceThumbnails } from '../native/NativeSourceLogo';
 import { NativeLinkBrowser } from '../native/NativeLinkBrowser';
-import { NativeVoiceSpectrum } from '../native/NativeVoiceSpectrum';
 import { NativeHoldVoiceOverlay } from '../native/NativeHoldVoiceOverlay';
 import {
   cleanupCapturedCameraPhoto, NativeCapturedCameraPhoto, NativeInlineCameraCard, pickSystemCameraPhotoUri,
 } from '../native/NativeInlineCamera';
 import { NativeToolTimeline, NativeToolTimelineStep, NativeToolTimelineView } from '../native/NativeToolTimeline';
-import { NativeToolTimelinePanel } from '../native/NativeToolTimelinePanel';
+import { NativeStandaloneThinkingPanel, NativeToolTimelinePanel } from '../native/NativeToolTimelinePanel';
+import { NativeActivityShimmerText, NativeThinkingSparkles } from '../native/NativeThinkingSparkles';
 import { NativeChatStorage } from '../native/NativeChatStorage';
 import { clearNativeCodeHighlightCache } from '../native/NativeCodeHighlightQueue';
 import { NativeConversationCache } from '../native/NativeConversationCache';
@@ -100,7 +100,8 @@ import {
   unloadedConversation, updateConversationCompactions, updateConversationMessage, upsertConversation, visibleMessages,
 } from '../native/NativeConversation';
 import {
-  buildFilteredConversationForRounds, buildNativeSessionHandoffText, disableAllNativeCompactionSpans,
+  buildFilteredConversationForRounds, buildNativeSessionHandoffText, clearNativeTokenEstimateCache,
+  disableAllNativeCompactionSpans,
   disableNativeCompactionSpan, emptyNativeContextStats, enableDisabledNativeCompactionSpans,
   exportSelectedNativeRoundsMarkdown, extractNativeContextRounds, inspectNativeContextStats,
   NativeCompactionOutcome, NativeCompactionProgress, NativeCompactionRunner, NativeCompactionTarget,
@@ -310,6 +311,7 @@ struct NativeChat {
   private readonly settingsScroll = new Scroller();
   private settingsTouchDownAt: number = 0;
   private settingsDragStartedAt: number = 0;
+  private settingsInnerScrolled: boolean = false;
   private unsubscribeLowMemory?: () => void;
   @State private migrationPromptVisible: boolean = false;
   @State private migrationChoice: NativeMigrationChoiceModel | null = null;
@@ -410,7 +412,6 @@ struct NativeChat {
   @State private recognitionId: string = '';
   @State private readingId: string = '';
   @State private readingState: 'idle' | 'loading' | 'playing' = 'idle';
-  @State private collapsedThoughts: string[] = [];
   @State private viewportWidth: number = 390;
   @State private viewportHeight: number = 820;
   @State private inlineCameraOpen: boolean = false;
@@ -423,6 +424,33 @@ struct NativeChat {
   private holdTouchStartX: number = 0;
   private holdTouchStartY: number = 0;
   private holdTouchTriggered: boolean = false;
+  private requestingMicPermission: boolean = false;
+  // Viscous bottom pull-up to create a new chat & bottom-to-top push-up transition
+  @State private pullUpRawVp: number = 0;
+  @State private pullUpReady: boolean = false;
+  private pullUpInnerScrolledVp: number = 0;
+  private pullUpInnerLatched: boolean = false;
+  private pullUpActive: boolean = false;
+  private pullUpTouchStartX: number = 0;
+  private pullUpTouchStartY: number = 0;
+  private pullUpLastY: number = 0;
+  @State private isPushingUpNewChat: boolean = false;
+  @State private pushUpProgress: number = 0;
+  @State private pushUpStartOffsetVp: number = 0;
+  @State private frozenOutgoingTitle: string = '';
+  @State private contentAreaHeightVp: number = 760;
+  private pushUpStartMs: number = 0;
+  private pushUpSync?: displaySync.DisplaySync;
+  private pushUpTimer: number = -1;
+  private smoothScrollSync?: displaySync.DisplaySync;
+  private smoothScrollTimer: number = -1;
+  private smoothScrollMode: 'none' | 'top' | 'bottom' = 'none';
+  private smoothScrollLastMs: number = 0;
+  private smoothScrollElapsedSec: number = 0;
+  private smoothScrollSpeed: number = 0;
+  private smoothScrollLeapfrogged: boolean = false;
+  private readonly pullUpArcCtx: CanvasRenderingContext2D = new CanvasRenderingContext2D(new RenderingContextSettings(true));
+  private pullUpArcReady: boolean = false;
   @State private composerTooltip: ComposerToggle | undefined = undefined;
   private hoveredComposerToggle?: ComposerToggle;
   private composerTooltipTimer: number = -1;
@@ -521,6 +549,15 @@ struct NativeChat {
   private readonly branchScrollAnchor = new NativeBranchScrollAnchor();
   private messagePath: NativeConversationMessage[] = [];
   private visibleSession?: NativeConversation;
+  @State private expandedImageMessageIds: string[] = [];
+  private cachedContextSession?: NativeConversation;
+  private cachedContextPath?: NativeConversationMessage[];
+  private cachedContextCompactions?: NativeCompactionSpan[];
+  private cachedContextAutoCompact?: boolean;
+  private cachedContextStats?: NativeContextStats;
+  private cachedCompactionEndSession?: NativeConversation;
+  private cachedCompactionEndSpans?: NativeCompactionSpan[];
+  private cachedCompactionEndMap: Map<string, NativeCompactionSpan> = new Map();
   private messageRange: NativeMessageRange = { start: 0, end: 0 };
   private messageLimit: number = CHAT_PAGE_SIZE;
   private rangeFromTop: boolean = false;
@@ -602,7 +639,18 @@ struct NativeChat {
     this.unsubscribeLowMemory = onHarmonyLowMemory((): void => {
       clearNativeMarkdownBlockCache();
       clearNativeCodeHighlightCache();
-      this.trimConversationCache(1);
+      clearNativeTokenEstimateCache();
+      this.cachedContextSession = undefined;
+      this.cachedContextPath = undefined;
+      this.cachedContextStats = undefined;
+      this.cachedCompactionEndSession = undefined;
+      this.cachedCompactionEndSpans = undefined;
+      this.cachedCompactionEndMap.clear();
+      this.trimConversationCache(0);
+      if (this.messageLimit > CHAT_PAGE_SIZE && this.followLatest && this.laterCount === 0) {
+        this.messageLimit = CHAT_PAGE_SIZE;
+        this.updateMessageWindow(true);
+      }
     });
     void this.load();
     void getNativeCurrentVersion().then((version: string) => { this.appVersion = version; }).catch(() => {});
@@ -702,6 +750,12 @@ struct NativeChat {
       this.streamFrame = -1;
     }
     this.cancelLatestScroll();
+    this.cancelSmoothScroll();
+    this.cancelPushUpTransition(false);
+    if (this.holdVoiceMode || this.holdBarPressing || this.holdTouchTriggered) {
+      this.holdBarPressing = false;
+      this.stopVoice();
+    }
     if (this.anchorTimer >= 0) {
       clearTimeout(this.anchorTimer);
       this.anchorTimer = -1;
@@ -969,7 +1023,9 @@ struct NativeChat {
 
   private paintLiveReplies(): void {
     if (!this.visible || this.streamFrame >= 0) return;
-    const interval = getEffectiveHarmonyVisualTier() === 'smooth' || isHarmonyLowPerfDevice() ? 40 : 16;
+    // NativeMarkdown & NativeLiveThoughtParagraphs run their own smooth DisplaySync character pacers;
+    // pushing live chunks at 32ms (64ms on low-perf) minimizes root NativeChat rebuilds with zero visual stutter.
+    const interval = isHarmonyLowPerfDevice() ? 64 : (getEffectiveHarmonyVisualTier() === 'smooth' ? 48 : 32);
     this.streamFrame = setTimeout(() => {
       this.streamFrame = -1;
       this.replies = Array.from(this.replies);
@@ -1106,6 +1162,7 @@ struct NativeChat {
         ConfigurationConstant.ColorMode.COLOR_MODE_NOT_SET;
     try {
       this.host().getApplicationContext().setColorMode(mode);
+      this.refreshVisualModifiers();
     } catch {
       this.toast(this.label('无法应用外观设置', "Unable to apply theme"));
     }
@@ -1979,6 +2036,7 @@ struct NativeChat {
   private syncMessageList(): void {
     const session = this.session();
     if (session === this.visibleSession) return;
+    const previousSession = this.visibleSession;
     const sessionChanged = session?.id !== this.visibleSession?.id;
     const previousLastId = this.messagePath[this.messagePath.length - 1]?.id;
     if (sessionChanged) {
@@ -1991,6 +2049,7 @@ struct NativeChat {
       this.listViewportHeight = 0;
       this.messageActionsId = '';
       this.hoveredMessageId = '';
+      this.expandedImageMessageIds = [];
       this.followLatest = true;
     }
     this.visibleSession = session;
@@ -2000,6 +2059,14 @@ struct NativeChat {
     }
     this.visibleMessageCount = this.messagePath.length;
     this.updateMessageWindow(!sessionChanged);
+    if (sessionChanged) {
+      if (previousSession && previousSession.messages.length >= 400) {
+        clearNativeMarkdownBlockCache();
+        clearNativeCodeHighlightCache();
+        clearNativeTokenEstimateCache();
+      }
+      this.trimConversationCache();
+    }
   }
 
   private updateMessageWindow(keepReplyView: boolean = true): void {
@@ -2050,33 +2117,35 @@ struct NativeChat {
   }
 
   private jumpToNewestMessages(): void {
+    this.cancelSmoothScroll();
     if (this.rangeFromTop) {
       this.rangeFromTop = false;
       this.messageLimit = CHAT_PAGE_SIZE;
       this.updateMessageWindow();
     }
     this.followLatest = true;
-    this.scrollToLatest();
+    this.startSmoothScroll('bottom');
   }
 
   private titlePressed(): void {
     const now = Date.now();
     if (now - this.titleTap <= 400) {
       this.titleTap = 0;
-      this.followLatest = false;
-      if (this.earlierCount > 0) {
-        this.rangeFromTop = true;
-        this.messageLimit = CHAT_PAGE_SIZE;
-        this.updateMessageWindow();
-      }
-      this.restoreListPosition(0, 0);
+      if (this.isPushingUpNewChat) return;
+      this.scrollActiveChatToTop();
     } else {
       this.titleTap = now;
     }
   }
 
   private observeMessageScroll(offset: number, state: ScrollState): void {
-    if (offset !== 0) this.dismissComposerTooltip();
+    if (offset !== 0) {
+      this.dismissComposerTooltip();
+      this.pullUpInnerScrolledVp += Math.abs(offset);
+      if (this.pullUpInnerScrolledVp > 18) {
+        this.pullUpInnerLatched = true;
+      }
+    }
     const nearEnd = this.nearListEnd();
     if (nearEnd) this.followLatest = true;
     if (state === ScrollState.Idle || this.anchorTimer >= 0) return;
@@ -2091,6 +2160,144 @@ struct NativeChat {
     }
   }
 
+  private startSmoothScroll(mode: 'top' | 'bottom'): void {
+    this.cancelSmoothScroll();
+    this.cancelLatestScroll();
+    this.smoothScrollMode = mode;
+    this.smoothScrollLastMs = Date.now();
+    this.smoothScrollElapsedSec = 0;
+    this.smoothScrollSpeed = 0;
+    this.smoothScrollLeapfrogged = false;
+    try {
+      const sync = displaySync.create();
+      sync.setExpectedFrameRateRange({ expected: 120, min: 30, max: 120 });
+      sync.on('frame', (_info: displaySync.IntervalInfo): void => {
+        this.stepSmoothScroll();
+      });
+      sync.start();
+      this.smoothScrollSync = sync;
+      return;
+    } catch {
+      // Fallback to 16ms timer on restricted hosts.
+    }
+    this.smoothScrollTimer = setInterval((): void => {
+      this.stepSmoothScroll();
+    }, 16);
+  }
+
+  private cancelSmoothScroll(): void {
+    this.smoothScrollMode = 'none';
+    if (this.smoothScrollSync) {
+      try {
+        this.smoothScrollSync.stop();
+        this.smoothScrollSync.off('frame');
+      } catch {
+        // Ignore teardown errors.
+      }
+      this.smoothScrollSync = undefined;
+    }
+    if (this.smoothScrollTimer >= 0) {
+      clearInterval(this.smoothScrollTimer);
+      this.smoothScrollTimer = -1;
+    }
+  }
+
+  private stepSmoothScroll(): void {
+    if (!this.visible || this.smoothScrollMode === 'none') {
+      this.cancelSmoothScroll();
+      return;
+    }
+    const now = Date.now();
+    const dt = Math.max(0.004, Math.min(0.05, (now - this.smoothScrollLastMs) / 1000));
+    this.smoothScrollLastMs = now;
+    this.smoothScrollElapsedSec += dt;
+
+    const viewportH = Math.max(480, this.listViewportHeight || this.viewportHeight || 760);
+    const cruiseSpeed = viewportH * 3.2;
+    const minSpeed = viewportH * 0.28;
+
+    try {
+      if (this.smoothScrollMode === 'top') {
+        const yOff = this.scroller.currentOffset()?.yOffset ?? 0;
+        if (yOff <= 1 && this.firstVisibleRow === 0) {
+          this.scroller.scrollEdge(Edge.Top);
+          this.cancelSmoothScroll();
+          return;
+        }
+        const firstRect = this.firstVisibleRow === 0 ? this.scroller.getItemRect(0) : undefined;
+        const knownRemaining = firstRect && firstRect.height > 0 && firstRect.y <= 0
+          ? Math.max(0, -firstRect.y)
+          : (yOff < viewportH * 1.5 ? yOff : -1);
+        if (knownRemaining >= 0) {
+          if (knownRemaining <= 1) {
+            this.scroller.scrollEdge(Edge.Top);
+            this.cancelSmoothScroll();
+            return;
+          }
+          const easeStep = knownRemaining * (1 - Math.exp(-11 * dt));
+          const maxStep = Math.max(this.smoothScrollSpeed, cruiseSpeed * 0.45) * dt;
+          const step = Math.min(knownRemaining, Math.max(minSpeed * dt, Math.min(easeStep, maxStep)));
+          const before = yOff;
+          this.scroller.scrollBy(0, -step);
+          const after = this.scroller.currentOffset()?.yOffset ?? 0;
+          if (Math.abs(before - after) < 0.25 && after <= 2) {
+            this.cancelSmoothScroll();
+          }
+        } else {
+          const ramp = this.smoothScrollLeapfrogged ? 1 : Math.max(0.25, Math.min(1, this.smoothScrollElapsedSec / 0.075));
+          const targetSpeed = cruiseSpeed * ramp;
+          this.smoothScrollSpeed += (targetSpeed - this.smoothScrollSpeed) * (1 - Math.exp(-18 * dt));
+          this.scroller.scrollBy(0, -this.smoothScrollSpeed * dt);
+          if (!this.smoothScrollLeapfrogged && this.smoothScrollElapsedSec >= 0.085 && this.firstVisibleRow > 14) {
+            this.smoothScrollLeapfrogged = true;
+            this.scroller.scrollToIndex(10, false, ScrollAlign.START);
+            this.smoothScrollSpeed = cruiseSpeed;
+          }
+        }
+      } else {
+        if (this.scroller.isAtEnd()) {
+          this.scroller.scrollEdge(Edge.Bottom);
+          this.cancelSmoothScroll();
+          return;
+        }
+        const total = this.messageList.totalCount() + Number(this.earlierCount > 0) + Number(this.laterCount > 0);
+        const lastIdx = Math.max(0, total - 1);
+        const lastRect = this.scroller.getItemRect(lastIdx);
+        const knownRemaining = lastRect.height > 0
+          ? Math.max(0, (lastRect.y + lastRect.height) - this.listViewportHeight + Math.max(124, this.composerHeight + 14))
+          : -1;
+        if (knownRemaining >= 0) {
+          if (knownRemaining <= 1.5) {
+            this.scroller.scrollEdge(Edge.Bottom);
+            this.cancelSmoothScroll();
+            return;
+          }
+          const easeStep = knownRemaining * (1 - Math.exp(-11 * dt));
+          const maxStep = Math.max(this.smoothScrollSpeed, cruiseSpeed * 0.45) * dt;
+          const step = Math.min(knownRemaining, Math.max(minSpeed * dt, Math.min(easeStep, maxStep)));
+          const before = this.scroller.currentOffset()?.yOffset ?? 0;
+          this.scroller.scrollBy(0, step);
+          const after = this.scroller.currentOffset()?.yOffset ?? 0;
+          if (this.scroller.isAtEnd() || Math.abs(after - before) < 0.25) {
+            this.cancelSmoothScroll();
+          }
+        } else {
+          const ramp = this.smoothScrollLeapfrogged ? 1 : Math.max(0.25, Math.min(1, this.smoothScrollElapsedSec / 0.075));
+          const targetSpeed = cruiseSpeed * ramp;
+          this.smoothScrollSpeed += (targetSpeed - this.smoothScrollSpeed) * (1 - Math.exp(-18 * dt));
+          this.scroller.scrollBy(0, this.smoothScrollSpeed * dt);
+          if (!this.smoothScrollLeapfrogged && this.smoothScrollElapsedSec >= 0.085 && (lastIdx - this.firstVisibleRow) > 14) {
+            this.smoothScrollLeapfrogged = true;
+            this.scroller.scrollToIndex(Math.max(0, lastIdx - 10), false, ScrollAlign.START);
+            this.smoothScrollSpeed = cruiseSpeed;
+          }
+        }
+      }
+    } catch {
+      this.cancelSmoothScroll();
+    }
+  }
+
   private scrollToLatest(): void {
     const session = this.session();
     if (!session || session.unloaded || session.unreadable || !this.visible || !this.followLatest ||
@@ -2102,6 +2309,24 @@ struct NativeChat {
       if (generation !== this.latestScrollGeneration) return;
       this.latestScrollQueued = false;
       if (this.visible && this.history.activeId === id && this.followLatest && this.laterCount === 0) {
+        if (this.reply() && this.listViewportHeight > 0 && !this.scroller.isAtEnd()) {
+          const lastIdx = Math.max(0, this.messageList.totalCount() - 1 + Number(this.earlierCount > 0));
+          const rect = this.scroller.getItemRect(lastIdx);
+          const padEnd = this.floatingImmersiveChat() && this.viewportHeight > 260 ? Math.max(124, this.composerHeight + 14) : 16;
+          if (rect.height > 0) {
+            const overflow = (rect.y + rect.height + padEnd) - this.listViewportHeight;
+            const lowPerf = isHarmonyLowPerfDevice();
+            const minOverflow = lowPerf ? 3 : 1;
+            if (overflow > minOverflow && overflow < 260) {
+              const step = lowPerf
+                ? Math.min(overflow, Math.max(8, overflow * 0.62))
+                : Math.min(overflow, Math.max(2, overflow * 0.35));
+              this.scroller.scrollBy(0, step);
+              if (overflow - step > (lowPerf ? 3 : 1.5)) this.scrollToLatest();
+              return;
+            }
+          }
+        }
         this.scroller.scrollEdge(Edge.Bottom);
       }
     }));
@@ -2113,17 +2338,226 @@ struct NativeChat {
   }
 
   private cancelLatestScrollOnInput(source: ScrollSource): void {
-    if (this.latestScrollQueued && (source === ScrollSource.DRAG || source === ScrollSource.FLING ||
+    if (source === ScrollSource.DRAG || source === ScrollSource.FLING ||
       source === ScrollSource.OTHER_USER_INPUT || source === ScrollSource.SCROLL_BAR ||
-      source === ScrollSource.SCROLL_BAR_FLING)) {
-      this.cancelLatestScroll();
+      source === ScrollSource.SCROLL_BAR_FLING) {
+      if (this.latestScrollQueued) this.cancelLatestScroll();
+      if (this.smoothScrollMode !== 'none') this.cancelSmoothScroll();
     }
+  }
+
+  private canPullUpNewChat(): boolean {
+    return this.history.activeId !== null &&
+      this.messages().length > 0 &&
+      !this.isPushingUpNewChat &&
+      !this.reply() &&
+      !this.drawerOpen &&
+      !this.inlineCameraOpen &&
+      !this.editId &&
+      !this.settingsVisible &&
+      !this.contextSheetVisible &&
+      !this.textSelectVisible &&
+      this.laterCount === 0;
+  }
+
+  private rubberBandPullUpVp(rawVp: number): number {
+    if (rawVp <= 0) return 0;
+    const maxVisual = 78;
+    const coeff = 0.52;
+    return (rawVp * coeff * maxVisual) / (rawVp * coeff + maxVisual);
+  }
+
+  private evalPushUpEase(t: number): number {
+    // cubic-bezier(0.22, 1, 0.36, 1)
+    if (t <= 0) return 0;
+    if (t >= 1) return 1;
+    let u = t;
+    for (let i = 0; i < 6; i++) {
+      const inv = 1 - u;
+      const x = 3 * inv * inv * u * 0.22 + 3 * inv * u * u * 0.36 + u * u * u;
+      const dx = 3 * inv * inv * 0.22 + 6 * inv * u * (0.36 - 0.22) + 3 * u * u * (1 - 0.36);
+      if (Math.abs(x - t) < 1e-4 || Math.abs(dx) < 1e-5) break;
+      u = Math.max(0, Math.min(1, u - (x - t) / dx));
+    }
+    const inv = 1 - u;
+    return 3 * inv * inv * u * 1.0 + 3 * inv * u * u * 1.0 + u * u * u;
+  }
+
+  private drawPullUpArc(progress: number): void {
+    if (!this.pullUpArcReady) return;
+    const ctx = this.pullUpArcCtx;
+    const size = 15;
+    ctx.clearRect(0, 0, size, size);
+    const cx = size / 2;
+    const cy = size / 2;
+    const radius = 5.6;
+    ctx.lineWidth = 1.8;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.arc(cx, cy, radius, 0, Math.PI * 2);
+    ctx.strokeStyle = '#33808080';
+    ctx.stroke();
+    if (progress > 0.01) {
+      ctx.beginPath();
+      ctx.arc(cx, cy, radius, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * Math.min(1, progress));
+      ctx.strokeStyle = '#3964FE';
+      ctx.stroke();
+    }
+  }
+
+  private handleTranscriptPullTouch(event: TouchEvent): void {
+    if (!event.touches || event.touches.length === 0) return;
+    const touch = event.touches[0];
+    if (event.type === TouchType.Down) {
+      this.pullUpInnerScrolledVp = 0;
+      this.pullUpInnerLatched = false;
+      this.pullUpActive = false;
+      this.pullUpReady = false;
+      this.pullUpTouchStartX = touch.windowX;
+      this.pullUpTouchStartY = touch.windowY;
+      this.pullUpLastY = touch.windowY;
+    } else if (event.type === TouchType.Move) {
+      const dyStep = this.pullUpLastY - touch.windowY; // positive when dragging finger UP
+      this.pullUpLastY = touch.windowY;
+      if (!this.canPullUpNewChat() || this.pullUpInnerLatched) {
+        if (this.pullUpActive || this.pullUpRawVp > 0) {
+          this.pullUpActive = false;
+          this.pullUpReady = false;
+          this.pullUpRawVp = 0;
+        }
+        return;
+      }
+      if (!this.pullUpActive) {
+        const totalUp = this.pullUpTouchStartY - touch.windowY;
+        const totalHoriz = Math.abs(touch.windowX - this.pullUpTouchStartX);
+        if (totalUp > 10 && totalUp > totalHoriz * 1.25 && this.nearListEnd()) {
+          this.pullUpActive = true;
+          this.pullUpRawVp = Math.max(0, Math.min(108 * 2.8, totalUp - 10));
+          this.drawPullUpArc(this.pullUpRawVp / 108);
+        }
+      } else {
+        const nextRaw = Math.max(0, Math.min(108 * 2.8, this.pullUpRawVp + dyStep));
+        this.pullUpRawVp = nextRaw;
+        this.drawPullUpArc(nextRaw / 108);
+        const readyNow = nextRaw >= 108;
+        if (readyNow && !this.pullUpReady) {
+          this.pullUpReady = true;
+          triggerNativeHaptic('medium');
+        } else if (!readyNow && this.pullUpReady) {
+          this.pullUpReady = false;
+        }
+        if (nextRaw <= 0.5 && dyStep < 0) {
+          this.pullUpActive = false;
+          this.pullUpReady = false;
+          this.pullUpRawVp = 0;
+        }
+      }
+    } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+      if (this.pullUpActive || this.pullUpRawVp > 0.5) {
+        const raw = this.pullUpRawVp;
+        const visual = this.rubberBandPullUpVp(raw);
+        const shouldCreate = event.type === TouchType.Up && this.canPullUpNewChat() && raw >= 108;
+        this.pullUpActive = false;
+        this.pullUpReady = false;
+        if (shouldCreate) {
+          triggerNativeHaptic('selection');
+          this.pullUpRawVp = 0;
+          this.triggerPushUpNewChat(visual);
+        } else {
+          this.getUIContext().animateTo({ curve: nativeSpringCurve(0.28, 0.72) }, () => {
+            this.pullUpRawVp = 0;
+          });
+        }
+      }
+    }
+  }
+
+  private stopPushUpLoop(): void {
+    if (this.pushUpSync) {
+      try {
+        this.pushUpSync.stop();
+        this.pushUpSync.off('frame');
+      } catch {
+        // Ignore teardown errors.
+      }
+      this.pushUpSync = undefined;
+    }
+    if (this.pushUpTimer >= 0) {
+      clearInterval(this.pushUpTimer);
+      this.pushUpTimer = -1;
+    }
+  }
+
+  private cancelPushUpTransition(completeToNewChat: boolean): void {
+    this.stopPushUpLoop();
+    const wasRunning = this.isPushingUpNewChat;
+    this.isPushingUpNewChat = false;
+    this.pushUpProgress = 0;
+    this.pushUpStartOffsetVp = 0;
+    this.frozenOutgoingTitle = '';
+    if (wasRunning && completeToNewChat) {
+      this.activate(null);
+    }
+  }
+
+  private triggerPushUpNewChat(startVisualPullVp: number = 0): void {
+    this.composerFocused = false;
+    this.getUIContext().getFocusController().clearFocus();
+    void inputMethod.getController().stopInputSession().catch((): void => {});
+    if (this.history.activeId === null || this.messages().length === 0 || !this.floatingImmersiveChat()) {
+      this.activate(null);
+      return;
+    }
+    if (this.isPushingUpNewChat) return;
+    this.cancelSmoothScroll();
+    this.frozenOutgoingTitle = this.session()?.title || this.label('新对话', 'New chat');
+    this.pushUpStartOffsetVp = Math.max(0, startVisualPullVp);
+    this.pushUpProgress = 0;
+    this.isPushingUpNewChat = true;
+    this.pushUpStartMs = Date.now();
+
+    const step = (): void => {
+      if (!this.isPushingUpNewChat) {
+        this.stopPushUpLoop();
+        return;
+      }
+      const elapsed = Date.now() - this.pushUpStartMs;
+      const t = Math.max(0, Math.min(1, elapsed / 440));
+      this.pushUpProgress = this.evalPushUpEase(t);
+      if (t >= 1) {
+        this.stopPushUpLoop();
+        this.isPushingUpNewChat = false;
+        this.pushUpProgress = 0;
+        this.pushUpStartOffsetVp = 0;
+        this.frozenOutgoingTitle = '';
+        this.activate(null);
+      }
+    };
+
+    try {
+      const sync = displaySync.create();
+      sync.setExpectedFrameRateRange({ expected: 120, min: 30, max: 120 });
+      sync.on('frame', (_info: displaySync.IntervalInfo): void => { step(); });
+      sync.start();
+      this.pushUpSync = sync;
+      return;
+    } catch {
+      // Fallback to timer.
+    }
+    this.pushUpTimer = setInterval(step, 16);
   }
 
   private activate(id: string | null): void {
     if (!this.canModifyHistory()) {
       return;
     }
+    this.cancelSmoothScroll();
+    if (this.isPushingUpNewChat) {
+      this.cancelPushUpTransition(false);
+    }
+    this.pullUpRawVp = 0;
+    this.pullUpActive = false;
+    this.pullUpReady = false;
     if (this.history.activeId !== id) {
       this.closeInlineCamera(true);
       this.rememberCurrentDraft();
@@ -3035,11 +3469,17 @@ struct NativeChat {
     reply: NativeReply, path: NativeConversationMessage[], prepared: Map<string, NativeChatFileRef>,
     allowGeminiBinary: boolean = false): Promise<void> {
     let imageBudget = 16;
-    const encodeOne = async (original: NativeAttachment): Promise<void> => {
+    let inlineTextByteBudget = 1_500_000;
+    let binaryInlineByteBudget = 24 * 1024 * 1024;
+    const encodeOne = async (original: NativeAttachment, isCurrentPrompt: boolean): Promise<void> => {
       if (prepared.has(original.id) || reply.stopped) {
         return;
       }
       if (original.isImage && imageBudget <= 0) {
+        return;
+      }
+      if (!original.isImage && !isCurrentPrompt && inlineTextByteBudget <= 0 &&
+        (!allowGeminiBinary || binaryInlineByteBudget <= 0)) {
         return;
       }
       let file = original;
@@ -3060,13 +3500,19 @@ struct NativeChat {
           imageBudget -= 1;
         }
       } else {
-        const inlineText = await this.attachments.readInlineText(context, file);
+        const estimatedBytes = Math.max(0, file.size || 0);
+        const allowText = isCurrentPrompt || (inlineTextByteBudget > 0 && estimatedBytes <= inlineTextByteBudget);
+        const inlineText = allowText ? await this.attachments.readInlineText(context, file) : null;
         if (inlineText && !reply.stopped) {
           prepared.set(file.id, { serverId: '', isImage: false, inlineText, name: file.name });
-        } else if (allowGeminiBinary && canInlineNativeGeminiBinaryFile(file.mimeType || attachmentMime(file.name), file.size)) {
+          inlineTextByteBudget -= Math.max(estimatedBytes, inlineText.length);
+        } else if (allowGeminiBinary &&
+          (isCurrentPrompt || (binaryInlineByteBudget > 0 && estimatedBytes <= binaryInlineByteBudget)) &&
+          canInlineNativeGeminiBinaryFile(file.mimeType || attachmentMime(file.name), file.size)) {
           const dataUrl = await this.attachments.encodeBinaryDataUrl(context, file);
           if (dataUrl && !reply.stopped) {
             prepared.set(file.id, { serverId: '', isImage: false, dataUrl, name: file.name });
+            binaryInlineByteBudget -= Math.max(estimatedBytes, dataUrl.length);
           }
         }
       }
@@ -3075,15 +3521,18 @@ struct NativeChat {
     const compactedUserIds = this.compactedUserMessageIds(session, path);
     for (const item of prompt?.files ?? []) {
       if (reply.stopped) break;
-      await encodeOne(item);
+      await encodeOne(item, true);
     }
     for (let index = path.length - 3; index >= 0 && !reply.stopped; index--) {
+      if (imageBudget <= 0 && inlineTextByteBudget <= 0 && (!allowGeminiBinary || binaryInlineByteBudget <= 0)) {
+        break;
+      }
       const message = path[index];
       if (message.role === 'user' && !compactedUserIds.has(message.id) &&
         this.usableContextReply(session, path[index + 1])) {
         const items = message.files ?? [];
         for (let fileIndex = items.length - 1; fileIndex >= 0 && !reply.stopped; fileIndex--) {
-          await encodeOne(items[fileIndex]);
+          await encodeOne(items[fileIndex], false);
         }
       }
     }
@@ -3633,10 +4082,6 @@ struct NativeChat {
             void this.save(context, true);
             return;
           }
-          if (content.length > 0 && reply.message.reasoning.length > 0 &&
-            !reply.message.toolTimeline && !this.collapsedThoughts.includes(reply.message.id)) {
-            this.collapsedThoughts = [...this.collapsedThoughts, reply.message.id];
-          }
           reply.message.content += content;
           reply.message.reasoning += reasoning;
           if (outcome) this.applyReplyOutcome(reply, outcome, prefixBlocks);
@@ -4119,7 +4564,21 @@ struct NativeChat {
     if (!current || current.unloaded || current.unreadable) {
       return emptyNativeContextStats();
     }
-    return inspectNativeContextStats(current, this.messages());
+    const path = this.messages();
+    if (this.cachedContextStats &&
+      current === this.cachedContextSession &&
+      path === this.cachedContextPath &&
+      current.compactions === this.cachedContextCompactions &&
+      current.autoCompact === this.cachedContextAutoCompact) {
+      return this.cachedContextStats;
+    }
+    const computed = inspectNativeContextStats(current, path);
+    this.cachedContextSession = current;
+    this.cachedContextPath = path;
+    this.cachedContextCompactions = current.compactions;
+    this.cachedContextAutoCompact = current.autoCompact;
+    this.cachedContextStats = computed;
+    return computed;
   }
 
   private currentSessionAutoCompact(): boolean {
@@ -4445,13 +4904,20 @@ struct NativeChat {
 
   private compactedSpanEndingAt(messageId: string): NativeCompactionSpan | undefined {
     const current = this.session();
-    if (!current || !current.compactions || current.compactions.length === 0) return undefined;
-    for (const span of current.compactions) {
-      if (span.disabled !== true && span.endMessageId === messageId) {
-        return span;
+    const spans = current?.compactions;
+    if (!current || !spans || spans.length === 0) return undefined;
+    if (current !== this.cachedCompactionEndSession || spans !== this.cachedCompactionEndSpans) {
+      this.cachedCompactionEndMap.clear();
+      for (let i = 0; i < spans.length; i++) {
+        const span = spans[i];
+        if (span.disabled !== true && !this.cachedCompactionEndMap.has(span.endMessageId)) {
+          this.cachedCompactionEndMap.set(span.endMessageId, span);
+        }
       }
+      this.cachedCompactionEndSession = current;
+      this.cachedCompactionEndSpans = spans;
     }
-    return undefined;
+    return this.cachedCompactionEndMap.get(messageId);
   }
 
   private canContinue(message: NativeConversationMessage): boolean {
@@ -4679,26 +5145,34 @@ struct NativeChat {
     }
   }
 
-  private toggleRecognition(): void {
-    if (this.inlineCameraOpen) {
-      if (this.pendingInlinePhoto !== null) {
-        this.commitInlineCapturedPhoto(this.pendingInlinePhoto, false);
+  private hasMicrophonePermissionSync(): boolean {
+    try {
+      const info = bundleManager.getBundleInfoForSelfSync(bundleManager.BundleFlag.GET_BUNDLE_INFO_WITH_APPLICATION);
+      const tokenId = info.appInfo.accessTokenId;
+      const mic: Permissions = 'ohos.permission.MICROPHONE';
+      return abilityAccessCtrl.createAtManager().checkAccessTokenSync(tokenId, mic) ===
+        abilityAccessCtrl.GrantStatus.PERMISSION_GRANTED;
+    } catch {
+      return true;
+    }
+  }
+
+  private requestMicrophonePermissionForNextHold(): void {
+    if (this.requestingMicPermission) return;
+    this.requestingMicPermission = true;
+    const mic: Permissions = 'ohos.permission.MICROPHONE';
+    void abilityAccessCtrl.createAtManager().requestPermissionsFromUser(this.host(), [mic]).then((res) => {
+      if (res.authResults[0] === abilityAccessCtrl.GrantStatus.PERMISSION_GRANTED) {
+        // User already lifted finger to tap the system permission dialog; never auto-start recording.
+        this.toast(this.label('已获得麦克风权限，请再次按住说话', 'Microphone permission granted. Hold to talk again.'));
       } else {
-        this.closeInlineCamera(true);
+        this.toast(this.speechError('permission-denied', true));
       }
-    }
-    if (this.recognitionId) {
-      this.recognition.finish(this.recognitionId);
-    } else if (this.canModifyHistory()) {
-      // Clearing focus collapses the ArkUI selection. Keep the range for dictation.
-      this.holdVoiceMode = false;
-      this.holdVoiceCanceling = false;
-      this.composerFocused = false;
-      this.getUIContext().getFocusController().clearFocus();
-      this.recognitionId = util.generateRandomUUID(true);
-      this.voiceInputPhase = 'starting';
-      this.recognition.start(this.recognitionId, this.host(), this.speechOptions());
-    }
+    }).catch(() => {
+      this.toast(this.speechError('permission-denied', true));
+    }).finally(() => {
+      this.requestingMicPermission = false;
+    });
   }
 
   private isHoldOverlayVisible(): boolean {
@@ -4713,9 +5187,16 @@ struct NativeChat {
     }
   }
 
-  private startHoldRecognition(): void {
+  private startHoldRecognition(): boolean {
     if (this.recognitionId || !this.canModifyHistory() || this.reply() || !this.authenticated()) {
-      return;
+      return false;
+    }
+    if (!this.hasMicrophonePermissionSync()) {
+      this.clearHoldTouchTimer();
+      this.holdTouchTriggered = false;
+      this.holdBarPressing = false;
+      this.requestMicrophonePermissionForNextHold();
+      return false;
     }
     if (this.inlineCameraOpen) {
       if (this.pendingInlinePhoto !== null) {
@@ -4732,6 +5213,7 @@ struct NativeChat {
     this.recognitionId = util.generateRandomUUID(true);
     this.voiceInputPhase = 'starting';
     this.recognition.start(this.recognitionId, this.host(), this.speechOptions());
+    return true;
   }
 
   private setHoldVoiceCanceling(canceling: boolean): void {
@@ -4776,9 +5258,8 @@ struct NativeChat {
       this.holdTouchStartY = touch.windowY;
       this.holdTouchTimer = setTimeout((): void => {
         this.holdTouchTimer = -1;
-        this.holdTouchTriggered = true;
         triggerNativeHaptic('medium');
-        this.startHoldRecognition();
+        this.holdTouchTriggered = this.startHoldRecognition();
       }, 210);
     } else if (event.type === TouchType.Move) {
       if (this.holdTouchTriggered) {
@@ -4813,9 +5294,8 @@ struct NativeChat {
       if (!this.reply() && this.voiceInputPhase === 'idle' && this.canModifyHistory() && this.authenticated()) {
         this.holdTouchTimer = setTimeout((): void => {
           this.holdTouchTimer = -1;
-          this.holdTouchTriggered = true;
           triggerNativeHaptic('medium');
-          this.startHoldRecognition();
+          this.holdTouchTriggered = this.startHoldRecognition();
         }, 185);
       }
     } else if (event.type === TouchType.Move) {
@@ -4839,25 +5319,21 @@ struct NativeChat {
         const dx = touch.windowX - this.holdTouchStartX;
         const dy = touch.windowY - this.holdTouchStartY;
         if (dx * dx + dy * dy <= 576) {
-          if (this.voiceInputPhase === 'recording' && !this.holdVoiceMode) {
-            this.toggleRecognition();
-          } else {
-            // Single-tap: collapse keyboard and enter "按住说话" bar mode
-            triggerNativeHaptic('selection');
-            this.composerFocused = false;
-            this.getUIContext().getFocusController().clearFocus();
-            void inputMethod.getController().stopInputSession().catch((): void => {});
-            if (this.inlineCameraOpen) {
-              if (this.pendingInlinePhoto !== null) {
-                this.commitInlineCapturedPhoto(this.pendingInlinePhoto, false);
-              } else {
-                this.closeInlineCamera(true);
-              }
+          // Single-tap: collapse keyboard and enter "按住说话" bar mode
+          triggerNativeHaptic('selection');
+          this.composerFocused = false;
+          this.getUIContext().getFocusController().clearFocus();
+          void inputMethod.getController().stopInputSession().catch((): void => {});
+          if (this.inlineCameraOpen) {
+            if (this.pendingInlinePhoto !== null) {
+              this.commitInlineCapturedPhoto(this.pendingInlinePhoto, false);
+            } else {
+              this.closeInlineCamera(true);
             }
-            this.getUIContext().animateTo({ curve: nativeSpringCurve(0.24, 0.86) }, () => {
-              this.holdBarMode = true;
-            });
           }
+          this.getUIContext().animateTo({ curve: nativeSpringCurve(0.24, 0.86) }, () => {
+            this.holdBarMode = true;
+          });
         }
       }
     }
@@ -4872,10 +5348,9 @@ struct NativeChat {
       if (this.voiceInputPhase === 'transcribing' || !this.canModifyHistory() || !this.authenticated()) {
         return;
       }
-      this.holdBarPressing = true;
       this.holdTouchStartY = touch.windowY;
       triggerNativeHaptic('medium');
-      this.startHoldRecognition();
+      this.holdBarPressing = this.startHoldRecognition();
     } else if (event.type === TouchType.Move) {
       if (this.holdBarPressing && this.holdVoiceMode) {
         const dy = touch.windowY - this.holdTouchStartY;
@@ -5048,6 +5523,10 @@ struct NativeChat {
     void this.saveSettings();
   }
 
+  private desktopSidebarWidth(): number {
+    return this.viewportWidth < 960 ? 236 : SIDEBAR_DESKTOP_WIDTH;
+  }
+
   private drawerWidth(): number {
     return Math.min(this.viewportWidth * 0.82, 310);
   }
@@ -5119,8 +5598,10 @@ struct NativeChat {
       this.rangeFromTop = true;
       this.messageLimit = CHAT_PAGE_SIZE;
       this.updateMessageWindow();
+      this.restoreListPosition(0, 0);
+      return;
     }
-    this.restoreListPosition(0, 0);
+    this.startSmoothScroll('top');
   }
 
   @Builder
@@ -5196,134 +5677,178 @@ struct NativeChat {
     .onClick(action)
   }
 
+  private shouldShowContextRing(): boolean {
+    const stats = this.activeContextStats();
+    const isCompacting = this.activeCompactSessionId === (this.history.activeId ?? '') &&
+      this.activeCompactProgress !== null;
+    return stats.totalRounds >= 1 || stats.activeCompactions.length > 0 ||
+      isCompacting || this.currentSessionAutoCompact();
+  }
+
   @Builder
-  private centerContextCapsule(height: number, maxTitleWidth: number) {
-    Button({ type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL }) {
-      Row({ space: 6 }) {
-        if (this.activeCompactSessionId === (this.history.activeId ?? '') && this.activeCompactProgress !== null) {
-          LoadingProgress()
-            .width(12)
-            .height(12)
-            .color($r('app.color.native_chat_blue'))
-        } else {
-          Circle()
-            .width(7.5)
-            .height(7.5)
-            .fill(nativeContextStatusColor(this.activeContextStats().pressure, this.currentSessionAutoCompact()))
-        }
-        if (this.readingId) {
-          Image($r('app.media.native_speaker'))
-            .width(13)
-            .height(13)
-            .colorFilter(nativeIconTint($r('app.color.native_chat_blue_text')))
-            .draggable(false)
-        }
-        Text(this.history.activeId !== null
-          ? (this.session()?.title || this.label('新对话', 'New chat'))
-          : this.label('会话设置', 'Chat Settings'))
-          .fontSize(this.appFontSize(this.compact() ? 13 : 14))
-          .fontWeight(FontWeight.Medium)
-          .fontColor($r('app.color.native_chat_primary'))
-          .textAlign(TextAlign.Center)
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .wordBreak(WordBreak.BREAK_ALL)
-          .constraintSize({ maxWidth: maxTitleWidth })
-        if (!this.compact()) {
-          Image($r('app.media.native_chevron_down'))
-            .width(10)
-            .height(10)
-            .colorFilter(nativeIconTint($r('app.color.native_chat_secondary')))
-            .draggable(false)
-        }
+  private contextRingButton(size: number) {
+    Button({ type: ButtonType.Circle }) {
+      if (this.activeCompactSessionId === (this.history.activeId ?? '') && this.activeCompactProgress !== null) {
+        LoadingProgress()
+          .width(size <= 30 ? 14 : 18)
+          .height(size <= 30 ? 14 : 18)
+          .color($r('app.color.native_chat_blue'))
+      } else {
+        Progress({
+          value: Math.max(14, Math.min(100, Math.round(this.activeContextStats().pressure * 100))),
+          total: 100,
+          type: ProgressType.Ring,
+        })
+          .width(size <= 30 ? 14 : 17)
+          .height(size <= 30 ? 14 : 17)
+          .color(nativeContextStatusColor(this.activeContextStats().pressure, this.currentSessionAutoCompact()))
+          .backgroundColor('#40808080')
+          .style({ strokeWidth: 2.5 })
       }
     }
-    .height(height)
-    .padding({ left: 13, right: 11 })
-    .borderRadius(999)
-    .attributeModifier(this.headerCapsuleModifier)
-    .clickEffect(NATIVE_PILL_CLICK_EFFECT)
-    .accessibilityText(this.label('会话设置', 'Chat Settings'))
+    .width(size)
+    .height(size)
+    .padding(0)
+    .backgroundColor(Color.Transparent)
+    .clickEffect(NATIVE_ICON_CLICK_EFFECT)
+    .accessibilityText(this.label('上下文记忆', 'Context Memory'))
     .onClick(() => {
       triggerNativeHaptic('light');
       this.openContextSheet();
     })
-    .bindContextMenu(this.activeChatTitleMenu(), ResponseType.LongPress)
   }
 
   @Builder
   private desktopHeader() {
-    Stack({ alignContent: Alignment.Center }) {
-      Row() {
+    Row({ space: 10 }) {
+      if (this.settings.desktopSidebarCollapsed) {
         Row() {
           this.staggeredMenuButton(
             42,
-            this.settings.desktopSidebarCollapsed
-              ? this.label('展开侧边栏', 'Open sidebar')
-              : this.label('收起侧边栏', 'Collapse sidebar'),
+            this.label('展开侧边栏', 'Open sidebar'),
             () => {
               triggerNativeHaptic('light');
-              this.setDesktopSidebar(!this.settings.desktopSidebarCollapsed);
+              this.setDesktopSidebar(false);
             }
           )
         }
         .borderRadius(999)
         .attributeModifier(this.headerCapsuleModifier)
-
-        Blank().layoutWeight(1)
-
-        Row() {
-          this.iconButton($r('app.media.native_new_chat'), this.label('开启新对话', 'New chat'),
-            () => {
-              triggerNativeHaptic('light');
-              this.activate(null);
-            }, 42)
-        }
-        .borderRadius(999)
-        .attributeModifier(this.headerCapsuleModifier)
       }
-      .width('100%')
 
-      this.centerContextCapsule(42, Math.min(420, Math.max(140, this.viewportWidth - 280)))
+      if (this.history.activeId !== null && (this.messages().length > 0 || this.isPushingUpNewChat)) {
+        Text(this.isPushingUpNewChat ? this.frozenOutgoingTitle : (this.session()?.title || this.label('新对话', 'New chat')))
+          .fontSize(this.appFontSize(16))
+          .fontWeight(FontWeight.Medium)
+          .fontColor($r('app.color.native_chat_primary'))
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .layoutWeight(1)
+          .padding({ left: 4, right: 10, top: 8, bottom: 8 })
+          .translate({ y: this.isPushingUpNewChat ? -20 * this.pushUpProgress : 0 })
+          .opacity(this.isPushingUpNewChat ? Math.max(0, Math.min(1, 1 - this.pushUpProgress * 2.2)) : 1)
+          .onClick(() => { this.titlePressed(); })
+          .bindContextMenu(this.activeChatTitleMenu(), ResponseType.LongPress)
+      } else {
+        Blank().layoutWeight(1)
+      }
+
+      Row({ space: 2 }) {
+        if (this.shouldShowContextRing() && !this.isPushingUpNewChat) {
+          Row() {
+            this.contextRingButton(36)
+          }
+          .transition(nativeActionButtonTransition())
+        }
+        this.iconButton(
+          this.settings.ttsMuted && !this.readingId ? $r('app.media.native_muted') : $r('app.media.native_speaker'),
+          this.speakerAccessibilityLabel(),
+          () => {
+            triggerNativeHaptic('selection');
+            this.toggleSpeaker();
+          },
+          36
+        )
+        if (this.history.activeId !== null && this.messages().length > 0 && !this.isPushingUpNewChat) {
+          Row() {
+            this.symbolIconButton($r('sys.symbol.share'), this.label('分享对话', 'Share chat'),
+              () => { void this.shareActiveSession(); }, 36, 18)
+          }
+          .transition(nativeActionButtonTransition())
+        }
+        this.iconButton($r('app.media.native_new_chat'), this.label('开启新对话', 'New chat'),
+          () => {
+            triggerNativeHaptic('light');
+            this.triggerPushUpNewChat(0);
+          }, 36)
+      }
+      .height(42)
+      .padding({ left: 4, right: 4 })
+      .borderRadius(999)
+      .attributeModifier(this.headerCapsuleModifier)
     }
     .width('100%').height(60).padding({ left: 18, right: 18, top: 8 })
   }
 
   @Builder
   private header() {
-    Stack({ alignContent: Alignment.Center }) {
+    Row({ space: 10 }) {
       Row() {
-        Row() {
-          this.staggeredMenuButton(
-            this.compact() ? 30 : 42,
-            this.label('展开侧边栏', 'Open sidebar'),
-            () => {
-              triggerNativeHaptic('light');
-              this.setDrawer(true);
-            }
-          )
-        }
-        .borderRadius(999)
-        .attributeModifier(this.headerCapsuleModifier)
-
-        Blank().layoutWeight(1)
-
-        Row() {
-          this.iconButton($r('app.media.native_new_chat'), this.label('开启新对话', 'New chat'),
-            () => {
-              triggerNativeHaptic('light');
-              this.activate(null);
-            }, this.compact() ? 30 : 42)
-        }
-        .borderRadius(999)
-        .attributeModifier(this.headerCapsuleModifier)
+        this.staggeredMenuButton(
+          this.compact() ? 30 : 42,
+          this.label('展开侧边栏', 'Open sidebar'),
+          () => {
+            triggerNativeHaptic('light');
+            this.setDrawer(true);
+          }
+        )
       }
-      .width('100%')
+      .borderRadius(999)
+      .attributeModifier(this.headerCapsuleModifier)
 
-      this.centerContextCapsule(
-        this.compact() ? 30 : 42,
-        this.compact() ? 108 : Math.max(108, this.viewportWidth - 216)
-      )
+      if (this.history.activeId !== null && (this.messages().length > 0 || this.isPushingUpNewChat)) {
+        Text(this.isPushingUpNewChat ? this.frozenOutgoingTitle : (this.session()?.title || this.label('新对话', 'New chat')))
+          .fontSize(this.appFontSize(this.compact() ? 14 : 16.5))
+          .fontWeight(FontWeight.Medium)
+          .fontColor($r('app.color.native_chat_primary'))
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .layoutWeight(1)
+          .padding({ top: 6, bottom: 6 })
+          .translate({ y: this.isPushingUpNewChat ? -20 * this.pushUpProgress : 0 })
+          .opacity(this.isPushingUpNewChat ? Math.max(0, Math.min(1, 1 - this.pushUpProgress * 2.2)) : 1)
+          .onClick(() => { this.titlePressed(); })
+          .bindContextMenu(this.activeChatTitleMenu(), ResponseType.LongPress)
+      } else {
+        Blank().layoutWeight(1)
+      }
+
+      Row({ space: 2 }) {
+        if (this.shouldShowContextRing() && !this.isPushingUpNewChat) {
+          Row() {
+            this.contextRingButton(this.compact() ? 26 : 36)
+          }
+          .transition(nativeActionButtonTransition())
+        }
+        this.iconButton(
+          this.settings.ttsMuted && !this.readingId ? $r('app.media.native_muted') : $r('app.media.native_speaker'),
+          this.speakerAccessibilityLabel(),
+          () => {
+            triggerNativeHaptic('selection');
+            this.toggleSpeaker();
+          },
+          this.compact() ? 26 : 36
+        )
+        this.iconButton($r('app.media.native_new_chat'), this.label('开启新对话', 'New chat'),
+          () => {
+            triggerNativeHaptic('light');
+            this.triggerPushUpNewChat(0);
+          }, this.compact() ? 26 : 36)
+      }
+      .height(this.compact() ? 30 : 42)
+      .padding({ left: 4, right: 4 })
+      .borderRadius(999)
+      .attributeModifier(this.headerCapsuleModifier)
     }
     .width('100%').height(this.compact() ? 40 : 58)
     .padding({ left: this.compact() ? 8 : 16, right: this.compact() ? 8 : 16, top: 4 })
@@ -5460,25 +5985,14 @@ struct NativeChat {
         this.exitHoldBarAndFocusKeyboard();
       })
     } else {
-      if (this.wide() && this.voiceInputPhase === 'recording' && !this.holdVoiceMode) {
-        Text(this.label(`录音中 ${this.recordingSeconds}s`, `Recording ${this.recordingSeconds}s`))
-          .fontSize(this.appFontSize(12)).lineHeight(17).fontColor($r('app.color.native_chat_caption'))
-      }
       Button({ type: ButtonType.Circle, buttonStyle: ButtonStyleMode.TEXTUAL }) {
-        if (this.voiceInputPhase === 'recording' && !this.holdVoiceMode) {
-          NativeRecordingIndicator({ diameter: this.compact() ? 22 : 26 })
-        } else if ((this.voiceInputPhase === 'transcribing' || this.voiceInputPhase === 'starting') && !this.holdVoiceMode) {
-          LoadingProgress().width(14).height(14).color($r('app.color.native_chat_action'))
-        } else {
-          Image($r('app.media.native_voice')).width(this.compact() ? 22 : 28).height(this.compact() ? 22 : 28)
-            .colorFilter(nativeIconTint(this.reply() ? $r('app.color.native_chat_secondary') : $r('app.color.native_chat_primary'))).draggable(false)
-        }
+        Image($r('app.media.native_voice')).width(this.compact() ? 22 : 28).height(this.compact() ? 22 : 28)
+          .colorFilter(nativeIconTint(this.reply() ? $r('app.color.native_chat_secondary') : $r('app.color.native_chat_primary'))).draggable(false)
       }
       .width(this.compact() ? 26 : 30).height(this.compact() ? 26 : 30).padding(0)
-      .accessibilityText(this.voiceInputPhase === 'recording' ? this.label('结束录音并转写', 'Stop recording and transcribe') :
-        this.voiceInputPhase === 'transcribing' ? this.label('正在转写，点击取消', 'Transcribing. Click to cancel') :
-        this.voiceInputPhase === 'starting' ? this.label('正在准备录音，点击取消', 'Preparing to record. Click to cancel') :
-        this.label('语音输入，单击切换按住说话，长按直接说话发送', 'Voice input, tap for Hold-to-Talk, hold to speak'))
+      .backgroundColor(Color.Transparent)
+      .clickEffect(NATIVE_ICON_CLICK_EFFECT)
+      .accessibilityText(this.label('语音输入，单击切换按住说话，长按直接说话发送', 'Voice input, tap for Hold-to-Talk, hold to speak'))
       .onTouch((event: TouchEvent) => { this.handleVoiceButtonTouch(event); })
     }
   }
@@ -5606,7 +6120,8 @@ struct NativeChat {
   private attachmentThumbnail(item: NativeAttachment, size: number, preview: string, openable: boolean = true) {
     Stack() {
       NativeAvifImage({ uri: preview, originalPath: this.attachmentAvifPath(item, preview),
-        fit: ImageFit.Cover, active: this.visible && !this.imagePreview })
+        fit: ImageFit.Cover, active: this.visible && !this.imagePreview,
+        thumbPx: Math.max(128, Math.round(size * (isHarmonyLowPerfDevice() ? 2.0 : 2.5))) })
     }
       .width(size).height(size).borderRadius(12).clip(true).accessibilityText(item.name)
       .accessibilityLevel(openable ? 'auto' : 'no-hide-descendants')
@@ -5767,9 +6282,7 @@ struct NativeChat {
         .placeholderColor($r('app.color.native_chat_caption'))
         .fontColor($r('app.color.native_chat_primary')).caretColor($r('app.color.native_chat_blue_text'))
         .backgroundColor(Color.Transparent).enterKeyType(EnterKeyType.NEW_LINE)
-        .enabled(this.loaded && this.canModifyHistory() && (this.wide() || this.voiceInputPhase !== 'recording' || this.holdVoiceMode))
-        .opacity(this.wide() || this.voiceInputPhase !== 'recording' || this.holdVoiceMode ? 1 : 0)
-        .accessibilityLevel(this.wide() || this.voiceInputPhase !== 'recording' || this.holdVoiceMode ? 'auto' : 'no')
+        .enabled(this.loaded && this.canModifyHistory())
         .onTouch((event: TouchEvent) => { this.handleComposerFieldHoldTouch(event, inline); })
         .id('nuwa-composer').defaultFocus(this.wide())
         .allowDrop(NATIVE_COMPOSER_DROP_TYPES)
@@ -5820,15 +6333,6 @@ struct NativeChat {
           this.updateDraftText(value);
           this.syncContinuationState();
         })
-      if (!this.wide() && this.voiceInputPhase === 'recording' && !this.holdVoiceMode) {
-        Column() {
-          NativeVoiceSpectrum({ level: this.voiceLevel })
-        }
-        .width('100%').padding({ left: inline ? 4 : 16, right: inline ? 4 : 12 })
-        .translate({ y: inline ? 0 : 8 })
-        .hitTestBehavior(HitTestMode.None)
-        .accessibilityText(this.label('录音中', 'Recording'))
-      }
     }
     .width(inline ? undefined : '100%').layoutWeight(inline ? 1 : 0)
   }
@@ -5952,6 +6456,77 @@ struct NativeChat {
     .width('100%')
   }
 
+  private showComposerVoiceSlot(): boolean {
+    return !!this.reply() || this.holdBarMode || !this.hasComposerText();
+  }
+
+  private showComposerSendSlot(): boolean {
+    return !!this.reply() ||
+      (this.holdBarMode ? this.hasComposerAttachmentOrPending() : this.canTriggerComposerSend());
+  }
+
+  @Builder
+  private morphingComposerActionCluster() {
+    Row({ space: 10 }) {
+      this.addAttachmentButton()
+      // Unified Morphing Action Slot (30vp when single, springs smoothly to 70vp when both Voice & Send/Stop are shown).
+      // Typing "" <-> "text" keeps width locked at 30vp so [⊕] NEVER jumps while Voice & Send morph in-place!
+      Stack() {
+        Row() {
+          this.voiceButton()
+        }
+        .width(30)
+        .height(30)
+        .justifyContent(FlexAlign.Center)
+        .alignItems(VerticalAlign.Center)
+        .position({ left: 0, top: 0 })
+        .zIndex(this.showComposerVoiceSlot() ? 2 : 1)
+        .scale(this.showComposerVoiceSlot() ? { x: 1.0, y: 1.0 } : { x: 0.56, y: 0.56 })
+        .opacity(this.showComposerVoiceSlot() ? 1.0 : 0.0)
+        .hitTestBehavior(this.showComposerVoiceSlot() ? HitTestMode.Default : HitTestMode.None)
+        .animation({ curve: nativeSpringCurve(0.24, 0.78) })
+
+        Row() {
+          if (this.reply()) {
+            this.iconButton($r('app.media.native_stop'), this.label('停止生成', 'Stop generating'),
+              () => {
+                triggerNativeHaptic('medium');
+                this.stopReadAloud();
+                this.stopReply();
+              }, 30, 14, Color.White, $r('app.color.native_chat_blue'))
+          } else {
+            this.iconButton($r('app.media.native_send'), this.label('发送', 'Send'), () => {
+              triggerNativeHaptic('light');
+              if (this.pendingInlinePhoto !== null) {
+                this.commitInlineCapturedPhoto(this.pendingInlinePhoto, true);
+                return;
+              }
+              this.closeInlineCamera(true);
+              this.getUIContext().animateTo({ curve: nativeSpringCurve(0.28, 0.82) }, () => {
+                this.sendDraft();
+              });
+            }, 30, 15, Color.White, $r('app.color.native_chat_blue'),
+            () => this.loaded && this.canTriggerComposerSend())
+          }
+        }
+        .width(30)
+        .height(30)
+        .justifyContent(FlexAlign.Center)
+        .alignItems(VerticalAlign.Center)
+        .position({ right: 0, top: 0 })
+        .zIndex(this.showComposerSendSlot() ? 2 : 1)
+        .scale(this.showComposerSendSlot() ? { x: 1.0, y: 1.0 } : { x: 0.56, y: 0.56 })
+        .translate({ y: this.showComposerSendSlot() ? 0 : 3 })
+        .opacity(this.showComposerSendSlot() ? 1.0 : 0.0)
+        .hitTestBehavior(this.showComposerSendSlot() ? HitTestMode.Default : HitTestMode.None)
+        .animation({ curve: nativeSpringCurve(0.24, 0.78) })
+      }
+      .width(this.showComposerVoiceSlot() && this.showComposerSendSlot() ? 70 : 30)
+      .height(30)
+      .animation({ curve: nativeSpringCurve(0.26, 0.84) })
+    }
+  }
+
   @Builder
   private composer() {
     Column({ space: this.compact() ? 0 : 2 }) {
@@ -5970,39 +6545,7 @@ struct NativeChat {
           }
           .layoutWeight(1).clip(true)
           .onAreaChange((_before: Area, after: Area) => { this.composerToggleWidth = Number(after.width); })
-          // - 无内容时: [ ⊕ ]  [ (·)) / ⌨️ ]
-          // - 有附件(无文字)时: [ ⊕ ]  [ (·)) / ⌨️ ]  [ ↑ ]
-          // - 有文字时(文本态): [ ⊕ ]  [ ↑ ]
-          // - 生成回复中: [ ⊕ ]  [ (·)) / ⌨️ ]  [ ■ ]
-          Row({ space: 10 }) {
-            if (this.reply()) {
-              this.addAttachmentButton()
-              this.voiceButton()
-              this.composerAction()
-            } else if (this.holdBarMode) {
-              this.addAttachmentButton()
-              this.voiceButton()
-              if (this.hasComposerAttachmentOrPending()) {
-                this.composerSendButton()
-              }
-            } else if (this.voiceInputPhase !== 'idle' && !this.holdVoiceMode) {
-              this.addAttachmentButton()
-              this.voiceButton()
-              if (this.hasComposerAttachmentOrPending() || this.hasComposerText()) {
-                this.composerSendButton()
-              }
-            } else if (this.hasComposerText()) {
-              this.addAttachmentButton()
-              this.composerSendButton()
-            } else if (this.hasComposerAttachmentOrPending()) {
-              this.addAttachmentButton()
-              this.voiceButton()
-              this.composerSendButton()
-            } else {
-              this.addAttachmentButton()
-              this.voiceButton()
-            }
-          }
+          this.morphingComposerActionCluster()
         }
         .width('100%').padding({ left: 12, right: 12, top: this.holdBarMode ? 10 : 8, bottom: 12 })
       }
@@ -6051,9 +6594,32 @@ struct NativeChat {
   }
 
   private userBubbleWidth(content: string): number {
+    // Fast-path: any prompt over 140 chars is guaranteed to fill the bubble's maxWidth constraint,
+    // avoiding costly synchronous text layout measurement on huge 30KB+ pasted passages.
+    if (content.length > 140) {
+      return 9999;
+    }
     const ui = this.getUIContext();
     const textWidth = ui.getMeasureUtils().measureText({ textContent: content, fontSize: this.appFontSize(16) });
     return ui.px2vp(textWidth) + 2 * USER_BUBBLE_HORIZONTAL_PADDING;
+  }
+
+  private visibleMessageAttachments(message: NativeConversationMessage): NativeAttachment[] {
+    const files = message.files;
+    if (!files || files.length <= 12 || this.expandedImageMessageIds.includes(message.id)) {
+      return files ?? [];
+    }
+    // Cap initial mounted attachment tiles per message at 12 so pasting 40–80 photos in a single turn
+    // never blasts the hardware JPEG decoder with dozens of concurrent decodes on one frame.
+    return files.slice(0, 12);
+  }
+
+  private hiddenMessageAttachmentCount(message: NativeConversationMessage): number {
+    const files = message.files;
+    if (!files || files.length <= 12 || this.expandedImageMessageIds.includes(message.id)) {
+      return 0;
+    }
+    return files.length - 12;
   }
 
   @Builder
@@ -6062,9 +6628,30 @@ struct NativeChat {
       if (message.files?.length) {
         Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.End,
           space: { main: LengthMetrics.vp(10), cross: LengthMetrics.vp(10) } }) {
-          ForEach(message.files, (file: NativeAttachment) => {
+          ForEach(this.visibleMessageAttachments(message), (file: NativeAttachment) => {
             this.messageAttachmentTile(message, file, this.attachmentPreview(file))
           }, (file: NativeAttachment): string => file.id)
+          if (this.hiddenMessageAttachmentCount(message) > 0) {
+            Button({ type: ButtonType.Normal }) {
+              Column({ space: 2 }) {
+                Text(`+${this.hiddenMessageAttachmentCount(message)}`)
+                  .fontSize(this.appFontSize(17)).fontWeight(FontWeight.Bold)
+                  .fontColor($r('app.color.native_chat_primary'))
+                Text(this.label('展开全部', 'Show all'))
+                  .fontSize(this.appFontSize(11)).fontColor($r('app.color.native_chat_secondary'))
+              }
+              .justifyContent(FlexAlign.Center).alignItems(HorizontalAlign.Center)
+            }
+            .width(this.messageImageSize(message)).height(this.messageImageSize(message))
+            .borderRadius(12).backgroundColor($r('app.color.native_chat_field'))
+            .border({ width: 1, color: $r('app.color.native_chat_stroke') })
+            .clickEffect(NATIVE_PILL_CLICK_EFFECT)
+            .onClick(() => {
+              if (!this.expandedImageMessageIds.includes(message.id)) {
+                this.expandedImageMessageIds = [...this.expandedImageMessageIds, message.id];
+              }
+            })
+          }
         }
         .width('100%')
       }
@@ -6216,6 +6803,7 @@ struct NativeChat {
       NativeToolTimelinePanel({
         view: message().toolTimeline ?? EMPTY_TIMELINE, sources: message().sources ?? [],
         citations: message().citations ?? [], fontScale: this.appFontScale(), locale: this.settings.locale,
+        theme: this.settings.theme,
         streaming: message().status === 'pending' || message().status === 'streaming',
         thinking: message().thinking || undefined, stopped: message().status === 'stopped',
         hasResponse: !!this.assistantResponseText(message()),
@@ -6224,33 +6812,15 @@ struct NativeChat {
         onOpenLink: (target: string): void => { this.openChatLink(target); },
       })
     } else if (message().reasoning) {
-      Button({ type: ButtonType.Normal }) {
-        Row({ space: 6 }) {
-          Image($r('app.media.native_think')).width(16).height(16).colorFilter(nativeIconTint($r('app.color.native_chat_blue_text')))
-          Text(thinking() ? this.label('正在思考', 'Thinking') : this.label('已思考', 'Thought'))
-            .fontSize(this.appFontSize(15)).fontColor($r('app.color.native_chat_secondary'))
-          Image(this.collapsedThoughts.includes(message().id) ? $r('app.media.native_chevron_right') :
-            $r('app.media.native_chevron_down')).width(14).height(14).colorFilter(nativeIconTint($r('app.color.native_chat_secondary')))
-        }
-      }
-      .height(34).padding({ left: 6, right: 6 }).margin({ left: -6 }).borderRadius(10)
-      .backgroundColor(Color.Transparent).clickEffect(NATIVE_PILL_CLICK_EFFECT)
-      .onClick(() => {
-        triggerNativeHaptic('selection');
-        const id = message().id;
-        this.collapsedThoughts = this.collapsedThoughts.includes(id) ?
-          this.collapsedThoughts.filter((messageId: string): boolean => messageId !== id) : [...this.collapsedThoughts, id];
+      NativeStandaloneThinkingPanel({
+        reasoning: message().reasoning,
+        thinking: thinking(),
+        hasResponse: !!this.assistantResponseText(message()),
+        stopped: message().status === 'stopped',
+        locale: this.settings.locale,
+        fontScale: this.appFontScale(),
+        theme: this.settings.theme,
       })
-      if (!this.collapsedThoughts.includes(message().id)) {
-        Column() {
-          NativeMarkdown({
-            content: message().reasoning, fontScale: this.appFontScale(),
-            locale: this.settings.locale, theme: this.settings.theme, muted: true, disableLinks: true, loading: thinking(),
-          })
-        }
-        .width('100%').padding({ left: 12 })
-        .border({ width: { left: 2 }, color: $r('app.color.native_chat_stroke') })
-      }
     }
     if (message().content.length > (message().toolTimeline?.answerOffset ?? 0)) {
       NativeMarkdown({
@@ -6261,6 +6831,9 @@ struct NativeChat {
         loading: message().status === 'pending' || message().status === 'streaming',
         onCitation: (index: number): void => { this.openCitation(message().sources ?? [], index); },
         onOpenLink: (target: string): void => { this.openChatLink(target); },
+        onStreamTick: (): void => {
+          if (this.followLatest && this.laterCount === 0) this.scrollToLatest();
+        },
       })
     }
   }
@@ -6326,11 +6899,19 @@ struct NativeChat {
       }
       if (!this.replyContentReady(message().id)) {
         Row({ space: 6 }) {
-          ForEach([0.45, 0.7, 1], (opacity: number) => {
-            Circle().width(6).height(6).fill($r('app.color.native_chat_caption')).opacity(opacity)
-          }, (opacity: number): string => opacity.toString())
+          NativeThinkingSparkles({
+            animating: true,
+            iconSize: 20,
+            dark: this.settings.theme === 'dark',
+          })
+          NativeActivityShimmerText({
+            text: this.label('正在思考', 'Thinking'),
+            shimmering: true,
+            fontSize: this.appFontSize(15),
+          })
         }
-        .height(34).accessibilityText(this.label('正在等待回复', "Waiting for reply"))
+        .height(34).padding({ left: 2, right: 2 })
+        .accessibilityText(this.label('正在思考', 'Thinking'))
       } else if (!this.activeReplyMessage(message().id) && message().stopReason === 'refusal') {
         NativeMarkdown({ content: this.copyableReply(message()), fontScale: this.appFontScale(),
           locale: this.settings.locale, theme: this.settings.theme,
@@ -6461,15 +7042,18 @@ struct NativeChat {
   private trackSettingsTouch(event: TouchEvent, fromHeader: boolean): void {
     if (event.type === TouchType.Cancel || event.touches.length > 1) {
       this.settingsTouchDownAt = 0;
+      this.settingsInnerScrolled = false;
       this.finishSettingsDrag();
     } else if (event.type === TouchType.Down) {
+      this.settingsInnerScrolled = false;
       this.settingsTouchDownAt = this.canDragSettings() && event.touches.length === 1 &&
         (fromHeader || this.settingsScroll.currentOffset().yOffset <= 1) ? Date.now() : 0;
     }
   }
 
   private startSettingsDrag(event: GestureEvent, fromHeader: boolean): void {
-    const eligible = fromHeader || (event.offsetY > Math.abs(event.offsetX) * 1.15 &&
+    const eligible = fromHeader || (!this.settingsInnerScrolled &&
+      event.offsetY > Math.abs(event.offsetX) * 1.15 &&
       this.settingsScroll.currentOffset().yOffset <= 1);
     this.settingsDragStartedAt = this.canDragSettings() && eligible ? this.settingsTouchDownAt : 0;
   }
@@ -6500,7 +7084,7 @@ struct NativeChat {
     return {
       preferType: wide ? SheetType.CENTER : SheetType.BOTTOM,
       width: wide ? 480 : undefined,
-      height: wide ? Math.min(660, Math.max(320, this.viewportHeight - 32)) : mobileHeight,
+      height: wide ? Math.min(660, Math.max(280, this.viewportHeight - 40)) : mobileHeight,
       maskColor: wide ? undefined : Math.round(92 * opacity) * 0x1000000,
       blurStyle: visualOn ? BlurStyle.Thick : BlurStyle.NONE,
       backgroundColor: visualOn && isImmersiveMaterialAvailable()
@@ -7526,7 +8110,7 @@ struct NativeChat {
       Divider().color($r('app.color.native_chat_stroke'))
       this.settingsRow($r('app.media.native_settings_wallet'), () => this.label('API 余额', 'API balance'),
         () => (this.isUsingRankAIFree() && !this.shouldShowRankAIGiftUi())
-          ? this.label('限时免费', 'Free') : this.label('前往充值', 'Top up'),
+          ? this.label('免费使用中', 'Free') : this.label('前往充值', 'Top up'),
         () => {
           if (this.isUsingRankAIFree()) {
             this.switchSettingsSection('balance');
@@ -7584,11 +8168,11 @@ struct NativeChat {
       Divider().color($r('app.color.native_chat_stroke'))
       Column({ space: 8 }) {
         Row({ space: 10 }) {
-          SymbolGlyph($r('sys.symbol.sparkles'))
-            .fontSize(20).fontWeight(FontWeight.Regular)
-            .fontColor([$r('app.color.native_chat_primary')])
-            .renderingStrategy(SymbolRenderingStrategy.SINGLE)
-            .width(20).height(20).accessibilityLevel('no')
+          NativeThinkingSparkles({
+            animating: false,
+            iconSize: 20,
+            dark: this.settings.theme === 'dark',
+          })
           Text(this.label('动效与视效', 'Motion & Visuals'))
             .layoutWeight(1)
             .fontSize(this.appFontSize(15))
@@ -8242,6 +8826,12 @@ struct NativeChat {
       }
       .width('100%').height('100%').scrollBar(BarState.Off)
       .nestedScroll({ scrollForward: NestedScrollMode.SELF_ONLY, scrollBackward: NestedScrollMode.SELF_ONLY })
+      .onDidScroll((_xOffset: number, yOffset: number) => {
+        if (Math.abs(yOffset) > 0.5) {
+          this.settingsInnerScrolled = true;
+          this.settingsDragStartedAt = 0;
+        }
+      })
       .enabled(!this.signingOut)
       .onTouch((event: TouchEvent) => { this.trackSettingsTouch(event, false); })
       .parallelGesture(
@@ -8461,7 +9051,7 @@ struct NativeChat {
   }
 
   private sidebarMenuAnchorInset(): number {
-    const drawerWidth = this.wide() ? SIDEBAR_DESKTOP_WIDTH : this.drawerWidth();
+    const drawerWidth = this.wide() ? this.desktopSidebarWidth() : this.drawerWidth();
     const triggerLeft = drawerWidth - SIDEBAR_END_PADDING - SIDEBAR_ROW_END_PADDING - SIDEBAR_MENU_TRIGGER_SIZE;
     // Stay inside the native menu's window gutter so ArkUI can keep the requested alignment.
     return Math.ceil(Math.max(5, triggerLeft + SIDEBAR_MENU_WIDTH + SIDEBAR_MENU_EDGE_INSET - this.viewportWidth));
@@ -8933,7 +9523,7 @@ struct NativeChat {
       }
       .layoutWeight(1).width('100%')
     }
-    .width(desktop ? SIDEBAR_DESKTOP_WIDTH : this.drawerWidth()).height('100%')
+    .width(desktop ? this.desktopSidebarWidth() : this.drawerWidth()).height('100%')
     .padding({ left: 16, right: SIDEBAR_END_PADDING, top: 10, bottom: 8 })
   }
 
@@ -9063,11 +9653,20 @@ struct NativeChat {
     .width('100%').constraintSize({ maxWidth: this.viewportWidth >= 1024 ? 792 : 680 })
     .height(floatingChrome ? '100%' : undefined)
     .layoutWeight(floatingChrome ? 0 : 1).scrollBar(BarState.Auto)
-    .cachedCount(4).onScrollIndex((start: number) => {
+    .cachedCount(isHarmonyLowPerfDevice() ? 2 : 4).onScrollIndex((start: number) => {
       if (this.history.activeId === id) this.firstVisibleRow = start;
     })
     .onAppear(() => {
       if (this.history.activeId === id) this.scrollToLatest();
+    })
+    .onScrollFrameBegin((offset: number, _state: ScrollState): OnScrollFrameBeginHandlerResult => {
+      if (this.isPushingUpNewChat || (this.pullUpActive && offset > 0)) {
+        return { offsetRemain: 0 };
+      }
+      return { offsetRemain: offset };
+    })
+    .onTouch((event: TouchEvent) => {
+      if (this.history.activeId === id) this.handleTranscriptPullTouch(event);
     })
     .onWillScroll((_offset: number, _state: ScrollState, source: ScrollSource) => {
       if (this.history.activeId === id) this.cancelLatestScrollOnInput(source);
@@ -9078,14 +9677,79 @@ struct NativeChat {
     .onAreaChange((_old: Area, area: Area) => {
       if (this.history.activeId !== id) return;
       const height = Number(area.height);
+      if (height > 0) this.contentAreaHeightVp = height;
       if (height !== this.listViewportHeight) {
         this.listViewportHeight = height;
         if (!this.editId && this.followLatest && this.laterCount === 0) this.scrollToLatest();
       }
     })
-    .contentStartOffset(floatingChrome && this.viewportHeight > 260 ? (this.wide() ? 66 : 64) : 0)
+    .translate({
+      y: this.isPushingUpNewChat
+        ? -this.pushUpStartOffsetVp - Math.max(600, this.contentAreaHeightVp) * 0.90 * this.pushUpProgress
+        : -this.rubberBandPullUpVp(this.pullUpRawVp),
+    })
+    .scale(this.isPushingUpNewChat
+      ? { x: 1 - 0.025 * this.pushUpProgress, y: 1 - 0.025 * this.pushUpProgress }
+      : { x: 1, y: 1 })
+    .opacity(this.isPushingUpNewChat
+      ? Math.max(0, Math.min(1, 1 - (this.pushUpProgress - 0.12) / 0.68))
+      : 1)
+    .contentStartOffset(floatingChrome && this.viewportHeight > 260 ? (this.chatHeaderHeight() + 12) : 0)
     .contentEndOffset(floatingChrome && this.viewportHeight > 260 ? Math.max(124, this.composerHeight + 14) : 16)
     .padding({ left: 20, right: 20 })
+  }
+
+  @Builder
+  private pullUpNewChatPill() {
+    if (this.pullUpRawVp > 4) {
+      Row({ space: 7 }) {
+        Stack({ alignContent: Alignment.Center }) {
+          if (this.pullUpReady) {
+            Image($r('app.media.native_new_chat'))
+              .width(15)
+              .height(15)
+              .colorFilter(nativeIconTint($r('app.color.native_chat_blue_text')))
+              .draggable(false)
+          } else {
+            Canvas(this.pullUpArcCtx)
+              .width(15)
+              .height(15)
+              .onReady(() => {
+                this.pullUpArcReady = true;
+                this.drawPullUpArc(this.pullUpRawVp / 108);
+              })
+          }
+        }
+        .width(16)
+        .height(16)
+
+        Text(this.pullUpReady
+          ? this.label('松手创建新对话', 'Release to start new chat')
+          : this.label('继续上滑创建新对话', 'Pull up for new chat'))
+          .fontSize(this.appFontSize(13))
+          .fontWeight(this.pullUpReady ? FontWeight.Medium : FontWeight.Normal)
+          .fontColor(this.pullUpReady ? $r('app.color.native_chat_blue_text') : $r('app.color.native_chat_secondary'))
+          .maxLines(1)
+      }
+      .padding({ left: 14, right: 14, top: 8, bottom: 8 })
+      .borderRadius(999)
+      .backgroundColor(this.pullUpReady ? $r('app.color.native_chat_selected') : $r('app.color.native_chat_surface'))
+      .border({
+        width: 0.85,
+        color: this.pullUpReady ? '#8C3964FE' : $r('app.color.native_chat_stroke'),
+      })
+      .shadow({ radius: 12, offsetY: 4, color: '#18000000' })
+      .scale(this.pullUpReady
+        ? { x: 1.04, y: 1.04 }
+        : { x: 0.94 + 0.06 * Math.min(1, this.pullUpRawVp / 108), y: 0.94 + 0.06 * Math.min(1, this.pullUpRawVp / 108) })
+      .opacity(Math.min(1, (this.pullUpRawVp / 108) * 1.45))
+      .translate({
+        y: (1 - Math.min(1, this.pullUpRawVp / 108)) * 16 - this.rubberBandPullUpVp(this.pullUpRawVp) * 0.22,
+      })
+      .animation({ duration: 140, curve: Curve.EaseOut })
+      .margin({ bottom: Math.max(108, this.composerHeight + 12) })
+      .hitTestBehavior(HitTestMode.None)
+    }
   }
 
   @Builder
@@ -9146,8 +9810,8 @@ struct NativeChat {
       preferType: wide ? SheetType.CENTER : SheetType.BOTTOM,
       width: wide ? 480 : undefined,
       height: wide
-        ? Math.min(640, Math.max(320, this.viewportHeight - 32))
-        : Math.max(320, Math.round(this.viewportHeight * maxHeightRatio)),
+        ? Math.min(640, Math.max(280, this.viewportHeight - 40))
+        : Math.max(260, Math.min(Math.max(260, this.viewportHeight - 28), Math.round(this.viewportHeight * maxHeightRatio))),
       blurStyle: getEffectiveHarmonyVisualTier() === 'visual' ? BlurStyle.Thick : BlurStyle.NONE,
       backgroundColor: getEffectiveHarmonyVisualTier() === 'visual' && isImmersiveMaterialAvailable()
         ? Color.Transparent
@@ -9179,34 +9843,37 @@ struct NativeChat {
 
   @Builder
   private chatEdgeFadesAndScrollPill() {
-    if (resolveHarmonyVisualTier(this.settings.visualEffectMode) === 'visual') {
-      Column()
-        .width('100%')
-        .height(84)
-        .position({ top: 0, left: 0, right: 0 })
-        .linearGradient({
-          direction: GradientDirection.Bottom,
-          colors: [
-            [$r('app.color.native_chat_bg'), 0.0],
-            ['#00000000', 1.0],
-          ],
-        })
-        .hitTestBehavior(HitTestMode.None)
+    Column()
+      .width('100%')
+      .height(this.chatHeaderHeight() + 30)
+      .position({ top: 0, left: 0, right: 0 })
+      .opacity(this.isPushingUpNewChat ? Math.max(0, 1 - this.pushUpProgress) : 1)
+      .linearGradient({
+        direction: GradientDirection.Bottom,
+        colors: [
+          [$r('app.color.native_chat_bg'), 0.0],
+          [$r('app.color.native_chat_bg'), 0.56],
+          [$r('app.color.native_chat_bg_fade'), 0.78],
+          [$r('app.color.native_chat_bg_clear'), 1.0],
+        ],
+      })
+      .hitTestBehavior(HitTestMode.None)
 
-      Column()
-        .width('100%')
-        .height(Math.max(108, this.composerHeight + 16))
-        .linearGradient({
-          direction: GradientDirection.Top,
-          colors: [
-            [$r('app.color.native_chat_bg'), 0.0],
-            ['#00000000', 1.0],
-          ],
-        })
-        .hitTestBehavior(HitTestMode.None)
-    }
+    Column()
+      .width('100%')
+      .height(Math.max(114, this.composerHeight + 22))
+      .opacity(this.isPushingUpNewChat ? Math.max(0, 1 - this.pushUpProgress) : 1)
+      .linearGradient({
+        direction: GradientDirection.Top,
+        colors: [
+          [$r('app.color.native_chat_bg'), 0.0],
+          [$r('app.color.native_chat_bg_fade'), 0.52],
+          [$r('app.color.native_chat_bg_clear'), 1.0],
+        ],
+      })
+      .hitTestBehavior(HitTestMode.None)
 
-    if (!this.followLatest || this.laterCount > 0) {
+    if ((!this.followLatest || this.laterCount > 0) && !this.isPushingUpNewChat && this.pullUpRawVp <= 4) {
       Row() {
         Button({ type: ButtonType.Circle }) {
           Image($r('app.media.native_chevron_down'))
@@ -9239,6 +9906,19 @@ struct NativeChat {
         Navigation(this.navPathStack) {
           if (this.floatingImmersiveChat()) {
             Stack({ alignContent: Alignment.Bottom }) {
+              if (this.isPushingUpNewChat) {
+                Column() {
+                  this.welcome(true)
+                }
+                .width('100%')
+                .height('100%')
+                .padding({ top: this.chatHeaderHeight(), bottom: Math.max(108, this.composerHeight) })
+                .translate({ y: Math.max(600, this.contentAreaHeightVp) * 0.72 * (1 - this.pushUpProgress) })
+                .opacity(Math.max(0, Math.min(1, (this.pushUpProgress - 0.05) / 0.45)))
+                .scale({ x: 0.95 + 0.05 * this.pushUpProgress, y: 0.95 + 0.05 * this.pushUpProgress })
+                .hitTestBehavior(HitTestMode.None)
+              }
+
               Column() {
                 ForEach([this.history.activeId ?? ''], (id: string) => {
                   this.transcriptList(id, true)
@@ -9247,6 +9927,7 @@ struct NativeChat {
               .width('100%').height('100%').alignItems(HorizontalAlign.Center)
 
               this.chatEdgeFadesAndScrollPill()
+              this.pullUpNewChatPill()
 
           if (this.loaded && (this.historySaveError || this.migrationReloadFailed)) {
             Column() {

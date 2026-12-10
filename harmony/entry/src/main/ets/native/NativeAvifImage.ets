@@ -25,6 +25,7 @@ export struct NativeAvifImage {
   @Prop fit: ImageFit = ImageFit.Contain;
   @Prop @Watch('syncPlayback') active: boolean = true;
   @Prop autoHeight: boolean = false;
+  @Prop thumbPx: number = 0;
   @State private pixels: image.PixelMap | undefined = undefined;
   private mounted: boolean = false;
   private visible: boolean = false;
@@ -161,9 +162,18 @@ export struct NativeAvifImage {
           this.visible = ratio > 0;
           this.syncPlayback();
         })
+    } else if (this.thumbPx > 0 && !this.pixels) {
+      Image(this.uri)
+        .width('100%').height('100%').objectFit(this.fit).autoResize(true).syncLoad(false)
+        .sourceSize({ width: this.thumbPx, height: this.thumbPx })
+        .interpolation(ImageInterpolation.Medium).draggable(false)
+        .onVisibleAreaChange([0], (_isExpanding: boolean, ratio: number): void => {
+          this.visible = ratio > 0;
+          this.syncPlayback();
+        })
     } else {
       Image(this.pixels ?? this.uri)
-        .width('100%').height('100%').objectFit(this.fit).autoResize(true).draggable(false)
+        .width('100%').height('100%').objectFit(this.fit).autoResize(true).syncLoad(false).draggable(false)
         .onVisibleAreaChange([0], (_isExpanding: boolean, ratio: number): void => {
           this.visible = ratio > 0;
           this.syncPlayback();

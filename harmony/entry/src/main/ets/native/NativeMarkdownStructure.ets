@@ -278,6 +278,112 @@ function setCachedBlocks(key: string, blocks: NativeMarkdownBlock[], chars: numb
   }
 }
 
+export interface NativeStreamingMarkdownSplit {
+  stablePrefix: string;
+  activeTail: string;
+}
+
+/**
+ * Finds the latest safe top-level split offset (>= startOffset) outside open code fences,
+ * display math blocks, and tables. Passing the previous split offset scans only O(tail) chars!
+ */
+export function findStreamingMarkdownSplitOffset(raw: string, startOffset: number = 0): number {
+  if (!raw) return 0;
+  const n = raw.length;
+  const safeStart = startOffset > 0 && startOffset < n ? startOffset : 0;
+  let i = safeStart;
+  let inCode = false;
+  let fenceChar = '';
+  let fenceLen = 0;
+  let inDisplayMath = false;
+  let lastSafeSplit = safeStart;
+
+  while (i < n) {
+    const lineStart = i;
+    while (i < n && raw.charCodeAt(i) !== 10) i += 1;
+    const lineEnd = i > lineStart && raw.charCodeAt(i - 1) === 13 ? i - 1 : i;
+    const nextLineStart = i < n && raw.charCodeAt(i) === 10 ? i + 1 : i;
+
+    let s = lineStart;
+    while (s < lineEnd && (raw.charCodeAt(s) === 32 || raw.charCodeAt(s) === 9)) s += 1;
+    let e = lineEnd;
+    while (e > s && (raw.charCodeAt(e - 1) === 32 || raw.charCodeAt(e - 1) === 9)) e -= 1;
+
+    if (s === e) {
+      if (!inCode && !inDisplayMath && nextLineStart < n) {
+        let ns = nextLineStart;
+        while (ns < n && (raw.charCodeAt(ns) === 32 || raw.charCodeAt(ns) === 9)) ns += 1;
+        if (ns < n && raw.charCodeAt(ns) !== 124) { // '|'
+          lastSafeSplit = nextLineStart;
+        }
+      }
+      i = nextLineStart;
+      continue;
+    }
+
+    const firstCh = raw.charAt(s);
+    if (!inCode && !inDisplayMath && (firstCh === '`' || firstCh === '~')) {
+      let count = 0;
+      while (s + count < e && raw.charAt(s + count) === firstCh) count += 1;
+      if (count >= 3) {
+        const after = raw.slice(s + count, e);
+        const token = firstCh.repeat(count);
+        const isSingleLineClosed = after.endsWith(token) && after.length > count;
+        if (!isSingleLineClosed && (firstCh === '~' || !after.includes('`'))) {
+          inCode = true;
+          fenceChar = firstCh;
+          fenceLen = count;
+        }
+        i = nextLineStart;
+        continue;
+      }
+    } else if (inCode && firstCh === fenceChar) {
+      let count = 0;
+      while (s + count < e && raw.charAt(s + count) === fenceChar) count += 1;
+      if (count >= fenceLen && s + count === e) {
+        inCode = false;
+        fenceLen = 0;
+      }
+      i = nextLineStart;
+      continue;
+    }
+
+    if (!inCode) {
+      const trimmedLen = e - s;
+      if (!inDisplayMath) {
+        if (trimmedLen >= 2 && raw.charAt(s) === '$' && raw.charAt(s + 1) === '$') {
+          const closesSameLine = trimmedLen >= 4 && raw.charAt(e - 2) === '$' && raw.charAt(e - 1) === '$';
+          if (!closesSameLine) inDisplayMath = true;
+        } else if (trimmedLen >= 2 && raw.charAt(s) === '\\' && raw.charAt(s + 1) === '[') {
+          const closesSameLine = trimmedLen >= 4 && raw.charAt(e - 2) === '\\' && raw.charAt(e - 1) === ']';
+          if (!closesSameLine) inDisplayMath = true;
+        }
+      } else {
+        if ((trimmedLen >= 2 && raw.charAt(e - 2) === '$' && raw.charAt(e - 1) === '$') ||
+          (trimmedLen >= 2 && raw.charAt(e - 2) === '\\' && raw.charAt(e - 1) === ']')) {
+          inDisplayMath = false;
+        }
+      }
+    }
+
+    i = nextLineStart;
+  }
+
+  return lastSafeSplit >= 1 && lastSafeSplit < n ? lastSafeSplit : 0;
+}
+
+export function splitStreamingMarkdownPrefix(raw: string): NativeStreamingMarkdownSplit {
+  if (!raw) return { stablePrefix: '', activeTail: '' };
+  const split = findStreamingMarkdownSplitOffset(raw, 0);
+  if (split >= 1 && split < raw.length) {
+    return {
+      stablePrefix: raw.slice(0, split),
+      activeTail: raw.slice(split),
+    };
+  }
+  return { stablePrefix: '', activeTail: raw };
+}
+
 export function nativeMarkdownBlocks(input: string, sourceIndices: number[] | undefined,
   disableLink: boolean): NativeMarkdownBlock[] {
   if (!input) return [];

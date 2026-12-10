@@ -1,4 +1,5 @@
 import { LengthMetrics } from '@kit.ArkUI';
+import { displaySync } from '@kit.ArkGraphics2D';
 import { deviceInfo } from '@kit.BasicServicesKit';
 import { text } from '@kit.ArkGraphics2D';
 import { NativeChatSource, safeNativeSourceUrl } from './NativeChatSources';
@@ -15,10 +16,43 @@ import {
 import { NativeMermaidPreview } from './NativeMermaidPreview';
 import { NativeSourceLogo } from './NativeSourceLogo';
 import { NativeMathSpan, parseNativeMath } from './NativeMarkdownMath';
-import { nativeMarkdownBlocks, NativeMarkdownBlock, NativeMarkdownPart } from './NativeMarkdownStructure';
+import {
+  findStreamingMarkdownSplitOffset, nativeMarkdownBlocks, NativeMarkdownBlock, NativeMarkdownPart,
+} from './NativeMarkdownStructure';
 import { NativeTheme } from './NativeSettings';
 
 const MATH_PICTURE_PAINT_BATCH = 6;
+const STREAM_FADE_DURATION_MS = 210;
+
+interface StreamFadeWave {
+  start: number;
+  end: number;
+  bornMs: number;
+}
+
+interface StreamFadeSegment {
+  text: string;
+  alpha: number;
+}
+
+function advanceSafeCharIndex(source: string, current: number, step: number): number {
+  const rawNext = Math.min(source.length, current + step);
+  if (rawNext > 0 && rawNext < source.length) {
+    const code = source.charCodeAt(rawNext - 1);
+    if (code >= 0xD800 && code <= 0xDBFF) {
+      return Math.min(source.length, rawNext + 1);
+    }
+  }
+  return rawNext;
+}
+
+function pacingSpeedForBacklog(backlog: number): number {
+  if (backlog <= 4) return 36;
+  if (backlog <= 16) return 52 + (backlog - 4) * 4.5;
+  if (backlog <= 60) return 106 + (backlog - 16) * 5.0;
+  if (backlog <= 200) return 326 + (backlog - 60) * 6.5;
+  return backlog * 6.5;
+}
 
 interface NativeCitationAnchor {
   paragraph: string;
@@ -35,27 +69,43 @@ export struct NativeMarkdown {
   @Prop @Watch('scheduleMathPictures') fontScale: number = 1;
   @Prop viewportWidth: number = 0;
   @Prop @Watch('scheduleMathPictures') muted: boolean = false;
-  @Prop @Watch('scheduleMathPictures') disableLinks: boolean = false;
-  @Prop @Watch('scheduleMathPictures') hasCitations: boolean = false;
-  @Prop @Watch('scheduleMathPictures') citationSources: NativeChatSource[] = [];
+  @Prop @Watch('onRenderOptionsChanged') disableLinks: boolean = false;
+  @Prop @Watch('onRenderOptionsChanged') hasCitations: boolean = false;
+  @Prop @Watch('onRenderOptionsChanged') citationSources: NativeChatSource[] = [];
   @Prop @Watch('dismissCitationPreview') citationHoverEnabled: boolean = false;
   @Prop locale: NativeLocale = 'zh-CN';
   @Prop @Watch('scheduleMathPictures') theme: NativeTheme = 'system';
   @Prop @Watch('onContentChanged') loading: boolean = false;
   onCitation: (number: number) => void = () => {};
   onOpenLink: (target: string) => void = (_target: string) => {};
+  onStreamTick: () => void = () => {};
   @State private mermaidCodeBlocks: string[] = [];
   @State private mathPictures: Map<string, NativeStoredMathPicture> = new Map<string, NativeStoredMathPicture>();
   @State private contentWidth: number = 0;
   @State private citationAnchor: NativeCitationAnchor | undefined = undefined;
   @State private citationPreviewVisible: boolean = false;
-  @State private visibleContent: string = '';
+  @State private stableBlockList: NativeMarkdownBlock[] = [];
+  @State private tailBlockList: NativeMarkdownBlock[] = [];
+  @State private fadeTickMs: number = 0;
+  private visibleContent: string = '';
   private cachedSourceIndices: string | undefined = undefined;
   private cachedLinkMode: boolean = false;
+  private cachedLoading: boolean = false;
   private cachedContent: string = '';
   private cachedBlocks: NativeMarkdownBlock[] = [];
-  private nextStreamUpdate: number = 0;
-  private streamTimer: number = -1;
+  private stablePrefixLen: number = 0;
+  private stablePrefixTailSig: string = '';
+  private stableBlocks: NativeMarkdownBlock[] = [];
+  private displayedLen: number = 0;
+  private pacerCarry: number = 0;
+  private pacerLastMs: number = 0;
+  private pacerSync?: displaySync.DisplaySync;
+  private pacerTimer: number = -1;
+  private lastStreamTickNotifyMs: number = 0;
+  private lastPacerCommitMs: number = 0;
+  private tailWaves: StreamFadeWave[] = [];
+  private lastTailTextLen: number = 0;
+  private tailBlockPath: string = '';
   private mathMounted: boolean = false;
   private mathPictureFiles?: NativeMathPictureFiles;
   private mathTimer: number = -1;
@@ -74,7 +124,18 @@ export struct NativeMarkdown {
   aboutToAppear(): void {
     // Chat List mounts only the displayed rows and its small render cache.
     this.mathMounted = true;
-    this.visibleContent = this.content;
+    this.prepareMathPresentation();
+    if (this.loading) {
+      this.displayedLen = this.content.length > 64 ? this.content.length : 0;
+      this.visibleContent = this.displayedLen > 0 ? this.content.slice(0, this.displayedLen) : '';
+      if (this.displayedLen < this.content.length) {
+        this.startPacer();
+      }
+    } else {
+      this.displayedLen = this.content.length;
+      this.visibleContent = this.content;
+    }
+    this.refreshParsedBlocks();
     this.scheduleMathPictures();
   }
 
@@ -83,8 +144,8 @@ export struct NativeMarkdown {
     clearTimeout(this.mathTimer);
     this.mathTimer = -1;
     this.clearMathPictures();
-    clearTimeout(this.streamTimer);
-    this.streamTimer = -1;
+    this.stopPacer();
+    this.tailWaves = [];
     this.dismissCitationPreview();
     this.citationControllers.clear();
   }
@@ -388,44 +449,355 @@ export struct NativeMarkdown {
     }
   }
 
-  private blocks(): NativeMarkdownBlock[] {
+  private startPacer(): void {
+    if (this.pacerSync || this.pacerTimer >= 0) return;
+    this.pacerLastMs = Date.now();
+    this.lastPacerCommitMs = 0;
+    const lowPerf = isHarmonyLowPerfDevice();
+    try {
+      const sync = displaySync.create();
+      sync.setExpectedFrameRateRange({ expected: lowPerf ? 36 : 120, min: lowPerf ? 24 : 30, max: lowPerf ? 60 : 120 });
+      sync.on('frame', (_info: displaySync.IntervalInfo): void => {
+        this.stepPacer();
+      });
+      sync.start();
+      this.pacerSync = sync;
+      return;
+    } catch {
+      // Fallback to timer if DisplaySync is unavailable.
+    }
+    this.pacerTimer = setInterval((): void => {
+      this.stepPacer();
+    }, lowPerf ? 32 : 16);
+  }
+
+  private stopPacer(): void {
+    if (this.pacerSync) {
+      try {
+        this.pacerSync.stop();
+        this.pacerSync.off('frame');
+      } catch {
+        // Ignore teardown errors.
+      }
+      this.pacerSync = undefined;
+    }
+    if (this.pacerTimer >= 0) {
+      clearInterval(this.pacerTimer);
+      this.pacerTimer = -1;
+    }
+    this.pacerCarry = 0;
+  }
+
+  private stepPacer(): void {
+    if (!this.mathMounted) {
+      this.stopPacer();
+      return;
+    }
+    const now = Date.now();
+    const lowPerf = isHarmonyLowPerfDevice();
+    if (lowPerf && this.loading && this.lastPacerCommitMs > 0) {
+      // On entry/low-perf SoCs (e.g. Kirin 8000A), keep smooth 21–33Hz liquid pacing while avoiding
+      // re-measuring 100+ block Markdown columns on every 16ms VSync!
+      const minIntervalMs = this.stableBlockList.length >= 20 ? 46 : 30;
+      if ((now - this.lastPacerCommitMs) < minIntervalMs) {
+        return;
+      }
+    }
+    const dtSec = Math.max(0.004, Math.min(0.08, (now - this.pacerLastMs) / 1000));
+    this.pacerLastMs = now;
+    this.lastPacerCommitMs = now;
+
+    if (!this.loading) {
+      this.tailWaves = [];
+      this.displayedLen = this.content.length;
+      if (this.visibleContent !== this.content || this.cachedLoading) {
+        this.visibleContent = this.content;
+        this.refreshParsedBlocks();
+        this.scheduleMathPictures();
+      }
+      this.stopPacer();
+      return;
+    }
+
+    let advanced = false;
+    const targetLen = this.content.length;
+    if (this.displayedLen > targetLen) {
+      this.displayedLen = targetLen;
+      this.pacerCarry = 0;
+      advanced = true;
+    } else if (this.displayedLen < targetLen) {
+      const backlog = targetLen - this.displayedLen;
+      this.pacerCarry += pacingSpeedForBacklog(backlog) * dtSec;
+      const step = Math.floor(this.pacerCarry);
+      if (step >= 1) {
+        this.pacerCarry -= step;
+        this.displayedLen = advanceSafeCharIndex(this.content, this.displayedLen, step);
+        advanced = true;
+      }
+    }
+
+    if (this.tailWaves.length > 0) {
+      this.tailWaves = this.tailWaves.filter((wave: StreamFadeWave): boolean =>
+        (now - wave.bornMs) < STREAM_FADE_DURATION_MS);
+    }
+
+    if (advanced) {
+      this.visibleContent = this.displayedLen < targetLen
+        ? this.content.slice(0, this.displayedLen)
+        : this.content;
+      this.refreshParsedBlocks();
+      if (!lowPerf && this.tailWaves.length > 0) {
+        this.fadeTickMs = now;
+      }
+      this.scheduleMathPictures();
+      const tickInterval = lowPerf ? 72 : 32;
+      if (now - this.lastStreamTickNotifyMs >= tickInterval) {
+        this.lastStreamTickNotifyMs = now;
+        this.onStreamTick();
+      }
+    } else if (!lowPerf && this.tailWaves.length > 0) {
+      this.fadeTickMs = now;
+    }
+
+    if (this.displayedLen >= targetLen && this.tailWaves.length === 0) {
+      this.stopPacer();
+    }
+  }
+
+  private onRenderOptionsChanged(): void {
+    this.refreshParsedBlocks();
+    this.scheduleMathPictures();
+  }
+
+  private refreshParsedBlocks(): void {
     const content = this.loading ? this.visibleContent : this.content;
     const sources = this.hasCitations ?
       (this.citationSources.length > 0 ?
         this.citationSources.map<number>((source: NativeChatSource): number => source.index) : []) :
       undefined;
     const indexKey = sources?.join(',');
-    if (content !== this.cachedContent || indexKey !== this.cachedSourceIndices ||
-      this.disableLinks !== this.cachedLinkMode) {
-      const started = Date.now();
-      this.cachedContent = content;
-      this.cachedSourceIndices = indexKey;
-      this.cachedLinkMode = this.disableLinks;
-      this.cachedBlocks = nativeMarkdownBlocks(content, sources, this.disableLinks);
-      const finished = Date.now();
-      const elapsed = finished - started;
-      const delay = isHarmonyLowPerfDevice() ?
-        Math.max(64, Math.min(2000, elapsed * 3)) : Math.min(2000, elapsed * 2);
-      this.nextStreamUpdate = finished + delay;
+    const styleChanged = indexKey !== this.cachedSourceIndices || this.disableLinks !== this.cachedLinkMode;
+    if (content === this.cachedContent && !styleChanged && this.loading === this.cachedLoading) {
+      return;
     }
+    this.cachedContent = content;
+    this.cachedSourceIndices = indexKey;
+    this.cachedLinkMode = this.disableLinks;
+    this.cachedLoading = this.loading;
+
+    if (this.loading) {
+      let stableUpdated = false;
+      if (styleChanged) {
+        this.stablePrefixLen = 0;
+        this.stablePrefixTailSig = '';
+        this.stableBlocks = [];
+        stableUpdated = true;
+      }
+      // Verify whether the cached stable prefix still matches verbatim so we scan ONLY O(tail) chars
+      // instead of re-scanning and slicing all 12,000+ chars on every 120fps frame!
+      const prefixValid = this.stablePrefixLen > 0 &&
+        content.length >= this.stablePrefixLen &&
+        this.stablePrefixTailSig.length > 0 &&
+        content.slice(this.stablePrefixLen - this.stablePrefixTailSig.length, this.stablePrefixLen) ===
+          this.stablePrefixTailSig;
+      const scanFrom = prefixValid ? this.stablePrefixLen : 0;
+      const splitOffset = findStreamingMarkdownSplitOffset(content, scanFrom);
+      if (splitOffset !== this.stablePrefixLen || !prefixValid) {
+        if (prefixValid && splitOffset > this.stablePrefixLen) {
+          const delta = content.slice(this.stablePrefixLen, splitOffset);
+          const deltaBlocks = delta.trim() ? nativeMarkdownBlocks(delta, sources, this.disableLinks) : [];
+          if (deltaBlocks.length > 0) {
+            this.stableBlocks = this.stableBlocks.concat(deltaBlocks);
+            stableUpdated = true;
+          }
+        } else if (splitOffset > 0) {
+          this.stableBlocks = nativeMarkdownBlocks(content.slice(0, splitOffset), sources, this.disableLinks);
+          stableUpdated = true;
+        } else if (this.stableBlocks.length > 0) {
+          this.stableBlocks = [];
+          stableUpdated = true;
+        }
+        this.stablePrefixLen = splitOffset;
+        this.stablePrefixTailSig = splitOffset > 0
+          ? content.slice(Math.max(0, splitOffset - 48), splitOffset)
+          : '';
+      }
+      const tail = splitOffset > 0 ? content.slice(splitOffset) : content;
+      const tailBlocks = tail ? nativeMarkdownBlocks(tail, sources, this.disableLinks) : [];
+      if (stableUpdated) {
+        this.stableBlockList = this.stableBlocks;
+      }
+      this.tailBlockList = tailBlocks;
+      this.cachedBlocks = this.stableBlocks.length > 0
+        ? this.stableBlocks.concat(tailBlocks)
+        : tailBlocks;
+    } else {
+      // Reuse already-parsed stable blocks on stream completion so finishing a 12K+ char chapter
+      // never triggers a synchronous full-document re-parse or tears down mounted stable nodes!
+      const canReuseStable = !styleChanged &&
+        this.stablePrefixLen > 0 &&
+        content.length >= this.stablePrefixLen &&
+        this.stablePrefixTailSig.length > 0 &&
+        content.slice(this.stablePrefixLen - this.stablePrefixTailSig.length, this.stablePrefixLen) ===
+          this.stablePrefixTailSig;
+      let finalBlocks: NativeMarkdownBlock[];
+      if (canReuseStable) {
+        const remainder = content.slice(this.stablePrefixLen);
+        const remainderBlocks = remainder.trim() ? nativeMarkdownBlocks(remainder, sources, this.disableLinks) : [];
+        finalBlocks = this.stableBlocks.length > 0
+          ? this.stableBlocks.concat(remainderBlocks)
+          : remainderBlocks;
+      } else {
+        finalBlocks = nativeMarkdownBlocks(content, sources, this.disableLinks);
+      }
+      this.stablePrefixLen = 0;
+      this.stablePrefixTailSig = '';
+      this.stableBlocks = [];
+      this.cachedBlocks = finalBlocks;
+      this.stableBlockList = finalBlocks;
+      if (this.tailBlockList.length > 0) {
+        this.tailBlockList = [];
+      }
+    }
+  }
+
+  private blocks(): NativeMarkdownBlock[] {
     return this.cachedBlocks;
   }
 
   private onContentChanged(): void {
-    clearTimeout(this.streamTimer);
-    this.streamTimer = -1;
     if (!this.mathMounted) return;
-    const delay = this.loading ? this.nextStreamUpdate - Date.now() : 0;
-    if (delay <= 0) {
+    if (!this.loading) {
+      this.stopPacer();
+      this.tailWaves = [];
+      this.displayedLen = this.content.length;
       this.visibleContent = this.content;
+      this.refreshParsedBlocks();
       this.scheduleMathPictures();
-    } else {
-      this.streamTimer = setTimeout(() => {
-        this.streamTimer = -1;
-        this.visibleContent = this.content;
-        this.scheduleMathPictures();
-      }, delay);
+      return;
     }
+    if (this.content.length < this.displayedLen) {
+      this.displayedLen = this.content.length;
+      this.visibleContent = this.content;
+      this.tailWaves = [];
+      this.refreshParsedBlocks();
+      this.scheduleMathPictures();
+      return;
+    }
+    if (this.displayedLen < this.content.length) {
+      this.startPacer();
+    } else {
+      this.refreshParsedBlocks();
+    }
+  }
+
+  private alphaTintedBodyColor(alpha: number): string {
+    const clamped = Math.max(0.08, Math.min(1, alpha));
+    const byte = Math.round(clamped * 255).toString(16).padStart(2, '0');
+    const hex = this.mathColor.startsWith('#') && this.mathColor.length === 7
+      ? this.mathColor.slice(1)
+      : (this.muted ? '61666B' : '0F1115');
+    return '#' + byte + hex;
+  }
+
+  private isPlainTextTailPart(part: NativeMarkdownPart): boolean {
+    return part.citation === undefined && !part.formula && !part.math && !part.target && !part.code;
+  }
+
+  private trackTailFade(paragraphPath: string, totalLen: number): void {
+    const now = Date.now();
+    if (this.tailBlockPath !== paragraphPath) {
+      this.tailBlockPath = paragraphPath;
+      this.tailWaves = [];
+      if (totalLen > 0 && totalLen <= 48) {
+        this.tailWaves.push({ start: 0, end: totalLen, bornMs: now });
+        this.startPacer();
+      }
+      this.lastTailTextLen = totalLen;
+      return;
+    }
+    if (totalLen > this.lastTailTextLen) {
+      this.tailWaves.push({ start: this.lastTailTextLen, end: totalLen, bornMs: now });
+      if (this.tailWaves.length > 12) {
+        this.tailWaves.splice(0, this.tailWaves.length - 12);
+      }
+      this.lastTailTextLen = totalLen;
+      this.startPacer();
+    } else if (totalLen < this.lastTailTextLen) {
+      this.lastTailTextLen = totalLen;
+      this.tailWaves = this.tailWaves.filter((wave: StreamFadeWave): boolean => wave.start < totalLen);
+    }
+  }
+
+  private tailWaveSplit(textValue: string, baseOffset: number, nowMs: number): StreamFadeSegment[] {
+    const len = textValue.length;
+    if (len === 0 || this.tailWaves.length === 0) return [{ text: textValue, alpha: 1 }];
+    const partEnd = baseOffset + len;
+    const cuts: number[] = [baseOffset, partEnd];
+    for (let i = 0; i < this.tailWaves.length; i++) {
+      const w = this.tailWaves[i];
+      if (w.end <= baseOffset || w.start >= partEnd) continue;
+      if (w.start > baseOffset && w.start < partEnd) cuts.push(w.start);
+      if (w.end > baseOffset && w.end < partEnd) cuts.push(w.end);
+    }
+    if (cuts.length === 2) {
+      let minAlpha = 1;
+      for (let i = 0; i < this.tailWaves.length; i++) {
+        const w = this.tailWaves[i];
+        if (w.start <= baseOffset && w.end >= partEnd) {
+          const p = Math.max(0, Math.min(1, (nowMs - w.bornMs) / STREAM_FADE_DURATION_MS));
+          const eased = 1 - (1 - p) * (1 - p);
+          minAlpha = Math.min(minAlpha, 0.08 + 0.92 * eased);
+        }
+      }
+      return [{ text: textValue, alpha: minAlpha }];
+    }
+    cuts.sort((a: number, b: number): number => a - b);
+    const out: StreamFadeSegment[] = [];
+    for (let c = 0; c < cuts.length - 1; c++) {
+      const s = cuts[c];
+      const e = cuts[c + 1];
+      if (e <= s) continue;
+      let alpha = 1;
+      for (let i = 0; i < this.tailWaves.length; i++) {
+        const w = this.tailWaves[i];
+        if (w.start <= s && w.end >= e) {
+          const p = Math.max(0, Math.min(1, (nowMs - w.bornMs) / STREAM_FADE_DURATION_MS));
+          const eased = 1 - (1 - p) * (1 - p);
+          alpha = Math.min(alpha, 0.08 + 0.92 * eased);
+        }
+      }
+      out.push({ text: textValue.slice(s - baseOffset, e - baseOffset), alpha });
+    }
+    return out;
+  }
+
+  private prepareTailFadeAndHasWaves(paragraphPath: string, parts: NativeMarkdownPart[]): boolean {
+    const totalLen = this.totalPartsTextLength(parts);
+    this.trackTailFade(paragraphPath, totalLen);
+    return this.tailWaves.length > 0;
+  }
+
+  private isActiveStreamingTail(path: string): boolean {
+    if (!this.loading || this.tailBlockList.length === 0 || isHarmonyLowPerfDevice()) return false;
+    const lastIndex = this.stableBlockList.length + this.tailBlockList.length - 1;
+    return path === 'markdown:' + lastIndex.toString();
+  }
+
+  private partStartOffset(parts: NativeMarkdownPart[], targetIndex: number): number {
+    let offset = 0;
+    for (let i = 0; i < targetIndex; i++) {
+      offset += parts[i].text.length;
+    }
+    return offset;
+  }
+
+  private totalPartsTextLength(parts: NativeMarkdownPart[]): number {
+    let total = 0;
+    for (let i = 0; i < parts.length; i++) {
+      total += parts[i].text.length;
+    }
+    return total;
   }
 
   @Builder
@@ -515,6 +887,20 @@ export struct NativeMarkdown {
               .fontWeight(span.bold || part.strong ? FontWeight.Bold : FontWeight.Regular)
               .onClick(() => { if (part.target) this.onOpenLink(part.target); })
           }, (_span: NativeMathSpan, index: number): string => index.toString())
+        } else if (this.isActiveStreamingTail(paragraph) && this.isPlainTextTailPart(part) &&
+          this.prepareTailFadeAndHasWaves(paragraph, parts)) {
+          ForEach(
+            this.tailWaveSplit(part.text, this.partStartOffset(parts, index), Math.max(this.fadeTickMs, Date.now())),
+            (seg: StreamFadeSegment) => {
+              Span(seg.text)
+                .fontWeight(part.strong ? Math.max(600, fontWeight) : fontWeight)
+                .fontStyle(part.italic ? FontStyle.Italic : FontStyle.Normal)
+                .fontColor(seg.alpha < 0.99 ? this.alphaTintedBodyColor(seg.alpha) : this.bodyColor())
+                .fontSize(size * this.fontScale)
+            },
+            (seg: StreamFadeSegment, segIdx: number): string =>
+              `${index}:${segIdx}:${seg.text}:${Math.round(seg.alpha * 20)}`
+          )
         } else {
           Span(part.text)
             .fontWeight(part.strong ? Math.max(600, fontWeight) : fontWeight)
@@ -758,13 +1144,58 @@ export struct NativeMarkdown {
     return Math.max(maximum, line);
   }
 
+  private tableAvailableWidth(): number {
+    if (this.contentWidth > 0) return Math.max(200, this.contentWidth);
+    if (this.viewportWidth > 0) return Math.max(200, this.viewportWidth - 40);
+    return 320;
+  }
+
+  private tableCellPad(): number {
+    return this.tableAvailableWidth() < 440 ? 10 : 14;
+  }
+
   private tableWidths(rows: NativeMarkdownPart[][][]): number[] {
     const widths: number[] = [];
-    const limit = Math.max(100, Math.min(320, (this.viewportWidth || this.contentWidth || 360) * 0.3));
+    const available = this.tableAvailableWidth();
+    const limit = Math.max(96, Math.min(320, available * 0.44));
     for (let row = 0; row < rows.length; row++) {
       for (let column = 0; column < rows[row].length; column++) {
         const measure = this.tableTextWidth(rows[row][column], this.tableFontSize(), row === 0 ? 500 : 400);
-        widths[column] = Math.max(widths[column] ?? 100, Math.min(limit, Math.ceil(measure)));
+        widths[column] = Math.max(widths[column] ?? 48, Math.min(limit, Math.ceil(measure + 2)));
+      }
+    }
+    const cols = widths.length;
+    if (cols >= 2 && cols <= 4) {
+      const cellPad = this.tableCellPad();
+      const totalPad = (cols - 1) * cellPad * 2;
+      const budget = Math.max(160, available - totalPad);
+      let sum = 0;
+      for (let i = 0; i < cols; i++) sum += widths[i];
+      if (sum > budget) {
+        const minCol = Math.max(44, Math.floor((budget / cols) * 0.58));
+        const excess = sum - budget;
+        let shrinkable = 0;
+        for (let i = 0; i < cols; i++) shrinkable += Math.max(0, widths[i] - minCol);
+        if (shrinkable > 0) {
+          for (let i = 0; i < cols; i++) {
+            const room = Math.max(0, widths[i] - minCol);
+            const cut = Math.min(room, Math.ceil((room / shrinkable) * excess));
+            widths[i] = Math.max(minCol, widths[i] - cut);
+          }
+        }
+        // Final exact rounding pass so total never overflows by 1–2vp on narrow screens
+        let finalSum = 0;
+        for (let i = 0; i < cols; i++) finalSum += widths[i];
+        let diff = finalSum - budget;
+        while (diff > 0) {
+          let widest = 0;
+          for (let i = 1; i < cols; i++) {
+            if (widths[i] > widths[widest]) widest = i;
+          }
+          if (widths[widest] <= minCol) break;
+          widths[widest] -= 1;
+          diff -= 1;
+        }
       }
     }
     return widths;
@@ -829,8 +1260,10 @@ export struct NativeMarkdown {
                 this.inlineText(path + ':' + rowIndex + ':' + cellIndex, cell,
                   this.tableFontSize(), widths[cellIndex], this.muted ? 24 : 25, rowIndex === 0 ? 500 : 400)
               }
-              .width(widths[cellIndex] + (cellIndex === 0 ? 0 : 16) + (cellIndex === widths.length - 1 ? 0 : 16))
-              .padding({ left: cellIndex === 0 ? 0 : 16, right: cellIndex === widths.length - 1 ? 0 : 16,
+              .width(widths[cellIndex] + (cellIndex === 0 ? 0 : this.tableCellPad()) +
+                (cellIndex === widths.length - 1 ? 0 : this.tableCellPad()))
+              .padding({ left: cellIndex === 0 ? 0 : this.tableCellPad(),
+                right: cellIndex === widths.length - 1 ? 0 : this.tableCellPad(),
                 top: 10, bottom: 10 })
             }, (_cell: NativeMarkdownPart[], cellIndex: number): string => cellIndex.toString())
           }
@@ -858,7 +1291,30 @@ export struct NativeMarkdown {
   @Builder
   private markdownBody() {
     Column() {
-      this.renderBlocks(() => this.blocks(), 'markdown')
+      ForEach(this.stableBlockList, (block: NativeMarkdownBlock, index: number) => {
+        Column() {
+          this.renderBlock(block, 'markdown:' + index)
+        }
+        .width('100%').alignItems(HorizontalAlign.Start)
+        .margin({ top: this.blockGap(block, index > 0 ? this.stableBlockList[index - 1] : undefined, false) })
+      }, (block: NativeMarkdownBlock, index: number): string => this.renderKey(block, index))
+      if (this.tailBlockList.length > 0) {
+        ForEach(this.tailBlockList, (block: NativeMarkdownBlock, tIndex: number) => {
+          Column() {
+            this.renderBlock(block, 'markdown:' + (this.stableBlockList.length + tIndex))
+          }
+          .width('100%').alignItems(HorizontalAlign.Start)
+          .margin({
+            top: this.blockGap(
+              block,
+              tIndex > 0 ? this.tailBlockList[tIndex - 1]
+                : (this.stableBlockList.length > 0 ? this.stableBlockList[this.stableBlockList.length - 1] : undefined),
+              false,
+            ),
+          })
+        }, (block: NativeMarkdownBlock, tIndex: number): string =>
+          this.renderKey(block, this.stableBlockList.length + tIndex))
+      }
     }
     .width('100%')
     .alignItems(HorizontalAlign.Start)
@@ -869,6 +1325,6 @@ export struct NativeMarkdown {
   }
 
   build() {
-    NativeMessageSelection({ content: () => { this.markdownBody() } })
+    NativeMessageSelection({ streaming: this.loading, content: () => { this.markdownBody() } })
   }
 }

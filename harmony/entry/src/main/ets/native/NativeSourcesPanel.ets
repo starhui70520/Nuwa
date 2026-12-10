@@ -93,6 +93,7 @@ export struct NativeSourcesPanel {
           (source.snippet ?? '') + (source.publishedAt ?? ''))
       }
       .width('100%').layoutWeight(1).edgeEffect(EdgeEffect.Spring, { alwaysEnabled: false })
+      .nestedScroll({ scrollForward: NestedScrollMode.SELF_ONLY, scrollBackward: NestedScrollMode.SELF_ONLY })
       .scrollBar(BarState.Auto)
     }
     .width('100%').height('100%')

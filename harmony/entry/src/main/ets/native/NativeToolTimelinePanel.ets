@@ -1,8 +1,12 @@
+import { displaySync } from '@kit.ArkGraphics2D';
 import { NativeChatCitation, NativeChatSource, safeNativeSourceUrl } from './NativeChatSources';
+import { isHarmonyLowPerfDevice } from './NativeDevicePerf';
 import { nativeIconTint } from './NativeIconTint';
 import { NativeLocale } from './NativeLocation';
 import { NativeMarkdown } from './NativeMarkdown';
+import { NativeTheme } from './NativeSettings';
 import { NativeSourceThumbnails } from './NativeSourceLogo';
+import { NativeActivityShimmerText, NativeThinkingSparkles } from './NativeThinkingSparkles';
 import {
   nativeDeepSearchKind, nativeImageSearchKind, NativeTimelinePage, NativeTimelinePattern,
   NativeToolTimelineStep, NativeToolTimelineView,
@@ -11,6 +15,445 @@ import {
 const TIMELINE_STEP_SPACING = 6;
 const TIMELINE_SEARCH_ROW_HEIGHT = 34;
 const TIMELINE_RAIL_TOP = 31;
+const PREVIEW_MAX_HEIGHT = 152;
+const THOUGHT_PARAGRAPH_SPLIT_REGEX = /\n{2,}/;
+
+export type NativeThinkingDisplayMode = 'collapsed' | 'preview' | 'expanded';
+
+function advanceThoughtSafeIndex(source: string, current: number, step: number): number {
+  const rawNext = Math.min(source.length, current + step);
+  if (rawNext > 0 && rawNext < source.length) {
+    const code = source.charCodeAt(rawNext - 1);
+    if (code >= 0xD800 && code <= 0xDBFF) {
+      return Math.min(source.length, rawNext + 1);
+    }
+  }
+  return rawNext;
+}
+
+function thoughtPacingSpeed(backlog: number): number {
+  if (backlog <= 4) return 36;
+  if (backlog <= 16) return 52 + (backlog - 4) * 4.5;
+  if (backlog <= 60) return 106 + (backlog - 16) * 5.0;
+  if (backlog <= 200) return 326 + (backlog - 60) * 6.5;
+  return backlog * 6.5;
+}
+
+/**
+ * Incremental O(1)-tail live thought paragraph renderer with 120fps smooth pacing:
+ * - Caches completed paragraphs before the last `\n\n` so 5,000+ char thoughts never re-split from index 0.
+ * - Uses lightweight native ArkUI `Text` paragraphs (zero full Markdown AST re-measure or vertical height oscillation).
+ */
+@Component
+export struct NativeLiveThoughtParagraphs {
+  @Prop @Watch('onSourceChange') content: string = '';
+  @Prop @Watch('onSourceChange') active: boolean = false;
+  @Prop fontScale: number = 1;
+  onTextAdvance: () => void = () => {};
+
+  @State private visibleText: string = '';
+  private displayedLen: number = 0;
+  private carry: number = 0;
+  private lastMs: number = 0;
+  private lastCommitMs: number = 0;
+  private mounted: boolean = false;
+  private sync?: displaySync.DisplaySync;
+  private timer: number = -1;
+
+  private cachedInput: string = '';
+  private stableLen: number = 0;
+  private stableTailSig: string = '';
+  private stableParas: string[] = [];
+  private cachedParagraphs: string[] = [];
+
+  aboutToAppear(): void {
+    this.mounted = true;
+    if (this.active) {
+      this.displayedLen = this.content.length > 64 ? this.content.length : 0;
+      this.visibleText = this.displayedLen > 0 ? this.content.slice(0, this.displayedLen) : '';
+      if (this.displayedLen < this.content.length) {
+        this.startPacer();
+      }
+    } else {
+      this.displayedLen = this.content.length;
+      this.visibleText = this.content;
+    }
+  }
+
+  aboutToDisappear(): void {
+    this.mounted = false;
+    this.stopPacer();
+  }
+
+  private onSourceChange(): void {
+    if (!this.mounted) return;
+    if (!this.active) {
+      this.stopPacer();
+      this.displayedLen = this.content.length;
+      this.visibleText = this.content;
+      this.onTextAdvance();
+      return;
+    }
+    if (this.content.length < this.displayedLen) {
+      this.displayedLen = this.content.length;
+      this.visibleText = this.content;
+      this.onTextAdvance();
+      return;
+    }
+    if (this.displayedLen < this.content.length) {
+      this.startPacer();
+    }
+  }
+
+  private startPacer(): void {
+    if (this.sync || this.timer >= 0) return;
+    this.lastMs = Date.now();
+    this.lastCommitMs = 0;
+    const lowPerf = isHarmonyLowPerfDevice();
+    try {
+      const s = displaySync.create();
+      s.setExpectedFrameRateRange({ expected: lowPerf ? 30 : 120, min: lowPerf ? 20 : 30, max: lowPerf ? 60 : 120 });
+      s.on('frame', (_info: displaySync.IntervalInfo): void => {
+        this.stepPacer();
+      });
+      s.start();
+      this.sync = s;
+      return;
+    } catch {
+      // Fallback to timer.
+    }
+    this.timer = setInterval((): void => {
+      this.stepPacer();
+    }, lowPerf ? 32 : 16);
+  }
+
+  private stopPacer(): void {
+    if (this.sync) {
+      try {
+        this.sync.stop();
+        this.sync.off('frame');
+      } catch {
+        // Ignore teardown errors.
+      }
+      this.sync = undefined;
+    }
+    if (this.timer >= 0) {
+      clearInterval(this.timer);
+      this.timer = -1;
+    }
+    this.carry = 0;
+  }
+
+  private stepPacer(): void {
+    if (!this.mounted) {
+      this.stopPacer();
+      return;
+    }
+    const now = Date.now();
+    if (isHarmonyLowPerfDevice() && this.active && this.lastCommitMs > 0 && (now - this.lastCommitMs) < 28) {
+      return;
+    }
+    const dtSec = Math.max(0.004, Math.min(0.08, (now - this.lastMs) / 1000));
+    this.lastMs = now;
+    this.lastCommitMs = now;
+    if (!this.active) {
+      this.displayedLen = this.content.length;
+      this.visibleText = this.content;
+      this.stopPacer();
+      this.onTextAdvance();
+      return;
+    }
+    const targetLen = this.content.length;
+    if (this.displayedLen >= targetLen) {
+      this.displayedLen = targetLen;
+      this.visibleText = this.content;
+      this.stopPacer();
+      return;
+    }
+    const backlog = targetLen - this.displayedLen;
+    this.carry += thoughtPacingSpeed(backlog) * dtSec;
+    const step = Math.floor(this.carry);
+    if (step >= 1) {
+      this.carry -= step;
+      this.displayedLen = advanceThoughtSafeIndex(this.content, this.displayedLen, step);
+      this.visibleText = this.displayedLen < targetLen
+        ? this.content.slice(0, this.displayedLen)
+        : this.content;
+      this.onTextAdvance();
+    }
+  }
+
+  private paragraphs(): string[] {
+    const raw = this.active ? this.visibleText : this.content;
+    if (raw === this.cachedInput) return this.cachedParagraphs;
+    this.cachedInput = raw;
+    const clean = raw.replace(/[\r\n]+$/, '');
+    if (!clean) {
+      this.stableLen = 0;
+      this.stableTailSig = '';
+      this.stableParas = [];
+      this.cachedParagraphs = [];
+      return this.cachedParagraphs;
+    }
+    const splitIdx = clean.lastIndexOf('\n\n');
+    if (splitIdx < 0) {
+      this.stableLen = 0;
+      this.stableTailSig = '';
+      this.stableParas = [];
+      this.cachedParagraphs = [clean.replace(/\r\n/g, '\n').replace(/\r/g, '\n')];
+      return this.cachedParagraphs;
+    }
+    const stableEnd = splitIdx + 2;
+    const tail = clean.slice(stableEnd).replace(/\r\n/g, '\n').replace(/\r/g, '\n').replace(/^\n+|\n+$/g, '');
+    const matchesPrev = this.stableLen > 0 &&
+      stableEnd >= this.stableLen &&
+      this.stableTailSig.length > 0 &&
+      clean.slice(this.stableLen - this.stableTailSig.length, this.stableLen) === this.stableTailSig;
+    if (matchesPrev && stableEnd > this.stableLen) {
+      const delta = clean.slice(this.stableLen, stableEnd).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+      const added = delta.split(THOUGHT_PARAGRAPH_SPLIT_REGEX)
+        .map((item: string): string => item.replace(/^\n+|\n+$/g, ''))
+        .filter((item: string): boolean => item.length > 0);
+      if (added.length > 0) {
+        this.stableParas = this.stableParas.concat(added);
+      }
+      this.stableLen = stableEnd;
+      this.stableTailSig = clean.slice(Math.max(0, stableEnd - 32), stableEnd);
+    } else if (!matchesPrev) {
+      const prefix = clean.slice(0, stableEnd).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+      this.stableParas = prefix.split(THOUGHT_PARAGRAPH_SPLIT_REGEX)
+        .map((item: string): string => item.replace(/^\n+|\n+$/g, ''))
+        .filter((item: string): boolean => item.length > 0);
+      this.stableLen = stableEnd;
+      this.stableTailSig = clean.slice(Math.max(0, stableEnd - 32), stableEnd);
+    }
+    this.cachedParagraphs = tail ? this.stableParas.concat([tail]) : this.stableParas;
+    return this.cachedParagraphs;
+  }
+
+  build() {
+    Column({ space: 8 }) {
+      ForEach(this.paragraphs(), (para: string, idx: number) => {
+        Text(para)
+          .fontSize(14 * this.fontScale)
+          .lineHeight(22 * this.fontScale)
+          .fontColor($r('app.color.native_chat_secondary'))
+          .width('100%')
+      }, (_para: string, idx: number): string => 'tp:' + idx.toString())
+    }
+    .width('100%')
+    .alignItems(HorizontalAlign.Start)
+  }
+}
+
+/**
+ * DeepSeek-style 3-state thinking disclosure for standalone reasoning models (non-toolTimeline).
+ */
+@Component
+export struct NativeStandaloneThinkingPanel {
+  @Prop reasoning: string = '';
+  @Prop @Watch('onStateChanged') thinking: boolean = false;
+  @Prop @Watch('onStateChanged') hasResponse: boolean = false;
+  @Prop stopped: boolean = false;
+  @Prop locale: NativeLocale = 'zh-CN';
+  @Prop fontScale: number = 1;
+  @Prop theme: NativeTheme = 'system';
+
+  @State private modeOverride: NativeThinkingDisplayMode | undefined = undefined;
+  @State private previewScrollY: number = 0;
+  @State private previewOverflow: boolean = false;
+  private readonly previewScroller: Scroller = new Scroller();
+  private scrollTimer: number = -1;
+
+  aboutToDisappear(): void {
+    if (this.scrollTimer >= 0) {
+      clearTimeout(this.scrollTimer);
+      this.scrollTimer = -1;
+    }
+  }
+
+  private onStateChanged(): void {
+    if (this.hasResponse && this.modeOverride !== 'expanded') {
+      this.modeOverride = 'collapsed';
+    }
+  }
+
+  private isProcessing(): boolean {
+    return this.thinking && !this.hasResponse;
+  }
+
+  private effectiveMode(): NativeThinkingDisplayMode {
+    if (this.modeOverride === 'expanded') return 'expanded';
+    if (this.modeOverride === 'collapsed') return 'collapsed';
+    return this.isProcessing() ? 'preview' : 'collapsed';
+  }
+
+  private toggleMode(): void {
+    const mode = this.effectiveMode();
+    if (mode === 'collapsed' || mode === 'preview') {
+      this.modeOverride = 'expanded';
+    } else {
+      this.modeOverride = this.isProcessing() ? 'preview' : 'collapsed';
+    }
+  }
+
+  private chevronAngle(): number {
+    const mode = this.effectiveMode();
+    if (mode === 'preview') return 90;
+    if (mode === 'expanded') return -90;
+    return 0;
+  }
+
+  private queuePreviewScrollToBottom(): void {
+    if (this.effectiveMode() !== 'preview' || this.scrollTimer >= 0) return;
+    this.scrollTimer = setTimeout((): void => {
+      this.scrollTimer = -1;
+      try {
+        this.previewScroller.scrollEdge(Edge.Bottom);
+        const y = this.previewScroller.currentOffset()?.yOffset ?? 0;
+        if (y > this.previewScrollY) {
+          this.previewScrollY = y;
+        }
+        if (y > 2) this.previewOverflow = true;
+      } catch {
+        // Ignore while unmounted.
+      }
+    }, 32);
+  }
+
+  private text(zh: string, en: string): string {
+    return this.locale === 'en-US' ? en : zh;
+  }
+
+  private heading(): string {
+    if (this.isProcessing()) return this.text('正在思考', 'Thinking');
+    if (this.stopped && !this.hasResponse) return this.text('已停止', 'Stopped');
+    return this.text('已思考', 'Thought');
+  }
+
+  build() {
+    Column({ space: 6 }) {
+      Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) {
+        Row({ space: 6 }) {
+          NativeThinkingSparkles({
+            animating: this.isProcessing(),
+            iconSize: 20,
+            muted: !this.isProcessing() && !this.hasResponse,
+            dark: this.theme === 'dark',
+          })
+          NativeActivityShimmerText({
+            text: this.heading(),
+            shimmering: this.isProcessing(),
+            fontSize: 15 * this.fontScale,
+          })
+          Image($r('app.media.native_chevron_right'))
+            .width(12).height(12)
+            .colorFilter(nativeIconTint($r('app.color.native_chat_caption')))
+            .rotate({ angle: this.chevronAngle() })
+            .animation({ duration: 180, curve: Curve.EaseInOut })
+        }
+      }
+      .height(34)
+      .padding({ left: 2, right: 6 })
+      .borderRadius(10)
+      .backgroundColor(Color.Transparent)
+      .onClick((): void => { this.toggleMode(); })
+
+      if (this.effectiveMode() === 'preview' && this.reasoning) {
+        Stack({ alignContent: Alignment.Top }) {
+          Scroll(this.previewScroller) {
+            Column() {
+              NativeLiveThoughtParagraphs({
+                content: this.reasoning,
+                active: this.isProcessing(),
+                fontScale: this.fontScale,
+                onTextAdvance: (): void => { this.queuePreviewScrollToBottom(); },
+              })
+            }
+            .width('100%')
+            .padding({ left: 12, top: 4, bottom: 14 })
+            .border({ width: { left: 2 }, color: $r('app.color.native_chat_stroke') })
+            .alignItems(HorizontalAlign.Start)
+            .onAreaChange((_old: Area, current: Area): void => {
+              if (Number(current.height) > PREVIEW_MAX_HEIGHT - 6) {
+                this.previewOverflow = true;
+                this.queuePreviewScrollToBottom();
+              }
+            })
+          }
+          .width('100%')
+          .constraintSize({ maxHeight: PREVIEW_MAX_HEIGHT })
+          .scrollBar(BarState.Off)
+          .enableScrollInteraction(false)
+          .onDidScroll((): void => {
+            const y = this.previewScroller.currentOffset()?.yOffset ?? 0;
+            this.previewScrollY = Math.max(0, y);
+            if (y > 2) this.previewOverflow = true;
+          })
+
+          // Soft top fade mask
+          Column()
+            .width('100%')
+            .height(28)
+            .opacity(Math.min(1, this.previewScrollY / 28))
+            .linearGradient({
+              direction: GradientDirection.Bottom,
+              colors: [
+                [$r('app.color.native_chat_bg'), 0.0],
+                [$r('app.color.native_chat_bg_clear'), 1.0],
+              ],
+            })
+            .hitTestBehavior(HitTestMode.None)
+
+          // Soft bottom fade mask
+          Column()
+            .width('100%')
+            .height(22)
+            .position({ bottom: 0, left: 0, right: 0 })
+            .opacity(this.previewOverflow ? 1 : 0)
+            .linearGradient({
+              direction: GradientDirection.Top,
+              colors: [
+                [$r('app.color.native_chat_bg'), 0.0],
+                [$r('app.color.native_chat_bg_clear'), 1.0],
+              ],
+            })
+            .hitTestBehavior(HitTestMode.None)
+        }
+        .width('100%')
+        .constraintSize({ maxHeight: PREVIEW_MAX_HEIGHT })
+        .clip(true)
+        .onClick((): void => { this.modeOverride = 'expanded'; })
+      } else if (this.effectiveMode() === 'expanded' && this.reasoning) {
+        Column() {
+          if (this.isProcessing()) {
+            NativeLiveThoughtParagraphs({
+              content: this.reasoning,
+              active: true,
+              fontScale: this.fontScale,
+            })
+          } else {
+            NativeMarkdown({
+              content: this.reasoning,
+              fontScale: this.fontScale,
+              locale: this.locale,
+              theme: this.theme,
+              muted: true,
+              disableLinks: true,
+              loading: false,
+            })
+          }
+        }
+        .width('100%')
+        .padding({ left: 12 })
+        .border({ width: { left: 2 }, color: $r('app.color.native_chat_stroke') })
+        .alignItems(HorizontalAlign.Start)
+      }
+    }
+    .width('100%')
+    .alignItems(HorizontalAlign.Start)
+  }
+}
 
 @Component
 struct NativeTimelineRow {
@@ -51,6 +494,7 @@ export struct NativeToolTimelinePanel {
   @Prop @Watch('onResponseChanged') hasResponse: boolean | undefined = undefined;
   @Prop locale: NativeLocale = 'zh-CN';
   @Prop fontScale: number = 1;
+  @Prop theme: NativeTheme = 'system';
   @Prop rtl: boolean = false;
   @Prop textOffset: number = 0;
   @Prop messageId: string = '';
@@ -59,14 +503,19 @@ export struct NativeToolTimelinePanel {
   onSources: (entry: string, sources: NativeChatSource[]) => void =
     (_entry: string, _sources: NativeChatSource[]) => {};
   onOpenLink: (target: string) => void = (_target: string) => {};
-  @State private expanded: boolean = true;
+
+  @State private modeOverride: NativeThinkingDisplayMode | undefined = undefined;
   @State private tick: number = 0;
+  @State private previewScrollY: number = 0;
+  @State private previewOverflow: boolean = false;
   private ticker: number = -1;
   private autoCollapsedForResponse: boolean = false;
+  private readonly previewScroller: Scroller = new Scroller();
+  private previewScrollTimer: number = -1;
 
   aboutToAppear(): void {
-    if (!this.streaming && this.hasResponse === true) {
-      this.expanded = false;
+    if (!this.streaming && (this.hasResponse === true || !!this.view.answer)) {
+      this.modeOverride = 'collapsed';
       this.autoCollapsedForResponse = true;
     }
     this.updateTicker();
@@ -75,12 +524,19 @@ export struct NativeToolTimelinePanel {
   private onResponseChanged(): void {
     if (this.hasResponse === true && !this.autoCollapsedForResponse) {
       this.autoCollapsedForResponse = true;
-      this.expanded = false;
+      // Preserve explicit user expansion; collapse automatic preview once final answer begins.
+      if (this.modeOverride !== 'expanded') {
+        this.modeOverride = 'collapsed';
+      }
     }
   }
 
   aboutToDisappear(): void {
     this.stopTicker();
+    if (this.previewScrollTimer >= 0) {
+      clearTimeout(this.previewScrollTimer);
+      this.previewScrollTimer = -1;
+    }
   }
 
   private stopTicker(): void {
@@ -97,6 +553,48 @@ export struct NativeToolTimelinePanel {
       this.stopTicker();
       this.tick = 0;
     }
+  }
+
+  private isProcessing(): boolean {
+    return this.streaming && !(this.hasResponse ?? !!this.view.answer);
+  }
+
+  private effectiveMode(): NativeThinkingDisplayMode {
+    if (!this.hasThinking()) return 'expanded';
+    if (this.modeOverride === 'expanded') return 'expanded';
+    if (this.modeOverride === 'collapsed') return 'collapsed';
+    return this.isProcessing() ? 'preview' : 'collapsed';
+  }
+
+  private toggleMode(): void {
+    const mode = this.effectiveMode();
+    if (mode === 'collapsed' || mode === 'preview') {
+      this.modeOverride = 'expanded';
+    } else {
+      this.modeOverride = this.isProcessing() ? 'preview' : 'collapsed';
+    }
+  }
+
+  private chevronAngle(): number {
+    const mode = this.effectiveMode();
+    if (mode === 'preview') return 90;
+    if (mode === 'expanded') return -90;
+    return this.rtl ? 180 : 0;
+  }
+
+  private queuePreviewScrollToBottom(): void {
+    if (this.effectiveMode() !== 'preview' || this.previewScrollTimer >= 0) return;
+    this.previewScrollTimer = setTimeout((): void => {
+      this.previewScrollTimer = -1;
+      try {
+        this.previewScroller.scrollEdge(Edge.Bottom);
+        const y = this.previewScroller.currentOffset()?.yOffset ?? 0;
+        if (y > this.previewScrollY) this.previewScrollY = y;
+        if (y > 2) this.previewOverflow = true;
+      } catch {
+        // Ignore while unmounted.
+      }
+    }, 32);
   }
 
   private text(chinese: string, english: string): string {
@@ -350,7 +848,7 @@ export struct NativeToolTimelinePanel {
   }
 
   @Builder
-  private detailRow(step: NativeToolTimelineStep, index: number) {
+  private detailRow(step: NativeToolTimelineStep, index: number, useMonotonicLiveText: boolean) {
     Row({ space: 7 }) {
       Column() { this.marker(step, index) }.width(16).alignItems(HorizontalAlign.Center)
       Column() {
@@ -359,23 +857,62 @@ export struct NativeToolTimelinePanel {
         } else if (step.type === 'find') {
           this.findRow(step)
         } else if (step.type === 'text') {
-          NativeMarkdown({
-            content: this.sourceText(this.currentTextStep(step, index)), fontScale: this.fontScale * 0.85,
-            locale: this.locale, citationSources: this.sources, citationHoverEnabled: this.citationHoverEnabled,
-            hasCitations: true, loading: this.streaming && step.key === this.view.steps[this.view.steps.length - 1]?.key,
-            onCitation: (index: number): void => { this.openCitation(index); },
-            onOpenLink: (target: string): void => { this.openLink(target); },
-          })
+          if (useMonotonicLiveText || (this.isProcessing() && index === this.view.steps.length - 1)) {
+            NativeLiveThoughtParagraphs({
+              content: this.currentTextStep(step, index).text ?? '',
+              active: this.isProcessing() && index === this.view.steps.length - 1,
+              fontScale: this.fontScale,
+              onTextAdvance: (): void => { this.queuePreviewScrollToBottom(); },
+            })
+          } else {
+            NativeMarkdown({
+              content: this.sourceText(this.currentTextStep(step, index)), fontScale: this.fontScale * 0.85,
+              locale: this.locale, theme: this.theme, citationSources: this.sources, citationHoverEnabled: this.citationHoverEnabled,
+              hasCitations: true, loading: this.streaming && step.key === this.view.steps[this.view.steps.length - 1]?.key,
+              onCitation: (citationIndex: number): void => { this.openCitation(citationIndex); },
+              onOpenLink: (target: string): void => { this.openLink(target); },
+            })
+          }
         } else if (step.type === 'thinking' && this.currentTextStep(step, index).text) {
-          NativeMarkdown({
-            content: this.currentTextStep(step, index).text ?? '', fontScale: this.fontScale, locale: this.locale,
-            muted: true, disableLinks: true, loading: this.streaming && this.currentTextStep(step, index).active === true,
-          })
+          if (useMonotonicLiveText || (this.isProcessing() && this.currentTextStep(step, index).active === true)) {
+            NativeLiveThoughtParagraphs({
+              content: this.currentTextStep(step, index).text ?? '',
+              active: this.isProcessing() && this.currentTextStep(step, index).active === true,
+              fontScale: this.fontScale,
+              onTextAdvance: (): void => { this.queuePreviewScrollToBottom(); },
+            })
+          } else {
+            NativeMarkdown({
+              content: this.currentTextStep(step, index).text ?? '', fontScale: this.fontScale, locale: this.locale,
+              theme: this.theme, muted: true, disableLinks: true, loading: false,
+            })
+          }
         }
       }
       .layoutWeight(1).alignItems(HorizontalAlign.Start)
     }
     .width('100%').alignItems(VerticalAlign.Top)
+  }
+
+  @Builder
+  private stepsList(useMonotonicLiveText: boolean) {
+    Column({ space: TIMELINE_STEP_SPACING }) {
+      ForEach(this.view.steps, (step: NativeToolTimelineStep, index: number) => {
+        NativeTimelineRow({
+          last: index === this.view.steps.length - 1,
+          textStep: step.type === 'text' || step.type === 'thinking',
+          content: () => {
+            if (step.type === 'search') {
+              this.searchRow(step, this.searchSources(step.resultUrls ?? []))
+            } else {
+              this.detailRow(step, index, useMonotonicLiveText)
+            }
+          },
+        })
+      }, (step: NativeToolTimelineStep, _index: number): string => this.stepKey(step))
+    }
+    .width('100%')
+    .alignItems(HorizontalAlign.Start)
   }
 
   build() {
@@ -384,31 +921,89 @@ export struct NativeToolTimelinePanel {
         if (this.hasThinking()) {
           Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) {
             Row({ space: 6 }) {
-              Image($r('app.media.native_think')).width(15).height(15)
-                .colorFilter(nativeIconTint(this.stopped ? $r('app.color.native_chat_caption') :
-                  $r('app.color.native_chat_blue_text')))
-              Text(this.heading()).fontSize(15 * this.fontScale).fontColor($r('app.color.native_chat_secondary'))
-              Image(this.expanded ? $r('app.media.native_chevron_down') : $r('app.media.native_chevron_right'))
-                .width(12).height(12).colorFilter(nativeIconTint($r('app.color.native_chat_caption')))
-                .rotate({ angle: this.rtl && !this.expanded ? 180 : 0 })
+              NativeThinkingSparkles({
+                animating: this.isProcessing(),
+                iconSize: 20,
+                muted: !this.isProcessing() && !(this.hasResponse ?? !!this.view.answer),
+                dark: this.theme === 'dark',
+              })
+              NativeActivityShimmerText({
+                text: this.heading(),
+                shimmering: this.isProcessing(),
+                fontSize: 15 * this.fontScale,
+              })
+              Image($r('app.media.native_chevron_right'))
+                .width(12).height(12)
+                .colorFilter(nativeIconTint($r('app.color.native_chat_caption')))
+                .rotate({ angle: this.chevronAngle() })
+                .animation({ duration: 180, curve: Curve.EaseInOut })
             }
           }
-          .padding(0).height(30).onClick((): void => { this.expanded = !this.expanded; })
+          .padding({ left: 2, right: 6 }).height(34).borderRadius(10)
+          .onClick((): void => { this.toggleMode(); })
         }
-        if (this.expanded || !this.hasThinking()) {
-          ForEach(this.view.steps, (step: NativeToolTimelineStep, index: number) => {
-            NativeTimelineRow({
-              last: index === this.view.steps.length - 1,
-              textStep: step.type === 'text' || step.type === 'thinking',
-              content: () => {
-                if (step.type === 'search') {
-                  this.searchRow(step, this.searchSources(step.resultUrls ?? []))
-                } else {
-                  this.detailRow(step, index)
+
+        if (this.view.steps.length > 0 && this.effectiveMode() === 'preview') {
+          Stack({ alignContent: Alignment.Top }) {
+            Scroll(this.previewScroller) {
+              Column() {
+                this.stepsList(true)
+              }
+              .width('100%')
+              .padding({ top: 4, bottom: 14 })
+              .alignItems(HorizontalAlign.Start)
+              .onAreaChange((_old: Area, current: Area): void => {
+                if (Number(current.height) > PREVIEW_MAX_HEIGHT - 6) {
+                  this.previewOverflow = true;
+                  this.queuePreviewScrollToBottom();
                 }
-              },
+              })
+            }
+            .width('100%')
+            .constraintSize({ maxHeight: PREVIEW_MAX_HEIGHT })
+            .scrollBar(BarState.Off)
+            .enableScrollInteraction(false)
+            .onDidScroll((): void => {
+              const y = this.previewScroller.currentOffset()?.yOffset ?? 0;
+              this.previewScrollY = Math.max(0, y);
+              if (y > 2) this.previewOverflow = true;
             })
-          }, (step: NativeToolTimelineStep, _index: number): string => this.stepKey(step))
+
+            // Soft top fade mask
+            Column()
+              .width('100%')
+              .height(28)
+              .opacity(Math.min(1, this.previewScrollY / 28))
+              .linearGradient({
+                direction: GradientDirection.Bottom,
+                colors: [
+                  [$r('app.color.native_chat_bg'), 0.0],
+                  [$r('app.color.native_chat_bg_clear'), 1.0],
+                ],
+              })
+              .hitTestBehavior(HitTestMode.None)
+
+            // Soft bottom fade mask
+            Column()
+              .width('100%')
+              .height(22)
+              .position({ bottom: 0, left: 0, right: 0 })
+              .opacity(this.previewOverflow ? 1 : 0)
+              .linearGradient({
+                direction: GradientDirection.Top,
+                colors: [
+                  [$r('app.color.native_chat_bg'), 0.0],
+                  [$r('app.color.native_chat_bg_clear'), 1.0],
+                ],
+              })
+              .hitTestBehavior(HitTestMode.None)
+          }
+          .width('100%')
+          .constraintSize({ maxHeight: PREVIEW_MAX_HEIGHT })
+          .clip(true)
+          .onClick((): void => { this.modeOverride = 'expanded'; })
+        } else if (this.view.steps.length > 0 && this.effectiveMode() === 'expanded') {
+          this.stepsList(false)
         }
       }
       .width('100%').direction(this.rtl ? Direction.Rtl : Direction.Auto).alignItems(HorizontalAlign.Start)

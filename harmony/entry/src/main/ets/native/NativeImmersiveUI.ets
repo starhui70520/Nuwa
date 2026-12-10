@@ -235,14 +235,14 @@ export class ImmersiveGlassControlModifier implements AttributeModifier<CommonAt
     instance
       .backgroundColor(Color.Transparent)
       .backgroundEffect({
-        radius: lowPerf ? 16 : 28,
-        saturation: lowPerf ? 1.25 : 1.5,
-        brightness: 1.1,
-        color: $r('app.color.native_immersive_composer_tint'),
+        radius: lowPerf ? 16 : 24,
+        saturation: lowPerf ? 1.2 : 1.35,
+        brightness: 1.02,
+        color: $r('app.color.native_chat_glass'),
       })
       .border({ width: 0.75, color: $r('app.color.native_glass_rim') })
       .shadow({ radius: lowPerf ? 6 : 10, offsetY: 2, color: $r('app.color.native_glass_shadow') });
-    applyHdsGlassLight(instance, true);
+    applyHdsGlassLight(instance, false);
   }
 }
 

@@ -1,6 +1,6 @@
 @Component
 export struct NativeHoldVoiceOverlay {
-  @Prop active: boolean = false;
+  @Prop @Watch('onActiveChanged') active: boolean = false;
   @Prop transcribing: boolean = false;
   @Prop canceling: boolean = false;
   @Prop level: number = 0;
@@ -16,18 +16,28 @@ export struct NativeHoldVoiceOverlay {
   ];
 
   aboutToAppear(): void {
-    this.startWaveTimer();
+    this.onActiveChanged();
   }
 
   aboutToDisappear(): void {
     this.stopWaveTimer();
   }
 
+  private onActiveChanged(): void {
+    if (this.active) {
+      this.startWaveTimer();
+    } else {
+      this.stopWaveTimer();
+    }
+  }
+
   private startWaveTimer(): void {
-    this.stopWaveTimer();
+    if (this.animTimer >= 0) return;
     this.animTimer = setInterval(() => {
       if (this.active) {
         this.tick = (this.tick + 1) % 10000;
+      } else {
+        this.stopWaveTimer();
       }
     }, 33);
   }
@@ -91,14 +101,14 @@ export struct NativeHoldVoiceOverlay {
             angle: 180,
             colors: this.canceling
               ? [
-                  ['#00000000', 0.0],
+                  ['#002E070A', 0.0],
                   ['#1F2E070A', 0.32],
                   ['#6B3B0A10', 0.58],
                   ['#D18F1D24', 0.82],
                   ['#FFE0353B', 1.0],
                 ]
               : [
-                  ['#00000000', 0.0],
+                  ['#00051136', 0.0],
                   ['#1F051136', 0.32],
                   ['#7306184D', 0.58],
                   ['#DB0E38A8', 0.82],

@@ -5,10 +5,12 @@ import { hidebug } from '@kit.PerformanceAnalysisKit';
 export type NativeVisualEffectMode = 'auto' | 'smooth' | 'visual';
 export type NativeVisualTier = 'smooth' | 'visual';
 
-// 6GB 及以下物理内存（内核保留后 MemTotal 约 5.5-6.2GB）纳入低内存优化档位。
-const LOW_TOTAL_MEM_KB: bigint = BigInt(6_500_000);
+// 8GB 及以下物理内存（内核保留后 MemTotal 约 7.2-8.2GB）纳入轻量流畅档位，避免入门/中端机因毛玻璃与高缓存数触发 Swap 抖动。
+const LOW_TOTAL_MEM_KB: bigint = BigInt(8_500_000);
 // HarmonyOS 5.0 / 早期 5.x（API 12-17）多为老架构或早期 RenderService，纳入轻量化渲染与节流档位。
 const LOW_PERF_MAX_API: number = 17;
+// 入门级 SoC 机型（即使配备 8-12GB 内存，GPU 填充率与单核性能仍偏向轻量渲染档位）。
+const ENTRY_TIER_MARKET_PATTERN = /畅享|enjoy|nova\s*y|matepad\s*se/i;
 
 let cachedHardwareLowPerf: boolean | undefined = undefined;
 let lowMemoryPressure: boolean = false;
@@ -48,8 +50,13 @@ function detectHardwareLowPerf(): boolean {
       cachedHardwareLowPerf = true;
       return true;
     }
+    const marketName = deviceInfo.marketName ?? '';
+    if (marketName && ENTRY_TIER_MARKET_PATTERN.test(marketName)) {
+      cachedHardwareLowPerf = true;
+      return true;
+    }
   } catch {
-    // 无法读取 API 版本时继续尝试内存检测。
+    // 无法读取设备信息时继续尝试内存检测。
   }
   try {
     const info = hidebug.getSystemMemInfo();

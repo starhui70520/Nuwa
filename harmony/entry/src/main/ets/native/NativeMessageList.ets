@@ -79,11 +79,29 @@ export class NativeMessageList implements IDataSource {
     }
     const previousCount = this.rows.length;
     if (unchangedPrefix === previousCount && previousCount === next.length) return;
+    // Detect pure prepend (loading earlier history upward) so LazyForEach inserts at index 0
+    // WITHOUT tearing down and remounting all currently visible messages and decoded image tiles!
+    let isPurePrepend = false;
+    const prependCount = next.length - previousCount;
+    if (previousCount > 0 && prependCount > 0) {
+      isPurePrepend = true;
+      for (let i = 0; i < previousCount; i++) {
+        if (next[prependCount + i] !== this.rows[i]) {
+          isPurePrepend = false;
+          break;
+        }
+      }
+    }
     this.rows = next;
-    // LazyForEach requires one notification API for both appends and reloads.
-    const operation: DataOperation = unchangedPrefix === previousCount && next.length > previousCount ?
-      { type: DataOperationType.ADD, index: previousCount, count: next.length - previousCount } :
-      { type: DataOperationType.RELOAD };
+    // LazyForEach requires one notification API for appends, prepends, and reloads.
+    let operation: DataOperation;
+    if (unchangedPrefix === previousCount && next.length > previousCount) {
+      operation = { type: DataOperationType.ADD, index: previousCount, count: next.length - previousCount };
+    } else if (isPurePrepend) {
+      operation = { type: DataOperationType.ADD, index: 0, count: prependCount };
+    } else {
+      operation = { type: DataOperationType.RELOAD };
+    }
     this.listeners.forEach((listener: DataChangeListener): void => listener.onDatasetChange([operation]));
   }
 }

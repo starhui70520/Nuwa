@@ -255,7 +255,7 @@ export struct NativeOnboarding {
           .justifyContent(FlexAlign.Center).padding({ top: this.compact ? 6 : 12, bottom: 12 })
           Column({ space: this.compact ? 8 : 12 }) {
             if (this.view === 'home') {
-              this.action(() => this.text('使用 RankChord 账号登录（免费使用）', 'Sign in with RankChord Account (Free)'), true,
+              this.action(() => this.text('使用 RankChord 账号登录', 'Sign in with RankChord Account'), true,
                 () => !this.busy, () => { this.switchView('rankchord-account'); })
               this.action(() => this.text('DeepSeek API 账号登录', 'Sign in with DeepSeek API'), false, () => !this.busy, this.onAccount)
               this.action(() => this.text('使用 DeepSeek API Key', 'Use DeepSeek API Key'), false, () => !this.busy,
@@ -282,7 +282,7 @@ export struct NativeOnboarding {
           }
           .width('100%').constraintSize({ maxWidth: 344 })
         }
-        .width('100%').height(this.compact ? undefined : '100%')
+        .width('100%').constraintSize({ minHeight: this.compact ? undefined : '100%' })
       }
       .layoutWeight(1).width('100%').align(Alignment.Top).scrollBar(BarState.Off)
     }
