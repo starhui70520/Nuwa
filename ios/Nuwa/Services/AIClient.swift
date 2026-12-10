@@ -1608,12 +1608,16 @@ enum AIClient {
                     errCode = item["error_code"] as? String
                 } else if itemType == "web_search_result",
                           let url = item["url"] as? String {
-                    let rawTitle = (item["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let title = (rawTitle?.isEmpty == false) ? rawTitle! : url
-                    let snippet = (item["snippet"] as? String) ?? (item["content"] as? String)
-                    let siteName = (item["site_name"] as? String) ?? (item["siteName"] as? String)
-                    let siteIcon = (item["site_icon"] as? String) ?? (item["favicon"] as? String) ?? (item["icon"] as? String)
-                    let pageAge = (item["page_age"] as? String) ?? (item["published_at"] as? String) ?? (item["date"] as? String)
+                    func nonEmpty(_ key: String) -> String? {
+                        guard let raw = item[key] as? String else { return nil }
+                        let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                        return t.isEmpty ? nil : t
+                    }
+                    let title = nonEmpty("title") ?? url
+                    let snippet = nonEmpty("snippet") ?? nonEmpty("content")
+                    let siteName = nonEmpty("site_name") ?? nonEmpty("siteName")
+                    let siteIcon = nonEmpty("site_icon") ?? nonEmpty("favicon") ?? nonEmpty("icon")
+                    let pageAge = nonEmpty("page_age") ?? nonEmpty("published_at") ?? nonEmpty("date")
                     items.append(
                         WebSearchResultItem(
                             url: url,

@@ -173,13 +173,21 @@ class MarkdownParserTest {
             listOf(
                 "https://cdn.example.com/icon.png",
                 "https://news.example.com/favicon.ico",
+                "https://www.example.com/favicon.ico",
+                "https://example.com/favicon.ico",
+                "https://favicon.im/news.example.com",
+                "https://favicon.im/example.com",
                 "https://news.example.com/favicon.png",
             ),
             urls,
         )
         val urlsNoSiteIcon = buildFaviconCandidateUrls(null, "https://www.zhihu.com/question/1")
         assertEquals(
-            listOf("https://www.zhihu.com/favicon.ico", "https://www.zhihu.com/favicon.png"),
+            listOf(
+                "https://www.zhihu.com/favicon.ico",
+                "https://favicon.im/www.zhihu.com",
+                "https://www.zhihu.com/favicon.png",
+            ),
             urlsNoSiteIcon,
         )
 

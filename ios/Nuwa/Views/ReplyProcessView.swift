@@ -1,4 +1,6 @@
 import SwiftUI
+import ImageIO
+import UIKit
 
 struct ReplyProcessView: View {
     let reply: ReplyPresentation
@@ -404,50 +406,404 @@ private struct PageStepRow: View {
 private func webURL(_ value: String?) -> URL? {
     guard let raw = value?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
     let normalized = raw.hasPrefix("//") ? "https:\(raw)" : raw
-    guard let url = URL(string: normalized), let scheme = url.scheme?.lowercased(),
+    let direct = URL(string: normalized) ?? normalized.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed).flatMap(URL.init(string:))
+    guard let url = direct, let scheme = url.scheme?.lowercased(),
           ["https", "http"].contains(scheme), url.host != nil else { return nil }
     return url
 }
 
-private func fallbackFaviconURL(for pageURL: String) -> URL? {
-    guard let url = webURL(pageURL), let host = url.host, !host.isEmpty else { return nil }
-    return URL(string: "https://\(host)/favicon.ico")
+private enum NuwaFaviconDecoder {
+    private static let secondLevelTLDs: Set<String> = [
+        "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn", "co.uk", "co.jp", "com.hk", "com.tw", "com.au",
+    ]
+
+    static func deriveApexHost(_ host: String) -> String? {
+        var clean = host.lowercased()
+        if clean.hasPrefix("www.") { clean.removeFirst(4) }
+        let parts = clean.split(separator: ".").map(String.init).filter { !$0.isEmpty }
+        guard parts.count > 2 else { return nil }
+        let lastTwo = "\(parts[parts.count - 2]).\(parts[parts.count - 1])"
+        let keepCount = (secondLevelTLDs.contains(lastTwo) && parts.count >= 3) ? 3 : 2
+        guard parts.count > keepCount else { return nil }
+        return parts.suffix(keepCount).joined(separator: ".")
+    }
+
+    static func candidateURLs(for item: WebSearchResultItem) -> [URL] {
+        var out: [URL] = []
+        var seen = Set<String>()
+        func add(_ raw: String) {
+            guard let u = webURL(raw), u.scheme?.lowercased() == "https" else { return }
+            if seen.insert(u.absoluteString).inserted {
+                out.append(u)
+            }
+        }
+        if let rawIcon = item.siteIcon?.trimmingCharacters(in: .whitespacesAndNewlines), !rawIcon.isEmpty {
+            let normalized = rawIcon.hasPrefix("//") ? "https:\(rawIcon)" : rawIcon
+            if normalized.lowercased().hasPrefix("http://") {
+                add("https://" + normalized.dropFirst(7))
+            } else if normalized.lowercased().hasPrefix("https://") {
+                add(normalized)
+            }
+        }
+        if let page = webURL(item.url), let host = page.host?.lowercased(), !host.isEmpty {
+            add("https://\(host)/favicon.ico")
+            if let apex = deriveApexHost(host) {
+                add("https://www.\(apex)/favicon.ico")
+                add("https://\(apex)/favicon.ico")
+            }
+            add("https://favicon.im/\(host)")
+            if let apex = deriveApexHost(host) {
+                add("https://favicon.im/\(apex)")
+            }
+            add("https://\(host)/favicon.png")
+        }
+        return out
+    }
+
+    static func decodeDataURI(_ raw: String?) -> UIImage? {
+        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              raw.lowercased().hasPrefix("data:image/"),
+              let comma = raw.firstIndex(of: ",") else { return nil }
+        let header = raw[..<comma].lowercased()
+        guard header.contains(";base64") else { return nil }
+        let b64 = String(raw[raw.index(after: comma)...])
+        guard let data = Data(base64Encoded: b64, options: .ignoreUnknownCharacters) else { return nil }
+        return decodeImage(data: data)
+    }
+
+    static func decodeImage(data: Data) -> UIImage? {
+        guard !data.isEmpty, data.count <= 512 * 1024 else { return nil }
+        // Reject HTML / XML / SVG / JSON error pages immediately.
+        if let firstNonWS = data.first(where: { $0 != 0x20 && $0 != 0x09 && $0 != 0x0A && $0 != 0x0D }) {
+            if firstNonWS == 0x3C || firstNonWS == 0x7B { return nil } // '<' or '{'
+        }
+        if let imageIO = decodeViaImageIO(data: data) {
+            return normalizeSize(imageIO)
+        }
+        if let direct = UIImage(data: data), direct.size.width >= 4, direct.size.height >= 4 {
+            return normalizeSize(direct)
+        }
+        if let ico = decodeWindowsICO(data: data) {
+            return normalizeSize(ico)
+        }
+        return nil
+    }
+
+    private static func decodeViaImageIO(data: Data) -> UIImage? {
+        guard let src = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        let count = CGImageSourceGetCount(src)
+        guard count > 0 else { return nil }
+        var bestIdx = 0
+        var bestScore = -1
+        for idx in 0..<min(count, 16) {
+            if let props = CGImageSourceCopyPropertiesAtIndex(src, idx, nil) as? [CFString: Any],
+               let w = props[kCGImagePropertyPixelWidth] as? Int,
+               let h = props[kCGImagePropertyPixelHeight] as? Int,
+               w >= 8, h >= 8 {
+                let score = (w >= 32 && w <= 128) ? (1000 + w) : w
+                if score > bestScore {
+                    bestScore = score
+                    bestIdx = idx
+                }
+            }
+        }
+        guard let cg = CGImageSourceCreateImageAtIndex(src, bestIdx, nil),
+              cg.width >= 4, cg.height >= 4 else { return nil }
+        return UIImage(cgImage: cg)
+    }
+
+    private static func readU16LE(_ bytes: [UInt8], _ offset: Int) -> Int {
+        Int(bytes[offset]) | (Int(bytes[offset + 1]) << 8)
+    }
+
+    private static func readU32LE(_ bytes: [UInt8], _ offset: Int) -> Int {
+        Int(bytes[offset])
+            | (Int(bytes[offset + 1]) << 8)
+            | (Int(bytes[offset + 2]) << 16)
+            | (Int(bytes[offset + 3]) << 24)
+    }
+
+    private static func decodeWindowsICO(data: Data) -> UIImage? {
+        let bytes = [UInt8](data)
+        guard bytes.count >= 22 else { return nil }
+        guard readU16LE(bytes, 0) == 0, readU16LE(bytes, 2) == 1 else { return nil }
+        let count = min(readU16LE(bytes, 4), 32)
+        guard count > 0 else { return nil }
+
+        var bestEntry: (isPng: Bool, w: Int, h: Int, off: Int, size: Int)?
+        var bestScore = Int.min
+        for i in 0..<count {
+            let e = 6 + i * 16
+            guard e + 16 <= bytes.count else { break }
+            let w = bytes[e] == 0 ? 256 : Int(bytes[e])
+            let h = bytes[e + 1] == 0 ? 256 : Int(bytes[e + 1])
+            let bpp = readU16LE(bytes, e + 6)
+            let size = readU32LE(bytes, e + 8)
+            let off = readU32LE(bytes, e + 12)
+            guard size > 0, off >= 6, off + size <= bytes.count else { continue }
+            let isPng = size >= 8 && bytes[off] == 0x89 && bytes[off + 1] == 0x50 && bytes[off + 2] == 0x4E && bytes[off + 3] == 0x47
+            let sizeScore = (w >= 32 && w <= 64) ? (1000 + w) : ((w >= 16 && w <= 128) ? (600 + w) : 200)
+            let score = (isPng ? 2000 : 0) + sizeScore + bpp * 4
+            if score > bestScore {
+                bestScore = score
+                bestEntry = (isPng, w, h, off, size)
+            }
+        }
+        guard let entry = bestEntry else { return nil }
+        if entry.isPng {
+            let pngData = Data(bytes[entry.off..<(entry.off + entry.size)])
+            return UIImage(data: pngData)
+        }
+        let off = entry.off
+        guard entry.size >= 40, off + 40 <= bytes.count else { return nil }
+        let headerSize = readU32LE(bytes, off)
+        guard headerSize >= 40, off + headerSize <= bytes.count else { return nil }
+        let biW = readU32LE(bytes, off + 4)
+        let biH = readU32LE(bytes, off + 8)
+        let bpp = readU16LE(bytes, off + 14)
+        let comp = readU32LE(bytes, off + 16)
+        let clrUsed = readU32LE(bytes, off + 32)
+        guard comp == 0 else { return nil }
+        let w = biW > 0 ? biW : entry.w
+        let h = biH > 0 ? max(1, biH / 2) : entry.h
+        guard (1...256).contains(w), (1...256).contains(h) else { return nil }
+
+        let paletteCount = bpp <= 8 ? (clrUsed > 0 ? min(clrUsed, 1 << bpp) : (1 << bpp)) : 0
+        let paletteStart = off + headerSize
+        let xorStart = paletteStart + paletteCount * 4
+        let xorStride = ((w * bpp + 31) / 32) * 4
+        let andStart = xorStart + xorStride * h
+        let andStride = ((w + 31) / 32) * 4
+        guard xorStart + xorStride * h <= off + entry.size else { return nil }
+        let hasAnd = andStart + andStride * h <= off + entry.size
+
+        var rgba = [UInt8](repeating: 0, count: w * h * 4)
+        var anyAlphaNonZero = false
+        for y in 0..<h {
+            let srcRow = h - 1 - y
+            let rowOff = xorStart + srcRow * xorStride
+            let andOff = andStart + srcRow * andStride
+            for x in 0..<w {
+                let masked = hasAnd ? (((Int(bytes[andOff + (x >> 3)]) >> (7 - (x & 7))) & 1) != 0) : false
+                var r: UInt8 = 0, g: UInt8 = 0, b: UInt8 = 0, a: UInt8 = 255
+                switch bpp {
+                case 32:
+                    let p = rowOff + x * 4
+                    b = bytes[p]; g = bytes[p + 1]; r = bytes[p + 2]; a = bytes[p + 3]
+                    if a != 0 { anyAlphaNonZero = true }
+                case 24:
+                    let p = rowOff + x * 3
+                    b = bytes[p]; g = bytes[p + 1]; r = bytes[p + 2]; a = masked ? 0 : 255
+                case 8:
+                    let idx = Int(bytes[rowOff + x])
+                    if idx < paletteCount {
+                        let p = paletteStart + idx * 4
+                        b = bytes[p]; g = bytes[p + 1]; r = bytes[p + 2]; a = masked ? 0 : 255
+                    } else { a = 0 }
+                case 4:
+                    let bv = Int(bytes[rowOff + (x >> 1)])
+                    let idx = (x & 1) == 0 ? (bv >> 4) : (bv & 0x0F)
+                    if idx < paletteCount {
+                        let p = paletteStart + idx * 4
+                        b = bytes[p]; g = bytes[p + 1]; r = bytes[p + 2]; a = masked ? 0 : 255
+                    } else { a = 0 }
+                case 1:
+                    let bv = Int(bytes[rowOff + (x >> 3)])
+                    let idx = (bv >> (7 - (x & 7))) & 1
+                    if idx < paletteCount {
+                        let p = paletteStart + idx * 4
+                        b = bytes[p]; g = bytes[p + 1]; r = bytes[p + 2]; a = masked ? 0 : 255
+                    } else { a = 0 }
+                default:
+                    return nil
+                }
+                let dst = (y * w + x) * 4
+                rgba[dst] = r; rgba[dst + 1] = g; rgba[dst + 2] = b; rgba[dst + 3] = a
+            }
+        }
+        if bpp == 32 && !anyAlphaNonZero {
+            for y in 0..<h {
+                let srcRow = h - 1 - y
+                let andOff = andStart + srcRow * andStride
+                for x in 0..<w {
+                    let masked = hasAnd ? (((Int(bytes[andOff + (x >> 3)]) >> (7 - (x & 7))) & 1) != 0) : false
+                    rgba[(y * w + x) * 4 + 3] = masked ? 0 : 255
+                }
+            }
+        }
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.last.rawValue)
+        guard let ctx = CGContext(
+            data: &rgba,
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bytesPerRow: w * 4,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo.rawValue
+        ), let cgImage = ctx.makeImage() else { return nil }
+        return UIImage(cgImage: cgImage)
+    }
+
+    private static func normalizeSize(_ image: UIImage) -> UIImage {
+        let maxSide = max(image.size.width * image.scale, image.size.height * image.scale)
+        guard maxSide > 64 else { return image }
+        let target = CGSize(width: 48, height: 48)
+        let format = UIGraphicsImageRendererFormat.default()
+        format.opaque = false
+        let renderer = UIGraphicsImageRenderer(size: target, format: format)
+        return renderer.image { _ in
+            image.draw(in: CGRect(origin: .zero, size: target))
+        }
+    }
+}
+
+@MainActor
+private final class NuwaFaviconLoader {
+    static let shared = NuwaFaviconLoader()
+
+    private let cache: NSCache<NSString, UIImage> = {
+        let c = NSCache<NSString, UIImage>()
+        c.countLimit = 180
+        c.totalCostLimit = 3 * 1024 * 1024
+        return c
+    }()
+    private var failedUntil: [String: TimeInterval] = [:]
+    private var inFlight: [String: Task<UIImage?, Never>] = [:]
+
+    private nonisolated let session: URLSession = {
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = 6
+        cfg.timeoutIntervalForResource = 12
+        cfg.httpMaximumConnectionsPerHost = 4
+        cfg.requestCachePolicy = .returnCacheDataElseLoad
+        cfg.httpAdditionalHeaders = [
+            "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1",
+            "Accept": "image/avif,image/webp,image/png,image/jpeg,image/x-icon,image/*;q=0.8",
+        ]
+        return URLSession(configuration: cfg)
+    }()
+
+    func cacheKey(for item: WebSearchResultItem) -> String {
+        if let icon = item.siteIcon?.trimmingCharacters(in: .whitespacesAndNewlines), !icon.isEmpty {
+            return "icon:\(icon)"
+        }
+        if let host = webURL(item.url)?.host?.lowercased(), !host.isEmpty {
+            return "host:\(host)"
+        }
+        return "url:\(item.url)"
+    }
+
+    func cachedImage(for item: WebSearchResultItem) -> UIImage? {
+        let key = cacheKey(for: item)
+        if let hit = cache.object(forKey: key as NSString) { return hit }
+        if let host = webURL(item.url)?.host?.lowercased(),
+           let hostHit = cache.object(forKey: "host:\(host)" as NSString) {
+            return hostHit
+        }
+        return nil
+    }
+
+    func load(for item: WebSearchResultItem) async -> UIImage? {
+        if let hit = cachedImage(for: item) { return hit }
+        let key = cacheKey(for: item)
+        let hostKey = webURL(item.url)?.host?.lowercased().map { "host:\($0)" }
+
+        if let inlineImg = NuwaFaviconDecoder.decodeDataURI(item.siteIcon) {
+            store(inlineImg, key: key, hostKey: hostKey)
+            return inlineImg
+        }
+
+        let now = Date().timeIntervalSinceReferenceDate
+        if let expiry = failedUntil[key], now < expiry {
+            return nil
+        }
+
+        if let existing = inFlight[key] {
+            return await existing.value
+        }
+
+        let candidates = NuwaFaviconDecoder.candidateURLs(for: item)
+        guard !candidates.isEmpty else { return nil }
+        let urlSession = self.session
+
+        // Detached task so SwiftUI streaming view refreshes never cancel an active favicon fetch.
+        let task = Task.detached(priority: .utility) { () -> UIImage? in
+            for url in candidates {
+                do {
+                    let (data, response) = try await urlSession.data(from: url)
+                    guard let http = response as? HTTPURLResponse,
+                          (200...299).contains(http.statusCode),
+                          let decoded = NuwaFaviconDecoder.decodeImage(data: data)
+                    else { continue }
+                    return decoded
+                } catch {
+                    continue
+                }
+            }
+            return nil
+        }
+        inFlight[key] = task
+        let result = await task.value
+        inFlight.removeValue(forKey: key)
+        if let result {
+            failedUntil.removeValue(forKey: key)
+            store(result, key: key, hostKey: hostKey)
+        } else {
+            if failedUntil.count > 256 { failedUntil.removeAll() }
+            failedUntil[key] = Date().timeIntervalSinceReferenceDate + 120
+        }
+        return result
+    }
+
+    private func store(_ image: UIImage, key: String, hostKey: String?) {
+        let cost = max(1024, Int(image.size.width * image.size.height * image.scale * image.scale * 4))
+        cache.setObject(image, forKey: key as NSString, cost: cost)
+        if let hostKey {
+            cache.setObject(image, forKey: hostKey as NSString, cost: cost)
+        }
+    }
 }
 
 private struct SourceLogo: View {
     let item: WebSearchResultItem
-    @State private var useFallback = false
+    @State private var loadedKey: String = ""
+    @State private var loadedImage: UIImage?
 
-    private var primaryURL: URL? { webURL(item.siteIcon) }
-    private var secondaryURL: URL? { fallbackFaviconURL(for: item.url) }
-    private var activeURL: URL? {
-        if !useFallback, let primaryURL { return primaryURL }
-        return secondaryURL
-    }
+    private var key: String { NuwaFaviconLoader.shared.cacheKey(for: item) }
 
     var body: some View {
-        AsyncImage(url: activeURL) { phase in
-            switch phase {
-            case .success(let image):
-                image.resizable().scaledToFill()
+        let currentKey = key
+        let resolvedImage = (loadedKey == currentKey ? loadedImage : nil) ?? NuwaFaviconLoader.shared.cachedImage(for: item)
+        Group {
+            if let resolvedImage {
+                Image(uiImage: resolvedImage)
+                    .renderingMode(.original)
+                    .resizable()
+                    .scaledToFill()
                     .background(Color.white)
-            case .failure:
-                Image(systemName: "link").font(.system(size: 10)).foregroundStyle(Color.nuwaLabelTertiary)
-                    .onAppear {
-                        if !useFallback, primaryURL != nil, secondaryURL != nil, primaryURL != secondaryURL {
-                            useFallback = true
-                        }
-                    }
-            default:
-                Image(systemName: "link").font(.system(size: 10)).foregroundStyle(Color.nuwaLabelTertiary)
+            } else {
+                Image(systemName: "link")
+                    .font(.system(size: 10))
+                    .foregroundStyle(Color.nuwaLabelTertiary)
             }
         }
-        .id(activeURL?.absoluteString ?? item.url)
         .frame(width: 16, height: 16)
         .background(Color(.tertiarySystemFill), in: Circle())
         .clipShape(Circle())
         .overlay(Circle().stroke(Color.nuwaChatBackground, lineWidth: 1))
         .accessibilityHidden(true)
+        .task(id: currentKey) {
+            if let cached = NuwaFaviconLoader.shared.cachedImage(for: item) {
+                loadedKey = currentKey
+                loadedImage = cached
+                return
+            }
+            if let fetched = await NuwaFaviconLoader.shared.load(for: item) {
+                loadedKey = currentKey
+                loadedImage = fetched
+            }
+        }
     }
 }
 

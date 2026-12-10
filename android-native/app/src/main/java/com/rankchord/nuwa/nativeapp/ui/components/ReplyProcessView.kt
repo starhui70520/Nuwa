@@ -920,21 +920,48 @@ private fun markFaviconFailed(url: String) = synchronized(failedFaviconLock) {
     failedFaviconUrls[url] = System.currentTimeMillis()
 }
 
+private val SECOND_LEVEL_TLDS = setOf(
+    "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn", "co.uk", "co.jp", "com.hk", "com.tw", "com.au",
+)
+
+private fun deriveApexHost(host: String): String? {
+    val clean = host.lowercase().removePrefix("www.")
+    val parts = clean.split('.').filter { it.isNotEmpty() }
+    if (parts.size <= 2) return null
+    val lastTwo = "${parts[parts.size - 2]}.${parts.last()}"
+    val keepCount = if (lastTwo in SECOND_LEVEL_TLDS && parts.size >= 3) 3 else 2
+    if (parts.size <= keepCount) return null
+    return parts.takeLast(keepCount).joinToString(".")
+}
+
 internal fun buildFaviconCandidateUrls(siteIcon: String?, pageUrl: String): List<String> {
-    val candidates = ArrayList<String>(3)
+    val candidates = ArrayList<String>(6)
+    fun addUnique(u: String) {
+        if (u.isNotEmpty() && u !in candidates) candidates.add(u)
+    }
     val rawIcon = siteIcon?.trim()
     if (!rawIcon.isNullOrEmpty()) {
         val normalized = if (rawIcon.startsWith("//")) "https:$rawIcon" else rawIcon
-        if (normalized.startsWith("http://") || normalized.startsWith("https://")) {
-            candidates.add(normalized)
+        if (normalized.startsWith("http://")) {
+            addUnique("https://${normalized.removePrefix("http://")}")
+            addUnique(normalized)
+        } else if (normalized.startsWith("https://")) {
+            addUnique(normalized)
         }
     }
-    val host = runCatching { URI(pageUrl.trim()).host?.trim() }.getOrNull()
+    val host = runCatching { URI(pageUrl.trim()).host?.trim()?.lowercase() }.getOrNull()
     if (!host.isNullOrEmpty()) {
-        val ico = "https://$host/favicon.ico"
-        if (ico !in candidates) candidates.add(ico)
-        val png = "https://$host/favicon.png"
-        if (png !in candidates) candidates.add(png)
+        addUnique("https://$host/favicon.ico")
+        val apex = deriveApexHost(host)
+        if (apex != null) {
+            addUnique("https://www.$apex/favicon.ico")
+            addUnique("https://$apex/favicon.ico")
+        }
+        addUnique("https://favicon.im/$host")
+        if (apex != null) {
+            addUnique("https://favicon.im/$apex")
+        }
+        addUnique("https://$host/favicon.png")
     }
     return candidates
 }

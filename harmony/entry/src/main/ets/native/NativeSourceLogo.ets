@@ -7,8 +7,8 @@ export struct NativeSourceLogo {
   @Prop @Watch('updateIcon') pageUrl: string = '';
   @Prop diameter: number = 18;
   @State private source: string = '';
-  @State private fallbackSource: string = '';
-  @State private usingFallback: boolean = false;
+  @State private fallbackQueue: string[] = [];
+  @State private fallbackIndex: number = 0;
   @State private loadedUrl: string = '';
   @State private failedUrl: string = '';
 
@@ -16,23 +16,38 @@ export struct NativeSourceLogo {
     this.updateIcon();
   }
 
-  private deriveHostFavicon(rawUrl: string): string {
+  private extractHost(rawUrl: string): string {
     const safe = safeNativeSourceUrl(rawUrl);
     if (!safe) return '';
-    const match = /^https?:\/\/([^/?#]+)/i.exec(safe);
-    if (!match || !match[1]) return '';
-    return `https://${match[1]}/favicon.ico`;
+    const match = /^https?:\/\/([^/?#:]+)/i.exec(safe);
+    return match && match[1] ? match[1].toLowerCase() : '';
   }
 
   private updateIcon(): void {
+    const candidates: string[] = [];
+    const pushUnique = (candidate: string): void => {
+      if (candidate && !candidates.includes(candidate)) {
+        candidates.push(candidate);
+      }
+    };
     const primary = safeNativeSourceUrl(this.iconUrl);
-    const fallback = this.deriveHostFavicon(this.pageUrl);
-    const nextSource = primary || fallback;
-    const nextFallback = primary && fallback && primary !== fallback ? fallback : '';
-    if (this.source === nextSource && this.fallbackSource === nextFallback && !this.usingFallback) return;
+    if (primary) {
+      if (primary.startsWith('http://')) {
+        pushUnique('https://' + primary.slice(7));
+      }
+      pushUnique(primary);
+    }
+    const host = this.extractHost(this.pageUrl) || this.extractHost(primary);
+    if (host) {
+      pushUnique(`https://${host}/favicon.ico`);
+      pushUnique(`https://favicon.im/${host}`);
+    }
+    const nextSource = candidates.length > 0 ? candidates[0] : '';
+    const nextRest = candidates.slice(1);
+    if (this.source === nextSource && this.fallbackQueue.length === nextRest.length && this.fallbackIndex === 0) return;
     this.source = nextSource;
-    this.fallbackSource = nextFallback;
-    this.usingFallback = false;
+    this.fallbackQueue = nextRest;
+    this.fallbackIndex = 0;
     this.loadedUrl = '';
     this.failedUrl = '';
   }
@@ -46,9 +61,10 @@ export struct NativeSourceLogo {
 
   private markFailed(source: string): void {
     if (this.source !== source) return;
-    if (!this.usingFallback && this.fallbackSource && this.fallbackSource !== source) {
-      this.usingFallback = true;
-      this.source = this.fallbackSource;
+    if (this.fallbackIndex < this.fallbackQueue.length) {
+      const next = this.fallbackQueue[this.fallbackIndex];
+      this.fallbackIndex += 1;
+      this.source = next;
       this.loadedUrl = '';
       this.failedUrl = '';
       return;
