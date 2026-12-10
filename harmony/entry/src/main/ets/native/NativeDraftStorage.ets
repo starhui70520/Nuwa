@@ -74,6 +74,40 @@ function normalizeDrafts(drafts: NativeStoredDraft[]): NativeStoredDraft[] {
   return normalized;
 }
 
+async function quarantineCorruptDrafts(path: string): Promise<void> {
+  const backupPath = `${path}.corrupt`;
+  await fileIo.unlink(backupPath).catch(() => {});
+  await fileIo.rename(path, backupPath).catch(async () => {
+    await fileIo.unlink(path).catch(() => {});
+  });
+}
+
+function salvageDrafts(drafts: NativeStoredDraft[]): NativeStoredDraft[] {
+  const sessionIds = new Set<string | null>();
+  const normalized: NativeStoredDraft[] = [];
+  for (const draft of drafts) {
+    if (!draft || (draft.sessionId !== null && (typeof draft.sessionId !== 'string' || !draft.sessionId)) ||
+      typeof draft.text !== 'string' || !Array.isArray(draft.files) || sessionIds.has(draft.sessionId)) {
+      continue;
+    }
+    sessionIds.add(draft.sessionId);
+    const fileIds = new Set<string>();
+    const validFiles: NativeAttachment[] = [];
+    for (const file of draft.files) {
+      if (validFiles.length >= MAX_DRAFT_FILES) break;
+      if (!validAttachment(file) || fileIds.has(file.id)) {
+        continue;
+      }
+      fileIds.add(file.id);
+      validFiles.push(storedAttachment(file));
+    }
+    if (draft.text || validFiles.length > 0) {
+      normalized.push({ sessionId: draft.sessionId, text: draft.text, files: validFiles });
+    }
+  }
+  return normalized;
+}
+
 async function readDrafts(path: string): Promise<NativeStoredDraft[]> {
   let raw: string;
   try {
@@ -84,11 +118,32 @@ async function readDrafts(path: string): Promise<NativeStoredDraft[]> {
     }
     throw error as Error;
   }
-  const document = JSON.parse(raw) as NativeDraftDocument;
-  if (!document || document.version !== STORAGE_VERSION || !Array.isArray(document.drafts)) {
-    throw new Error('Invalid native composer draft file');
+  try {
+    const document = JSON.parse(raw) as NativeDraftDocument;
+    if (!document || document.version !== STORAGE_VERSION || !Array.isArray(document.drafts)) {
+      await quarantineCorruptDrafts(path);
+      return [];
+    }
+    return salvageDrafts(document.drafts);
+  } catch {
+    await quarantineCorruptDrafts(path);
+    return [];
   }
-  return normalizeDrafts(document.drafts);
+}
+
+async function syncParentDirectory(path: string): Promise<void> {
+  const slash = path.lastIndexOf('/');
+  if (slash <= 0) return;
+  try {
+    const dir = await fileIo.open(path.slice(0, slash), fileIo.OpenMode.READ_ONLY | fileIo.OpenMode.DIR);
+    try {
+      await fileIo.fsync(dir.fd);
+    } finally {
+      await fileIo.close(dir);
+    }
+  } catch {
+    // Best-effort directory fsync.
+  }
 }
 
 async function writeDrafts(path: string, snapshot: string): Promise<void> {
@@ -105,7 +160,8 @@ async function writeDrafts(path: string, snapshot: string): Promise<void> {
         if (end < snapshot.length && last >= 0xd800 && last <= 0xdbff) {
           end--;
         }
-        let remaining = encoder.encodeInto(snapshot.slice(start, end)).buffer as ArrayBuffer;
+        const encoded = encoder.encodeInto(snapshot.slice(start, end));
+        let remaining = encoded.buffer.slice(encoded.byteOffset, encoded.byteOffset + encoded.byteLength) as ArrayBuffer;
         while (remaining.byteLength > 0) {
           const written = await fileIo.write(file.fd, remaining);
           if (written <= 0) {
@@ -120,10 +176,15 @@ async function writeDrafts(path: string, snapshot: string): Promise<void> {
       await fileIo.close(file);
     }
     await fileIo.rename(temporaryPath, path);
+    await syncParentDirectory(path);
   } catch (error) {
     await fileIo.unlink(temporaryPath).catch(() => {});
     throw error as Error;
   }
+}
+
+export function flushNativeDraftStorage(): Promise<void> {
+  return pendingStorage;
 }
 
 export class NativeDraftStorage {

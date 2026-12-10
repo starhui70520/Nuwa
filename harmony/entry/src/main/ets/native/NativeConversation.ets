@@ -170,8 +170,8 @@ function copyConversation(session: NativeConversation): NativeConversation {
     compactionsUpdatedAt: session.compactionsUpdatedAt,
     autoCompact: session.autoCompact,
     archiveJson: session.archiveJson,
-    unloaded: session.unloaded,
-    unreadable: session.unreadable,
+    unloaded: session.unloaded ? true : undefined,
+    unreadable: session.unreadable ? true : undefined,
   };
 }
 
@@ -503,8 +503,6 @@ export function branchConversation(source: NativeConversation, existingTitles: S
     compactionsUpdatedAt: branchedCompactions ? source.compactionsUpdatedAt : undefined,
     autoCompact: source.autoCompact,
     archiveJson: undefined,
-    unloaded: false,
-    unreadable: false,
   };
 }
 

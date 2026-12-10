@@ -228,6 +228,15 @@ export class NativeSettingsController {
     const chatFontSize = await store.get('chatFontSize', 16) as number;
     const followSystemFontSize = await store.get('followSystemFontSize', false) === true;
     const binding = await store.get('attachmentBinding', '') as string;
+    const resolvedBinding = binding || util.generateRandomUUID(true);
+    if (!binding) {
+      try {
+        await store.put('attachmentBinding', resolvedBinding);
+        await store.flush();
+      } catch {
+        // Non-fatal on read-only startup.
+      }
+    }
     const thinking = await store.get('thinking', false) as boolean;
     const search = await store.get('search', false) as boolean;
     const autoCompactEnabled = await store.get('autoCompactEnabled', false) as boolean;
@@ -258,7 +267,7 @@ export class NativeSettingsController {
       visualEffectMode,
       chatFontSize: NATIVE_CHAT_FONT_SIZES.includes(chatFontSize) ? chatFontSize : 16,
       followSystemFontSize,
-      attachmentBinding: binding || util.generateRandomUUID(true),
+      attachmentBinding: resolvedBinding,
       thinking,
       search,
       autoCompactEnabled,
@@ -292,8 +301,13 @@ export class NativeSettingsController {
   async saveCredentialDraft(context: common.UIAbilityContext, draft: NativeApiCredentialDraft | null): Promise<void> {
     const operation = serializedWrites.then(async (): Promise<void> => {
       const store = await preferences.getPreferences(context, PREFERENCES_NAME);
-      await writeCredentialDraft(store, draft);
-      await store.flush();
+      try {
+        await writeCredentialDraft(store, draft);
+        await store.flush();
+      } catch (error) {
+        await preferences.removePreferencesFromCache(context, PREFERENCES_NAME).catch(() => {});
+        throw error as Error;
+      }
     });
     serializedWrites = operation.catch(() => {});
     return operation;

@@ -502,26 +502,33 @@ async function writeChunk(fd: number, bytes: ArrayBuffer): Promise<void> {
 }
 
 async function copyOriginal(source: fileIo.File, destination: string, size: number, header: ArrayBuffer): Promise<void> {
-  const target = await fileIo.open(destination,
+  const tempPath = `${destination}.tmp`;
+  const target = await fileIo.open(tempPath,
     fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
   try {
-    await writeChunk(target.fd, header);
-    let copied = header.byteLength;
-    while (copied < size) {
-      const chunk = new ArrayBuffer(Math.min(IO_CHUNK, size - copied));
-      const read = await fileIo.read(source.fd, chunk);
-      if (read <= 0) {
-        throw new Error('附件读取未完成。');
+    try {
+      await writeChunk(target.fd, header);
+      let copied = header.byteLength;
+      while (copied < size) {
+        const chunk = new ArrayBuffer(Math.min(IO_CHUNK, size - copied));
+        const read = await fileIo.read(source.fd, chunk);
+        if (read <= 0) {
+          throw new Error('附件读取未完成。');
+        }
+        await writeChunk(target.fd, read === chunk.byteLength ? chunk : chunk.slice(0, read));
+        copied += read;
       }
-      await writeChunk(target.fd, read === chunk.byteLength ? chunk : chunk.slice(0, read));
-      copied += read;
+      if (await fileIo.read(source.fd, new ArrayBuffer(1)) !== 0) {
+        throw new Error('附件内容在复制期间发生变化，请重新选择。');
+      }
+      await fileIo.fsync(target.fd);
+    } finally {
+      await fileIo.close(target);
     }
-    if (await fileIo.read(source.fd, new ArrayBuffer(1)) !== 0) {
-      throw new Error('附件内容在复制期间发生变化，请重新选择。');
-    }
-    await fileIo.fsync(target.fd);
-  } finally {
-    await fileIo.close(target);
+    await fileIo.rename(tempPath, destination);
+  } catch (error) {
+    await fileIo.unlink(tempPath).catch(() => {});
+    throw error as Error;
   }
 }
 
@@ -804,7 +811,8 @@ export class NativeChatAttachments {
     const crc = expectedChecksum === undefined ? undefined : await zlib.createChecksum();
     await ensureNativeDirectory(directory(context));
     const path = attachmentPath(context, stored);
-    const target = await fileIo.open(path, fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
+    const tempPath = `${path}.tmp`;
+    const target = await fileIo.open(tempPath, fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
     try {
       try {
         let checksum = 0;
@@ -825,11 +833,31 @@ export class NativeChatAttachments {
       } finally {
         await fileIo.close(target);
       }
+      await fileIo.rename(tempPath, path);
     } catch (error) {
+      await fileIo.unlink(tempPath).catch(() => {});
       await fileIo.unlink(path).catch(() => {});
       throw error as Error;
     }
     return stored;
+  }
+
+  async pruneStaleTemps(context: common.UIAbilityContext): Promise<void> {
+    const dir = directory(context);
+    const names = await fileIo.listFile(dir).catch((): string[] => []);
+    const cutoff = Date.now() - 10 * 60 * 1000;
+    for (const name of names) {
+      if (!name.endsWith('.tmp') && !name.endsWith('.upload')) continue;
+      const full = dir + '/' + name;
+      try {
+        const stat = await fileIo.stat(full);
+        if (stat.mtime * 1000 < cutoff) {
+          await fileIo.unlink(full).catch(() => {});
+        }
+      } catch {
+        // Ignore racing removal
+      }
+    }
   }
 
   async readOriginal(context: common.UIAbilityContext, item: NativeAttachment): Promise<Uint8Array | null> {

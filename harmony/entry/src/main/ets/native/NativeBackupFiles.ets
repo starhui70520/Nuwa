@@ -12,6 +12,7 @@ const PRUNE_AFTER_MS = 24 * 60 * 60 * 1_000;
 const FILE_SYSTEM_FULL = 13900025;
 const FREE_SPACE_CACHE_TTL_MS = 8_000;
 const FREE_SPACE_RESERVE_BYTES = 16 * 1024 * 1024;
+const MAX_STAGED_IMAGE_BYTES = 64 * 1024 * 1024;
 
 let cachedFreeDir: string = '';
 let cachedFreeBytes: number = -1;
@@ -212,6 +213,9 @@ export async function stageBackupImage(context: common.UIAbilityContext,
 
 export async function stageBackupImageWithHeader(context: common.UIAbilityContext,
   entry: NativeBackupZipStreamEntry, headerLimit: number = 64 * 1024): Promise<StagedBackupImage> {
+  if (!Number.isSafeInteger(entry.size) || entry.size < 0 || entry.size > MAX_STAGED_IMAGE_BYTES) {
+    throw new Error('备份中的单个图片原件超过 64 MB 上限。');
+  }
   const cap = Math.min(entry.size, headerLimit);
   const header = new Uint8Array(cap);
   let captured = 0;

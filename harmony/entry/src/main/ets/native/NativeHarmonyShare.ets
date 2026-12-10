@@ -256,6 +256,17 @@ export async function shareSessionsWithSystemPanel(
   });
 }
 
+async function writeFullBuffer(fd: number, buffer: ArrayBuffer): Promise<void> {
+  let remaining = buffer;
+  while (remaining.byteLength > 0) {
+    const written = await fileIo.write(fd, remaining);
+    if (written <= 0) {
+      throw new Error('File write incomplete');
+    }
+    remaining = written >= remaining.byteLength ? new ArrayBuffer(0) : remaining.slice(written);
+  }
+}
+
 export async function exportMarkdownDocument(
   context: common.UIAbilityContext,
   title: string,
@@ -263,25 +274,27 @@ export async function exportMarkdownDocument(
   viaShare: boolean,
   locale: NativeLocale
 ): Promise<boolean> {
-  const baseDir = (context.cacheDir || context.filesDir) + '/' + SHARE_EXPORT_DIR;
-  await ensureNativeDirectory(baseDir);
-  void cleanupStaleShareExports(baseDir);
-
   const safeTitle = sanitizeShareFileName(title || (locale === 'en-US' ? 'Nuwa-Chat' : 'Nuwa-对话'));
   const fileName = safeTitle + '.md';
-  const tempPath = baseDir + '/Nuwa-' + util.generateRandomUUID(true).slice(0, 8) + '-' + fileName;
   const encoded = new util.TextEncoder().encodeInto(markdown);
-
-  const tempFile = await fileIo.open(tempPath,
-    fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
-  try {
-    await fileIo.write(tempFile.fd, encoded.buffer as ArrayBuffer);
-    await fileIo.fsync(tempFile.fd);
-  } finally {
-    await fileIo.close(tempFile);
-  }
+  const fullBuf = encoded.buffer.slice(encoded.byteOffset, encoded.byteOffset + encoded.byteLength) as ArrayBuffer;
 
   if (viaShare) {
+    const baseDir = (context.cacheDir || context.filesDir) + '/' + SHARE_EXPORT_DIR;
+    await ensureNativeDirectory(baseDir);
+    void cleanupStaleShareExports(baseDir);
+    const tempPath = baseDir + '/Nuwa-' + util.generateRandomUUID(true).slice(0, 8) + '-' + fileName;
+    const tempFile = await fileIo.open(tempPath,
+      fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
+    try {
+      await writeFullBuffer(tempFile.fd, fullBuf);
+      await fileIo.fsync(tempFile.fd);
+    } catch (err) {
+      await fileIo.close(tempFile).catch(() => {});
+      await fileIo.unlink(tempPath).catch(() => {});
+      throw err as Error;
+    }
+    await fileIo.close(tempFile);
     const data = new systemShare.SharedData({
       utd: uniformTypeDescriptor.UniformDataType.MARKDOWN,
       uri: fileUri.getUriFromPath(tempPath),
@@ -298,25 +311,21 @@ export async function exportMarkdownDocument(
     return true;
   }
 
-  try {
-    const saveOpts = new picker.DocumentSaveOptions();
-    saveOpts.newFileNames = [fileName];
-    const selected = await new picker.DocumentViewPicker(context).save(saveOpts);
-    if (!selected[0]) {
-      return false;
-    }
-    const destFile = await fileIo.open(selected[0],
-      fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
-    try {
-      await fileIo.write(destFile.fd, encoded.buffer as ArrayBuffer);
-      await fileIo.fsync(destFile.fd);
-    } finally {
-      await fileIo.close(destFile);
-    }
-    return true;
-  } finally {
-    await fileIo.unlink(tempPath).catch(() => {});
+  const saveOpts = new picker.DocumentSaveOptions();
+  saveOpts.newFileNames = [fileName];
+  const selected = await new picker.DocumentViewPicker(context).save(saveOpts);
+  if (!selected[0]) {
+    return false;
   }
+  const destFile = await fileIo.open(selected[0],
+    fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
+  try {
+    await writeFullBuffer(destFile.fd, fullBuf);
+    await fileIo.fsync(destFile.fd);
+  } finally {
+    await fileIo.close(destFile);
+  }
+  return true;
 }
 
 export interface NativeProximityShareProvider {
@@ -502,7 +511,7 @@ export async function saveCollaborationBufferToUri(
   const path = dir + '/collab-' + util.generateRandomUUID(true) + ext;
   const file = await fileIo.open(path, fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
   try {
-    await fileIo.write(file.fd, buffer);
+    await writeFullBuffer(file.fd, buffer);
     await fileIo.fsync(file.fd);
   } finally {
     await fileIo.close(file);

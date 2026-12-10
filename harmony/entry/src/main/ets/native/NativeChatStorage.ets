@@ -100,6 +100,29 @@ interface PendingCommitStamp {
   entry: SessionIndexEntry;
 }
 
+interface SalvagedEntry {
+  entry: SessionIndexEntry;
+  mtime: number;
+}
+
+type NativePersistenceFlusher = () => Promise<void>;
+let activePersistenceFlusher: NativePersistenceFlusher | null = null;
+
+export function registerNativePersistenceFlusher(flusher: NativePersistenceFlusher | null): void {
+  activePersistenceFlusher = flusher;
+}
+
+export async function flushAllNativePersistence(): Promise<void> {
+  if (activePersistenceFlusher) {
+    try {
+      await activePersistenceFlusher();
+    } catch {
+      // Best-effort UI-layer flush before draining storage queue.
+    }
+  }
+  await pendingStorage;
+}
+
 const SNAPSHOT_TEXT_ENCODER = new util.TextEncoder();
 const BULK_WRITE_CONCURRENCY = 4;
 const SEARCH_READ_CONCURRENCY = 4;
@@ -274,7 +297,7 @@ function validCompactionSpan(span: NativeCompactionSpan): boolean {
 function validateConversation(session: NativeConversation): boolean {
   if (!session || typeof session.id !== 'string' || !session.id || typeof session.title !== 'string' ||
     !isTimestamp(session.createdAt) || !isTimestamp(session.updatedAt) ||
-    session.unloaded !== undefined || session.unreadable !== undefined ||
+    session.unloaded === true || session.unreadable === true ||
     (session.archiveJson !== undefined && typeof session.archiveJson !== 'string') ||
     (session.pinnedAt !== undefined && !isTimestamp(session.pinnedAt)) ||
     (session.compactionsUpdatedAt !== undefined && !isTimestamp(session.compactionsUpdatedAt)) ||
@@ -323,16 +346,19 @@ function readLegacyDocument(document: LegacyConversationDocument): NativeConvers
     throw new Error('Invalid native conversation history');
   }
   const ids = new Set<string>();
+  const validSessions: NativeConversation[] = [];
   for (const session of document.sessions) {
-    if (!validateConversation(session) || ids.has(session.id)) {
-      throw new Error('Invalid native conversation');
+    if (!session || !validateConversation(session) || ids.has(session.id)) {
+      continue;
     }
     ids.add(session.id);
+    validSessions.push(session);
   }
-  if (document.activeId !== null && !ids.has(document.activeId)) {
-    throw new Error('Invalid active native conversation');
+  if (document.sessions.length > 0 && validSessions.length === 0) {
+    throw new Error('Invalid native conversation');
   }
-  return { sessions: document.sessions, activeId: document.activeId };
+  const activeId = document.activeId !== null && ids.has(document.activeId) ? document.activeId : null;
+  return { sessions: validSessions, activeId };
 }
 
 function recoverInterruptedConversation(session: NativeConversation): NativeConversation {
@@ -563,14 +589,79 @@ async function readOptionalText(path: string): Promise<string | undefined> {
   }
 }
 
-async function readIndex(directory: string): Promise<SessionIndex | undefined> {
-  const value = await readOptionalText(directory + '/' + INDEX_FILE);
-  if (value === undefined) {
+async function salvageIndexFromSnapshots(directory: string): Promise<SessionIndex | undefined> {
+  const files = await fileIo.listFile(directory).catch((): string[] => []);
+  const candidates = files.filter((file: string): boolean => RECORD_FILE.test(file));
+  if (candidates.length === 0) {
     return undefined;
   }
-  const index = JSON.parse(value) as SessionIndex;
-  validateIndex(index);
-  return index;
+  const byId = new Map<string, SalvagedEntry>();
+  for (const file of candidates) {
+    const fullPath = directory + '/' + file;
+    try {
+      const raw = await fileIo.readText(fullPath);
+      const parsed = JSON.parse(raw) as NativeConversation;
+      if (!validateConversation(parsed)) {
+        continue;
+      }
+      const metadata = sessionMetadata(parsed);
+      const digest = sessionDigest(raw);
+      let mtime = 0;
+      try {
+        mtime = (await fileIo.stat(fullPath)).mtime;
+      } catch {
+        mtime = 0;
+      }
+      const prev = byId.get(metadata.id);
+      if (!prev || metadata.updatedAt > prev.entry.metadata.updatedAt ||
+        (metadata.updatedAt === prev.entry.metadata.updatedAt && mtime > prev.mtime)) {
+        byId.set(metadata.id, { entry: { metadata: metadata, file: file, digest: digest }, mtime: mtime });
+      }
+    } catch {
+      // Skip corrupted snapshot file while salvaging all intact conversations.
+    }
+  }
+  if (byId.size === 0) {
+    return undefined;
+  }
+  const entries = Array.from(byId.values())
+    .map((item: SalvagedEntry): SessionIndexEntry => item.entry)
+    .sort((a: SessionIndexEntry, b: SessionIndexEntry): number => b.metadata.updatedAt - a.metadata.updatedAt);
+  const salvaged: SessionIndex = {
+    version: STORAGE_VERSION,
+    activeId: null,
+    sessions: entries,
+  };
+  try {
+    await writeSnapshot(directory + '/' + INDEX_FILE, JSON.stringify(salvaged));
+    await syncDirectory(directory);
+  } catch {
+    // Still return salvaged index in memory even if persisting the rebuilt index fails.
+  }
+  return salvaged;
+}
+
+async function readIndex(directory: string): Promise<SessionIndex | undefined> {
+  let value: string | undefined;
+  try {
+    value = await readOptionalText(directory + '/' + INDEX_FILE);
+  } catch {
+    const salvaged = await salvageIndexFromSnapshots(directory);
+    if (salvaged) return salvaged;
+    throw new Error('Invalid native conversation index');
+  }
+  if (value === undefined) {
+    return salvageIndexFromSnapshots(directory);
+  }
+  try {
+    const index = JSON.parse(value) as SessionIndex;
+    validateIndex(index);
+    return index;
+  } catch {
+    const salvaged = await salvageIndexFromSnapshots(directory);
+    if (salvaged) return salvaged;
+    throw new Error('Invalid native conversation index');
+  }
 }
 
 async function readIndexedConversation(directory: string, entry: SessionIndexEntry): Promise<NativeConversation> {
@@ -642,7 +733,12 @@ async function commitHistory(filesDir: string, directory: string, previous: Sess
     const flushPendingWrites = async (): Promise<void> => {
       if (pendingWrites.length === 0) return;
       const batch = pendingWrites.splice(0, pendingWrites.length);
-      await Promise.all(batch);
+      const settled = await Promise.allSettled(batch);
+      for (const item of settled) {
+        if (item.status === 'rejected') {
+          throw item.reason as Error;
+        }
+      }
     };
     for (let i = 0; i < write.sessions.length; i++) {
       const session = write.sessions[i];
@@ -804,6 +900,22 @@ async function readLegacySnapshot(path: string): Promise<NativeConversationState
   return state;
 }
 
+async function pruneStaleTempFiles(directory: string): Promise<void> {
+  const files = await fileIo.listFile(directory).catch((): string[] => []);
+  for (const file of files) {
+    if (file.endsWith('.tmp')) {
+      const candidate = file.slice(0, -4);
+      if (RECORD_FILE.test(candidate) || file === INDEX_FILE + '.tmp') {
+        await fileIo.unlink(directory + '/' + file).catch(() => {});
+      }
+    }
+  }
+}
+
+export function flushNativeChatStorage(): Promise<void> {
+  return pendingStorage;
+}
+
 export class NativeChatStorage {
   loadConversations(context: common.UIAbilityContext, summariesOnly: boolean = false): Promise<NativeConversationState> {
     const path = `${context.filesDir}/${TRANSCRIPT_FILE}`;
@@ -815,6 +927,7 @@ export class NativeChatStorage {
         await syncDirectory(directory);
         if (summariesOnly) {
           cacheCommittedIndex(directory, index);
+          await pruneStaleTempFiles(directory).catch(() => {});
           return {
             activeId: index.activeId,
             sessions: index.sessions.map<NativeConversation>((entry: SessionIndexEntry): NativeConversation =>

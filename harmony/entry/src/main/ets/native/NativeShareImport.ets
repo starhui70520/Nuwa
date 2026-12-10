@@ -11,6 +11,7 @@ const SHARE_URL = /(?:^|[^A-Za-z0-9_@%/.\-])(?:https?:\/\/)?(?:[a-z0-9-]+\.)*dee
 const BARE_SHARE_ID = /^[A-Za-z0-9_-]{8,64}$/;
 const HTTP_URL_PATTERN = /https?:\/\/[^\s<>"'`）)】》]+/i;
 const MAX_INPUT = 8_192;
+const MAX_HTML_SCAN_INPUT = 512 * 1024;
 const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 const MAX_DOWNLOAD_BYTES = 512 * 1024 * 1024;
 const MAX_REDIRECT_HOPS = 6;
@@ -99,15 +100,15 @@ function tooLarge(): never {
 }
 
 export function extractDeepSeekShareId(input: string): string | null {
-  if (!input || input.length > MAX_INPUT) {
+  if (!input || input.length > MAX_HTML_SCAN_INPUT) {
     return null;
   }
-  const trimmed = input.trim();
+  const trimmed = input.length <= MAX_INPUT ? input.trim() : input;
   const id = SHARE_URL.exec(trimmed)?.[1];
   if (id) {
     return id;
   }
-  if (BARE_SHARE_ID.test(trimmed)) {
+  if (trimmed.length <= 64 && BARE_SHARE_ID.test(trimmed)) {
     return trimmed;
   }
   return null;
@@ -442,13 +443,22 @@ async function downloadRemoteUrlToCache(context: common.UIAbilityContext, initia
         if (writeFailedMessage || chunk.byteLength === 0) return;
         if (totalBytes + chunk.byteLength > MAX_DOWNLOAD_BYTES) {
           writeFailedMessage = '导出文件过大，无法导入';
+          try { request.destroy(); } catch {}
           return;
         }
         try {
-          fileIo.writeSync(file.fd, chunk);
+          let remaining = chunk;
+          while (remaining.byteLength > 0) {
+            const written = fileIo.writeSync(file.fd, remaining);
+            if (written <= 0) {
+              throw new Error('short write');
+            }
+            remaining = written >= remaining.byteLength ? new ArrayBuffer(0) : remaining.slice(written);
+          }
           totalBytes += chunk.byteLength;
         } catch {
           writeFailedMessage = '保存下载文件失败，请检查设备存储空间';
+          try { request.destroy(); } catch {}
         }
       });
       const status = await request.requestInStream(currentUrl, {
@@ -459,6 +469,7 @@ async function downloadRemoteUrlToCache(context: common.UIAbilityContext, initia
         connectTimeout: 15000,
         readTimeout: 60000,
       });
+      await fileIo.fsync(file.fd).catch(() => {});
       await fileIo.close(file);
       request.destroy();
       if (status === 301 || status === 302 || status === 303 || status === 307 || status === 308) {

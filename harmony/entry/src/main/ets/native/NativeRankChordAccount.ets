@@ -311,78 +311,90 @@ async function writeAssetSecret(alias: string, value: string): Promise<void> {
   }
 }
 
-export async function loadNativeRankChordSession(
-  context: common.UIAbilityContext
-): Promise<NativeRankChordSession | null> {
-  try {
-    const store = await preferences.getPreferences(context, RC_PREFS);
-    const rawUser = await store.get('user', '') as string;
-    if (!rawUser) return null;
-    const parsedUser = JSON.parse(rawUser) as NativeRankChordUser;
-    if (!parsedUser || typeof parsedUser.id !== 'string' || !parsedUser.id.trim()) {
-      return null;
-    }
-    const refreshToken = await readAssetSecret(RC_REFRESH_ALIAS);
-    const accessToken = await readAssetSecret(RC_ACCESS_ALIAS);
-    if (!refreshToken && !accessToken) {
-      return null;
-    }
-    const rankaiApiKey = await readAssetSecret(RC_RANKAI_KEY_ALIAS);
-    const accessExpiresAt = await store.get('accessExpiresAt', 0) as number;
-    const sessionId = await store.get('sessionId', '') as string;
-    const rankaiKeyId = await store.get('rankaiKeyId', '') as string;
-    const storedMode = (await store.get('dailyQuotaMode', 'unlimited') as string).trim();
-    return {
-      accessToken: accessToken,
-      refreshToken: refreshToken,
-      accessExpiresAt: accessExpiresAt,
-      sessionId: sessionId,
-      user: {
-        id: parsedUser.id,
-        username: parsedUser.username || '',
-        nickname: parsedUser.nickname || '',
-        avatarUrl: parsedUser.avatarUrl || '',
-        primaryEmail: parsedUser.primaryEmail || '',
-      },
-      rankaiApiKey: rankaiApiKey,
-      rankaiKeyId: rankaiKeyId,
-      dailyQuotaMode: storedMode || 'unlimited',
-    };
-  } catch {
-    return null;
-  }
+let rankChordStorageQueue: Promise<void> = Promise.resolve();
+
+function queueRankChordStorage<T>(operation: () => Promise<T>): Promise<T> {
+  const result = rankChordStorageQueue.then<T>(operation);
+  rankChordStorageQueue = result.then<void, void>(() => {}, () => {});
+  return result;
 }
 
-export async function saveNativeRankChordSession(
+export function loadNativeRankChordSession(
+  context: common.UIAbilityContext
+): Promise<NativeRankChordSession | null> {
+  return queueRankChordStorage<NativeRankChordSession | null>(async (): Promise<NativeRankChordSession | null> => {
+    try {
+      const store = await preferences.getPreferences(context, RC_PREFS);
+      const rawUser = await store.get('user', '') as string;
+      if (!rawUser) return null;
+      const parsedUser = JSON.parse(rawUser) as NativeRankChordUser;
+      if (!parsedUser || typeof parsedUser.id !== 'string' || !parsedUser.id.trim()) {
+        return null;
+      }
+      const refreshToken = await readAssetSecret(RC_REFRESH_ALIAS);
+      const accessToken = await readAssetSecret(RC_ACCESS_ALIAS);
+      if (!refreshToken && !accessToken) {
+        return null;
+      }
+      const rankaiApiKey = await readAssetSecret(RC_RANKAI_KEY_ALIAS);
+      const accessExpiresAt = await store.get('accessExpiresAt', 0) as number;
+      const sessionId = await store.get('sessionId', '') as string;
+      const rankaiKeyId = await store.get('rankaiKeyId', '') as string;
+      const storedMode = (await store.get('dailyQuotaMode', 'unlimited') as string).trim();
+      return {
+        accessToken: accessToken,
+        refreshToken: refreshToken,
+        accessExpiresAt: accessExpiresAt,
+        sessionId: sessionId,
+        user: {
+          id: parsedUser.id,
+          username: parsedUser.username || '',
+          nickname: parsedUser.nickname || '',
+          avatarUrl: parsedUser.avatarUrl || '',
+          primaryEmail: parsedUser.primaryEmail || '',
+        },
+        rankaiApiKey: rankaiApiKey,
+        rankaiKeyId: rankaiKeyId,
+        dailyQuotaMode: storedMode || 'unlimited',
+      };
+    } catch {
+      return null;
+    }
+  });
+}
+
+export function saveNativeRankChordSession(
   context: common.UIAbilityContext,
   session: NativeRankChordSession | null
 ): Promise<void> {
-  const store = await preferences.getPreferences(context, RC_PREFS);
-  if (!session) {
+  return queueRankChordStorage<void>(async (): Promise<void> => {
+    const store = await preferences.getPreferences(context, RC_PREFS);
+    if (!session) {
+      await Promise.allSettled([
+        writeAssetSecret(RC_REFRESH_ALIAS, ''),
+        writeAssetSecret(RC_ACCESS_ALIAS, ''),
+        writeAssetSecret(RC_RANKAI_KEY_ALIAS, ''),
+      ]);
+      await store.put('user', '');
+      await store.put('accessExpiresAt', 0);
+      await store.put('sessionId', '');
+      await store.put('rankaiKeyId', '');
+      await store.put('dailyQuotaMode', 'unlimited');
+      await store.flush();
+      return;
+    }
     await Promise.allSettled([
-      writeAssetSecret(RC_REFRESH_ALIAS, ''),
-      writeAssetSecret(RC_ACCESS_ALIAS, ''),
-      writeAssetSecret(RC_RANKAI_KEY_ALIAS, ''),
+      writeAssetSecret(RC_REFRESH_ALIAS, session.refreshToken),
+      writeAssetSecret(RC_ACCESS_ALIAS, session.accessToken),
+      writeAssetSecret(RC_RANKAI_KEY_ALIAS, session.rankaiApiKey),
     ]);
-    await store.put('user', '');
-    await store.put('accessExpiresAt', 0);
-    await store.put('sessionId', '');
-    await store.put('rankaiKeyId', '');
-    await store.put('dailyQuotaMode', 'unlimited');
+    await store.put('user', JSON.stringify(session.user));
+    await store.put('accessExpiresAt', session.accessExpiresAt);
+    await store.put('sessionId', session.sessionId);
+    await store.put('rankaiKeyId', session.rankaiKeyId);
+    await store.put('dailyQuotaMode', session.dailyQuotaMode || 'unlimited');
     await store.flush();
-    return;
-  }
-  await Promise.allSettled([
-    writeAssetSecret(RC_REFRESH_ALIAS, session.refreshToken),
-    writeAssetSecret(RC_ACCESS_ALIAS, session.accessToken),
-    writeAssetSecret(RC_RANKAI_KEY_ALIAS, session.rankaiApiKey),
-  ]);
-  await store.put('user', JSON.stringify(session.user));
-  await store.put('accessExpiresAt', session.accessExpiresAt);
-  await store.put('sessionId', session.sessionId);
-  await store.put('rankaiKeyId', session.rankaiKeyId);
-  await store.put('dailyQuotaMode', session.dailyQuotaMode || 'unlimited');
-  await store.flush();
+  });
 }
 
 function parseUserPayload(raw?: RawUserPayload): NativeRankChordUser {

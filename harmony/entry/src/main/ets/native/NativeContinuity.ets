@@ -142,14 +142,39 @@ function utf8ByteLength(text: string): number {
   return new util.TextEncoder().encodeInto(text).byteLength;
 }
 
+function isValidContinuedTimestamp(value: number): boolean {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 8_640_000_000_000_000;
+}
+
 function parseContinuedSession(raw: string): NativeConversation | null {
   if (!raw) return null;
   try {
     const parsed = JSON.parse(raw) as NativeConversation;
-    if (!parsed || typeof parsed.id !== 'string' || !parsed.id || !Array.isArray(parsed.messages)) {
+    if (!parsed || typeof parsed.id !== 'string' || !parsed.id ||
+      typeof parsed.title !== 'string' || !isValidContinuedTimestamp(parsed.createdAt) ||
+      !isValidContinuedTimestamp(parsed.updatedAt) || !Array.isArray(parsed.messages)) {
       return null;
     }
-    return parsed;
+    const byId = new Map<string, NativeConversationMessage>();
+    for (const msg of parsed.messages) {
+      if (!msg || typeof msg.id !== 'string' || !msg.id || byId.has(msg.id) ||
+        (msg.role !== 'user' && msg.role !== 'assistant') ||
+        typeof msg.content !== 'string' || typeof msg.reasoning !== 'string' ||
+        !isValidContinuedTimestamp(msg.createdAt) ||
+        (msg.parentId !== null && !byId.has(msg.parentId))) {
+        return null;
+      }
+      byId.set(msg.id, msg);
+    }
+    if (parsed.rootMessageId === null ? byId.size > 0 : byId.get(parsed.rootMessageId)?.parentId !== null) {
+      return null;
+    }
+    for (const msg of parsed.messages) {
+      if (msg.selectedChildId !== undefined && byId.get(msg.selectedChildId)?.parentId !== msg.id) {
+        return null;
+      }
+    }
+    return sanitizeSessionForTransfer(parsed);
   } catch {
     return null;
   }

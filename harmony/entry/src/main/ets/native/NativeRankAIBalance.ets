@@ -1346,6 +1346,14 @@ export struct NativeRankAIBalanceView {
                 Row({ space: 6 }) {
                   Text(sub.name).layoutWeight(1).fontSize(this.fs(14)).fontWeight(FontWeight.Medium)
                     .fontColor($r('app.color.native_chat_primary')).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+                  if (sub.discountBps > 0 && sub.discountBps < 10000) {
+                    Text(this.text(`${(sub.discountBps / 1000).toFixed(1).replace(/\.0$/, '')}折`,
+                      `${Math.round((10000 - sub.discountBps) / 100)}% OFF`))
+                      .fontSize(this.fs(10)).fontWeight(FontWeight.Medium)
+                      .fontColor('#D97706')
+                      .padding({ left: 6, right: 6, top: 2, bottom: 2 }).borderRadius(100)
+                      .backgroundColor('#1AF59E0B')
+                  }
                   Text(sub.status === 'active'
                     ? this.text('生效中', 'Active')
                     : (sub.status === 'cancelled' ? this.text('已取消', 'Cancelled') : this.text('已过期', 'Expired')))
@@ -1373,6 +1381,11 @@ export struct NativeRankAIBalanceView {
                   }).width('100%').height(6).color('#2563EB')
                 }
 
+                if (sub.currentCycleEndsAt) {
+                  Text(this.text(`周期重置：${formatDateShort(sub.currentCycleEndsAt)}`,
+                    `Cycle resets: ${formatDateShort(sub.currentCycleEndsAt)}`))
+                    .fontSize(this.fs(11)).fontColor($r('app.color.native_chat_secondary'))
+                }
                 if (sub.endsAt) {
                   Text(this.text(`有效期至：${formatDateShort(sub.endsAt)}`, `Expires: ${formatDateShort(sub.endsAt)}`))
                     .fontSize(this.fs(11)).fontColor($r('app.color.native_chat_secondary'))
@@ -1488,7 +1501,7 @@ export struct NativeRankAIBalanceView {
                       .padding({ left: 6, right: 6, top: 1, bottom: 1 }).borderRadius(100)
                       .backgroundColor(item.status === 'succeeded' || item.status === 'completed' ? '#1A16A34A' : '#1ADC2626')
                   }
-                  Text(`In ${formatCompactTokens(item.inputTokens)} · Out ${formatCompactTokens(item.outputTokens)}${item.durationMs >= 0 ? ` · ${(item.durationMs / 1000).toFixed(1)}s` : ''}`)
+                  Text(`In ${formatCompactTokens(item.inputTokens)}${item.cachedInputTokens > 0 ? ` (Hit ${formatCompactTokens(item.cachedInputTokens)})` : ''} · Out ${formatCompactTokens(item.outputTokens)}${item.durationMs >= 0 ? ` · ${(item.durationMs / 1000).toFixed(1)}s` : ''}`)
                     .fontSize(this.fs(12)).fontColor($r('app.color.native_chat_secondary'))
                   Text(`${formatDateShort(item.startedAt)}${item.errorCode ? ` · ${item.errorCode}` : ''}`)
                     .fontSize(this.fs(11)).fontColor($r('app.color.native_chat_secondary'))
@@ -1566,6 +1579,10 @@ export struct NativeRankAIBalanceView {
                   if (Number(model.reasoningTokenCredits) > 0) {
                     Text(`${this.text('思考', 'Reasoning')} ¥${formatPrice(model.reasoningTokenCredits)}`)
                       .layoutWeight(1).fontSize(this.fs(12)).fontColor($r('app.color.native_chat_secondary'))
+                  }
+                  if (Number(model.requestCredits) > 0) {
+                    Text(`${this.text('按次', 'Req')} ¥${formatPrice(model.requestCredits)}/req`)
+                      .fontSize(this.fs(12)).fontColor($r('app.color.native_chat_secondary'))
                   }
                 }.width('100%')
 

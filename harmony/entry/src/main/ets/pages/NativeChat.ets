@@ -14,6 +14,8 @@ import { inputMethod } from '@kit.IMEKit';
 import { url, util } from '@kit.ArkTS';
 import { preferences } from '@kit.ArkData';
 import { fileIo, fileUri, picker } from '@kit.CoreFileKit';
+import { image } from '@kit.ImageKit';
+import { photoAccessHelper } from '@kit.MediaLibraryKit';
 import { webview } from '@kit.ArkWeb';
 import { filePreview } from '@kit.PreviewKit';
 import {
@@ -28,7 +30,7 @@ import {
 } from '../native/NativeImmersiveUI';
 import {
   exportMarkdownDocument, NativeIncomingSharePayload, NativeProximityShareCoordinator, NUWA_INCOMING_SHARE_SEQ_KEY,
-  saveCollaborationBufferToUri, shareSessionsWithSystemPanel, shareSessionWithSystemPanel,
+  publishIncomingSharePayload, saveCollaborationBufferToUri, shareSessionsWithSystemPanel, shareSessionWithSystemPanel,
   takePendingIncomingSharePayloads,
 } from '../native/NativeHarmonyShare';
 import {
@@ -66,7 +68,7 @@ import {
 } from '../native/NativeAttachmentDrop';
 import {
   commitChatBackup, hydrateImportedAttachment, importedAttachmentOriginalPath, importedAttachmentOriginalUri,
-  importedAttachmentPreview,
+  importedAttachmentPreview, mergeChatBackup,
   NativeChatBackup, nativeArchivedReplyTemplate, NATIVE_BACKUP_UNREADABLE_CONVERSATION, resolveImportedAttachmentPreview,
 } from '../native/NativeChatBackup';
 import { NativeAvifImage } from '../native/NativeAvifImage';
@@ -85,7 +87,7 @@ import {
 import { NativeToolTimeline, NativeToolTimelineStep, NativeToolTimelineView } from '../native/NativeToolTimeline';
 import { NativeStandaloneThinkingPanel, NativeToolTimelinePanel } from '../native/NativeToolTimelinePanel';
 import { NativeActivityShimmerText, NativeThinkingSparkles } from '../native/NativeThinkingSparkles';
-import { NativeChatStorage } from '../native/NativeChatStorage';
+import { flushNativeChatStorage, NativeChatStorage, registerNativePersistenceFlusher } from '../native/NativeChatStorage';
 import { clearNativeCodeHighlightCache } from '../native/NativeCodeHighlightQueue';
 import { NativeConversationCache } from '../native/NativeConversationCache';
 import {
@@ -149,8 +151,8 @@ import {
 
 import { NativeBalanceRequest, NativeBalanceStore, NativeDeepSeekBalance, NativeGrantedCreditLot } from '../native/NativeProviderBalance';
 import {
-  formatRankChordLotExpiry, loadNativeRankChordSession, NativeRankChordController, NativeRankChordSession,
-  RANKCHORD_ACCOUNT_ORIGIN, rankChordDisplayName, saveNativeRankChordSession,
+  formatRankChordLotExpiry, isRankAIDailyGrantMode, loadNativeRankChordSession, NativeRankChordController,
+  NativeRankChordSession, RANKCHORD_ACCOUNT_ORIGIN, rankChordDisplayName, saveNativeRankChordSession,
 } from '../native/NativeRankChordAccount';
 import { NativeRankAIBalanceView } from '../native/NativeRankAIBalance';
 import { NativeRankChordLoginForm } from '../native/NativeRankChordLogin';
@@ -469,6 +471,9 @@ struct NativeChat {
   private readonly storage = new NativeChatStorage();
   private readonly conversationCache = new NativeConversationCache();
   private historyWritesPending: number = 0;
+  private streamCheckpointInFlight: boolean = false;
+  private streamCheckpointPending: boolean = false;
+  private settingsLoadedCleanly: boolean = false;
   private sidebarMetadataLoads: number = 0;
   private historySaveSequence: number = 0;
   private historyFullSaveSequence: number = 0;
@@ -664,6 +669,7 @@ struct NativeChat {
       }
     });
     void this.load();
+    registerNativePersistenceFlusher((): Promise<void> => this.flushPendingPersistence());
     void getNativeCurrentVersion().then((version: string) => { this.appVersion = version; }).catch(() => {});
     void this.startUpdateChecks();
   }
@@ -747,15 +753,22 @@ struct NativeChat {
     clearTimeout(this.sidebarDateTimer);
     this.sidebarDateTimer = -1;
     this.cancelHistorySaveRetry();
-    if ((this.replies.length || this.hasPendingHistorySave()) && !this.backupBusy && !this.migrationInProgress) {
+    const needsHistoryFlush = this.replies.length > 0 || this.hasPendingHistorySave() || this.historyWritesPending > 0;
+    if (needsHistoryFlush && !this.backupBusy && !this.migrationInProgress) {
       this.cancelStreamCheckpoint();
-      void this.save();
     }
     if (this.draftSaveTimer >= 0) {
       clearTimeout(this.draftSaveTimer);
       this.draftSaveTimer = -1;
     }
-    if (this.draftDirty) void this.persistDrafts();
+    if ((needsHistoryFlush || this.draftDirty) && this.loaded) {
+      this.acquirePersistSuspendDelay();
+      void this.flushPendingPersistence().finally((): void => {
+        if (!this.replies.length) {
+          this.releaseReplySuspendDelay();
+        }
+      });
+    }
     if (this.streamFrame >= 0) {
       clearTimeout(this.streamFrame);
       this.streamFrame = -1;
@@ -784,7 +797,15 @@ struct NativeChat {
     this.balanceRefreshEnabled = false;
     this.resetBalance();
     this.cancelAllReplies();
-    this.releaseReplySuspendDelay();
+    const shouldHoldForFlush = this.historyWritesPending > 0 || this.draftDirty || this.hasPendingHistorySave();
+    if (shouldHoldForFlush) {
+      void this.flushPendingPersistence().finally((): void => {
+        this.releaseReplySuspendDelay();
+      });
+    } else {
+      this.releaseReplySuspendDelay();
+    }
+    registerNativePersistenceFlusher(null);
     this.setReplyScreenKeepOn(false);
     this.stopVoice();
     this.speaker.destroy();
@@ -888,6 +909,7 @@ struct NativeChat {
       let legacyFreeUpgrade = false;
       try {
         this.settings = await this.settingsStore.load(context);
+        this.settingsLoadedCleanly = true;
         if (this.updateNotice) this.presentUpdate(this.updateNotice.update);
         if (this.settings.signedOut) {
           this.account = null;
@@ -913,6 +935,7 @@ struct NativeChat {
         this.toast(this.label('无法读取已保存的服务设置', 'Unable to load the saved API configuration'));
       }
       await this.loadDrafts(context);
+      void this.attachments.pruneStaleTemps(context).catch(() => {});
       await this.loadMigrationUsed(context);
       this.loaded = true;
       if (legacyFreeUpgrade) {
@@ -1043,11 +1066,43 @@ struct NativeChat {
     }, interval);
   }
 
+  private async flushPendingPersistence(): Promise<void> {
+    if (!this.loaded) return;
+    const context = this.host();
+    const tasks: Promise<void>[] = [];
+    if ((this.replies.length > 0 || this.hasPendingHistorySave()) && !this.backupBusy && !this.migrationInProgress) {
+      this.cancelStreamCheckpoint();
+      tasks.push(this.save(context, false));
+    }
+    if (this.draftSaveTimer >= 0) {
+      clearTimeout(this.draftSaveTimer);
+      this.draftSaveTimer = -1;
+    }
+    if (this.draftDirty && this.draftStorageReady) {
+      tasks.push(this.persistDrafts());
+    }
+    tasks.push(flushNativeChatStorage());
+    await Promise.allSettled(tasks);
+  }
+
   private scheduleStreamCheckpoint(context: common.UIAbilityContext): void {
     if (this.deletingSessions || this.streamCheckpointTimer >= 0) return;
+    if (this.streamCheckpointInFlight) {
+      this.streamCheckpointPending = true;
+      return;
+    }
     this.streamCheckpointTimer = setTimeout(() => {
       this.streamCheckpointTimer = -1;
-      if (this.replies.length) void this.save(context, true);
+      if (!this.replies.length) return;
+      this.streamCheckpointInFlight = true;
+      this.streamCheckpointPending = false;
+      void this.save(context, true).finally((): void => {
+        this.streamCheckpointInFlight = false;
+        if (this.streamCheckpointPending && this.replies.length > 0 && !this.deletingSessions) {
+          this.streamCheckpointPending = false;
+          this.scheduleStreamCheckpoint(context);
+        }
+      });
     }, STREAM_CHECKPOINT_MS);
   }
 
@@ -1134,8 +1189,12 @@ struct NativeChat {
   }
 
   private async saveSettings(manualPreference?: 'locale' | 'location'): Promise<void> {
+    if (!this.settingsLoadedCleanly && !this.settings.apiKey && !this.settings.signedOut) {
+      return;
+    }
     try {
       await this.settingsStore.save(this.host(), this.settingsSnapshot(), manualPreference);
+      this.settingsLoadedCleanly = true;
     } catch {
       this.toast(this.label('无法保存设置', "Unable to save settings"));
     }
@@ -1707,7 +1766,7 @@ struct NativeChat {
           this.rcSession = updated;
           void saveNativeRankChordSession(context, updated).catch(() => {});
         }
-        if (outcome.mode === 'daily_random' && outcome.granted && outcome.grantedCreditsDisplay) {
+        if (isRankAIDailyGrantMode(outcome.mode) && outcome.granted && outcome.grantedCreditsDisplay) {
           void this.refreshBalance(true);
           this.toast(this.label(
             `今日首次登录已获赠 ¥${outcome.grantedCreditsDisplay}，当日 24:00 前有效`,
@@ -1875,28 +1934,82 @@ struct NativeChat {
     if (!this.rcSession || this.rcProfileSaving) return;
     try {
       const context = this.host();
-      const opts = new picker.DocumentSelectOptions();
-      opts.maxSelectNumber = 1;
-      opts.fileSuffixFilters = ['图片|.jpg,.jpeg,.png,.webp'];
-      const selected = await new picker.DocumentViewPicker(context).select(opts);
-      const uri = selected[0];
+      let uri = '';
+      try {
+        const photoOpts = new photoAccessHelper.PhotoSelectOptions();
+        photoOpts.MIMEType = photoAccessHelper.PhotoViewMIMETypes.IMAGE_TYPE;
+        photoOpts.maxSelectNumber = 1;
+        const photoRes = await new photoAccessHelper.PhotoViewPicker().select(photoOpts);
+        uri = photoRes.photoUris[0] ?? '';
+      } catch {
+        const docOpts = new picker.DocumentSelectOptions();
+        docOpts.maxSelectNumber = 1;
+        docOpts.fileSuffixFilters = ['图片|.jpg,.jpeg,.png,.webp'];
+        const selected = await new picker.DocumentViewPicker(context).select(docOpts);
+        uri = selected[0] ?? '';
+      }
       if (!uri) return;
       this.rcProfileSaving = true;
       const file = await fileIo.open(uri, fileIo.OpenMode.READ_ONLY);
       let bytes: ArrayBuffer;
+      let mime = 'image/jpeg';
       try {
-        const stat = await fileIo.stat(file.fd);
-        if (stat.size <= 0 || stat.size > 2 * 1024 * 1024) {
-          this.toast(this.label('头像图片不能超过 2 MB', 'Avatar image must be 2 MB or smaller'));
-          return;
+        const imgSource = image.createImageSource(file.fd);
+        try {
+          const info = await imgSource.getImageInfo();
+          const w = info.size.width;
+          const h = info.size.height;
+          if (w > 0 && h > 0) {
+            const side = Math.min(w, h);
+            const target = Math.min(512, side);
+            const pixelMap = await imgSource.createPixelMap({
+              desiredRegion: {
+                size: { width: side, height: side },
+                x: Math.floor((w - side) / 2),
+                y: Math.floor((h - side) / 2),
+              },
+              desiredSize: { width: target, height: target },
+            });
+            const packer = image.createImagePacker();
+            try {
+              bytes = await packer.packToData(pixelMap, { format: 'image/jpeg', quality: 85 });
+              mime = 'image/jpeg';
+            } finally {
+              await packer.release().catch(() => {});
+              await pixelMap.release().catch(() => {});
+            }
+          } else {
+            throw new Error('Invalid image dimensions');
+          }
+        } catch {
+          // Fallback to raw read when image decoder cannot decode the selected file.
+          const stat = await fileIo.stat(file.fd);
+          if (stat.size <= 0 || stat.size > 2 * 1024 * 1024) {
+            this.toast(this.label('头像图片不能超过 2 MB', 'Avatar image must be 2 MB or smaller'));
+            return;
+          }
+          bytes = new ArrayBuffer(stat.size);
+          let readTotal = 0;
+          const targetView = new Uint8Array(bytes);
+          while (readTotal < stat.size) {
+            const chunk = new ArrayBuffer(Math.min(256 * 1024, stat.size - readTotal));
+            const n = await fileIo.read(file.fd, chunk);
+            if (n <= 0) break;
+            targetView.set(new Uint8Array(chunk, 0, n), readTotal);
+            readTotal += n;
+          }
+          const lower = uri.toLowerCase();
+          mime = lower.endsWith('.png') ? 'image/png' : (lower.endsWith('.webp') ? 'image/webp' : 'image/jpeg');
+        } finally {
+          await imgSource.release().catch(() => {});
         }
-        bytes = new ArrayBuffer(stat.size);
-        await fileIo.read(file.fd, bytes);
       } finally {
         await fileIo.close(file);
       }
-      const lower = uri.toLowerCase();
-      const mime = lower.endsWith('.png') ? 'image/png' : (lower.endsWith('.webp') ? 'image/webp' : 'image/jpeg');
+      if (bytes.byteLength <= 0 || bytes.byteLength > 2 * 1024 * 1024) {
+        this.toast(this.label('头像图片不能超过 2 MB', 'Avatar image must be 2 MB or smaller'));
+        return;
+      }
       const updated = await this.rcController.uploadAvatar(context, this.rcSession, bytes, mime);
       this.rcSession = updated;
       this.toast(this.label('已更新头像', 'Avatar updated'));
@@ -3063,17 +3176,13 @@ struct NativeChat {
 
   private async removeDraftOriginals(context: common.UIAbilityContext, files: NativeAttachment[]): Promise<void> {
     if (!files.length) return;
-    if (this.history.sessions.some((chat: NativeConversation): boolean => chat.unloaded === true)) {
-      if (this.backupBusy || this.migrationInProgress) return;
-      try {
-        await this.loadHistoryBodies();
-      } catch {
-        return;
-      }
-    }
+    // Avoid OOM-loading hundreds of unloaded sessions just to delete a removed draft attachment;
+    // skip unlinking only if unloaded/unreadable sessions could hold a shared reference.
     if (this.history.sessions.some((chat: NativeConversation): boolean => chat.unreadable === true)) return;
+    const hasUnloaded = this.history.sessions.some((chat: NativeConversation): boolean => chat.unloaded === true);
     const retained = new Set<string>();
     for (const chat of this.history.sessions) {
+      if (chat.unloaded) continue;
       for (const message of chat.messages) {
         for (const file of message.files ?? []) retained.add(file.id);
       }
@@ -3084,7 +3193,11 @@ struct NativeChat {
     for (const file of this.draftFiles) retained.add(file.item.id);
     for (const item of files) {
       this.removedDraftFiles.delete(item.id);
-      if (!retained.has(item.id)) await this.attachments.remove(context, item).catch(() => {});
+      if (retained.has(item.id)) continue;
+      // Newly created draft attachments have fresh UUIDs never referenced by unloaded historic sessions;
+      // only skip if an older session is still unloaded and the attachment predates this launch.
+      if (hasUnloaded && item.createdAt < Date.now() - 5 * 60 * 1000) continue;
+      await this.attachments.remove(context, item).catch(() => {});
     }
   }
 
@@ -4495,6 +4608,23 @@ struct NativeChat {
     }
   }
 
+  private acquirePersistSuspendDelay(): void {
+    if (this.replySuspendDelayId >= 0) {
+      return;
+    }
+    try {
+      const info: backgroundTaskManager.DelaySuspendInfo = backgroundTaskManager.requestSuspendDelay(
+        'Nuwa persistence flush',
+        (): void => {
+          this.releaseReplySuspendDelay();
+        }
+      );
+      this.replySuspendDelayId = info.requestId;
+    } catch {
+      // Ignore when the host denies or does not support transient tasks.
+    }
+  }
+
   private acquireReplySuspendDelay(): void {
     if (this.replySuspendDelayId >= 0 || !this.replies.length) {
       return;
@@ -4798,6 +4928,7 @@ struct NativeChat {
     this.draft = text;
     this.draftFiles = [];
     this.rememberCurrentDraft();
+    this.scheduleDraftSave();
     this.syncContinuationState();
     this.toast(this.label('已带记忆开启新对话，可直接发送或补充提问', 'Handoff memory prefilled in new chat'));
   }
@@ -7230,7 +7361,7 @@ struct NativeChat {
       const context = this.host();
       const onSelected = async (): Promise<boolean> => {
         if (fromPrompt) {
-          this.dismissMigrationPrompt();
+          this.migrationPromptVisible = false;
           return true;
         }
         const selected = await this.getUIContext().getPromptAction().showDialog({
@@ -7272,6 +7403,9 @@ struct NativeChat {
         (state: NativeConversationState): Promise<void> => this.storage.saveConversations(context, state));
       this.history = merged.history;
       this.conversationCache.confirm(this.history.sessions);
+      if (fromPrompt) {
+        this.dismissMigrationPrompt();
+      }
       const count = merged.importedCount;
       const summary = this.label(`已导入 ${count} 个对话`, count === 1 ? 'Imported 1 chat' : `Imported ${count} chats`);
       if (settingsFile) {
@@ -7308,8 +7442,13 @@ struct NativeChat {
     this.backupBusy = true;
     try {
       await this.loadHistoryBodies();
-      if (await this.backup.exportToPicker(this.host(), this.historyWithPartialReplies().sessions, this.settings.locale)) {
-        this.toast(this.label('已导出历史对话', "Chat history exported"));
+      const allSessions = this.historyWithPartialReplies().sessions;
+      const skippedCorrupt = allSessions.filter((s: NativeConversation): boolean => s.unreadable === true).length;
+      if (await this.backup.exportToPicker(this.host(), allSessions, this.settings.locale)) {
+        this.toast(skippedCorrupt > 0
+          ? this.label(`已导出历史对话（已跳过 ${skippedCorrupt} 个损坏对话）`,
+              `Chat history exported (skipped ${skippedCorrupt} unreadable)`)
+          : this.label('已导出历史对话', "Chat history exported"));
       }
     } catch (error) {
       const detail = (error as Error).message;
@@ -7349,7 +7488,7 @@ struct NativeChat {
   }
 
   private async applyLegacyWebMigration(data: NativeLegacyWebData): Promise<void> {
-    if (this.backupBusy || this.deletingSessions || this.migrationInProgress) {
+    if (this.backupBusy || this.deletingSessions || this.migrationInProgress || this.replies.length > 0) {
       throw new Error('Legacy migration deferred while another operation is running');
     }
     const context = this.host();
@@ -7357,6 +7496,8 @@ struct NativeChat {
     const storedDocuments: NativeAttachment[] = [];
     let committed = false;
     try {
+      await migrateNativeLegacyPreferences(context, data.settings, this.settingsStore);
+      await this.reloadMigratedSettings(context);
       if (data.archivePath) {
         const imported = await this.backup.importFromUri(data.archivePath, context);
         if (data.pins.length > 0) {
@@ -7404,7 +7545,7 @@ struct NativeChat {
         }
         await this.loadHistoryBodies();
         this.committingHistoryImport = true;
-        const merged = await commitChatBackup(context, this.history, imported,
+        const merged = await commitChatBackup(context, this.historyWithPartialReplies(), imported,
           (state: NativeConversationState): Promise<void> => this.storage.saveConversations(context, state));
         committed = true;
         this.history = merged.history;
@@ -7426,8 +7567,6 @@ struct NativeChat {
           }
         }
       }
-      await migrateNativeLegacyPreferences(context, data.settings, this.settingsStore);
-      await this.reloadMigratedSettings(context);
       await markNativeLegacyWebMigrationDone(context);
     } finally {
       if (!committed && storedDocuments.length > 0) {
@@ -7685,19 +7824,16 @@ struct NativeChat {
     if (restored.session) {
       try {
         await this.loadHistoryBodies();
-        const existing = this.session(restored.session.id);
-        const shouldUpsert = !existing || existing.unreadable ||
-          restored.session.updatedAt >= existing.updatedAt ||
-          restored.session.messages.length > existing.messages.length;
-        if (shouldUpsert) {
-          this.history = upsertConversation(this.history, restored.session, true);
-          this.conversationCache.confirm(this.history.sessions, new Set<string>([restored.session.id]));
-          void this.save(context, false);
-        } else {
-          this.history = selectConversation(this.history, existing.id);
+        const merged = mergeChatBackup(this.history, [restored.session]);
+        const targetId = merged.history.sessions.some((s: NativeConversation): boolean => s.id === restored.session?.id)
+          ? restored.session.id : (merged.history.sessions[merged.history.sessions.length - 1]?.id ?? null);
+        this.history = selectConversation(merged.history, targetId);
+        await this.save(context, false);
+        if (!this.hasPendingHistorySave()) {
+          this.conversationCache.confirm(this.history.sessions, new Set<string>(targetId ? [targetId] : []));
         }
       } catch {
-        this.history = upsertConversation(this.history, restored.session, true);
+        // Never poison this.history with unvalidated/unsaved continuation state on failure.
       }
     } else if (restored.activeSessionId && this.session(restored.activeSessionId)) {
       this.activate(restored.activeSessionId);
@@ -7705,6 +7841,7 @@ struct NativeChat {
     if (restored.draftText) {
       this.draft = restored.draftText;
       this.rememberCurrentDraft();
+      this.scheduleDraftSave();
     }
     if (this.settings.thinking !== restored.thinking || this.settings.search !== restored.search) {
       this.settings.thinking = restored.thinking;
@@ -7727,14 +7864,19 @@ struct NativeChat {
     if (!this.loaded) return;
     const payloads = takePendingIncomingSharePayloads();
     if (payloads.length === 0) return;
-    for (const payload of payloads) {
+    for (let i = 0; i < payloads.length; i++) {
+      const payload = payloads[i];
       if (payload.archiveUri || payload.shareLinkUrl) {
         this.incomingChoice = payload;
+        for (let j = i + 1; j < payloads.length; j++) {
+          publishIncomingSharePayload(payloads[j]);
+        }
         return;
       }
       if (payload.text.trim()) {
         this.draft = this.draft.trim() ? `${this.draft}\n${payload.text.trim()}` : payload.text.trim();
         this.rememberCurrentDraft();
+        this.scheduleDraftSave();
         this.syncContinuationState();
       }
       if (payload.uris.length > 0) {

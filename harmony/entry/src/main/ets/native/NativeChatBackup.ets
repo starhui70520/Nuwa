@@ -121,6 +121,7 @@ interface ArchiveSummary {
   id: string;
   title: string | null;
   pinned: boolean;
+  pinned_at?: string | null;
   inserted_at: string;
   updated_at: string;
 }
@@ -228,19 +229,33 @@ function parseArchiveTime(value: string): number | undefined {
   if (typeof value !== 'string') return undefined;
   const len = value.length;
   if (len < 20 || value.charCodeAt(4) !== 45 || value.charCodeAt(7) !== 45 ||
-    value.charCodeAt(10) !== 84 || value.charCodeAt(13) !== 58 ||
-    value.charCodeAt(16) !== 58 || value.charCodeAt(len - 1) !== 90) {
+    value.charCodeAt(10) !== 84 || value.charCodeAt(13) !== 58 || value.charCodeAt(16) !== 58) {
+    return undefined;
+  }
+  let tzOffsetMinutes = 0;
+  let bodyEnd = len - 1;
+  if (value.charCodeAt(len - 1) === 90) {
+    // UTC 'Z'
+  } else if (len >= 25 && (value.charCodeAt(len - 6) === 43 || value.charCodeAt(len - 6) === 45) &&
+    value.charCodeAt(len - 3) === 58) {
+    const sign = value.charCodeAt(len - 6) === 45 ? -1 : 1;
+    const tzH = digit2(value, len - 5);
+    const tzM = digit2(value, len - 2);
+    if (tzH < 0 || tzH > 23 || tzM < 0 || tzM > 59) return undefined;
+    tzOffsetMinutes = sign * (tzH * 60 + tzM);
+    bodyEnd = len - 6;
+  } else {
     return undefined;
   }
   let ms = 0;
-  if (len === 20) {
+  if (bodyEnd === 19) {
     // No fractional seconds.
-  } else if (len >= 22 && value.charCodeAt(19) === 46) {
-    for (let i = 20; i < len - 1; i++) {
+  } else if (bodyEnd >= 21 && value.charCodeAt(19) === 46) {
+    for (let i = 20; i < bodyEnd; i++) {
       const c = value.charCodeAt(i);
       if (c < 48 || c > 57) return undefined;
     }
-    const fracLen = len - 21;
+    const fracLen = bodyEnd - 20;
     const d1 = value.charCodeAt(20) - 48;
     const d2 = fracLen > 1 ? value.charCodeAt(21) - 48 : 0;
     const d3 = fracLen > 2 ? value.charCodeAt(22) - 48 : 0;
@@ -263,8 +278,8 @@ function parseArchiveTime(value: string): number | undefined {
     maxDay = 29;
   }
   if (day < 1 || day > maxDay) return undefined;
-  const time = Date.UTC(year, month - 1, day, hour, minute, second, ms);
-  return count(time) ? time : undefined;
+  const time = Date.UTC(year, month - 1, day, hour, minute, second, ms) - tzOffsetMinutes * 60_000;
+  return count(time) && time <= 8_640_000_000_000_000 ? time : undefined;
 }
 
 function timestamp(value: string): number {
@@ -276,7 +291,7 @@ function archiveDate(time: number, previous?: string): string {
 }
 
 function validateSummary(summary: ArchiveSummary): void {
-  if (!summary || !validId(summary.id) || (summary.title !== null && typeof summary.title !== 'string')) {
+  if (!summary || !validId(summary.id) || (summary.title !== undefined && summary.title !== null && typeof summary.title !== 'string')) {
     invalidArchive();
   }
   timestamp(summary.inserted_at);
@@ -285,12 +300,21 @@ function validateSummary(summary: ArchiveSummary): void {
 
 function validateMessage(message: ArchiveMessage): void {
   if (!message || !count(message.id) || (message.parent_id !== null && !count(message.parent_id)) ||
-    (message.role !== 'USER' && message.role !== 'ASSISTANT') ||
-    typeof message.thinking_enabled !== 'boolean' || typeof message.search_enabled !== 'boolean' ||
-    !count(message.accumulated_token_usage) || !Array.isArray(message.fragments)) {
+    (message.role !== 'USER' && message.role !== 'ASSISTANT') || !Array.isArray(message.fragments)) {
     invalidArchive();
   }
-  nativeStatus(message.status);
+  if (typeof message.thinking_enabled !== 'boolean') {
+    message.thinking_enabled = false;
+  }
+  if (typeof message.search_enabled !== 'boolean') {
+    message.search_enabled = false;
+  }
+  if (!count(message.accumulated_token_usage)) {
+    message.accumulated_token_usage = 0;
+  }
+  if (typeof message.status !== 'string' || !message.status) {
+    message.status = 'FINISHED';
+  }
   timestamp(message.inserted_at);
 }
 
@@ -303,7 +327,7 @@ function nativeStatus(status: string): string {
     case 'FAILED':
     case 'CONTEXT_LENGTH_EXCEEDED':
     case 'TIMEOUT': return 'error';
-    default: return invalidArchive();
+    default: return 'done';
   }
 }
 
@@ -692,7 +716,12 @@ function exportReadLinks(message: ArchiveMessage, item: NativeConversationMessag
 }
 
 function original(session: NativeConversation): ArchiveOrigin | undefined {
-  return session.archiveJson ? JSON.parse(session.archiveJson) as ArchiveOrigin : undefined;
+  if (!session.archiveJson) return undefined;
+  try {
+    return JSON.parse(session.archiveJson) as ArchiveOrigin;
+  } catch {
+    return undefined;
+  }
 }
 
 function archivePayloadDigest(origin: ArchiveOrigin): string {
@@ -750,31 +779,36 @@ async function loadArchiveOrigin(context: common.UIAbilityContext, session: Nati
   const metadata = original(session);
   const source = metadata?.source;
   if (!metadata || !source) return metadata;
-  const path = backupImagePath(context, source.blobId);
-  const digest = cryptoFramework.createMd('SHA256');
-  return withBackupInput<ArchiveOrigin>(path, async (input: NativeBackupZipInput): Promise<ArchiveOrigin> => {
-    if (input.size !== source.size) return invalidArchive();
-    const text = await readBackupText(input.size, async (write: (chunk: Uint8Array) => Promise<void>): Promise<void> => {
-      for (let offset = 0; offset < input.size; offset += ARCHIVE_TEXT_READ_CHUNK) {
-        const bytes = await input.read(offset, Math.min(input.size - offset, ARCHIVE_TEXT_READ_CHUNK));
-        digest.updateSync({ data: bytes });
-        await write(bytes);
+  try {
+    const path = backupImagePath(context, source.blobId);
+    const digest = cryptoFramework.createMd('SHA256');
+    return await withBackupInput<ArchiveOrigin>(path, async (input: NativeBackupZipInput): Promise<ArchiveOrigin> => {
+      if (input.size !== source.size) return invalidArchive();
+      const text = await readBackupText(input.size, async (write: (chunk: Uint8Array) => Promise<void>): Promise<void> => {
+        for (let offset = 0; offset < input.size; offset += ARCHIVE_TEXT_READ_CHUNK) {
+          const bytes = await input.read(offset, Math.min(input.size - offset, ARCHIVE_TEXT_READ_CHUNK));
+          digest.updateSync({ data: bytes });
+          await write(bytes);
+        }
+      });
+      if (base64.encodeToStringSync(digest.digestSync().data) !== source.digest) return invalidArchive();
+      const archived = JSON.parse(text) as ArchiveSession;
+      if (archived?.id !== metadata.session.id) return invalidArchive();
+      const images = archiveImagesById(metadata, archiveImagePaths(metadata.session));
+      // Image aliases repaired by a later import live in the current metadata.
+      if (images.size) {
+        for (const message of archived.messages) {
+          forEachArchiveImageFile(message, (file: ArchiveFile): void => {
+            if (!file.export_path) file.export_path = images.get(file.id)?.path ?? null;
+          });
+        }
       }
+      return { session: archived, images: metadata.images };
     });
-    if (base64.encodeToStringSync(digest.digestSync().data) !== source.digest) return invalidArchive();
-    const archived = JSON.parse(text) as ArchiveSession;
-    if (archived?.id !== metadata.session.id) return invalidArchive();
-    const images = archiveImagesById(metadata, archiveImagePaths(metadata.session));
-    // Image aliases repaired by a later import live in the current metadata.
-    if (images.size) {
-      for (const message of archived.messages) {
-        forEachArchiveImageFile(message, (file: ArchiveFile): void => {
-          if (!file.export_path) file.export_path = images.get(file.id)?.path ?? null;
-        });
-      }
-    }
-    return { session: archived, images: metadata.images };
-  });
+  } catch {
+    // Fall back to exporting directly from session.messages if offloaded archive blob is missing/corrupt.
+    return undefined;
+  }
 }
 
 function retainedImage(session: NativeConversation, item: NativeAttachment): ArchiveImage | undefined {
@@ -934,8 +968,12 @@ function nativeFiles(message: ArchiveMessage): NativeAttachment[] | undefined {
 
 function nativeSession(source: ArchiveSession, archiveSize: number): PreparedSession {
   validateSummary(source);
-  if (!Array.isArray(source.messages) || !count(source.current_message_id)) {
+  if (!Array.isArray(source.messages)) {
     return invalidArchive();
+  }
+  if (!count(source.current_message_id)) {
+    source.current_message_id = source.messages.length > 0
+      ? source.messages[source.messages.length - 1].id : 0;
   }
   const byId = new Map<string, NativeConversationMessage>();
   const imagePaths = new Map<string, string>();
@@ -997,7 +1035,7 @@ function nativeSession(source: ArchiveSession, archiveSize: number): PreparedSes
   }
   let root: string | null = null;
   if (messages.length > 0) {
-    let current = byId.get(source.current_message_id.toString());
+    let current = byId.get(source.current_message_id.toString()) ?? messages[messages.length - 1];
     if (!current) {
       return invalidTree();
     }
@@ -1034,8 +1072,10 @@ function nativeSession(source: ArchiveSession, archiveSize: number): PreparedSes
           summary: rawSpan.summary,
           keywords: Array.isArray(rawSpan.keywords)
             ? rawSpan.keywords.filter((kw: string): boolean => typeof kw === 'string') : undefined,
-          createdAt: Number.isFinite(rawSpan.createdAt) ? rawSpan.createdAt : Date.now(),
-          updatedAt: Number.isFinite(rawSpan.updatedAt) ? rawSpan.updatedAt : Date.now(),
+          createdAt: Number.isFinite(rawSpan.createdAt) && rawSpan.createdAt >= 0 && rawSpan.createdAt <= 8_640_000_000_000_000
+            ? rawSpan.createdAt : Date.now(),
+          updatedAt: Number.isFinite(rawSpan.updatedAt) && rawSpan.updatedAt >= 0 && rawSpan.updatedAt <= 8_640_000_000_000_000
+            ? rawSpan.updatedAt : Date.now(),
           source: rawSpan.source === 'auto' ? 'auto' : 'manual',
           disabled: rawSpan.disabled === true ? true : undefined,
         });
@@ -1045,16 +1085,22 @@ function nativeSession(source: ArchiveSession, archiveSize: number): PreparedSes
       importedCompactions = validSpans;
     }
   }
+  const createdAt = timestamp(source.inserted_at);
+  const updatedAt = timestamp(source.updated_at);
+  const parsedPinnedAt = typeof source.pinned_at === 'string' ? parseArchiveTime(source.pinned_at) : undefined;
+  const pinnedAt = parsedPinnedAt !== undefined ? parsedPinnedAt : (source.pinned === true ? updatedAt : undefined);
   const session: NativeConversation = {
     id: source.id,
     title: source.title ?? '',
-    createdAt: timestamp(source.inserted_at),
-    updatedAt: timestamp(source.updated_at),
+    createdAt: createdAt,
+    updatedAt: updatedAt,
+    pinnedAt: pinnedAt,
     rootMessageId: root,
     messages: messages,
     compactions: importedCompactions,
     compactionsUpdatedAt: typeof source.nuwa_compactions_updated_at === 'number' &&
-      Number.isFinite(source.nuwa_compactions_updated_at) ? source.nuwa_compactions_updated_at : undefined,
+      Number.isFinite(source.nuwa_compactions_updated_at) && source.nuwa_compactions_updated_at >= 0 &&
+      source.nuwa_compactions_updated_at <= 8_640_000_000_000_000 ? source.nuwa_compactions_updated_at : undefined,
     autoCompact: source.nuwa_auto_compact === true ? true : undefined,
   };
   return {
@@ -1112,116 +1158,162 @@ export async function decodeChatBackup(bytes: Uint8Array): Promise<NativeConvers
   return readChatBackup(memoryBackupInput(bytes), undefined, MAX_BACKUP_BYTES);
 }
 
+function normalizeArchiveEntryPath(rawPath: string): string | null {
+  if (!rawPath || rawPath.endsWith('/')) return null;
+  if (rawPath.startsWith('__MACOSX/') || rawPath === '.DS_Store' || rawPath.endsWith('/.DS_Store')) {
+    return null;
+  }
+  const lastSlash = rawPath.lastIndexOf('/');
+  const baseName = lastSlash >= 0 ? rawPath.slice(lastSlash + 1) : rawPath;
+  if (baseName.startsWith('._')) {
+    return null;
+  }
+  if (rawPath === MANIFEST || rawPath === SESSION_INDEX || rawPath === USER ||
+    rawPath === 'yejian_meta.json' || rawPath.startsWith('yejian/') || rawPath.startsWith('chat_sessions/')) {
+    return rawPath;
+  }
+  // Support single top-level wrapper folder produced by OS/user re-zipping (e.g. "export_dir/manifest.json").
+  const firstSlash = rawPath.indexOf('/');
+  if (firstSlash > 0) {
+    const inner = rawPath.slice(firstSlash + 1);
+    if (inner === MANIFEST || inner === SESSION_INDEX || inner === USER ||
+      inner === 'yejian_meta.json' || inner.startsWith('yejian/') || inner.startsWith('chat_sessions/')) {
+      return inner;
+    }
+  }
+  return rawPath;
+}
+
 async function readChatBackup(input: NativeBackupZipInput, context?: common.UIAbilityContext,
   limit?: number, onVerified?: () => Promise<void>,
   onProgress?: (sessions: number, images: number) => void): Promise<NativeConversation[]> {
   const sessions: PreparedSession[] = [];
   const ids = new Set<string>();
-  const wantedImages = new Map<string, string>();
-  const loadedImages = new Map<string, ArchiveImage>();
+  const loadedImagesByPath = new Map<string, ArchiveImage>();
   const staged: string[] = [];
   const embeddedArchiveLimit = isHarmonyLowPerfDevice() ?
     MAX_EMBEDDED_ARCHIVE_BYTES_LOW_PERF : MAX_EMBEDDED_ARCHIVE_BYTES;
   let inlineBytes = 0;
   let manifest = false;
-  let index: ArchiveIndexEntry[] | undefined;
+  let verifiedFired = false;
+  let sessionEntryAttempts = 0;
   let lastProgressAt = 0;
   const emitProgress = (force: boolean = false): void => {
     if (!onProgress) return;
     const now = Date.now();
     if (force || now - lastProgressAt >= 100) {
       lastProgressAt = now;
-      onProgress(sessions.length, loadedImages.size);
+      onProgress(sessions.length, loadedImagesByPath.size);
     }
   };
   try {
     await readBackupZipEntries(input, async (entry: NativeBackupZipStreamEntry): Promise<void> => {
-      const path = entry.name;
-      if (!manifest) {
-        if (path !== MANIFEST) {
-          throw new Error('无法识别历史备份。请选择 DeepSeek 或 Nuwa 的 ZIP 备份。');
-        }
-        const header = JSON.parse(await readBackupZipText(entry)) as ArchiveManifest;
+      const path = normalizeArchiveEntryPath(entry.name);
+      if (path === null) {
+        return;
+      }
+      if (path === MANIFEST) {
+        const header = JSON.parse(await readBackupZipText(entry, 256 * 1024)) as ArchiveManifest;
         if (header?.export_format_version !== VERSION) {
           throw new Error('暂不支持此备份版本，请选择第 3 版历史备份。');
         }
         manifest = true;
-        await onVerified?.();
-        return;
-      }
-      if ((path === USER && !sessions.length && !index) || path === 'yejian_meta.json' || path.startsWith('yejian/')) {
-        return;
-      }
-      if (path === SESSION_INDEX) {
-        index = JSON.parse(await readBackupZipText(entry)) as ArchiveIndexEntry[];
-        if (!Array.isArray(index)) {
-          invalidArchive();
+        if (!verifiedFired) {
+          verifiedFired = true;
+          await onVerified?.();
         }
         return;
       }
-      if (SESSION_PATH_PATTERN.test(path) && !index) {
-        const rawText = await readBackupZipText(entry);
-        const original = JSON.parse(rawText) as ArchiveSession;
-        if (!original || !validId(original.id) || sessionPath(original.id) !== path || ids.has(original.id)) {
-          return invalidArchive();
+      if (path === USER || path === 'yejian_meta.json' || path.startsWith('yejian/') || path === SESSION_INDEX) {
+        return;
+      }
+      if (SESSION_PATH_PATTERN.test(path)) {
+        sessionEntryAttempts++;
+        try {
+          const rawText = await readBackupZipText(entry);
+          const parsedSession = JSON.parse(rawText) as ArchiveSession;
+          if (!parsedSession || !validId(parsedSession.id) || sessionPath(parsedSession.id) !== path ||
+            ids.has(parsedSession.id)) {
+            return;
+          }
+          const prepared = nativeSession(parsedSession, entry.size);
+          if (!prepared.hasImageFiles && prepared.origin) {
+            prepared.session.archiveJson = context && prepared.archiveSize > embeddedArchiveLimit ?
+              await retainArchiveOrigin(prepared.origin, prepared.archiveSize, context, staged) :
+              (!prepared.fragmentsModified ? '{"session":' + rawText + ',"images":[]}' : JSON.stringify(prepared.origin));
+            prepared.origin = undefined;
+          }
+          sessions.push(prepared);
+          ids.add(parsedSession.id);
+          emitProgress();
+        } catch (err) {
+          const msg = (err as Error)?.message ?? '';
+          if (msg.includes('64 MB') || msg.includes('存储空间不足')) {
+            throw err as Error;
+          }
+          // Skip individual corrupted/malformed session JSON so remaining healthy sessions still import.
         }
-        const prepared = nativeSession(original, entry.size);
-        // 无图片引用且未过滤片段的会话直接复用原始 JSON 文本，免去整会话 JSON.stringify 并立即释放 AST。
-        if (!prepared.hasImageFiles && prepared.origin) {
-          prepared.session.archiveJson = context && prepared.archiveSize > embeddedArchiveLimit ?
-            await retainArchiveOrigin(prepared.origin, prepared.archiveSize, context, staged) :
-            (!prepared.fragmentsModified ? '{"session":' + rawText + ',"images":[]}' : JSON.stringify(prepared.origin));
-          prepared.origin = undefined;
-        }
-        sessions.push(prepared);
-        ids.add(original.id);
-        prepared.imagePaths.forEach((id: string, imagePath: string): void => { wantedImages.set(imagePath, id); });
-        emitProgress();
         return;
       }
       const imageOwner = IMAGE_OWNER_PATTERN.exec(path)?.[1];
-      if (!imageOwner || (index ? !ids.has(imageOwner) : sessions[sessions.length - 1]?.session.id !== imageOwner)) {
-        return invalidArchive();
-      }
-      const imageId = wantedImages.get(path);
-      if (imageId === undefined || loadedImages.has(imageId)) {
-        // Unreferenced and repeated originals still have their ZIP size and CRC checked.
+      if (!imageOwner) {
+        // Ignore unrecognized benign extra files in re-zipped archives.
         return;
       }
-      if (context) {
-        const stagedImg = await stageBackupImageWithHeader(context, entry, 64 * 1024);
-        staged.push(stagedImg.id);
-        const imgPath = backupImagePath(context, stagedImg.id);
-        const mimeType = await fileAttachmentRasterMime(imgPath, stagedImg.header);
-        const softwareAvifPreview = !mimeType && attachmentUploadImageMime(stagedImg.header) === 'image/avif';
-        loadedImages.set(imageId, { path: path, blobId: stagedImg.id, size: entry.size, crc: entry.crc,
-          mimeType: mimeType, softwareAvifPreview: softwareAvifPreview || undefined });
-      } else {
-        inlineBytes += entry.size;
-        if (inlineBytes > MAX_INLINE_IMAGE_BYTES) {
-          throw new Error('图片原件超过 16 MB，请使用应用中的文件导入。');
-        }
-        const bytes = await readBackupZipEntry(entry);
-        loadedImages.set(imageId, { path: path, bytes: base64.encodeToStringSync(bytes), size: entry.size, crc: entry.crc });
+      if (loadedImagesByPath.has(path)) {
+        return;
       }
-      emitProgress();
+      try {
+        if (context) {
+          const stagedImg = await stageBackupImageWithHeader(context, entry, 64 * 1024);
+          staged.push(stagedImg.id);
+          const imgPath = backupImagePath(context, stagedImg.id);
+          const mimeType = await fileAttachmentRasterMime(imgPath, stagedImg.header);
+          const softwareAvifPreview = !mimeType && attachmentUploadImageMime(stagedImg.header) === 'image/avif';
+          loadedImagesByPath.set(path, { path: path, blobId: stagedImg.id, size: entry.size, crc: entry.crc,
+            mimeType: mimeType, softwareAvifPreview: softwareAvifPreview || undefined });
+        } else {
+          inlineBytes += entry.size;
+          if (inlineBytes > MAX_INLINE_IMAGE_BYTES) {
+            throw new Error('图片原件超过 16 MB，请使用应用中的文件导入。');
+          }
+          const bytes = await readBackupZipEntry(entry);
+          loadedImagesByPath.set(path, { path: path, bytes: base64.encodeToStringSync(bytes), size: entry.size, crc: entry.crc });
+        }
+        emitProgress();
+      } catch (err) {
+        const msg = (err as Error)?.message ?? '';
+        if (msg.includes('64 MB') || msg.includes('16 MB') || msg.includes('存储空间不足')) {
+          throw err as Error;
+        }
+        // Skip individually corrupted image entry without aborting healthy conversations.
+      }
     }, limit);
     emitProgress(true);
-    if (!manifest || !index || index.length !== sessions.length) {
+    if (!manifest && sessions.length === 0) {
+      throw new Error('无法识别历史备份。请选择 DeepSeek 或 Nuwa 的 ZIP 备份。');
+    }
+    if (sessionEntryAttempts > 0 && sessions.length === 0) {
       return invalidArchive();
     }
-    for (const summary of index) {
-      validateSummary(summary);
-      if (!count(summary.message_count) || !ids.delete(summary.id)) {
-        return invalidArchive();
-      }
+    if (!verifiedFired) {
+      verifiedFired = true;
+      await onVerified?.();
     }
     const imported: NativeConversation[] = [];
     let lastYieldAt = Date.now();
     for (let i = 0; i < sessions.length; i++) {
       const prepared = sessions[i];
       if (prepared.origin) {
-        restoreArchiveImages(prepared.origin, prepared.imagePaths, loadedImages);
+        // Build strictly session-scoped image map keyed by file.id from exact export_path to avoid cross-session collisions.
+        const sessionImages = new Map<string, ArchiveImage>();
+        prepared.imagePaths.forEach((fileId: string, imgPath: string): void => {
+          const found = loadedImagesByPath.get(imgPath);
+          if (found && !sessionImages.has(fileId)) {
+            sessionImages.set(fileId, found);
+          }
+        });
+        restoreArchiveImages(prepared.origin, prepared.imagePaths, sessionImages);
         prepared.session.archiveJson = context && prepared.archiveSize > embeddedArchiveLimit ?
           await retainArchiveOrigin(prepared.origin, prepared.archiveSize, context, staged) :
           JSON.stringify(prepared.origin);
@@ -1357,7 +1449,7 @@ function archiveSession(session: NativeConversation, images: Map<string, BackupI
     const role = item.role === 'user' ? 'USER' : 'ASSISTANT';
     const parent = item.parentId === null ? null : ids.get(item.parentId);
     if ((item.role !== 'user' && item.role !== 'assistant') || ids.has(item.id) ||
-      (item.parentId === null ? role !== 'USER' : parent === undefined || roles.get(item.parentId) === role)) {
+      (item.parentId !== null && parent === undefined)) {
       throw new Error('本地对话的消息分支不符合历史备份格式。');
     }
     const preexisting = rawById.get(item.id);
@@ -1435,7 +1527,8 @@ function archiveSession(session: NativeConversation, images: Map<string, BackupI
   };
   backup.id = session.id;
   backup.title = session.title || null;
-  backup.pinned = backup.pinned ?? false;
+  backup.pinned = session.pinnedAt !== undefined;
+  backup.pinned_at = session.pinnedAt !== undefined ? archiveDate(session.pinnedAt) : undefined;
   backup.current_message_id = current ? (ids.get(current.id) ?? 0) : 0;
   backup.inserted_at = archiveDate(session.createdAt, backup.inserted_at);
   backup.updated_at = archiveDate(session.updatedAt, backup.updated_at);
@@ -1618,6 +1711,160 @@ function withPrefix(title: string, prefix: string): string {
   return prefix + (title.replace(/^[ND]分支·/, '') || '未命名对话');
 }
 
+function messagePathDigestsById(session: NativeConversation): Map<string, string> {
+  const source = original(session);
+  const archivedMessages = new Map<string, ArchiveMessage>();
+  for (const message of source?.session.messages ?? []) {
+    archivedMessages.set(message.id.toString(), message);
+  }
+  const parents = new Map<string, string>();
+  for (const row of session.messages) {
+    const seed = row.parentId === null ? '' : (parents.get(row.parentId) ?? '');
+    const files = row.files?.map((item: NativeAttachment): string => item.name + ':' + item.size.toString()).join(',') ?? '';
+    const key = row.role === 'user' ? 'U:' + row.content + '|' + files :
+      'A:' + assistantArchiveSignature(row, !!source?.source, archivedMessages.get(row.id));
+    parents.set(row.id, pathHash(seed, key));
+  }
+  return parents;
+}
+
+function carryOverLocalMetadata(existing: NativeConversation, incoming: NativeConversation): NativeConversation {
+  const existingDigests = messagePathDigestsById(existing);
+  const incomingDigests = messagePathDigestsById(incoming);
+  const existingByDigest = new Map<string, NativeConversationMessage>();
+  for (const m of existing.messages) {
+    const d = existingDigests.get(m.id);
+    if (d && !existingByDigest.has(d)) existingByDigest.set(d, m);
+  }
+  const incomingIdByDigest = new Map<string, string>();
+  for (const m of incoming.messages) {
+    const d = incomingDigests.get(m.id);
+    if (d && !incomingIdByDigest.has(d)) incomingIdByDigest.set(d, m.id);
+  }
+  const mergedMessages: NativeConversationMessage[] = incoming.messages.map((msg: NativeConversationMessage): NativeConversationMessage => {
+    const d = incomingDigests.get(msg.id);
+    const localMsg = d ? existingByDigest.get(d) : undefined;
+    if (!localMsg?.files?.length) {
+      return msg;
+    }
+    const localBySig = new Map<string, NativeAttachment>();
+    for (const lf of localMsg.files) {
+      if (lf.local || lf.serverId) {
+        localBySig.set(`${lf.name}:${lf.size}`, lf);
+      }
+    }
+    if (localBySig.size === 0) return msg;
+    const nextFiles: NativeAttachment[] = (msg.files ?? []).map((f: NativeAttachment): NativeAttachment => {
+      const matched = localBySig.get(`${f.name}:${f.size}`);
+      if (matched && !f.local) {
+        return {
+          id: matched.id,
+          name: matched.name,
+          size: matched.size,
+          isImage: matched.isImage,
+          mimeType: matched.mimeType,
+          purpose: matched.purpose,
+          createdAt: matched.createdAt,
+          serverId: matched.serverId,
+          serverBinding: matched.serverBinding,
+          archiveId: f.archiveId ?? matched.archiveId,
+          nativeAvifPreview: matched.nativeAvifPreview,
+          local: matched.local,
+        };
+      }
+      return f;
+    });
+    const copied: NativeConversationMessage = {
+      id: msg.id,
+      role: msg.role,
+      content: msg.content,
+      reasoning: msg.reasoning,
+      createdAt: msg.createdAt,
+      parentId: msg.parentId,
+      selectedChildId: msg.selectedChildId,
+      status: msg.status,
+      failure: msg.failure,
+      model: msg.model,
+      billingSource: msg.billingSource,
+      stopReason: msg.stopReason,
+      canPrefill: msg.canPrefill,
+      prefillBlocks: msg.prefillBlocks,
+      thinking: msg.thinking,
+      search: msg.search,
+      thinkingSignature: msg.thinkingSignature,
+      latestReminder: msg.latestReminder,
+      sources: msg.sources,
+      toolTimeline: msg.toolTimeline,
+      readLinks: msg.readLinks,
+      citations: msg.citations,
+      files: nextFiles.length > 0 ? nextFiles : msg.files,
+      usage: msg.usage ?? localMsg.usage,
+      recalledMemory: msg.recalledMemory ?? localMsg.recalledMemory,
+    };
+    return copied;
+  });
+
+  // Preserve newer or local-only compaction spans by remapping message IDs across path digests.
+  let mergedCompactions = copyCompactionSpans(incoming.compactions);
+  let mergedCompactionsUpdatedAt = incoming.compactionsUpdatedAt;
+  const localCompactions = existing.compactions;
+  if (localCompactions && localCompactions.length > 0 &&
+    (!mergedCompactions || mergedCompactions.length === 0 ||
+      (existing.compactionsUpdatedAt ?? 0) >= (incoming.compactionsUpdatedAt ?? 0))) {
+    const remapped: NativeCompactionSpan[] = [];
+    for (const span of localCompactions) {
+      const startDigest = existingDigests.get(span.startMessageId);
+      const endDigest = existingDigests.get(span.endMessageId);
+      const newStart = startDigest ? incomingIdByDigest.get(startDigest) : undefined;
+      const newEnd = endDigest ? incomingIdByDigest.get(endDigest) : undefined;
+      if (newStart && newEnd) {
+        remapped.push({
+          id: span.id,
+          startMessageId: newStart,
+          endMessageId: newEnd,
+          coveredRounds: span.coveredRounds,
+          originalTokensEstimate: span.originalTokensEstimate,
+          summaryTokensEstimate: span.summaryTokensEstimate,
+          title: span.title,
+          summary: span.summary,
+          keywords: span.keywords ? span.keywords.slice() : undefined,
+          createdAt: span.createdAt,
+          updatedAt: span.updatedAt,
+          source: span.source,
+          disabled: span.disabled,
+        });
+      }
+    }
+    if (remapped.length > 0) {
+      mergedCompactions = remapped;
+      mergedCompactionsUpdatedAt = existing.compactionsUpdatedAt;
+    }
+  }
+
+  return {
+    id: incoming.id,
+    title: incoming.title.trim() ? incoming.title : existing.title,
+    createdAt: Math.min(existing.createdAt, incoming.createdAt),
+    updatedAt: Math.max(existing.updatedAt, incoming.updatedAt),
+    pinnedAt: existing.pinnedAt ?? incoming.pinnedAt,
+    rootMessageId: incoming.rootMessageId,
+    messages: mergedMessages,
+    compactions: mergedCompactions,
+    compactionsUpdatedAt: mergedCompactionsUpdatedAt,
+    autoCompact: incoming.autoCompact ?? existing.autoCompact,
+    archiveJson: incoming.archiveJson,
+    unreadable: incoming.unreadable,
+  };
+}
+
+function sameSemanticPaths(a: Set<string>, b: Set<string>): boolean {
+  if (a.size !== b.size) return false;
+  for (const p of a) {
+    if (!b.has(p)) return false;
+  }
+  return true;
+}
+
 function copyMerged(session: NativeConversation, id: string, title: string, pinnedAt?: number): NativeConversation {
   return {
     id: id,
@@ -1705,7 +1952,7 @@ function restoreMergedArchiveImages(sessions: NativeConversation[], existing: Na
         continue;
       }
       const origin = original(session);
-      if (!origin?.images.length) continue;
+      if (!origin?.session || !Array.isArray(origin.session.messages) || !origin.images?.length) continue;
       archiveImagesById(origin, archiveImagePaths(origin.session)).forEach((image: ArchiveImage, id: string): void => {
         if (!images.has(id)) images.set(id, image);
       });
@@ -1718,7 +1965,8 @@ function restoreMergedArchiveImages(sessions: NativeConversation[], existing: Na
       continue;
     }
     const origin = original(session);
-    if (origin && restoreArchiveImages(origin, archiveImagePaths(origin.session), images)) {
+    if (origin?.session && Array.isArray(origin.session.messages) &&
+      restoreArchiveImages(origin, archiveImagePaths(origin.session), images)) {
       const restored = copyMerged(session, session.id, session.title, session.pinnedAt);
       restored.archiveJson = JSON.stringify(origin);
       sessions[index] = restored;
@@ -1761,6 +2009,10 @@ export function mergeChatBackup(history: NativeConversationState, imported: Nati
           matched = true;
           break;
         }
+        if (!stored.unreadable && sameSemanticPaths(messagePaths(stored), messagePaths(incoming))) {
+          matched = true;
+          break;
+        }
       }
       if (matched) {
         continue;
@@ -1791,7 +2043,7 @@ export function mergeChatBackup(history: NativeConversationState, imported: Nati
     }
     total++;
     if (!hasNewPath(localPaths, addedPaths)) {
-      sessions[index] = copyMerged(incoming, incoming.id, incoming.title, existing.pinnedAt);
+      sessions[index] = carryOverLocalMetadata(existing, incoming);
       continue;
     }
     sessions[index] = copyMerged(existing, existing.id, withPrefix(existing.title, 'N分支·'), existing.pinnedAt);
@@ -1805,8 +2057,25 @@ export function mergeChatBackup(history: NativeConversationState, imported: Nati
 
 export async function commitChatBackup(context: common.UIAbilityContext, history: NativeConversationState,
   imported: NativeConversation[], save: (value: NativeConversationState) => Promise<void>): Promise<NativeBackupMergeResult> {
-  const merged = mergeChatBackup(history, imported);
-  await save(merged.history);
+  const existingBlobs = new Set<string>();
+  for (const session of history.sessions) {
+    for (const id of backupImageIds(session.archiveJson)) existingBlobs.add(id);
+  }
+  let merged: NativeBackupMergeResult;
+  try {
+    merged = mergeChatBackup(history, imported);
+    await save(merged.history);
+  } catch (error) {
+    // Immediately unlink newly staged blobs from this failed import so ENOSPC retries are not locked out for 24h.
+    for (const session of imported) {
+      for (const id of backupImageIds(session.archiveJson)) {
+        if (!existingBlobs.has(id)) {
+          await removeBackupImage(context, id).catch(() => {});
+        }
+      }
+    }
+    throw error as Error;
+  }
   // Every staged blob ID is unique to this import. Leave potentially committed files intact if the save throws.
   const retained = new Set<string>();
   for (const session of merged.history.sessions) {
@@ -1862,11 +2131,13 @@ export class NativeChatBackup {
     const path = this.originalImagePath(context, image);
     if (!path) return false;
     try {
-      await fileIo.stat(path);
+      const stat = await fileIo.stat(path);
+      if (!stat.isFile() || stat.size <= 0) return false;
+      const expected = image.retained?.size ?? image.live?.size;
+      if (expected !== undefined && stat.size !== expected) return false;
       return true;
-    } catch (error) {
-      if ((error as BusinessError).code === BACKUP_ORIGINAL_NOT_FOUND) return false;
-      throw error as Error;
+    } catch {
+      return false;
     }
   }
 
@@ -1925,14 +2196,18 @@ export class NativeChatBackup {
 
   private async writeArchive(context: common.UIAbilityContext, path: string,
     sessions: NativeConversation[], locale: NativeLocale): Promise<void> {
+    const exportable = sessions.filter((s: NativeConversation): boolean => s.unreadable !== true);
+    if (exportable.length === 0 && sessions.some((s: NativeConversation): boolean => s.unreadable === true)) {
+      throw new Error(NATIVE_BACKUP_UNREADABLE_CONVERSATION);
+    }
     await writeBackupFile(path, true, async (write: (chunk: Uint8Array) => Promise<void>): Promise<void> => {
       const writer = new NativeBackupZipWriter(write);
       const manifest: ArchiveManifest = { export_format_version: VERSION };
       const images = new Map<string, BackupImageSource>();
       const index: ArchiveIndexEntry[] = [];
       await writer.addJson(MANIFEST, manifest);
-      for (const session of sessions) {
-        const previous = await loadArchiveOrigin(context, session);
+      for (const session of exportable) {
+        const previous = await loadArchiveOrigin(context, session).catch(() => undefined);
         const candidates = new Map<string, BackupImageSource>();
         const file = archiveSession(session, candidates, locale, previous);
         await this.collectExportImages(context, file, candidates, images);

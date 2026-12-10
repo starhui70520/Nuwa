@@ -468,11 +468,23 @@ export async function readBackupZipEntry(entry: NativeBackupZipStreamEntry): Pro
 }
 
 export async function readBackupText(size: number,
-  consume: (write: (chunk: Uint8Array) => Promise<void>) => Promise<void>): Promise<string> {
+  consume: (write: (chunk: Uint8Array) => Promise<void>) => Promise<void>,
+  maxBytes: number = MAX_BACKUP_ENTRY_BYTES): Promise<string> {
+  if (!Number.isSafeInteger(size) || size < 0) {
+    return invalidZip();
+  }
+  if (size > maxBytes) {
+    throw new Error('单个备份条目超过 64 MB 的内存读取上限。');
+  }
   const decoder = util.TextDecoder.create('utf-8', { fatal: true });
   const parts: string[] = [];
   let remaining = size;
+  let totalRead = 0;
   await consume(async (chunk: Uint8Array): Promise<void> => {
+    totalRead += chunk.length;
+    if (totalRead > maxBytes) {
+      throw new Error('单个备份条目超过 64 MB 的内存读取上限。');
+    }
     remaining -= chunk.length;
     if (remaining < 0) return invalidZip();
     parts.push(decoder.decodeToString(chunk, { stream: remaining > 0 }));
@@ -481,8 +493,9 @@ export async function readBackupText(size: number,
   return parts.join('');
 }
 
-export async function readBackupZipText(entry: NativeBackupZipStreamEntry): Promise<string> {
-  return readBackupText(entry.size, entry.consume);
+export async function readBackupZipText(entry: NativeBackupZipStreamEntry,
+  maxBytes: number = MAX_BACKUP_ENTRY_BYTES): Promise<string> {
+  return readBackupText(entry.size, entry.consume, maxBytes);
 }
 export async function readBackupZipEntries(input: NativeBackupZipInput,
   visit: (entry: NativeBackupZipStreamEntry) => Promise<void>, limit?: number): Promise<void> {

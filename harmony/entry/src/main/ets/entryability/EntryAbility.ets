@@ -1,5 +1,8 @@
 import { AbilityConstant, Configuration, UIAbility, Want } from '@kit.AbilityKit';
 import { window } from '@kit.ArkUI';
+import { backgroundTaskManager } from '@kit.BackgroundTasksKit';
+import { flushAllNativePersistence } from '../native/NativeChatStorage';
+import { flushNativeDraftStorage } from '../native/NativeDraftStorage';
 import { prepareNativeContinuation, restoreNativeContinuationFromWant } from '../native/NativeContinuity';
 import { notifyHarmonyMemoryLevel } from '../native/NativeDevicePerf';
 import { parseIncomingShareWant, publishIncomingSharePayload } from '../native/NativeHarmonyShare';
@@ -71,5 +74,39 @@ export default class EntryAbility extends UIAbility {
 
   onMemoryLevel(level: AbilityConstant.MemoryLevel): void {
     notifyHarmonyMemoryLevel(level);
+  }
+
+  onBackground(): void {
+    let delayId = -1;
+    try {
+      const info: backgroundTaskManager.DelaySuspendInfo = backgroundTaskManager.requestSuspendDelay(
+        'NuwaPersistenceFlush',
+        (): void => {
+          if (delayId >= 0) {
+            const id = delayId;
+            delayId = -1;
+            try { backgroundTaskManager.cancelSuspendDelay(id); } catch {}
+          }
+        }
+      );
+      delayId = info.requestId;
+    } catch {
+      // Proceed with best-effort flush even if transient task is unavailable.
+    }
+    void Promise.allSettled([flushAllNativePersistence(), flushNativeDraftStorage()]).finally((): void => {
+      if (delayId >= 0) {
+        const id = delayId;
+        delayId = -1;
+        try { backgroundTaskManager.cancelSuspendDelay(id); } catch {}
+      }
+    });
+  }
+
+  async onDestroy(): Promise<void> {
+    const flush = Promise.allSettled([flushAllNativePersistence(), flushNativeDraftStorage()]);
+    const timeout = new Promise<void>((resolve: () => void): void => {
+      setTimeout((): void => { resolve(); }, 2000);
+    });
+    await Promise.race([flush, timeout]);
   }
 }
