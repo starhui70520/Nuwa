@@ -139,14 +139,22 @@ struct SettingsView: View {
         settings.effectiveFontScale
     }
 
+    private var isDarkAppearance: Bool {
+        switch settings.themePreference {
+        case .dark: return true
+        case .light: return false
+        case .system: return colorScheme == .dark
+        }
+    }
+
     private var sheetBg: Color {
-        colorScheme == .dark
+        isDarkAppearance
             ? Color(red: 18 / 255, green: 19 / 255, blue: 22 / 255)
             : Color(red: 245 / 255, green: 246 / 255, blue: 248 / 255)
     }
 
     private var cardBg: Color {
-        colorScheme == .dark
+        isDarkAppearance
             ? Color(red: 44 / 255, green: 44 / 255, blue: 46 / 255)
             : Color.white
     }
@@ -251,6 +259,10 @@ struct SettingsView: View {
         }
         .environment(\.nuwaFontScale, fontScale)
         .environment(\.nuwaVisualTier, settings.effectiveVisualTier)
+        .background(
+            NuwaWindowStyleApplier(preference: settings.themePreference)
+                .frame(width: 0, height: 0)
+        )
         .nuwaOnChange(of: page) { _ in
             activeDropdown = nil
         }
@@ -510,6 +522,7 @@ struct SettingsView: View {
                         isSelected: settings.themePreference == item
                     ) {
                         settings.themePreference = item
+                        NuwaApp.applyWindowUserInterfaceStyle(item)
                     }
                 }
             )
@@ -1013,14 +1026,14 @@ struct SettingsView: View {
                     if !showGiftUi {
                         Text(L10n.t("rankaiFreeLimitedBadge", locale: loc))
                             .font(NuwaFont.sized(11, weight: .semibold, scale: fontScale))
-                            .foregroundStyle(colorScheme == .dark
+                            .foregroundStyle(isDarkAppearance
                                 ? Color(red: 251 / 255, green: 191 / 255, blue: 36 / 255)
                                 : Color(red: 217 / 255, green: 119 / 255, blue: 6 / 255))
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
                             .background(
                                 Color(red: 245 / 255, green: 158 / 255, blue: 11 / 255)
-                                    .opacity(colorScheme == .dark ? 0.22 : 0.14),
+                                    .opacity(isDarkAppearance ? 0.22 : 0.14),
                                 in: Capsule()
                             )
                     }
@@ -1052,7 +1065,7 @@ struct SettingsView: View {
                             .replacingOccurrences(of: "{amount}", with: lot.remainingBalance)
                             .replacingOccurrences(of: "{time}", with: expLabel))
                             .font(NuwaFont.badge(fontScale))
-                            .foregroundStyle(colorScheme == .dark
+                            .foregroundStyle(isDarkAppearance
                                 ? Color(red: 251 / 255, green: 191 / 255, blue: 36 / 255)
                                 : Color(red: 217 / 255, green: 119 / 255, blue: 6 / 255))
                     }
@@ -1472,7 +1485,7 @@ struct SettingsView: View {
 
     private var rowDivider: some View {
         Rectangle()
-            .fill(Color.primary.opacity(colorScheme == .dark ? 0.07 : 0.05))
+            .fill(Color.primary.opacity(isDarkAppearance ? 0.07 : 0.05))
             .frame(height: 0.75)
             .padding(.leading, 50)
     }
@@ -1728,7 +1741,7 @@ struct SettingsView: View {
                         ForEach(Array(dropdown.options.enumerated()), id: \.element.id) { idx, opt in
                             if idx > 0 {
                                 Rectangle()
-                                    .fill(Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.06))
+                                    .fill(Color.primary.opacity(isDarkAppearance ? 0.08 : 0.06))
                                     .frame(height: 0.5)
                                     .padding(.horizontal, 12)
                             }
@@ -1768,7 +1781,7 @@ struct SettingsView: View {
             .frame(width: menuWidth, height: menuHeight)
             .nuwaGlassCard(
                 cornerRadius: 18,
-                tint: colorScheme == .dark ? Color.white.opacity(0.08) : Color.white.opacity(0.38)
+                tint: isDarkAppearance ? Color.white.opacity(0.08) : Color.white.opacity(0.38)
             )
             .offset(x: menuLeft, y: menuTop)
             .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: openBelow ? .topTrailing : .bottomTrailing)))

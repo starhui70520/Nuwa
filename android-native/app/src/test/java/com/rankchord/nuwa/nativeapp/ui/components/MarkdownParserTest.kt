@@ -219,4 +219,15 @@ class MarkdownParserTest {
         assertEquals(1, decoded.second)
         assertEquals(0xFF332211.toInt(), decoded.third[0])
     }
+
+    @Test
+    fun buildFaviconCandidateUrls_handlesUnescapedChineseAndSpacesInPageUrl() {
+        val urls = buildFaviconCandidateUrls(
+            siteIcon = null,
+            pageUrl = "https://baike.baidu.com/item/人工智能 2026?q=测试|a[1]",
+        )
+        assertTrue(urls.contains("https://baike.baidu.com/favicon.ico"))
+        assertTrue(urls.contains("https://www.baidu.com/favicon.ico"))
+        assertTrue(urls.contains("https://favicon.im/baike.baidu.com"))
+    }
 }

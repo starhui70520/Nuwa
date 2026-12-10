@@ -112,11 +112,17 @@ import com.rankchord.nuwa.nativeapp.ui.theme.contextPressureColor
 import com.rankchord.nuwa.nativeapp.ui.theme.nuwaSheetTopDetent
 import com.rankchord.nuwa.nativeapp.ui.theme.nuwaGlassSurface
 import com.rankchord.nuwa.nativeapp.ui.theme.nuwaPillSurface
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.net.URI
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import kotlin.math.max
 import kotlin.math.roundToInt
@@ -883,7 +889,9 @@ private fun PageStepRow(
     }
 }
 
-private val faviconBitmapCache = object : LruCache<String, Bitmap>(96) {}
+private val faviconBitmapCache = object : LruCache<String, Bitmap>(160) {}
+private val faviconScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+private val faviconInFlight = ConcurrentHashMap<String, Deferred<Bitmap?>>()
 private val failedFaviconUrls = object : LinkedHashMap<String, Long>(128, 0.75f, true) {
     override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Long>?): Boolean = size > 256
 }
@@ -934,6 +942,22 @@ private fun deriveApexHost(host: String): String? {
     return parts.takeLast(keepCount).joinToString(".")
 }
 
+internal fun extractHostFromUrl(raw: String?): String? {
+    val trimmed = raw?.trim().orEmpty()
+    if (trimmed.isEmpty()) return null
+    val normalized = if (trimmed.startsWith("//")) "https:$trimmed" else trimmed
+    runCatching { URI(normalized).host?.trim()?.lowercase() }
+        .getOrNull()
+        ?.takeIf { it.isNotEmpty() }
+        ?.let { return it }
+    val afterScheme = normalized.substringAfter("://", missingDelimiterValue = "")
+    if (afterScheme.isEmpty()) return null
+    val authority = afterScheme.substringBefore('/').substringBefore('?').substringBefore('#')
+    val hostPort = authority.substringAfterLast('@')
+    val host = hostPort.substringBefore(':').trim().lowercase()
+    return host.takeIf { it.isNotEmpty() && '.' in it }
+}
+
 internal fun buildFaviconCandidateUrls(siteIcon: String?, pageUrl: String): List<String> {
     val candidates = ArrayList<String>(6)
     fun addUnique(u: String) {
@@ -949,7 +973,7 @@ internal fun buildFaviconCandidateUrls(siteIcon: String?, pageUrl: String): List
             addUnique(normalized)
         }
     }
-    val host = runCatching { URI(pageUrl.trim()).host?.trim()?.lowercase() }.getOrNull()
+    val host = extractHostFromUrl(pageUrl)
     if (!host.isNullOrEmpty()) {
         addUnique("https://$host/favicon.ico")
         val apex = deriveApexHost(host)
@@ -1145,8 +1169,22 @@ internal fun decodeIcoDibToArgb(bytes: ByteArray, entry: ParsedIcoPayload): Trip
     return Triple(w, h, pixels)
 }
 
+private fun decodeDataUriFavicon(raw: String?): Bitmap? {
+    val trimmed = raw?.trim() ?: return null
+    if (!trimmed.startsWith("data:image/", ignoreCase = true)) return null
+    val comma = trimmed.indexOf(',')
+    if (comma <= 0 || !trimmed.substring(0, comma).contains(";base64", ignoreCase = true)) return null
+    val bytes = runCatching {
+        android.util.Base64.decode(trimmed.substring(comma + 1), android.util.Base64.DEFAULT)
+    }.getOrNull() ?: return null
+    return decodeFaviconBitmap(bytes)
+}
+
 private fun decodeFaviconBitmap(bytes: ByteArray): Bitmap? {
     if (bytes.isEmpty() || bytes.size > 512 * 1024) return null
+    // Reject HTML / XML / SVG / JSON error payloads immediately.
+    val firstNonWs = bytes.firstOrNull { it != 0x20.toByte() && it != 0x09.toByte() && it != 0x0A.toByte() && it != 0x0D.toByte() }
+    if (firstNonWs == '<'.code.toByte() || firstNonWs == '{'.code.toByte()) return null
     val rawBmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: run {
         val ico = selectBestIcoEntry(bytes) ?: return null
         if (ico.isPng) {
@@ -1171,7 +1209,7 @@ private fun fetchFaviconBitmap(url: String): Bitmap? {
         val req = Request.Builder()
             .url(url)
             .header("User-Agent", FAVICON_USER_AGENT)
-            .header("Accept", "image/avif,image/webp,image/png,image/x-icon,image/*;q=0.8")
+            .header("Accept", "image/avif,image/webp,image/png,image/jpeg,image/x-icon,image/*;q=0.8")
             .get()
             .build()
         faviconHttpClient.newCall(req).execute().use { res ->
@@ -1187,6 +1225,45 @@ private fun fetchFaviconBitmap(url: String): Bitmap? {
     return bmp
 }
 
+private fun faviconHostKey(pageUrl: String): String? =
+    extractHostFromUrl(pageUrl)?.let { "host:$it" }
+
+private fun loadFaviconCoalesced(
+    cacheKey: String,
+    hostKey: String?,
+    siteIcon: String?,
+    candidates: List<String>,
+): Deferred<Bitmap?> {
+    return faviconInFlight.computeIfAbsent(cacheKey) {
+        faviconScope.async {
+            try {
+                decodeDataUriFavicon(siteIcon)?.let { bmp ->
+                    faviconBitmapCache.put(cacheKey, bmp)
+                    hostKey?.let { faviconBitmapCache.put(it, bmp) }
+                    return@async bmp
+                }
+                for (url in candidates) {
+                    faviconBitmapCache.get(url)?.let { bmp ->
+                        faviconBitmapCache.put(cacheKey, bmp)
+                        hostKey?.let { faviconBitmapCache.put(it, bmp) }
+                        return@async bmp
+                    }
+                    val bmp = fetchFaviconBitmap(url)
+                    if (bmp != null) {
+                        faviconBitmapCache.put(url, bmp)
+                        faviconBitmapCache.put(cacheKey, bmp)
+                        hostKey?.let { faviconBitmapCache.put(it, bmp) }
+                        return@async bmp
+                    }
+                }
+                null
+            } finally {
+                faviconInFlight.remove(cacheKey)
+            }
+        }
+    }
+}
+
 @Composable
 private fun SourceFaviconBadge(
     item: WebSearchResultItem,
@@ -1197,25 +1274,19 @@ private fun SourceFaviconBadge(
     val candidates = remember(item.siteIcon, item.url) {
         buildFaviconCandidateUrls(item.siteIcon, item.url)
     }
-    val cacheKey = candidates.firstOrNull() ?: item.url
+    val hostKey = remember(item.url) { faviconHostKey(item.url) }
+    val cacheKey = candidates.firstOrNull() ?: hostKey ?: item.url
     var bitmap by remember(cacheKey) {
-        mutableStateOf(candidates.firstNotNullOfOrNull { faviconBitmapCache.get(it) })
+        mutableStateOf(
+            faviconBitmapCache.get(cacheKey)
+                ?: hostKey?.let { faviconBitmapCache.get(it) }
+                ?: candidates.firstNotNullOfOrNull { faviconBitmapCache.get(it) }
+        )
     }
 
     LaunchedEffect(cacheKey) {
-        if (bitmap == null && candidates.isNotEmpty()) {
-            val loaded = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                for (url in candidates) {
-                    faviconBitmapCache.get(url)?.let { return@withContext it }
-                    val bmp = fetchFaviconBitmap(url)
-                    if (bmp != null) {
-                        faviconBitmapCache.put(url, bmp)
-                        faviconBitmapCache.put(cacheKey, bmp)
-                        return@withContext bmp
-                    }
-                }
-                null
-            }
+        if (bitmap == null && (candidates.isNotEmpty() || !item.siteIcon.isNullOrBlank())) {
+            val loaded = loadFaviconCoalesced(cacheKey, hostKey, item.siteIcon, candidates).await()
             if (loaded != null) {
                 bitmap = loaded
             }

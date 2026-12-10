@@ -1,5 +1,6 @@
 import Foundation
 import SwiftUI
+import UIKit
 
 enum ApiProtocol: String, Codable, CaseIterable, Identifiable {
     case openai
@@ -51,6 +52,14 @@ enum ThemePreference: String, Codable, CaseIterable, Identifiable {
     var colorScheme: ColorScheme? {
         switch self {
         case .system: nil
+        case .light: .light
+        case .dark: .dark
+        }
+    }
+
+    var uiInterfaceStyle: UIUserInterfaceStyle {
+        switch self {
+        case .system: .unspecified
         case .light: .light
         case .dark: .dark
         }

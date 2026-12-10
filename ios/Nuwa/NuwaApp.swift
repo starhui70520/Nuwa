@@ -36,8 +36,17 @@ struct NuwaApp: App {
             }
             .environment(\.nuwaFontScale, settings.effectiveFontScale)
             .environment(\.nuwaVisualTier, settings.effectiveVisualTier)
-            .preferredColorScheme(settings.themePreference.colorScheme)
             .tint(Color.nuwaBrand)
+            .background(
+                NuwaWindowStyleApplier(preference: settings.themePreference)
+                    .frame(width: 0, height: 0)
+            )
+            .onAppear {
+                Self.applyWindowUserInterfaceStyle(settings.themePreference)
+            }
+            .nuwaOnChange(of: settings.themePreference) { nextPref in
+                Self.applyWindowUserInterfaceStyle(nextPref)
+            }
             .task {
                 guard !NuwaUITestMode.isStressTestEnabled else { return }
                 updateMonitor.start()
@@ -100,6 +109,81 @@ struct NuwaApp: App {
                     Text(notes.isEmpty ? summary : "\(summary)\n\(notes)")
                 }
             }
+        }
+    }
+
+    @MainActor
+    static func applyWindowUserInterfaceStyle(_ preference: ThemePreference, preferredWindow: UIWindow? = nil) {
+        let style = preference.uiInterfaceStyle
+        var windows: [UIWindow] = []
+        if let preferredWindow {
+            windows.append(preferredWindow)
+        }
+        for scene in UIApplication.shared.connectedScenes {
+            guard let windowScene = scene as? UIWindowScene else { continue }
+            for window in windowScene.windows where !windows.contains(where: { $0 === window }) {
+                windows.append(window)
+            }
+        }
+        for window in windows {
+            if window.overrideUserInterfaceStyle != style {
+                window.overrideUserInterfaceStyle = style
+            }
+            applyUserInterfaceStyle(style, to: window.rootViewController)
+        }
+    }
+
+    @MainActor
+    private static func applyUserInterfaceStyle(_ style: UIUserInterfaceStyle, to viewController: UIViewController?) {
+        guard let viewController else { return }
+        if viewController.overrideUserInterfaceStyle != style {
+            viewController.overrideUserInterfaceStyle = style
+            viewController.setNeedsStatusBarAppearanceUpdate()
+        }
+        for child in viewController.children {
+            applyUserInterfaceStyle(style, to: child)
+        }
+        if let presented = viewController.presentedViewController {
+            applyUserInterfaceStyle(style, to: presented)
+        }
+    }
+}
+
+/// Applies `ThemePreference` directly to the host `UIWindow` and presented view controllers on mount
+/// and preference updates, avoiding SwiftUI's `.preferredColorScheme` sheet propagation bug when
+/// toggling directly between `.light` and `.dark` (or returning to `.system`).
+struct NuwaWindowStyleApplier: UIViewRepresentable {
+    let preference: ThemePreference
+
+    func makeUIView(context: Context) -> StyleObserverView {
+        let view = StyleObserverView()
+        view.preference = preference
+        return view
+    }
+
+    func updateUIView(_ uiView: StyleObserverView, context: Context) {
+        uiView.preference = preference
+        NuwaApp.applyWindowUserInterfaceStyle(preference, preferredWindow: uiView.window)
+    }
+
+    final class StyleObserverView: UIView {
+        var preference: ThemePreference = .system
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            isUserInteractionEnabled = false
+            isHidden = true
+            backgroundColor = .clear
+        }
+
+        required init?(coder: NSCoder) {
+            fatalError("init(coder:) has not been implemented")
+        }
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            guard let window else { return }
+            NuwaApp.applyWindowUserInterfaceStyle(preference, preferredWindow: window)
         }
     }
 }
