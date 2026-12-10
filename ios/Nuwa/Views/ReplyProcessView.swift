@@ -707,7 +707,7 @@ private final class NuwaFaviconLoader {
     func load(for item: WebSearchResultItem) async -> UIImage? {
         if let hit = cachedImage(for: item) { return hit }
         let key = cacheKey(for: item)
-        let hostKey = webURL(item.url)?.host?.lowercased().map { "host:\($0)" }
+        let hostKey: String? = webURL(item.url)?.host.map { "host:\($0.lowercased())" }
 
         if let inlineImg = NuwaFaviconDecoder.decodeDataURI(item.siteIcon) {
             store(inlineImg, key: key, hostKey: hostKey)
