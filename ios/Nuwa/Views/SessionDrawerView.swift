@@ -79,8 +79,27 @@ struct SessionDrawerView: View {
         let totalCount: Int
     }
 
-    /// Slices pre-grouped buckets to `visibleRowLimit` in O(visibleRowLimit) time (~0.02ms),
-    /// preventing SwiftUI `LazyVStack` from building/diffing 50,000 `ForEach` identities on every open.
+    /// Materializes at most `visibleRowLimit` rows from zero-copy `SessionBucketSlice` ranges (~0.02ms, ~120 structs
+    /// instead of duplicating 50,000 `SessionSummaryItem`s in RAM).
+    private func windowedGroups(from slices: [SessionBucketSlice], summaries: [SessionSummaryItem]) -> WindowedGroups {
+        guard !slices.isEmpty, !summaries.isEmpty else {
+            return WindowedGroups(buckets: [], renderedCount: 0, totalCount: 0)
+        }
+        let cap = max(Self.initialVisibleRows, visibleRowLimit)
+        var result: [SessionBucket] = []
+        var remaining = cap
+        for slice in slices {
+            if remaining <= 0 { break }
+            let lower = max(0, min(slice.range.lowerBound, summaries.count))
+            let upper = max(lower, min(slice.range.upperBound, summaries.count))
+            guard upper > lower else { continue }
+            let take = min(remaining, upper - lower)
+            result.append(SessionBucket(kind: slice.kind, sessions: Array(summaries[lower..<(lower + take)])))
+            remaining -= take
+        }
+        return WindowedGroups(buckets: result, renderedCount: cap - remaining, totalCount: summaries.count)
+    }
+
     private func windowedGroups(from sourceBuckets: [SessionBucket], totalCount: Int) -> WindowedGroups {
         guard !sourceBuckets.isEmpty else {
             return WindowedGroups(buckets: [], renderedCount: 0, totalCount: 0)
@@ -124,13 +143,12 @@ struct SessionDrawerView: View {
     }
 
     var body: some View {
-        let activeSourceBuckets: [SessionBucket] = query.isEmpty
-            ? listStore.defaultBuckets
-            : (searchResult?.query == query ? (searchResult?.buckets ?? []) : [])
-        let activeTotalCount = query.isEmpty
-            ? listStore.summaries.count
-            : (searchResult?.query == query ? (searchResult?.totalCount ?? 0) : 0)
-        let windowed = windowedGroups(from: activeSourceBuckets, totalCount: activeTotalCount)
+        let windowed: WindowedGroups = query.isEmpty
+            ? windowedGroups(from: listStore.defaultBucketSlices, summaries: listStore.summaries)
+            : windowedGroups(
+                from: searchResult?.query == query ? (searchResult?.buckets ?? []) : [],
+                totalCount: searchResult?.query == query ? (searchResult?.totalCount ?? 0) : 0
+            )
         let groups = windowed.buckets
         let selection = computeSelectionSnapshot()
         let validSelectedIds = selection.validIds
