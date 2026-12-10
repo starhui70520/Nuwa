@@ -34,9 +34,9 @@ struct ChatView: View {
     @State private var sessionExportBusyMode: ExportDestination?
 
     @State private var editingMessageId: UUID?
-    @State private var selectingTextTarget: MessageTextSelectSheetView?
     @State private var billingSheetTarget: ReplyBillingEstimate?
     @State private var searchPanelResults: [WebSearchResultItem]?
+    @State private var searchPanelHighlightIndex: Int?
     @State private var previewImage: UIImage?
 
     @State private var scrollToTopToken = 0
@@ -106,7 +106,7 @@ struct ChatView: View {
                             compactOpen: $drawerOpen,
                             gestureEnabled: !settings.showMigrationPrompt && !showSettings &&
                                 !showContextMemory && exportingSessionTarget == nil && exportingBatchIds == nil &&
-                                selectingTextTarget == nil && billingSheetTarget == nil && editingMessageId == nil && previewImage == nil,
+                                billingSheetTarget == nil && editingMessageId == nil && previewImage == nil,
                             hapticEnabled: UIDevice.current.userInterfaceIdiom == .phone && settings.hapticFeedbackEnabled,
                             dismissKeyboard: dismissKeyboardAndPanels
                         ) {
@@ -377,11 +377,6 @@ struct ChatView: View {
                 .environment(\.nuwaFontScale, fontScale)
                 .environment(\.nuwaVisualTier, visualTierValue)
             }
-            .sheet(item: $selectingTextTarget) { target in
-                target
-                    .environment(\.nuwaFontScale, fontScale)
-                    .environment(\.nuwaVisualTier, visualTierValue)
-            }
             .sheet(item: $billingSheetTarget) { estimate in
                 ReplyBillingSheetView(estimate: estimate, locale: settings.locale)
                     .environment(\.nuwaFontScale, fontScale)
@@ -485,8 +480,9 @@ struct ChatView: View {
             }
             .sheet(isPresented: searchResultsBinding) {
                 if let results = searchPanelResults {
-                    SearchSourcesPanel(items: results, locale: settings.locale) {
+                    SearchSourcesPanel(items: results, locale: settings.locale, highlightedIndex: searchPanelHighlightIndex) {
                         searchPanelResults = nil
+                        searchPanelHighlightIndex = nil
                     }
                     .environment(\.nuwaFontScale, fontScale)
                     .environment(\.nuwaVisualTier, visualTierValue)
@@ -1149,15 +1145,6 @@ struct ChatView: View {
                                     } label: {
                                         Label(L10n.t("copy", locale: settings.locale), systemImage: "doc.on.doc")
                                     }
-                                    Button {
-                                        selectingTextTarget = MessageTextSelectSheetView(
-                                            text: message.content,
-                                            locale: settings.locale,
-                                            onCopied: { chatStore.showToast(L10n.t("copied", locale: settings.locale)) }
-                                        )
-                                    } label: {
-                                        Label(settings.locale == .enUS ? "Select Text" : "自由选择文本", systemImage: "text.cursor")
-                                    }
                                 }
                         }
                     }
@@ -1237,7 +1224,10 @@ struct ChatView: View {
                                 disclosureOverrides[message.id] = next
                             }
                         },
-                        showResults: { searchPanelResults = $0 },
+                        showResults: {
+                            searchPanelHighlightIndex = nil
+                            searchPanelResults = $0
+                        },
                         onCopyCode: { _ in chatStore.showToast(L10n.t("copied", locale: settings.locale)) }
                     )
                     .id(message.id)
@@ -1247,9 +1237,16 @@ struct ChatView: View {
                     MarkdownMessageView(
                         text: displayText,
                         citations: reply.citations,
+                        searchSources: reply.sources,
                         fontSize: settings.effectiveChatFontSize,
                         isStreaming: message.isStreaming,
-                        onCopyCode: { _ in chatStore.showToast(L10n.t("copied", locale: settings.locale)) }
+                        onCopyCode: { _ in chatStore.showToast(L10n.t("copied", locale: settings.locale)) },
+                        onTapCitation: { citationNum in
+                            let panelList = reply.sources.isEmpty ? reply.results : reply.sources
+                            guard !panelList.isEmpty else { return }
+                            searchPanelHighlightIndex = citationNum
+                            searchPanelResults = panelList
+                        }
                     )
                     .equatable()
                 } else if compactingBeforeReply, let progress = compactingProgress {
@@ -1330,6 +1327,7 @@ struct ChatView: View {
                 if !message.isStreaming {
                     if !refused && !reply.results.isEmpty {
                         SearchSourcesButton(items: reply.results, locale: settings.locale) {
+                            searchPanelHighlightIndex = nil
                             searchPanelResults = reply.results
                         }
                     }
@@ -1343,8 +1341,9 @@ struct ChatView: View {
 
                     HStack(spacing: 6) {
                         if !displayText.isEmpty {
+                            let plainAnswer = reply.copyAnswer.isEmpty ? displayText : reply.copyAnswer
                             Button {
-                                UIPasteboard.general.string = displayText
+                                UIPasteboard.general.string = plainAnswer
                                 chatStore.showToast(L10n.t("copied", locale: settings.locale))
                             } label: {
                                 Image(systemName: "doc.on.doc")
@@ -1355,27 +1354,11 @@ struct ChatView: View {
                             }
                             .buttonStyle(NuwaTactileButtonStyle())
 
-                            Button {
-                                selectingTextTarget = MessageTextSelectSheetView(
-                                    text: displayText,
-                                    locale: settings.locale,
-                                    onCopied: { chatStore.showToast(L10n.t("copied", locale: settings.locale)) }
-                                )
-                            } label: {
-                                Image(systemName: "text.cursor")
-                                    .font(.system(size: 15))
-                                    .foregroundStyle(Color.nuwaLabelTertiary)
-                                    .frame(width: 30, height: 30)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(NuwaTactileButtonStyle())
-                            .accessibilityLabel(settings.locale == .enUS ? "Select Text" : "自由选择文本")
-
                             if !refused {
                                 MessageReadAloudButton(
                                     speech: speech,
                                     messageId: message.id,
-                                    text: displayText,
+                                    text: plainAnswer,
                                     settings: settings
                                 )
                             }

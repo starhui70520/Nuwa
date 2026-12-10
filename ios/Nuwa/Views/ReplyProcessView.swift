@@ -116,6 +116,13 @@ struct ReplyProcessView: View {
                     }
                 }
                 liveThinkingPreviewWindow
+            } else {
+                // Collapsed disclosure: keep top web search summary visible so "已搜索到 X 个网页" never vanishes.
+                ForEach(reply.steps) { step in
+                    if case .search = step.body {
+                        stepRow(step)
+                    }
+                }
             }
         }
     }
@@ -395,21 +402,47 @@ private struct PageStepRow: View {
 }
 
 private func webURL(_ value: String?) -> URL? {
-    guard let value, let url = URL(string: value), let scheme = url.scheme?.lowercased(),
+    guard let raw = value?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+    let normalized = raw.hasPrefix("//") ? "https:\(raw)" : raw
+    guard let url = URL(string: normalized), let scheme = url.scheme?.lowercased(),
           ["https", "http"].contains(scheme), url.host != nil else { return nil }
     return url
 }
 
+private func fallbackFaviconURL(for pageURL: String) -> URL? {
+    guard let url = webURL(pageURL), let host = url.host, !host.isEmpty else { return nil }
+    return URL(string: "https://\(host)/favicon.ico")
+}
+
 private struct SourceLogo: View {
     let item: WebSearchResultItem
+    @State private var useFallback = false
+
+    private var primaryURL: URL? { webURL(item.siteIcon) }
+    private var secondaryURL: URL? { fallbackFaviconURL(for: item.url) }
+    private var activeURL: URL? {
+        if !useFallback, let primaryURL { return primaryURL }
+        return secondaryURL
+    }
+
     var body: some View {
-        AsyncImage(url: webURL(item.siteIcon)) { phase in
-            if let image = phase.image {
+        AsyncImage(url: activeURL) { phase in
+            switch phase {
+            case .success(let image):
                 image.resizable().scaledToFill()
-            } else {
+                    .background(Color.white)
+            case .failure:
+                Image(systemName: "link").font(.system(size: 10)).foregroundStyle(Color.nuwaLabelTertiary)
+                    .onAppear {
+                        if !useFallback, primaryURL != nil, secondaryURL != nil, primaryURL != secondaryURL {
+                            useFallback = true
+                        }
+                    }
+            default:
                 Image(systemName: "link").font(.system(size: 10)).foregroundStyle(Color.nuwaLabelTertiary)
             }
         }
+        .id(activeURL?.absoluteString ?? item.url)
         .frame(width: 16, height: 16)
         .background(Color(.tertiarySystemFill), in: Circle())
         .clipShape(Circle())
@@ -453,13 +486,14 @@ struct SearchSourcesButton: View {
 struct SearchSourcesPanel: View {
     let items: [WebSearchResultItem]
     let locale: AppLocale
+    var highlightedIndex: Int? = nil
     let dismiss: () -> Void
     @Environment(\.nuwaFontScale) private var fontScale
 
     var body: some View {
         VStack(spacing: 0) {
             HStack {
-                Text(L10n.t("searchResults", locale: locale))
+                Text("\(L10n.t("searchResults", locale: locale))（\(items.count)）")
                     .font(NuwaFont.navTitle(fontScale))
                     .accessibilityAddTraits(.isHeader)
                 Spacer()
@@ -473,36 +507,64 @@ struct SearchSourcesPanel: View {
             }
             .padding(.leading, 20).padding(.trailing, 8)
             Divider()
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 6) {
-                    ForEach(Array(items.enumerated()), id: \.element.url) { index, item in
-                        if let url = webURL(item.url) {
-                            Link(destination: url) {
-                                VStack(alignment: .leading, spacing: 5) {
-                                    HStack(spacing: 6) {
-                                        Text("\(index + 1)").monospacedDigit()
-                                        SourceLogo(item: item)
-                                        Text(item.siteName ?? URLComponents(url: url, resolvingAgainstBaseURL: false)?.host ?? "").lineLimit(1)
-                                        if let age = item.pageAge, !age.isEmpty {
-                                            Text("·").accessibilityHidden(true)
-                                            Text(age).lineLimit(1)
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 6) {
+                        ForEach(Array(items.enumerated()), id: \.offset) { index, item in
+                            let num = index + 1
+                            let isHighlighted = highlightedIndex == num
+                            if let url = webURL(item.url) {
+                                Link(destination: url) {
+                                    VStack(alignment: .leading, spacing: 5) {
+                                        HStack(spacing: 6) {
+                                            Text("\(num)")
+                                                .monospacedDigit()
+                                                .font(NuwaFont.sized(10, weight: .bold, scale: fontScale))
+                                                .foregroundStyle(isHighlighted ? Color.white : Color.nuwaBrandText)
+                                                .frame(width: 18, height: 18)
+                                                .background(
+                                                    isHighlighted ? Color.nuwaBrand : Color.nuwaBrand.opacity(0.14),
+                                                    in: Circle()
+                                                )
+                                            SourceLogo(item: item)
+                                            Text(item.siteName ?? URLComponents(url: url, resolvingAgainstBaseURL: false)?.host?.replacingOccurrences(of: "^www\\.", with: "", options: .regularExpression) ?? "").lineLimit(1)
+                                            if let age = item.pageAge, !age.isEmpty {
+                                                Text("·").accessibilityHidden(true)
+                                                Text(age).lineLimit(1)
+                                            }
+                                        }
+                                        .font(NuwaFont.badge(fontScale)).foregroundStyle(Color.nuwaLabelTertiary)
+                                        Text(item.title.isEmpty ? item.url : item.title)
+                                            .font(NuwaFont.controlMedium(fontScale)).lineLimit(2)
+                                        if let snippet = item.snippet, !snippet.isEmpty {
+                                            Text(snippet).font(NuwaFont.caption(fontScale)).foregroundStyle(Color.nuwaLabelSecondary).lineLimit(3)
                                         }
                                     }
-                                    .font(NuwaFont.badge(fontScale)).foregroundStyle(Color.nuwaLabelTertiary)
-                                    Text(item.title.isEmpty ? item.url : item.title)
-                                        .font(NuwaFont.controlMedium(fontScale)).lineLimit(2)
-                                    if let snippet = item.snippet, !snippet.isEmpty {
-                                        Text(snippet).font(NuwaFont.caption(fontScale)).foregroundStyle(Color.nuwaLabelSecondary).lineLimit(3)
-                                    }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(12)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                            .fill(isHighlighted ? Color.nuwaBrand.opacity(0.08) : Color.clear)
+                                    )
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                            .stroke(isHighlighted ? Color.nuwaBrand.opacity(0.45) : Color.clear, lineWidth: 1)
+                                    )
+                                    .contentShape(Rectangle())
                                 }
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(12)
-                                .contentShape(Rectangle())
+                                .id(num)
                             }
                         }
                     }
+                    .padding(8)
                 }
-                .padding(8)
+                .onAppear {
+                    if let target = highlightedIndex, target >= 1, target <= items.count {
+                        DispatchQueue.main.async {
+                            proxy.scrollTo(target, anchor: .center)
+                        }
+                    }
+                }
             }
         }
         .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.99, showHighlightFill: true))

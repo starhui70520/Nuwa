@@ -17,7 +17,15 @@ private struct MarkdownBlock: Identifiable {
 
     let id: Int
     let signature: UInt64
+    let hasCitations: Bool
     let kind: Kind
+
+    init(id: Int, signature: UInt64, hasCitations: Bool = false, kind: Kind) {
+        self.id = id
+        self.signature = signature
+        self.hasCitations = hasCitations
+        self.kind = kind
+    }
 }
 
 private final class CachedMarkdownBlocks: NSObject {
@@ -90,6 +98,7 @@ private enum MarkdownParseCache {
 
     private struct StreamingPrefixEntry {
         let darkMode: Bool
+        let maxCitationIndex: Int
         let prefixUTF8Count: Int
         let prefix: String
         let blocks: [MarkdownBlock]
@@ -104,21 +113,21 @@ private enum MarkdownParseCache {
         streamPrefixLock.unlock()
     }
 
-    static func parse(_ rawInput: String, isStreaming: Bool, darkMode: Bool) -> [MarkdownBlock] {
-        let prefix = darkMode ? "D" : "L"
+    static func parse(_ rawInput: String, isStreaming: Bool, darkMode: Bool, maxCitationIndex: Int = 0) -> [MarkdownBlock] {
+        let prefix = "\(darkMode ? "D" : "L"):\(maxCitationIndex)"
         if isStreaming {
-            return parseStreaming(rawInput, darkMode: darkMode)
+            return parseStreaming(rawInput, darkMode: darkMode, maxCitationIndex: maxCitationIndex)
         }
         let key = compactKey(prefix: prefix, text: rawInput)
         if let hit = cache.object(forKey: key) {
             return hit.blocks
         }
-        let parsed = parseBlocks(rawInput, isStreaming: false, darkMode: darkMode, startId: 0).blocks
+        let parsed = parseBlocks(rawInput, isStreaming: false, darkMode: darkMode, maxCitationIndex: maxCitationIndex, startId: 0).blocks
         cache.setObject(CachedMarkdownBlocks(parsed), forKey: key, cost: max(256, rawInput.utf8.count * 10))
         return parsed
     }
 
-    private static func parseStreaming(_ rawInput: String, darkMode: Bool) -> [MarkdownBlock] {
+    private static func parseStreaming(_ rawInput: String, darkMode: Bool, maxCitationIndex: Int) -> [MarkdownBlock] {
         let normalized = rawInput.contains("\r")
             ? rawInput.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
             : rawInput
@@ -126,6 +135,7 @@ private enum MarkdownParseCache {
         streamPrefixLock.lock()
         let matchedIndex = streamPrefixSlots.firstIndex { slot in
             slot.darkMode == darkMode
+                && slot.maxCitationIndex == maxCitationIndex
                 && normalized.utf8.count >= slot.prefixUTF8Count
                 && normalized.hasPrefix(slot.prefix)
         }
@@ -135,7 +145,7 @@ private enum MarkdownParseCache {
         if let slot = matchedSlot {
             let splitIdx = normalized.utf8.index(normalized.utf8.startIndex, offsetBy: slot.prefixUTF8Count)
             let tail = String(normalized[splitIdx...])
-            let tailParsed = parseBlocks(tail, isStreaming: true, darkMode: darkMode, startId: slot.blocks.count)
+            let tailParsed = parseBlocks(tail, isStreaming: true, darkMode: darkMode, maxCitationIndex: maxCitationIndex, startId: slot.blocks.count)
             var combined = slot.blocks
             combined.reserveCapacity(slot.blocks.count + tailParsed.blocks.count)
             combined.append(contentsOf: tailParsed.blocks)
@@ -146,6 +156,7 @@ private enum MarkdownParseCache {
                 let totalFrozenCount = slot.blocks.count + tailParsed.checkpointBlockCount
                 let updatedEntry = StreamingPrefixEntry(
                     darkMode: darkMode,
+                    maxCitationIndex: maxCitationIndex,
                     prefixUTF8Count: newPrefix.utf8.count,
                     prefix: newPrefix,
                     blocks: Array(combined.prefix(totalFrozenCount))
@@ -155,12 +166,13 @@ private enum MarkdownParseCache {
             return combined
         }
 
-        let fullParsed = parseBlocks(normalized, isStreaming: true, darkMode: darkMode, startId: 0)
+        let fullParsed = parseBlocks(normalized, isStreaming: true, darkMode: darkMode, maxCitationIndex: maxCitationIndex, startId: 0)
         if fullParsed.checkpointBlockCount > 0 && fullParsed.checkpointUTF8Offset > 0 {
             let splitIdx = normalized.utf8.index(normalized.utf8.startIndex, offsetBy: fullParsed.checkpointUTF8Offset)
             let frozenPrefix = String(normalized[..<splitIdx])
             let entry = StreamingPrefixEntry(
                 darkMode: darkMode,
+                maxCitationIndex: maxCitationIndex,
                 prefixUTF8Count: frozenPrefix.utf8.count,
                 prefix: frozenPrefix,
                 blocks: Array(fullParsed.blocks.prefix(fullParsed.checkpointBlockCount))
@@ -174,7 +186,9 @@ private enum MarkdownParseCache {
         streamPrefixLock.lock()
         defer { streamPrefixLock.unlock() }
         if let replacingPrefix,
-           let idx = streamPrefixSlots.firstIndex(where: { $0.darkMode == entry.darkMode && $0.prefix == replacingPrefix }) {
+           let idx = streamPrefixSlots.firstIndex(where: {
+               $0.darkMode == entry.darkMode && $0.maxCitationIndex == entry.maxCitationIndex && $0.prefix == replacingPrefix
+           }) {
             streamPrefixSlots[idx] = entry
             return
         }
@@ -207,27 +221,35 @@ private enum MarkdownParseCache {
         return raw.utf8.withContiguousStorageIfAvailable(check) ?? Array(raw.utf8).withUnsafeBufferPointer(check)
     }
 
-    static func inlineAttributed(_ rawInput: String, cacheable: Bool = true, darkMode: Bool = false) -> AttributedString {
-        let raw = cleanCitationTags(rawInput)
+    static func inlineAttributed(
+        _ rawInput: String,
+        cacheable: Bool = true,
+        darkMode: Bool = false,
+        maxCitationIndex: Int = 0
+    ) -> (attributed: AttributedString, hasCitations: Bool) {
+        let prepared = rewriteCitationTagsToLinks(rawInput, maxCitationIndex: maxCitationIndex)
+        let raw = prepared.text
         // Fast path: plain text with zero Markdown/LaTeX/link characters bypasses cmark + inlineCache entirely.
-        if !mayContainInlineMarkdown(raw) {
-            return AttributedString(raw)
+        if !prepared.hasCitations && !mayContainInlineMarkdown(raw) {
+            return (AttributedString(raw), false)
         }
-        let key = compactKey(prefix: darkMode ? "D" : "L", text: raw)
-        if let cached = inlineCache.object(forKey: key) { return cached.value }
+        let key = compactKey(prefix: "\(darkMode ? "D" : "L"):\(maxCitationIndex)", text: rawInput)
+        if let cached = inlineCache.object(forKey: key) {
+            return (cached.value, prepared.hasCitations)
+        }
 
         let styled: AttributedString
         if raw.contains("\\(") || raw.contains("$") {
             styled = parseInlineWithLatex(raw, darkMode: darkMode)
         } else {
             let parsed = (try? AttributedString(markdown: raw, options: inlineOptions)) ?? AttributedString(raw)
-            styled = styleInlineCodeRuns(parsed)
+            styled = styleInlineRuns(parsed, darkMode: darkMode)
         }
 
         if cacheable {
             inlineCache.setObject(CachedInlineMarkdown(styled), forKey: key, cost: max(128, raw.utf8.count * 8))
         }
-        return styled
+        return (styled, prepared.hasCitations)
     }
 
     /// Splits inline `$...$` and `\(...\)` math spans out of Markdown text (never touching backtick code spans
@@ -242,7 +264,7 @@ private enum MarkdownParseCache {
         func flushMarkdown() {
             guard !mdBuf.isEmpty else { return }
             let parsed = (try? AttributedString(markdown: mdBuf, options: inlineOptions)) ?? AttributedString(mdBuf)
-            result.append(styleInlineCodeRuns(parsed))
+            result.append(styleInlineRuns(parsed, darkMode: darkMode))
             mdBuf.removeAll(keepingCapacity: true)
         }
 
@@ -335,21 +357,38 @@ private enum MarkdownParseCache {
         return nil
     }
 
-    /// Styles inline `code` runs as distinct rounded-feeling highlight pills (matching theme.css inline-code bubble).
-    private static func styleInlineCodeRuns(_ source: AttributedString) -> AttributedString {
-        var hasCode = false
+    /// Styles inline `code` runs and `nuwa-citation://N` inline citation badges cleanly.
+    private static func styleInlineRuns(_ source: AttributedString, darkMode: Bool) -> AttributedString {
+        var needsTransform = false
         for run in source.runs {
-            if run.inlinePresentationIntent?.contains(.code) == true {
-                hasCode = true
+            if run.inlinePresentationIntent?.contains(.code) == true || run.link?.scheme == "nuwa-citation" {
+                needsTransform = true
                 break
             }
         }
-        guard hasCode else { return source }
+        guard needsTransform else { return source }
 
         var result = AttributedString()
         for run in source.runs {
             var segment = AttributedString(source[run.range])
-            if run.inlinePresentationIntent?.contains(.code) == true {
+            if run.link?.scheme == "nuwa-citation" {
+                let numStr = String(segment.characters)
+                var spacer = AttributedString("\u{200A}")
+                spacer.font = .system(size: 8)
+                var badge = AttributedString("\u{2009}\(numStr)\u{2009}")
+                badge.link = run.link
+                badge.font = .system(size: 10, weight: .semibold, design: .monospaced)
+                badge.baselineOffset = 4
+                badge.foregroundColor = darkMode
+                    ? Color(red: 229/255, green: 231/255, blue: 235/255)
+                    : Color(red: 71/255, green: 85/255, blue: 105/255)
+                badge.backgroundColor = darkMode
+                    ? Color.white.opacity(0.14)
+                    : Color(red: 236/255, green: 239/255, blue: 245/255)
+                result.append(spacer)
+                result.append(badge)
+                result.append(spacer)
+            } else if run.inlinePresentationIntent?.contains(.code) == true {
                 var pad = AttributedString("\u{2009}")
                 pad.inlinePresentationIntent = .code
                 pad.backgroundColor = Color.nuwaInlineCodeFill
@@ -365,12 +404,62 @@ private enum MarkdownParseCache {
         return result
     }
 
-    private static func cleanCitationTags(_ input: String) -> String {
-        guard let regex = citationRegex, input.contains("[citation:") else {
-            return input
+    /// Rewrites `[citation:N]` outside inline backtick code spans into `[N](nuwa-citation://N)` links
+    /// when `N` is within `1...maxCitationIndex`, and strips unmatched `[citation:N]` tags cleanly
+    /// (matching `chat-demo/src/services/markdown/parse.ts`).
+    private static func rewriteCitationTagsToLinks(_ input: String, maxCitationIndex: Int) -> (text: String, hasCitations: Bool) {
+        guard input.contains("[citation:") else {
+            return (input, false)
         }
-        let range = NSRange(input.startIndex..., in: input)
-        return regex.stringByReplacingMatches(in: input, range: range, withTemplate: " [$1]")
+        let chars = Array(input)
+        let n = chars.count
+        var out = ""
+        out.reserveCapacity(input.count + 24)
+        var i = 0
+        var inCodeTicks = 0
+        var hasCitations = false
+        let prefix: [Character] = Array("[citation:")
+
+        while i < n {
+            if chars[i] == "`" {
+                var ticks = 0
+                while i + ticks < n && chars[i + ticks] == "`" { ticks += 1 }
+                if inCodeTicks == 0 {
+                    inCodeTicks = ticks
+                } else if inCodeTicks == ticks {
+                    inCodeTicks = 0
+                }
+                for _ in 0..<ticks { out.append("`") }
+                i += ticks
+                continue
+            }
+            if inCodeTicks == 0 && chars[i] == "[" && i + prefix.count < n {
+                var matchesPrefix = true
+                for k in 0..<prefix.count {
+                    if chars[i + k] != prefix[k] {
+                        matchesPrefix = false
+                        break
+                    }
+                }
+                if matchesPrefix {
+                    var j = i + prefix.count
+                    let numStart = j
+                    while j < n && chars[j] >= "0" && chars[j] <= "9" { j += 1 }
+                    if j > numStart && j < n && chars[j] == "]" {
+                        let numVal = Int(String(chars[numStart..<j])) ?? 0
+                        if maxCitationIndex > 0 && numVal >= 1 && numVal <= maxCitationIndex {
+                            out += "[\(numVal)](nuwa-citation://\(numVal))"
+                            hasCitations = true
+                        }
+                        i = j + 1
+                        continue
+                    }
+                }
+            }
+            out.append(chars[i])
+            i += 1
+        }
+        return (out, hasCitations)
     }
 
     private struct FenceInfo {
@@ -439,6 +528,7 @@ private enum MarkdownParseCache {
         _ input: String,
         isStreaming: Bool,
         darkMode: Bool,
+        maxCitationIndex: Int = 0,
         startId: Int = 0
     ) -> ParsedBlockBatch {
         var result: [MarkdownBlock] = []
@@ -465,10 +555,12 @@ private enum MarkdownParseCache {
             let joined = paraBuf.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
             if !joined.isEmpty {
                 let canCache = !isStreaming || closed
+                let parsed = inlineAttributed(joined, cacheable: canCache, darkMode: darkMode, maxCitationIndex: maxCitationIndex)
                 result.append(MarkdownBlock(
                     id: nextId,
-                    signature: hash64(joined, seed: 0x200),
-                    kind: .paragraph(attributed: inlineAttributed(joined, cacheable: canCache, darkMode: darkMode))
+                    signature: hash64(joined, seed: 0x200 &+ UInt64(maxCitationIndex)),
+                    hasCitations: parsed.hasCitations,
+                    kind: .paragraph(attributed: parsed.attributed)
                 ))
                 nextId += 1
             }
@@ -632,13 +724,13 @@ private enum MarkdownParseCache {
                     idx += 1
                 }
                 let canCacheCells = !isStreaming || (idx < lines.count)
-                let parsedHeaders = headers.map { inlineAttributed($0, cacheable: canCacheCells, darkMode: darkMode) }
+                let parsedHeaders = headers.map { inlineAttributed($0, cacheable: canCacheCells, darkMode: darkMode, maxCitationIndex: maxCitationIndex).attributed }
                 let parsedRows = rows.map { row in
-                    row.map { inlineAttributed($0, cacheable: canCacheCells, darkMode: darkMode) }
+                    row.map { inlineAttributed($0, cacheable: canCacheCells, darkMode: darkMode, maxCitationIndex: maxCitationIndex).attributed }
                 }
                 result.append(MarkdownBlock(
                     id: nextId,
-                    signature: tableSignature(headers: headers, rows: rows),
+                    signature: tableSignature(headers: headers, rows: rows) ^ UInt64(maxCitationIndex),
                     kind: .table(headers: parsedHeaders, rows: parsedRows)
                 ))
                 nextId += 1
@@ -670,10 +762,12 @@ private enum MarkdownParseCache {
                     flushParagraph()
                     let content = String(trimmed.dropFirst(level + 1)).trimmingCharacters(in: .whitespaces)
                     let canCache = !isStreaming || (idx + 1 < lines.count)
+                    let parsed = inlineAttributed(content, cacheable: canCache, darkMode: darkMode, maxCitationIndex: maxCitationIndex)
                     result.append(MarkdownBlock(
                         id: nextId,
-                        signature: hash64(content, seed: 0x100 &+ UInt64(level)),
-                        kind: .heading(level: level, attributed: inlineAttributed(content, cacheable: canCache, darkMode: darkMode))
+                        signature: hash64(content, seed: 0x100 &+ UInt64(level) &+ UInt64(maxCitationIndex << 4)),
+                        hasCitations: parsed.hasCitations,
+                        kind: .heading(level: level, attributed: parsed.attributed)
                     ))
                     nextId += 1
                     idx += 1
@@ -698,10 +792,12 @@ private enum MarkdownParseCache {
                 }
                 let canCache = !isStreaming || (idx < lines.count)
                 let joinedQuote = quoteLines.joined(separator: "\n")
+                let parsed = inlineAttributed(joinedQuote, cacheable: canCache, darkMode: darkMode, maxCitationIndex: maxCitationIndex)
                 result.append(MarkdownBlock(
                     id: nextId,
-                    signature: hash64(joinedQuote, seed: 0x400),
-                    kind: .blockquote(attributed: inlineAttributed(joinedQuote, cacheable: canCache, darkMode: darkMode))
+                    signature: hash64(joinedQuote, seed: 0x400 &+ UInt64(maxCitationIndex)),
+                    hasCitations: parsed.hasCitations,
+                    kind: .blockquote(attributed: parsed.attributed)
                 ))
                 nextId += 1
                 continue
@@ -711,10 +807,12 @@ private enum MarkdownParseCache {
                 flushParagraph()
                 let content = String(trimmed.dropFirst(2))
                 let canCache = !isStreaming || (idx + 1 < lines.count)
+                let parsed = inlineAttributed(content, cacheable: canCache, darkMode: darkMode, maxCitationIndex: maxCitationIndex)
                 result.append(MarkdownBlock(
                     id: nextId,
-                    signature: hash64(content, seed: 0x301),
-                    kind: .listItem(marker: "•", attributed: inlineAttributed(content, cacheable: canCache, darkMode: darkMode))
+                    signature: hash64(content, seed: 0x301 &+ UInt64(maxCitationIndex)),
+                    hasCitations: parsed.hasCitations,
+                    kind: .listItem(marker: "•", attributed: parsed.attributed)
                 ))
                 nextId += 1
                 idx += 1
@@ -731,10 +829,12 @@ private enum MarkdownParseCache {
                 let afterSpace = trimmed.index(dotIdx, offsetBy: 2)
                 let content = String(trimmed[afterSpace...])
                 let canCache = !isStreaming || (idx + 1 < lines.count)
+                let parsed = inlineAttributed(content, cacheable: canCache, darkMode: darkMode, maxCitationIndex: maxCitationIndex)
                 result.append(MarkdownBlock(
                     id: nextId,
-                    signature: hash64(content, seed: hash64(marker, seed: 0x302)),
-                    kind: .listItem(marker: marker, attributed: inlineAttributed(content, cacheable: canCache, darkMode: darkMode))
+                    signature: hash64(content, seed: hash64(marker, seed: 0x302 &+ UInt64(maxCitationIndex))),
+                    hasCitations: parsed.hasCitations,
+                    kind: .listItem(marker: marker, attributed: parsed.attributed)
                 ))
                 nextId += 1
                 idx += 1
@@ -839,9 +939,11 @@ struct MarkdownMessageView: View, Equatable {
 
     let text: String
     let citations: [TextCitation]
+    let searchSources: [WebSearchResultItem]
     let fontSize: Double
     let isStreaming: Bool
     let onCopyCode: (String) -> Void
+    let onTapCitation: ((Int) -> Void)?
 
     @Environment(\.openURL) private var openURL
     @Environment(\.colorScheme) private var colorScheme
@@ -849,20 +951,41 @@ struct MarkdownMessageView: View, Equatable {
 
     static func == (lhs: MarkdownMessageView, rhs: MarkdownMessageView) -> Bool {
         lhs.text == rhs.text && lhs.fontSize == rhs.fontSize && lhs.citations == rhs.citations
+            && lhs.searchSources.count == rhs.searchSources.count
             && lhs.isStreaming == rhs.isStreaming
     }
 
-    init(text: String, citations: [TextCitation] = [], fontSize: Double, isStreaming: Bool = false, onCopyCode: @escaping (String) -> Void) {
+    init(
+        text: String,
+        citations: [TextCitation] = [],
+        searchSources: [WebSearchResultItem] = [],
+        fontSize: Double,
+        isStreaming: Bool = false,
+        onCopyCode: @escaping (String) -> Void,
+        onTapCitation: ((Int) -> Void)? = nil
+    ) {
         self.text = text
         self.citations = citations
+        self.searchSources = searchSources
         self.fontSize = fontSize
         self.isStreaming = isStreaming
         self.onCopyCode = onCopyCode
+        self.onTapCitation = onTapCitation
+    }
+
+    private func handleCitationTap(_ index: Int) {
+        if let onTapCitation {
+            onTapCitation(index)
+        } else if index >= 1 && index <= searchSources.count,
+                  let url = URL(string: searchSources[index - 1].url) {
+            openURL(url)
+        }
     }
 
     var body: some View {
         let darkMode = colorScheme == .dark
-        let blocks = MarkdownParseCache.parse(text, isStreaming: isStreaming, darkMode: darkMode)
+        let maxCitationIndex = searchSources.count
+        let blocks = MarkdownParseCache.parse(text, isStreaming: isStreaming, darkMode: darkMode, maxCitationIndex: maxCitationIndex)
         let lastBlockId = blocks.last?.id
         VStack(alignment: .leading, spacing: 8) {
             ForEach(blocks) { block in
@@ -872,12 +995,13 @@ struct MarkdownMessageView: View, Equatable {
                     darkMode: darkMode,
                     blockIsLiveTail: isStreaming && block.id == lastBlockId,
                     selectionEnabled: !isStreaming,
-                    onCopyCode: onCopyCode
+                    onCopyCode: onCopyCode,
+                    onTapCitation: handleCitationTap
                 )
                 .equatable()
             }
 
-            if !citations.isEmpty {
+            if searchSources.isEmpty && !citations.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
                         ForEach(Array(citations.prefix(8).enumerated()), id: \.offset) { idx, cite in
@@ -920,43 +1044,97 @@ private struct MarkdownBlockRowView: View, Equatable {
     let blockIsLiveTail: Bool
     let selectionEnabled: Bool
     let onCopyCode: (String) -> Void
+    let onTapCitation: (Int) -> Void
+
+    @Environment(\.openURL) private var openURL
 
     static func == (lhs: MarkdownBlockRowView, rhs: MarkdownBlockRowView) -> Bool {
         lhs.block.id == rhs.block.id
             && lhs.block.signature == rhs.block.signature
+            && lhs.block.hasCitations == rhs.block.hasCitations
             && lhs.fontSize == rhs.fontSize
             && lhs.darkMode == rhs.darkMode
             && lhs.blockIsLiveTail == rhs.blockIsLiveTail
             && lhs.selectionEnabled == rhs.selectionEnabled
     }
 
+    @ViewBuilder
+    private func richInlineView(
+        attributed: AttributedString,
+        textFontSize: CGFloat,
+        weight: UIFont.Weight,
+        swiftUIWeight: Font.Weight,
+        baseColor: Color,
+        uiTextColor: UIColor,
+        lineSpacing: CGFloat
+    ) -> some View {
+        if block.hasCitations {
+            if #available(iOS 16.0, *) {
+                CitationRichTextView(
+                    attributed: attributed,
+                    fontSize: textFontSize,
+                    weight: weight,
+                    textColor: uiTextColor,
+                    lineSpacing: lineSpacing,
+                    darkMode: darkMode,
+                    onTapCitation: onTapCitation,
+                    onOpenURL: { openURL($0) }
+                )
+            } else {
+                Text(attributed)
+                    .font(.system(size: textFontSize, weight: swiftUIWeight))
+                    .foregroundStyle(baseColor)
+                    .lineSpacing(lineSpacing)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .environment(\.openURL, OpenURLAction { url in
+                        if url.scheme == "nuwa-citation", let host = url.host, let num = Int(host) {
+                            onTapCitation(num)
+                            return .handled
+                        }
+                        openURL(url)
+                        return .handled
+                    })
+            }
+        } else {
+            StreamingFadeTextView(
+                attributed: attributed,
+                signature: block.signature,
+                baseColor: baseColor,
+                isLiveTail: blockIsLiveTail
+            )
+            .font(.system(size: textFontSize, weight: swiftUIWeight))
+            .foregroundStyle(baseColor)
+            .lineSpacing(lineSpacing)
+            .modifier(ConditionalTextSelection(enabled: selectionEnabled))
+            .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
     var body: some View {
         switch block.kind {
         case .heading(let level, let attributed):
             let size: CGFloat = level == 1 ? fontSize * 1.5 : (level == 2 ? fontSize * 1.375 : (level == 3 ? fontSize * 1.25 : fontSize))
-            StreamingFadeTextView(
+            richInlineView(
                 attributed: attributed,
-                signature: block.signature,
+                textFontSize: size,
+                weight: level <= 3 ? .bold : .semibold,
+                swiftUIWeight: level <= 3 ? .bold : .semibold,
                 baseColor: Color.nuwaLabelPrimary,
-                isLiveTail: blockIsLiveTail
+                uiTextColor: UIColor(Color.nuwaLabelPrimary),
+                lineSpacing: max(3, size * 0.2)
             )
-            .font(.system(size: size, weight: level <= 3 ? .bold : .semibold))
-            .foregroundStyle(Color.nuwaLabelPrimary)
             .padding(.top, 4)
-            .modifier(ConditionalTextSelection(enabled: selectionEnabled))
 
         case .paragraph(let attributed):
-            StreamingFadeTextView(
+            richInlineView(
                 attributed: attributed,
-                signature: block.signature,
+                textFontSize: CGFloat(fontSize),
+                weight: .regular,
+                swiftUIWeight: .regular,
                 baseColor: Color.nuwaLabelPrimary,
-                isLiveTail: blockIsLiveTail
+                uiTextColor: UIColor(Color.nuwaLabelPrimary),
+                lineSpacing: max(4, fontSize * 0.375)
             )
-            .font(.system(size: fontSize))
-            .foregroundStyle(Color.nuwaLabelPrimary)
-            .lineSpacing(max(4, fontSize * 0.375))
-            .modifier(ConditionalTextSelection(enabled: selectionEnabled))
-            .fixedSize(horizontal: false, vertical: true)
 
         case .listItem(let marker, let attributed):
             HStack(alignment: .top, spacing: 8) {
@@ -964,17 +1142,15 @@ private struct MarkdownBlockRowView: View, Equatable {
                     .font(.system(size: fontSize, weight: .semibold))
                     .foregroundStyle(Color.nuwaLabelSecondary)
                     .frame(minWidth: 16, alignment: .trailing)
-                StreamingFadeTextView(
+                richInlineView(
                     attributed: attributed,
-                    signature: block.signature,
+                    textFontSize: CGFloat(fontSize),
+                    weight: .regular,
+                    swiftUIWeight: .regular,
                     baseColor: Color.nuwaLabelPrimary,
-                    isLiveTail: blockIsLiveTail
+                    uiTextColor: UIColor(Color.nuwaLabelPrimary),
+                    lineSpacing: max(4, fontSize * 0.375)
                 )
-                .font(.system(size: fontSize))
-                .foregroundStyle(Color.nuwaLabelPrimary)
-                .lineSpacing(max(4, fontSize * 0.375))
-                .modifier(ConditionalTextSelection(enabled: selectionEnabled))
-                .fixedSize(horizontal: false, vertical: true)
             }
 
         case .blockquote(let attributed):
@@ -982,17 +1158,15 @@ private struct MarkdownBlockRowView: View, Equatable {
                 RoundedRectangle(cornerRadius: 2)
                     .fill(Color.nuwaBrand.opacity(0.6))
                     .frame(width: 3)
-                StreamingFadeTextView(
+                richInlineView(
                     attributed: attributed,
-                    signature: block.signature,
+                    textFontSize: CGFloat(fontSize * 0.9375),
+                    weight: .regular,
+                    swiftUIWeight: .regular,
                     baseColor: Color.nuwaLabelSecondary,
-                    isLiveTail: blockIsLiveTail
+                    uiTextColor: UIColor(Color.nuwaLabelSecondary),
+                    lineSpacing: max(3, fontSize * 0.25)
                 )
-                .font(.system(size: fontSize * 0.9375))
-                .foregroundStyle(Color.nuwaLabelSecondary)
-                .lineSpacing(max(3, fontSize * 0.25))
-                .modifier(ConditionalTextSelection(enabled: selectionEnabled))
-                .fixedSize(horizontal: false, vertical: true)
             }
             .fixedSize(horizontal: false, vertical: true)
             .padding(.vertical, 4)
@@ -1005,11 +1179,270 @@ private struct MarkdownBlockRowView: View, Equatable {
 
         case .table(let headers, let rows):
             MarkdownTableView(headers: headers, rows: rows, fontSize: fontSize * 0.9375)
+                .environment(\.openURL, OpenURLAction { url in
+                    if url.scheme == "nuwa-citation", let host = url.host, let num = Int(host) {
+                        onTapCitation(num)
+                        return .handled
+                    }
+                    openURL(url)
+                    return .handled
+                })
 
         case .divider:
             Divider()
                 .padding(.vertical, 4)
         }
+    }
+}
+
+// MARK: - Inline Rounded Citation Bubble Renderer & UITextView (iOS 16+ Native Speech-Bubble Pills)
+
+private extension NSAttributedString.Key {
+    static let nuwaCitationIndex = NSAttributedString.Key("com.nuwa.citationIndex")
+}
+
+private enum CitationBubbleRenderer {
+    private static let cache: NSCache<NSString, UIImage> = {
+        let c = NSCache<NSString, UIImage>()
+        c.countLimit = 96
+        return c
+    }()
+
+    static func bubbleImage(number: Int, fontSize: CGFloat, darkMode: Bool) -> UIImage {
+        let quantized = Int((fontSize * 2).rounded())
+        let key = "\(number):\(quantized):\(darkMode ? 1 : 0)" as NSString
+        if let cached = cache.object(forKey: key) {
+            return cached
+        }
+        let digitFontSize = max(9.5, min(13.0, fontSize * 0.60))
+        let digitFont = UIFont.monospacedDigitSystemFont(ofSize: digitFontSize, weight: .semibold)
+        let label = "\(number)" as NSString
+        let textColor = darkMode
+            ? UIColor(red: 229 / 255, green: 231 / 255, blue: 235 / 255, alpha: 1)
+            : UIColor(red: 64 / 255, green: 76 / 255, blue: 92 / 255, alpha: 1)
+        let fillColor = darkMode
+            ? UIColor.white.withAlphaComponent(0.15)
+            : UIColor(red: 236 / 255, green: 239 / 255, blue: 245 / 255, alpha: 1)
+        let borderColor = darkMode
+            ? UIColor.white.withAlphaComponent(0.20)
+            : UIColor.black.withAlphaComponent(0.10)
+
+        let textSize = label.size(withAttributes: [.font: digitFont])
+        let pillHeight = max(15.0, ceil(digitFontSize * 1.48))
+        let pillWidth = max(pillHeight, ceil(textSize.width) + 8.0)
+        let sideMargin: CGFloat = 2.0
+        let canvasSize = CGSize(width: pillWidth + sideMargin * 2, height: pillHeight)
+
+        let format = UIGraphicsImageRendererFormat.default()
+        format.opaque = false
+        let renderer = UIGraphicsImageRenderer(size: canvasSize, format: format)
+        let img = renderer.image { ctx in
+            let rect = CGRect(x: sideMargin + 0.5, y: 0.5, width: pillWidth - 1.0, height: pillHeight - 1.0)
+            let r = min(rect.height / 2, 7.0)
+            // Canonical Nuwa/DeepSeek citation speech-bubble corner radii: 6px 6px 6px 1.5px
+            let bl: CGFloat = 2.0
+            let path = UIBezierPath()
+            path.move(to: CGPoint(x: rect.minX + r, y: rect.minY))
+            path.addLine(to: CGPoint(x: rect.maxX - r, y: rect.minY))
+            path.addArc(withCenter: CGPoint(x: rect.maxX - r, y: rect.minY + r), radius: r, startAngle: -.pi / 2, endAngle: 0, clockwise: true)
+            path.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY - r))
+            path.addArc(withCenter: CGPoint(x: rect.maxX - r, y: rect.maxY - r), radius: r, startAngle: 0, endAngle: .pi / 2, clockwise: true)
+            path.addLine(to: CGPoint(x: rect.minX + bl, y: rect.maxY))
+            path.addArc(withCenter: CGPoint(x: rect.minX + bl, y: rect.maxY - bl), radius: bl, startAngle: .pi / 2, endAngle: .pi, clockwise: true)
+            path.addLine(to: CGPoint(x: rect.minX, y: rect.minY + r))
+            path.addArc(withCenter: CGPoint(x: rect.minX + r, y: rect.minY + r), radius: r, startAngle: .pi, endAngle: -.pi / 2, clockwise: true)
+            path.close()
+
+            fillColor.setFill()
+            path.fill()
+            borderColor.setStroke()
+            path.lineWidth = 0.65
+            path.stroke()
+
+            let drawRect = CGRect(
+                x: sideMargin + (pillWidth - textSize.width) / 2.0,
+                y: (pillHeight - textSize.height) / 2.0,
+                width: textSize.width,
+                height: textSize.height
+            )
+            label.draw(in: drawRect, withAttributes: [
+                .font: digitFont,
+                .foregroundColor: textColor,
+            ])
+        }
+        cache.setObject(img, forKey: key)
+        return img
+    }
+}
+
+@available(iOS 16.0, *)
+private struct CitationRichTextView: UIViewRepresentable {
+    let attributed: AttributedString
+    let fontSize: CGFloat
+    let weight: UIFont.Weight
+    let textColor: UIColor
+    let lineSpacing: CGFloat
+    let darkMode: Bool
+    let onTapCitation: (Int) -> Void
+    let onOpenURL: (URL) -> Void
+
+    @MainActor
+    final class Coordinator: NSObject {
+        var onTapCitation: (Int) -> Void
+        var onOpenURL: (URL) -> Void
+
+        init(onTapCitation: @escaping (Int) -> Void, onOpenURL: @escaping (URL) -> Void) {
+            self.onTapCitation = onTapCitation
+            self.onOpenURL = onOpenURL
+        }
+
+        @objc func handleTap(_ gesture: UITapGestureRecognizer) {
+            guard gesture.state == .ended, let tv = gesture.view as? UITextView else { return }
+            let rawPoint = gesture.location(in: tv)
+            let basePoint = CGPoint(
+                x: rawPoint.x - tv.textContainerInset.left,
+                y: rawPoint.y - tv.textContainerInset.top
+            )
+            let probes: [CGPoint] = [
+                basePoint,
+                CGPoint(x: basePoint.x - 6, y: basePoint.y),
+                CGPoint(x: basePoint.x + 6, y: basePoint.y),
+                CGPoint(x: basePoint.x, y: basePoint.y - 6),
+                CGPoint(x: basePoint.x, y: basePoint.y + 6),
+            ]
+            let attrStr = tv.attributedText ?? NSAttributedString()
+            guard attrStr.length > 0 else { return }
+            let lm = tv.layoutManager
+            let tc = tv.textContainer
+            for pt in probes {
+                var frac: CGFloat = 0
+                let idx = lm.characterIndex(for: pt, in: tc, fractionOfDistanceBetweenInsertionPoints: &frac)
+                guard idx < attrStr.length else { continue }
+                let glyphIdx = lm.glyphIndexForCharacter(at: idx)
+                let rect = lm.boundingRect(forGlyphRange: NSRange(location: glyphIdx, length: 1), in: tc)
+                if !rect.insetBy(dx: -8, dy: -8).contains(pt) { continue }
+                if let citeIdx = attrStr.attribute(.nuwaCitationIndex, at: idx, effectiveRange: nil) as? Int {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    onTapCitation(citeIdx)
+                    return
+                }
+                if let link = attrStr.attribute(.link, at: idx, effectiveRange: nil) as? URL {
+                    onOpenURL(link)
+                    return
+                }
+            }
+        }
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onTapCitation: onTapCitation, onOpenURL: onOpenURL)
+    }
+
+    func makeUIView(context: Context) -> UITextView {
+        // Use TextKit 1 explicitly so layoutManager glyph hit-testing is deterministic on iOS 16–26.
+        let tv = UITextView(usingTextLayoutManager: false)
+        tv.isEditable = false
+        tv.isSelectable = false
+        tv.isScrollEnabled = false
+        tv.backgroundColor = .clear
+        tv.textContainerInset = .zero
+        tv.textContainer.lineFragmentPadding = 0
+        tv.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        tv.setContentHuggingPriority(.required, for: .vertical)
+        let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleTap(_:)))
+        tap.cancelsTouchesInView = false
+        tv.addGestureRecognizer(tap)
+        tv.attributedText = buildNSAttributed()
+        return tv
+    }
+
+    func updateUIView(_ uiView: UITextView, context: Context) {
+        context.coordinator.onTapCitation = onTapCitation
+        context.coordinator.onOpenURL = onOpenURL
+        let next = buildNSAttributed()
+        if uiView.attributedText != next {
+            uiView.attributedText = next
+            uiView.invalidateIntrinsicContentSize()
+        }
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: UITextView, context: Context) -> CGSize? {
+        let width = proposal.width ?? UIScreen.main.bounds.width - 32
+        guard width > 1 else { return nil }
+        let fitted = uiView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
+        return CGSize(width: width, height: ceil(fitted.height))
+    }
+
+    private func buildNSAttributed() -> NSAttributedString {
+        let result = NSMutableAttributedString()
+        let baseFont = UIFont.systemFont(ofSize: fontSize, weight: weight)
+        let inlineCodeBg = UIColor(Color.nuwaInlineCodeFill)
+        let brandColor = UIColor(Color.nuwaBrandText)
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineSpacing = lineSpacing
+
+        for run in attributed.runs {
+            let segment = String(attributed[run.range].characters)
+            if run.link?.scheme == "nuwa-citation",
+               let host = run.link?.host,
+               let num = Int(host) {
+                let img = CitationBubbleRenderer.bubbleImage(number: num, fontSize: fontSize, darkMode: darkMode)
+                let attachment = NSTextAttachment()
+                attachment.image = img
+                // Raise slightly as a crisp superscript pill aligned with cap height.
+                let yOffset = max(1.0, (baseFont.capHeight - img.size.height) * 0.5 + fontSize * 0.14)
+                attachment.bounds = CGRect(x: 0, y: yOffset, width: img.size.width, height: img.size.height)
+                let attachAttr = NSMutableAttributedString(attachment: attachment)
+                attachAttr.addAttributes([
+                    .nuwaCitationIndex: num,
+                    .paragraphStyle: paragraph,
+                ], range: NSRange(location: 0, length: attachAttr.length))
+                result.append(attachAttr)
+                continue
+            }
+            // Skip tiny hairline spacer runs we inserted around iOS 15 fallback citation pills
+            if segment == "\u{200A}" { continue }
+
+            var attrs: [NSAttributedString.Key: Any] = [
+                .font: resolvedFont(for: run, base: baseFont),
+                .foregroundColor: textColor,
+                .paragraphStyle: paragraph,
+            ]
+            if run.inlinePresentationIntent?.contains(.code) == true {
+                attrs[.backgroundColor] = inlineCodeBg
+            }
+            if run.inlinePresentationIntent?.contains(.strikethrough) == true {
+                attrs[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
+            }
+            if let link = run.link, link.scheme != "nuwa-citation" {
+                attrs[.link] = link
+                attrs[.foregroundColor] = brandColor
+                attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue
+            }
+            if let offset = run.baselineOffset {
+                attrs[.baselineOffset] = offset
+            }
+            result.append(NSAttributedString(string: segment, attributes: attrs))
+        }
+        return result
+    }
+
+    private func resolvedFont(for run: AttributedString.Runs.Run, base: UIFont) -> UIFont {
+        guard let intent = run.inlinePresentationIntent else { return base }
+        if intent.contains(.code) {
+            return UIFont.monospacedSystemFont(ofSize: max(12, fontSize * 0.88), weight: .regular)
+        }
+        var traits: UIFontDescriptor.SymbolicTraits = []
+        if intent.contains(.stronglyEmphasized) || weight == .bold || weight == .semibold {
+            traits.insert(.traitBold)
+        }
+        if intent.contains(.emphasized) {
+            traits.insert(.traitItalic)
+        }
+        if !traits.isEmpty, let desc = base.fontDescriptor.withSymbolicTraits(traits) {
+            return UIFont(descriptor: desc, size: fontSize)
+        }
+        return base
     }
 }
 

@@ -7,6 +7,7 @@ enum AIStreamEvent {
     case signatureDelta(index: Int, signature: String)
     case citationDelta(index: Int, citation: TextCitation)
     case blockStop(index: Int)
+    case prependToolBlocks([ReplyBlock])
     case messageDelta(stopReason: String?, title: String?)
     case usage(inputTokens: Int?, outputTokens: Int?, cachedInputTokens: Int?)
     case disablePrefix
@@ -1606,16 +1607,21 @@ enum AIClient {
                 if itemType == "web_search_tool_result_error" {
                     errCode = item["error_code"] as? String
                 } else if itemType == "web_search_result",
-                          let url = item["url"] as? String,
-                          let title = item["title"] as? String {
+                          let url = item["url"] as? String {
+                    let rawTitle = (item["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let title = (rawTitle?.isEmpty == false) ? rawTitle! : url
+                    let snippet = (item["snippet"] as? String) ?? (item["content"] as? String)
+                    let siteName = (item["site_name"] as? String) ?? (item["siteName"] as? String)
+                    let siteIcon = (item["site_icon"] as? String) ?? (item["favicon"] as? String) ?? (item["icon"] as? String)
+                    let pageAge = (item["page_age"] as? String) ?? (item["published_at"] as? String) ?? (item["date"] as? String)
                     items.append(
                         WebSearchResultItem(
                             url: url,
                             title: title,
-                            snippet: item["snippet"] as? String,
-                            siteName: item["site_name"] as? String,
-                            siteIcon: item["site_icon"] as? String,
-                            pageAge: item["page_age"] as? String
+                            snippet: snippet,
+                            siteName: siteName,
+                            siteIcon: siteIcon,
+                            pageAge: pageAge
                         )
                     )
                 }
@@ -1949,7 +1955,60 @@ enum AIClient {
         var finishReason: String?
         var sawDone = false
         var confirmedCapabilities = false
-        var emittedSearchResult = false
+        var emittedAnyText = false
+        var syntheticToolSeq = 0
+        var seenToolUseIds = Set<String>()
+        var emittedToolResultIds = Set<String>()
+        var fallbackSearchResults: [WebSearchResultItem] = []
+        var fallbackIndexByUrl: [String: Int] = [:]
+        var collectedAnnotations: [(url: String, title: String?)] = []
+        var deferredToolBlocks: [ReplyBlock] = []
+        let validToolKinds: Set<String> = ["search", "deep_search", "image_search", "deep_image_search", "read_link"]
+
+        func trimmedNonEmpty(_ value: Any?) -> String? {
+            guard let s = value as? String else { return nil }
+            let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+
+        func parseSearchItem(_ raw: Any) -> WebSearchResultItem? {
+            if let urlStr = trimmedNonEmpty(raw), urlStr.hasPrefix("http://") || urlStr.hasPrefix("https://") {
+                return WebSearchResultItem(url: urlStr, title: urlStr, snippet: nil, siteName: nil, siteIcon: nil, pageAge: nil)
+            }
+            guard let item = raw as? [String: Any], let u = trimmedNonEmpty(item["url"]) else { return nil }
+            let title = trimmedNonEmpty(item["title"]) ?? u
+            let snippet = trimmedNonEmpty(item["snippet"]) ?? trimmedNonEmpty(item["content"])
+            let siteName = trimmedNonEmpty(item["site_name"]) ?? trimmedNonEmpty(item["siteName"])
+            let siteIcon = trimmedNonEmpty(item["site_icon"]) ?? trimmedNonEmpty(item["favicon"]) ?? trimmedNonEmpty(item["icon"])
+            let pageAge = trimmedNonEmpty(item["page_age"]) ?? trimmedNonEmpty(item["published_at"]) ?? trimmedNonEmpty(item["date"])
+            return WebSearchResultItem(
+                url: u,
+                title: title,
+                snippet: snippet,
+                siteName: siteName,
+                siteIcon: siteIcon,
+                pageAge: pageAge
+            )
+        }
+
+        func recordFallbackSources(_ items: [WebSearchResultItem]) {
+            for item in items {
+                if let existingIdx = fallbackIndexByUrl[item.url] {
+                    let prev = fallbackSearchResults[existingIdx]
+                    fallbackSearchResults[existingIdx] = WebSearchResultItem(
+                        url: prev.url,
+                        title: (prev.title == prev.url && item.title != item.url) ? item.title : prev.title,
+                        snippet: prev.snippet ?? item.snippet,
+                        siteName: prev.siteName ?? item.siteName,
+                        siteIcon: prev.siteIcon ?? item.siteIcon,
+                        pageAge: prev.pageAge ?? item.pageAge
+                    )
+                } else {
+                    fallbackIndexByUrl[item.url] = fallbackSearchResults.count
+                    fallbackSearchResults.append(item)
+                }
+            }
+        }
 
         func confirmOpenAICapabilitiesIfNeeded() {
             guard !confirmedCapabilities else { return }
@@ -1965,12 +2024,11 @@ enum AIClient {
             }
         }
 
-        func emitOpenAIServerToolBlock(_ raw: [String: Any]) {
-            let blockDict = (raw["content_block"] as? [String: Any]) ?? raw
-            guard let parsed = parseAnthropicStartBlock(blockDict) else { return }
+        func emitOrDeferToolBlock(_ block: ReplyBlock) {
             confirmOpenAICapabilitiesIfNeeded()
-            if case .webSearchResult = parsed {
-                emittedSearchResult = true
+            if emittedAnyText {
+                deferredToolBlocks.append(block)
+                return
             }
             if let thIdx = thinkingIdx {
                 continuation.yield(.blockStop(index: thIdx))
@@ -1982,8 +2040,144 @@ enum AIClient {
             }
             let idx = blockIndex
             blockIndex += 1
-            continuation.yield(.blockStart(index: idx, block: parsed))
+            continuation.yield(.blockStart(index: idx, block: block))
             continuation.yield(.blockStop(index: idx))
+        }
+
+        func emitOpenAIServerToolBlock(_ raw: [String: Any]) {
+            // 1. Native Anthropic content_block envelope (e.g. server_tool_use / web_search_tool_result)
+            let blockDict = (raw["content_block"] as? [String: Any]) ?? raw
+            if let parsed = parseAnthropicStartBlock(blockDict) {
+                switch parsed {
+                case .serverToolUse(_, let info):
+                    if seenToolUseIds.insert(info.id).inserted {
+                        emitOrDeferToolBlock(parsed)
+                    }
+                case .webSearchResult(_, let toolUseId, _, _, _):
+                    if emittedToolResultIds.insert(toolUseId).inserted {
+                        emitOrDeferToolBlock(parsed)
+                    }
+                case .webFetchResult(_, let toolUseId, _, _, _):
+                    if emittedToolResultIds.insert(toolUseId).inserted {
+                        emitOrDeferToolBlock(parsed)
+                    }
+                default:
+                    emitOrDeferToolBlock(parsed)
+                }
+                return
+            }
+
+            // 2. OpenAI / RankAI server_tool_event.call & delta.server_tool_calls format
+            let call = (raw["call"] as? [String: Any]) ?? raw
+            let rawType = trimmedNonEmpty(call["type"]) ?? ""
+            let rawName = trimmedNonEmpty(call["name"]) ?? ""
+            let actionObj = call["action"] as? [String: Any]
+            let hasToolShape = raw["call"] != nil
+                || actionObj != nil
+                || call["sources"] != nil
+                || call["results"] != nil
+                || call["result"] != nil
+                || raw["sources"] != nil
+                || raw["results"] != nil
+                || rawType.contains("search")
+                || rawType.contains("read_url")
+                || rawName.contains("search")
+                || rawName.contains("read_url")
+            guard hasToolShape else { return }
+
+            let fallbackId = "srvtoolu_oai_\(syntheticToolSeq)"
+            syntheticToolSeq += 1
+            let toolId = trimmedNonEmpty(call["id"]) ?? fallbackId
+            let actionType = (
+                trimmedNonEmpty(actionObj?["type"])
+                ?? trimmedNonEmpty(actionObj?["action"])
+                ?? trimmedNonEmpty(call["action"])
+                ?? ""
+            ).lowercased()
+            let isReadUrl = rawType == "deepseek_read_url" || rawName == "deepseek_read_url" || actionType == "read_link"
+            let rawKind = trimmedNonEmpty(call["kind"]) ?? trimmedNonEmpty(raw["kind"])
+            let kind: String = {
+                if let rawKind, validToolKinds.contains(rawKind) { return rawKind }
+                return isReadUrl ? "read_link" : "search"
+            }()
+            let resolvedAction: String
+            if actionType == "read_link" || isReadUrl {
+                resolvedAction = "read_link"
+            } else if actionType == "open_page" {
+                resolvedAction = "open_page"
+            } else if actionType == "find_in_page" {
+                resolvedAction = "find_in_page"
+            } else {
+                resolvedAction = "search"
+            }
+            var queries: [String] = []
+            if let arr = (actionObj?["queries"] as? [Any]) ?? (call["queries"] as? [Any]) {
+                for entry in arr {
+                    if let q = trimmedNonEmpty(entry), !queries.contains(q) { queries.append(q) }
+                }
+            }
+            if let singleQ = trimmedNonEmpty(actionObj?["query"]) ?? trimmedNonEmpty(call["query"]), !queries.contains(singleQ) {
+                queries.append(singleQ)
+            }
+            let actionUrl = trimmedNonEmpty(actionObj?["url"]) ?? trimmedNonEmpty(call["url"])
+            let actionPattern = trimmedNonEmpty(actionObj?["pattern"]) ?? trimmedNonEmpty(call["pattern"])
+            let status = (trimmedNonEmpty(call["status"]) ?? trimmedNonEmpty(raw["status"]) ?? "").lowercased()
+
+            if seenToolUseIds.insert(toolId).inserted {
+                let useBlock = ReplyBlock.serverToolUse(
+                    id: UUID(),
+                    info: ServerToolUseInfo(
+                        id: toolId,
+                        name: isReadUrl ? "deepseek_read_url" : "deepseek_web_search",
+                        kind: kind,
+                        action: resolvedAction,
+                        queries: queries,
+                        url: actionUrl,
+                        pattern: actionPattern
+                    )
+                )
+                emitOrDeferToolBlock(useBlock)
+            }
+
+            if resolvedAction == "search" {
+                let searchKind = kind == "read_link" ? "search" : kind
+                let rawSources = (call["sources"] as? [Any])
+                    ?? (call["results"] as? [Any])
+                    ?? (raw["sources"] as? [Any])
+                    ?? (raw["results"] as? [Any])
+                if status == "failed" {
+                    if emittedToolResultIds.insert(toolId).inserted {
+                        emitOrDeferToolBlock(.webSearchResult(id: UUID(), toolUseId: toolId, kind: searchKind, items: [], errorCode: "unavailable"))
+                    }
+                } else if rawSources != nil || status == "completed" {
+                    let items = (rawSources ?? []).compactMap(parseSearchItem)
+                    if !items.isEmpty || status == "completed" {
+                        if emittedToolResultIds.insert(toolId).inserted {
+                            emitOrDeferToolBlock(.webSearchResult(id: UUID(), toolUseId: toolId, kind: searchKind, items: items, errorCode: nil))
+                        }
+                    }
+                }
+            } else {
+                let resultObj = (call["result"] as? [String: Any]) ?? (raw["result"] as? [String: Any])
+                if status == "completed" || status == "failed" || resultObj != nil {
+                    let fetchKind = kind == "read_link" ? "read_link" : "deep_search"
+                    let errCode = trimmedNonEmpty(resultObj?["error_code"]) ?? (status == "failed" ? "unavailable" : nil)
+                    let info: WebFetchResultInfo
+                    if let errCode {
+                        info = WebFetchResultInfo(url: nil, title: nil, publishedAt: nil, errorCode: errCode)
+                    } else {
+                        info = WebFetchResultInfo(
+                            url: trimmedNonEmpty(resultObj?["url"]) ?? actionUrl,
+                            title: trimmedNonEmpty(resultObj?["title"]),
+                            publishedAt: trimmedNonEmpty(resultObj?["published_at"]),
+                            errorCode: nil
+                        )
+                    }
+                    if emittedToolResultIds.insert(toolId).inserted {
+                        emitOrDeferToolBlock(.webFetchResult(id: UUID(), toolUseId: toolId, kind: fetchKind, result: info, signature: nil))
+                    }
+                }
+            }
         }
 
         for try await rawLine in bytes.lines {
@@ -2016,41 +2210,41 @@ enum AIClient {
             if let topEvent = obj["server_tool_event"] as? [String: Any] {
                 emitOpenAIServerToolBlock(topEvent)
             }
-            if !emittedSearchResult {
-                if let rawResults = obj["search_results"] as? [[String: Any]], !rawResults.isEmpty {
-                    let items: [WebSearchResultItem] = rawResults.compactMap { item in
-                        guard let u = item["url"] as? String, !u.isEmpty else { return nil }
-                        let title = (item["title"] as? String) ?? u
-                        return WebSearchResultItem(
-                            url: u,
-                            title: title,
-                            snippet: item["snippet"] as? String,
-                            siteName: item["site_name"] as? String,
-                            siteIcon: item["site_icon"] as? String,
-                            pageAge: item["page_age"] as? String
-                        )
+            if let topCalls = obj["server_tool_calls"] as? [[String: Any]], !topCalls.isEmpty {
+                for call in topCalls {
+                    emitOpenAIServerToolBlock(call)
+                }
+            }
+            if let rawResults = obj["search_results"] as? [Any], !rawResults.isEmpty {
+                let items = rawResults.compactMap(parseSearchItem)
+                if !items.isEmpty {
+                    recordFallbackSources(items)
+                    if !emittedAnyText && emittedToolResultIds.isEmpty {
+                        let synthId = "srvtoolu_oai_top_\(syntheticToolSeq)"
+                        syntheticToolSeq += 1
+                        seenToolUseIds.insert(synthId)
+                        emittedToolResultIds.insert(synthId)
+                        emitOrDeferToolBlock(.serverToolUse(
+                            id: UUID(),
+                            info: ServerToolUseInfo(id: synthId, name: "deepseek_web_search", kind: "search", action: "search", queries: [], url: nil, pattern: nil)
+                        ))
+                        emitOrDeferToolBlock(.webSearchResult(id: UUID(), toolUseId: synthId, kind: "search", items: items, errorCode: nil))
                     }
-                    if !items.isEmpty {
-                        emittedSearchResult = true
-                        confirmOpenAICapabilitiesIfNeeded()
-                        let idx = blockIndex
-                        blockIndex += 1
-                        continuation.yield(.blockStart(index: idx, block: .webSearchResult(id: UUID(), toolUseId: "openai_search", kind: "search", items: items, errorCode: nil)))
-                        continuation.yield(.blockStop(index: idx))
-                    }
-                } else if let rawCitations = obj["citations"] as? [String], !rawCitations.isEmpty {
-                    let items: [WebSearchResultItem] = rawCitations.compactMap { rawUrl in
-                        let trimmed = rawUrl.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard !trimmed.isEmpty else { return nil }
-                        return WebSearchResultItem(url: trimmed, title: trimmed, snippet: nil, siteName: nil, siteIcon: nil, pageAge: nil)
-                    }
-                    if !items.isEmpty {
-                        emittedSearchResult = true
-                        confirmOpenAICapabilitiesIfNeeded()
-                        let idx = blockIndex
-                        blockIndex += 1
-                        continuation.yield(.blockStart(index: idx, block: .webSearchResult(id: UUID(), toolUseId: "openai_citations", kind: "search", items: items, errorCode: nil)))
-                        continuation.yield(.blockStop(index: idx))
+                }
+            } else if let rawCitations = obj["citations"] as? [Any], !rawCitations.isEmpty {
+                let items = rawCitations.compactMap(parseSearchItem)
+                if !items.isEmpty {
+                    recordFallbackSources(items)
+                    if !emittedAnyText && emittedToolResultIds.isEmpty {
+                        let synthId = "srvtoolu_oai_cite_\(syntheticToolSeq)"
+                        syntheticToolSeq += 1
+                        seenToolUseIds.insert(synthId)
+                        emittedToolResultIds.insert(synthId)
+                        emitOrDeferToolBlock(.serverToolUse(
+                            id: UUID(),
+                            info: ServerToolUseInfo(id: synthId, name: "deepseek_web_search", kind: "search", action: "search", queries: [], url: nil, pattern: nil)
+                        ))
+                        emitOrDeferToolBlock(.webSearchResult(id: UUID(), toolUseId: synthId, kind: "search", items: items, errorCode: nil))
                     }
                 }
             }
@@ -2085,6 +2279,7 @@ enum AIClient {
 
             if let content = delta["content"] as? String, !content.isEmpty {
                 confirmOpenAICapabilitiesIfNeeded()
+                emittedAnyText = true
                 if let thIdx = thinkingIdx {
                     continuation.yield(.blockStop(index: thIdx))
                     thinkingIdx = nil
@@ -2101,9 +2296,9 @@ enum AIClient {
             if let annotations = delta["annotations"] as? [[String: Any]], !annotations.isEmpty {
                 for item in annotations {
                     let cite = (item["url_citation"] as? [String: Any]) ?? item
-                    guard let citeUrl = cite["url"] as? String,
-                          !citeUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    else { continue }
+                    guard let citeUrl = trimmedNonEmpty(cite["url"]) else { continue }
+                    let citeTitle = trimmedNonEmpty(cite["title"])
+                    collectedAnnotations.append((url: citeUrl, title: citeTitle))
                     confirmOpenAICapabilitiesIfNeeded()
                     if let thIdx = thinkingIdx {
                         continuation.yield(.blockStop(index: thIdx))
@@ -2117,7 +2312,7 @@ enum AIClient {
                     }
                     continuation.yield(.citationDelta(
                         index: textIdx!,
-                        citation: TextCitation(url: citeUrl, title: cite["title"] as? String, citedText: nil)
+                        citation: TextCitation(url: citeUrl, title: citeTitle, citedText: nil)
                     ))
                 }
             }
@@ -2126,6 +2321,32 @@ enum AIClient {
         guard sawDone || finishReason != nil else { throw AIClientError.interruptedStream }
         if let thIdx = thinkingIdx { continuation.yield(.blockStop(index: thIdx)) }
         if let tIdx = textIdx { continuation.yield(.blockStop(index: tIdx)) }
+        if emittedToolResultIds.isEmpty {
+            if fallbackSearchResults.isEmpty && !collectedAnnotations.isEmpty {
+                let annItems = collectedAnnotations.map {
+                    WebSearchResultItem(url: $0.url, title: $0.title ?? $0.url, snippet: nil, siteName: nil, siteIcon: nil, pageAge: nil)
+                }
+                recordFallbackSources(annItems)
+            }
+            if !fallbackSearchResults.isEmpty {
+                let synthId = "srvtoolu_oai_synth_\(syntheticToolSeq)"
+                syntheticToolSeq += 1
+                deferredToolBlocks.append(.serverToolUse(
+                    id: UUID(),
+                    info: ServerToolUseInfo(id: synthId, name: "deepseek_web_search", kind: "search", action: "search", queries: [], url: nil, pattern: nil)
+                ))
+                deferredToolBlocks.append(.webSearchResult(
+                    id: UUID(),
+                    toolUseId: synthId,
+                    kind: "search",
+                    items: fallbackSearchResults,
+                    errorCode: nil
+                ))
+            }
+        }
+        if !deferredToolBlocks.isEmpty {
+            continuation.yield(.prependToolBlocks(deferredToolBlocks))
+        }
         let mappedStop = finishReason == "length" ? "max_tokens" : (finishReason == "content_filter" ? "refusal" : "end_turn")
         continuation.yield(.messageDelta(stopReason: mappedStop, title: nil))
     }
@@ -2521,23 +2742,13 @@ enum AIClient {
             if let tIdx = textIdx { continuation.yield(.blockStop(index: tIdx)) }
             if !searchResults.isEmpty || !searchQueries.isEmpty {
                 let toolId = "srvtoolu_gemini_search_0"
-                let useIdx = blockIndex
-                blockIndex += 1
-                continuation.yield(.blockStart(
-                    index: useIdx,
-                    block: .serverToolUse(
+                continuation.yield(.prependToolBlocks([
+                    .serverToolUse(
                         id: UUID(),
                         info: ServerToolUseInfo(id: toolId, name: "deepseek_web_search", kind: "search", action: "search", queries: searchQueries, url: nil, pattern: nil)
-                    )
-                ))
-                continuation.yield(.blockStop(index: useIdx))
-                let resIdx = blockIndex
-                blockIndex += 1
-                continuation.yield(.blockStart(
-                    index: resIdx,
-                    block: .webSearchResult(id: UUID(), toolUseId: toolId, kind: "search", items: searchResults, errorCode: nil)
-                ))
-                continuation.yield(.blockStop(index: resIdx))
+                    ),
+                    .webSearchResult(id: UUID(), toolUseId: toolId, kind: "search", items: searchResults, errorCode: nil),
+                ]))
             }
             let mappedStop = mapGeminiStopReason(finishReason: finishReason, blockReason: blockReason)
             continuation.yield(.messageDelta(stopReason: mappedStop, title: nil))

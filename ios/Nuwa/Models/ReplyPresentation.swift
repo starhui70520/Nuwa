@@ -42,7 +42,9 @@ struct ReplyPresentation {
 
     var steps: [Step] = []
     var answer = ""
+    var copyAnswer = ""
     var citations: [TextCitation] = []
+    var sources: [WebSearchResultItem] = []
     var results: [WebSearchResultItem] = []
     var thinkingSeconds: Double?
     var hasDisclosure = false
@@ -50,10 +52,48 @@ struct ReplyPresentation {
     let stopped: Bool
     var processing: Bool { isStreaming && answer.isEmpty }
 
+    private final class SourceRegistry {
+        var list: [WebSearchResultItem] = []
+        private var indexByUrl: [String: Int] = [:]
+
+        @discardableResult
+        func add(_ item: WebSearchResultItem) -> Int {
+            let trimmedUrl = item.url.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedUrl.isEmpty else { return 0 }
+            if let idx = indexByUrl[trimmedUrl] {
+                let prev = list[idx]
+                list[idx] = WebSearchResultItem(
+                    url: prev.url,
+                    title: (prev.title == prev.url && item.title != trimmedUrl) ? item.title : prev.title,
+                    snippet: prev.snippet ?? item.snippet,
+                    siteName: prev.siteName ?? item.siteName,
+                    siteIcon: prev.siteIcon ?? item.siteIcon,
+                    pageAge: prev.pageAge ?? item.pageAge
+                )
+                return idx + 1
+            }
+            let normalized = WebSearchResultItem(
+                url: trimmedUrl,
+                title: item.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? trimmedUrl : item.title,
+                snippet: item.snippet,
+                siteName: item.siteName,
+                siteIcon: item.siteIcon,
+                pageAge: item.pageAge
+            )
+            list.append(normalized)
+            indexByUrl[trimmedUrl] = list.count - 1
+            return list.count
+        }
+    }
+
     init(_ message: ChatMessage) {
         isStreaming = message.isStreaming
         stopped = message.status == .stopped
-        if message.stopReason == "refusal" { answer = message.fullTextContent; return }
+        if message.stopReason == "refusal" {
+            answer = message.fullTextContent
+            copyAnswer = answer
+            return
+        }
 
         var responses: [String: ReplyBlock] = [:]
         for block in message.blocks {
@@ -63,21 +103,119 @@ struct ReplyPresentation {
             default: break
             }
         }
-        results = message.allSearchResults
 
-        var firstTextID: UUID?
+        let registry = SourceRegistry()
+        var orderedSearchResults: [WebSearchResultItem] = []
+        var seenSearchUrls = Set<String>()
+        for block in message.blocks {
+            guard case .serverToolUse(_, let call) = block else { continue }
+            let response = responses[call.id]
+            if case .webSearchResult(_, _, _, let items, _) = response {
+                for item in items {
+                    let idx = registry.add(item)
+                    if idx > 0 && seenSearchUrls.insert(item.url).inserted {
+                        orderedSearchResults.append(registry.list[idx - 1])
+                    }
+                }
+            } else if case .webFetchResult(_, _, _, let fetch, _) = response,
+                      call.kind == "deep_search",
+                      fetch.errorCode == nil,
+                      let fetchedUrl = fetch.url, !fetchedUrl.isEmpty {
+                registry.add(WebSearchResultItem(
+                    url: fetchedUrl,
+                    title: fetch.title ?? fetchedUrl,
+                    snippet: nil,
+                    siteName: nil,
+                    siteIcon: nil,
+                    pageAge: fetch.publishedAt
+                ))
+            }
+        }
+        // Also collect any orphan webSearchResult blocks not paired with a serverToolUse.
+        for block in message.blocks {
+            if case .webSearchResult(_, _, _, let items, _) = block {
+                for item in items {
+                    let idx = registry.add(item)
+                    if idx > 0 && seenSearchUrls.insert(item.url).inserted {
+                        orderedSearchResults.append(registry.list[idx - 1])
+                    }
+                }
+            }
+        }
+
+        struct PendingTextChunk {
+            let id: UUID
+            let text: String
+            let citations: [TextCitation]
+        }
+
+        var pendingText: [PendingTextChunk] = []
         var hasStructuredText = false
         var hasThinking = false
         var duration: Double = 0
         var hasDuration = false
         var ordinarySearches: [String: Int] = [:]
-        func flushPreamble() {
-            if let firstTextID, !answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                steps.append(Step(id: firstTextID, body: .preamble(answer)))
+
+        func joinChunks(_ chunks: [PendingTextChunk]) -> (markdown: String, plain: String, citations: [TextCitation]) {
+            let hasStructuredCitations = chunks.contains { !$0.citations.isEmpty }
+            var markdown = ""
+            var plain = ""
+            var flatCitations: [TextCitation] = []
+            var seenCiteUrls = Set<String>()
+            for chunk in chunks {
+                plain += chunk.text
+                var indices: [Int] = []
+                var seenIdx = Set<Int>()
+                for cite in chunk.citations {
+                    if seenCiteUrls.insert(cite.url).inserted {
+                        flatCitations.append(cite)
+                    }
+                    let idx = registry.add(WebSearchResultItem(
+                        url: cite.url,
+                        title: cite.title ?? cite.url,
+                        snippet: nil,
+                        siteName: nil,
+                        siteIcon: nil,
+                        pageAge: nil
+                    ))
+                    if idx > 0 && seenIdx.insert(idx).inserted {
+                        indices.append(idx)
+                    }
+                }
+                if indices.isEmpty {
+                    markdown += chunk.text
+                } else {
+                    var bodyEnd = chunk.text.endIndex
+                    while bodyEnd > chunk.text.startIndex {
+                        let prev = chunk.text.index(before: bodyEnd)
+                        if chunk.text[prev].isWhitespace {
+                            bodyEnd = prev
+                        } else {
+                            break
+                        }
+                    }
+                    markdown += chunk.text[..<bodyEnd]
+                    for idx in indices {
+                        markdown += "[citation:\(idx)]"
+                    }
+                    markdown += chunk.text[bodyEnd...]
+                }
             }
-            firstTextID = nil
-            answer = ""
-            citations = []
+            if !hasStructuredCitations && !registry.list.isEmpty {
+                let converted = Self.convertInlineNumericCitations(markdown, maxIndex: registry.list.count)
+                return (converted.markdown, Self.stripCitationTags(converted.plain), flatCitations)
+            }
+            let cleanPlain = registry.list.isEmpty ? plain : Self.stripCitationTags(plain)
+            return (markdown, cleanPlain, flatCitations)
+        }
+
+        func flushPreamble() {
+            guard let first = pendingText.first else { return }
+            let joined = joinChunks(pendingText)
+            if !joined.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                steps.append(Step(id: first.id, body: .preamble(joined.markdown)))
+            }
+            pendingText.removeAll()
         }
 
         for block in message.blocks {
@@ -85,9 +223,7 @@ struct ReplyPresentation {
             case .text(let id, let text, let references, let isTemplate):
                 hasStructuredText = true
                 guard !isTemplate else { continue }
-                firstTextID = firstTextID ?? id
-                answer += text
-                citations += references
+                pendingText.append(PendingTextChunk(id: id, text: text, citations: references))
             case .thinking(let id, let text, _, let start, let end, let elapsed):
                 hasThinking = true
                 if let seconds = elapsed ?? start.flatMap({ start in end.map { $0.timeIntervalSince(start) } }) {
@@ -143,13 +279,182 @@ struct ReplyPresentation {
             }
         }
 
-        if !hasStructuredText { answer = message.content }
+        if hasStructuredText {
+            let joined = joinChunks(pendingText)
+            answer = joined.markdown
+            copyAnswer = joined.plain
+            citations = joined.citations
+        } else {
+            if !registry.list.isEmpty {
+                let converted = Self.convertInlineNumericCitations(message.content, maxIndex: registry.list.count)
+                answer = converted.markdown
+                copyAnswer = Self.stripCitationTags(converted.plain)
+            } else {
+                answer = message.content
+                copyAnswer = message.content
+            }
+        }
         if !hasThinking, !message.reasoning.isEmpty {
             hasThinking = true
             steps.insert(Step(id: message.id, body: .thought(message.reasoning)), at: 0)
         }
-        if answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { answer = "" }
-        hasDisclosure = (message.thinkingEnabled || hasThinking) && (!steps.isEmpty || processing)
+        if answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            answer = ""
+            copyAnswer = ""
+        }
+        sources = registry.list
+        results = orderedSearchResults.isEmpty ? registry.list : orderedSearchResults
+        hasDisclosure = (hasThinking || (message.thinkingEnabled && processing)) && (!steps.isEmpty || processing)
         thinkingSeconds = hasDuration ? duration : message.thinkingSeconds
+    }
+
+    private static let citationTagRegex = try? NSRegularExpression(pattern: "\\[citation:\\d+\\]")
+
+    private static func stripCitationTags(_ input: String) -> String {
+        guard input.contains("[citation:"), let regex = citationTagRegex else { return input }
+        let range = NSRange(input.startIndex..., in: input)
+        return regex.stringByReplacingMatches(in: input, range: range, withTemplate: "")
+    }
+
+    /// Mirrors `chat-demo/src/services/chat/view.ts#convertInlineNumericCitations`:
+    /// Converts bare `[N]` (`1 <= N <= maxIndex`) outside code fences, inline code, identifiers,
+    /// and Markdown links into `[citation:N]` badges, and strips them from plain copy/TTS text.
+    static func convertInlineNumericCitations(_ input: String, maxIndex: Int) -> (markdown: String, plain: String) {
+        guard maxIndex > 0, input.contains("[") else { return (input, input) }
+        let chars = Array(input)
+        let len = chars.count
+        var mdOut = ""
+        var txtOut = ""
+        mdOut.reserveCapacity(input.count + 32)
+        txtOut.reserveCapacity(input.count)
+        var i = 0
+        var inFence = false
+        var fenceChar: Character = "`"
+        var fenceLen = 0
+        var inlineTicks = 0
+
+        func isIdentChar(_ ch: Character) -> Bool {
+            (ch >= "a" && ch <= "z") || (ch >= "A" && ch <= "Z") || (ch >= "0" && ch <= "9") || ch == "_" || ch == "$"
+        }
+
+        func isAsciiDigit(_ ch: Character) -> Bool {
+            ch >= "0" && ch <= "9"
+        }
+
+        while i < len {
+            let atLineStart = (i == 0 || chars[i - 1] == "\n")
+            if inlineTicks == 0 && atLineStart {
+                var j = i
+                while j < len && chars[j] == " " { j += 1 }
+                if j < len && (chars[j] == "`" || chars[j] == "~") {
+                    let ch = chars[j]
+                    var k = j
+                    while k < len && chars[k] == ch { k += 1 }
+                    let run = k - j
+                    if !inFence && run >= 3 {
+                        inFence = true
+                        fenceChar = ch
+                        fenceLen = run
+                        var eol = k
+                        while eol < len && chars[eol] != "\n" { eol += 1 }
+                        if eol < len { eol += 1 }
+                        let line = String(chars[i..<eol])
+                        mdOut += line
+                        txtOut += line
+                        i = eol
+                        continue
+                    }
+                    if inFence && ch == fenceChar && run >= fenceLen {
+                        var rest = k
+                        while rest < len && (chars[rest] == " " || chars[rest] == "\r") { rest += 1 }
+                        if rest == len || chars[rest] == "\n" {
+                            inFence = false
+                            let end = rest < len ? rest + 1 : len
+                            let line = String(chars[i..<end])
+                            mdOut += line
+                            txtOut += line
+                            i = end
+                            continue
+                        }
+                    }
+                }
+            }
+            if inFence {
+                var eol = i
+                while eol < len && chars[eol] != "\n" { eol += 1 }
+                if eol < len { eol += 1 }
+                let line = String(chars[i..<eol])
+                mdOut += line
+                txtOut += line
+                i = eol
+                continue
+            }
+            if chars[i] == "`" {
+                var k = i
+                while k < len && chars[k] == "`" { k += 1 }
+                let run = k - i
+                if inlineTicks == 0 {
+                    inlineTicks = run
+                } else if inlineTicks == run {
+                    inlineTicks = 0
+                }
+                let chunk = String(chars[i..<k])
+                mdOut += chunk
+                txtOut += chunk
+                i = k
+                continue
+            }
+            if inlineTicks == 0 {
+                let prevChar: Character? = i > 0 ? chars[i - 1] : nil
+                var scan = i
+                while scan < len && (chars[scan] == " " || chars[scan] == "\t") { scan += 1 }
+                if scan < len && chars[scan] == "[" && (scan > i || prevChar.map { !isIdentChar($0) } ?? true) {
+                    var cursor = scan
+                    var nums: [Int] = []
+                    while cursor < len && chars[cursor] == "[" {
+                        let numStart = cursor + 1
+                        var numEnd = numStart
+                        while numEnd < len && isAsciiDigit(chars[numEnd]) { numEnd += 1 }
+                        if numEnd == numStart || numEnd - numStart > 3 || numEnd >= len || chars[numEnd] != "]" {
+                            break
+                        }
+                        let nextAfter: Character? = (numEnd + 1 < len) ? chars[numEnd + 1] : nil
+                        if nextAfter == "(" || nextAfter == ":" {
+                            break
+                        }
+                        guard let value = Int(String(chars[numStart..<numEnd])), value >= 1 && value <= maxIndex else {
+                            break
+                        }
+                        nums.append(value)
+                        cursor = numEnd + 1
+                        var ws = cursor
+                        while ws < len && chars[ws] == " " { ws += 1 }
+                        if ws < len && chars[ws] == "[" {
+                            var p = ws + 1
+                            while p < len && isAsciiDigit(chars[p]) { p += 1 }
+                            if p > ws + 1 && p - (ws + 1) <= 3 && p < len && chars[p] == "]" {
+                                let pNext: Character? = (p + 1 < len) ? chars[p + 1] : nil
+                                if pNext != "(" && pNext != ":",
+                                   let nextVal = Int(String(chars[(ws + 1)..<p])),
+                                   nextVal >= 1 && nextVal <= maxIndex {
+                                    cursor = ws
+                                }
+                            }
+                        }
+                    }
+                    if !nums.isEmpty && (!atLineStart || scan > i) {
+                        for n in nums {
+                            mdOut += "[citation:\(n)]"
+                        }
+                        i = cursor
+                        continue
+                    }
+                }
+            }
+            mdOut.append(chars[i])
+            txtOut.append(chars[i])
+            i += 1
+        }
+        return (mdOut, txtOut)
     }
 }

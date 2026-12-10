@@ -1821,6 +1821,40 @@ final class ChatStore: ObservableObject {
                                     forceImmediateFlush = true
                                 }
 
+                            case .prependToolBlocks(let toolBlocks):
+                                guard !toolBlocks.isEmpty else { break }
+                                receivedContent = true
+                                let insertAt = draft.blocks.firstIndex { block in
+                                    if case .text = block { return true }
+                                    return false
+                                } ?? draft.blocks.count
+                                draft.blocks.insert(contentsOf: toolBlocks, at: insertAt)
+                                let delta = toolBlocks.count
+                                if insertAt < draft.blocks.count - delta {
+                                    for (sIdx, lIdx) in blockIndexMap where lIdx >= insertAt {
+                                        blockIndexMap[sIdx] = lIdx + delta
+                                    }
+                                    var shiftedLive: [Int: String] = [:]
+                                    shiftedLive.reserveCapacity(liveBlockTexts.count)
+                                    for (k, v) in liveBlockTexts {
+                                        shiftedLive[k >= insertAt ? k + delta : k] = v
+                                    }
+                                    liveBlockTexts = shiftedLive
+                                    var shiftedDisplayed: [Int: String] = [:]
+                                    shiftedDisplayed.reserveCapacity(displayedBlockTexts.count)
+                                    for (k, v) in displayedBlockTexts {
+                                        shiftedDisplayed[k >= insertAt ? k + delta : k] = v
+                                    }
+                                    displayedBlockTexts = shiftedDisplayed
+                                    var shiftedPending: [Int: String] = [:]
+                                    shiftedPending.reserveCapacity(pendingBlockQueues.count)
+                                    for (k, v) in pendingBlockQueues {
+                                        shiftedPending[k >= insertAt ? k + delta : k] = v
+                                    }
+                                    pendingBlockQueues = shiftedPending
+                                }
+                                forceImmediateFlush = true
+
                             case .textDelta(let streamIdx, let delta):
                                 receivedContent = true
                                 if supportsReplyHaptics, settings.hapticFeedbackEnabled, !delta.isEmpty,
