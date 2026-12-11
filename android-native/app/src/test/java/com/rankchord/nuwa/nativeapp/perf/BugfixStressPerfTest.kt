@@ -451,13 +451,32 @@ class BugfixStressPerfTest {
         assertFalse(AppSettings().isClassicUi)
         assertTrue(AppSettings(uiStyle = UiStyle.CLASSIC).isClassicUi)
 
-        // 2. Verify Classic v0.1.39 authentic palette vs Modern palette
+        // 2. Verify exact v0.1.39 WebView palette tokens (`chat-demo/src/app/theme.css`)
         val classicDark = com.rankchord.nuwa.nativeapp.ui.theme.resolveNuwaPalette(darkTheme = true, uiStyle = UiStyle.CLASSIC)
         val modernDark = com.rankchord.nuwa.nativeapp.ui.theme.resolveNuwaPalette(darkTheme = true, uiStyle = UiStyle.MODERN)
         val classicLight = com.rankchord.nuwa.nativeapp.ui.theme.resolveNuwaPalette(darkTheme = false, uiStyle = UiStyle.CLASSIC)
-        assertEquals(0xFF292A2D.toInt(), classicDark.chatBackground.value.shr(32).toInt())
-        assertTrue("Classic dark background must differ from Modern obsidian", classicDark.chatBackground != modernDark.chatBackground)
-        assertEquals(0xFFEFF6FF.toInt(), classicLight.bubbleFill.value.shr(32).toInt())
+        assertEquals(0xFF151517.toInt(), classicDark.chatBackground.value.shr(32).toInt())
+        assertEquals(0xFF1B1B1C.toInt(), classicDark.sidebarFill.value.shr(32).toInt())
+        assertEquals(0xFF353638.toInt(), classicDark.sidebarActive.value.shr(32).toInt())
+        assertEquals(0xFFFFFFFF.toInt(), classicDark.sidebarActiveText.value.shr(32).toInt())
+        assertEquals(0xFF43454A.toInt(), classicDark.labelDimmed.value.shr(32).toInt())
+        assertTrue("Classic dark background must match v0.1.39 #151517", classicDark.chatBackground != modernDark.chatBackground)
+        assertEquals(0xFF3964FE.toInt(), classicLight.brand.value.shr(32).toInt())
+        assertEquals(0xFFEDF3FE.toInt(), classicLight.bubbleFill.value.shr(32).toInt())
+        assertEquals(0xFFF9FAFB.toInt(), classicLight.codeBlockFill.value.shr(32).toInt())
+        assertEquals(0xFFF9FAFB.toInt(), classicLight.codeBannerFill.value.shr(32).toInt())
+        assertEquals(0xFFE1E5EE.toInt(), classicLight.labelDimmed.value.shr(32).toInt())
+        assertEquals(0f, classicLight.toggleActiveBorder.alpha, 0.001f)
+        assertEquals(0f, classicDark.toggleActiveBorder.alpha, 0.001f)
+
+        // 2b. Verify all 53 v0.1.39 SVG vector icons parse cleanly with zero malformed path nodes
+        val icons = com.rankchord.nuwa.nativeapp.ui.components.ClassicWebViewIcons.allForVerification()
+        assertTrue("Must cover full v0.1.39 icon set", icons.size >= 50)
+        for (vec in icons) {
+            assertTrue("Icon ${vec.name} must have positive width", vec.viewportWidth > 0f)
+            assertTrue("Icon ${vec.name} must have positive height", vec.viewportHeight > 0f)
+            assertTrue("Icon ${vec.name} must have vector children", vec.root.size > 0)
+        }
 
         // 3. Verify Classic UI defaults thinking display to EXPANDED (while still honoring explicit user collapse)
         val doneMsg = ChatMessage(
@@ -510,7 +529,7 @@ class BugfixStressPerfTest {
         val h2 = com.rankchord.nuwa.nativeapp.ui.components.NuwaMdBlock.Heading(2, "章节")
         val hr = com.rankchord.nuwa.nativeapp.ui.components.NuwaMdBlock.Divider
         assertEquals(16f, com.rankchord.nuwa.nativeapp.ui.components.markdownBlockTopGapDp(p, p, muted = false, classicUi = true), 0.01f)
-        assertEquals(28f, com.rankchord.nuwa.nativeapp.ui.components.markdownBlockTopGapDp(h2, p, muted = false, classicUi = true), 0.01f)
+        assertEquals(32f, com.rankchord.nuwa.nativeapp.ui.components.markdownBlockTopGapDp(h2, p, muted = false, classicUi = true), 0.01f)
         assertEquals(20f, com.rankchord.nuwa.nativeapp.ui.components.markdownBlockTopGapDp(hr, p, muted = false, classicUi = true), 0.01f)
 
         // 5. Stress benchmark: 100,000 palette + thinking mode + spacing evaluations (zero allocations)

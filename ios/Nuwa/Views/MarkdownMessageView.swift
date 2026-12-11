@@ -1010,7 +1010,6 @@ struct MarkdownMessageView: View, Equatable {
     let searchSources: [WebSearchResultItem]
     let fontSize: Double
     let isStreaming: Bool
-    let isClassicUi: Bool
     let onCopyCode: (String) -> Void
     let onTapCitation: ((Int) -> Void)?
 
@@ -1022,7 +1021,6 @@ struct MarkdownMessageView: View, Equatable {
         lhs.text == rhs.text && lhs.fontSize == rhs.fontSize && lhs.citations == rhs.citations
             && lhs.searchSources.count == rhs.searchSources.count
             && lhs.isStreaming == rhs.isStreaming
-            && lhs.isClassicUi == rhs.isClassicUi
     }
 
     init(
@@ -1031,7 +1029,6 @@ struct MarkdownMessageView: View, Equatable {
         searchSources: [WebSearchResultItem] = [],
         fontSize: Double,
         isStreaming: Bool = false,
-        isClassicUi: Bool = false,
         onCopyCode: @escaping (String) -> Void,
         onTapCitation: ((Int) -> Void)? = nil
     ) {
@@ -1040,7 +1037,6 @@ struct MarkdownMessageView: View, Equatable {
         self.searchSources = searchSources
         self.fontSize = fontSize
         self.isStreaming = isStreaming
-        self.isClassicUi = isClassicUi
         self.onCopyCode = onCopyCode
         self.onTapCitation = onTapCitation
     }
@@ -1057,8 +1053,7 @@ struct MarkdownMessageView: View, Equatable {
     private static func blockTopGap(
         current: MarkdownBlock,
         previous: MarkdownBlock?,
-        fontSize: Double,
-        isClassicUi: Bool
+        fontSize: Double
     ) -> CGFloat {
         guard let previous else { return 0 }
         let scale = max(0.85, CGFloat(fontSize) / 16.0)
@@ -1075,7 +1070,7 @@ struct MarkdownMessageView: View, Equatable {
         }
         switch current.kind {
         case .heading(let level, _):
-            let base: CGFloat = level <= 3 ? (isClassicUi ? 28 : 24) : 16
+            let base: CGFloat = level <= 3 ? 24 : 16
             return base * scale
         case .listItem:
             switch previous.kind {
@@ -1084,12 +1079,12 @@ struct MarkdownMessageView: View, Equatable {
             case .heading(let level, _) where level >= 4:
                 return 8 * scale
             default:
-                return (isClassicUi ? 16 : 15) * scale
+                return 15 * scale
             }
         case .divider:
-            return (isClassicUi ? 20 : 16) * scale
+            return 16 * scale
         default:
-            return (isClassicUi ? 16 : 15) * scale
+            return 15 * scale
         }
     }
 
@@ -1101,13 +1096,12 @@ struct MarkdownMessageView: View, Equatable {
         VStack(alignment: .leading, spacing: 0) {
             ForEach(Array(blocks.enumerated()), id: \.element.id) { idx, block in
                 let prev = idx > 0 ? blocks[idx - 1] : nil
-                let topGap = Self.blockTopGap(current: block, previous: prev, fontSize: fontSize, isClassicUi: isClassicUi)
+                let topGap = Self.blockTopGap(current: block, previous: prev, fontSize: fontSize)
                 MarkdownBlockRowView(
                     block: block,
                     fontSize: fontSize,
                     darkMode: darkMode,
                     blockIsLiveTail: isStreaming && block.id == lastBlockId,
-                    isClassicUi: isClassicUi,
                     selectionEnabled: !isStreaming,
                     onCopyCode: onCopyCode,
                     onTapCitation: handleCitationTap
@@ -1157,7 +1151,6 @@ private struct MarkdownBlockRowView: View, Equatable {
     let fontSize: Double
     let darkMode: Bool
     let blockIsLiveTail: Bool
-    let isClassicUi: Bool
     let selectionEnabled: Bool
     let onCopyCode: (String) -> Void
     let onTapCitation: (Int) -> Void
@@ -1171,7 +1164,6 @@ private struct MarkdownBlockRowView: View, Equatable {
             && lhs.fontSize == rhs.fontSize
             && lhs.darkMode == rhs.darkMode
             && lhs.blockIsLiveTail == rhs.blockIsLiveTail
-            && lhs.isClassicUi == rhs.isClassicUi
             && lhs.selectionEnabled == rhs.selectionEnabled
     }
 
@@ -1217,7 +1209,7 @@ private struct MarkdownBlockRowView: View, Equatable {
                 attributed: attributed,
                 signature: block.signature,
                 baseColor: baseColor,
-                isLiveTail: blockIsLiveTail && !isClassicUi
+                isLiveTail: blockIsLiveTail
             )
             .font(.system(size: textFontSize, weight: swiftUIWeight))
             .foregroundStyle(baseColor)
@@ -1249,7 +1241,7 @@ private struct MarkdownBlockRowView: View, Equatable {
                 swiftUIWeight: .regular,
                 baseColor: Color.nuwaLabelPrimary,
                 uiTextColor: UIColor(Color.nuwaLabelPrimary),
-                lineSpacing: isClassicUi ? max(7, fontSize * 0.50) : max(6, fontSize * 0.45)
+                lineSpacing: max(6, fontSize * 0.45)
             )
 
         case .listItem(let marker, let attributed):
@@ -1265,7 +1257,7 @@ private struct MarkdownBlockRowView: View, Equatable {
                     swiftUIWeight: .regular,
                     baseColor: Color.nuwaLabelPrimary,
                     uiTextColor: UIColor(Color.nuwaLabelPrimary),
-                    lineSpacing: isClassicUi ? max(7, fontSize * 0.50) : max(6, fontSize * 0.45)
+                    lineSpacing: max(6, fontSize * 0.45)
                 )
             }
 

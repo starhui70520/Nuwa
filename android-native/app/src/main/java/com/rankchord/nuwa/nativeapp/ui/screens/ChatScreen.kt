@@ -54,6 +54,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -172,6 +173,7 @@ import com.rankchord.nuwa.nativeapp.ui.theme.nuwaTactilePress
 import com.rankchord.nuwa.nativeapp.ui.components.BranchSwitcherPill
 import com.rankchord.nuwa.nativeapp.ui.components.ChatComposer
 import com.rankchord.nuwa.nativeapp.ui.components.ClassicWaitingDots
+import com.rankchord.nuwa.nativeapp.ui.components.ClassicWebViewIcons
 import com.rankchord.nuwa.nativeapp.ui.components.HoldToTalkAuroraOverlay
 import com.rankchord.nuwa.nativeapp.ui.components.CitationChipsStrip
 import com.rankchord.nuwa.nativeapp.ui.components.CompactionDividerCard
@@ -380,7 +382,11 @@ private fun buildFlatChatRowsMemoized(
         }
 
         val msgRows = ArrayList<ChatListRow>(6)
-        val msgTopPad = if (isFirst) 0.dp else 18.dp
+        val msgTopPad = when {
+            isFirst && classicUi && msg.role == "user" -> 22.dp
+            isFirst -> 0.dp
+            else -> 18.dp
+        }
         if (msg.role == "user") {
             msgRows.add(ChatListRow.User(msg, versionInfo, msgTopPad))
         } else {
@@ -413,7 +419,7 @@ private fun buildFlatChatRowsMemoized(
                             val stepText = if (step is ReplyStep.Thought) step.text else (step as ReplyStep.Preamble).text
                             val tBlocks = parseMarkdownBlocksCached(stepText)
                             tBlocks.forEachIndexed { bIdx, tBlock ->
-                                val gapDp = if (bIdx == 0) 4.dp else markdownBlockTopGapDp(tBlock, tBlocks[bIdx - 1], muted = true).dp
+                                val gapDp = if (bIdx == 0) 4.dp else markdownBlockTopGapDp(tBlock, tBlocks[bIdx - 1], muted = true, classicUi = classicUi).dp
                                 msgRows.add(
                                     ChatListRow.AssistantThoughtBlock(
                                         messageId = msg.id,
@@ -421,8 +427,8 @@ private fun buildFlatChatRowsMemoized(
                                         blockIndex = bIdx,
                                         block = tBlock,
                                         isFirstInStep = bIdx == 0,
-                                        drawRailAbove = hasNextStep && bIdx > 0,
-                                        drawRailBelow = hasNextStep,
+                                        drawRailAbove = (hasNextStep || classicUi) && bIdx > 0,
+                                        drawRailBelow = hasNextStep || classicUi,
                                         topPadding = gapDp,
                                     )
                                 )
@@ -1519,8 +1525,9 @@ private fun ChatMainSurface(
         }
         }
 
-        // Top & bottom progressive edge fades tracking live header and IME/composer position
-        if (hasMessages || isPushingUpNewChat) {
+        // Top & bottom progressive edge fades (Modern only; Classic v0.1.39 uses crisp solid bgBase header & composer bars)
+        val classicUi = LocalNuwaClassicUi.current
+        if (!classicUi && (hasMessages || isPushingUpNewChat)) {
             NuwaEdgeFade(
                 topToBottom = true,
                 modifier = Modifier
@@ -1556,11 +1563,12 @@ private fun ChatMainSurface(
             )
         }
 
-        // Top Import Progress Banner + Floating Glass Header
+        // Top Import Progress Banner + Floating Glass Header (solid bgBase in Classic v0.1.39)
         Column(
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .fillMaxWidth()
+                .then(if (classicUi) Modifier.background(palette.bgBase) else Modifier)
                 .onSizeChanged { if (it.height > 0) headerTotalHeightPx = it.height }
                 .statusBarsPadding(),
         ) {
@@ -1632,7 +1640,14 @@ private fun ChatMainSurface(
                     },
                 contentAlignment = Alignment.Center,
             ) {
-                Icon(Icons.Rounded.ArrowDownward, contentDescription = "跳到最新消息", tint = palette.labelPrimary, modifier = Modifier.size(17.dp))
+                Icon(
+                    imageVector = if (classicUi) ClassicWebViewIcons.ArrowUpBold16 else Icons.Rounded.ArrowDownward,
+                    contentDescription = "跳到最新消息",
+                    tint = palette.labelPrimary,
+                    modifier = Modifier
+                        .size(if (classicUi) 16.dp else 17.dp)
+                        .then(if (classicUi) Modifier.graphicsLayer { rotationZ = 180f } else Modifier),
+                )
             }
         }
 
@@ -1654,6 +1669,7 @@ private fun ChatMainSurface(
             onStartHoldVoiceWithPermission = onStartHoldVoiceWithPermission,
             modifier = Modifier
                 .align(Alignment.BottomCenter)
+                .then(if (classicUi) Modifier.background(palette.bgBase) else Modifier)
                 .onSizeChanged { if (it.height > 0) composerTotalHeightPx = it.height },
         )
 
@@ -2255,7 +2271,7 @@ private fun ChatTimelinePane(
                             val pad = when {
                                 bIdx == 0 && !showHeader -> msgTopPad
                                 bIdx == 0 -> 12.dp
-                                else -> markdownBlockTopGapDp(block, prev, muted = false).dp
+                                else -> markdownBlockTopGapDp(block, prev, muted = false, classicUi = settings.isClassicUi).dp
                             }
                             ChatListRow.AssistantBlock(
                                 messageId = msg.id,
@@ -2274,7 +2290,7 @@ private fun ChatTimelinePane(
                         val pad = when {
                             bIdx == 0 && !showHeader -> msgTopPad
                             bIdx == 0 -> 12.dp
-                            else -> markdownBlockTopGapDp(block, stableBlocks[bIdx - 1], muted = false).dp
+                            else -> markdownBlockTopGapDp(block, stableBlocks[bIdx - 1], muted = false, classicUi = settings.isClassicUi).dp
                         }
                         ChatListRow.AssistantBlock(
                             messageId = msg.id,
@@ -2302,7 +2318,7 @@ private fun ChatTimelinePane(
                 val pad = when {
                     bIdx == 0 && !showHeader -> msgTopPad
                     bIdx == 0 -> 12.dp
-                    else -> markdownBlockTopGapDp(block, prev, muted = false).dp
+                    else -> markdownBlockTopGapDp(block, prev, muted = false, classicUi = settings.isClassicUi).dp
                 }
                 ChatListRow.AssistantBlock(
                     messageId = msg.id,
@@ -3198,19 +3214,23 @@ private fun NuwaFloatingHeader(
     onNewChat: () -> Unit,
 ) {
     val palette = LocalNuwaPalette.current
+    val classicUi = LocalNuwaClassicUi.current
     val stats = timeline?.contextStats
-    val showContextRing = (stats != null && (stats.totalRounds >= 1 || stats.activeCompactions.isNotEmpty())) ||
-        compactProgress != null || autoCompactEnabled
+    val showContextRing = !classicUi && (
+        (stats != null && (stats.totalRounds >= 1 || stats.activeCompactions.isNotEmpty())) ||
+            compactProgress != null || autoCompactEnabled
+        )
 
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .heightIn(min = if (classicUi) 58.dp else 0.dp)
             .padding(horizontal = 16.dp)
-            .padding(top = 8.dp, bottom = 6.dp),
+            .padding(top = if (classicUi) 10.dp else 8.dp, bottom = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        // Left: 42dp Glass Circle Drawer Button (works on both compact & wide/tablet screens to toggle sidebar!)
+        // Left: 42dp Circle Drawer Button
         Box(
             modifier = Modifier
                 .size(42.dp)
@@ -3218,23 +3238,32 @@ private fun NuwaFloatingHeader(
                 .nuwaTactileClickable(pressedScale = 0.90f, onClick = onOpenDrawer),
             contentAlignment = Alignment.Center,
         ) {
-            Column(
-                horizontalAlignment = Alignment.Start,
-                verticalArrangement = Arrangement.spacedBy(5.5.dp),
-            ) {
-                Box(modifier = Modifier.width(16.dp).height(1.8.dp).clip(CircleShape).background(palette.labelPrimary))
-                Box(modifier = Modifier.width(10.dp).height(1.8.dp).clip(CircleShape).background(palette.labelPrimary))
+            if (classicUi) {
+                Icon(
+                    imageVector = ClassicWebViewIcons.NativeMenu20,
+                    contentDescription = "打开边栏",
+                    tint = palette.labelPrimary,
+                    modifier = Modifier.size(20.dp),
+                )
+            } else {
+                Column(
+                    horizontalAlignment = Alignment.Start,
+                    verticalArrangement = Arrangement.spacedBy(5.5.dp),
+                ) {
+                    Box(modifier = Modifier.width(16.dp).height(1.8.dp).clip(CircleShape).background(palette.labelPrimary))
+                    Box(modifier = Modifier.width(10.dp).height(1.8.dp).clip(CircleShape).background(palette.labelPrimary))
+                }
             }
         }
 
-        // Center: Session Title (Classic v0.1 centers 14.5sp title; Modern left-aligns 17sp title)
-        val classicUi = LocalNuwaClassicUi.current
+        // Center: Session Title (Classic v0.1.39 centers 14sp Medium; Modern left-aligns 17sp SemiBold)
         if (hasMessages) {
             Text(
                 text = sessionTitle.ifBlank { L10n.t("untitledChat", locale) },
-                fontSize = if (classicUi) 15.sp else 17.sp,
-                fontWeight = FontWeight.SemiBold,
-                fontFamily = NuwaSystemThemeFonts.semiBold,
+                fontSize = if (classicUi) 14.sp else 17.sp,
+                lineHeight = if (classicUi) 22.sp else 24.sp,
+                fontWeight = if (classicUi) FontWeight.Medium else FontWeight.SemiBold,
+                fontFamily = if (classicUi) NuwaSystemThemeFonts.medium else NuwaSystemThemeFonts.semiBold,
                 color = palette.labelPrimary,
                 textAlign = if (classicUi) TextAlign.Center else TextAlign.Start,
                 maxLines = 1,
@@ -3256,7 +3285,8 @@ private fun NuwaFloatingHeader(
             Spacer(modifier = Modifier.weight(1f))
         }
 
-        // Right: Unified 42dp Glass Capsule (Context Ring + Voice Readout Toggle + New Chat)
+        // Right: Unified 42dp Capsule (Classic v0.1.39 uses 38x34dp buttons + exact 20dp SVG icons)
+        val capsuleBtnWidth = if (classicUi) 38.dp else 34.dp
         Row(
             modifier = Modifier
                 .height(42.dp)
@@ -3272,7 +3302,7 @@ private fun NuwaFloatingHeader(
             ) {
                 Box(
                     modifier = Modifier
-                        .size(34.dp)
+                        .size(width = capsuleBtnWidth, height = 34.dp)
                         .clip(CircleShape)
                         .nuwaTactileClickable(pressedScale = 0.88f, onClick = onOpenContextSheet),
                     contentAlignment = Alignment.Center,
@@ -3285,29 +3315,42 @@ private fun NuwaFloatingHeader(
             }
             Box(
                 modifier = Modifier
-                    .size(34.dp)
+                    .size(width = capsuleBtnWidth, height = 34.dp)
                     .clip(CircleShape)
                     .nuwaTactileClickable(pressedScale = 0.88f, onClick = onToggleTtsMute),
                 contentAlignment = Alignment.Center,
             ) {
                 Icon(
-                    imageVector = if (isSpeaking || !ttsMuted) Icons.AutoMirrored.Rounded.VolumeUp else Icons.AutoMirrored.Rounded.VolumeOff,
+                    imageVector = if (classicUi) {
+                        if (isSpeaking || !ttsMuted) ClassicWebViewIcons.SpeakerOutline20 else ClassicWebViewIcons.SpeakerMutedOutline20
+                    } else {
+                        if (isSpeaking || !ttsMuted) Icons.AutoMirrored.Rounded.VolumeUp else Icons.AutoMirrored.Rounded.VolumeOff
+                    },
                     contentDescription = "朗读开关",
                     tint = if (isSpeaking) palette.brandText else palette.labelPrimary,
-                    modifier = Modifier.size(18.dp),
+                    modifier = Modifier.size(if (classicUi) 20.dp else 18.dp),
                 )
             }
             Box(
                 modifier = Modifier
-                    .size(34.dp)
+                    .size(width = capsuleBtnWidth, height = 34.dp)
                     .clip(CircleShape)
                     .nuwaTactileClickable(pressedScale = 0.88f, onClick = onNewChat),
                 contentAlignment = Alignment.Center,
             ) {
-                NuwaNewChatBubbleIcon(
-                    tint = palette.labelPrimary,
-                    modifier = Modifier.size(18.dp),
-                )
+                if (classicUi) {
+                    Icon(
+                        imageVector = ClassicWebViewIcons.NewChatBubble20,
+                        contentDescription = L10n.t("newChat", locale),
+                        tint = palette.labelPrimary,
+                        modifier = Modifier.size(20.dp),
+                    )
+                } else {
+                    NuwaNewChatBubbleIcon(
+                        tint = palette.labelPrimary,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
             }
         }
     }
@@ -3367,24 +3410,35 @@ private fun AuthenticWelcomeView(
     bottomClearance: Dp,
 ) {
     val palette = LocalNuwaPalette.current
+    val classicUi = LocalNuwaClassicUi.current
+    val logoSize = if (classicUi) 52.dp else 46.dp
+    val logoRadius = if (classicUi) 14.dp else 12.dp
     Column(
         modifier = Modifier
             .fillMaxSize()
             .padding(top = topClearance, bottom = bottomClearance)
             .padding(horizontal = 24.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(14.dp, Alignment.CenterVertically),
+        verticalArrangement = Arrangement.spacedBy(if (classicUi) 16.dp else 14.dp, Alignment.CenterVertically),
     ) {
         NuwaBrandLogoImage(
             contentDescription = "Nuwa",
             modifier = Modifier
-                .size(46.dp)
-                .shadow(8.dp, RoundedCornerShape(12.dp), ambientColor = Color.Black.copy(alpha = 0.08f))
-                .clip(RoundedCornerShape(12.dp)),
+                .size(logoSize)
+                .shadow(
+                    elevation = if (classicUi) 6.dp else 8.dp,
+                    shape = RoundedCornerShape(logoRadius),
+                    ambientColor = Color.Black.copy(alpha = if (classicUi) 0.12f else 0.08f),
+                )
+                .clip(RoundedCornerShape(logoRadius)),
         )
         AdaptiveNuwaText(
-            text = L10n.t("welcome", locale),
-            baseTextSizeSp = 19f,
+            text = if (classicUi) {
+                if (locale == AppLocale.EN_US) "Hello, let's start chatting" else "你好，让我们开始聊天吧"
+            } else {
+                L10n.t("welcome", locale)
+            },
+            baseTextSizeSp = if (classicUi) 20f else 19f,
             color = palette.labelPrimary,
             bold = true,
         )
@@ -3442,10 +3496,14 @@ private fun UserMessageRow(
     onCopyToast: () -> Unit,
 ) {
     val palette = LocalNuwaPalette.current
+    val classicUi = LocalNuwaClassicUi.current
     val context = LocalContext.current
+    val hasMixedNonImageFiles = remember(message.files) { message.files.any { !it.isImage } }
 
     Column(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .then(if (classicUi) Modifier.padding(bottom = 10.dp) else Modifier),
         horizontalAlignment = Alignment.End,
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
@@ -3463,6 +3521,7 @@ private fun UserMessageRow(
                         MessageAttachmentPreview(
                             file = file,
                             attachmentStore = attachmentStore,
+                            hasMixedNonImage = hasMixedNonImageFiles,
                             onPreviewImage = { onPreviewImage(file) },
                         )
                     }
@@ -3476,6 +3535,7 @@ private fun UserMessageRow(
                         MessageAttachmentPreview(
                             file = file,
                             attachmentStore = attachmentStore,
+                            hasMixedNonImage = hasMixedNonImageFiles,
                             onPreviewImage = { onPreviewImage(file) },
                         )
                     }
@@ -3498,11 +3558,10 @@ private fun UserMessageRow(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.End,
                 ) {
-                    Spacer(modifier = Modifier.width(64.dp))
+                    Spacer(modifier = Modifier.width(if (classicUi) 68.dp else 64.dp))
                     val bubbleFocusManager = LocalFocusManager.current
                     val bubbleKeyboard = LocalSoftwareKeyboardController.current
-                    val classicBubble = LocalNuwaClassicUi.current
-                    val bubbleShape = if (classicBubble) {
+                    val bubbleShape = if (classicUi) {
                         RoundedCornerShape(22.dp)
                     } else {
                         RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp, bottomStart = 22.dp, bottomEnd = 6.dp)
@@ -3529,9 +3588,9 @@ private fun UserMessageRow(
 
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalArrangement = Arrangement.spacedBy(if (classicUi) 10.dp else 6.dp),
             ) {
-                if (versionInfo != null && versionInfo.count > 1) {
+                if (!classicUi && versionInfo != null && versionInfo.count > 1) {
                     BranchSwitcherPill(versionInfo = versionInfo, onSelect = onSelectVersion)
                 }
                 Box(
@@ -3544,7 +3603,12 @@ private fun UserMessageRow(
                         },
                     contentAlignment = Alignment.Center,
                 ) {
-                    Icon(Icons.Rounded.ContentCopy, contentDescription = "复制", tint = palette.labelTertiary, modifier = Modifier.size(14.dp))
+                    Icon(
+                        imageVector = if (classicUi) ClassicWebViewIcons.CopyOutline16 else Icons.Rounded.ContentCopy,
+                        contentDescription = "复制",
+                        tint = if (classicUi) palette.labelSecondary else palette.labelTertiary,
+                        modifier = Modifier.size(if (classicUi) 16.dp else 14.dp),
+                    )
                 }
                 if (!isGenerating) {
                     Box(
@@ -3554,8 +3618,16 @@ private fun UserMessageRow(
                             .clickable(onClick = onStartEdit),
                         contentAlignment = Alignment.Center,
                     ) {
-                        Icon(Icons.Rounded.Edit, contentDescription = "编辑", tint = palette.labelTertiary, modifier = Modifier.size(15.dp))
+                        Icon(
+                            imageVector = if (classicUi) ClassicWebViewIcons.EditOutline16 else Icons.Rounded.Edit,
+                            contentDescription = "编辑",
+                            tint = if (classicUi) palette.labelSecondary else palette.labelTertiary,
+                            modifier = Modifier.size(if (classicUi) 16.dp else 15.dp),
+                        )
                     }
+                }
+                if (classicUi && versionInfo != null && versionInfo.count > 1) {
+                    BranchSwitcherPill(versionInfo = versionInfo, onSelect = onSelectVersion)
                 }
             }
         }
@@ -3566,15 +3638,19 @@ private fun UserMessageRow(
 private fun MessageAttachmentPreview(
     file: FileAttachment,
     attachmentStore: AttachmentStore,
+    hasMixedNonImage: Boolean = false,
     onPreviewImage: () -> Unit,
 ) {
     val palette = LocalNuwaPalette.current
+    val classicUi = LocalNuwaClassicUi.current
+    val thumbSize = if (classicUi) (if (hasMixedNonImage) 64.dp else 120.dp) else 72.dp
+    val thumbRadius = if (classicUi) 16.dp else 14.dp
     var bmp by remember(file.localFileName) {
-        mutableStateOf(if (file.isImage) attachmentStore.peekThumbnail(file, 200) else null)
+        mutableStateOf(if (file.isImage) attachmentStore.peekThumbnail(file, if (classicUi && !hasMixedNonImage) 320 else 200) else null)
     }
     LaunchedEffect(file.localFileName) {
         if (file.isImage && bmp == null) {
-            bmp = attachmentStore.loadThumbnail(file, 200)
+            bmp = attachmentStore.loadThumbnail(file, if (classicUi && !hasMixedNonImage) 320 else 200)
         }
     }
 
@@ -3584,29 +3660,37 @@ private fun MessageAttachmentPreview(
             contentDescription = file.name,
             contentScale = ContentScale.Crop,
             modifier = Modifier
-                .size(72.dp)
-                .clip(RoundedCornerShape(14.dp))
+                .size(thumbSize)
+                .clip(RoundedCornerShape(thumbRadius))
+                .then(if (classicUi) Modifier.border(1.dp, palette.controlBorder, RoundedCornerShape(thumbRadius)) else Modifier)
                 .clickable(onClick = onPreviewImage),
         )
     } else if (file.isImage && !file.localFileName.isNullOrBlank()) {
         // Fixed-size placeholder prevents horizontal layout jitter while decoding thumbnails in 400+ image chats
         Box(
             modifier = Modifier
-                .size(72.dp)
-                .clip(RoundedCornerShape(14.dp))
+                .size(thumbSize)
+                .clip(RoundedCornerShape(thumbRadius))
                 .background(palette.bubbleFill)
+                .then(if (classicUi) Modifier.border(1.dp, palette.controlBorder, RoundedCornerShape(thumbRadius)) else Modifier)
                 .clickable(onClick = onPreviewImage),
         )
     } else {
         Row(
             modifier = Modifier
-                .clip(RoundedCornerShape(12.dp))
+                .clip(RoundedCornerShape(if (classicUi) 16.dp else 12.dp))
                 .background(palette.bubbleFill)
+                .then(if (classicUi) Modifier.border(1.dp, palette.controlBorder, RoundedCornerShape(16.dp)) else Modifier)
                 .padding(horizontal = 10.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            Icon(Icons.Rounded.Description, contentDescription = null, tint = palette.brandText, modifier = Modifier.size(16.dp))
+            Icon(
+                imageVector = if (classicUi) ClassicWebViewIcons.DocOutline18 else Icons.Rounded.Description,
+                contentDescription = null,
+                tint = palette.brandText,
+                modifier = Modifier.size(16.dp),
+            )
             Column {
                 Text(file.name, fontSize = 12.sp, color = palette.labelPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = 160.dp))
                 Text(AttachmentStore.formatFileSize(file.size), fontSize = 10.sp, color = palette.labelTertiary)
@@ -3625,16 +3709,21 @@ private fun InlineUserMessageEditor(
     onSubmit: (String) -> Unit,
 ) {
     val palette = LocalNuwaPalette.current
+    val classicUi = LocalNuwaClassicUi.current
     var draft by remember(initialText) { mutableStateOf(initialText) }
     val canSave = !isGenerating && (draft.trim().isNotEmpty() || hasFiles)
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(20.dp))
-            .background(palette.drawerCardFill)
-            .border(0.75.dp, palette.controlBorder, RoundedCornerShape(20.dp))
-            .padding(12.dp),
+            .clip(RoundedCornerShape(if (classicUi) 22.dp else 20.dp))
+            .background(if (classicUi) palette.bgBase else palette.drawerCardFill)
+            .border(
+                width = if (classicUi) 1.dp else 0.75.dp,
+                color = if (classicUi) palette.brand else palette.controlBorder,
+                shape = RoundedCornerShape(if (classicUi) 22.dp else 20.dp),
+            )
+            .padding(if (classicUi) 14.dp else 12.dp),
         horizontalAlignment = Alignment.End,
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
@@ -3645,15 +3734,22 @@ private fun InlineUserMessageEditor(
             textStyle = TextStyle(
                 color = palette.labelPrimary,
                 fontSize = 16.sp,
-                lineHeight = 23.sp,
+                lineHeight = if (classicUi) 24.sp else 23.sp,
                 fontFamily = NuwaSystemThemeFonts.regular,
             ),
             cursorBrush = SolidColor(palette.brand),
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(16.dp))
-                .background(palette.sheetBg)
-                .padding(12.dp),
+                .then(
+                    if (classicUi) {
+                        Modifier.padding(horizontal = 2.dp, vertical = 2.dp)
+                    } else {
+                        Modifier
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(palette.sheetBg)
+                            .padding(12.dp)
+                    }
+                ),
             decorationBox = { inner ->
                 if (draft.isEmpty()) Text("修改提问内容", fontSize = 16.sp, color = palette.labelTertiary)
                 inner()
@@ -3662,20 +3758,42 @@ private fun InlineUserMessageEditor(
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Box(
                 modifier = Modifier
-                    .nuwaPillSurface(palette)
+                    .heightIn(min = if (classicUi) 32.dp else 0.dp)
+                    .then(
+                        if (classicUi) {
+                            Modifier
+                                .clip(CircleShape)
+                                .border(1.dp, palette.controlBorder, CircleShape)
+                        } else {
+                            Modifier.nuwaPillSurface(palette)
+                        }
+                    )
                     .clickable(onClick = onCancel)
-                    .padding(horizontal = 14.dp, vertical = 7.dp),
+                    .padding(horizontal = 14.dp, vertical = if (classicUi) 6.dp else 7.dp),
+                contentAlignment = Alignment.Center,
             ) {
-                Text(L10n.t("cancel", locale), fontSize = 13.sp, fontWeight = FontWeight.Medium, color = palette.labelSecondary)
+                Text(
+                    text = L10n.t("cancel", locale),
+                    fontSize = if (classicUi) 14.sp else 13.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = if (classicUi) palette.labelPrimary else palette.labelSecondary,
+                )
             }
             Box(
                 modifier = Modifier
+                    .heightIn(min = if (classicUi) 32.dp else 0.dp)
                     .clip(CircleShape)
                     .background(if (canSave) palette.brand else palette.brand.copy(alpha = 0.4f))
                     .clickable(enabled = canSave) { onSubmit(draft) }
-                    .padding(horizontal = 16.dp, vertical = 7.dp),
+                    .padding(horizontal = 16.dp, vertical = if (classicUi) 6.dp else 7.dp),
+                contentAlignment = Alignment.Center,
             ) {
-                Text(if (locale == AppLocale.EN_US) "Send" else "发送", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
+                Text(
+                    text = if (locale == AppLocale.EN_US) "Send" else "发送",
+                    fontSize = if (classicUi) 14.sp else 13.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = Color.White,
+                )
             }
         }
     }
@@ -3735,60 +3853,111 @@ private fun AssistantFooterRow(
             )
         }
 
+        val classicUi = LocalNuwaClassicUi.current
         if (!message.errorMessage.isNullOrBlank()) {
             val err = message.errorMessage
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(palette.error.copy(alpha = 0.08f))
-                    .padding(10.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Row(verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Icon(Icons.Rounded.WarningAmber, contentDescription = null, tint = palette.error, modifier = Modifier.size(16.dp))
-                    Text(err, fontSize = 13.sp, color = palette.error, lineHeight = 19.sp)
+            if (classicUi) {
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(top = 2.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Row(verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Icon(
+                            imageVector = ClassicWebViewIcons.WarningOutline14,
+                            contentDescription = null,
+                            tint = palette.error,
+                            modifier = Modifier.padding(top = 4.dp).size(14.dp),
+                        )
+                        Text(err, fontSize = 14.sp, color = palette.error, lineHeight = 22.sp)
+                    }
+                    Row(
+                        modifier = Modifier.padding(start = 20.dp),
+                        horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    ) {
+                        if (err.contains("401") || err.contains("API Key", ignoreCase = true)) {
+                            Text(
+                                text = "更换 API Key",
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = palette.brandText,
+                                modifier = Modifier.clickable(onClick = onOpenApiKeySettings),
+                            )
+                        }
+                        if (err.contains("402") || err.contains("余额不足")) {
+                            Text(
+                                text = "前往充值",
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = palette.brandText,
+                                modifier = Modifier.clickable(onClick = onOpenTopUp),
+                            )
+                        }
+                        if (!isGenerating) {
+                            Text(
+                                text = "重试",
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = palette.brandText,
+                                modifier = Modifier.clickable(onClick = onRegenerate),
+                            )
+                        }
+                    }
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                    if (err.contains("401") || err.contains("API Key", ignoreCase = true)) {
-                        Text(
-                            text = "更换 API Key",
-                            fontSize = 12.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = palette.brandText,
-                            modifier = Modifier.clickable(onClick = onOpenApiKeySettings),
-                        )
+            } else {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(palette.error.copy(alpha = 0.08f))
+                        .padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Row(verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Icon(Icons.Rounded.WarningAmber, contentDescription = null, tint = palette.error, modifier = Modifier.size(16.dp))
+                        Text(err, fontSize = 13.sp, color = palette.error, lineHeight = 19.sp)
                     }
-                    if (err.contains("402") || err.contains("余额不足")) {
-                        Text(
-                            text = "前往充值",
-                            fontSize = 12.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = palette.brandText,
-                            modifier = Modifier.clickable(onClick = onOpenTopUp),
-                        )
-                    }
-                    if (!isGenerating) {
-                        Text(
-                            text = "重试",
-                            fontSize = 12.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = palette.brandText,
-                            modifier = Modifier.clickable(onClick = onRegenerate),
-                        )
+                    Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                        if (err.contains("401") || err.contains("API Key", ignoreCase = true)) {
+                            Text(
+                                text = "更换 API Key",
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = palette.brandText,
+                                modifier = Modifier.clickable(onClick = onOpenApiKeySettings),
+                            )
+                        }
+                        if (err.contains("402") || err.contains("余额不足")) {
+                            Text(
+                                text = "前往充值",
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = palette.brandText,
+                                modifier = Modifier.clickable(onClick = onOpenTopUp),
+                            )
+                        }
+                        if (!isGenerating) {
+                            Text(
+                                text = "重试",
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = palette.brandText,
+                                modifier = Modifier.clickable(onClick = onRegenerate),
+                            )
+                        }
                     }
                 }
             }
         }
 
         if (!message.isStreaming) {
-            val classicUi = LocalNuwaClassicUi.current
             if (!presentation.refused && presentation.results.isNotEmpty()) {
-                SearchSourcesSummaryButton(
-                    results = presentation.results,
-                    locale = locale,
-                    onClick = { onOpenSources(presentation.results) },
-                )
+                Box(modifier = if (classicUi) Modifier.padding(top = 6.dp) else Modifier) {
+                    SearchSourcesSummaryButton(
+                        results = presentation.results,
+                        locale = locale,
+                        onClick = { onOpenSources(presentation.results) },
+                    )
+                }
             }
 
             if (presentation.answer.isNotEmpty() && !classicUi) {
@@ -3800,88 +3969,164 @@ private fun AssistantFooterRow(
                 )
             }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(if (classicUi) 8.dp else 4.dp),
-            ) {
-                if (presentation.answer.isNotEmpty()) {
-                    Box(
-                        modifier = Modifier
-                            .size(30.dp)
-                            .clip(CircleShape)
-                            .clickable {
-                                copyToClipboard(context, presentation.copyAnswer.ifBlank { presentation.answer })
-                                onCopyToast()
-                            },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(Icons.Rounded.ContentCopy, contentDescription = "复制", tint = palette.labelTertiary, modifier = Modifier.size(16.dp))
+            if (classicUi) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .offset(x = (-6).dp)
+                        .padding(top = 2.dp, bottom = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    if (versionInfo != null && versionInfo.count > 1) {
+                        BranchSwitcherPill(versionInfo = versionInfo, onSelect = onSelectVersion)
                     }
-                    if (classicUi && !presentation.refused && !isGenerating) {
+                    if (presentation.answer.isNotEmpty()) {
                         Box(
                             modifier = Modifier
-                                .size(30.dp)
+                                .size(28.dp)
+                                .clip(CircleShape)
+                                .clickable {
+                                    copyToClipboard(context, presentation.copyAnswer.ifBlank { presentation.answer })
+                                    onCopyToast()
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = ClassicWebViewIcons.CopyOutline16,
+                                contentDescription = "复制",
+                                tint = palette.labelSecondary,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+                        if (!presentation.refused) {
+                            val isSpeakingThis = speakingMessageId == message.id
+                            Box(
+                                modifier = Modifier
+                                    .size(28.dp)
+                                    .clip(CircleShape)
+                                    .clickable(onClick = onToggleSpeak),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    imageVector = if (isSpeakingThis) ClassicWebViewIcons.StopFill16 else ClassicWebViewIcons.PlayMediaOutline16,
+                                    contentDescription = "朗读",
+                                    tint = if (isSpeakingThis) palette.brandText else palette.labelSecondary,
+                                    modifier = Modifier.size(if (isSpeakingThis) 14.dp else 16.dp),
+                                )
+                            }
+                        }
+                    }
+                    if (billingEstimate != null) {
+                        Box(
+                            modifier = Modifier
+                                .size(28.dp)
+                                .clip(CircleShape)
+                                .clickable { onOpenBilling(billingEstimate) },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = ClassicWebViewIcons.CoinsOutline16,
+                                contentDescription = "预估消耗",
+                                tint = palette.labelSecondary,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+                    }
+                    if (!presentation.refused && !isGenerating) {
+                        Box(
+                            modifier = Modifier
+                                .size(28.dp)
                                 .clip(CircleShape)
                                 .clickable(onClick = onRegenerate),
                             contentAlignment = Alignment.Center,
                         ) {
-                            Icon(Icons.Rounded.Refresh, contentDescription = "重新生成", tint = palette.labelTertiary, modifier = Modifier.size(17.dp))
-                        }
-                    }
-                    if (!presentation.refused) {
-                        val isSpeakingThis = speakingMessageId == message.id
-                        Box(
-                            modifier = Modifier
-                                .size(30.dp)
-                                .clip(CircleShape)
-                                .clickable(onClick = onToggleSpeak),
-                            contentAlignment = Alignment.Center,
-                        ) {
                             Icon(
-                                imageVector = if (isSpeakingThis) Icons.Rounded.StopCircle else Icons.AutoMirrored.Rounded.VolumeUp,
-                                contentDescription = "朗读",
-                                tint = if (isSpeakingThis) palette.brandText else palette.labelTertiary,
-                                modifier = Modifier.size(17.dp),
+                                imageVector = ClassicWebViewIcons.RefreshOutline16,
+                                contentDescription = "重新生成",
+                                tint = palette.labelSecondary,
+                                modifier = Modifier.size(16.dp),
                             )
                         }
                     }
-                }
-
-                if (billingEstimate != null) {
-                    Box(
-                        modifier = Modifier
-                            .size(30.dp)
-                            .clip(CircleShape)
-                            .clickable { onOpenBilling(billingEstimate) },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        CoinsOutlineIcon(
-                            tint = palette.labelTertiary,
-                            modifier = Modifier.size(16.dp),
-                        )
-                    }
-                }
-
-                if (versionInfo != null && versionInfo.count > 1) {
-                    BranchSwitcherPill(versionInfo = versionInfo, onSelect = onSelectVersion)
-                }
-
-                if (classicUi) {
                     Spacer(modifier = Modifier.weight(1f))
                     if (isLast && message.canContinueReply && !isGenerating) {
                         Box(
                             modifier = Modifier
-                                .heightIn(min = 28.dp)
-                                .nuwaPillSurface(palette, selected = true)
+                                .heightIn(min = 32.dp)
+                                .clip(CircleShape)
+                                .background(palette.bgBase, CircleShape)
+                                .border(1.dp, palette.controlBorder, CircleShape)
                                 .clickable(onClick = onContinue)
-                                .padding(horizontal = 10.dp, vertical = 4.dp),
+                                .padding(horizontal = 14.dp, vertical = 6.dp),
                             contentAlignment = Alignment.Center,
                         ) {
-                            Text(L10n.t("continueGen", locale), fontSize = 12.sp, fontWeight = FontWeight.Medium, color = palette.brandText)
+                            Text(
+                                text = L10n.t("continueGen", locale),
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Normal,
+                                color = palette.labelPrimary,
+                            )
                         }
                     }
-                } else {
+                }
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    if (presentation.answer.isNotEmpty()) {
+                        Box(
+                            modifier = Modifier
+                                .size(30.dp)
+                                .clip(CircleShape)
+                                .clickable {
+                                    copyToClipboard(context, presentation.copyAnswer.ifBlank { presentation.answer })
+                                    onCopyToast()
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(Icons.Rounded.ContentCopy, contentDescription = "复制", tint = palette.labelTertiary, modifier = Modifier.size(16.dp))
+                        }
+                        if (!presentation.refused) {
+                            val isSpeakingThis = speakingMessageId == message.id
+                            Box(
+                                modifier = Modifier
+                                    .size(30.dp)
+                                    .clip(CircleShape)
+                                    .clickable(onClick = onToggleSpeak),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    imageVector = if (isSpeakingThis) Icons.Rounded.StopCircle else Icons.AutoMirrored.Rounded.VolumeUp,
+                                    contentDescription = "朗读",
+                                    tint = if (isSpeakingThis) palette.brandText else palette.labelTertiary,
+                                    modifier = Modifier.size(17.dp),
+                                )
+                            }
+                        }
+                    }
+
+                    if (billingEstimate != null) {
+                        Box(
+                            modifier = Modifier
+                                .size(30.dp)
+                                .clip(CircleShape)
+                                .clickable { onOpenBilling(billingEstimate) },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            CoinsOutlineIcon(
+                                tint = palette.labelTertiary,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+                    }
+
+                    if (versionInfo != null && versionInfo.count > 1) {
+                        BranchSwitcherPill(versionInfo = versionInfo, onSelect = onSelectVersion)
+                    }
+
                     if (isLast && message.canContinueReply && !isGenerating) {
                         Box(
                             modifier = Modifier

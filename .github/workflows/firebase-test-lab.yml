@@ -637,7 +637,7 @@ jobs:
               raise SystemExit(0)
 
           rows = [json.load(open(f, encoding="utf-8")) for f in files]
-          print("| Tier | Device / OS | Pass/Total | Auto Peak RAM | Auto CPU | Forced Visual RAM | Forced Visual CPU | Classic v0.1 RAM | Classic v0.1 CPU | Report |")
+          print("| Tier | Device / OS | Pass/Total | Auto Peak RAM | Auto CPU | Forced Visual RAM | Forced Visual CPU | Always-Expand RAM | Always-Expand CPU | Report |")
           print("| --- | --- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |")
           for r in rows:
               cases = r.get("cases") or []
@@ -645,7 +645,7 @@ jobs:
               total = len(cases)
               m_auto = (r.get("metrics") or {}).get("test05_PerformanceBaseline1200TurnsAnd50kHistory", {})
               m_vis = (r.get("metrics") or {}).get("test06_PerformanceBaselineForcedVisualLiquidGlass", {})
-              m_classic = (r.get("metrics") or {}).get("test07_ClassicUiAndAlwaysExpandThinkingPerformanceBenchmark", {})
+              m_expand = (r.get("metrics") or {}).get("test07_AlwaysExpandThinkingPerformanceBenchmark", {})
               def fmt_mb(d, k):
                   v = d.get(k, {}).get("avg")
                   return f"{v/1024:.1f} MB" if isinstance(v, (int, float)) else "-"
@@ -659,7 +659,7 @@ jobs:
                   f"| {status_icon} {r['tier_label']} | `{r['model']} / {r['version']}` | {passed}/{total} | "
                   f"{fmt_mb(m_auto, 'Memory Peak Physical (nuwa), kB')} | {fmt_s(m_auto, 'CPU Time (nuwa), s')} | "
                   f"{fmt_mb(m_vis, 'Memory Peak Physical (nuwa), kB')} | {fmt_s(m_vis, 'CPU Time (nuwa), s')} | "
-                  f"{fmt_mb(m_classic, 'Memory Peak Physical (nuwa), kB')} | {fmt_s(m_classic, 'CPU Time (nuwa), s')} | {link} |"
+                  f"{fmt_mb(m_expand, 'Memory Peak Physical (nuwa), kB')} | {fmt_s(m_expand, 'CPU Time (nuwa), s')} | {link} |"
               )
           print("")
           for r in rows:

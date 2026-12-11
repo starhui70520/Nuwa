@@ -2,7 +2,7 @@ import XCTest
 @testable import Nuwa
 
 /// Targeted single-feature unit & performance stress benchmarks for v0.3.1 on iOS:
-/// 1. Classic v0.1 UI style & alwaysExpandThinking persistence / display labels
+/// 1. alwaysExpandThinking persistence round-trip
 /// 2. 1,000-round heavy novel 32K long-chat token estimation & context stats throughput
 /// 3. Heavy 4.2K-char thinking + 10 web search sources ReplyPresentation construction throughput
 final class BugfixStressPerfTests: XCTestCase {
@@ -14,33 +14,21 @@ final class BugfixStressPerfTests: XCTestCase {
     }
 
     @MainActor
-    func testClassicUiAndAlwaysExpandSettingsRoundTrip() {
-        XCTAssertEqual(UiStyle.modern.displayName(locale: .zhCN), "现代新版")
-        XCTAssertEqual(UiStyle.classic.displayName(locale: .zhCN), "经典旧版 (v0.1)")
-        XCTAssertEqual(UiStyle.modern.displayName(locale: .enUS), "Modern")
-        XCTAssertEqual(UiStyle.classic.displayName(locale: .enUS), "Classic (v0.1)")
-
+    func testAlwaysExpandThinkingSettingsRoundTrip() {
         let store = SettingsStore()
-        let prevStyle = store.uiStyle
         let prevExpand = store.alwaysExpandThinking
         defer {
-            store.uiStyle = prevStyle
             store.alwaysExpandThinking = prevExpand
         }
 
-        store.uiStyle = .classic
-        XCTAssertTrue(store.isClassicUi)
         store.alwaysExpandThinking = true
         XCTAssertTrue(store.alwaysExpandThinking)
 
         let reloaded = SettingsStore()
-        XCTAssertEqual(reloaded.uiStyle, .classic)
-        XCTAssertTrue(reloaded.isClassicUi)
         XCTAssertTrue(reloaded.alwaysExpandThinking)
 
-        store.uiStyle = .modern
         store.alwaysExpandThinking = false
-        XCTAssertFalse(store.isClassicUi)
+        XCTAssertFalse(store.alwaysExpandThinking)
     }
 
     func testLongChat32KTokenInspection1000RoundsThroughput() {

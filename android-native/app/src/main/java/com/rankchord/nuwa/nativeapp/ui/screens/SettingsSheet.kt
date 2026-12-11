@@ -160,7 +160,9 @@ import com.rankchord.nuwa.nativeapp.model.UiStyle
 import com.rankchord.nuwa.nativeapp.model.UserLocation
 import com.rankchord.nuwa.nativeapp.model.VisualEffectMode
 import com.rankchord.nuwa.nativeapp.network.ReleaseHistoryItem
+import com.rankchord.nuwa.nativeapp.ui.components.ClassicWebViewIcons
 import com.rankchord.nuwa.nativeapp.ui.components.copyToClipboard
+import com.rankchord.nuwa.nativeapp.ui.theme.LocalNuwaClassicUi
 import com.rankchord.nuwa.nativeapp.ui.theme.LocalNuwaPalette
 import com.rankchord.nuwa.nativeapp.ui.theme.LocalNuwaVisualTier
 import com.rankchord.nuwa.nativeapp.ui.theme.NuwaProvideFontScale
@@ -199,6 +201,7 @@ fun SettingsScreenDialog(
 ) {
     val state by viewModel.uiState.collectAsState()
     val palette = LocalNuwaPalette.current
+    val classicUi = LocalNuwaClassicUi.current
     val context = LocalContext.current
     val density = LocalDensity.current
     val scope = rememberCoroutineScope()
@@ -272,7 +275,7 @@ fun SettingsScreenDialog(
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val fullHeightPx = with(density) { maxHeight.toPx().coerceAtLeast(1f) }
         val flingThresholdPxPerSec = with(density) { 420.dp.toPx() }
-        val sheetShape = remember { RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp) }
+        val sheetShape = remember(classicUi) { RoundedCornerShape(topStart = if (classicUi) 24.dp else 28.dp, topEnd = if (classicUi) 24.dp else 28.dp) }
 
         // Two-stage iOS .sheet pull-down-to-dismiss NestedScrollConnection:
         // 1) Scrolling/flinging from bottom back up to top catches & stops cleanly at the top detent.
@@ -515,7 +518,12 @@ fun SettingsScreenDialog(
                                     },
                                 contentAlignment = Alignment.Center,
                             ) {
-                                Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "返回", tint = palette.labelPrimary, modifier = Modifier.size(18.dp))
+                                Icon(
+                                    if (classicUi) ClassicWebViewIcons.ChevronLeftOutline18 else Icons.AutoMirrored.Rounded.ArrowBack,
+                                    contentDescription = "返回",
+                                    tint = palette.labelPrimary,
+                                    modifier = Modifier.size(18.dp),
+                                )
                             }
                         } else {
                             Spacer(modifier = Modifier.size(36.dp))
@@ -537,7 +545,12 @@ fun SettingsScreenDialog(
                                 .clickable { dismissSmoothly() },
                             contentAlignment = Alignment.Center,
                         ) {
-                            Icon(Icons.Rounded.Close, contentDescription = "关闭", tint = palette.labelPrimary, modifier = Modifier.size(18.dp))
+                            Icon(
+                                if (classicUi) ClassicWebViewIcons.CloseOutline16 else Icons.Rounded.Close,
+                                contentDescription = "关闭",
+                                tint = palette.labelPrimary,
+                                modifier = Modifier.size(if (classicUi) 16.dp else 18.dp),
+                            )
                         }
                     }
                 }
@@ -570,7 +583,7 @@ fun SettingsScreenDialog(
                         SettingsGroupTitle(L10n.t("groupAccount", locale))
                         SettingsGroupCard {
                             SettingsNavRow(
-                                icon = Icons.Rounded.Person,
+                                icon = if (classicUi) ClassicWebViewIcons.UserOutline18 else Icons.Rounded.Person,
                                 title = L10n.t("accountManage", locale),
                                 trailingValue = s.profileDisplayName,
                                 onClick = { page = SettingsPage.ACCOUNT },
@@ -588,7 +601,7 @@ fun SettingsScreenDialog(
                                 else -> palette.labelSecondary
                             }
                             SettingsNavRow(
-                                icon = Icons.Rounded.CreditCard,
+                                icon = if (classicUi) ClassicWebViewIcons.WalletOutline18 else Icons.Rounded.CreditCard,
                                 title = L10n.t("apiBalance", locale),
                                 trailingValue = balDisplay,
                                 trailingColor = balColor,
@@ -599,7 +612,7 @@ fun SettingsScreenDialog(
                             )
                             SettingsRowDivider()
                             SettingsNavRow(
-                                icon = Icons.Rounded.Storage,
+                                icon = if (classicUi) ClassicWebViewIcons.DataOutline16 else Icons.Rounded.Storage,
                                 title = L10n.t("dataManage", locale),
                                 trailingValue = "${state.sessionCount} 条对话",
                                 onClick = { page = SettingsPage.DATA },
@@ -610,7 +623,7 @@ fun SettingsScreenDialog(
                         SettingsGroupTitle(L10n.t("groupApp", locale))
                         SettingsGroupCard {
                             SettingsDropdownRow(
-                                icon = Icons.Rounded.Language,
+                                icon = if (classicUi) ClassicWebViewIcons.GlobeOutline18 else Icons.Rounded.Language,
                                 title = L10n.t("language", locale),
                                 selectedValue = s.locale,
                                 selectedLabel = s.locale.label,
@@ -619,7 +632,7 @@ fun SettingsScreenDialog(
                             )
                             SettingsRowDivider()
                             SettingsDropdownRow(
-                                icon = Icons.Rounded.LightMode,
+                                icon = if (classicUi) ClassicWebViewIcons.SunOutline18 else Icons.Rounded.LightMode,
                                 title = L10n.t("appearance", locale),
                                 selectedValue = s.themeMode,
                                 selectedLabel = s.themeMode.label(locale),
@@ -628,7 +641,7 @@ fun SettingsScreenDialog(
                             )
                             SettingsRowDivider()
                             SettingsDropdownRow(
-                                icon = Icons.Rounded.Palette,
+                                icon = if (classicUi) ClassicWebViewIcons.SparkleOutline18 else Icons.Rounded.Palette,
                                 title = if (locale == AppLocale.EN_US) "Interface style" else "界面风格",
                                 selectedValue = s.uiStyle,
                                 selectedLabel = s.uiStyle.label(locale),
@@ -638,9 +651,9 @@ fun SettingsScreenDialog(
                             if (s.isClassicUi) {
                                 Text(
                                     text = if (locale == AppLocale.EN_US) {
-                                        "Classic v0.1 style: clean solid chrome, centered title, always-expanded reasoning & crisp direct text output on the native high-speed engine."
+                                        "Classic v0.1 style: 1:1 original WebView proportions, SVG icons, centered 14px title & full reasoning timeline on the native engine."
                                     } else {
-                                        "经典旧版还原 v0.1 简洁布局、标题居中、深度思考全程展开与直出排版，底层仍享原生流畅引擎，随时无损切换"
+                                        "经典旧版 1:1 还原 v0.1 原版布局、比例与图标，底层保留原生流畅引擎，随时无损切换"
                                     },
                                     fontSize = 11.5.sp,
                                     lineHeight = 16.sp,
@@ -656,7 +669,7 @@ fun SettingsScreenDialog(
                             )
                             SettingsRowDivider()
                             SettingsDropdownRow(
-                                icon = Icons.Rounded.FormatSize,
+                                icon = if (classicUi) ClassicWebViewIcons.FontSizeOutline18 else Icons.Rounded.FormatSize,
                                 title = L10n.t("fontSize", locale),
                                 selectedValue = if (s.followSystemFontScale) -1f else s.chatFontSize,
                                 selectedLabel = if (s.followSystemFontScale) {
@@ -679,7 +692,7 @@ fun SettingsScreenDialog(
                             )
                             SettingsRowDivider()
                             SettingsSwitchRow(
-                                icon = Icons.Rounded.FormatSize,
+                                icon = if (classicUi) ClassicWebViewIcons.FontSizeOutline18 else Icons.Rounded.FormatSize,
                                 title = "传统 TextView 字体兼容",
                                 subtitle = "原生渲染已自动适配系统主题字体；仅在特殊 ROM 未生效时开启",
                                 checked = s.useClassicTextViewForThemeFont,
@@ -687,14 +700,14 @@ fun SettingsScreenDialog(
                             )
                             SettingsRowDivider()
                             SettingsNavRow(
-                                icon = Icons.Rounded.AutoAwesome,
+                                icon = if (classicUi) ClassicWebViewIcons.SparkleOutline18 else Icons.Rounded.AutoAwesome,
                                 title = L10n.t("location", locale),
                                 trailingValue = LocationCatalog.displayName(s.location, locale),
                                 onClick = { page = SettingsPage.LOCATION },
                             )
                             SettingsRowDivider()
                             SettingsSwitchRow(
-                                icon = Icons.Rounded.AutoAwesome,
+                                icon = if (classicUi) ClassicWebViewIcons.ThinkOutline16 else Icons.Rounded.AutoAwesome,
                                 title = if (locale == AppLocale.EN_US) "Always expand thinking" else "思考过程全程展开",
                                 subtitle = if (locale == AppLocale.EN_US) {
                                     "Show full reasoning steps without compact preview or auto-collapse"
@@ -706,14 +719,14 @@ fun SettingsScreenDialog(
                             )
                             SettingsRowDivider()
                             SettingsSwitchRow(
-                                icon = Icons.Rounded.Vibration,
+                                icon = if (classicUi) ClassicWebViewIcons.SparkleOutline18 else Icons.Rounded.Vibration,
                                 title = if (locale == AppLocale.EN_US) "Haptic feedback" else "触感反馈",
                                 checked = s.hapticFeedbackEnabled,
                                 onCheckedChange = { next -> viewModel.updateSettings { it.copy(hapticFeedbackEnabled = next) } },
                             )
                             SettingsRowDivider()
                             SettingsSwitchRow(
-                                icon = Icons.Rounded.Description,
+                                icon = if (classicUi) ClassicWebViewIcons.DocOutline18 else Icons.Rounded.Description,
                                 title = if (locale == AppLocale.EN_US) "Auto Context Compaction" else "自动上下文压缩",
                                 checked = s.autoCompactEnabled,
                                 onCheckedChange = { next ->
@@ -727,7 +740,7 @@ fun SettingsScreenDialog(
                         SettingsGroupTitle(L10n.t("groupVoice", locale))
                         SettingsGroupCard {
                             SettingsDropdownRow(
-                                icon = Icons.AutoMirrored.Rounded.VolumeUp,
+                                icon = if (classicUi) ClassicWebViewIcons.VolumeOutline18 else Icons.AutoMirrored.Rounded.VolumeUp,
                                 title = L10n.t("ttsVoice", locale),
                                 selectedValue = s.ttsVoice,
                                 selectedLabel = s.ttsVoice.label(locale),
@@ -736,7 +749,7 @@ fun SettingsScreenDialog(
                             )
                             SettingsRowDivider()
                             SettingsDropdownRow(
-                                icon = Icons.Rounded.GraphicEq,
+                                icon = if (classicUi) ClassicWebViewIcons.VoiceWaveCircle22 else Icons.Rounded.GraphicEq,
                                 title = L10n.t("speechEngine", locale),
                                 selectedValue = s.speechEngine,
                                 selectedLabel = s.speechEngine.label(locale),
@@ -745,7 +758,7 @@ fun SettingsScreenDialog(
                             )
                             SettingsRowDivider()
                             SettingsNavRow(
-                                icon = Icons.AutoMirrored.Rounded.VolumeUp,
+                                icon = if (classicUi) ClassicWebViewIcons.VolumeOutline18 else Icons.AutoMirrored.Rounded.VolumeUp,
                                 title = "系统语音引擎",
                                 trailingValue = remember { viewModel.speechService.detectSystemSpeechEngineLabel() },
                                 onClick = {
@@ -766,7 +779,7 @@ fun SettingsScreenDialog(
                         SettingsGroupTitle(L10n.t("groupAbout", locale))
                         SettingsGroupCard {
                             SettingsNavRow(
-                                icon = Icons.Rounded.Info,
+                                icon = if (classicUi) ClassicWebViewIcons.InfoCircleOutline18 else Icons.Rounded.Info,
                                 title = L10n.t("version", locale),
                                 trailingValue = "v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
                                 showChevron = false,
@@ -774,31 +787,31 @@ fun SettingsScreenDialog(
                             )
                             SettingsRowDivider()
                             SettingsNavRow(
-                                icon = Icons.Rounded.SystemUpdate,
+                                icon = if (classicUi) ClassicWebViewIcons.DownloadOutline16 else Icons.Rounded.SystemUpdate,
                                 title = if (state.checkingUpdate) L10n.t("checkingUpdate", locale) else L10n.t("checkUpdate", locale),
                                 onClick = { viewModel.checkForUpdates(silent = false) },
                             )
                             SettingsRowDivider()
                             SettingsNavRow(
-                                icon = Icons.Rounded.Description,
+                                icon = if (classicUi) ClassicWebViewIcons.DocOutline18 else Icons.Rounded.Description,
                                 title = L10n.t("releaseNotes", locale),
                                 onClick = { page = SettingsPage.CHANGELOG },
                             )
                             SettingsRowDivider()
                             SettingsNavRow(
-                                icon = Icons.Rounded.Feedback,
+                                icon = if (classicUi) ClassicWebViewIcons.DocOutline18 else Icons.Rounded.Feedback,
                                 title = L10n.t("feedbackReport", locale),
                                 onClick = { page = SettingsPage.FEEDBACK },
                             )
                             SettingsRowDivider()
                             SettingsNavRow(
-                                icon = Icons.AutoMirrored.Rounded.MenuBook,
+                                icon = if (classicUi) ClassicWebViewIcons.DocOutline18 else Icons.AutoMirrored.Rounded.MenuBook,
                                 title = L10n.t("docs", locale),
                                 onClick = { onOpenUrl(NuwaDefaults.API_DOCS_URL) },
                             )
                             SettingsRowDivider()
                             SettingsNavRow(
-                                icon = Icons.Rounded.PrivacyTip,
+                                icon = if (classicUi) ClassicWebViewIcons.DocOutline18 else Icons.Rounded.PrivacyTip,
                                 title = L10n.t("privacyPolicy", locale),
                                 onClick = { onOpenUrl(NuwaDefaults.PRIVACY_POLICY_URL) },
                             )
@@ -809,7 +822,7 @@ fun SettingsScreenDialog(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .heightIn(min = 52.dp)
+                                .heightIn(min = if (classicUi) 50.dp else 52.dp)
                                 .clip(RoundedCornerShape(16.dp))
                                 .background(palette.cardBg)
                                 .clickable { showSignOutConfirm = true }
@@ -817,8 +830,13 @@ fun SettingsScreenDialog(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
-                            Icon(Icons.AutoMirrored.Rounded.Logout, contentDescription = null, tint = palette.error, modifier = Modifier.size(22.dp))
-                            Text(L10n.t("signOut", locale), fontSize = 16.sp, fontWeight = FontWeight.Medium, color = palette.error)
+                            Icon(
+                                if (classicUi) ClassicWebViewIcons.LogoutOutline18 else Icons.AutoMirrored.Rounded.Logout,
+                                contentDescription = null,
+                                tint = palette.error,
+                                modifier = Modifier.size(if (classicUi) 18.dp else 22.dp),
+                            )
+                            Text(L10n.t("signOut", locale), fontSize = if (classicUi) 15.sp else 16.sp, fontWeight = FontWeight.Medium, color = palette.error)
                         }
 
                         // Compliance ICP Footer
@@ -2147,10 +2165,16 @@ private fun SettingsGroupCard(content: @Composable () -> Unit) {
 
 @Composable
 private fun SettingsRowDivider(startPadding: Int = 50) {
+    val palette = LocalNuwaPalette.current
+    val classicUi = LocalNuwaClassicUi.current
     HorizontalDivider(
-        modifier = Modifier.padding(start = startPadding.dp),
-        thickness = 0.75.dp,
-        color = LocalNuwaPalette.current.rowDivider,
+        modifier = Modifier.padding(start = if (classicUi) 0.dp else startPadding.dp),
+        thickness = if (classicUi) 0.75.dp else 0.75.dp,
+        color = if (classicUi) {
+            if (palette.isDark) Color(0x0FFFFFFF) else Color(0x0D000000)
+        } else {
+            palette.rowDivider
+        },
     )
 }
 
@@ -2164,19 +2188,25 @@ private fun SettingsNavRow(
     onClick: (() -> Unit)?,
 ) {
     val palette = LocalNuwaPalette.current
+    val classicUi = LocalNuwaClassicUi.current
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(min = 52.dp)
+            .heightIn(min = if (classicUi) 50.dp else 52.dp)
             .then(if (onClick != null) Modifier.nuwaTactileClickable(pressedScale = 0.985f, onClick = onClick) else Modifier)
             .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Icon(icon, contentDescription = null, tint = palette.labelSecondary, modifier = Modifier.size(21.dp))
+        Icon(
+            icon,
+            contentDescription = null,
+            tint = if (classicUi) palette.labelPrimary else palette.labelSecondary,
+            modifier = Modifier.size(if (classicUi) 18.dp else 21.dp),
+        )
         Text(
             text = title,
-            fontSize = 15.5.sp,
+            fontSize = if (classicUi) 15.sp else 15.5.sp,
             color = palette.labelPrimary,
             maxLines = 1,
             softWrap = false,
@@ -2185,8 +2215,8 @@ private fun SettingsNavRow(
         if (trailingValue != null) {
             Text(
                 text = trailingValue,
-                fontSize = 14.5.sp,
-                color = trailingColor,
+                fontSize = if (classicUi) 14.sp else 14.5.sp,
+                color = if (classicUi && trailingColor == palette.labelSecondary) palette.labelTertiary else trailingColor,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 textAlign = TextAlign.End,
@@ -2196,7 +2226,12 @@ private fun SettingsNavRow(
             Spacer(modifier = Modifier.weight(1f))
         }
         if (showChevron && onClick != null) {
-            Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = null, tint = palette.labelTertiary, modifier = Modifier.size(18.dp))
+            Icon(
+                if (classicUi) ClassicWebViewIcons.ChevronRightOutline14 else Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                contentDescription = null,
+                tint = if (classicUi) palette.labelCaption else palette.labelTertiary,
+                modifier = Modifier.size(if (classicUi) 14.dp else 18.dp),
+            )
         }
     }
 }
@@ -2418,10 +2453,10 @@ private fun SettingsDropdownOverlay(
                             )
                             if (opt.isSelected) {
                                 Icon(
-                                    imageVector = Icons.Rounded.Check,
+                                    imageVector = if (LocalNuwaClassicUi.current) ClassicWebViewIcons.CheckOutline16 else Icons.Rounded.Check,
                                     contentDescription = null,
                                     tint = palette.brandText,
-                                    modifier = Modifier.size(16.dp),
+                                    modifier = Modifier.size(if (LocalNuwaClassicUi.current) 15.dp else 16.dp),
                                 )
                             }
                         }
@@ -2442,6 +2477,7 @@ private fun <T> SettingsDropdownRow(
     onSelect: (T) -> Unit,
 ) {
     val palette = LocalNuwaPalette.current
+    val classicUi = LocalNuwaClassicUi.current
     val dropdownHost = LocalSettingsDropdownHost.current
     val focusManager = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
@@ -2450,7 +2486,7 @@ private fun <T> SettingsDropdownRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(min = 52.dp)
+            .heightIn(min = if (classicUi) 50.dp else 52.dp)
             .onGloballyPositioned { anchorCoords = it }
             .nuwaTactileClickable(pressedScale = 0.985f) {
                 focusManager.clearFocus(force = true)
@@ -2471,10 +2507,15 @@ private fun <T> SettingsDropdownRow(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Icon(icon, contentDescription = null, tint = palette.labelSecondary, modifier = Modifier.size(21.dp))
+        Icon(
+            icon,
+            contentDescription = null,
+            tint = if (classicUi) palette.labelPrimary else palette.labelSecondary,
+            modifier = Modifier.size(if (classicUi) 18.dp else 21.dp),
+        )
         Text(
             text = title,
-            fontSize = 15.5.sp,
+            fontSize = if (classicUi) 15.sp else 15.5.sp,
             color = palette.labelPrimary,
             maxLines = 1,
             softWrap = false,
@@ -2482,14 +2523,19 @@ private fun <T> SettingsDropdownRow(
         )
         Text(
             text = selectedLabel,
-            fontSize = 14.5.sp,
-            color = palette.labelSecondary,
+            fontSize = if (classicUi) 14.sp else 14.5.sp,
+            color = if (classicUi) palette.labelTertiary else palette.labelSecondary,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
             textAlign = TextAlign.End,
             modifier = Modifier.weight(1f),
         )
-        Icon(Icons.Rounded.UnfoldMore, contentDescription = null, tint = palette.labelTertiary, modifier = Modifier.size(16.dp))
+        Icon(
+            if (classicUi) ClassicWebViewIcons.SelectorUpDown14 else Icons.Rounded.UnfoldMore,
+            contentDescription = null,
+            tint = if (classicUi) palette.labelCaption else palette.labelTertiary,
+            modifier = Modifier.size(if (classicUi) 14.dp else 16.dp),
+        )
     }
 }
 
@@ -2526,11 +2572,12 @@ private fun SettingsVisualEffectRow(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
+            val classicUi = LocalNuwaClassicUi.current
             Icon(
-                imageVector = Icons.Rounded.AutoAwesome,
+                imageVector = if (classicUi) ClassicWebViewIcons.SparkleOutline18 else Icons.Rounded.AutoAwesome,
                 contentDescription = null,
                 tint = palette.labelSecondary,
-                modifier = Modifier.size(21.dp),
+                modifier = Modifier.size(if (classicUi) 18.dp else 21.dp),
             )
             Column(
                 modifier = Modifier.weight(1f),
@@ -2608,17 +2655,18 @@ private fun SettingsSwitchRow(
     onCheckedChange: (Boolean) -> Unit,
 ) {
     val palette = LocalNuwaPalette.current
+    val classicUi = LocalNuwaClassicUi.current
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(min = 52.dp)
+            .heightIn(min = if (classicUi) 50.dp else 52.dp)
             .padding(horizontal = 16.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Icon(icon, contentDescription = null, tint = palette.labelSecondary, modifier = Modifier.size(21.dp))
+        Icon(icon, contentDescription = null, tint = palette.labelSecondary, modifier = Modifier.size(if (classicUi) 18.dp else 21.dp))
         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(title, fontSize = 15.5.sp, color = palette.labelPrimary)
+            Text(title, fontSize = if (classicUi) 15.sp else 15.5.sp, color = palette.labelPrimary)
             if (subtitle != null) Text(subtitle, fontSize = 12.sp, color = palette.labelTertiary)
         }
         Switch(

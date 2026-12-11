@@ -95,7 +95,6 @@ async function bundleHarmonyModules(tempDir) {
       clearNativeTokenEstimateCache,
     } from ${JSON.stringify(join(nativeDir, 'NativeContextCompaction.ets'))};
     export { describeNativeReplyFailure } from ${JSON.stringify(join(nativeDir, 'NativeReplyNotice.ets'))};
-    export { isHarmonyClassicUi, setHarmonyClassicUi } from ${JSON.stringify(join(nativeDir, 'NativeImmersiveUI.ets'))};
   `)
 
   const outFile = 'harmony-perf-bundle.mjs'
@@ -408,49 +407,37 @@ async function runSuite() {
     }
 
     // -----------------------------------------------------------------------
-    // 5. Fix #6 + Classic UI Mode (v0.1.39): Real State Toggle + Wiring + 100k Eval
+    // 5. Fix #6: Always-Expand Thinking Wiring & 100k State Evaluations
     // -----------------------------------------------------------------------
     {
-      // Verify real NativeImmersiveUI Classic UI toggle state
-      assert.equal(mod.isHarmonyClassicUi(), false)
-      mod.setHarmonyClassicUi(true)
-      assert.equal(mod.isHarmonyClassicUi(), true)
-      mod.setHarmonyClassicUi(false)
-      assert.equal(mod.isHarmonyClassicUi(), false)
-
-      // Verify full HarmonyOS Classic UI & alwaysExpandThinking wiring across all 5 files
+      // Verify full HarmonyOS alwaysExpandThinking wiring across all 4 files (Classic UI is Android-only)
       const checks = [
-        [join(nativeDir, 'NativeSettings.ets'), ["export type NativeUiStyle = 'modern' | 'classic'", "store.put('uiStyle', settings.uiStyle)", "store.put('alwaysExpandThinking', settings.alwaysExpandThinking)"]],
-        [join(nativeDir, 'NativeImmersiveUI.ets'), ['export function setHarmonyClassicUi', 'harmonyClassicUiEnabled || getEffectiveHarmonyVisualTier()']],
-        [join(nativeDir, 'NativeMarkdown.ets'), ['@Prop classicUi: boolean = false', 'if (!this.loading || this.classicUi', 'this.classicUi ? 16 : 15']],
-        [join(nativeDir, 'NativeToolTimelinePanel.ets'), ['@Prop classicUi: boolean = false', 'this.alwaysExpandThinking || this.classicUi', "Image($r('app.media.native_think'))"]],
-        [join(pagesDir, 'NativeChat.ets'), ['private isClassicUi(): boolean', "this.label('界面风格', 'Interface style')", 'setHarmonyClassicUi(this.isClassicUi())', 'classicUi: this.isClassicUi()']],
+        [join(nativeDir, 'NativeSettings.ets'), ["alwaysExpandThinking: boolean", "store.put('alwaysExpandThinking', settings.alwaysExpandThinking)"]],
+        [join(nativeDir, 'NativeLegacyPreferences.ets'), ['alwaysExpandThinking: current.alwaysExpandThinking']],
+        [join(nativeDir, 'NativeToolTimelinePanel.ets'), ['@Prop alwaysExpandThinking: boolean = false', 'if (this.alwaysExpandThinking) return \'expanded\'']],
+        [join(pagesDir, 'NativeChat.ets'), ["this.label('思考过程全程展开', 'Always expand thinking')", 'alwaysExpandThinking: this.settings.alwaysExpandThinking']],
       ]
       for (const [filePath, patterns] of checks) {
         const src = await readFile(filePath, 'utf8')
         for (const p of patterns) {
-          assert.ok(src.includes(p), `Missing expected Classic UI pattern '${p}' in ${filePath}`)
+          assert.ok(src.includes(p), `Missing expected pattern '${p}' in ${filePath}`)
         }
       }
 
-      // 100,000 Classic vs Modern style toggle + thinking mode + spacing evaluations
+      // 100,000 thinking display mode evaluations
       const t0 = performance.now()
       let acc = 0
       for (let i = 0; i < 100000; i++) {
-        const classic = (i & 1) === 1
-        mod.setHarmonyClassicUi(classic)
-        const alwaysExpand = (i & 2) !== 0
-        const processing = (i & 4) !== 0
-        const mode = (alwaysExpand || mod.isHarmonyClassicUi()) ? 'expanded' : (processing ? 'preview' : 'collapsed')
-        const gap = mod.isHarmonyClassicUi() ? 16 : 15
-        acc += gap + (mode === 'expanded' ? 1 : 0)
+        const alwaysExpand = (i & 1) !== 0
+        const processing = (i & 2) !== 0
+        const mode = alwaysExpand ? 'expanded' : (processing ? 'preview' : 'collapsed')
+        acc += (mode === 'expanded' ? 1 : 0)
       }
-      mod.setHarmonyClassicUi(false)
       const evalMs = performance.now() - t0
-      assert.ok(evalMs < 150, `100k Classic UI evaluations must stay <150ms (was ${evalMs.toFixed(2)}ms)`)
+      assert.ok(evalMs < 150, `100k alwaysExpandThinking evaluations must stay <150ms (was ${evalMs.toFixed(2)}ms)`)
       record(
-        'Fix#6 + ClassicUI Mode',
-        `5-file wiring verified + 100,000 toggle/mode/gap evaluations in ${evalMs.toFixed(2)}ms (acc=${acc})`,
+        'Fix#6 AlwaysExpandThinking',
+        `4-file wiring verified + 100,000 mode evaluations in ${evalMs.toFixed(2)}ms (acc=${acc})`,
         true,
         { evaluations: 100000, elapsedMs: Number(evalMs.toFixed(2)) },
       )

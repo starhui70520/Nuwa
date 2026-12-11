@@ -343,16 +343,20 @@ final class StressTests: XCTestCase {
         runPerformanceBenchmark(forceVisualLiquidGlass: true)
     }
 
-    // MARK: - 7. Performance Baseline #3: Classic v0.1 UI Mode & Always-Expand Thinking Torture
+    // MARK: - 7. Performance Baseline #3: Always-Expand Thinking Torture
 
-    func test07_ClassicUiAndAlwaysExpandThinkingPerformanceBenchmark() {
+    func test07_AlwaysExpandThinkingPerformanceBenchmark() {
         let drawerBtn = app.buttons["nuwa.header.drawerButton"]
         let timeline = app.collectionViews["nuwa.timeline.collectionView"]
         XCTAssertTrue(timeline.waitForExistence(timeout: 15))
 
-        // 1. Switch to Classic (v0.1) UI and torture dark/light theme transitions across 1,200 turns.
+        // 1. Enable alwaysExpandThinking and torture 1,200-turn violent scrolling + theme switches.
         openSettings(drawerButton: drawerBtn)
-        selectSettingsDropdown(rowIdentifier: "nuwa.settings.row.uiStyle", optionId: "classic")
+        let expandToggle = app.switches["nuwa.settings.toggle.alwaysExpandThinking"]
+        if expandToggle.waitForExistence(timeout: 4) && expandToggle.isHittable {
+            expandToggle.tap()
+            assertAppAlive("Enabled alwaysExpandThinking toggle")
+        }
         closeSettingsAndDrawer(drawerButton: drawerBtn)
 
         for themeId in ["dark", "light", "system"] {
@@ -363,28 +367,13 @@ final class StressTests: XCTestCase {
             XCTAssertTrue(timeline.waitForExistence(timeout: 10))
             timeline.swipeDown(velocity: .fast)
             timeline.swipeUp(velocity: .fast)
-            assertAppAlive("Classic UI 1,200-turn re-render under appearance \(themeId)")
+            assertAppAlive("Always-expand thinking 1,200-turn re-render under appearance \(themeId)")
         }
 
-        // 2. Run identical 3-iteration CPU/RAM/Clock benchmark under Classic UI (expanded thinking, flat surfaces).
-        runPerformanceBenchmark(forceVisualLiquidGlass: false, classicUi: true)
+        // 2. Run identical 3-iteration CPU/RAM/Clock benchmark with alwaysExpandThinking ON.
+        runPerformanceBenchmark(forceVisualLiquidGlass: false)
 
-        // 3. Restore Modern UI and torture alwaysExpandThinking toggle on 1,200 turns.
-        openSettings(drawerButton: drawerBtn)
-        let expandToggle = app.switches["nuwa.settings.toggle.alwaysExpandThinking"]
-        if expandToggle.waitForExistence(timeout: 4) && expandToggle.isHittable {
-            expandToggle.tap()
-            assertAppAlive("Enabled alwaysExpandThinking toggle")
-        }
-        closeSettingsAndDrawer(drawerButton: drawerBtn)
-
-        XCTAssertTrue(timeline.waitForExistence(timeout: 10))
-        for _ in 0..<4 {
-            timeline.swipeDown(velocity: .fast)
-            timeline.swipeUp(velocity: .fast)
-        }
-        assertAppAlive("1,200-turn violent scroll with alwaysExpandThinking ON")
-
+        // 3. Restore alwaysExpandThinking OFF.
         openSettings(drawerButton: drawerBtn)
         if expandToggle.waitForExistence(timeout: 4) && expandToggle.isHittable {
             expandToggle.tap()
@@ -393,19 +382,14 @@ final class StressTests: XCTestCase {
         closeSettingsAndDrawer(drawerButton: drawerBtn)
     }
 
-    private func runPerformanceBenchmark(forceVisualLiquidGlass: Bool, classicUi: Bool = false) {
+    private func runPerformanceBenchmark(forceVisualLiquidGlass: Bool) {
         let drawerBtn = app.buttons["nuwa.header.drawerButton"]
         let timeline = app.collectionViews["nuwa.timeline.collectionView"]
         let contextBtn = app.buttons["nuwa.header.contextButton"]
 
         XCTAssertTrue(timeline.waitForExistence(timeout: 15))
 
-        if classicUi {
-            openSettings(drawerButton: drawerBtn)
-            selectSettingsDropdown(rowIdentifier: "nuwa.settings.row.uiStyle", optionId: "classic")
-            closeSettingsAndDrawer(drawerButton: drawerBtn)
-            RunLoop.current.run(until: Date().addingTimeInterval(0.6))
-        } else if forceVisualLiquidGlass {
+        if forceVisualLiquidGlass {
             openSettings(drawerButton: drawerBtn)
             let visualBtn = app.buttons["nuwa.settings.visualMode.visual"]
             if visualBtn.waitForExistence(timeout: 4) && visualBtn.isHittable {
@@ -461,11 +445,7 @@ final class StressTests: XCTestCase {
             }
         }
 
-        if classicUi {
-            openSettings(drawerButton: drawerBtn)
-            selectSettingsDropdown(rowIdentifier: "nuwa.settings.row.uiStyle", optionId: "modern")
-            closeSettingsAndDrawer(drawerButton: drawerBtn)
-        } else if forceVisualLiquidGlass {
+        if forceVisualLiquidGlass {
             openSettings(drawerButton: drawerBtn)
             let autoBtn = app.buttons["nuwa.settings.visualMode.auto"]
             if autoBtn.waitForExistence(timeout: 4) && autoBtn.isHittable {
@@ -473,7 +453,7 @@ final class StressTests: XCTestCase {
             }
             closeSettingsAndDrawer(drawerButton: drawerBtn)
         }
-        assertAppAlive("Post performance benchmark (forceVisual=\(forceVisualLiquidGlass), classicUi=\(classicUi))")
+        assertAppAlive("Post performance benchmark (forceVisual=\(forceVisualLiquidGlass))")
     }
 
     // MARK: - Helpers

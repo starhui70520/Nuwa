@@ -76,7 +76,6 @@ export struct NativeMarkdown {
   @Prop locale: NativeLocale = 'zh-CN';
   @Prop @Watch('scheduleMathPictures') theme: NativeTheme = 'system';
   @Prop @Watch('onContentChanged') loading: boolean = false;
-  @Prop classicUi: boolean = false;
   onCitation: (number: number) => void = () => {};
   onOpenLink: (target: string) => void = (_target: string) => {};
   onStreamTick: () => void = () => {};
@@ -780,7 +779,7 @@ export struct NativeMarkdown {
   }
 
   private isActiveStreamingTail(path: string): boolean {
-    if (!this.loading || this.classicUi || this.tailBlockList.length === 0 || isHarmonyLowPerfDevice()) return false;
+    if (!this.loading || this.tailBlockList.length === 0 || isHarmonyLowPerfDevice()) return false;
     const lastIndex = this.stableBlockList.length + this.tailBlockList.length - 1;
     return path === 'markdown:' + lastIndex.toString();
   }
@@ -1114,7 +1113,7 @@ export struct NativeMarkdown {
     if (block.kind === 'code' || previous.kind === 'code' || previous.kind === 'list' || previous.kind === 'heading') {
       return Math.round(16 * scale);
     }
-    return Math.round((this.muted ? 12 : (this.classicUi ? 16 : 15)) * scale);
+    return Math.round((this.muted ? 12 : 15) * scale);
   }
 
   private tableFontSize(): number {

@@ -274,7 +274,7 @@ internal fun ClassicWaitingDots(modifier: Modifier = Modifier) {
                     .size(6.dp)
                     .graphicsLayer { alpha = dotAlpha }
                     .clip(CircleShape)
-                    .background(palette.labelTertiary)
+                    .background(palette.labelDimmed)
             )
         }
     }
@@ -363,10 +363,10 @@ fun ReplyProcessView(
                 if (classicUi) {
                     val stoppedMuted = !presentation.processing && presentation.answer.isBlank()
                     Icon(
-                        imageVector = Icons.Rounded.Psychology,
+                        imageVector = ClassicWebViewIcons.ThinkOutline16,
                         contentDescription = null,
                         tint = if (stoppedMuted) palette.labelTertiary else palette.brand,
-                        modifier = Modifier.size(18.dp),
+                        modifier = Modifier.size(16.dp),
                     )
                 } else {
                     NuwaThinkingSparkles(
@@ -378,17 +378,30 @@ fun ReplyProcessView(
                 ActivityShimmerText(
                     text = headerLabel,
                     shimmering = presentation.processing,
-                    fontSizeSp = baseFontSizeSp * 0.9375f,
-                    fontWeight = FontWeight.Medium,
+                    fontSizeSp = if (classicUi) baseFontSizeSp else baseFontSizeSp * 0.9375f,
+                    fontWeight = if (classicUi) FontWeight.Normal else FontWeight.Medium,
                 )
-                Icon(
-                    imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
-                    contentDescription = null,
-                    tint = palette.labelTertiary,
-                    modifier = Modifier
-                        .size(16.dp)
-                        .rotate(chevronRotation),
-                )
+                if (classicUi) {
+                    Icon(
+                        imageVector = if (effectiveMode == ThinkingDisplayMode.COLLAPSED) {
+                            ClassicWebViewIcons.ChevronRightOutline14
+                        } else {
+                            ClassicWebViewIcons.ChevronDownOutline14
+                        },
+                        contentDescription = null,
+                        tint = palette.labelSecondary,
+                        modifier = Modifier.size(14.dp),
+                    )
+                } else {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                        contentDescription = null,
+                        tint = palette.labelTertiary,
+                        modifier = Modifier
+                            .size(16.dp)
+                            .rotate(chevronRotation),
+                    )
+                }
             }
         }
 
@@ -563,24 +576,27 @@ private fun ThinkingStepsTimeline(
     onOpenUrl: (String) -> Unit,
 ) {
     val palette = LocalNuwaPalette.current
+    val classicUi = LocalNuwaClassicUi.current
     presentation.steps.forEachIndexed { idx, step ->
         val isLast = idx == presentation.steps.lastIndex
         val hasNext = idx < presentation.steps.lastIndex
-        val connectorColor = palette.controlBorder
+        val isThoughtBody = step is ReplyStep.Thought || step is ReplyStep.Preamble
+        val drawConnector = hasNext || (classicUi && isThoughtBody)
+        val connectorColor = if (classicUi) palette.labelDimmed else palette.controlBorder
         val isSearchStep = step is ReplyStep.Search
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .then(
-                    if (hasNext) {
+                    if (drawConnector) {
                         Modifier.drawBehind {
-                            val lineX = 8.dp.toPx()
+                            val lineX = if (classicUi) 7.5.dp.toPx() else 8.dp.toPx()
                             val startY = if (isSearchStep) {
                                 (size.height / 2f + 10.dp.toPx()).coerceAtLeast(24.dp.toPx())
                             } else {
                                 22.dp.toPx()
                             }
-                            val endY = size.height + 4.dp.toPx()
+                            val endY = if (hasNext) size.height + 4.dp.toPx() else (size.height - 4.dp.toPx())
                             if (endY > startY) {
                                 drawLine(
                                     color = connectorColor,
@@ -711,6 +727,7 @@ private fun ThoughtStepRow(
     fontSizeSp: Float,
 ) {
     val palette = LocalNuwaPalette.current
+    val classicUi = LocalNuwaClassicUi.current
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -723,11 +740,30 @@ private fun ThoughtStepRow(
                 .size(width = 16.dp, height = 21.dp),
             contentAlignment = Alignment.Center,
         ) {
+            val dotScale = if (classicUi && isActive) {
+                val pulse = rememberInfiniteTransition(label = "classicDotPulse")
+                val s by pulse.animateFloat(
+                    initialValue = 1.0f,
+                    targetValue = 1.3f,
+                    animationSpec = infiniteRepeatable(tween(500), RepeatMode.Reverse),
+                    label = "classicDotScale",
+                )
+                s
+            } else 1f
             Box(
                 modifier = Modifier
                     .size(5.dp)
+                    .graphicsLayer {
+                        scaleX = dotScale
+                        scaleY = dotScale
+                    }
                     .clip(CircleShape)
-                    .background(if (isActive) palette.brandText else palette.labelTertiary)
+                    .background(
+                        when {
+                            isActive -> if (classicUi) palette.brand else palette.brandText
+                            else -> palette.labelTertiary
+                        }
+                    )
             )
         }
         if (useMonotonicLiveText) {
@@ -854,14 +890,15 @@ internal fun LazyThoughtBlockRow(
     baseFontSizeSp: Float,
 ) {
     val palette = LocalNuwaPalette.current
-    val connectorColor = palette.controlBorder
+    val classicUi = LocalNuwaClassicUi.current
+    val connectorColor = if (classicUi) palette.labelDimmed else palette.controlBorder
     Box(
         modifier = Modifier
             .fillMaxWidth()
             .then(
                 if (drawRailAbove || drawRailBelow) {
                     Modifier.drawBehind {
-                        val lineX = 8.dp.toPx()
+                        val lineX = if (classicUi) 7.5.dp.toPx() else 8.dp.toPx()
                         val topPadPx = topPadding.toPx()
                         val startY = if (drawRailAbove) 0f else (topPadPx + 22.dp.toPx())
                         val endY = if (drawRailBelow) size.height else (topPadPx + 10.dp.toPx())
@@ -928,7 +965,8 @@ internal fun LazyToolStepRow(
     onOpenUrl: (String) -> Unit,
 ) {
     val palette = LocalNuwaPalette.current
-    val connectorColor = palette.controlBorder
+    val classicUi = LocalNuwaClassicUi.current
+    val connectorColor = if (classicUi) palette.labelDimmed else palette.controlBorder
     val isSearchStep = step is ReplyStep.Search
     Box(
         modifier = Modifier
@@ -936,7 +974,7 @@ internal fun LazyToolStepRow(
             .then(
                 if (hasNextStep) {
                     Modifier.drawBehind {
-                        val lineX = 8.dp.toPx()
+                        val lineX = if (classicUi) 7.5.dp.toPx() else 8.dp.toPx()
                         val topPadPx = topPadding.toPx()
                         val contentH = (size.height - topPadPx).coerceAtLeast(0f)
                         val startY = topPadPx + if (isSearchStep) {
@@ -1017,12 +1055,22 @@ private fun SearchStepRow(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        Icon(
-            imageVector = if (step.status == ToolStepStatus.FAILED) Icons.Rounded.WarningAmber else Icons.Rounded.Search,
-            contentDescription = null,
-            tint = if (step.status == ToolStepStatus.FAILED) palette.amber else palette.labelSecondary,
-            modifier = Modifier.size(16.dp),
-        )
+        val classicUi = LocalNuwaClassicUi.current
+        Box(
+            modifier = Modifier.width(16.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = if (classicUi) {
+                    if (step.status == ToolStepStatus.FAILED) ClassicWebViewIcons.SearchWarningOutline16 else ClassicWebViewIcons.SearchOutline16
+                } else {
+                    if (step.status == ToolStepStatus.FAILED) Icons.Rounded.WarningAmber else Icons.Rounded.Search
+                },
+                contentDescription = null,
+                tint = if (!classicUi && step.status == ToolStepStatus.FAILED) palette.amber else palette.labelSecondary,
+                modifier = Modifier.size(if (classicUi) 14.dp else 16.dp),
+            )
+        }
         when (step.status) {
             ToolStepStatus.ACTIVE -> {
                 val activeQuery = step.queries.getOrNull(queryIdx)
@@ -1075,16 +1123,26 @@ private fun PageStepRow(
     onOpenUrl: (String) -> Unit,
 ) {
     val palette = LocalNuwaPalette.current
+    val classicUi = LocalNuwaClassicUi.current
     var showAll by remember(step.id) { mutableStateOf(false) }
     val headerText = when (step.action) {
         PageAction.FIND -> L10n.t("toolFindIntro", locale)
         PageAction.READ -> L10n.t("readingLink", locale)
         PageAction.OPEN -> L10n.count(step.items.size, "toolOpenOneIntro", "toolOpensIntro", locale)
     }
-    val icon = when (step.action) {
-        PageAction.FIND -> Icons.Rounded.Search
-        PageAction.READ -> Icons.Rounded.Link
-        PageAction.OPEN -> Icons.Rounded.Language
+    val allFailed = step.items.isNotEmpty() && step.items.all { it.status == ToolStepStatus.FAILED }
+    val icon = if (classicUi) {
+        when (step.action) {
+            PageAction.FIND -> ClassicWebViewIcons.SearchOutline16
+            PageAction.READ -> ClassicWebViewIcons.LinkOutline16
+            PageAction.OPEN -> if (allFailed) ClassicWebViewIcons.BrowseWarningOutline16 else ClassicWebViewIcons.BrowseOutline16
+        }
+    } else {
+        when (step.action) {
+            PageAction.FIND -> Icons.Rounded.Search
+            PageAction.READ -> Icons.Rounded.Link
+            PageAction.OPEN -> Icons.Rounded.Language
+        }
     }
 
     Row(
@@ -1094,14 +1152,19 @@ private fun PageStepRow(
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalAlignment = Alignment.Top,
     ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = null,
-            tint = palette.labelSecondary,
+        Box(
             modifier = Modifier
-                .padding(top = 2.dp)
-                .size(16.dp),
-        )
+                .width(16.dp)
+                .padding(top = 2.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = palette.labelSecondary,
+                modifier = Modifier.size(if (classicUi) 14.dp else 16.dp),
+            )
+        }
         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
             val anyActive = step.items.any { it.status == ToolStepStatus.ACTIVE }
             ActivityShimmerText(text = headerText, shimmering = anyActive, fontSizeSp = fontSizeSp)
@@ -1110,23 +1173,56 @@ private fun PageStepRow(
                 Row(
                     modifier = Modifier
                         .clip(RoundedCornerShape(6.dp))
+                        .then(
+                            if (classicUi && step.action == PageAction.FIND) {
+                                Modifier
+                                    .background(palette.markdownTag, RoundedCornerShape(6.dp))
+                                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                            } else {
+                                Modifier.padding(vertical = 1.dp)
+                            }
+                        )
                         .clickable(enabled = !item.url.isNullOrBlank()) {
                             item.url?.let(onOpenUrl)
-                        }
-                        .padding(vertical = 1.dp),
+                        },
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.NorthEast,
-                        contentDescription = null,
-                        tint = palette.labelTertiary,
-                        modifier = Modifier.size(12.dp),
-                    )
+                    if (classicUi && step.action == PageAction.FIND) {
+                        if (item.status == ToolStepStatus.DONE) {
+                            Icon(
+                                imageVector = ClassicWebViewIcons.CheckedOutline14,
+                                contentDescription = null,
+                                tint = palette.labelSecondary,
+                                modifier = Modifier.size(12.dp),
+                            )
+                        } else if (item.status == ToolStepStatus.FAILED) {
+                            Icon(
+                                imageVector = ClassicWebViewIcons.CloseFill14,
+                                contentDescription = null,
+                                tint = palette.labelTertiary,
+                                modifier = Modifier.size(12.dp),
+                            )
+                        }
+                    } else if (classicUi) {
+                        Icon(
+                            imageVector = ClassicWebViewIcons.RightUpOutline14,
+                            contentDescription = null,
+                            tint = palette.labelTertiary,
+                            modifier = Modifier.size(width = 8.dp, height = 14.dp),
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Rounded.NorthEast,
+                            contentDescription = null,
+                            tint = palette.labelTertiary,
+                            modifier = Modifier.size(12.dp),
+                        )
+                    }
                     Text(
                         text = item.label.ifBlank { item.url.orEmpty() },
                         fontSize = (fontSizeSp - 1f).sp,
-                        color = palette.labelTertiary,
+                        color = if (item.status == ToolStepStatus.FAILED) palette.labelCaption else palette.labelTertiary,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -1672,6 +1768,7 @@ private fun SourceFaviconBadge(
 @Composable
 fun SourceBadgesOverlap(items: List<WebSearchResultItem>) {
     val palette = LocalNuwaPalette.current
+    val classicUi = LocalNuwaClassicUi.current
     Row(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy((-4).dp),
@@ -1679,7 +1776,7 @@ fun SourceBadgesOverlap(items: List<WebSearchResultItem>) {
         items.forEach { item ->
             SourceFaviconBadge(
                 item = item,
-                sizeDp = 18,
+                sizeDp = if (classicUi) 16 else 18,
                 ringColor = palette.chatBackground,
             )
         }
@@ -1696,7 +1793,7 @@ fun SearchSourcesSummaryButton(
     val classicUi = LocalNuwaClassicUi.current
     Row(
         modifier = Modifier
-            .heightIn(min = 32.dp)
+            .heightIn(min = if (classicUi) 28.dp else 32.dp)
             .clip(CircleShape)
             .then(
                 if (classicUi) {
@@ -1709,18 +1806,18 @@ fun SearchSourcesSummaryButton(
             )
             .clickable(onClick = onClick)
             .padding(
-                start = if (classicUi) 6.dp else 4.dp,
-                end = if (classicUi) 12.dp else 4.dp,
+                start = 4.dp,
+                end = if (classicUi) 10.dp else 4.dp,
                 top = 4.dp,
                 bottom = 4.dp,
             ),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(7.dp),
+        horizontalArrangement = Arrangement.spacedBy(if (classicUi) 6.dp else 7.dp),
     ) {
         SourceBadgesOverlap(results.take(4))
         Text(
             text = L10n.count(results.size, "messageSearchSummary", "messageSearchSummaries", locale),
-            style = nuwaCenteredSingleLineStyle(fontSizeSp = 13f),
+            style = nuwaCenteredSingleLineStyle(fontSizeSp = if (classicUi) 14f else 13f),
             color = if (classicUi) palette.labelPrimary else palette.labelSecondary,
         )
     }
@@ -1777,7 +1874,12 @@ fun SearchSourcesSheet(
                         .clickable(onClick = onDismiss),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Icon(Icons.Rounded.Close, contentDescription = "关闭", tint = palette.labelSecondary, modifier = Modifier.size(16.dp))
+                    Icon(
+                        if (LocalNuwaClassicUi.current) ClassicWebViewIcons.CloseOutline16 else Icons.Rounded.Close,
+                        contentDescription = "关闭",
+                        tint = palette.labelSecondary,
+                        modifier = Modifier.size(16.dp),
+                    )
                 }
             }
 
@@ -1880,12 +1982,20 @@ fun BranchSwitcherPill(
     onSelect: (String) -> Unit,
 ) {
     val palette = LocalNuwaPalette.current
+    val classicUi = LocalNuwaClassicUi.current
     if (versionInfo.count <= 1) return
     Row(
         modifier = Modifier
             .heightIn(min = 28.dp)
-            .nuwaPillSurface(palette)
-            .padding(horizontal = 4.dp),
+            .then(
+                if (classicUi) {
+                    Modifier
+                } else {
+                    Modifier
+                        .nuwaPillSurface(palette)
+                        .padding(horizontal = 4.dp)
+                }
+            ),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Box(
@@ -1896,19 +2006,21 @@ fun BranchSwitcherPill(
             contentAlignment = Alignment.Center,
         ) {
             Icon(
-                imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowLeft,
+                imageVector = if (classicUi) ClassicWebViewIcons.ChevronRightOutline14 else Icons.AutoMirrored.Rounded.KeyboardArrowLeft,
                 contentDescription = "上一版本",
                 tint = if (versionInfo.canGoPrev) palette.labelSecondary else palette.labelTertiary.copy(alpha = 0.4f),
-                modifier = Modifier.size(16.dp),
+                modifier = Modifier
+                    .size(if (classicUi) 14.dp else 16.dp)
+                    .then(if (classicUi) Modifier.rotate(180f) else Modifier),
             )
         }
         Text(
             text = "${versionInfo.index + 1}/${versionInfo.count}",
-            fontSize = 12.sp,
+            fontSize = if (classicUi) 15.sp else 12.sp,
             fontWeight = FontWeight.Medium,
             color = palette.labelSecondary,
             style = TextStyle(fontFeatureSettings = "tnum"),
-            modifier = Modifier.padding(horizontal = 2.dp),
+            modifier = Modifier.padding(horizontal = if (classicUi) 4.dp else 2.dp),
         )
         Box(
             modifier = Modifier
@@ -1918,10 +2030,10 @@ fun BranchSwitcherPill(
             contentAlignment = Alignment.Center,
         ) {
             Icon(
-                imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                imageVector = if (classicUi) ClassicWebViewIcons.ChevronRightOutline14 else Icons.AutoMirrored.Rounded.KeyboardArrowRight,
                 contentDescription = "下一版本",
                 tint = if (versionInfo.canGoNext) palette.labelSecondary else palette.labelTertiary.copy(alpha = 0.4f),
-                modifier = Modifier.size(16.dp),
+                modifier = Modifier.size(if (classicUi) 14.dp else 16.dp),
             )
         }
     }

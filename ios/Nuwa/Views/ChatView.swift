@@ -81,7 +81,7 @@ struct ChatView: View {
     private var rootStage: some View {
         let ignoreKeyboardLayout = drawerOpen || holdKeyboardFreeze || wideSidebarSearchFocused
         return ZStack {
-            (settings.isClassicUi ? Color.nuwaClassicSidebarFill : Color.nuwaSidebarFill).ignoresSafeArea()
+            Color.nuwaSidebarFill.ignoresSafeArea()
 
             GeometryReader { safeGeo in
                 let safeFrame = safeGeo.frame(in: .named("nuwaRoot"))
@@ -335,13 +335,11 @@ struct ChatView: View {
             set: { if !$0 { searchPanelResults = nil } }
         )
         let visualTierValue = settings.effectiveVisualTier
-        let classicUiValue = settings.isClassicUi
         return content
             .sheet(isPresented: $showSettings) {
                 SettingsView(settings: settings, chatStore: chatStore, initialPage: settingsInitialPage)
                     .environment(\.nuwaFontScale, fontScale)
                     .environment(\.nuwaVisualTier, visualTierValue)
-                    .environment(\.nuwaClassicUi, classicUiValue)
             }
             .sheet(isPresented: $showRankChordUpgradeLogin) {
                 RankChordLoginSheetView(
@@ -350,7 +348,6 @@ struct ChatView: View {
                 )
                 .environment(\.nuwaFontScale, fontScale)
                 .environment(\.nuwaVisualTier, visualTierValue)
-                .environment(\.nuwaClassicUi, classicUiValue)
             }
             .alert(
                 L10n.t("legacyFreeUpgradeTitle", locale: settings.locale),
@@ -379,13 +376,11 @@ struct ChatView: View {
                 )
                 .environment(\.nuwaFontScale, fontScale)
                 .environment(\.nuwaVisualTier, visualTierValue)
-                .environment(\.nuwaClassicUi, classicUiValue)
             }
             .sheet(item: $billingSheetTarget) { estimate in
                 ReplyBillingSheetView(estimate: estimate, locale: settings.locale)
                     .environment(\.nuwaFontScale, fontScale)
                     .environment(\.nuwaVisualTier, visualTierValue)
-                    .environment(\.nuwaClassicUi, classicUiValue)
             }
             .sheet(
                 isPresented: Binding(
@@ -491,7 +486,6 @@ struct ChatView: View {
                     }
                     .environment(\.nuwaFontScale, fontScale)
                     .environment(\.nuwaVisualTier, visualTierValue)
-                    .environment(\.nuwaClassicUi, classicUiValue)
                     .nuwaPresentationDragIndicatorVisible()
                     .padding(.top, 12)
                 }
@@ -922,10 +916,7 @@ struct ChatView: View {
                 .padding(.bottom, bottomSafe)
                 .background {
                     if hasMessages {
-                        ProgressiveEdgeBlur(
-                            edge: .bottom,
-                            baseColor: settings.isClassicUi ? .nuwaClassicChatBackground : .nuwaChatBackground
-                        )
+                        ProgressiveEdgeBlur(edge: .bottom, baseColor: .nuwaChatBackground)
                             .padding(.top, -36)
                     }
                 }
@@ -968,10 +959,7 @@ struct ChatView: View {
                 .padding(.top, topSafe)
                 .background {
                     if hasMessages {
-                        ProgressiveEdgeBlur(
-                            edge: .top,
-                            baseColor: settings.isClassicUi ? .nuwaClassicChatBackground : .nuwaChatBackground
-                        )
+                        ProgressiveEdgeBlur(edge: .top, baseColor: .nuwaChatBackground)
                             .padding(.bottom, -32)
                     }
                 }
@@ -1041,7 +1029,6 @@ struct ChatView: View {
                 editingMessageID: editingMessageId,
                 disclosureOverrides: disclosureOverrides,
                 alwaysExpandThinking: settings.alwaysExpandThinking,
-                isClassicUi: settings.isClassicUi,
                 compactionAfterMessage: compactionAfterMessage,
                 compactionExpandedIDs: compactionExpandedIDs,
                 compactingProgress: compactingProgress
@@ -1146,10 +1133,10 @@ struct ChatView: View {
                                 .padding(.horizontal, 16)
                                 .padding(.vertical, 10)
                                 .background(
-                                    settings.isClassicUi ? Color.nuwaClassicBubbleFill : Color.nuwaBubbleFill,
+                                    Color.nuwaBubbleFill,
                                     in: NuwaUnevenRoundedRectangle(
                                         topLeadingRadius: 22, bottomLeadingRadius: 22,
-                                        bottomTrailingRadius: settings.isClassicUi ? 22 : 6, topTrailingRadius: 22
+                                        bottomTrailingRadius: 6, topTrailingRadius: 22
                                     )
                                 )
                                 .contextMenu {
@@ -1230,7 +1217,6 @@ struct ChatView: View {
                         locale: settings.locale,
                         expandedOverride: disclosureOverrides[message.id],
                         alwaysExpandThinking: settings.alwaysExpandThinking,
-                        isClassicUi: settings.isClassicUi,
                         onToggleExpanded: { next in
                             var transaction = Transaction(animation: nil)
                             transaction.disablesAnimations = true
@@ -1256,7 +1242,6 @@ struct ChatView: View {
                         searchSources: reply.sources,
                         fontSize: settings.effectiveChatFontSize,
                         isStreaming: message.isStreaming,
-                        isClassicUi: settings.isClassicUi,
                         onCopyCode: { _ in chatStore.showToast(L10n.t("copied", locale: settings.locale)) },
                         onTapCitation: { citationNum in
                             let panelList = reply.sources.isEmpty ? reply.results : reply.sources
@@ -1281,18 +1266,14 @@ struct ChatView: View {
                         .foregroundStyle(Color.nuwaLabelSecondary)
                     }
                 } else if message.isStreaming && !reply.hasDisclosure && reply.steps.isEmpty {
-                    if settings.isClassicUi {
-                        ClassicWaitingDotsView()
-                    } else {
-                        HStack(spacing: 8) {
-                            NuwaThinkingSparklesView(
-                                size: max(16, min(20, CGFloat(settings.effectiveChatFontSize) * 1.12)),
-                                animating: true
-                            )
-                            Text(L10n.t("thinkingNow", locale: settings.locale))
-                                .font(NuwaFont.sublabel(fontScale))
-                                .foregroundStyle(Color.nuwaLabelSecondary)
-                        }
+                    HStack(spacing: 8) {
+                        NuwaThinkingSparklesView(
+                            size: max(16, min(20, CGFloat(settings.effectiveChatFontSize) * 1.12)),
+                            animating: true
+                        )
+                        Text(L10n.t("thinkingNow", locale: settings.locale))
+                            .font(NuwaFont.sublabel(fontScale))
+                            .foregroundStyle(Color.nuwaLabelSecondary)
                     }
                 }
 
@@ -1347,12 +1328,12 @@ struct ChatView: View {
 
                 if !message.isStreaming {
                     if !refused && !reply.results.isEmpty {
-                        SearchSourcesButton(items: reply.results, locale: settings.locale, isClassicUi: settings.isClassicUi) {
+                        SearchSourcesButton(items: reply.results, locale: settings.locale) {
                             searchPanelHighlightIndex = nil
                             searchPanelResults = reply.results
                         }
                     }
-                    if !settings.isClassicUi && !refused && !displayText.isEmpty {
+                    if !refused && !displayText.isEmpty {
                         Text(settings.locale == .enUS
                             ? "AI-generated content. Verify important information."
                             : "本回答由 AI 生成，内容仅供参考，请仔细甄别")
@@ -1360,7 +1341,7 @@ struct ChatView: View {
                             .foregroundStyle(Color.nuwaLabelTertiary)
                     }
 
-                    HStack(spacing: settings.isClassicUi ? 8 : 6) {
+                    HStack(spacing: 6) {
                         if !displayText.isEmpty {
                             let plainAnswer = reply.copyAnswer.isEmpty ? displayText : reply.copyAnswer
                             Button {
@@ -1375,20 +1356,6 @@ struct ChatView: View {
                             }
                             .buttonStyle(NuwaTactileButtonStyle())
 
-                            if settings.isClassicUi && !refused {
-                                Button {
-                                    speech.stopSpeaking()
-                                    chatStore.regenerateReply(messageId: message.id, settings: settings)
-                                } label: {
-                                    Image(systemName: "arrow.clockwise")
-                                        .font(.system(size: 16))
-                                        .foregroundStyle(Color.nuwaLabelTertiary)
-                                        .frame(width: 30, height: 30)
-                                        .contentShape(Rectangle())
-                                }
-                                .buttonStyle(NuwaTactileButtonStyle())
-                            }
-
                             if !refused {
                                 MessageReadAloudButton(
                                     speech: speech,
@@ -1397,18 +1364,6 @@ struct ChatView: View {
                                     settings: settings
                                 )
                             }
-                        } else if settings.isClassicUi && !refused {
-                            Button {
-                                speech.stopSpeaking()
-                                chatStore.regenerateReply(messageId: message.id, settings: settings)
-                            } label: {
-                                Image(systemName: "arrow.clockwise")
-                                    .font(.system(size: 16))
-                                    .foregroundStyle(Color.nuwaLabelTertiary)
-                                    .frame(width: 30, height: 30)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(NuwaTactileButtonStyle())
                         }
 
                         if let billingEstimate = ReplyBilling.estimateForMessage(message, settings: settings) {
@@ -1424,7 +1379,7 @@ struct ChatView: View {
                             .accessibilityLabel(L10n.t("replyBillingTitle", locale: settings.locale))
                         }
 
-                        if !settings.isClassicUi && isLast && message.canContinueReply {
+                        if isLast && message.canContinueReply {
                             Button {
                                 speech.stopSpeaking()
                                 chatStore.continueReply(messageId: message.id, settings: settings)
@@ -1445,22 +1400,7 @@ struct ChatView: View {
 
                         Spacer(minLength: 0)
 
-                        if settings.isClassicUi {
-                            if isLast && message.canContinueReply {
-                                Button {
-                                    speech.stopSpeaking()
-                                    chatStore.continueReply(messageId: message.id, settings: settings)
-                                } label: {
-                                    Text(L10n.t("continueGen", locale: settings.locale))
-                                        .font(NuwaFont.badge(fontScale))
-                                        .foregroundStyle(Color.nuwaBrandText)
-                                        .padding(.horizontal, 10)
-                                        .frame(minHeight: 28)
-                                        .nuwaPillSurface(selected: true)
-                                }
-                                .buttonStyle(NuwaTactileButtonStyle())
-                            }
-                        } else if !refused {
+                        if !refused {
                             Button {
                                 speech.stopSpeaking()
                                 chatStore.regenerateReply(messageId: message.id, settings: settings)
@@ -1714,7 +1654,6 @@ private struct ChatDrawerLayout<Sidebar: View, Surface: View>: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.nuwaVisualTier) private var visualTier
-    @Environment(\.nuwaClassicUi) private var classicUi
     @State private var dragOffset: CGFloat?
     @State private var dismissedKeyboardForDrag = false
     @State private var keepSidebarMounted = false
@@ -1795,7 +1734,6 @@ private struct ChatDrawerLayout<Sidebar: View, Surface: View>: View {
         let scrimOpacity = wide ? 0 : (colorScheme == .dark ? 0.34 : 0.14) * Double(progress)
 
         let showVisualCard = !wide && !isSmooth && progress > 0.001
-        let chatSurfaceBg = classicUi ? Color.nuwaClassicChatBackground : Color.nuwaChatBackground
 
         return ZStack(alignment: .leading) {
             if shouldRenderSidebar {
@@ -1820,7 +1758,7 @@ private struct ChatDrawerLayout<Sidebar: View, Surface: View>: View {
             // layers render while scrolling with the drawer closed (`progress == 0`).
             surface
                 .frame(width: surfaceWidth, height: size.height)
-                .background(chatSurfaceBg)
+                .background(Color.nuwaChatBackground)
                 .clipShape(cardShape)
                 .overlay(alignment: .leading) {
                     if isSmooth && borderOpacity > 0.001 {
@@ -1851,7 +1789,7 @@ private struct ChatDrawerLayout<Sidebar: View, Surface: View>: View {
                 .background {
                     if showVisualCard {
                         cardShape
-                            .fill(chatSurfaceBg)
+                            .fill(Color.nuwaChatBackground)
                             .shadow(
                                 color: Color.black.opacity((colorScheme == .dark ? 0.42 : 0.10) * Double(progress)),
                                 radius: 18 * progress,
@@ -2264,7 +2202,6 @@ private struct ChatHeaderView: View {
     let onToast: (String) -> Void
 
     @Environment(\.nuwaFontScale) private var fontScale
-    @Environment(\.nuwaClassicUi) private var classicUi
 
     var body: some View {
         HStack(spacing: 10) {
@@ -2287,10 +2224,10 @@ private struct ChatHeaderView: View {
             if hasMessages {
                 let displayTitle = sessionTitle.isEmpty ? L10n.t("untitledChat", locale: settings.locale) : sessionTitle
                 Text(displayTitle)
-                    .font(classicUi ? NuwaFont.sized(15, weight: .semibold, scale: fontScale) : NuwaFont.navTitle(fontScale))
+                    .font(NuwaFont.navTitle(fontScale))
                     .foregroundStyle(Color.nuwaLabelPrimary)
                     .lineLimit(1)
-                    .frame(maxWidth: .infinity, alignment: classicUi ? .center : .leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     .contentShape(Rectangle())
                     .onTapGesture(count: 2, perform: onScrollToTop)
                     .accessibilityIdentifier("nuwa.header.title")

@@ -82,6 +82,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
@@ -117,6 +118,7 @@ import com.rankchord.nuwa.nativeapp.model.DraftAttachmentStatus
 import com.rankchord.nuwa.nativeapp.service.AttachmentStore
 import com.rankchord.nuwa.nativeapp.service.RecentPhotoItem
 import com.rankchord.nuwa.nativeapp.service.SpeechUiState
+import com.rankchord.nuwa.nativeapp.ui.theme.LocalNuwaClassicUi
 import com.rankchord.nuwa.nativeapp.ui.theme.LocalNuwaPalette
 import com.rankchord.nuwa.nativeapp.ui.theme.nuwaGlassSurface
 import com.rankchord.nuwa.nativeapp.ui.theme.nuwaPillSurface
@@ -160,6 +162,7 @@ fun ChatComposer(
     modifier: Modifier = Modifier,
 ) {
     val palette = LocalNuwaPalette.current
+    val classicUi = LocalNuwaClassicUi.current
     val context = LocalContext.current
     val density = LocalDensity.current
     val focusManager = LocalFocusManager.current
@@ -298,15 +301,36 @@ fun ChatComposer(
             modifier = Modifier
                 .widthIn(max = 680.dp)
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp)
-                .padding(top = 6.dp, bottom = 10.dp),
+                .padding(horizontal = if (classicUi) 14.dp else 12.dp)
+                .padding(top = 6.dp, bottom = if (classicUi) 14.dp else 10.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            // Main floating 24dp rounded glass composer card matching official DeepSeek proportions
+            // Main floating 24dp rounded composer card (Classic v0.1.39 solid bgLayer2 + focus-aware 1dp border + soft elevation)
+            val classicInputBorder = when {
+                palette.isDark && isTextFieldFocused -> Color(0x33FFFFFF)
+                palette.isDark -> Color(0x17FFFFFF)
+                isTextFieldFocused -> Color(0x24000000)
+                else -> Color(0x12000000)
+            }
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .nuwaGlassSurface(palette, shape = RoundedCornerShape(24.dp), elevation = 8.dp),
+                    .then(
+                        if (classicUi) {
+                            Modifier
+                                .shadow(
+                                    elevation = if (palette.isDark) 6.dp else 4.dp,
+                                    shape = RoundedCornerShape(24.dp),
+                                    ambientColor = if (palette.isDark) Color(0x47000000) else Color(0x0D000000),
+                                    spotColor = if (palette.isDark) Color(0x47000000) else Color(0x0F000000),
+                                )
+                                .clip(RoundedCornerShape(24.dp))
+                                .background(palette.glassFill, RoundedCornerShape(24.dp))
+                                .border(1.dp, classicInputBorder, RoundedCornerShape(24.dp))
+                        } else {
+                            Modifier.nuwaGlassSurface(palette, shape = RoundedCornerShape(24.dp), elevation = 8.dp)
+                        }
+                    ),
             ) {
                 // Row 1: Draft attachments strip
                 if (attachments.isNotEmpty()) {
@@ -413,7 +437,11 @@ fun ChatComposer(
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(start = 14.dp, end = 14.dp, top = 14.dp),
+                            .padding(
+                                start = if (classicUi) 16.dp else 14.dp,
+                                end = if (classicUi) 12.dp else 14.dp,
+                                top = if (classicUi) 12.dp else 14.dp,
+                            ),
                     ) {
                         BasicTextField(
                             value = text,
@@ -425,13 +453,13 @@ fun ChatComposer(
                             textStyle = TextStyle(
                                 color = palette.labelPrimary,
                                 fontSize = 16.sp,
-                                lineHeight = 23.sp,
+                                lineHeight = if (classicUi) 24.sp else 23.sp,
                             ),
                             cursorBrush = SolidColor(palette.brand),
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .heightIn(min = 36.dp)
-                                .padding(horizontal = 2.dp, vertical = 2.dp)
+                                .heightIn(min = if (classicUi) 42.dp else 36.dp)
+                                .padding(horizontal = if (classicUi) 0.dp else 2.dp, vertical = if (classicUi) 0.dp else 2.dp)
                                 .focusRequester(textFieldFocusRequester)
                                 .onFocusChanged { focusState ->
                                     isTextFieldFocused = focusState.isFocused
@@ -451,9 +479,18 @@ fun ChatComposer(
                                 Box(contentAlignment = Alignment.TopStart) {
                                     if (text.isEmpty()) {
                                         Text(
-                                            text = L10n.t("placeholder", locale),
+                                            text = if (classicUi) {
+                                                if (locale == AppLocale.EN_US) "Send a message or speak" else "发消息或语音输入"
+                                            } else {
+                                                L10n.t("placeholder", locale)
+                                            },
                                             fontSize = 16.sp,
-                                            color = palette.labelTertiary.copy(alpha = if (palette.isDark) 0.80f else 0.72f),
+                                            lineHeight = if (classicUi) 24.sp else 23.sp,
+                                            color = if (classicUi) {
+                                                palette.labelCaption
+                                            } else {
+                                                palette.labelTertiary.copy(alpha = if (palette.isDark) 0.80f else 0.72f)
+                                            },
                                         )
                                     }
                                     inner()
@@ -541,14 +578,14 @@ fun ChatComposer(
                     }
                 }
 
-                // Row 3: Bottom control bar — 31.dp outlined capsules on left, 30.dp touch targets (23.5.dp circle rings / 30.dp send fill) on right
+                // Row 3: Bottom control bar — Classic v0.1.39 uses 34dp toggles (10dp gap) & 34dp right buttons (6dp gap)
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(
                             start = 12.dp,
                             end = 12.dp,
-                            top = if (isHoldBarMode) 10.dp else 8.dp,
+                            top = if (classicUi || isHoldBarMode) 10.dp else 8.dp,
                             bottom = 12.dp,
                         ),
                     verticalAlignment = Alignment.CenterVertically,
@@ -560,7 +597,7 @@ fun ChatComposer(
                             .weight(1f)
                             .horizontalScroll(rememberScrollState()),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(if (classicUi) 10.dp else 8.dp),
                     ) {
                         ComposerTogglePill(
                             label = L10n.t("thinking", locale),
@@ -582,14 +619,12 @@ fun ChatComposer(
                         )
                     }
 
-                    // Right action cluster (30.dp button containers spaced 10.dp apart; 23.5.dp outlined rings & 30.dp filled Send/Stop):
-                    // - 无内容时: [ ⊕ ]  [ (·)) / ⌨️ ]
-                    // - 有附件(无文字)时: [ ⊕ ]  [ (·)) / ⌨️ ]  [ ↑ 发送 ]
-                    // - 有文字时 (文本态): [ ⊕ ]  [ ↑ 发送 ]
-                    // - 生成回复中: [ ⊕ ]  [ (·)) / ⌨️ ]  [ ■ 停止 ]
+                    // Right action cluster (Modern: 30dp w/ 10dp gap; Classic v0.1.39: 34dp w/ 6dp gap + exact SVG icons)
+                    val actionBtnSize = if (classicUi) 34.dp else 30.dp
+                    val actionBtnGap = if (classicUi) 6.dp else 10.dp
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(actionBtnGap),
                     ) {
                         val isBusySpeech = speechState.isRecording || speechState.isTranscribing
                         val hasText = text.trim().isNotEmpty()
@@ -598,10 +633,10 @@ fun ChatComposer(
                         val showVoiceOrKeyboardBtn = isHoldBarMode || isGenerating || isBusySpeech || !hasText
                         val showSendOrStopBtn = isGenerating || (!isHoldBarMode && hasText) || hasAttachmentOrPhoto
 
-                        // 1. Circled Attachment (⊕) button — exact 30.dp visible diameter
+                        // 1. Circled Attachment (⊕) button
                         Box(
                             modifier = Modifier
-                                .requiredSize(30.dp)
+                                .requiredSize(actionBtnSize)
                                 .clip(CircleShape)
                                 .nuwaTactileClickable(enabled = !isBusySpeech, pressedScale = 0.88f) {
                                     if (isInlineCameraOpen) {
@@ -623,19 +658,32 @@ fun ChatComposer(
                                 isAttachmentPanelOpen -> palette.brandText
                                 else -> palette.labelPrimary
                             }
-                            NuwaCircledPlusIcon(
-                                tint = plusTint,
-                                modifier = Modifier
-                                    .size(30.dp)
-                                    .rotate(plusRotation),
-                            )
+                            if (classicUi) {
+                                Icon(
+                                    imageVector = ClassicWebViewIcons.PlusCircleOutline22,
+                                    contentDescription = L10n.t("uploadFile", locale),
+                                    tint = plusTint,
+                                    modifier = Modifier
+                                        .size(22.dp)
+                                        .rotate(plusRotation),
+                                )
+                            } else {
+                                NuwaCircledPlusIcon(
+                                    tint = plusTint,
+                                    modifier = Modifier
+                                        .size(30.dp)
+                                        .rotate(plusRotation),
+                                )
+                            }
                         }
 
-                        // 2 & 3. Unified Morphing Action Slot (30.dp when single, smoothly springs to 70.dp when both shown):
-                        // - Typing "" <-> "text": width stays locked at 30.dp (zero jump on [⊕]!), Voice & Send morph in-place via GPU scale+alpha spring.
-                        // - Generating / Attachment-without-text: smoothly widens 30.dp <-> 70.dp without clipping or duplicating icons.
+                        // 2 & 3. Unified Morphing Action Slot
                         val clusterWidth by animateDpAsState(
-                            targetValue = if (showVoiceOrKeyboardBtn && showSendOrStopBtn) 70.dp else 30.dp,
+                            targetValue = if (showVoiceOrKeyboardBtn && showSendOrStopBtn) {
+                                actionBtnSize * 2 + actionBtnGap
+                            } else {
+                                actionBtnSize
+                            },
                             animationSpec = spring(
                                 dampingRatio = 0.84f,
                                 stiffness = 520f,
@@ -674,15 +722,15 @@ fun ChatComposer(
                         Box(
                             modifier = Modifier
                                 .width(clusterWidth)
-                                .height(30.dp),
+                                .height(actionBtnSize),
                         ) {
-                            // Voice (·)) / Keyboard (⌨️) button — anchored CenterStart
+                            // Voice / Keyboard button — anchored CenterStart
                             if (showVoiceOrKeyboardBtn || voiceAlpha > 0.02f) {
                                 Box(
                                     modifier = Modifier
                                         .align(Alignment.CenterStart)
                                         .zIndex(if (showVoiceOrKeyboardBtn) 1f else 0f)
-                                        .requiredSize(30.dp)
+                                        .requiredSize(actionBtnSize)
                                         .graphicsLayer {
                                             scaleX = voiceScale
                                             scaleY = voiceScale
@@ -702,7 +750,7 @@ fun ChatComposer(
                                         if (holdBar) {
                                             Box(
                                                 modifier = Modifier
-                                                    .requiredSize(30.dp)
+                                                    .requiredSize(actionBtnSize)
                                                     .clip(CircleShape)
                                                     .nuwaTactileClickable(enabled = showVoiceOrKeyboardBtn, pressedScale = 0.88f) {
                                                         if (hapticEnabled) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -713,13 +761,13 @@ fun ChatComposer(
                                             ) {
                                                 NuwaCircledKeyboardIcon(
                                                     tint = palette.labelPrimary,
-                                                    modifier = Modifier.size(30.dp),
+                                                    modifier = Modifier.size(if (classicUi) 22.dp else 30.dp),
                                                 )
                                             }
                                         } else {
                                             Box(
                                                 modifier = Modifier
-                                                    .requiredSize(30.dp)
+                                                    .requiredSize(actionBtnSize)
                                                     .nuwaTactilePress(enabled = showVoiceOrKeyboardBtn && !isBusySpeech, pressedScale = 0.88f)
                                                     .clip(CircleShape)
                                                     .then(
@@ -820,17 +868,26 @@ fun ChatComposer(
                                                     ),
                                                 contentAlignment = Alignment.Center,
                                             ) {
-                                                NuwaCircledVoiceWaveIcon(
-                                                    tint = if (isGenerating) palette.labelSecondary else palette.labelPrimary,
-                                                    modifier = Modifier.size(30.dp),
-                                                )
+                                                if (classicUi) {
+                                                    Icon(
+                                                        imageVector = ClassicWebViewIcons.VoiceWaveCircle22,
+                                                        contentDescription = "语音输入",
+                                                        tint = if (isGenerating) palette.labelSecondary else palette.labelPrimary,
+                                                        modifier = Modifier.size(22.dp),
+                                                    )
+                                                } else {
+                                                    NuwaCircledVoiceWaveIcon(
+                                                        tint = if (isGenerating) palette.labelSecondary else palette.labelPrimary,
+                                                        modifier = Modifier.size(30.dp),
+                                                    )
+                                                }
                                             }
                                         }
                                     }
                                 }
                             }
 
-                            // Send (↑) / Stop (■) button — anchored CenterEnd (overlaps Voice in-place when width == 30.dp!)
+                            // Send (↑) / Stop (■) button — anchored CenterEnd
                             if (showSendOrStopBtn || sendAlpha > 0.02f) {
                                 val sendEnabled = showSendOrStopBtn && (isGenerating || (effectiveCanSend && !isBusySpeech))
                                 val sendBg by animateColorAsState(
@@ -842,7 +899,7 @@ fun ChatComposer(
                                     modifier = Modifier
                                         .align(Alignment.CenterEnd)
                                         .zIndex(if (showSendOrStopBtn) 1f else 0f)
-                                        .requiredSize(30.dp)
+                                        .requiredSize(actionBtnSize)
                                         .graphicsLayer {
                                             scaleX = sendScale
                                             scaleY = sendScale
@@ -883,18 +940,27 @@ fun ChatComposer(
                                         label = "sendStopIconMorph",
                                     ) { generating ->
                                         if (generating) {
-                                            Box(
-                                                modifier = Modifier
-                                                    .size(10.5.dp)
-                                                    .clip(RoundedCornerShape(2.5.dp))
-                                                    .background(Color.White),
-                                            )
+                                            if (classicUi) {
+                                                Icon(
+                                                    imageVector = ClassicWebViewIcons.StopFill16,
+                                                    contentDescription = "停止生成",
+                                                    tint = Color.White,
+                                                    modifier = Modifier.size(15.dp),
+                                                )
+                                            } else {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .size(10.5.dp)
+                                                        .clip(RoundedCornerShape(2.5.dp))
+                                                        .background(Color.White),
+                                                )
+                                            }
                                         } else {
                                             Icon(
-                                                imageVector = Icons.Rounded.ArrowUpward,
+                                                imageVector = if (classicUi) ClassicWebViewIcons.ArrowUpBold16 else Icons.Rounded.ArrowUpward,
                                                 contentDescription = "发送",
                                                 tint = Color.White,
-                                                modifier = Modifier.size(16.5.dp),
+                                                modifier = Modifier.size(if (classicUi) 16.dp else 16.5.dp),
                                             )
                                         }
                                     }
@@ -1031,7 +1097,7 @@ fun ChatComposer(
                     ) {
                         AttachmentActionTile(
                             label = L10n.t("uploadCamera", locale),
-                            icon = Icons.Rounded.CameraAlt,
+                            icon = if (classicUi) ClassicWebViewIcons.CameraOutline22 else Icons.Rounded.CameraAlt,
                             onClick = {
                                 onToggleAttachmentPanel(false)
                                 onToggleInlineCamera(true)
@@ -1040,13 +1106,13 @@ fun ChatComposer(
                         )
                         AttachmentActionTile(
                             label = L10n.t("uploadGallery", locale),
-                            icon = Icons.Rounded.PhotoLibrary,
+                            icon = if (classicUi) ClassicWebViewIcons.ImageOutline22 else Icons.Rounded.PhotoLibrary,
                             onClick = onPickGallery,
                             modifier = Modifier.weight(1f),
                         )
                         AttachmentActionTile(
                             label = L10n.t("uploadDocument", locale),
-                            icon = Icons.Rounded.AttachFile,
+                            icon = if (classicUi) ClassicWebViewIcons.PaperclipOutline22 else Icons.Rounded.AttachFile,
                             onClick = onPickFiles,
                             modifier = Modifier.weight(1f),
                         )
@@ -1070,27 +1136,47 @@ private fun ComposerTogglePill(
     onClick: () -> Unit,
 ) {
     val palette = LocalNuwaPalette.current
+    val classicUi = LocalNuwaClassicUi.current
     val fillColor = if (selected) palette.toggleActiveFill else Color.Transparent
     val borderColor = when {
         selected -> palette.toggleActiveBorder
+        classicUi -> if (palette.isDark) Color(0x1FFFFFFF) else Color(0x14000000)
         palette.isDark -> Color(0x26FFFFFF)
         else -> Color(0x1C0F172A)
     }
     val contentTint = if (selected) palette.brandText else palette.labelPrimary
     Row(
         modifier = Modifier
-            .height(31.dp)
+            .height(if (classicUi) 34.dp else 31.dp)
             .clip(CircleShape)
             .background(fillColor, CircleShape)
-            .border(0.9.dp, borderColor, CircleShape)
+            .then(
+                if (borderColor != Color.Transparent) {
+                    Modifier.border(if (classicUi) 1.dp else 0.9.dp, borderColor, CircleShape)
+                } else {
+                    Modifier
+                }
+            )
             .nuwaTactileClickable(pressedScale = 0.92f, onClick = onClick)
-            .padding(horizontal = 10.5.dp),
+            .padding(horizontal = if (classicUi) 12.dp else 10.5.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(5.dp),
     ) {
-        when (iconKind) {
-            ComposerPillIconKind.DEEP_THINK -> NuwaDeepThinkAtomIcon(tint = contentTint, modifier = Modifier.size(15.dp))
-            ComposerPillIconKind.SMART_SEARCH -> NuwaSmartSearchGlobeIcon(tint = contentTint, modifier = Modifier.size(15.dp))
+        if (classicUi) {
+            Icon(
+                imageVector = when (iconKind) {
+                    ComposerPillIconKind.DEEP_THINK -> ClassicWebViewIcons.ThinkOutline14
+                    ComposerPillIconKind.SMART_SEARCH -> ClassicWebViewIcons.GlobeLanguageOutline14
+                },
+                contentDescription = null,
+                tint = contentTint,
+                modifier = Modifier.size(14.dp),
+            )
+        } else {
+            when (iconKind) {
+                ComposerPillIconKind.DEEP_THINK -> NuwaDeepThinkAtomIcon(tint = contentTint, modifier = Modifier.size(15.dp))
+                ComposerPillIconKind.SMART_SEARCH -> NuwaSmartSearchGlobeIcon(tint = contentTint, modifier = Modifier.size(15.dp))
+            }
         }
         Text(
             text = label,
@@ -1277,7 +1363,12 @@ private fun DraftAttachmentChip(
                 .clickable(onClick = onRemove),
             contentAlignment = Alignment.Center,
         ) {
-            Icon(Icons.Rounded.Close, contentDescription = "移除", tint = Color.White, modifier = Modifier.size(11.dp))
+            Icon(
+                if (LocalNuwaClassicUi.current) ClassicWebViewIcons.CloseFill14 else Icons.Rounded.Close,
+                contentDescription = "移除",
+                tint = Color.White,
+                modifier = Modifier.size(if (LocalNuwaClassicUi.current) 12.dp else 11.dp),
+            )
         }
     }
 }

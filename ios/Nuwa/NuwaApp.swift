@@ -36,7 +36,6 @@ struct NuwaApp: App {
             }
             .environment(\.nuwaFontScale, settings.effectiveFontScale)
             .environment(\.nuwaVisualTier, settings.effectiveVisualTier)
-            .environment(\.nuwaClassicUi, settings.isClassicUi)
             .tint(Color.nuwaBrand)
             .background(
                 NuwaWindowStyleApplier(preference: settings.themePreference)
