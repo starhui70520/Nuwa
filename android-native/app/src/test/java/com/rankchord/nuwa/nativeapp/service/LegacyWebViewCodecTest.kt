@@ -98,6 +98,20 @@ class LegacyWebViewCodecTest {
     }
 
     @Test
+    fun mergeLegacySettings_defaultsOpenAIModelToDeepSeekChatSoThinkingMapsToReasoner() {
+        val legacyLs = mapOf(
+            "chat-demo:auth-mode" to "api-key",
+            "chat-demo:api-key" to "sk-deepseek-direct",
+            "chat-demo:thinking" to "true",
+        )
+        val (merged, changed) = LegacyWebViewCodec.mergeLegacySettings(AppSettings(), legacyLs)
+        assertTrue(changed)
+        assertEquals(ApiProtocol.OPENAI, merged.apiProtocol)
+        assertEquals("deepseek-chat", merged.apiModel)
+        assertEquals("deepseek-reasoner", merged.effectiveModel(thinking = true))
+    }
+
+    @Test
     fun convertLegacySession_convertsAnthropicBlocksAttachmentsCompactionsBranchesAndUsageLosslessly() {
         val legacyJson = """
         {

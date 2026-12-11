@@ -116,6 +116,25 @@ extension Color {
             ? UIColor(red: 43 / 255, green: 45 / 255, blue: 53 / 255, alpha: 1)
             : UIColor(red: 234 / 255, green: 239 / 255, blue: 246 / 255, alpha: 1)
     })
+
+    /// Authentic v0.1.39 classic palette overrides (flat crisp charcoal slate `#292A2D` in dark, `#EFF6FF` bubble in light).
+    static let nuwaClassicChatBackground = Color(UIColor { trait in
+        trait.userInterfaceStyle == .dark
+            ? UIColor(red: 41 / 255, green: 42 / 255, blue: 45 / 255, alpha: 1)     // #292A2D
+            : .white
+    })
+
+    static let nuwaClassicSidebarFill = Color(UIColor { trait in
+        trait.userInterfaceStyle == .dark
+            ? UIColor(red: 33 / 255, green: 35 / 255, blue: 39 / 255, alpha: 1)     // #212327
+            : UIColor(red: 249 / 255, green: 251 / 255, blue: 255 / 255, alpha: 1)  // #F9FBFF
+    })
+
+    static let nuwaClassicBubbleFill = Color(UIColor { trait in
+        trait.userInterfaceStyle == .dark
+            ? UIColor(red: 58 / 255, green: 60 / 255, blue: 66 / 255, alpha: 1)     // #3A3C42
+            : UIColor(red: 239 / 255, green: 246 / 255, blue: 255 / 255, alpha: 1)  // #EFF6FF
+    })
 }
 
 private struct NuwaFontScaleKey: EnvironmentKey {
@@ -124,6 +143,10 @@ private struct NuwaFontScaleKey: EnvironmentKey {
 
 private struct NuwaVisualTierKey: EnvironmentKey {
     static let defaultValue: NuwaVisualTier = ChatMemoryBudget.isConstrainedDevice ? .smooth : .visual
+}
+
+private struct NuwaClassicUiKey: EnvironmentKey {
+    static let defaultValue: Bool = false
 }
 
 extension EnvironmentValues {
@@ -137,6 +160,12 @@ extension EnvironmentValues {
     var nuwaVisualTier: NuwaVisualTier {
         get { self[NuwaVisualTierKey.self] }
         set { self[NuwaVisualTierKey.self] = newValue }
+    }
+
+    /// Classic v0.1.39 UI visual mode (flat crisp surfaces, centered title, expanded thinking & relaxed paragraph rhythm).
+    var nuwaClassicUi: Bool {
+        get { self[NuwaClassicUiKey.self] }
+        set { self[NuwaClassicUiKey.self] = newValue }
     }
 }
 
@@ -282,9 +311,12 @@ struct NuwaGlassModifier<S: InsettableShape>: ViewModifier {
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.nuwaVisualTier) private var visualTier
+    @Environment(\.nuwaClassicUi) private var classicUi
 
     func body(content: Content) -> some View {
-        if visualTier == .smooth {
+        if classicUi {
+            classicView(content: content)
+        } else if visualTier == .smooth {
             smoothView(content: content)
         } else {
             #if compiler(>=6.2)
@@ -313,6 +345,32 @@ struct NuwaGlassModifier<S: InsettableShape>: ViewModifier {
         return style
     }
     #endif
+
+    @ViewBuilder
+    private func classicView(content: Content) -> some View {
+        let baseFill = colorScheme == .dark
+            ? Color(red: 52 / 255, green: 54 / 255, blue: 60 / 255) // #34363C solid crisp v0.1 surface
+            : Color.white
+        content
+            .background {
+                ZStack {
+                    shape.fill(baseFill)
+                    if let tint {
+                        shape.fill(tint.opacity(colorScheme == .dark ? 0.16 : 0.10))
+                    }
+                }
+                .allowsHitTesting(false)
+            }
+            .overlay {
+                shape.strokeBorder(
+                    colorScheme == .dark
+                        ? Color.white.opacity(0.11)
+                        : Color.black.opacity(0.08),
+                    lineWidth: 1.0
+                )
+                .allowsHitTesting(false)
+            }
+    }
 
     @ViewBuilder
     private func smoothView(content: Content) -> some View {
@@ -443,6 +501,7 @@ struct NuwaGlassGroup<Content: View>: View {
     let spacing: CGFloat
     @ViewBuilder let content: () -> Content
     @Environment(\.nuwaVisualTier) private var visualTier
+    @Environment(\.nuwaClassicUi) private var classicUi
 
     init(spacing: CGFloat = 8, @ViewBuilder content: @escaping () -> Content) {
         self.spacing = spacing
@@ -450,7 +509,7 @@ struct NuwaGlassGroup<Content: View>: View {
     }
 
     var body: some View {
-        if visualTier == .smooth {
+        if classicUi || visualTier == .smooth {
             content()
         } else {
             #if compiler(>=6.2)
@@ -480,13 +539,20 @@ struct ProgressiveEdgeBlur: View {
     let baseColor: Color
 
     @Environment(\.nuwaVisualTier) private var visualTier
+    @Environment(\.nuwaClassicUi) private var classicUi
 
     private var startPoint: UnitPoint { edge == .top ? .top : .bottom }
     private var endPoint: UnitPoint { edge == .top ? .bottom : .top }
 
     var body: some View {
         Group {
-            if visualTier == .smooth {
+            if classicUi {
+                LinearGradient(
+                    stops: classicFadeStops,
+                    startPoint: startPoint,
+                    endPoint: endPoint
+                )
+            } else if visualTier == .smooth {
                 LinearGradient(
                     stops: smoothFadeStops,
                     startPoint: startPoint,
@@ -513,6 +579,14 @@ struct ProgressiveEdgeBlur: View {
             }
         }
         .allowsHitTesting(false)
+    }
+
+    private var classicFadeStops: [Gradient.Stop] {
+        [
+            .init(color: baseColor, location: 0.0),
+            .init(color: baseColor, location: 0.78),
+            .init(color: baseColor.opacity(0.0), location: 1.0),
+        ]
     }
 
     private var smoothFadeStops: [Gradient.Stop] {

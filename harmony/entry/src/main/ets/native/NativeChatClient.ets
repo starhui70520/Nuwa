@@ -105,15 +105,75 @@ interface ChatRequestBody {
   web_search_options?: OpenAIWebSearchOptions;
 }
 
+interface OpenAISearchSourceItem {
+  url?: string;
+  title?: string | null;
+  snippet?: string | null;
+  content?: string | null;
+  site_name?: string | null;
+  site_icon?: string | null;
+  favicon?: string | null;
+  page_age?: string | null;
+  published_at?: string | null;
+  date?: string | null;
+}
+
+interface OpenAIServerToolAction {
+  type?: string;
+  action?: string;
+  queries?: string[];
+  query?: string;
+  url?: string;
+  pattern?: string;
+}
+
+interface OpenAIServerToolCall {
+  index?: number;
+  id?: string;
+  type?: string;
+  name?: string;
+  kind?: string;
+  status?: string;
+  action?: OpenAIServerToolAction;
+  queries?: string[];
+  query?: string;
+  url?: string;
+  sources?: OpenAISearchSourceItem[];
+  results?: OpenAISearchSourceItem[];
+}
+
+interface OpenAIServerToolEvent {
+  type?: string;
+  status?: string;
+  kind?: string;
+  call?: OpenAIServerToolCall;
+  sources?: OpenAISearchSourceItem[];
+  results?: OpenAISearchSourceItem[];
+}
+
+interface OpenAIUrlCitation {
+  url?: string;
+  title?: string | null;
+}
+
+interface OpenAIAnnotation {
+  url?: string;
+  title?: string | null;
+  url_citation?: OpenAIUrlCitation;
+}
+
 interface ChatDelta {
   content?: string | null;
   reasoning_content?: string | null;
   reasoning?: string | null;
+  server_tool_calls?: OpenAIServerToolCall[];
+  annotations?: OpenAIAnnotation[];
 }
 
 interface ChatChoice {
   finish_reason?: string | null;
   delta?: ChatDelta;
+  server_tool_event?: OpenAIServerToolEvent;
 }
 
 interface ChatError {
@@ -136,6 +196,10 @@ interface ChatChunk {
   error?: ChatError;
   message?: string;
   usage?: OpenAIChunkUsage;
+  server_tool_event?: OpenAIServerToolEvent;
+  server_tool_calls?: OpenAIServerToolCall[];
+  search_results?: Array<string | OpenAISearchSourceItem>;
+  citations?: Array<string | OpenAISearchSourceItem>;
 }
 
 interface GeminiInlineData {
@@ -249,10 +313,10 @@ interface SyntheticSearchResultItem {
   type: 'web_search_result';
   url: string;
   title: string;
-  snippet: null;
-  site_name: null;
-  site_icon: null;
-  page_age: null;
+  snippet: string | null;
+  site_name: string | null;
+  site_icon: string | null;
+  page_age: string | null;
 }
 
 interface SyntheticSearchResultBlock {
@@ -989,6 +1053,15 @@ class ChatStream {
   private geminiSearchCount: number = 0;
   private readonly geminiEmittedQueries: Set<string> = new Set<string>();
   private readonly geminiEmittedSourceUrls: Set<string> = new Set<string>();
+  private openAINextBlockIndex: number = 0;
+  private openAIThinkingBlockIndex: number = -1;
+  private openAISyntheticToolSeq: number = 0;
+  private openAIEmittedSynthetic: boolean = false;
+  private readonly openAISeenToolUseIds: Set<string> = new Set<string>();
+  private readonly openAIEmittedToolResultIds: Set<string> = new Set<string>();
+  private readonly openAIFallbackSources: SyntheticSearchResultItem[] = [];
+  private readonly openAIFallbackIndexByUrl: Map<string, number> = new Map<string, number>();
+  private readonly openAICollectedAnnotations: SyntheticSearchResultItem[] = [];
 
   constructor(onDelta: ReplyDeltaCallback,
     protocol: 'openai' | 'anthropic' | 'gemini' = 'openai', onAnthropicEvent?: (data: string, outcome: NativeReplyOutcome) => void,
@@ -1072,7 +1145,172 @@ class ChatStream {
     this.onAnthropicEvent?.(data, this.currentOutcome());
   }
 
+  private closeOpenAIThinkingBlock(): void {
+    if (this.openAIThinkingBlockIndex < 0) {
+      return;
+    }
+    const stopEvent: SyntheticStopEvent = {
+      type: 'content_block_stop',
+      index: this.openAIThinkingBlockIndex,
+    };
+    this.openAIThinkingBlockIndex = -1;
+    this.emitAnthropicEvent(JSON.stringify(stopEvent));
+  }
+
+  private parseOpenAISourceEntry(raw: string | OpenAISearchSourceItem): SyntheticSearchResultItem | null {
+    if (typeof raw === 'string') {
+      const trimmed = raw.trim();
+      if (!/^https?:\/\//i.test(trimmed)) return null;
+      return {
+        type: 'web_search_result',
+        url: trimmed,
+        title: trimmed,
+        snippet: null,
+        site_name: null,
+        site_icon: null,
+        page_age: null,
+      };
+    }
+    const urlStr = typeof raw.url === 'string' ? raw.url.trim() : '';
+    if (!urlStr) return null;
+    const titleStr = typeof raw.title === 'string' && raw.title.trim() ? raw.title.trim() : urlStr;
+    const snippetRaw = typeof raw.snippet === 'string' && raw.snippet.trim()
+      ? raw.snippet.trim()
+      : (typeof raw.content === 'string' && raw.content.trim() ? raw.content.trim() : null);
+    const siteNameRaw = typeof raw.site_name === 'string' && raw.site_name.trim() ? raw.site_name.trim() : null;
+    const siteIconRaw = typeof raw.site_icon === 'string' && raw.site_icon.trim()
+      ? raw.site_icon.trim()
+      : (typeof raw.favicon === 'string' && raw.favicon.trim() ? raw.favicon.trim() : null);
+    const pageAgeRaw = typeof raw.page_age === 'string' && raw.page_age.trim()
+      ? raw.page_age.trim()
+      : (typeof raw.published_at === 'string' && raw.published_at.trim()
+        ? raw.published_at.trim()
+        : (typeof raw.date === 'string' && raw.date.trim() ? raw.date.trim() : null));
+    return {
+      type: 'web_search_result',
+      url: urlStr,
+      title: titleStr,
+      snippet: snippetRaw,
+      site_name: siteNameRaw,
+      site_icon: siteIconRaw,
+      page_age: pageAgeRaw,
+    };
+  }
+
+  private recordOpenAIFallbackSource(item: SyntheticSearchResultItem): void {
+    const existingIdx = this.openAIFallbackIndexByUrl.get(item.url);
+    if (existingIdx !== undefined) {
+      const prev = this.openAIFallbackSources[existingIdx];
+      this.openAIFallbackSources[existingIdx] = {
+        type: 'web_search_result',
+        url: prev.url,
+        title: prev.title === prev.url && item.title ? item.title : prev.title,
+        snippet: prev.snippet ?? item.snippet,
+        site_name: prev.site_name ?? item.site_name,
+        site_icon: prev.site_icon ?? item.site_icon,
+        page_age: prev.page_age ?? item.page_age,
+      };
+      return;
+    }
+    this.openAIFallbackIndexByUrl.set(item.url, this.openAIFallbackSources.length);
+    this.openAIFallbackSources.push(item);
+  }
+
+  private emitOpenAISearchPair(callId: string, queries: string[], items: SyntheticSearchResultItem[], emitResult: boolean): void {
+    this.receivedContent = true;
+    this.closeOpenAIThinkingBlock();
+    if (!this.openAISeenToolUseIds.has(callId)) {
+      this.openAISeenToolUseIds.add(callId);
+      const callIndex = this.openAINextBlockIndex++;
+      const searchInput: SyntheticSearchInput = { action: 'search', queries: queries };
+      const callBlock: SyntheticSearchCallBlock = {
+        type: 'server_tool_use',
+        id: callId,
+        name: 'deepseek_web_search',
+        kind: 'search',
+        input: searchInput,
+      };
+      const callStart: SyntheticStartEvent = { type: 'content_block_start', index: callIndex, content_block: callBlock };
+      const callStop: SyntheticStopEvent = { type: 'content_block_stop', index: callIndex };
+      this.openAIEmittedSynthetic = true;
+      this.emitAnthropicEvent(JSON.stringify(callStart));
+      this.emitAnthropicEvent(JSON.stringify(callStop));
+    }
+    if (emitResult && !this.openAIEmittedToolResultIds.has(callId)) {
+      this.openAIEmittedToolResultIds.add(callId);
+      const resultIndex = this.openAINextBlockIndex++;
+      const resultBlock: SyntheticSearchResultBlock = {
+        type: 'web_search_tool_result',
+        tool_use_id: callId,
+        kind: 'search',
+        content: items,
+      };
+      const resultStart: SyntheticStartEvent = { type: 'content_block_start', index: resultIndex, content_block: resultBlock };
+      const resultStop: SyntheticStopEvent = { type: 'content_block_stop', index: resultIndex };
+      this.openAIEmittedSynthetic = true;
+      this.emitAnthropicEvent(JSON.stringify(resultStart));
+      this.emitAnthropicEvent(JSON.stringify(resultStop));
+    }
+  }
+
+  private handleOpenAIServerToolEvent(ev: OpenAIServerToolEvent | undefined, directCall: OpenAIServerToolCall | undefined,
+    forceComplete: boolean): void {
+    const call: OpenAIServerToolCall | undefined = directCall ?? ev?.call;
+    if (!call) return;
+    const explicitId = typeof call.id === 'string' ? call.id.trim() : '';
+    const callIdx = typeof call.index === 'number' && call.index >= 0 ? Math.floor(call.index) : -1;
+    const toolId = explicitId || (callIdx >= 0 ? `srvtoolu_oai_${callIdx}` : `srvtoolu_oai_${this.openAISyntheticToolSeq++}`);
+    const actionType = ((call.action?.type ?? call.action?.action ?? '')).toLowerCase();
+    if (actionType === 'read_link' || actionType === 'open_page' || actionType === 'find_in_page' ||
+      call.name === 'deepseek_read_url' || call.type === 'deepseek_read_url') {
+      return;
+    }
+    const queries: string[] = [];
+    const rawQueries = call.action?.queries ?? call.queries ?? [];
+    for (const q of rawQueries) {
+      if (typeof q === 'string' && q.trim() && !queries.includes(q.trim())) {
+        queries.push(q.trim());
+      }
+    }
+    const singleQuery = call.action?.query ?? call.query;
+    if (typeof singleQuery === 'string' && singleQuery.trim() && !queries.includes(singleQuery.trim())) {
+      queries.push(singleQuery.trim());
+    }
+    const rawSources = call.sources ?? call.results ?? ev?.sources ?? ev?.results;
+    const evType = typeof ev?.type === 'string' ? ev.type.toLowerCase() : '';
+    const effectiveComplete = forceComplete || evType === 'call_completed';
+    const rawStatus = (typeof call.status === 'string' && call.status.trim()
+      ? call.status.trim()
+      : (typeof ev?.status === 'string' ? ev.status.trim() : '')).toLowerCase();
+    const status = !rawStatus && effectiveComplete ? 'completed' : rawStatus;
+    const parsedItems: SyntheticSearchResultItem[] = [];
+    if (Array.isArray(rawSources)) {
+      for (const entry of rawSources) {
+        const parsed = this.parseOpenAISourceEntry(entry);
+        if (parsed) parsedItems.push(parsed);
+      }
+    }
+    const shouldEmitResult = status === 'completed' || status === 'failed' || parsedItems.length > 0;
+    this.emitOpenAISearchPair(toolId, queries, parsedItems, shouldEmitResult);
+  }
+
   private finishOpenAI(): void {
+    this.closeOpenAIThinkingBlock();
+    if (this.openAIEmittedToolResultIds.size === 0) {
+      if (this.openAIFallbackSources.length === 0 && this.openAICollectedAnnotations.length > 0) {
+        for (const ann of this.openAICollectedAnnotations) {
+          this.recordOpenAIFallbackSource(ann);
+        }
+      }
+      if (this.openAIFallbackSources.length > 0) {
+        const synthId = `srvtoolu_oai_synth_${this.openAISyntheticToolSeq++}`;
+        this.emitOpenAISearchPair(synthId, [], this.openAIFallbackSources.slice(), true);
+      }
+    }
+    if (this.openAIEmittedSynthetic) {
+      const stopMsg: SyntheticMessageStopEvent = { type: 'message_stop' };
+      this.emitAnthropicEvent(JSON.stringify(stopMsg));
+    }
     this.done = true;
     if (!this.outcome.stopReason) this.outcome.stopReason = 'end_turn';
   }
@@ -1190,15 +1428,83 @@ class ChatStream {
       const cached = typeof cachedRaw === 'number' && cachedRaw > 0 ? cachedRaw : undefined;
       this.recordUsage(chunk.usage.prompt_tokens ?? 0, chunk.usage.completion_tokens ?? 0, cached);
     }
+    if (chunk.server_tool_event) {
+      this.handleOpenAIServerToolEvent(chunk.server_tool_event, undefined, false);
+    }
+    if (Array.isArray(chunk.server_tool_calls)) {
+      for (const call of chunk.server_tool_calls) {
+        this.handleOpenAIServerToolEvent(undefined, call, true);
+      }
+    }
+    if (Array.isArray(chunk.search_results)) {
+      for (const entry of chunk.search_results) {
+        const parsed = this.parseOpenAISourceEntry(entry);
+        if (parsed) this.recordOpenAIFallbackSource(parsed);
+      }
+    }
+    if (Array.isArray(chunk.citations)) {
+      for (const entry of chunk.citations) {
+        const parsed = this.parseOpenAISourceEntry(entry);
+        if (parsed) this.recordOpenAIFallbackSource(parsed);
+      }
+    }
     const choice = chunk.choices?.[0];
+    if (choice?.server_tool_event) {
+      this.handleOpenAIServerToolEvent(choice.server_tool_event, undefined, false);
+    }
     const finish = choice?.finish_reason;
     if (finish) {
       this.outcome.stopReason = finish === 'length' ? 'max_tokens' : finish === 'content_filter' ? 'refusal' : 'end_turn';
     }
     const delta = choice?.delta;
+    if (Array.isArray(delta?.server_tool_calls)) {
+      for (const call of delta.server_tool_calls) {
+        this.handleOpenAIServerToolEvent(undefined, call, true);
+      }
+    }
+    if (Array.isArray(delta?.annotations)) {
+      for (const ann of delta.annotations) {
+        const u = (ann.url_citation?.url ?? ann.url ?? '').trim();
+        if (u) {
+          const t = (ann.url_citation?.title ?? ann.title ?? '').trim() || u;
+          this.openAICollectedAnnotations.push({
+            type: 'web_search_result',
+            url: u,
+            title: t,
+            snippet: null,
+            site_name: null,
+            site_icon: null,
+            page_age: null,
+          });
+        }
+      }
+    }
     const content = typeof delta?.content === 'string' ? delta.content : '';
     const reasoningValue = delta?.reasoning_content ?? delta?.reasoning;
     const reasoning = typeof reasoningValue === 'string' ? reasoningValue : '';
+    if (reasoning) {
+      if (this.openAIThinkingBlockIndex < 0) {
+        this.openAIThinkingBlockIndex = this.openAINextBlockIndex++;
+        const startBlock: SyntheticThinkingBlock = { type: 'thinking', thinking: '', signature: '' };
+        const startEvent: SyntheticStartEvent = {
+          type: 'content_block_start',
+          index: this.openAIThinkingBlockIndex,
+          content_block: startBlock,
+        };
+        this.openAIEmittedSynthetic = true;
+        this.emitAnthropicEvent(JSON.stringify(startEvent));
+      }
+      const deltaPayload: SyntheticThinkingDelta = { type: 'thinking_delta', thinking: reasoning };
+      const deltaEvent: SyntheticDeltaEvent = {
+        type: 'content_block_delta',
+        index: this.openAIThinkingBlockIndex,
+        delta: deltaPayload,
+      };
+      this.emitAnthropicEvent(JSON.stringify(deltaEvent));
+    }
+    if (content) {
+      this.closeOpenAIThinkingBlock();
+    }
     if (content || reasoning) {
       this.receivedContent = true;
       this.appendOpenAIPrefill('thinking', reasoning);

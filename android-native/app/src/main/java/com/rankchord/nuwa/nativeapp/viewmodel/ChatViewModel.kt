@@ -1192,12 +1192,13 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
 
-                // Proactive 1M context switch
+                // Proactive 1M context switch (ONLY when search is disabled so long sessions still attempt web search!)
                 val refreshedSession = loadedSessionById(sessionId)
-                var omitExtendedFor1M = sessionId in sessionsRequiring1M
+                var omitExtendedFor1M = !settings.searchEnabled && (sessionId in sessionsRequiring1M)
                 if (!omitExtendedFor1M && !settings.searchEnabled && !Regex("https?://", RegexOption.IGNORE_CASE).containsMatchIn(currentQuestion.content)) {
                     val stats = ContextCompaction.inspectContextStats(currentHistory, refreshedSession?.compactions, refreshedSession?.compactionsUpdatedAt)
-                    if (stats.effectiveTokens >= ContextCompaction.AUTO_COMPACT_TOKEN_THRESHOLD) {
+                    val totalWithQuestion = stats.effectiveTokens + ContextCompaction.estimateTextTokens(currentQuestion.content)
+                    if (totalWithQuestion >= ContextCompaction.AUTO_COMPACT_TOKEN_THRESHOLD) {
                         omitExtendedFor1M = true
                         sessionsRequiring1M.add(sessionId)
                     }
@@ -1205,6 +1206,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
                 var imageCap = AiStreamClient.MAX_REQUEST_IMAGES
                 var openAISearchOverride: OpenAISearchMode? = null
+                val triedOpenAISearchModes = HashSet<OpenAISearchMode>()
                 var openAIThinkingOverride: Boolean? = null
                 var openAIFileStyleOverride: OpenAIFileStyle? = null
                 var openAIFormatRetried = false
@@ -1513,11 +1515,16 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                             when (val kind = e.kind) {
                                 is AiFailureKind.OpenAISearchRejected -> {
                                     val curMode = openAISearchOverride ?: aiClient.openAISearchModeFor(baseUrl, model)
-                                    val next = aiClient.nextOpenAISearchFallback(baseUrl, curMode)
-                                    if (next != curMode) {
-                                        aiClient.cacheOpenAISearchMode(baseUrl, model, next)
-                                        openAISearchOverride = next
-                                        continue
+                                    if (curMode != OpenAISearchMode.NONE) {
+                                        triedOpenAISearchModes.add(curMode)
+                                        val next = aiClient.nextOpenAISearchFallback(baseUrl, curMode, triedOpenAISearchModes)
+                                        if (next != curMode) {
+                                            if (next == OpenAISearchMode.NONE) {
+                                                aiClient.cacheOpenAISearchMode(baseUrl, model, next)
+                                            }
+                                            openAISearchOverride = next
+                                            continue
+                                        }
                                     }
                                 }
                                 is AiFailureKind.OpenAIThinkingRejected -> {
@@ -1543,6 +1550,15 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                                     if (!omitExtendedFor1M) {
                                         omitExtendedFor1M = true
                                         sessionsRequiring1M.add(sessionId)
+                                        if (settings.searchEnabled) {
+                                            showToast(
+                                                if (settings.locale == AppLocale.EN_US) {
+                                                    "Context exceeds 32K; switched to 1M mode without web search"
+                                                } else {
+                                                    "当前对话超过 32K，已切至长上下文模式（本轮暂不联网搜索，整理记忆后可恢复）"
+                                                }
+                                            )
+                                        }
                                         continue
                                     }
                                 }
@@ -1604,11 +1620,11 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                         commitLiveReply(sessionId, errDraft, title = null)
                         break
                     } catch (e: Exception) {
-                        logStore.record(AppLogLevel.ERROR, "chatStore.stream", e.message ?: "network error")
+                        logStore.record(AppLogLevel.ERROR, "chatStore.stream", "${e.javaClass.simpleName}: ${e.message ?: "network error"}")
                         _liveReply.value = null
                         val errDraft = localDraft.copy(
                             status = ReplyStatus.ERROR,
-                            errorMessage = e.message ?: "网络连接中断，请稍后重试",
+                            errorMessage = AiStreamClient.friendlyNetworkErrorMessage(e, settings.locale),
                         )
                         commitLiveReply(sessionId, errDraft, title = null)
                         break

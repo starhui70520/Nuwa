@@ -15,6 +15,7 @@ import com.rankchord.nuwa.nativeapp.model.RankChordAccountUser
 import com.rankchord.nuwa.nativeapp.model.SpeechEngine
 import com.rankchord.nuwa.nativeapp.model.ThemeMode
 import com.rankchord.nuwa.nativeapp.model.TtsVoice
+import com.rankchord.nuwa.nativeapp.model.UiStyle
 import com.rankchord.nuwa.nativeapp.model.UserLocation
 import com.rankchord.nuwa.nativeapp.model.VisualEffectMode
 import org.json.JSONArray
@@ -168,10 +169,12 @@ class SettingsPrefs(context: Context) {
             location = decodeLocation(prefs.getString("nuwa.location", null)),
             locale = AppLocale.fromKey(prefs.getString("nuwa.locale", AppLocale.ZH_CN.key)),
             themeMode = ThemeMode.fromKey(prefs.getString("nuwa.themePreference", ThemeMode.SYSTEM.key)),
+            uiStyle = UiStyle.fromKey(prefs.getString("nuwa.uiStyle", UiStyle.MODERN.key)),
             visualEffectMode = VisualEffectMode.fromKey(prefs.getString("nuwa.visualEffectMode", VisualEffectMode.AUTO.key)),
             chatFontSize = fontSize,
             followSystemFontScale = prefs.getBoolean("nuwa.followSystemFontScale", false),
             useClassicTextViewForThemeFont = prefs.getBoolean("nuwa.useClassicTextViewV2", false),
+            alwaysExpandThinking = prefs.getBoolean("nuwa.alwaysExpandThinking", false),
             cachedBalance = decodeBalance(prefs.getString("nuwa.cachedBalance", null)),
             legacyFreeNoticeDismissed = prefs.getBoolean("nuwa.legacyFreeNoticeDismissed", false),
         )
@@ -212,10 +215,12 @@ class SettingsPrefs(context: Context) {
             .putString("nuwa.location", encodeLocation(settings.location))
             .putString("nuwa.locale", settings.locale.key)
             .putString("nuwa.themePreference", settings.themeMode.key)
+            .putString("nuwa.uiStyle", settings.uiStyle.key)
             .putString("nuwa.visualEffectMode", settings.visualEffectMode.key)
             .putFloat("nuwa.chatFontSize", settings.chatFontSize)
             .putBoolean("nuwa.followSystemFontScale", settings.followSystemFontScale)
             .putBoolean("nuwa.useClassicTextViewV2", settings.useClassicTextViewForThemeFont)
+            .putBoolean("nuwa.alwaysExpandThinking", settings.alwaysExpandThinking)
             .putString("nuwa.cachedBalance", encodeBalance(settings.cachedBalance))
             .putBoolean("nuwa.legacyFreeNoticeDismissed", settings.legacyFreeNoticeDismissed)
         if (sync) prefsEditor.commit() else prefsEditor.apply()

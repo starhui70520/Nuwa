@@ -72,6 +72,7 @@ import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.LightMode
+import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.PrivacyTip
 import androidx.compose.material.icons.rounded.Storage
@@ -155,6 +156,7 @@ import com.rankchord.nuwa.nativeapp.model.ProviderPreset
 import com.rankchord.nuwa.nativeapp.model.SpeechEngine
 import com.rankchord.nuwa.nativeapp.model.ThemeMode
 import com.rankchord.nuwa.nativeapp.model.TtsVoice
+import com.rankchord.nuwa.nativeapp.model.UiStyle
 import com.rankchord.nuwa.nativeapp.model.UserLocation
 import com.rankchord.nuwa.nativeapp.model.VisualEffectMode
 import com.rankchord.nuwa.nativeapp.network.ReleaseHistoryItem
@@ -625,6 +627,28 @@ fun SettingsScreenDialog(
                                 onSelect = { m -> viewModel.updateSettings { it.copy(themeMode = m) } },
                             )
                             SettingsRowDivider()
+                            SettingsDropdownRow(
+                                icon = Icons.Rounded.Palette,
+                                title = if (locale == AppLocale.EN_US) "Interface style" else "界面风格",
+                                selectedValue = s.uiStyle,
+                                selectedLabel = s.uiStyle.label(locale),
+                                options = UiStyle.entries.map { it to it.label(locale) },
+                                onSelect = { style -> viewModel.updateSettings { it.copy(uiStyle = style) } },
+                            )
+                            if (s.isClassicUi) {
+                                Text(
+                                    text = if (locale == AppLocale.EN_US) {
+                                        "Classic v0.1 style: clean solid chrome, centered title, always-expanded reasoning & crisp direct text output on the native high-speed engine."
+                                    } else {
+                                        "经典旧版还原 v0.1 简洁布局、标题居中、深度思考全程展开与直出排版，底层仍享原生流畅引擎，随时无损切换"
+                                    },
+                                    fontSize = 11.5.sp,
+                                    lineHeight = 16.sp,
+                                    color = palette.labelTertiary,
+                                    modifier = Modifier.padding(start = 50.dp, end = 16.dp, bottom = 10.dp),
+                                )
+                            }
+                            SettingsRowDivider()
                             SettingsVisualEffectRow(
                                 mode = s.visualEffectMode,
                                 locale = locale,
@@ -667,6 +691,18 @@ fun SettingsScreenDialog(
                                 title = L10n.t("location", locale),
                                 trailingValue = LocationCatalog.displayName(s.location, locale),
                                 onClick = { page = SettingsPage.LOCATION },
+                            )
+                            SettingsRowDivider()
+                            SettingsSwitchRow(
+                                icon = Icons.Rounded.AutoAwesome,
+                                title = if (locale == AppLocale.EN_US) "Always expand thinking" else "思考过程全程展开",
+                                subtitle = if (locale == AppLocale.EN_US) {
+                                    "Show full reasoning steps without compact preview or auto-collapse"
+                                } else {
+                                    "开启后深度思考全程完整展开，生成正文后不自动折叠"
+                                },
+                                checked = s.alwaysExpandThinking,
+                                onCheckedChange = { next -> viewModel.updateSettings { it.copy(alwaysExpandThinking = next) } },
                             )
                             SettingsRowDivider()
                             SettingsSwitchRow(

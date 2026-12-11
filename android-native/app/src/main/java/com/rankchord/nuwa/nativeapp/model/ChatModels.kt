@@ -24,6 +24,17 @@ enum class ThemeMode(val key: String, val zhLabel: String, val enLabel: String) 
     }
 }
 
+enum class UiStyle(val key: String, val zhLabel: String, val enLabel: String) {
+    MODERN("modern", "现代新版", "Modern"),
+    CLASSIC("classic", "经典旧版 (v0.1)", "Classic (v0.1)");
+
+    fun label(locale: AppLocale): String = if (locale == AppLocale.EN_US) enLabel else zhLabel
+
+    companion object {
+        fun fromKey(key: String?): UiStyle = entries.firstOrNull { it.key == key } ?: MODERN
+    }
+}
+
 enum class VisualEffectMode(val key: String) {
     AUTO("auto"),
     SMOOTH("smooth"),
@@ -794,13 +805,18 @@ data class AppSettings(
     val location: UserLocation? = null,
     val locale: AppLocale = AppLocale.ZH_CN,
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
+    val uiStyle: UiStyle = UiStyle.MODERN,
     val visualEffectMode: VisualEffectMode = VisualEffectMode.AUTO,
     val chatFontSize: Float = 16f,
     val followSystemFontScale: Boolean = false,
     val useClassicTextViewForThemeFont: Boolean = false,
+    val alwaysExpandThinking: Boolean = false,
     val cachedBalance: AccountBalance? = null,
     val legacyFreeNoticeDismissed: Boolean = false,
 ) {
+    val isClassicUi: Boolean
+        get() = uiStyle == UiStyle.CLASSIC
+
     val isRankChordSignedIn: Boolean
         get() = (rcRefreshToken.isNotBlank() || rcAccessToken.isNotBlank()) && !rcUser?.id.isNullOrBlank()
 

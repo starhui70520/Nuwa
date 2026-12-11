@@ -12,6 +12,7 @@ import { HarmonySpeechEngine, HarmonySpeechVoice } from '../speech/HarmonySpeech
 export type NativeApiProtocol = 'openai' | 'anthropic' | 'gemini';
 export type NativeAuthMode = 'api-key' | 'deepseek-account' | 'rankai-free';
 export type NativeTheme = 'system' | 'light' | 'dark';
+export type NativeUiStyle = 'modern' | 'classic';
 export type NativeManualPreference = 'locale' | 'location';
 export const NATIVE_CHAT_FONT_SIZES: number[] = [12, 14, 16, 18, 20, 22];
 export const RANKAI_BASE_URL: string = 'https://api.rankai.rankchord.com/v1';
@@ -88,6 +89,7 @@ export interface NativeSettings {
   locale: NativeLocale;
   location: NativeUserLocation | null;
   theme: NativeTheme;
+  uiStyle: NativeUiStyle;
   visualEffectMode: NativeVisualEffectMode;
   chatFontSize: number;
   followSystemFontSize: boolean;
@@ -99,6 +101,7 @@ export interface NativeSettings {
   speechEngine: HarmonySpeechEngine;
   speechVoice: HarmonySpeechVoice;
   hapticFeedback: boolean;
+  alwaysExpandThinking: boolean;
   migrationPromptHandled: boolean;
   desktopSidebarCollapsed: boolean;
 }
@@ -222,6 +225,8 @@ export class NativeSettingsController {
     const locale = await store.get('locale', '') as string;
     const location = restoreNativeLocation(await store.get('location', 'null') as string);
     const theme = await store.get('theme', 'system') as string;
+    const uiStyleRaw = await store.get('uiStyle', 'modern') as string;
+    const uiStyle: NativeUiStyle = uiStyleRaw === 'classic' ? 'classic' : 'modern';
     const visualEffectRaw = await store.get('visualEffectMode', 'auto') as string;
     const visualEffectMode = normalizeHarmonyVisualEffectMode(visualEffectRaw);
     setHarmonyVisualEffectMode(visualEffectMode);
@@ -244,6 +249,7 @@ export class NativeSettingsController {
     const speechEngine = await store.get('speechEngine', 'auto') as string;
     const speechVoice = await store.get('speechVoice', 'stella') as string;
     const hapticFeedback = await store.get('hapticFeedback', true) as boolean;
+    const alwaysExpandThinking = await store.get('alwaysExpandThinking', false) === true;
     const migrationPromptHandled = await store.get('migrationPromptHandled', false) as boolean;
     const desktopSidebarCollapsed = await store.get('desktopSidebarCollapsed', false) as boolean;
     const credentialDraft = signedOut ? null : parseCredentialDraft(await store.get('credentialDraft', '') as string);
@@ -264,6 +270,7 @@ export class NativeSettingsController {
       locale: locale === 'zh-CN' || locale === 'en-US' ? locale : defaultNativeLocale(),
       location,
       theme: theme === 'dark' || theme === 'light' ? theme : 'system',
+      uiStyle,
       visualEffectMode,
       chatFontSize: NATIVE_CHAT_FONT_SIZES.includes(chatFontSize) ? chatFontSize : 16,
       followSystemFontSize,
@@ -275,6 +282,7 @@ export class NativeSettingsController {
       speechEngine: speechEngine === 'native' || speechEngine === 'cloud' ? speechEngine : 'auto',
       speechVoice: speechVoice === 'tide' ? 'tide' : 'stella',
       hapticFeedback,
+      alwaysExpandThinking,
       migrationPromptHandled,
       desktopSidebarCollapsed,
     };
@@ -337,6 +345,7 @@ export class NativeSettingsController {
           store.put('authMode', settings.authMode),
           store.put('signedOut', settings.signedOut),
           store.put('theme', settings.theme),
+          store.put('uiStyle', settings.uiStyle),
           store.put('visualEffectMode', settings.visualEffectMode),
           store.put('chatFontSize', settings.chatFontSize),
           store.put('followSystemFontSize', settings.followSystemFontSize),
@@ -348,6 +357,7 @@ export class NativeSettingsController {
           store.put('speechEngine', settings.speechEngine),
           store.put('speechVoice', settings.speechVoice),
           store.put('hapticFeedback', settings.hapticFeedback),
+          store.put('alwaysExpandThinking', settings.alwaysExpandThinking),
           store.put('migrationPromptHandled', settings.migrationPromptHandled),
           store.put('desktopSidebarCollapsed', settings.desktopSidebarCollapsed),
         ];

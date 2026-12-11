@@ -4,7 +4,6 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.util.LruCache
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -55,6 +54,7 @@ import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.NorthEast
+import androidx.compose.material.icons.rounded.Psychology
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -66,6 +66,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -95,6 +96,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -109,6 +111,8 @@ import com.rankchord.nuwa.nativeapp.model.ReplyPresentation
 import com.rankchord.nuwa.nativeapp.model.ReplyStep
 import com.rankchord.nuwa.nativeapp.model.ToolStepStatus
 import com.rankchord.nuwa.nativeapp.model.WebSearchResultItem
+import com.rankchord.nuwa.nativeapp.ui.theme.LocalNuwaClassicUi
+import com.rankchord.nuwa.nativeapp.ui.theme.LocalNuwaFontScale
 import com.rankchord.nuwa.nativeapp.ui.theme.LocalNuwaPalette
 import com.rankchord.nuwa.nativeapp.ui.theme.NuwaProvideFontScale
 import com.rankchord.nuwa.nativeapp.ui.theme.contextPressureColor
@@ -226,26 +230,78 @@ enum class ThinkingDisplayMode {
 
 private val THOUGHT_PARAGRAPH_SPLIT_REGEX = Regex("""\n{2,}""")
 
+internal fun resolveThinkingDisplayMode(
+    presentation: ReplyPresentation,
+    modeOverride: ThinkingDisplayMode?,
+    alwaysExpandThinking: Boolean,
+    classicUi: Boolean = false,
+): ThinkingDisplayMode = when {
+    !presentation.hasDisclosure -> ThinkingDisplayMode.EXPANDED
+    modeOverride == ThinkingDisplayMode.EXPANDED -> ThinkingDisplayMode.EXPANDED
+    modeOverride == ThinkingDisplayMode.COLLAPSED -> ThinkingDisplayMode.COLLAPSED
+    classicUi || alwaysExpandThinking -> ThinkingDisplayMode.EXPANDED
+    presentation.processing -> ThinkingDisplayMode.PREVIEW
+    else -> ThinkingDisplayMode.COLLAPSED
+}
+
+/**
+ * Classic v0.1.39 3-dot staggered fading waiting indicator shown before the first token arrives.
+ */
+@Composable
+internal fun ClassicWaitingDots(modifier: Modifier = Modifier) {
+    val palette = LocalNuwaPalette.current
+    val transition = rememberInfiniteTransition(label = "classicWaitDots")
+    val phase by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(900, easing = LinearEasing), RepeatMode.Restart),
+        label = "classicWaitPhase",
+    )
+    Row(
+        modifier = modifier.height(34.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        for (idx in 0 until 3) {
+            val shifted = (phase - idx * 0.12f + 1f) % 1f
+            val dotAlpha = when {
+                shifted < 0.33f -> 0.30f + (shifted / 0.33f) * 0.70f
+                shifted < 0.66f -> 1.0f
+                else -> 1.0f - ((shifted - 0.66f) / 0.34f) * 0.70f
+            }.coerceIn(0.30f, 1.0f)
+            Box(
+                modifier = Modifier
+                    .size(6.dp)
+                    .graphicsLayer { alpha = dotAlpha }
+                    .clip(CircleShape)
+                    .background(palette.labelTertiary)
+            )
+        }
+    }
+}
+
 @Composable
 fun ReplyProcessView(
     presentation: ReplyPresentation,
     locale: AppLocale,
     baseFontSizeSp: Float,
     modeOverride: ThinkingDisplayMode?,
+    alwaysExpandThinking: Boolean = false,
+    renderExpandedStepsInline: Boolean = true,
     onChangeMode: (ThinkingDisplayMode) -> Unit,
     onOpenSources: (List<WebSearchResultItem>) -> Unit,
     onOpenUrl: (String) -> Unit,
 ) {
     val palette = LocalNuwaPalette.current
+    val classicUi = LocalNuwaClassicUi.current
     if (!presentation.hasDisclosure && presentation.steps.isEmpty()) return
 
-    val effectiveMode = when {
-        !presentation.hasDisclosure -> ThinkingDisplayMode.EXPANDED
-        modeOverride == ThinkingDisplayMode.EXPANDED -> ThinkingDisplayMode.EXPANDED
-        modeOverride == ThinkingDisplayMode.COLLAPSED -> ThinkingDisplayMode.COLLAPSED
-        presentation.processing -> ThinkingDisplayMode.PREVIEW
-        else -> ThinkingDisplayMode.COLLAPSED
-    }
+    val effectiveMode = resolveThinkingDisplayMode(
+        presentation = presentation,
+        modeOverride = modeOverride,
+        alwaysExpandThinking = alwaysExpandThinking,
+        classicUi = classicUi,
+    )
 
     // Preserve the last visible body mode while AnimatedVisibility is collapsing so it never flashes open during exit.
     var lastVisibleMode by remember { mutableStateOf(ThinkingDisplayMode.PREVIEW) }
@@ -292,7 +348,7 @@ fun ReplyProcessView(
                         val next = when (effectiveMode) {
                             ThinkingDisplayMode.COLLAPSED -> ThinkingDisplayMode.EXPANDED
                             ThinkingDisplayMode.PREVIEW -> ThinkingDisplayMode.EXPANDED
-                            ThinkingDisplayMode.EXPANDED -> if (presentation.processing) {
+                            ThinkingDisplayMode.EXPANDED -> if (presentation.processing && !alwaysExpandThinking && !classicUi) {
                                 ThinkingDisplayMode.PREVIEW
                             } else {
                                 ThinkingDisplayMode.COLLAPSED
@@ -304,11 +360,21 @@ fun ReplyProcessView(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                NuwaThinkingSparkles(
-                    animating = presentation.processing,
-                    size = 20.dp,
-                    muted = !presentation.processing && presentation.answer.isBlank(),
-                )
+                if (classicUi) {
+                    val stoppedMuted = !presentation.processing && presentation.answer.isBlank()
+                    Icon(
+                        imageVector = Icons.Rounded.Psychology,
+                        contentDescription = null,
+                        tint = if (stoppedMuted) palette.labelTertiary else palette.brand,
+                        modifier = Modifier.size(18.dp),
+                    )
+                } else {
+                    NuwaThinkingSparkles(
+                        animating = presentation.processing,
+                        size = 20.dp,
+                        muted = !presentation.processing && presentation.answer.isBlank(),
+                    )
+                }
                 ActivityShimmerText(
                     text = headerLabel,
                     shimmering = presentation.processing,
@@ -327,7 +393,8 @@ fun ReplyProcessView(
         }
 
         val showBody = (!presentation.hasDisclosure || effectiveMode != ThinkingDisplayMode.COLLAPSED) &&
-            presentation.steps.isNotEmpty()
+            presentation.steps.isNotEmpty() &&
+            (renderExpandedStepsInline || effectiveMode == ThinkingDisplayMode.PREVIEW)
         AnimatedVisibility(
             visible = showBody,
             enter = fadeIn(tween(180)) + expandVertically(animationSpec = tween(220), expandFrom = Alignment.Top),
@@ -344,10 +411,10 @@ fun ReplyProcessView(
                     onOpenUrl = onOpenUrl,
                 )
             } else {
+                // Intentionally omit animateContentSize here: live expanded thinking grows smoothly
+                // on every wrapped line without restarting a 200ms height tween that fights LazyColumn auto-scroll.
                 Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .animateContentSize(animationSpec = tween(200)),
+                    modifier = Modifier.fillMaxWidth(),
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     ThinkingStepsTimeline(
@@ -750,21 +817,163 @@ private fun LiveThoughtParagraphs(
             }
         }
     }
+    val fontScale = LocalNuwaFontScale.current
     Column(
         modifier = modifier,
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy((12f * fontScale).dp),
     ) {
         paragraphs.forEachIndexed { idx, para ->
-            val isTail = isActive && idx == paragraphs.lastIndex
-            InlineMarkdownText(
-                raw = para,
-                useClassicTextView = false,
-                baseTextSizeSp = fontSizeSp,
-                textColor = palette.labelSecondary,
-                selectable = false,
-                streamingFade = isTail,
-                modifier = Modifier.fillMaxWidth(),
+            key(idx) {
+                val isTail = isActive && idx == paragraphs.lastIndex
+                InlineMarkdownText(
+                    raw = para,
+                    useClassicTextView = false,
+                    baseTextSizeSp = fontSizeSp,
+                    textColor = palette.labelSecondary,
+                    selectable = false,
+                    streamingFade = isTail,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Lazy-flattened single Markdown block of an expanded historical thinking step.
+ * Emitted as an individual LazyColumn row so 4,000–20,000+ char reasoning traces
+ * compose, lay out, and issue Skia draw commands strictly for the 3–4 blocks visible on screen.
+ */
+@Composable
+internal fun LazyThoughtBlockRow(
+    block: NuwaMdBlock,
+    isFirstInStep: Boolean,
+    drawRailAbove: Boolean,
+    drawRailBelow: Boolean,
+    topPadding: Dp,
+    baseFontSizeSp: Float,
+) {
+    val palette = LocalNuwaPalette.current
+    val connectorColor = palette.controlBorder
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .then(
+                if (drawRailAbove || drawRailBelow) {
+                    Modifier.drawBehind {
+                        val lineX = 8.dp.toPx()
+                        val topPadPx = topPadding.toPx()
+                        val startY = if (drawRailAbove) 0f else (topPadPx + 22.dp.toPx())
+                        val endY = if (drawRailBelow) size.height else (topPadPx + 10.dp.toPx())
+                        if (endY > startY) {
+                            drawLine(
+                                color = connectorColor,
+                                start = Offset(lineX, startY),
+                                end = Offset(lineX, endY),
+                                strokeWidth = 1.dp.toPx(),
+                            )
+                        }
+                    }
+                } else {
+                    Modifier
+                }
             )
+            .padding(top = topPadding),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = if (isFirstInStep) 4.dp else 0.dp, bottom = 0.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.Top,
+        ) {
+            if (isFirstInStep) {
+                Box(
+                    modifier = Modifier.size(width = 16.dp, height = 21.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(5.dp)
+                            .clip(CircleShape)
+                            .background(palette.labelTertiary)
+                    )
+                }
+            } else {
+                Spacer(modifier = Modifier.width(16.dp))
+            }
+            Box(modifier = Modifier.weight(1f)) {
+                RenderNuwaMdBlock(
+                    block = block,
+                    baseTextSizeSp = baseFontSizeSp * 0.875f,
+                    textColor = palette.labelSecondary,
+                    selectable = false,
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Lazy-flattened Search / Pages tool step row inside an expanded historical thinking trace.
+ */
+@Composable
+internal fun LazyToolStepRow(
+    step: ReplyStep,
+    hasNextStep: Boolean,
+    topPadding: Dp,
+    locale: AppLocale,
+    baseFontSizeSp: Float,
+    onOpenSources: (List<WebSearchResultItem>) -> Unit,
+    onOpenUrl: (String) -> Unit,
+) {
+    val palette = LocalNuwaPalette.current
+    val connectorColor = palette.controlBorder
+    val isSearchStep = step is ReplyStep.Search
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .then(
+                if (hasNextStep) {
+                    Modifier.drawBehind {
+                        val lineX = 8.dp.toPx()
+                        val topPadPx = topPadding.toPx()
+                        val contentH = (size.height - topPadPx).coerceAtLeast(0f)
+                        val startY = topPadPx + if (isSearchStep) {
+                            (contentH / 2f + 10.dp.toPx()).coerceAtLeast(24.dp.toPx())
+                        } else {
+                            22.dp.toPx()
+                        }
+                        val endY = size.height
+                        if (endY > startY) {
+                            drawLine(
+                                color = connectorColor,
+                                start = Offset(lineX, startY),
+                                end = Offset(lineX, endY),
+                                strokeWidth = 1.dp.toPx(),
+                            )
+                        }
+                    }
+                } else {
+                    Modifier
+                }
+            )
+            .padding(top = topPadding),
+    ) {
+        when (step) {
+            is ReplyStep.Search -> SearchStepRow(
+                step = step,
+                locale = locale,
+                fontSizeSp = baseFontSizeSp * 0.875f,
+                onOpenSources = { onOpenSources(step.results) },
+            )
+            is ReplyStep.Pages -> PageStepRow(
+                step = step,
+                locale = locale,
+                fontSizeSp = baseFontSizeSp * 0.875f,
+                onOpenUrl = onOpenUrl,
+            )
+            else -> Unit
         }
     }
 }
@@ -1484,12 +1693,27 @@ fun SearchSourcesSummaryButton(
     onClick: () -> Unit,
 ) {
     val palette = LocalNuwaPalette.current
+    val classicUi = LocalNuwaClassicUi.current
     Row(
         modifier = Modifier
             .heightIn(min = 32.dp)
             .clip(CircleShape)
+            .then(
+                if (classicUi) {
+                    Modifier
+                        .background(palette.bgBase, CircleShape)
+                        .border(1.dp, palette.controlBorder, CircleShape)
+                } else {
+                    Modifier
+                }
+            )
             .clickable(onClick = onClick)
-            .padding(horizontal = 4.dp, vertical = 4.dp),
+            .padding(
+                start = if (classicUi) 6.dp else 4.dp,
+                end = if (classicUi) 12.dp else 4.dp,
+                top = 4.dp,
+                bottom = 4.dp,
+            ),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(7.dp),
     ) {
@@ -1497,7 +1721,7 @@ fun SearchSourcesSummaryButton(
         Text(
             text = L10n.count(results.size, "messageSearchSummary", "messageSearchSummaries", locale),
             style = nuwaCenteredSingleLineStyle(fontSizeSp = 13f),
-            color = palette.labelSecondary,
+            color = if (classicUi) palette.labelPrimary else palette.labelSecondary,
         )
     }
 }

@@ -221,13 +221,81 @@ private enum MarkdownParseCache {
         return raw.utf8.withContiguousStorageIfAvailable(check) ?? Array(raw.utf8).withUnsafeBufferPointer(check)
     }
 
+    private static func isStandaloneBrLine(_ trimmed: String) -> Bool {
+        guard trimmed.first == "<", trimmed.last == ">" else { return false }
+        var rest = Substring(trimmed)
+        var matchedAny = false
+        while !rest.isEmpty {
+            rest = rest.drop { $0 == " " || $0 == "\t" }
+            if rest.isEmpty { break }
+            guard rest.first == "<" else { return false }
+            rest = rest.dropFirst()
+            let lowerPrefix = rest.prefix(2).lowercased()
+            guard lowerPrefix == "br" else { return false }
+            rest = rest.dropFirst(2).drop { $0 == " " || $0 == "\t" }
+            if rest.first == "/" {
+                rest = rest.dropFirst().drop { $0 == " " || $0 == "\t" }
+            }
+            guard rest.first == ">" else { return false }
+            rest = rest.dropFirst()
+            matchedAny = true
+        }
+        return matchedAny
+    }
+
+    private static func replaceInlineHtmlBreaksOutsideCode(_ raw: String) -> String {
+        guard raw.contains("<") && (raw.contains("br") || raw.contains("BR") || raw.contains("Br") || raw.contains("bR")) else {
+            return raw
+        }
+        let chars = Array(raw)
+        let n = chars.count
+        var out = ""
+        out.reserveCapacity(n)
+        var i = 0
+        var inCodeTicks = 0
+        while i < n {
+            let c = chars[i]
+            if c == "`" {
+                var ticks = 0
+                while i + ticks < n && chars[i + ticks] == "`" { ticks += 1 }
+                if inCodeTicks == 0 {
+                    inCodeTicks = ticks
+                } else if inCodeTicks == ticks {
+                    inCodeTicks = 0
+                }
+                for _ in 0..<ticks { out.append("`") }
+                i += ticks
+                continue
+            }
+            if inCodeTicks == 0 && c == "<" && i + 3 < n {
+                let c1 = chars[i + 1]
+                let c2 = chars[i + 2]
+                if (c1 == "b" || c1 == "B") && (c2 == "r" || c2 == "R") {
+                    var j = i + 3
+                    while j < n && (chars[j] == " " || chars[j] == "\t") { j += 1 }
+                    if j < n && chars[j] == "/" { j += 1 }
+                    while j < n && (chars[j] == " " || chars[j] == "\t") { j += 1 }
+                    if j < n && chars[j] == ">" {
+                        out.append("\n")
+                        i = j + 1
+                        continue
+                    }
+                }
+            }
+            out.append(c)
+            i += 1
+        }
+        return out
+    }
+
     static func inlineAttributed(
         _ rawInput: String,
         cacheable: Bool = true,
         darkMode: Bool = false,
         maxCitationIndex: Int = 0
     ) -> (attributed: AttributedString, hasCitations: Bool) {
-        let prepared = rewriteCitationTagsToLinks(rawInput, maxCitationIndex: maxCitationIndex)
+        let normalizedBreaks = replaceInlineHtmlBreaksOutsideCode(rawInput)
+        let prepared = rewriteCitationTagsToLinks(normalizedBreaks, maxCitationIndex: maxCitationIndex)
         let raw = prepared.text
         // Fast path: plain text with zero Markdown/LaTeX/link characters bypasses cmark + inlineCache entirely.
         if !prepared.hasCitations && !mayContainInlineMarkdown(raw) {
@@ -737,7 +805,7 @@ private enum MarkdownParseCache {
                 continue
             }
 
-            if trimmed.isEmpty {
+            if trimmed.isEmpty || isStandaloneBrLine(trimmed) {
                 flushParagraph()
                 if isStreaming && idx + 1 < lines.count && !result.isEmpty {
                     checkpointUTF8 = lineStartUTF8[idx + 1]
@@ -942,6 +1010,7 @@ struct MarkdownMessageView: View, Equatable {
     let searchSources: [WebSearchResultItem]
     let fontSize: Double
     let isStreaming: Bool
+    let isClassicUi: Bool
     let onCopyCode: (String) -> Void
     let onTapCitation: ((Int) -> Void)?
 
@@ -953,6 +1022,7 @@ struct MarkdownMessageView: View, Equatable {
         lhs.text == rhs.text && lhs.fontSize == rhs.fontSize && lhs.citations == rhs.citations
             && lhs.searchSources.count == rhs.searchSources.count
             && lhs.isStreaming == rhs.isStreaming
+            && lhs.isClassicUi == rhs.isClassicUi
     }
 
     init(
@@ -961,6 +1031,7 @@ struct MarkdownMessageView: View, Equatable {
         searchSources: [WebSearchResultItem] = [],
         fontSize: Double,
         isStreaming: Bool = false,
+        isClassicUi: Bool = false,
         onCopyCode: @escaping (String) -> Void,
         onTapCitation: ((Int) -> Void)? = nil
     ) {
@@ -969,6 +1040,7 @@ struct MarkdownMessageView: View, Equatable {
         self.searchSources = searchSources
         self.fontSize = fontSize
         self.isStreaming = isStreaming
+        self.isClassicUi = isClassicUi
         self.onCopyCode = onCopyCode
         self.onTapCitation = onTapCitation
     }
@@ -982,23 +1054,66 @@ struct MarkdownMessageView: View, Equatable {
         }
     }
 
+    private static func blockTopGap(
+        current: MarkdownBlock,
+        previous: MarkdownBlock?,
+        fontSize: Double,
+        isClassicUi: Bool
+    ) -> CGFloat {
+        guard let previous else { return 0 }
+        let scale = max(0.85, CGFloat(fontSize) / 16.0)
+        let isMuted = fontSize < 15.0
+        if isMuted {
+            switch (current.kind, previous.kind) {
+            case (.listItem, .listItem):
+                return 4 * scale
+            case (.heading, _):
+                return 14 * scale
+            default:
+                return 12 * scale
+            }
+        }
+        switch current.kind {
+        case .heading(let level, _):
+            let base: CGFloat = level <= 3 ? (isClassicUi ? 28 : 24) : 16
+            return base * scale
+        case .listItem:
+            switch previous.kind {
+            case .listItem:
+                return 6 * scale
+            case .heading(let level, _) where level >= 4:
+                return 8 * scale
+            default:
+                return (isClassicUi ? 16 : 15) * scale
+            }
+        case .divider:
+            return (isClassicUi ? 20 : 16) * scale
+        default:
+            return (isClassicUi ? 16 : 15) * scale
+        }
+    }
+
     var body: some View {
         let darkMode = colorScheme == .dark
         let maxCitationIndex = searchSources.count
         let blocks = MarkdownParseCache.parse(text, isStreaming: isStreaming, darkMode: darkMode, maxCitationIndex: maxCitationIndex)
         let lastBlockId = blocks.last?.id
-        VStack(alignment: .leading, spacing: 8) {
-            ForEach(blocks) { block in
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(Array(blocks.enumerated()), id: \.element.id) { idx, block in
+                let prev = idx > 0 ? blocks[idx - 1] : nil
+                let topGap = Self.blockTopGap(current: block, previous: prev, fontSize: fontSize, isClassicUi: isClassicUi)
                 MarkdownBlockRowView(
                     block: block,
                     fontSize: fontSize,
                     darkMode: darkMode,
                     blockIsLiveTail: isStreaming && block.id == lastBlockId,
+                    isClassicUi: isClassicUi,
                     selectionEnabled: !isStreaming,
                     onCopyCode: onCopyCode,
                     onTapCitation: handleCitationTap
                 )
                 .equatable()
+                .padding(.top, topGap)
             }
 
             if searchSources.isEmpty && !citations.isEmpty {
@@ -1042,6 +1157,7 @@ private struct MarkdownBlockRowView: View, Equatable {
     let fontSize: Double
     let darkMode: Bool
     let blockIsLiveTail: Bool
+    let isClassicUi: Bool
     let selectionEnabled: Bool
     let onCopyCode: (String) -> Void
     let onTapCitation: (Int) -> Void
@@ -1055,6 +1171,7 @@ private struct MarkdownBlockRowView: View, Equatable {
             && lhs.fontSize == rhs.fontSize
             && lhs.darkMode == rhs.darkMode
             && lhs.blockIsLiveTail == rhs.blockIsLiveTail
+            && lhs.isClassicUi == rhs.isClassicUi
             && lhs.selectionEnabled == rhs.selectionEnabled
     }
 
@@ -1100,7 +1217,7 @@ private struct MarkdownBlockRowView: View, Equatable {
                 attributed: attributed,
                 signature: block.signature,
                 baseColor: baseColor,
-                isLiveTail: blockIsLiveTail
+                isLiveTail: blockIsLiveTail && !isClassicUi
             )
             .font(.system(size: textFontSize, weight: swiftUIWeight))
             .foregroundStyle(baseColor)
@@ -1121,9 +1238,8 @@ private struct MarkdownBlockRowView: View, Equatable {
                 swiftUIWeight: level <= 3 ? .bold : .semibold,
                 baseColor: Color.nuwaLabelPrimary,
                 uiTextColor: UIColor(Color.nuwaLabelPrimary),
-                lineSpacing: max(3, size * 0.2)
+                lineSpacing: max(3, size * 0.22)
             )
-            .padding(.top, 4)
 
         case .paragraph(let attributed):
             richInlineView(
@@ -1133,7 +1249,7 @@ private struct MarkdownBlockRowView: View, Equatable {
                 swiftUIWeight: .regular,
                 baseColor: Color.nuwaLabelPrimary,
                 uiTextColor: UIColor(Color.nuwaLabelPrimary),
-                lineSpacing: max(4, fontSize * 0.375)
+                lineSpacing: isClassicUi ? max(7, fontSize * 0.50) : max(6, fontSize * 0.45)
             )
 
         case .listItem(let marker, let attributed):
@@ -1149,7 +1265,7 @@ private struct MarkdownBlockRowView: View, Equatable {
                     swiftUIWeight: .regular,
                     baseColor: Color.nuwaLabelPrimary,
                     uiTextColor: UIColor(Color.nuwaLabelPrimary),
-                    lineSpacing: max(4, fontSize * 0.375)
+                    lineSpacing: isClassicUi ? max(7, fontSize * 0.50) : max(6, fontSize * 0.45)
                 )
             }
 
@@ -1165,7 +1281,7 @@ private struct MarkdownBlockRowView: View, Equatable {
                     swiftUIWeight: .regular,
                     baseColor: Color.nuwaLabelSecondary,
                     uiTextColor: UIColor(Color.nuwaLabelSecondary),
-                    lineSpacing: max(3, fontSize * 0.25)
+                    lineSpacing: max(4, fontSize * 0.32)
                 )
             }
             .fixedSize(horizontal: false, vertical: true)

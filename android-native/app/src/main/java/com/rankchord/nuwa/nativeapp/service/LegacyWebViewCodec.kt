@@ -122,7 +122,14 @@ object LegacyWebViewCodec {
         } else current.apiProtocol
 
         val nextBaseUrl = if (importCredentials && legacyBaseUrl != null) legacyBaseUrl else current.apiBaseUrl
-        val nextModel = if (importCredentials && legacyModel != null) legacyModel else current.apiModel
+        val defaultModelForProtocol = when (nextProtocol) {
+            ApiProtocol.OPENAI -> NuwaDefaults.DEFAULT_OPENAI_MODEL
+            ApiProtocol.GEMINI -> NuwaDefaults.DEFAULT_GEMINI_MODEL
+            ApiProtocol.ANTHROPIC -> NuwaDefaults.DEFAULT_ANTHROPIC_MODEL
+        }
+        val nextModel = if (importCredentials) {
+            legacyModel ?: defaultModelForProtocol
+        } else current.apiModel
 
         val isNextRcSignedIn = (nextRcRefresh.isNotBlank() || nextRcAccess.isNotBlank()) && !nextRcUser?.id.isNullOrBlank()
         val nextAuthMode = if (importCredentials) {
@@ -205,7 +212,7 @@ object LegacyWebViewCodec {
             rcDeviceId = nextRcDeviceId,
             apiProtocol = nextProtocol,
             apiBaseUrl = nextBaseUrl.ifBlank { NuwaDefaults.DEEPSEEK_ORIGIN },
-            apiModel = nextModel.ifBlank { NuwaDefaults.DEFAULT_OPENAI_MODEL },
+            apiModel = nextModel.ifBlank { defaultModelForProtocol },
             migrationPromptHandled = nextMigrationHandled,
             thinkingEnabled = nextThinking,
             searchEnabled = nextSearch,

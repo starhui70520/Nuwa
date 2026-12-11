@@ -1,0 +1,97 @@
+name: HarmonyOS Performance Stress & ArkTS Verification
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'harmony/**'
+      - '.github/workflows/harmony-perf-test.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: harmony-perf-test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  harmony-perf-and-build:
+    name: HarmonyOS Perf Stress Suite + Strict ArkTS HAP Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12.6.0
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: chat-demo/pnpm-lock.yaml
+
+      - name: Install dependencies & stage native Markdown runtimes
+        working-directory: chat-demo
+        run: |
+          pnpm install --frozen-lockfile
+          node ../harmony/scripts/stage-mermaid.mjs
+          node ../harmony/scripts/stage-katex.mjs
+          node ../harmony/scripts/stage-prism.mjs
+          node ../harmony/scripts/stage-markdown.mjs
+          node ../harmony/scripts/stage-legacy-migration.mjs
+
+      - name: Run HarmonyOS Single-Feature Performance Stress Suite
+        run: node harmony/scripts/perf-stress-test.mjs
+
+      - name: Upload HarmonyOS performance report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: harmony-perf-report
+          path: harmony/harmony-perf-report.json
+          retention-days: 7
+          if-no-files-found: ignore
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgl1-mesa-dev jq
+
+      - name: Setup HarmonyOS CLI Tools
+        uses: ErBWs/setup-ohos@4dbb63025116eb6165ceac58a4bf47cbdc5ac721 # v2
+        with:
+          version: 26.0.0.821
+          cache: true
+
+      - name: Verify Strict ArkTS Compilation & Measure HAP Size
+        working-directory: harmony
+        run: |
+          node scripts/prepare-offline-english.mjs
+          ohpm install --all
+          hvigorw assembleHap --mode module -p product=default -p buildMode=debug --no-daemon
+          HAP_PATH=$(find entry/build -name "*.hap" | head -n 1)
+          if [ -z "${HAP_PATH}" ]; then
+            echo "No .hap artifact generated!"
+            exit 1
+          fi
+          HAP_BYTES=$(wc -c < "${HAP_PATH}" | tr -d ' ')
+          HAP_MB=$(awk "BEGIN {printf \"%.2f\", ${HAP_BYTES}/1048576}")
+          echo "Generated HarmonyOS HAP: ${HAP_PATH} (${HAP_BYTES} bytes / ${HAP_MB} MB)"
+          {
+            echo "### HarmonyOS Strict ArkTS Build"
+            echo "- HAP artifact: \`${HAP_PATH}\`"
+            echo "- Size: **${HAP_BYTES} bytes (${HAP_MB} MB)**"
+          } >> "${GITHUB_STEP_SUMMARY}"

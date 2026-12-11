@@ -76,6 +76,7 @@ export struct NativeMarkdown {
   @Prop locale: NativeLocale = 'zh-CN';
   @Prop @Watch('scheduleMathPictures') theme: NativeTheme = 'system';
   @Prop @Watch('onContentChanged') loading: boolean = false;
+  @Prop classicUi: boolean = false;
   onCitation: (number: number) => void = () => {};
   onOpenLink: (target: string) => void = (_target: string) => {};
   onStreamTick: () => void = () => {};
@@ -779,7 +780,7 @@ export struct NativeMarkdown {
   }
 
   private isActiveStreamingTail(path: string): boolean {
-    if (!this.loading || this.tailBlockList.length === 0 || isHarmonyLowPerfDevice()) return false;
+    if (!this.loading || this.classicUi || this.tailBlockList.length === 0 || isHarmonyLowPerfDevice()) return false;
     const lastIndex = this.stableBlockList.length + this.tailBlockList.length - 1;
     return path === 'markdown:' + lastIndex.toString();
   }
@@ -1103,12 +1104,17 @@ export struct NativeMarkdown {
 
   private blockGap(block: NativeMarkdownBlock, previous: NativeMarkdownBlock | undefined, insideList: boolean): number {
     if (!previous) return 0;
-    if (block.kind === 'quote') return this.muted ? 12 : 16;
+    const scale = Math.max(0.85, this.fontScale);
+    if (block.kind === 'quote') return Math.round((this.muted ? 12 : 16) * scale);
     if (insideList && block.kind === 'list') return this.muted ? 2 : 4;
-    if (block.kind === 'heading' && !this.muted) return (block.level ?? 1) <= 3 ? 32 : 16;
-    if (block.kind === 'list') return previous.kind === 'heading' && (previous.level ?? 1) >= 4 ? 8 : 16;
-    return block.kind === 'code' || previous.kind === 'code' || previous.kind === 'list' || previous.kind === 'heading' ?
-      16 : 10;
+    if (block.kind === 'heading' && !this.muted) return Math.round(((block.level ?? 1) <= 3 ? 28 : 16) * scale);
+    if (block.kind === 'list') {
+      return previous.kind === 'heading' && (previous.level ?? 1) >= 4 ? Math.round(8 * scale) : Math.round(16 * scale);
+    }
+    if (block.kind === 'code' || previous.kind === 'code' || previous.kind === 'list' || previous.kind === 'heading') {
+      return Math.round(16 * scale);
+    }
+    return Math.round((this.muted ? 12 : (this.classicUi ? 16 : 15)) * scale);
   }
 
   private tableFontSize(): number {

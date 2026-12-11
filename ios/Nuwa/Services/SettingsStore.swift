@@ -34,6 +34,22 @@ enum TtsVoiceOption: String, Codable, CaseIterable, Identifiable {
     }
 }
 
+enum UiStyle: String, Codable, CaseIterable, Identifiable {
+    case modern
+    case classic
+
+    var id: String { rawValue }
+
+    func displayName(locale: AppLocale) -> String {
+        switch self {
+        case .modern:
+            return locale == .enUS ? "Modern" : "现代新版"
+        case .classic:
+            return locale == .enUS ? "Classic (v0.1)" : "经典旧版 (v0.1)"
+        }
+    }
+}
+
 private final class SettingsNotificationObserverBag: @unchecked Sendable {
     private let lock = NSLock()
     private var tokens: [NSObjectProtocol] = []
@@ -80,6 +96,7 @@ final class SettingsStore: ObservableObject {
         static let searchEnabled = "nuwa.searchEnabled"
         static let ttsMuted = "nuwa.ttsMuted"
         static let hapticFeedbackEnabled = "nuwa.hapticFeedbackEnabled"
+        static let alwaysExpandThinking = "nuwa.alwaysExpandThinking"
         static let ttsVoice = "nuwa.ttsVoice"
         static let speechEngine = "nuwa.speechEngine"
         static let icloudAutoBackup = "nuwa.icloudAutoBackup"
@@ -87,6 +104,7 @@ final class SettingsStore: ObservableObject {
         static let location = "nuwa.location"
         static let locale = "nuwa.locale"
         static let themePreference = "nuwa.themePreference"
+        static let uiStyle = "nuwa.uiStyle"
         static let visualEffectMode = "nuwa.visualEffectMode"
         static let chatFontSize = "nuwa.chatFontSize"
         static let followSystemFontSize = "nuwa.followSystemFontSize"
@@ -198,6 +216,10 @@ final class SettingsStore: ObservableObject {
         didSet { UserDefaults.standard.set(hapticFeedbackEnabled, forKey: Keys.hapticFeedbackEnabled) }
     }
 
+    @Published var alwaysExpandThinking: Bool {
+        didSet { UserDefaults.standard.set(alwaysExpandThinking, forKey: Keys.alwaysExpandThinking) }
+    }
+
     @Published var ttsVoice: TtsVoiceOption {
         didSet { UserDefaults.standard.set(ttsVoice.rawValue, forKey: Keys.ttsVoice) }
     }
@@ -230,6 +252,14 @@ final class SettingsStore: ObservableObject {
 
     @Published var themePreference: ThemePreference {
         didSet { UserDefaults.standard.set(themePreference.rawValue, forKey: Keys.themePreference) }
+    }
+
+    @Published var uiStyle: UiStyle {
+        didSet { UserDefaults.standard.set(uiStyle.rawValue, forKey: Keys.uiStyle) }
+    }
+
+    var isClassicUi: Bool {
+        uiStyle == .classic
     }
 
     @Published var visualEffectMode: VisualEffectMode {
@@ -367,6 +397,7 @@ final class SettingsStore: ObservableObject {
         searchEnabled = defaults.object(forKey: Keys.searchEnabled) as? Bool ?? false
         ttsMuted = defaults.object(forKey: Keys.ttsMuted) as? Bool ?? true
         hapticFeedbackEnabled = defaults.bool(forKey: Keys.hapticFeedbackEnabled)
+        alwaysExpandThinking = defaults.bool(forKey: Keys.alwaysExpandThinking)
         ttsVoice = TtsVoiceOption(rawValue: defaults.string(forKey: Keys.ttsVoice) ?? "") ?? .stella
         speechEngine = SpeechEngineOption(rawValue: defaults.string(forKey: Keys.speechEngine) ?? "") ?? .auto
         icloudAutoBackup = defaults.bool(forKey: Keys.icloudAutoBackup)
@@ -379,6 +410,7 @@ final class SettingsStore: ObservableObject {
         }
         locale = AppLocale(rawValue: defaults.string(forKey: Keys.locale) ?? "") ?? .zhCN
         themePreference = ThemePreference(rawValue: defaults.string(forKey: Keys.themePreference) ?? "") ?? .system
+        uiStyle = UiStyle(rawValue: defaults.string(forKey: Keys.uiStyle) ?? "") ?? .modern
         visualEffectMode = VisualEffectMode(rawValue: defaults.string(forKey: Keys.visualEffectMode) ?? "") ?? .auto
         let storedSize = defaults.double(forKey: Keys.chatFontSize)
         chatFontSize = storedSize >= 12 && storedSize <= 22 ? storedSize : 16

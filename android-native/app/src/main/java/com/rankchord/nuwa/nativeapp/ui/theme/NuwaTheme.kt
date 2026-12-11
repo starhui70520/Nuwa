@@ -77,6 +77,7 @@ import androidx.compose.ui.unit.dp
 import com.rankchord.nuwa.nativeapp.model.AppSettings
 import com.rankchord.nuwa.nativeapp.model.NuwaVisualTier
 import com.rankchord.nuwa.nativeapp.model.ThemeMode
+import com.rankchord.nuwa.nativeapp.model.UiStyle
 import com.rankchord.nuwa.nativeapp.model.VisualEffectMode
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -208,6 +209,50 @@ val NuwaDarkPalette = NuwaPalette(
     glassShadow = Color(0x38000000),
 )
 
+// Classic v0.1.39 DeepSeek bluish-neutral palettes (pure crisp solid chrome, zero glass glare)
+val NuwaClassicLightPalette = NuwaLightPalette.copy(
+    brand = Color(0xFF4D6BFE),
+    brandText = Color(0xFF4D6BFE),
+    bgBase = Color(0xFFFFFFFF),
+    chatBackground = Color(0xFFFFFFFF),
+    sidebarFill = Color(0xFFF9FAFB),
+    sidebarActive = Color(0xFFE5EDFF),
+    bubbleFill = Color(0xFFEFF6FF),
+    toggleActiveFill = Color(0xFFDBEAFE),
+    toggleActiveBorder = Color(0xFF93C5FD),
+    controlBorder = Color(0x14000000),
+    glassFill = Color(0xFFFFFFFF),
+    glassBorder = Color(0x14000000),
+    glassShadow = Color(0x0D000000),
+)
+
+val NuwaClassicDarkPalette = NuwaDarkPalette.copy(
+    brand = Color(0xFF5B7BFF),
+    brandText = Color(0xFF7495FF),
+    bgBase = Color(0xFF292A2D),
+    chatBackground = Color(0xFF292A2D),
+    sidebarFill = Color(0xFF212327),
+    sidebarActive = Color(0xFF333947),
+    drawerCardFill = Color(0xFF313338),
+    sheetBg = Color(0xFF212327),
+    cardBg = Color(0xFF34363C),
+    bubbleFill = Color(0xFF3A3C42),
+    toggleActiveFill = Color(0xFF2D3954),
+    toggleActiveBorder = Color(0xFF5472B8),
+    controlBorder = Color(0x1AFFFFFF),
+    codeBlockFill = Color(0xFF1F2126),
+    codeBannerFill = Color(0xFF2B2E35),
+    inlineCodeFill = Color(0xFF343740),
+    glassFill = Color(0xFF34363C),
+    glassBorder = Color(0x1AFFFFFF),
+    glassShadow = Color(0x28000000),
+)
+
+internal fun resolveNuwaPalette(darkTheme: Boolean, uiStyle: UiStyle): NuwaPalette = when (uiStyle) {
+    UiStyle.MODERN -> if (darkTheme) NuwaDarkPalette else NuwaLightPalette
+    UiStyle.CLASSIC -> if (darkTheme) NuwaClassicDarkPalette else NuwaClassicLightPalette
+}
+
 /**
  * Wraps the active runtime `android.graphics.Typeface.DEFAULT` (which Flyme/HyperOS/ColorOS/OriginOS
  * theme engines patch with the user's chosen theme-store font) directly into native Compose FontFamilies.
@@ -277,6 +322,7 @@ val LocalNuwaPalette = staticCompositionLocalOf { NuwaLightPalette }
 val LocalNuwaFontScale = staticCompositionLocalOf { 1.0f }
 val LocalUseClassicTextView = staticCompositionLocalOf { false }
 val LocalNuwaVisualTier = staticCompositionLocalOf { NuwaVisualTier.VISUAL }
+val LocalNuwaClassicUi = staticCompositionLocalOf { false }
 
 object NuwaDevicePerf {
     @Volatile
@@ -339,32 +385,46 @@ fun Modifier.nuwaGlassSurface(
     shape: Shape = CircleShape,
     elevation: Dp = 8.dp,
 ): Modifier = composed {
-    val tier = LocalNuwaVisualTier.current
-    if (tier == NuwaVisualTier.SMOOTH) {
-        val smoothFill = if (palette.isDark) Color(0xF524252A) else Color(0xF7FAFBFD)
-        this
-            .clip(shape)
-            .background(smoothFill, shape)
-            .border(0.75.dp, palette.glassBorder, shape)
-    } else {
-        val highlightBrush = remember(palette.isDark, palette.glassFill) {
-            val topTint = if (palette.isDark) {
-                Color(0xF02E3036)
-            } else {
-                Color(0xFAFFFFFF)
-            }
-            Brush.verticalGradient(listOf(topTint, palette.glassFill))
-        }
+    val classicUi = LocalNuwaClassicUi.current
+    if (classicUi) {
         this
             .shadow(
-                elevation = elevation,
+                elevation = if (elevation > 3.dp) 3.dp else elevation,
                 shape = shape,
                 ambientColor = palette.glassShadow,
                 spotColor = palette.glassShadow,
             )
             .clip(shape)
-            .background(highlightBrush, shape)
-            .border(0.75.dp, palette.glassBorder, shape)
+            .background(palette.glassFill, shape)
+            .border(1.dp, palette.glassBorder, shape)
+    } else {
+        val tier = LocalNuwaVisualTier.current
+        if (tier == NuwaVisualTier.SMOOTH) {
+            val smoothFill = if (palette.isDark) Color(0xF524252A) else Color(0xF7FAFBFD)
+            this
+                .clip(shape)
+                .background(smoothFill, shape)
+                .border(0.75.dp, palette.glassBorder, shape)
+        } else {
+            val highlightBrush = remember(palette.isDark, palette.glassFill) {
+                val topTint = if (palette.isDark) {
+                    Color(0xF02E3036)
+                } else {
+                    Color(0xFAFFFFFF)
+                }
+                Brush.verticalGradient(listOf(topTint, palette.glassFill))
+            }
+            this
+                .shadow(
+                    elevation = elevation,
+                    shape = shape,
+                    ambientColor = palette.glassShadow,
+                    spotColor = palette.glassShadow,
+                )
+                .clip(shape)
+                .background(highlightBrush, shape)
+                .border(0.75.dp, palette.glassBorder, shape)
+        }
     }
 }
 
@@ -480,8 +540,15 @@ fun NuwaEdgeFade(
 ) {
     val bg = LocalNuwaPalette.current.chatBackground
     val tier = LocalNuwaVisualTier.current
-    val brush = remember(bg, topToBottom, tier) {
-        val stops = if (tier == NuwaVisualTier.SMOOTH) {
+    val classicUi = LocalNuwaClassicUi.current
+    val brush = remember(bg, topToBottom, tier, classicUi) {
+        val stops = if (classicUi) {
+            if (topToBottom) {
+                arrayOf(0.0f to bg, 0.80f to bg, 1.0f to Color.Transparent)
+            } else {
+                arrayOf(0.0f to Color.Transparent, 0.18f to bg, 1.0f to bg)
+            }
+        } else if (tier == NuwaVisualTier.SMOOTH) {
             if (topToBottom) {
                 arrayOf(0.0f to bg.copy(alpha = 0.94f), 0.65f to bg.copy(alpha = 0.35f), 1.0f to Color.Transparent)
             } else {
@@ -602,7 +669,7 @@ fun NuwaNativeTheme(
         ThemeMode.LIGHT -> false
         ThemeMode.DARK -> true
     }
-    val palette = if (darkTheme) NuwaDarkPalette else NuwaLightPalette
+    val palette = resolveNuwaPalette(darkTheme = darkTheme, uiStyle = settings.uiStyle)
     val systemScale = LocalConfiguration.current.fontScale
     val effectiveScale = if (settings.followSystemFontScale) {
         systemScale.coerceIn(0.80f, 1.45f)
@@ -610,7 +677,7 @@ fun NuwaNativeTheme(
         (settings.chatFontSize / 16f).coerceIn(0.75f, 1.50f)
     }
 
-    val colorScheme = remember(darkTheme) {
+    val colorScheme = remember(darkTheme, settings.uiStyle) {
         if (darkTheme) {
             darkColorScheme(
                 primary = palette.brand,
@@ -653,6 +720,7 @@ fun NuwaNativeTheme(
         LocalNuwaFontScale provides effectiveScale,
         LocalUseClassicTextView provides settings.useClassicTextViewForThemeFont,
         LocalNuwaVisualTier provides effectiveVisualTier,
+        LocalNuwaClassicUi provides settings.isClassicUi,
         LocalDensity provides controlledDensity,
     ) {
         MaterialTheme(

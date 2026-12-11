@@ -13,6 +13,8 @@ struct ChatTimelineAppearance: Equatable {
     let isGenerating: Bool
     let editingMessageID: UUID?
     let disclosureOverrides: [UUID: Bool]
+    let alwaysExpandThinking: Bool
+    let isClassicUi: Bool
     let compactionAfterMessage: [UUID: CompactionSpan]
     let compactionExpandedIDs: Set<UUID>
     let compactingProgress: CompactionProgress?

@@ -7,6 +7,8 @@ struct ReplyProcessView: View {
     let fontSize: Double
     let locale: AppLocale
     let expandedOverride: Bool?
+    var alwaysExpandThinking: Bool = false
+    var isClassicUi: Bool = false
     let onToggleExpanded: (Bool) -> Void
     let showResults: ([WebSearchResultItem]) -> Void
     let onCopyCode: (String) -> Void
@@ -38,6 +40,9 @@ struct ReplyProcessView: View {
     private var displayMode: DisplayMode {
         if let expandedOverride {
             return expandedOverride ? .expanded : .collapsed
+        }
+        if alwaysExpandThinking || isClassicUi {
+            return .expanded
         }
         if reply.processing {
             return hasThoughtSteps ? .preview : .expanded
@@ -71,11 +76,18 @@ struct ReplyProcessView: View {
                     onToggleExpanded(!isFullyExpanded)
                 } label: {
                     HStack(spacing: 6) {
-                        NuwaThinkingSparklesView(
-                            size: max(16, min(20, CGFloat(fontSize) * 1.12)),
-                            animating: reply.processing,
-                            muted: reply.stopped
-                        )
+                        if isClassicUi {
+                            Image(systemName: "brain")
+                                .font(.system(size: max(14, min(17, CGFloat(fontSize) * 0.96)), weight: .medium))
+                                .foregroundStyle(reply.processing ? Color.nuwaBrandText : Color.nuwaLabelSecondary)
+                                .frame(width: 16)
+                        } else {
+                            NuwaThinkingSparklesView(
+                                size: max(16, min(20, CGFloat(fontSize) * 1.12)),
+                                animating: reply.processing,
+                                muted: reply.stopped
+                            )
+                        }
                         ActivityText(title: title, active: reply.processing)
                         Image(systemName: "chevron.right")
                             .font(.system(size: 11, weight: .semibold))
@@ -225,7 +237,13 @@ struct ReplyProcessView: View {
             HStack(alignment: .top, spacing: 6) {
                 Circle().fill(active ? Color.nuwaBrandText : .nuwaLabelTertiary)
                     .frame(width: 5, height: 5).frame(width: 16, height: 21)
-                MarkdownMessageView(text: text, fontSize: fontSize * 0.875, isStreaming: active, onCopyCode: onCopyCode)
+                MarkdownMessageView(
+                    text: text,
+                    fontSize: fontSize * 0.875,
+                    isStreaming: active,
+                    isClassicUi: isClassicUi,
+                    onCopyCode: onCopyCode
+                )
                     .equatable()
             }
             .padding(.vertical, 4)
@@ -818,9 +836,45 @@ private struct SourceThumbnails: View {
     }
 }
 
+/// Classic v0.1.39 three-dot pulsing waiting indicator before first streamed token.
+struct ClassicWaitingDotsView: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        if reduceMotion {
+            HStack(spacing: 5) {
+                ForEach(0..<3, id: \.self) { _ in
+                    Circle()
+                        .fill(Color.nuwaLabelTertiary.opacity(0.7))
+                        .frame(width: 6, height: 6)
+                }
+            }
+            .padding(.vertical, 6)
+        } else {
+            TimelineView(.animation(minimumInterval: 1 / 24)) { tick in
+                let t = tick.date.timeIntervalSinceReferenceDate
+                HStack(spacing: 5) {
+                    ForEach(0..<3, id: \.self) { idx in
+                        let phase = ((t - Double(idx) * 0.18).truncatingRemainder(dividingBy: 1.2) + 1.2).truncatingRemainder(dividingBy: 1.2) / 1.2
+                        let wave = 0.5 - 0.5 * cos(phase * 2 * .pi)
+                        let scale = 0.72 + 0.34 * wave
+                        let alpha = 0.36 + 0.56 * wave
+                        Circle()
+                            .fill(Color.nuwaLabelTertiary.opacity(alpha))
+                            .frame(width: 6, height: 6)
+                            .scaleEffect(scale)
+                    }
+                }
+                .padding(.vertical, 6)
+            }
+        }
+    }
+}
+
 struct SearchSourcesButton: View {
     let items: [WebSearchResultItem]
     let locale: AppLocale
+    var isClassicUi: Bool = false
     let action: () -> Void
     @Environment(\.nuwaFontScale) private var fontScale
 
@@ -832,7 +886,19 @@ struct SearchSourcesButton: View {
             }
             .font(NuwaFont.caption(fontScale))
             .foregroundStyle(Color.nuwaLabelSecondary)
-            .frame(minHeight: 32)
+            .padding(.horizontal, isClassicUi ? 10 : 0)
+            .padding(.vertical, isClassicUi ? 5 : 0)
+            .frame(minHeight: isClassicUi ? 30 : 32)
+            .background {
+                if isClassicUi {
+                    Capsule().fill(Color.nuwaControlFill)
+                }
+            }
+            .overlay {
+                if isClassicUi {
+                    Capsule().strokeBorder(Color.nuwaControlBorder, lineWidth: 1)
+                }
+            }
             .contentShape(Rectangle())
         }
         .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.96))

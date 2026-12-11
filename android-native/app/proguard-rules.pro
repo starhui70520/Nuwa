@@ -8,10 +8,14 @@
 -keep class com.rankchord.nuwa.nativeapp.platform.MigrationWebViewActivity { *; }
 -keep class com.rankchord.nuwa.nativeapp.platform.StreamKeepAliveService { *; }
 
-# Guard androidx.collection ScatterMap / Compose Semantics from R8 full-mode misoptimization
-# (prevents ArrayIndexOutOfBoundsException in ScatterMap.get during AccessibilityNodeProvider traversal)
+# Guard androidx.collection ScatterMap / Compose Semantics & Runtime Changelist from R8 full-mode misoptimization
+# (prevents ArrayIndexOutOfBoundsException / NPE in ScatterMap.get and Operations.executeAndFlushAllPendingOperations)
 -keep class androidx.collection.** { *; }
 -keep class androidx.compose.ui.semantics.** { *; }
+-keep class androidx.compose.runtime.changelist.** { *; }
+-keep class androidx.compose.runtime.SlotTable { *; }
+-keep class androidx.compose.runtime.SlotWriter { *; }
+-keep class androidx.compose.runtime.SlotReader { *; }
 
 # Keep OkHttp / Okio / Conscrypt optional warnings quiet
 -dontwarn okhttp3.**

@@ -38,6 +38,7 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -59,6 +60,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsBottomHeight
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
@@ -169,23 +171,30 @@ import com.rankchord.nuwa.nativeapp.ui.theme.nuwaTactileClickable
 import com.rankchord.nuwa.nativeapp.ui.theme.nuwaTactilePress
 import com.rankchord.nuwa.nativeapp.ui.components.BranchSwitcherPill
 import com.rankchord.nuwa.nativeapp.ui.components.ChatComposer
+import com.rankchord.nuwa.nativeapp.ui.components.ClassicWaitingDots
 import com.rankchord.nuwa.nativeapp.ui.components.HoldToTalkAuroraOverlay
 import com.rankchord.nuwa.nativeapp.ui.components.CitationChipsStrip
 import com.rankchord.nuwa.nativeapp.ui.components.CompactionDividerCard
 import com.rankchord.nuwa.nativeapp.ui.components.ContextStatusRing
 import com.rankchord.nuwa.nativeapp.ui.components.ImageLightboxDialog
+import com.rankchord.nuwa.nativeapp.ui.components.LazyThoughtBlockRow
+import com.rankchord.nuwa.nativeapp.ui.components.LazyToolStepRow
 import com.rankchord.nuwa.nativeapp.ui.components.NuwaMdBlock
 import com.rankchord.nuwa.nativeapp.ui.components.RecalledMemoryPill
 import com.rankchord.nuwa.nativeapp.ui.components.RenderNuwaMdBlock
 import com.rankchord.nuwa.nativeapp.ui.components.ReplyProcessView
 import com.rankchord.nuwa.nativeapp.ui.components.ThinkingDisplayMode
+import com.rankchord.nuwa.nativeapp.ui.components.resolveThinkingDisplayMode
 import com.rankchord.nuwa.nativeapp.ui.components.SearchSourcesSheet
 import com.rankchord.nuwa.nativeapp.ui.components.SearchSourcesSummaryButton
 import com.rankchord.nuwa.nativeapp.ui.components.SessionDrawer
 import com.rankchord.nuwa.nativeapp.ui.components.copyToClipboard
+import com.rankchord.nuwa.nativeapp.ui.components.markdownBlockTopGapDp
 import com.rankchord.nuwa.nativeapp.ui.components.parseMarkdownBlocks
 import com.rankchord.nuwa.nativeapp.ui.components.parseMarkdownBlocksCached
 import com.rankchord.nuwa.nativeapp.ui.components.splitStreamingMarkdownPrefix
+import com.rankchord.nuwa.nativeapp.ui.theme.LocalNuwaClassicUi
+import com.rankchord.nuwa.nativeapp.ui.theme.LocalNuwaFontScale
 import com.rankchord.nuwa.nativeapp.ui.theme.LocalNuwaPalette
 import com.rankchord.nuwa.nativeapp.ui.theme.NuwaBrandLogoImage
 import com.rankchord.nuwa.nativeapp.ui.theme.NuwaEdgeFade
@@ -232,9 +241,41 @@ private sealed class ChatListRow {
         val compactingBeforeReply: Boolean,
         val compactProgress: CompactionProgress?,
         val topPadding: Dp,
+        val renderExpandedStepsInline: Boolean = false,
     ) : ChatListRow() {
         override val key: String get() = "ah_${message.id}"
         override val contentType: String get() = "asst_hdr"
+    }
+
+    @Immutable
+    data class AssistantThoughtBlock(
+        val messageId: String,
+        val stepIndex: Int,
+        val blockIndex: Int,
+        val block: NuwaMdBlock,
+        val isFirstInStep: Boolean,
+        val drawRailAbove: Boolean,
+        val drawRailBelow: Boolean,
+        val topPadding: Dp,
+    ) : ChatListRow() {
+        override val key: String get() = "atb_${messageId}_${stepIndex}_$blockIndex"
+        override val contentType: String get() = "atb_${block.typeTag}"
+    }
+
+    @Immutable
+    data class AssistantToolStep(
+        val messageId: String,
+        val stepIndex: Int,
+        val step: ReplyStep,
+        val hasNextStep: Boolean,
+        val topPadding: Dp,
+    ) : ChatListRow() {
+        override val key: String get() = "ats_${messageId}_$stepIndex"
+        override val contentType: String get() = when (step) {
+            is ReplyStep.Search -> "ats_search"
+            is ReplyStep.Pages -> "ats_pages"
+            else -> "ats_other"
+        }
     }
 
     @Immutable
@@ -279,6 +320,8 @@ private class CachedStaticMessageRows(
     val isFirst: Boolean,
     val isLast: Boolean,
     val compactProgress: CompactionProgress?,
+    val thinkingExpanded: Boolean,
+    val classicUi: Boolean,
     val rows: List<ChatListRow>,
 )
 
@@ -290,6 +333,9 @@ private fun buildFlatChatRowsMemoized(
     cache: HashMap<String, CachedStaticMessageRows>,
     hasMoreBefore: Boolean = false,
     hasMoreAfter: Boolean = false,
+    alwaysExpandThinking: Boolean = false,
+    classicUi: Boolean = false,
+    disclosureOverrides: Map<String, ThinkingDisplayMode> = emptyMap(),
 ): List<ChatListRow> {
     if (messages.isEmpty()) {
         cache.clear()
@@ -304,6 +350,19 @@ private fun buildFlatChatRowsMemoized(
         val versionInfo = timeline?.versions?.get(msg.id)
         val compactionSpan = timeline?.compactionAfterMessage?.get(msg.id)
         val effectiveCompact = if (isLast && msg.isStreaming) compactProgress else null
+        val pres = if (msg.role == "user") null else {
+            timeline?.prebuiltPresentations?.get(msg.id) ?: ReplyPresentation.build(msg)
+        }
+        val thinkingExpanded = if (pres != null && pres.steps.isNotEmpty()) {
+            resolveThinkingDisplayMode(
+                presentation = pres,
+                modeOverride = disclosureOverrides[msg.id],
+                alwaysExpandThinking = alwaysExpandThinking,
+                classicUi = classicUi,
+            ) == ThinkingDisplayMode.EXPANDED
+        } else {
+            false
+        }
 
         val cached = cache[msg.id]
         if (cached != null &&
@@ -312,7 +371,9 @@ private fun buildFlatChatRowsMemoized(
             cached.compactionSpan === compactionSpan &&
             cached.isFirst == isFirst &&
             cached.isLast == isLast &&
-            cached.compactProgress == effectiveCompact
+            cached.compactProgress == effectiveCompact &&
+            cached.thinkingExpanded == thinkingExpanded &&
+            cached.classicUi == classicUi
         ) {
             rows.addAll(cached.rows)
             return@forEachIndexed
@@ -323,32 +384,71 @@ private fun buildFlatChatRowsMemoized(
         if (msg.role == "user") {
             msgRows.add(ChatListRow.User(msg, versionInfo, msgTopPad))
         } else {
-            val pres = timeline?.prebuiltPresentations?.get(msg.id) ?: ReplyPresentation.build(msg)
+            val nonNullPres = pres!!
             val compactingBefore = isLast && msg.isStreaming && effectiveCompact != null
             val showHeader = msg.recalledMemory != null ||
-                pres.hasDisclosure ||
-                pres.steps.isNotEmpty() ||
-                (pres.answer.isEmpty() && (compactingBefore || msg.isStreaming))
+                nonNullPres.hasDisclosure ||
+                nonNullPres.steps.isNotEmpty() ||
+                (nonNullPres.answer.isEmpty() && (compactingBefore || msg.isStreaming))
 
             if (showHeader) {
                 msgRows.add(
                     ChatListRow.AssistantHeader(
                         message = msg,
-                        presentation = pres,
+                        presentation = nonNullPres,
                         isLast = isLast,
                         compactingBeforeReply = compactingBefore,
                         compactProgress = effectiveCompact,
                         topPadding = msgTopPad,
+                        renderExpandedStepsInline = false,
                     )
                 )
             }
 
-            val blocks = if (pres.answer.isNotEmpty()) parseMarkdownBlocksCached(pres.answer) else emptyList()
+            if (thinkingExpanded) {
+                nonNullPres.steps.forEachIndexed { sIdx, step ->
+                    val hasNextStep = sIdx < nonNullPres.steps.lastIndex
+                    when (step) {
+                        is ReplyStep.Thought, is ReplyStep.Preamble -> {
+                            val stepText = if (step is ReplyStep.Thought) step.text else (step as ReplyStep.Preamble).text
+                            val tBlocks = parseMarkdownBlocksCached(stepText)
+                            tBlocks.forEachIndexed { bIdx, tBlock ->
+                                val gapDp = if (bIdx == 0) 4.dp else markdownBlockTopGapDp(tBlock, tBlocks[bIdx - 1], muted = true).dp
+                                msgRows.add(
+                                    ChatListRow.AssistantThoughtBlock(
+                                        messageId = msg.id,
+                                        stepIndex = sIdx,
+                                        blockIndex = bIdx,
+                                        block = tBlock,
+                                        isFirstInStep = bIdx == 0,
+                                        drawRailAbove = hasNextStep && bIdx > 0,
+                                        drawRailBelow = hasNextStep,
+                                        topPadding = gapDp,
+                                    )
+                                )
+                            }
+                        }
+                        is ReplyStep.Search, is ReplyStep.Pages -> {
+                            msgRows.add(
+                                ChatListRow.AssistantToolStep(
+                                    messageId = msg.id,
+                                    stepIndex = sIdx,
+                                    step = step,
+                                    hasNextStep = hasNextStep,
+                                    topPadding = 4.dp,
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+
+            val blocks = if (nonNullPres.answer.isNotEmpty()) parseMarkdownBlocksCached(nonNullPres.answer) else emptyList()
             blocks.forEachIndexed { bIdx, block ->
                 val pad = when {
                     bIdx == 0 && !showHeader -> msgTopPad
-                    bIdx == 0 -> 10.dp
-                    else -> 8.dp
+                    bIdx == 0 -> 12.dp
+                    else -> markdownBlockTopGapDp(block, blocks[bIdx - 1], muted = false, classicUi = classicUi).dp
                 }
                 msgRows.add(
                     ChatListRow.AssistantBlock(
@@ -356,19 +456,19 @@ private fun buildFlatChatRowsMemoized(
                         blockIndex = bIdx,
                         block = block,
                         topPadding = pad,
-                        searchSources = pres.sources,
+                        searchSources = nonNullPres.sources,
                     )
                 )
             }
 
-            val showFooter = pres.citations.isNotEmpty() ||
+            val showFooter = nonNullPres.citations.isNotEmpty() ||
                 !msg.errorMessage.isNullOrBlank() ||
                 !msg.isStreaming
             if (showFooter) {
                 msgRows.add(
                     ChatListRow.AssistantFooter(
                         message = msg,
-                        presentation = pres,
+                        presentation = nonNullPres,
                         isLast = isLast,
                         versionInfo = versionInfo,
                         topPadding = if (blocks.isNotEmpty() || showHeader) 10.dp else msgTopPad,
@@ -388,6 +488,8 @@ private fun buildFlatChatRowsMemoized(
             isFirst = isFirst,
             isLast = isLast,
             compactProgress = effectiveCompact,
+            thinkingExpanded = thinkingExpanded,
+            classicUi = classicUi,
             rows = msgRows,
         )
         rows.addAll(msgRows)
@@ -999,16 +1101,26 @@ private fun BottomComposerEdgeFade(
     val composerAboveInsetsDp = with(density) {
         (composerTotalHeightPx - bottomInsets.getBottom(density)).coerceAtLeast(0).toDp()
     }
-    NuwaEdgeFade(
-        topToBottom = false,
+    Column(
         modifier = modifier
             .fillMaxWidth()
-            .windowInsetsPadding(bottomInsets)
-            .height(composerAboveInsetsDp + 18.dp)
             .graphicsLayer {
                 if (isPushingUpNewChat) alpha = (1f - pushUpProgress.value).coerceIn(0f, 1f)
             },
-    )
+    ) {
+        NuwaEdgeFade(
+            topToBottom = false,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(composerAboveInsetsDp + 18.dp),
+        )
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .windowInsetsBottomHeight(bottomInsets)
+                .background(LocalNuwaPalette.current.chatBackground),
+        )
+    }
 }
 
 @Composable
@@ -1941,6 +2053,7 @@ private fun ChatTimelinePane(
     val haptics = LocalHapticFeedback.current
 
     val disclosureOverrides = remember { mutableStateMapOf<String, ThinkingDisplayMode>() }
+    var disclosureVersion by remember(activeSessionId) { mutableIntStateOf(0) }
     val expandedCompactions = remember { mutableStateMapOf<String, Boolean>() }
 
     val baseMessages = timeline?.messages.orEmpty()
@@ -1974,7 +2087,17 @@ private fun ChatTimelinePane(
             staticMessages.subList(windowRange.startIndex, windowRange.endIndexExclusive)
         }
     }
-    val staticRows = remember(windowedStaticMessages, timeline, activeSessionId, compactProgress, hiddenBeforeCount, hiddenAfterCount) {
+    val staticRows = remember(
+        windowedStaticMessages,
+        timeline,
+        activeSessionId,
+        compactProgress,
+        hiddenBeforeCount,
+        hiddenAfterCount,
+        settings.alwaysExpandThinking,
+        settings.uiStyle,
+        disclosureVersion,
+    ) {
         buildFlatChatRowsMemoized(
             messages = windowedStaticMessages,
             timeline = timeline,
@@ -1983,6 +2106,9 @@ private fun ChatTimelinePane(
             cache = staticRowCache,
             hasMoreBefore = hiddenBeforeCount > 0,
             hasMoreAfter = hiddenAfterCount > 0 || liveId != null,
+            alwaysExpandThinking = settings.alwaysExpandThinking,
+            classicUi = settings.isClassicUi,
+            disclosureOverrides = disclosureOverrides,
         )
     }
 
@@ -2099,6 +2225,7 @@ private fun ChatTimelinePane(
                         compactingBeforeReply = compactingBefore,
                         compactProgress = compactProg,
                         topPadding = msgTopPad,
+                        renderExpandedStepsInline = true,
                     )
                 } else null
             }
@@ -2120,13 +2247,15 @@ private fun ChatTimelinePane(
                     val deltaBlocks = if (delta.isBlank()) emptyList() else parseMarkdownBlocks(delta)
                     if (deltaBlocks.isNotEmpty()) {
                         val startIndex = stableBlocks.size
+                        val prevStableBlock = stableBlocks.lastOrNull()
                         stableBlocks = stableBlocks + deltaBlocks
                         val addedRows = deltaBlocks.mapIndexed { offset, block ->
                             val bIdx = startIndex + offset
+                            val prev = if (offset == 0) prevStableBlock else deltaBlocks[offset - 1]
                             val pad = when {
                                 bIdx == 0 && !showHeader -> msgTopPad
-                                bIdx == 0 -> 10.dp
-                                else -> 8.dp
+                                bIdx == 0 -> 12.dp
+                                else -> markdownBlockTopGapDp(block, prev, muted = false).dp
                             }
                             ChatListRow.AssistantBlock(
                                 messageId = msg.id,
@@ -2144,8 +2273,8 @@ private fun ChatTimelinePane(
                     liveStreamState.stableBlockRows = stableBlocks.mapIndexed { bIdx, block ->
                         val pad = when {
                             bIdx == 0 && !showHeader -> msgTopPad
-                            bIdx == 0 -> 10.dp
-                            else -> 8.dp
+                            bIdx == 0 -> 12.dp
+                            else -> markdownBlockTopGapDp(block, stableBlocks[bIdx - 1], muted = false).dp
                         }
                         ChatListRow.AssistantBlock(
                             messageId = msg.id,
@@ -2166,12 +2295,14 @@ private fun ChatTimelinePane(
             // Tiny active tail (< 150 chars typically): updates ONLY the isolated `live_tail` item!
             val tailBlocks = if (activeTail.isEmpty()) emptyList() else parseMarkdownBlocks(activeTail)
             val baseIdx = stableBlocks.size
+            val prevBeforeTail = stableBlocks.lastOrNull()
             liveStreamState.tailBlockRows = tailBlocks.mapIndexed { offset, block ->
                 val bIdx = baseIdx + offset
+                val prev = if (offset == 0) prevBeforeTail else tailBlocks[offset - 1]
                 val pad = when {
                     bIdx == 0 && !showHeader -> msgTopPad
-                    bIdx == 0 -> 10.dp
-                    else -> 8.dp
+                    bIdx == 0 -> 12.dp
+                    else -> markdownBlockTopGapDp(block, prev, muted = false).dp
                 }
                 ChatListRow.AssistantBlock(
                     messageId = msg.id,
@@ -2293,13 +2424,29 @@ private fun ChatTimelinePane(
         }
     }
 
-    // Remember whether the user is anchored to the bottom independently of sudden IME/composer height growth.
+    // Remember whether the user is anchored to the bottom independently of sudden IME/composer height growth
+    // or programmatic auto-scroll jumps. ONLY genuine user drag/fling gestures can detach stickyAtBottom!
     var stickyAtBottom by remember(activeSessionId) { mutableStateOf(true) }
     val stickyAtBottomState = rememberUpdatedState(stickyAtBottom)
+    val isUserDragging by listState.interactionSource.collectIsDraggedAsState()
+    var userScrollActive by remember(activeSessionId) { mutableStateOf(false) }
+    val userScrollActiveState = rememberUpdatedState(userScrollActive)
+    val isGeneratingState = rememberUpdatedState(isGenerating)
+    val liveIdState = rememberUpdatedState(liveId)
 
-    LaunchedEffect(listState.isScrollInProgress, isAtBottom) {
-        if (listState.isScrollInProgress || isAtBottom) {
+    LaunchedEffect(isUserDragging, listState.isScrollInProgress) {
+        if (isUserDragging) {
+            userScrollActive = true
+        } else if (!listState.isScrollInProgress) {
+            userScrollActive = false
+        }
+    }
+
+    LaunchedEffect(userScrollActive, isAtBottom, windowState.isProgrammaticJumping) {
+        if (userScrollActive) {
             stickyAtBottom = isAtBottom
+        } else if (isAtBottom && !windowState.isProgrammaticJumping) {
+            stickyAtBottom = true
         }
     }
 
@@ -2320,29 +2467,56 @@ private fun ChatTimelinePane(
                 if (stickyAtBottomState.value) {
                     // Scroll to the bottom sentinel item so the newest message stays 16dp above composer.
                     listState.scrollToItem(lastIdx)
-                } else {
-                    // Keep the content sitting above the composer visible instead of getting covered by the rising IME.
+                } else if (delta > 0 || (!isGeneratingState.value && liveIdState.value == null)) {
+                    // Keep historical content visible when IME rises; never yank upward when IME closes right after Send!
                     listState.scrollBy(delta.toFloat())
                 }
             }
     }
 
-    // Jump to bottom when switching sessions or when a new message is appended
-    LaunchedEffect(activeSessionId, timeline?.sessionId, baseMessages.size) {
-        if (baseMessages.isNotEmpty()) {
-            if (!windowState.tailAnchored) {
-                val prevGen = windowState.appliedWindowGeneration
-                windowState.resetToTail()
-                snapshotFlow { windowState.appliedWindowGeneration }.first { it != prevGen }
+    // Jump to bottom when switching sessions, appending a message, or starting regeneration/continuation (liveId != null).
+    // Also preserve bottom anchor across the live -> static row key handoff when streaming completes!
+    var prevLiveId by remember(activeSessionId) { mutableStateOf<String?>(null) }
+    LaunchedEffect(activeSessionId, timeline?.sessionId, baseMessages.size, liveId) {
+        val wasLive = prevLiveId != null
+        val isStartingLive = liveId != null && liveId != prevLiveId
+        val isFinishingLive = wasLive && liveId == null
+        prevLiveId = liveId
+
+        if (baseMessages.isEmpty()) return@LaunchedEffect
+
+        if (isFinishingLive) {
+            if (stickyAtBottomState.value && !userScrollActiveState.value) {
                 withFrameNanos { }
+                val totalAfter = listState.layoutInfo.totalItemsCount
+                if (totalAfter > 0) {
+                    listState.scrollToItem(totalAfter - 1)
+                }
             }
-            val headerSlots = if (hiddenBeforeCount > 0) 1 else 0
-            val lastIdx = (listState.layoutInfo.totalItemsCount - 1).coerceAtLeast(staticRows.size + headerSlots)
-            stickyAtBottom = true
-            listState.scrollToItem(lastIdx)
-            withFrameNanos { }
-            initialBottomSettled = true
+            return@LaunchedEffect
         }
+
+        if (!windowState.tailAnchored) {
+            val prevGen = windowState.appliedWindowGeneration
+            windowState.resetToTail()
+            snapshotFlow { windowState.appliedWindowGeneration }.first { it != prevGen }
+        }
+        stickyAtBottom = true
+        // Wait one layout frame when starting a live turn (send/regenerate) so LazyColumn includes live_hdr & __bottom_anchor__!
+        if (isStartingLive || listState.layoutInfo.totalItemsCount == 0) {
+            withFrameNanos { }
+        }
+        val headerSlots = if (hiddenBeforeCount > 0) 1 else 0
+        val lastIdx = (listState.layoutInfo.totalItemsCount - 1).coerceAtLeast(staticRows.size + headerSlots)
+        listState.scrollToItem(lastIdx)
+        withFrameNanos { }
+        if (stickyAtBottomState.value && !userScrollActiveState.value) {
+            val settledTotal = listState.layoutInfo.totalItemsCount
+            if (settledTotal > 0 && !isAtBottom) {
+                listState.scrollToItem(settledTotal - 1)
+            }
+        }
+        initialBottomSettled = true
     }
 
     // Automatically expand earlier history pages when scrolling near the top of the tail-anchored window
@@ -2376,7 +2550,7 @@ private fun ChatTimelinePane(
         while (true) {
             withFrameNanos { }
             if (!stickyAtBottomState.value) break
-            if (listState.isScrollInProgress) continue
+            if (userScrollActiveState.value) continue
             val info = listState.layoutInfo
             val total = info.totalItemsCount
             if (total == 0) continue
@@ -2435,7 +2609,12 @@ private fun ChatTimelinePane(
                             locale = locale,
                             baseFontSizeSp = 16f,
                             modeOverride = disclosureOverrides[row.message.id],
-                            onChangeMode = { disclosureOverrides[row.message.id] = it },
+                            alwaysExpandThinking = settings.alwaysExpandThinking,
+                            renderExpandedStepsInline = row.renderExpandedStepsInline,
+                            onChangeMode = {
+                                disclosureOverrides[row.message.id] = it
+                                disclosureVersion += 1
+                            },
                             onOpenSources = { onOpenSources(it, null) },
                             onOpenUrl = onOpenUrl,
                         )
@@ -2456,23 +2635,27 @@ private fun ChatTimelinePane(
                                     }
                                 }
                                 row.message.isStreaming && !row.presentation.hasDisclosure && row.presentation.steps.isEmpty() -> {
-                                    Row(
-                                        modifier = Modifier
-                                            .heightIn(min = 34.dp)
-                                            .padding(vertical = 4.dp, horizontal = 2.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                    ) {
-                                        NuwaThinkingSparkles(
-                                            animating = true,
-                                            size = 20.dp,
-                                        )
-                                        ActivityShimmerText(
-                                            text = L10n.t("thinkingNow", locale),
-                                            shimmering = true,
-                                            fontSizeSp = 15f,
-                                            fontWeight = FontWeight.Medium,
-                                        )
+                                    if (LocalNuwaClassicUi.current) {
+                                        ClassicWaitingDots()
+                                    } else {
+                                        Row(
+                                            modifier = Modifier
+                                                .heightIn(min = 34.dp)
+                                                .padding(vertical = 4.dp, horizontal = 2.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        ) {
+                                            NuwaThinkingSparkles(
+                                                animating = true,
+                                                size = 20.dp,
+                                            )
+                                            ActivityShimmerText(
+                                                text = L10n.t("thinkingNow", locale),
+                                                shimmering = true,
+                                                fontSizeSp = 15f,
+                                                fontWeight = FontWeight.Medium,
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -2480,8 +2663,35 @@ private fun ChatTimelinePane(
                     }
                 }
 
+                is ChatListRow.AssistantThoughtBlock -> {
+                    val scale = LocalNuwaFontScale.current
+                    val scaledPad = if (row.blockIndex == 0) row.topPadding else (row.topPadding.value * scale).dp
+                    LazyThoughtBlockRow(
+                        block = row.block,
+                        isFirstInStep = row.isFirstInStep,
+                        drawRailAbove = row.drawRailAbove,
+                        drawRailBelow = row.drawRailBelow,
+                        topPadding = scaledPad,
+                        baseFontSizeSp = 16f,
+                    )
+                }
+
+                is ChatListRow.AssistantToolStep -> {
+                    LazyToolStepRow(
+                        step = row.step,
+                        hasNextStep = row.hasNextStep,
+                        topPadding = row.topPadding,
+                        locale = locale,
+                        baseFontSizeSp = 16f,
+                        onOpenSources = { onOpenSources(it, null) },
+                        onOpenUrl = onOpenUrl,
+                    )
+                }
+
                 is ChatListRow.AssistantBlock -> {
-                    Box(modifier = Modifier.fillMaxWidth().padding(top = row.topPadding)) {
+                    val scale = LocalNuwaFontScale.current
+                    val scaledPad = if (row.blockIndex == 0) row.topPadding else (row.topPadding.value * scale).dp
+                    Box(modifier = Modifier.fillMaxWidth().padding(top = scaledPad)) {
                         RenderNuwaMdBlock(
                             block = row.block,
                             baseTextSizeSp = 16f,
@@ -3017,14 +3227,16 @@ private fun NuwaFloatingHeader(
             }
         }
 
-        // Center: Plain Session Title (no capsule; double-tap scrolls back to top)
+        // Center: Session Title (Classic v0.1 centers 14.5sp title; Modern left-aligns 17sp title)
+        val classicUi = LocalNuwaClassicUi.current
         if (hasMessages) {
             Text(
                 text = sessionTitle.ifBlank { L10n.t("untitledChat", locale) },
-                fontSize = 17.sp,
+                fontSize = if (classicUi) 15.sp else 17.sp,
                 fontWeight = FontWeight.SemiBold,
                 fontFamily = NuwaSystemThemeFonts.semiBold,
                 color = palette.labelPrimary,
+                textAlign = if (classicUi) TextAlign.Center else TextAlign.Start,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier
@@ -3289,9 +3501,15 @@ private fun UserMessageRow(
                     Spacer(modifier = Modifier.width(64.dp))
                     val bubbleFocusManager = LocalFocusManager.current
                     val bubbleKeyboard = LocalSoftwareKeyboardController.current
+                    val classicBubble = LocalNuwaClassicUi.current
+                    val bubbleShape = if (classicBubble) {
+                        RoundedCornerShape(22.dp)
+                    } else {
+                        RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp, bottomStart = 22.dp, bottomEnd = 6.dp)
+                    }
                     Box(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp, bottomStart = 22.dp, bottomEnd = 6.dp))
+                            .clip(bubbleShape)
                             .background(palette.bubbleFill)
                             .clickable {
                                 bubbleFocusManager.clearFocus(force = true)
@@ -3564,6 +3782,7 @@ private fun AssistantFooterRow(
         }
 
         if (!message.isStreaming) {
+            val classicUi = LocalNuwaClassicUi.current
             if (!presentation.refused && presentation.results.isNotEmpty()) {
                 SearchSourcesSummaryButton(
                     results = presentation.results,
@@ -3572,7 +3791,7 @@ private fun AssistantFooterRow(
                 )
             }
 
-            if (presentation.answer.isNotEmpty()) {
+            if (presentation.answer.isNotEmpty() && !classicUi) {
                 Text(
                     text = L10n.t("aiDisclaimer", locale),
                     fontSize = 12.sp,
@@ -3584,7 +3803,7 @@ private fun AssistantFooterRow(
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                horizontalArrangement = Arrangement.spacedBy(if (classicUi) 8.dp else 4.dp),
             ) {
                 if (presentation.answer.isNotEmpty()) {
                     Box(
@@ -3598,6 +3817,17 @@ private fun AssistantFooterRow(
                         contentAlignment = Alignment.Center,
                     ) {
                         Icon(Icons.Rounded.ContentCopy, contentDescription = "复制", tint = palette.labelTertiary, modifier = Modifier.size(16.dp))
+                    }
+                    if (classicUi && !presentation.refused && !isGenerating) {
+                        Box(
+                            modifier = Modifier
+                                .size(30.dp)
+                                .clip(CircleShape)
+                                .clickable(onClick = onRegenerate),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(Icons.Rounded.Refresh, contentDescription = "重新生成", tint = palette.labelTertiary, modifier = Modifier.size(17.dp))
+                        }
                     }
                     if (!presentation.refused) {
                         val isSpeakingThis = speakingMessageId == message.id
@@ -3633,34 +3863,50 @@ private fun AssistantFooterRow(
                     }
                 }
 
-                if (isLast && message.canContinueReply && !isGenerating) {
-                    Box(
-                        modifier = Modifier
-                            .heightIn(min = 28.dp)
-                            .nuwaPillSurface(palette, selected = true)
-                            .clickable(onClick = onContinue)
-                            .padding(horizontal = 10.dp, vertical = 4.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(L10n.t("continueGen", locale), fontSize = 12.sp, fontWeight = FontWeight.Medium, color = palette.brandText)
-                    }
-                }
-
                 if (versionInfo != null && versionInfo.count > 1) {
                     BranchSwitcherPill(versionInfo = versionInfo, onSelect = onSelectVersion)
                 }
 
-                Spacer(modifier = Modifier.weight(1f))
+                if (classicUi) {
+                    Spacer(modifier = Modifier.weight(1f))
+                    if (isLast && message.canContinueReply && !isGenerating) {
+                        Box(
+                            modifier = Modifier
+                                .heightIn(min = 28.dp)
+                                .nuwaPillSurface(palette, selected = true)
+                                .clickable(onClick = onContinue)
+                                .padding(horizontal = 10.dp, vertical = 4.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(L10n.t("continueGen", locale), fontSize = 12.sp, fontWeight = FontWeight.Medium, color = palette.brandText)
+                        }
+                    }
+                } else {
+                    if (isLast && message.canContinueReply && !isGenerating) {
+                        Box(
+                            modifier = Modifier
+                                .heightIn(min = 28.dp)
+                                .nuwaPillSurface(palette, selected = true)
+                                .clickable(onClick = onContinue)
+                                .padding(horizontal = 10.dp, vertical = 4.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(L10n.t("continueGen", locale), fontSize = 12.sp, fontWeight = FontWeight.Medium, color = palette.brandText)
+                        }
+                    }
 
-                if (!presentation.refused && !isGenerating) {
-                    Box(
-                        modifier = Modifier
-                            .size(30.dp)
-                            .clip(CircleShape)
-                            .clickable(onClick = onRegenerate),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(Icons.Rounded.Refresh, contentDescription = "重新生成", tint = palette.labelTertiary, modifier = Modifier.size(17.dp))
+                    Spacer(modifier = Modifier.weight(1f))
+
+                    if (!presentation.refused && !isGenerating) {
+                        Box(
+                            modifier = Modifier
+                                .size(30.dp)
+                                .clip(CircleShape)
+                                .clickable(onClick = onRegenerate),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(Icons.Rounded.Refresh, contentDescription = "重新生成", tint = palette.labelTertiary, modifier = Modifier.size(17.dp))
+                        }
                     }
                 }
             }

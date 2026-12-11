@@ -2085,6 +2085,13 @@ final class ChatStore: ObservableObject {
                 } catch let err as AIClientError where !receivedContent && !omitExtendedFor1M && err.is32kInputLimit {
                     omitExtendedFor1M = true
                     sessionsRequiring1M.insert(sessionId)
+                    if searchEnabled {
+                        showToast(
+                            settings.locale == .enUS
+                                ? "Context exceeds 32K; switched to 1M mode without web search"
+                                : "当前对话超过 32K，已切至长上下文模式（本轮暂不联网搜索，整理记忆后可恢复）"
+                        )
+                    }
                     continue
                 } catch AIClientError.tooManyImages(let reportedCap, let message) where !receivedContent {
                     if reportedCap > 0 && reportedCap < imageCap {
@@ -2128,13 +2135,14 @@ final class ChatStore: ObservableObject {
                     guard generationID == generation else { return }
                     // 计费安全：模型 POST 已发出后若网络中断或切后台断连，无法确认服务端是否受理，
                     // 绝不静默重发第二次；统一落为错误状态由用户主动决定是否重试。
+                    let friendlyMsg = Self.friendlyStreamErrorMessage(error, locale: settings.locale)
+                    AppLogStore.shared.record(.error, source: "chatStore.stream", message: error.localizedDescription)
                     if var partial = working, receivedContent {
                         partial.status = .error
-                        partial.errorMessage = error.localizedDescription
+                        partial.errorMessage = friendlyMsg
                         commitReply(partial, sessionId: sessionId)
                     } else {
-                        AppLogStore.shared.record(.error, source: "chatStore.stream", message: error.localizedDescription)
-                        setStreamError(sessionId: sessionId, assistantId: assistantId, message: error.localizedDescription)
+                        setStreamError(sessionId: sessionId, assistantId: assistantId, message: friendlyMsg)
                     }
                     break
                 }
@@ -2764,6 +2772,35 @@ final class ChatStore: ObservableObject {
     }
 
     // MARK: - Import / Export / Share Link / Pending Migration / iCloud Auto-Backup
+
+    private static func friendlyStreamErrorMessage(_ error: Error, locale: AppLocale) -> String {
+        if let aiErr = error as? AIClientError {
+            return aiErr.localizedDescription
+        }
+        let isEn = locale == .enUS
+        if let urlErr = error as? URLError {
+            switch urlErr.code {
+            case .notConnectedToInternet, .dataNotAllowed, .internationalRoamingOff:
+                return isEn ? "No internet connection. Check Wi-Fi or cellular data and retry." : "网络未连接，请检查 Wi-Fi 或移动数据后重试"
+            case .cannotFindHost, .dnsLookupFailed:
+                return isEn ? "Unable to resolve server address. Check your network or DNS and retry." : "无法解析服务器域名，请检查网络、DNS 或代理设置后重试"
+            case .timedOut:
+                return isEn ? "Connection timed out. The server responded slowly—please retry." : "网络连接超时，服务端响应较慢，请稍后重试"
+            case .cannotConnectToHost:
+                return isEn ? "Unable to reach the server. Check your network or proxy settings." : "无法连接到服务器，请检查网络或代理设置后重试"
+            case .secureConnectionFailed, .serverCertificateUntrusted, .serverCertificateHasBadDate, .serverCertificateHasUnknownRoot:
+                return isEn ? "Secure TLS connection failed. Check your network or system clock." : "安全连接（TLS/SSL）建立失败，请检查网络环境或系统时间后重试"
+            case .networkConnectionLost:
+                return isEn ? "Connection dropped before the reply finished. Please retry." : "连接中途意外断开，未能完整接收回复，请稍后重试"
+            default:
+                break
+            }
+        }
+        let desc = error.localizedDescription
+        return desc.isEmpty
+            ? (isEn ? "Network connection interrupted. Please retry." : "网络连接中断，请检查网络状况后重试")
+            : desc
+    }
 
     func showToast(_ message: String) {
         toastTask?.cancel()

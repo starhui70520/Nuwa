@@ -90,6 +90,7 @@ import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.rankchord.nuwa.nativeapp.model.TextCitation
+import com.rankchord.nuwa.nativeapp.ui.theme.LocalNuwaClassicUi
 import com.rankchord.nuwa.nativeapp.ui.theme.LocalNuwaFontScale
 import com.rankchord.nuwa.nativeapp.ui.theme.LocalNuwaPalette
 import com.rankchord.nuwa.nativeapp.ui.theme.LocalUseClassicTextView
@@ -432,7 +433,50 @@ private val CITATION_TAG_REGEX = Regex("""\[citation:(\d+)\]""")
 private val ORDERED_LIST_REGEX = Regex("""^(\d+\.)\s+(.*)$""")
 private val TABLE_SEP_REGEX = Regex("""^\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?$""")
 private val HR_REGEX = Regex("""^(?:---+|___+|\*\*\*+)$""")
+private val BR_ONLY_LINE_REGEX = Regex("""^(?:<br\s*/?>\s*)+$""", RegexOption.IGNORE_CASE)
 private val WHITESPACE_REGEX = Regex("""\s+""")
+
+/**
+ * Canonical DeepSeek-authentic vertical gap (in base dp at 1.0x font scale) before [block]
+ * when preceded by [previous]. Matches `chat-demo/src/components/markdown/markdown.css` so
+ * consecutive paragraphs always show unmistakable blank-line separation instead of crowding together.
+ */
+internal fun markdownBlockTopGapDp(
+    block: NuwaMdBlock,
+    previous: NuwaMdBlock?,
+    muted: Boolean = false,
+    classicUi: Boolean = false,
+): Float {
+    if (previous == null) return 0f
+    if (muted) {
+        return when {
+            block is NuwaMdBlock.ListItem && previous is NuwaMdBlock.ListItem -> 4f
+            block is NuwaMdBlock.Heading -> 14f
+            else -> 12f
+        }
+    }
+    return when {
+        block is NuwaMdBlock.Heading && block.level <= 3 -> if (classicUi) 28f else 24f
+        block is NuwaMdBlock.Heading -> 16f
+        block is NuwaMdBlock.ListItem && previous is NuwaMdBlock.ListItem -> 6f
+        block is NuwaMdBlock.ListItem && previous is NuwaMdBlock.Heading && previous.level >= 4 -> 8f
+        block is NuwaMdBlock.Divider -> if (classicUi) 20f else 16f
+        else -> if (classicUi) 16f else 15f
+    }
+}
+
+private fun matchInlineBrLength(text: String, start: Int): Int {
+    val n = text.length
+    if (start + 3 >= n || text[start] != '<') return 0
+    val c1 = text[start + 1]
+    val c2 = text[start + 2]
+    if ((c1 != 'b' && c1 != 'B') || (c2 != 'r' && c2 != 'R')) return 0
+    var j = start + 3
+    while (j < n && (text[j] == ' ' || text[j] == '\t')) j += 1
+    if (j < n && text[j] == '/') j += 1
+    while (j < n && (text[j] == ' ' || text[j] == '\t')) j += 1
+    return if (j < n && text[j] == '>') (j - start + 1) else 0
+}
 
 internal fun cleanCitationTags(raw: String): String =
     CITATION_TAG_REGEX.replace(raw) { m -> " [${m.groupValues[1]}]" }
@@ -455,7 +499,7 @@ internal fun parseMarkdownBlocks(rawInput: String): List<NuwaMdBlock> {
         val line = lines[i]
         val trimmed = line.trim()
 
-        if (trimmed.isEmpty()) {
+        if (trimmed.isEmpty() || BR_ONLY_LINE_REGEX.matches(trimmed)) {
             flushPara()
             i += 1
             continue
@@ -716,6 +760,15 @@ internal fun parseInlineParts(text: String): List<InlinePart> {
                 }
             }
         }
+        // HTML inline line break <br> / <br/> (outside backtick code spans)
+        if (c == '<') {
+            val brLen = matchInlineBrLength(text, i)
+            if (brLen > 0) {
+                plain.append('\n')
+                i += brLen
+                continue
+            }
+        }
         // Italic *...*
         if (c == '*' && (i + 1 < n && text[i + 1] != '*' && text[i + 1] != ' ')) {
             val end = text.indexOf('*', i + 1)
@@ -959,7 +1012,7 @@ fun ClassicAndroidText(
     bold: Boolean = false,
     selectable: Boolean = false,
     maxLines: Int = Int.MAX_VALUE,
-    lineSpacingMultiplier: Float = 1.42f,
+    lineSpacingMultiplier: Float = 1.56f,
     onCitationClick: ((Int) -> Unit)? = null,
 ) {
     val scale = LocalNuwaFontScale.current
@@ -1128,26 +1181,33 @@ fun NativeMarkdownView(
     onOpenUrl: ((String) -> Unit)? = null,
 ) {
     val blocks = remember(markdown) { parseMarkdownBlocksCached(markdown) }
+    val fontScale = LocalNuwaFontScale.current
+    val classicUi = LocalNuwaClassicUi.current
+    val isMuted = baseTextSizeSp < 15f
 
     Column(
         modifier = modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        for (block in blocks) {
-            RenderNuwaMdBlock(
-                block = block,
-                useClassicTextView = useClassicTextView,
-                baseTextSizeSp = baseTextSizeSp,
-                textColor = textColor,
-                selectable = selectable,
-            )
+        blocks.forEachIndexed { idx, block ->
+            val topGapDp = if (idx == 0) 0f else markdownBlockTopGapDp(block, blocks[idx - 1], muted = isMuted, classicUi = classicUi) * fontScale
+            Box(modifier = Modifier.fillMaxWidth().padding(top = topGapDp.dp)) {
+                RenderNuwaMdBlock(
+                    block = block,
+                    useClassicTextView = useClassicTextView,
+                    baseTextSizeSp = baseTextSizeSp,
+                    textColor = textColor,
+                    selectable = selectable,
+                )
+            }
         }
 
         if (citations.isNotEmpty()) {
-            CitationChipsStrip(
-                citations = citations.take(8),
-                onOpenUrl = onOpenUrl,
-            )
+            Box(modifier = Modifier.padding(top = (10f * fontScale).dp)) {
+                CitationChipsStrip(
+                    citations = citations.take(8),
+                    onOpenUrl = onOpenUrl,
+                )
+            }
         }
     }
 }
@@ -1182,7 +1242,6 @@ fun RenderNuwaMdBlock(
                 streamingFade = isStreamingTail,
                 validCitationCount = validCitationCount,
                 onCitationClick = onCitationClick,
-                modifier = Modifier.padding(top = 4.dp),
             )
         }
 
@@ -1229,6 +1288,7 @@ fun RenderNuwaMdBlock(
         }
 
         is NuwaMdBlock.ListItem -> {
+            val lineHeightMult = if (LocalNuwaClassicUi.current) 1.75f else 1.62f
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1237,7 +1297,7 @@ fun RenderNuwaMdBlock(
                 Text(
                     text = block.marker,
                     fontSize = baseTextSizeSp.sp,
-                    lineHeight = (baseTextSizeSp * 1.48f).sp,
+                    lineHeight = (baseTextSizeSp * lineHeightMult).sp,
                     color = palette.labelSecondary,
                     fontFamily = NuwaSystemThemeFonts.regular,
                     modifier = Modifier.widthIn(min = 16.dp),
@@ -1309,7 +1369,10 @@ internal fun InlineMarkdownText(
     modifier: Modifier = Modifier,
 ) {
     val palette = LocalNuwaPalette.current
+    val classicUi = LocalNuwaClassicUi.current
     val context = LocalContext.current
+    val effectiveLineHeightMult = if (classicUi) 1.75f else 1.62f
+    val effectiveStreamingFade = streamingFade && !classicUi
     if (useClassicTextView) {
         val density = context.resources.displayMetrics.density
         val spanned = remember(raw, palette.isDark, textColor, bold, validCitationCount, density) {
@@ -1322,9 +1385,10 @@ internal fun InlineMarkdownText(
             color = textColor,
             bold = bold,
             selectable = selectable,
+            lineSpacingMultiplier = if (classicUi) 1.64f else 1.56f,
             onCitationClick = onCitationClick,
         )
-    } else if (streamingFade) {
+    } else if (effectiveStreamingFade) {
         val built = remember(raw, palette.isDark, bold, validCitationCount) {
             buildInlineAnnotatedWithCitations(raw, palette, bold, validCitationCount, useCache = false)
         }
@@ -1401,7 +1465,7 @@ internal fun InlineMarkdownText(
             modifier = modifier.fillMaxWidth(),
             color = textColor,
             fontSize = baseTextSizeSp.sp,
-            lineHeight = (baseTextSizeSp * 1.48f).sp,
+            lineHeight = (baseTextSizeSp * effectiveLineHeightMult).sp,
             fontWeight = if (bold) FontWeight.Bold else FontWeight.Normal,
             fontFamily = if (bold) NuwaSystemThemeFonts.bold else NuwaSystemThemeFonts.regular,
         )
@@ -1419,7 +1483,7 @@ internal fun InlineMarkdownText(
                 modifier = modifier.fillMaxWidth(),
                 color = textColor,
                 fontSize = baseTextSizeSp.sp,
-                lineHeight = (baseTextSizeSp * 1.48f).sp,
+                lineHeight = (baseTextSizeSp * effectiveLineHeightMult).sp,
                 fontWeight = if (bold) FontWeight.Bold else FontWeight.Normal,
                 fontFamily = if (bold) NuwaSystemThemeFonts.bold else NuwaSystemThemeFonts.regular,
             )

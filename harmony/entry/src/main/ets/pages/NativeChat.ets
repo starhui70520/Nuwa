@@ -26,7 +26,7 @@ import {
   ImmersiveComposerModifier, ImmersiveGlassCapsuleModifier, ImmersiveGlassControlModifier, ImmersiveSurfaceModifier,
   isImmersiveMaterialAvailable, NATIVE_CARD_CLICK_EFFECT, NATIVE_ICON_CLICK_EFFECT, NATIVE_PILL_CLICK_EFFECT,
   nativeActionButtonTransition, nativeDialogTransition, nativeDrawerSpringCurve, nativeFloatingBarTransition,
-  nativeSheetSpringCurve, nativeSideSheetTransition, nativeSpringCurve, setNativeHapticEnabled, triggerNativeHaptic,
+  nativeSheetSpringCurve, nativeSideSheetTransition, nativeSpringCurve, setHarmonyClassicUi, setNativeHapticEnabled, triggerNativeHaptic,
 } from '../native/NativeImmersiveUI';
 import {
   exportMarkdownDocument, NativeIncomingSharePayload, NativeProximityShareCoordinator, NUWA_INCOMING_SHARE_SEQ_KEY,
@@ -138,7 +138,7 @@ import {
 } from '../native/NativeLocation';
 import {
   NATIVE_CHAT_FONT_SIZES, NATIVE_PROVIDER_PRESETS, NativeApiCredentialDraft, NativeApiProtocol, NativeProviderPreset,
-  NativeSettings, NativeSettingsController, RANKAI_API_KEY, RANKAI_BASE_URL, RANKAI_MODEL,
+  NativeSettings, NativeSettingsController, NativeUiStyle, RANKAI_API_KEY, RANKAI_BASE_URL, RANKAI_MODEL,
 } from '../native/NativeSettings';
 import {
   NativeBillingEstimate, NativeCoinsOutlineIcon, NativeReplyBillingSheet, estimateNativeReplyBilling,
@@ -274,9 +274,10 @@ struct NativeChat {
     baseUrl: 'https://api.deepseek.com', model: 'deepseek-flash', apiKey: '', protocol: 'anthropic', authMode: 'api-key',
     credentialDraft: null,
     signedOut: false,
-    theme: 'system', visualEffectMode: 'auto', chatFontSize: 16, followSystemFontSize: false, attachmentBinding: '',
+    theme: 'system', uiStyle: 'modern', visualEffectMode: 'auto', chatFontSize: 16, followSystemFontSize: false, attachmentBinding: '',
     thinking: false, search: false, autoCompactEnabled: false, ttsMuted: true,
-    speechEngine: 'auto', speechVoice: 'stella', hapticFeedback: true, migrationPromptHandled: false,
+    speechEngine: 'auto', speechVoice: 'stella', hapticFeedback: true, alwaysExpandThinking: false,
+    migrationPromptHandled: false,
     desktopSidebarCollapsed: false,
     locale: defaultNativeLocale(), location: null,
   };
@@ -1134,9 +1135,10 @@ struct NativeChat {
       signedOut: this.settings.signedOut,
       speechEngine: this.settings.speechEngine, speechVoice: this.settings.speechVoice,
       hapticFeedback: this.settings.hapticFeedback,
+      alwaysExpandThinking: this.settings.alwaysExpandThinking,
       migrationPromptHandled: this.settings.migrationPromptHandled,
       desktopSidebarCollapsed: this.settings.desktopSidebarCollapsed,
-      theme: this.settings.theme, visualEffectMode: this.settings.visualEffectMode,
+      theme: this.settings.theme, uiStyle: this.settings.uiStyle, visualEffectMode: this.settings.visualEffectMode,
       chatFontSize: this.settings.chatFontSize,
       followSystemFontSize: this.settings.followSystemFontSize,
       attachmentBinding: this.settings.attachmentBinding,
@@ -1200,13 +1202,32 @@ struct NativeChat {
     }
   }
 
+  private isClassicUi(): boolean {
+    return this.settings.uiStyle === 'classic';
+  }
+
+  private userBubbleColor(): ResourceColor {
+    if (this.isClassicUi()) {
+      return this.isDarkEffective() ? '#3A3C42' : '#EFF6FF';
+    }
+    return $r('app.color.native_chat_bubble');
+  }
+
   private refreshVisualModifiers(): void {
     setHarmonyVisualEffectMode(this.settings.visualEffectMode);
+    setHarmonyClassicUi(this.isClassicUi());
     this.headerCapsuleModifier = new ImmersiveGlassCapsuleModifier(true);
     this.glassControlModifier = new ImmersiveGlassControlModifier();
     this.composerElevatedModifier = new ImmersiveComposerModifier(true);
     this.surfaceModifier = new ImmersiveSurfaceModifier();
     this.visualTierRevision += 1;
+  }
+
+  private setUiStyle(style: NativeUiStyle): void {
+    if (this.settings.uiStyle === style) return;
+    this.settings.uiStyle = style;
+    this.refreshVisualModifiers();
+    void this.saveSettings();
   }
 
   private setVisualEffectMode(mode: NativeVisualEffectMode): void {
@@ -4288,6 +4309,12 @@ struct NativeChat {
         }
         if (cause.inputLimit && usesExtendedNativeRequest(config, messages)) {
           config.omitExtended = true;
+          if (config.search === true) {
+            this.toast(this.label(
+              '当前对话超过 32K，已切至长上下文模式（本轮暂不联网搜索，整理记忆后可恢复）',
+              'Context exceeds 32K; switched to 1M mode without web search'
+            ));
+          }
           continue;
         }
         if (cause.maxImagesLimit > 0 && cause.maxImagesLimit < imageCap) {
@@ -5945,8 +5972,9 @@ struct NativeChat {
 
       if (this.history.activeId !== null && (this.messages().length > 0 || this.isPushingUpNewChat)) {
         Text(this.isPushingUpNewChat ? this.frozenOutgoingTitle : (this.session()?.title || this.label('新对话', 'New chat')))
-          .fontSize(this.appFontSize(this.compact() ? 14 : 16.5))
-          .fontWeight(FontWeight.Medium)
+          .fontSize(this.appFontSize(this.compact() ? 14 : (this.isClassicUi() ? 15 : 16.5)))
+          .fontWeight(this.isClassicUi() ? FontWeight.SemiBold : FontWeight.Medium)
+          .textAlign(this.isClassicUi() ? TextAlign.Center : TextAlign.Start)
           .fontColor($r('app.color.native_chat_primary'))
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -6834,7 +6862,7 @@ struct NativeChat {
             .constraintSize({ maxWidth: this.viewportWidth < 440 ? 'calc(100% - 68vp)' : 'calc(100% - 88vp)' })
             .padding({ left: USER_BUBBLE_HORIZONTAL_PADDING, right: USER_BUBBLE_HORIZONTAL_PADDING, top: 10, bottom: 10 })
             .borderRadius(22)
-            .backgroundColor($r('app.color.native_chat_bubble')).copyOption(CopyOptions.LocalDevice)
+            .backgroundColor(this.userBubbleColor()).copyOption(CopyOptions.LocalDevice)
         }
         Row({ space: 10 }) {
           Row({ space: 10 }) {
@@ -6937,6 +6965,8 @@ struct NativeChat {
         view: message().toolTimeline ?? EMPTY_TIMELINE, sources: message().sources ?? [],
         citations: message().citations ?? [], fontScale: this.appFontScale(), locale: this.settings.locale,
         theme: this.settings.theme,
+        alwaysExpandThinking: this.settings.alwaysExpandThinking,
+        classicUi: this.isClassicUi(),
         streaming: message().status === 'pending' || message().status === 'streaming',
         thinking: message().thinking || undefined, stopped: message().status === 'stopped',
         hasResponse: !!this.assistantResponseText(message()),
@@ -6953,6 +6983,8 @@ struct NativeChat {
         locale: this.settings.locale,
         fontScale: this.appFontScale(),
         theme: this.settings.theme,
+        alwaysExpandThinking: this.settings.alwaysExpandThinking,
+        classicUi: this.isClassicUi(),
       })
     }
     if (message().content.length > (message().toolTimeline?.answerOffset ?? 0)) {
@@ -6962,6 +6994,7 @@ struct NativeChat {
         citationSources: message().sources ?? [], citationHoverEnabled: this.wide(),
         locale: this.settings.locale, theme: this.settings.theme,
         loading: message().status === 'pending' || message().status === 'streaming',
+        classicUi: this.isClassicUi(),
         onCitation: (index: number): void => { this.openCitation(message().sources ?? [], index); },
         onOpenLink: (target: string): void => { this.openChatLink(target); },
         onStreamTick: (): void => {
@@ -7031,20 +7064,30 @@ struct NativeChat {
         })
       }
       if (!this.replyContentReady(message().id)) {
-        Row({ space: 6 }) {
-          NativeThinkingSparkles({
-            animating: true,
-            iconSize: 20,
-            dark: this.settings.theme === 'dark',
-          })
-          NativeActivityShimmerText({
-            text: this.label('正在思考', 'Thinking'),
-            shimmering: true,
-            fontSize: this.appFontSize(15),
-          })
+        if (this.isClassicUi()) {
+          Row({ space: 5 }) {
+            Circle().width(6).height(6).fill($r('app.color.native_chat_caption')).opacity(0.85)
+            Circle().width(6).height(6).fill($r('app.color.native_chat_caption')).opacity(0.6)
+            Circle().width(6).height(6).fill($r('app.color.native_chat_caption')).opacity(0.38)
+          }
+          .height(26).padding({ left: 2, right: 2 })
+          .accessibilityText(this.label('正在思考', 'Thinking'))
+        } else {
+          Row({ space: 6 }) {
+            NativeThinkingSparkles({
+              animating: true,
+              iconSize: 20,
+              dark: this.settings.theme === 'dark',
+            })
+            NativeActivityShimmerText({
+              text: this.label('正在思考', 'Thinking'),
+              shimmering: true,
+              fontSize: this.appFontSize(15),
+            })
+          }
+          .height(34).padding({ left: 2, right: 2 })
+          .accessibilityText(this.label('正在思考', 'Thinking'))
         }
-        .height(34).padding({ left: 2, right: 2 })
-        .accessibilityText(this.label('正在思考', 'Thinking'))
       } else if (!this.activeReplyMessage(message().id) && message().stopReason === 'refusal') {
         NativeMarkdown({ content: this.copyableReply(message()), fontScale: this.appFontScale(),
           locale: this.settings.locale, theme: this.settings.theme,
@@ -7157,9 +7200,17 @@ struct NativeChat {
       this.replyErrorNotice(message)
     }
     Row({ space: 8 }) {
-      Row({ space: 6 }) {
+      Row({ space: this.isClassicUi() ? 8 : 6 }) {
         if (this.copyableReply(message)) {
           NativeMessageCopyButton({ text: this.copyableReply(message), locale: this.settings.locale })
+        }
+        if (this.isClassicUi()) {
+          this.iconButton($r('app.media.native_retry'), this.label('重新生成', 'Regenerate'), () => {
+            triggerNativeHaptic('light');
+            this.retry(message);
+          },
+            28, 16, $r('app.color.native_chat_action'), Color.Transparent,
+            () => this.canChangeVersion() && message.stopReason !== 'refusal')
         }
         if (this.assistantResponseText(message)) {
           Button({ type: ButtonType.Circle }) {
@@ -7197,7 +7248,7 @@ struct NativeChat {
       }
       .opacity(this.showMessageActions(message, index) ? 1 : 0)
       .onFocus(() => { this.messageActionsId = message.id; })
-      if (this.canContinue(message)) {
+      if (!this.isClassicUi() && this.canContinue(message)) {
         Button(this.label('继续生成', 'Continue'), { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
           .height(28).fontSize(this.appFontSize(13)).border({ width: 1, color: $r('app.color.native_chat_stroke') })
           .clickEffect(NATIVE_PILL_CLICK_EFFECT)
@@ -7208,15 +7259,27 @@ struct NativeChat {
       }
       this.branchControls(message)
       Blank().layoutWeight(1)
-      Row() {
-        this.iconButton($r('app.media.native_retry'), this.label('重新生成', 'Regenerate'), () => {
-          triggerNativeHaptic('light');
-          this.retry(message);
-        },
-          28, 16, $r('app.color.native_chat_action'), Color.Transparent,
-          () => this.canChangeVersion() && message.stopReason !== 'refusal')
+      if (this.isClassicUi()) {
+        if (this.canContinue(message)) {
+          Button(this.label('继续生成', 'Continue'), { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
+            .height(28).fontSize(this.appFontSize(13)).border({ width: 1, color: $r('app.color.native_chat_stroke') })
+            .clickEffect(NATIVE_PILL_CLICK_EFFECT)
+            .enabled(this.canChangeVersion()).onClick(() => {
+              triggerNativeHaptic('light');
+              this.continueReply(message);
+            })
+        }
+      } else {
+        Row() {
+          this.iconButton($r('app.media.native_retry'), this.label('重新生成', 'Regenerate'), () => {
+            triggerNativeHaptic('light');
+            this.retry(message);
+          },
+            28, 16, $r('app.color.native_chat_action'), Color.Transparent,
+            () => this.canChangeVersion() && message.stopReason !== 'refusal')
+        }
+        .opacity(this.showMessageActions(message, index) ? 1 : 0)
       }
-      .opacity(this.showMessageActions(message, index) ? 1 : 0)
     }
     .width('100%').offset({ x: -6 }).padding({ top: 12, bottom: 10 })
   }
@@ -8403,6 +8466,37 @@ struct NativeChat {
       }
       .width('100%').constraintSize({ minHeight: 50 }).padding({ left: 16, right: 16, top: 4, bottom: 4 })
       Divider().color($r('app.color.native_chat_stroke'))
+      Column({ space: 4 }) {
+        Row({ space: 12 }) {
+          this.settingsIcon($r('app.media.native_settings_theme'))
+          Text(this.label('界面风格', 'Interface style')).layoutWeight(1).fontSize(this.appFontSize(15)).fontColor($r('app.color.native_chat_primary'))
+          Select([{ value: this.label('现代新版', 'Modern') }, { value: this.label('经典旧版 (v0.1)', 'Classic (v0.1)') }])
+            .font({ size: this.appFontSize(14) })
+            .optionFont({ size: this.appFontSize(14) })
+            .selectedOptionFont({ size: this.appFontSize(14) })
+            .selected(this.isClassicUi() ? 1 : 0)
+            .value(this.isClassicUi() ? this.label('经典旧版 (v0.1)', 'Classic (v0.1)') : this.label('现代新版', 'Modern'))
+            .accessibilityText(this.label('界面风格', 'Interface style'))
+            .onSelect((index: number) => {
+              triggerNativeHaptic('selection');
+              this.setUiStyle(index === 1 ? 'classic' : 'modern');
+            })
+        }
+        .width('100%').constraintSize({ minHeight: 50 })
+        if (this.isClassicUi()) {
+          Text(this.label(
+            '已启用经典旧版风格：居中标题、对称圆角气泡、默认展开思考与宽松段落节奏，零额外性能开销',
+            'Classic v0.1 style: crisp flat surfaces, centered title, expanded thinking & relaxed paragraph rhythm with zero performance overhead'
+          ))
+            .width('100%')
+            .fontSize(this.appFontSize(12))
+            .lineHeight(this.appFontSize(18))
+            .fontColor($r('app.color.native_chat_caption'))
+            .padding({ bottom: 8 })
+        }
+      }
+      .width('100%').padding({ left: 16, right: 16, top: 4, bottom: 4 })
+      Divider().color($r('app.color.native_chat_stroke'))
       Column({ space: 8 }) {
         Row({ space: 10 }) {
           NativeThinkingSparkles({
@@ -8507,6 +8601,21 @@ struct NativeChat {
               this.settings.followSystemFontSize = false;
               this.settings.chatFontSize = NATIVE_CHAT_FONT_SIZES[index - 1] ?? 16;
             }
+            void this.saveSettings();
+          })
+      }
+      .width('100%').constraintSize({ minHeight: 50 }).padding({ left: 16, right: 16, top: 4, bottom: 4 })
+      Divider().color($r('app.color.native_chat_stroke'))
+      Row({ space: 12 }) {
+        this.settingsIcon($r('app.media.native_think'))
+        Text(this.label('思考过程全程展开', 'Always expand thinking'))
+          .layoutWeight(1).fontSize(this.appFontSize(15)).fontColor($r('app.color.native_chat_primary'))
+        Toggle({ type: ToggleType.Switch, isOn: this.settings.alwaysExpandThinking })
+          .selectedColor($r('app.color.native_chat_blue'))
+          .accessibilityText(this.label('思考过程全程展开', 'Always expand thinking'))
+          .onChange((isOn: boolean) => {
+            if (this.settings.alwaysExpandThinking === isOn) return;
+            this.settings.alwaysExpandThinking = isOn;
             void this.saveSettings();
           })
       }

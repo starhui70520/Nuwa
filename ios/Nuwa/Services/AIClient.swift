@@ -1857,8 +1857,11 @@ enum AIClient {
 
         var payloadMessages: [[String: Any]] = []
         let trimmedSystem = params.customSystemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedSystem.isEmpty {
-            payloadMessages.append(["role": "system", "content": trimmedSystem])
+        let effectiveSystem = trimmedSystem.isEmpty && (Self.isDeepSeekHost(params.baseUrl) || Self.isRankAIHost(params.baseUrl))
+            ? Self.defaultSystemPrompt
+            : trimmedSystem
+        if !effectiveSystem.isEmpty {
+            payloadMessages.append(["role": "system", "content": effectiveSystem])
         }
         for (idx, item) in projected.enumerated() {
             switch item {
@@ -2048,7 +2051,7 @@ enum AIClient {
             continuation.yield(.blockStop(index: idx))
         }
 
-        func emitOpenAIServerToolBlock(_ raw: [String: Any]) {
+        func emitOpenAIServerToolBlock(_ raw: [String: Any], forceComplete: Bool = false) {
             // 1. Native Anthropic content_block envelope (e.g. server_tool_use / web_search_tool_result)
             let blockDict = (raw["content_block"] as? [String: Any]) ?? raw
             if let parsed = parseAnthropicStartBlock(blockDict) {
@@ -2089,9 +2092,15 @@ enum AIClient {
                 || rawName.contains("read_url")
             guard hasToolShape else { return }
 
-            let fallbackId = "srvtoolu_oai_\(syntheticToolSeq)"
-            syntheticToolSeq += 1
-            let toolId = trimmedNonEmpty(call["id"]) ?? fallbackId
+            let toolId: String
+            if let explicitId = trimmedNonEmpty(call["id"]) {
+                toolId = explicitId
+            } else if let callIndex = call["index"] as? Int, callIndex >= 0 {
+                toolId = "srvtoolu_oai_\(callIndex)"
+            } else {
+                toolId = "srvtoolu_oai_\(syntheticToolSeq)"
+                syntheticToolSeq += 1
+            }
             let actionType = (
                 trimmedNonEmpty(actionObj?["type"])
                 ?? trimmedNonEmpty(actionObj?["action"])
@@ -2125,7 +2134,10 @@ enum AIClient {
             }
             let actionUrl = trimmedNonEmpty(actionObj?["url"]) ?? trimmedNonEmpty(call["url"])
             let actionPattern = trimmedNonEmpty(actionObj?["pattern"]) ?? trimmedNonEmpty(call["pattern"])
-            let status = (trimmedNonEmpty(call["status"]) ?? trimmedNonEmpty(raw["status"]) ?? "").lowercased()
+            let rawEventType = (trimmedNonEmpty(raw["type"]) ?? "").lowercased()
+            let effectiveComplete = forceComplete || rawEventType == "call_completed"
+            let rawStatus = (trimmedNonEmpty(call["status"]) ?? trimmedNonEmpty(raw["status"]) ?? "").lowercased()
+            let status = (rawStatus.isEmpty && effectiveComplete) ? "completed" : rawStatus
 
             if seenToolUseIds.insert(toolId).inserted {
                 let useBlock = ReplyBlock.serverToolUse(
@@ -2212,56 +2224,35 @@ enum AIClient {
                 }
             }
             if let topEvent = obj["server_tool_event"] as? [String: Any] {
-                emitOpenAIServerToolBlock(topEvent)
+                emitOpenAIServerToolBlock(topEvent, forceComplete: (topEvent["type"] as? String)?.lowercased() == "call_completed")
             }
             if let topCalls = obj["server_tool_calls"] as? [[String: Any]], !topCalls.isEmpty {
                 for call in topCalls {
-                    emitOpenAIServerToolBlock(call)
+                    emitOpenAIServerToolBlock(call, forceComplete: true)
                 }
             }
             if let rawResults = obj["search_results"] as? [Any], !rawResults.isEmpty {
                 let items = rawResults.compactMap(parseSearchItem)
                 if !items.isEmpty {
                     recordFallbackSources(items)
-                    if !emittedAnyText && emittedToolResultIds.isEmpty {
-                        let synthId = "srvtoolu_oai_top_\(syntheticToolSeq)"
-                        syntheticToolSeq += 1
-                        seenToolUseIds.insert(synthId)
-                        emittedToolResultIds.insert(synthId)
-                        emitOrDeferToolBlock(.serverToolUse(
-                            id: UUID(),
-                            info: ServerToolUseInfo(id: synthId, name: "deepseek_web_search", kind: "search", action: "search", queries: [], url: nil, pattern: nil)
-                        ))
-                        emitOrDeferToolBlock(.webSearchResult(id: UUID(), toolUseId: synthId, kind: "search", items: items, errorCode: nil))
-                    }
                 }
-            } else if let rawCitations = obj["citations"] as? [Any], !rawCitations.isEmpty {
+            }
+            if let rawCitations = obj["citations"] as? [Any], !rawCitations.isEmpty {
                 let items = rawCitations.compactMap(parseSearchItem)
                 if !items.isEmpty {
                     recordFallbackSources(items)
-                    if !emittedAnyText && emittedToolResultIds.isEmpty {
-                        let synthId = "srvtoolu_oai_cite_\(syntheticToolSeq)"
-                        syntheticToolSeq += 1
-                        seenToolUseIds.insert(synthId)
-                        emittedToolResultIds.insert(synthId)
-                        emitOrDeferToolBlock(.serverToolUse(
-                            id: UUID(),
-                            info: ServerToolUseInfo(id: synthId, name: "deepseek_web_search", kind: "search", action: "search", queries: [], url: nil, pattern: nil)
-                        ))
-                        emitOrDeferToolBlock(.webSearchResult(id: UUID(), toolUseId: synthId, kind: "search", items: items, errorCode: nil))
-                    }
                 }
             }
             guard let choices = obj["choices"] as? [[String: Any]], let first = choices.first else { continue }
             if let choiceEvent = first["server_tool_event"] as? [String: Any] {
-                emitOpenAIServerToolBlock(choiceEvent)
+                emitOpenAIServerToolBlock(choiceEvent, forceComplete: (choiceEvent["type"] as? String)?.lowercased() == "call_completed")
             }
             if let fr = first["finish_reason"] as? String { finishReason = fr }
             guard let delta = first["delta"] as? [String: Any] else { continue }
 
             if let toolCalls = delta["server_tool_calls"] as? [[String: Any]], !toolCalls.isEmpty {
                 for call in toolCalls {
-                    emitOpenAIServerToolBlock(call)
+                    emitOpenAIServerToolBlock(call, forceComplete: true)
                 }
             }
 

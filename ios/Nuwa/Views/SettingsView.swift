@@ -528,6 +528,34 @@ struct SettingsView: View {
             )
             .accessibilityIdentifier("nuwa.settings.row.appearance")
             rowDivider
+            selectRow(
+                icon: "paintbrush",
+                label: loc == .enUS ? "Interface style" : "界面风格",
+                value: settings.uiStyle.displayName(locale: loc),
+                options: UiStyle.allCases.map { item in
+                    SettingsDropdownOption(
+                        id: item.rawValue,
+                        label: item.displayName(locale: loc),
+                        isSelected: settings.uiStyle == item
+                    ) {
+                        settings.uiStyle = item
+                    }
+                }
+            )
+            .accessibilityIdentifier("nuwa.settings.row.uiStyle")
+            if settings.isClassicUi {
+                Text(
+                    loc == .enUS
+                        ? "Classic v0.1 style: crisp flat surfaces, centered title, expanded thinking trace & relaxed paragraph rhythm with zero performance overhead."
+                        : "已启用经典旧版风格：居中标题、对称圆角气泡、默认展开思考与宽松段落节奏，零额外性能开销"
+                )
+                .font(NuwaFont.caption(fontScale))
+                .foregroundStyle(Color.nuwaLabelTertiary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 16)
+                .padding(.bottom, 10)
+            }
+            rowDivider
             visualEffectSwitchRow(locale: loc)
             rowDivider
             selectRow(
@@ -565,6 +593,18 @@ struct SettingsView: View {
                 withAnimation(.easeInOut(duration: 0.2)) { page = .location }
             }
             .accessibilityIdentifier("nuwa.settings.row.location")
+            rowDivider
+            pickerRow(
+                icon: "sparkles",
+                label: loc == .enUS ? "Always expand thinking" : "思考过程全程展开"
+            ) {
+                Toggle(
+                    loc == .enUS ? "Always expand thinking" : "思考过程全程展开",
+                    isOn: $settings.alwaysExpandThinking
+                )
+                .labelsHidden()
+                .accessibilityIdentifier("nuwa.settings.toggle.alwaysExpandThinking")
+            }
             if UIDevice.current.userInterfaceIdiom == .phone {
                 let title = loc == .enUS ? "Haptic feedback" : "触感反馈"
                 rowDivider

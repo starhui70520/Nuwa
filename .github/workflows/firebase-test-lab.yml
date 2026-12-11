@@ -208,6 +208,54 @@ jobs:
             rm -f ~/Library/MobileDevice/Provisioning\ Profiles/"${SHARE_PROFILE_UUID}.mobileprovision"
           fi
 
+  ios-unit-perf-tests:
+    name: iOS Unit & Single-Feature Perf Tests (Simulator)
+    runs-on: macos-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen & generate Nuwa.xcodeproj
+        working-directory: ios
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen generate
+
+      - name: Run NuwaTests (Durability + v0.3.1 BugfixStressPerfTests)
+        shell: bash
+        run: |
+          SIM_UDID=$(xcrun simctl list devices available -j | python3 -c "
+          import json, sys
+          data = json.load(sys.stdin).get('devices', {})
+          for rt in sorted(data.keys(), reverse=True):
+              if 'iOS' not in rt:
+                  continue
+              for dev in data[rt]:
+                  if dev.get('isAvailable') and 'iPhone' in dev.get('name', ''):
+                      print(dev['udid'])
+                      sys.exit(0)
+          ")
+          if [ -z "$SIM_UDID" ]; then
+            echo "No available iPhone Simulator found!"
+            xcrun simctl list devices available
+            exit 1
+          fi
+          echo "Using Simulator UDID: ${SIM_UDID}"
+          xcodebuild test \
+            -project ios/Nuwa.xcodeproj \
+            -scheme NuwaTests \
+            -destination "platform=iOS Simulator,id=${SIM_UDID}" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO 2>&1 | tee "${RUNNER_TEMP}/ios_unit_tests.log"
+          echo "### iOS Unit & Perf Benchmarks" >> "${GITHUB_STEP_SUMMARY}"
+          echo '```text' >> "${GITHUB_STEP_SUMMARY}"
+          grep -E "\[PERF\]|Test Case '-\[NuwaTests\.|Executed [0-9]+ tests" "${RUNNER_TEMP}/ios_unit_tests.log" || true
+          echo '```' >> "${GITHUB_STEP_SUMMARY}"
+
   tier1-flagship:
     name: "Tier 1 (Flagship 8GB): iPhone 16 Pro / iOS 18.3"
     needs: build-xcuitest
@@ -589,14 +637,15 @@ jobs:
               raise SystemExit(0)
 
           rows = [json.load(open(f, encoding="utf-8")) for f in files]
-          print("| Tier | Device / OS | Pass/Total | Auto Peak RAM | Auto CPU Time | Auto Clock | Forced Visual Peak RAM | Forced Visual CPU | Report |")
-          print("| --- | --- | :---: | ---: | ---: | ---: | ---: | ---: | --- |")
+          print("| Tier | Device / OS | Pass/Total | Auto Peak RAM | Auto CPU | Forced Visual RAM | Forced Visual CPU | Classic v0.1 RAM | Classic v0.1 CPU | Report |")
+          print("| --- | --- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |")
           for r in rows:
               cases = r.get("cases") or []
               passed = sum(1 for c in cases if c.get("passed"))
               total = len(cases)
               m_auto = (r.get("metrics") or {}).get("test05_PerformanceBaseline1200TurnsAnd50kHistory", {})
               m_vis = (r.get("metrics") or {}).get("test06_PerformanceBaselineForcedVisualLiquidGlass", {})
+              m_classic = (r.get("metrics") or {}).get("test07_ClassicUiAndAlwaysExpandThinkingPerformanceBenchmark", {})
               def fmt_mb(d, k):
                   v = d.get(k, {}).get("avg")
                   return f"{v/1024:.1f} MB" if isinstance(v, (int, float)) else "-"
@@ -608,8 +657,9 @@ jobs:
               status_icon = "✅" if r.get("exit_code") == 0 else "❌"
               print(
                   f"| {status_icon} {r['tier_label']} | `{r['model']} / {r['version']}` | {passed}/{total} | "
-                  f"{fmt_mb(m_auto, 'Memory Peak Physical (nuwa), kB')} | {fmt_s(m_auto, 'CPU Time (nuwa), s')} | {fmt_s(m_auto, 'Clock Monotonic Time, s')} | "
-                  f"{fmt_mb(m_vis, 'Memory Peak Physical (nuwa), kB')} | {fmt_s(m_vis, 'CPU Time (nuwa), s')} | {link} |"
+                  f"{fmt_mb(m_auto, 'Memory Peak Physical (nuwa), kB')} | {fmt_s(m_auto, 'CPU Time (nuwa), s')} | "
+                  f"{fmt_mb(m_vis, 'Memory Peak Physical (nuwa), kB')} | {fmt_s(m_vis, 'CPU Time (nuwa), s')} | "
+                  f"{fmt_mb(m_classic, 'Memory Peak Physical (nuwa), kB')} | {fmt_s(m_classic, 'CPU Time (nuwa), s')} | {link} |"
               )
           print("")
           for r in rows:

@@ -232,7 +232,7 @@ export struct NativeLiveThoughtParagraphs {
   }
 
   build() {
-    Column({ space: 8 }) {
+    Column({ space: Math.round(12 * Math.max(0.85, this.fontScale)) }) {
       ForEach(this.paragraphs(), (para: string, idx: number) => {
         Text(para)
           .fontSize(14 * this.fontScale)
@@ -258,6 +258,8 @@ export struct NativeStandaloneThinkingPanel {
   @Prop locale: NativeLocale = 'zh-CN';
   @Prop fontScale: number = 1;
   @Prop theme: NativeTheme = 'system';
+  @Prop alwaysExpandThinking: boolean = false;
+  @Prop classicUi: boolean = false;
 
   @State private modeOverride: NativeThinkingDisplayMode | undefined = undefined;
   @State private previewScrollY: number = 0;
@@ -273,7 +275,7 @@ export struct NativeStandaloneThinkingPanel {
   }
 
   private onStateChanged(): void {
-    if (this.hasResponse && this.modeOverride !== 'expanded') {
+    if (this.hasResponse && !this.alwaysExpandThinking && !this.classicUi && this.modeOverride !== 'expanded') {
       this.modeOverride = 'collapsed';
     }
   }
@@ -285,6 +287,7 @@ export struct NativeStandaloneThinkingPanel {
   private effectiveMode(): NativeThinkingDisplayMode {
     if (this.modeOverride === 'expanded') return 'expanded';
     if (this.modeOverride === 'collapsed') return 'collapsed';
+    if (this.alwaysExpandThinking || this.classicUi) return 'expanded';
     return this.isProcessing() ? 'preview' : 'collapsed';
   }
 
@@ -293,7 +296,7 @@ export struct NativeStandaloneThinkingPanel {
     if (mode === 'collapsed' || mode === 'preview') {
       this.modeOverride = 'expanded';
     } else {
-      this.modeOverride = this.isProcessing() ? 'preview' : 'collapsed';
+      this.modeOverride = this.isProcessing() && !this.alwaysExpandThinking && !this.classicUi ? 'preview' : 'collapsed';
     }
   }
 
@@ -335,12 +338,18 @@ export struct NativeStandaloneThinkingPanel {
     Column({ space: 6 }) {
       Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) {
         Row({ space: 6 }) {
-          NativeThinkingSparkles({
-            animating: this.isProcessing(),
-            iconSize: 20,
-            muted: !this.isProcessing() && !this.hasResponse,
-            dark: this.theme === 'dark',
-          })
+          if (this.classicUi) {
+            Image($r('app.media.native_think'))
+              .width(15).height(15).draggable(false).accessibilityLevel('no')
+              .colorFilter(nativeIconTint(this.isProcessing() ? $r('app.color.native_chat_blue_text') : $r('app.color.native_chat_secondary')))
+          } else {
+            NativeThinkingSparkles({
+              animating: this.isProcessing(),
+              iconSize: 20,
+              muted: !this.isProcessing() && !this.hasResponse,
+              dark: this.theme === 'dark',
+            })
+          }
           NativeActivityShimmerText({
             text: this.heading(),
             shimmering: this.isProcessing(),
@@ -441,6 +450,7 @@ export struct NativeStandaloneThinkingPanel {
               muted: true,
               disableLinks: true,
               loading: false,
+              classicUi: this.classicUi,
             })
           }
         }
@@ -495,6 +505,8 @@ export struct NativeToolTimelinePanel {
   @Prop locale: NativeLocale = 'zh-CN';
   @Prop fontScale: number = 1;
   @Prop theme: NativeTheme = 'system';
+  @Prop alwaysExpandThinking: boolean = false;
+  @Prop classicUi: boolean = false;
   @Prop rtl: boolean = false;
   @Prop textOffset: number = 0;
   @Prop messageId: string = '';
@@ -514,7 +526,7 @@ export struct NativeToolTimelinePanel {
   private previewScrollTimer: number = -1;
 
   aboutToAppear(): void {
-    if (!this.streaming && (this.hasResponse === true || !!this.view.answer)) {
+    if (!this.streaming && !this.alwaysExpandThinking && !this.classicUi && (this.hasResponse === true || !!this.view.answer)) {
       this.modeOverride = 'collapsed';
       this.autoCollapsedForResponse = true;
     }
@@ -524,8 +536,8 @@ export struct NativeToolTimelinePanel {
   private onResponseChanged(): void {
     if (this.hasResponse === true && !this.autoCollapsedForResponse) {
       this.autoCollapsedForResponse = true;
-      // Preserve explicit user expansion; collapse automatic preview once final answer begins.
-      if (this.modeOverride !== 'expanded') {
+      // Preserve explicit user expansion, classic UI, or global alwaysExpandThinking; collapse automatic preview once final answer begins.
+      if (!this.alwaysExpandThinking && !this.classicUi && this.modeOverride !== 'expanded') {
         this.modeOverride = 'collapsed';
       }
     }
@@ -563,6 +575,7 @@ export struct NativeToolTimelinePanel {
     if (!this.hasThinking()) return 'expanded';
     if (this.modeOverride === 'expanded') return 'expanded';
     if (this.modeOverride === 'collapsed') return 'collapsed';
+    if (this.alwaysExpandThinking || this.classicUi) return 'expanded';
     return this.isProcessing() ? 'preview' : 'collapsed';
   }
 
@@ -571,7 +584,7 @@ export struct NativeToolTimelinePanel {
     if (mode === 'collapsed' || mode === 'preview') {
       this.modeOverride = 'expanded';
     } else {
-      this.modeOverride = this.isProcessing() ? 'preview' : 'collapsed';
+      this.modeOverride = this.isProcessing() && !this.alwaysExpandThinking && !this.classicUi ? 'preview' : 'collapsed';
     }
   }
 
@@ -869,6 +882,7 @@ export struct NativeToolTimelinePanel {
               content: this.sourceText(this.currentTextStep(step, index)), fontScale: this.fontScale * 0.85,
               locale: this.locale, theme: this.theme, citationSources: this.sources, citationHoverEnabled: this.citationHoverEnabled,
               hasCitations: true, loading: this.streaming && step.key === this.view.steps[this.view.steps.length - 1]?.key,
+              classicUi: this.classicUi,
               onCitation: (citationIndex: number): void => { this.openCitation(citationIndex); },
               onOpenLink: (target: string): void => { this.openLink(target); },
             })
@@ -884,7 +898,7 @@ export struct NativeToolTimelinePanel {
           } else {
             NativeMarkdown({
               content: this.currentTextStep(step, index).text ?? '', fontScale: this.fontScale, locale: this.locale,
-              theme: this.theme, muted: true, disableLinks: true, loading: false,
+              theme: this.theme, muted: true, disableLinks: true, loading: false, classicUi: this.classicUi,
             })
           }
         }
@@ -921,12 +935,18 @@ export struct NativeToolTimelinePanel {
         if (this.hasThinking()) {
           Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) {
             Row({ space: 6 }) {
-              NativeThinkingSparkles({
-                animating: this.isProcessing(),
-                iconSize: 20,
-                muted: !this.isProcessing() && !(this.hasResponse ?? !!this.view.answer),
-                dark: this.theme === 'dark',
-              })
+              if (this.classicUi) {
+                Image($r('app.media.native_think'))
+                  .width(15).height(15).draggable(false).accessibilityLevel('no')
+                  .colorFilter(nativeIconTint(this.isProcessing() ? $r('app.color.native_chat_blue_text') : $r('app.color.native_chat_secondary')))
+              } else {
+                NativeThinkingSparkles({
+                  animating: this.isProcessing(),
+                  iconSize: 20,
+                  muted: !this.isProcessing() && !(this.hasResponse ?? !!this.view.answer),
+                  dark: this.theme === 'dark',
+                })
+              }
               NativeActivityShimmerText({
                 text: this.heading(),
                 shimmering: this.isProcessing(),
