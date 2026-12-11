@@ -507,9 +507,22 @@ final class StressTests: XCTestCase {
         }
     }
 
+    private func isOnScreenAndHittable(_ element: XCUIElement) -> Bool {
+        guard element.exists else { return false }
+        let frame = element.frame
+        let bounds = app.frame
+        guard !frame.isEmpty,
+              frame.minX >= 0,
+              frame.maxX <= bounds.width + 2,
+              frame.minY >= 0,
+              frame.maxY <= bounds.height + 2
+        else { return false }
+        return element.isHittable
+    }
+
     private func openDrawerIfNeeded(drawerButton: XCUIElement, context: String) {
         let settingsBtn = app.buttons["nuwa.drawer.settingsButton"]
-        if settingsBtn.exists && settingsBtn.isHittable {
+        if isOnScreenAndHittable(settingsBtn) {
             return
         }
         XCTAssertTrue(drawerButton.waitForExistence(timeout: 8), "Drawer button missing (\(context))")
@@ -519,17 +532,18 @@ final class StressTests: XCTestCase {
 
     private func closeDrawerIfOpen(drawerButton: XCUIElement) {
         let settingsBtn = app.buttons["nuwa.drawer.settingsButton"]
-        guard settingsBtn.waitForExistence(timeout: 2) && settingsBtn.isHittable else { return }
-        if drawerButton.exists && drawerButton.isHittable {
+        guard settingsBtn.waitForExistence(timeout: 2) && isOnScreenAndHittable(settingsBtn) else { return }
+        if isOnScreenAndHittable(drawerButton) {
             drawerButton.tap()
         } else {
             let rightEdge = app.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.5))
             rightEdge.tap()
         }
         let deadline = Date().addingTimeInterval(4)
-        while settingsBtn.exists && settingsBtn.isHittable && Date() < deadline {
+        while isOnScreenAndHittable(settingsBtn) && Date() < deadline {
             RunLoop.current.run(until: Date().addingTimeInterval(0.15))
         }
+        RunLoop.current.run(until: Date().addingTimeInterval(0.45))
     }
 
     private func composerInputElement() -> XCUIElement {
