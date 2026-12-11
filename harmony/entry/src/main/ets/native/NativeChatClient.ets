@@ -1457,13 +1457,15 @@ class ChatStream {
       this.outcome.stopReason = finish === 'length' ? 'max_tokens' : finish === 'content_filter' ? 'refusal' : 'end_turn';
     }
     const delta = choice?.delta;
-    if (Array.isArray(delta?.server_tool_calls)) {
-      for (const call of delta.server_tool_calls) {
+    const serverCalls = delta?.server_tool_calls;
+    if (Array.isArray(serverCalls)) {
+      for (const call of serverCalls) {
         this.handleOpenAIServerToolEvent(undefined, call, true);
       }
     }
-    if (Array.isArray(delta?.annotations)) {
-      for (const ann of delta.annotations) {
+    const annotations = delta?.annotations;
+    if (Array.isArray(annotations)) {
+      for (const ann of annotations) {
         const u = (ann.url_citation?.url ?? ann.url ?? '').trim();
         if (u) {
           const t = (ann.url_citation?.title ?? ann.title ?? '').trim() || u;

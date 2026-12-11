@@ -5973,7 +5973,7 @@ struct NativeChat {
       if (this.history.activeId !== null && (this.messages().length > 0 || this.isPushingUpNewChat)) {
         Text(this.isPushingUpNewChat ? this.frozenOutgoingTitle : (this.session()?.title || this.label('新对话', 'New chat')))
           .fontSize(this.appFontSize(this.compact() ? 14 : (this.isClassicUi() ? 15 : 16.5)))
-          .fontWeight(this.isClassicUi() ? FontWeight.SemiBold : FontWeight.Medium)
+          .fontWeight(this.isClassicUi() ? 600 : FontWeight.Medium)
           .textAlign(this.isClassicUi() ? TextAlign.Center : TextAlign.Start)
           .fontColor($r('app.color.native_chat_primary'))
           .maxLines(1)

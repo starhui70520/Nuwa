@@ -61,6 +61,7 @@ export async function migrateNativeLegacyPreferences(context: common.UIAbilityCo
     locale: current.locale,
     location: current.location,
     theme: current.theme,
+    uiStyle: current.uiStyle,
     visualEffectMode: current.visualEffectMode,
     chatFontSize: current.chatFontSize,
     followSystemFontSize: current.followSystemFontSize,
@@ -72,6 +73,7 @@ export async function migrateNativeLegacyPreferences(context: common.UIAbilityCo
     speechEngine: current.speechEngine,
     speechVoice: current.speechVoice,
     hapticFeedback: current.hapticFeedback,
+    alwaysExpandThinking: current.alwaysExpandThinking,
     migrationPromptHandled: current.migrationPromptHandled,
     desktopSidebarCollapsed: current.desktopSidebarCollapsed,
   };
