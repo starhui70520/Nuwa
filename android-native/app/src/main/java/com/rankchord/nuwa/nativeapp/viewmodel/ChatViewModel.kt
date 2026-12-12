@@ -13,6 +13,7 @@ import androidx.lifecycle.viewModelScope
 import com.rankchord.nuwa.nativeapp.data.AppLogLevel
 import com.rankchord.nuwa.nativeapp.data.AppLogStore
 import com.rankchord.nuwa.nativeapp.data.ChatDatabase
+import com.rankchord.nuwa.nativeapp.data.KnowledgeDatabase
 import com.rankchord.nuwa.nativeapp.data.LocationCatalog
 import com.rankchord.nuwa.nativeapp.data.SearchHit
 import com.rankchord.nuwa.nativeapp.data.SearchIndexDatabase
@@ -24,15 +25,22 @@ import com.rankchord.nuwa.nativeapp.model.ApiProtocol
 import com.rankchord.nuwa.nativeapp.model.AppLocale
 import com.rankchord.nuwa.nativeapp.model.AppSettings
 import com.rankchord.nuwa.nativeapp.model.AuthMode
+import com.rankchord.nuwa.nativeapp.model.CharacterCallStatus
+import com.rankchord.nuwa.nativeapp.model.CharacterCard
+import com.rankchord.nuwa.nativeapp.model.CharacterInvocationRecord
+import com.rankchord.nuwa.nativeapp.model.CharacterMemoryEntry
 import com.rankchord.nuwa.nativeapp.model.ChatMessage
 import com.rankchord.nuwa.nativeapp.model.ChatSession
 import com.rankchord.nuwa.nativeapp.model.CompactionSource
 import com.rankchord.nuwa.nativeapp.model.CompactionSpan
+import com.rankchord.nuwa.nativeapp.model.CreationGroup
+import com.rankchord.nuwa.nativeapp.model.CreationStudioUiState
 import com.rankchord.nuwa.nativeapp.model.DraftAttachment
 import com.rankchord.nuwa.nativeapp.model.DraftAttachmentStatus
 import com.rankchord.nuwa.nativeapp.model.FileAttachment
 import com.rankchord.nuwa.nativeapp.model.ImportProgress
 import com.rankchord.nuwa.nativeapp.model.IncomingFileRequest
+import com.rankchord.nuwa.nativeapp.model.KnowledgeRetrievalResult
 import com.rankchord.nuwa.nativeapp.model.MessageTokenUsage
 import com.rankchord.nuwa.nativeapp.model.MessageVersionInfo
 import com.rankchord.nuwa.nativeapp.model.NuwaDefaults
@@ -42,9 +50,12 @@ import com.rankchord.nuwa.nativeapp.model.ReplyBlock
 import com.rankchord.nuwa.nativeapp.model.ReplyPresentation
 import com.rankchord.nuwa.nativeapp.model.ReplyStatus
 import com.rankchord.nuwa.nativeapp.model.ReplyStep
+import com.rankchord.nuwa.nativeapp.model.SessionCreationBinding
 import com.rankchord.nuwa.nativeapp.model.SessionImportOutcome
+import com.rankchord.nuwa.nativeapp.model.SessionRoleMode
 import com.rankchord.nuwa.nativeapp.model.SessionSummary
 import com.rankchord.nuwa.nativeapp.model.UiStyle
+import com.rankchord.nuwa.nativeapp.model.WorldbookEntry
 import com.rankchord.nuwa.nativeapp.ui.components.ClassicWebViewIcons
 import com.rankchord.nuwa.nativeapp.ui.components.DrawerRowsSnapshot
 import com.rankchord.nuwa.nativeapp.ui.components.buildDrawerRowsSnapshot
@@ -63,6 +74,7 @@ import com.rankchord.nuwa.nativeapp.network.StreamChatParams
 import com.rankchord.nuwa.nativeapp.network.StreamEvent
 import com.rankchord.nuwa.nativeapp.platform.StreamKeepAliveService
 import com.rankchord.nuwa.nativeapp.service.AttachmentStore
+import com.rankchord.nuwa.nativeapp.service.CharacterCreationService
 import com.rankchord.nuwa.nativeapp.service.CompactionProgress
 import com.rankchord.nuwa.nativeapp.service.CompactionTarget
 import com.rankchord.nuwa.nativeapp.service.ContextCompaction
@@ -181,6 +193,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private val appContext = application.applicationContext
     val db = ChatDatabase(appContext)
     val searchIndex = SearchIndexDatabase(appContext)
+    val knowledgeDb = KnowledgeDatabase(appContext)
     val prefs = SettingsPrefs(appContext)
     val logStore = AppLogStore(appContext)
     val attachmentStore = AttachmentStore(appContext)
@@ -213,6 +226,10 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     /** Isolated sidebar drawer flow with pre-grouped flat rows (never mutated on session tap or keystrokes). */
     private val _drawerState = MutableStateFlow(DrawerUiState())
     val drawerState: StateFlow<DrawerUiState> = _drawerState.asStateFlow()
+
+    /** Isolated Character Studio, Creation Group & Worldbook state flow (0% impact on normal chat sessions). */
+    private val _creationStudioState = MutableStateFlow(CreationStudioUiState())
+    val creationStudioState: StateFlow<CreationStudioUiState> = _creationStudioState.asStateFlow()
 
     val speechState: StateFlow<SpeechUiState> = speechService.state
 
@@ -458,6 +475,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     init {
         rejectedHistoryImages.addAll(prefs.loadRejectedHistoryImageIds())
+        loadCreationStudioStateAsync()
         val initial = _uiState.value.settings
         if (_uiState.value.migratingLegacyData) {
             bootstrapLegacyMigrationAsync()
@@ -657,6 +675,10 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         val nextTimeline = if (initialSession != null && initialSession.hasLoadedMessages) buildTimeline(initialSession) else null
 
         _drawerState.update { if (it.activeSessionId == id) it else it.copy(activeSessionId = id) }
+        _creationStudioState.update { cur ->
+            if (cur.pendingNewSessionBinding == null) cur else cur.copy(pendingNewSessionBinding = null)
+        }
+        loadCharacterInvocationsForSessionAsync(id)
         _composerDraft.value = ComposerDraftState(
             text = draftTextBySession[id].orEmpty(),
             attachments = draftFilesBySession[id].orEmpty(),
@@ -729,12 +751,16 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
         speechService.stopSpeaking()
         val alreadyEmpty = cur.activeSessionId == null || (cur.activeSession?.hasLoadedMessages == true && cur.activeSession.messages.isEmpty())
+        val hadPendingRoleBinding = _creationStudioState.value.pendingNewSessionBinding != null
+        if (hadPendingRoleBinding) {
+            _creationStudioState.update { it.copy(pendingNewSessionBinding = null) }
+        }
         _drawerState.update { if (it.activeSessionId == null) it else it.copy(activeSessionId = null) }
         _composerDraft.value = ComposerDraftState(
             text = draftTextBySession[NEW_CHAT_DRAFT_KEY].orEmpty(),
             attachments = draftFilesBySession[NEW_CHAT_DRAFT_KEY].orEmpty(),
         )
-        if (alreadyEmpty) {
+        if (alreadyEmpty && !hadPendingRoleBinding) {
             if (!silentIfAlreadyNew) showToast("已在最新对话中")
             _uiState.update {
                 it.copy(
@@ -995,14 +1021,34 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
         var session = st.activeSession
         val isBrandNew = session == null
+        val pendingBinding = if (isBrandNew) _creationStudioState.value.pendingNewSessionBinding else null
         if (session == null) {
+            val defaultRoleTitle = when (pendingBinding?.mode) {
+                SessionRoleMode.CHARACTER_CHAT -> {
+                    val charName = _creationStudioState.value.characterById(pendingBinding.characterId)?.name
+                    if (!charName.isNullOrBlank()) "与「$charName」对话" else ""
+                }
+                else -> ""
+            }
             session = ChatSession(
                 id = UUID.randomUUID().toString(),
-                title = "",
+                title = defaultRoleTitle,
                 createdAt = System.currentTimeMillis(),
                 updatedAt = System.currentTimeMillis(),
                 hasLoadedMessages = true,
             )
+            if (pendingBinding != null) {
+                val bound = pendingBinding.copy(sessionId = session.id, createdAt = System.currentTimeMillis())
+                _creationStudioState.update { cur ->
+                    cur.copy(
+                        bindingsBySessionId = cur.bindingsBySessionId + (session.id to bound),
+                        pendingNewSessionBinding = null,
+                    )
+                }
+                viewModelScope.launch(Dispatchers.IO) {
+                    runCatching { knowledgeDb.saveSessionBinding(bound) }
+                }
+            }
         }
         val visible = session.visibleMessages()
         val settings = st.settings
@@ -1320,6 +1366,78 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
 
+                // 3.5 Independent Character / Creation Studio Routing (0% impact on normal chats when roleBinding == null)
+                val studioSnap = _creationStudioState.value
+                val roleBinding = studioSnap.bindingsBySessionId[sessionId]
+                var roleSystemPromptOverride: String? = null
+                var roleQuestionPrefix: String = ""
+                if (roleBinding != null) {
+                    val boundGroup = studioSnap.groupById(roleBinding.groupId)
+                    val groupLore = if (boundGroup != null) studioSnap.worldbookByGroupId[boundGroup.id].orEmpty() else emptyList()
+                    val recentTailText = currentHistory.takeLast(4).joinToString("\n") { it.fullTextContent.ifBlank { it.content } }
+                    when (roleBinding.mode) {
+                        SessionRoleMode.CHARACTER_CHAT -> {
+                            val charCard = studioSnap.characterById(roleBinding.characterId)
+                            if (charCard != null) {
+                                val retrieval = withContext(Dispatchers.IO) {
+                                    knowledgeDb.retrieveKnowledge(
+                                        queryText = currentQuestion.content,
+                                        recentContextText = recentTailText,
+                                        groupEntries = groupLore,
+                                        forCharacter = charCard,
+                                    )
+                                }
+                                roleSystemPromptOverride = CharacterCreationService.buildCharacterSystemPrompt(
+                                    character = charCard,
+                                    group = boundGroup,
+                                    pinnedLore = retrieval.pinnedLore,
+                                    pinnedMemories = retrieval.pinnedMemories,
+                                    isSubAgentInvocation = false,
+                                )
+                                roleQuestionPrefix = CharacterCreationService.buildDynamicCharacterKnowledgePrefix(retrieval)
+                            }
+                        }
+                        SessionRoleMode.CREATION_SESSION -> {
+                            if (boundGroup != null) {
+                                val cast = boundGroup.characterIds.mapNotNull { studioSnap.characterById(it) }
+                                if (prefixReply == null && cast.isNotEmpty()) {
+                                    executeCreationDirectorTurn(
+                                        generation = generation,
+                                        sessionId = sessionId,
+                                        assistantId = assistantId,
+                                        initialDraft = draft,
+                                        currentHistory = currentHistory,
+                                        currentQuestion = currentQuestion,
+                                        latestReminder = latestReminder,
+                                        wantsTitle = wantsTitle,
+                                        settings = settings,
+                                        group = boundGroup,
+                                        cast = cast,
+                                        groupLore = groupLore,
+                                    )
+                                    return@launch
+                                } else {
+                                    val retrieval = withContext(Dispatchers.IO) {
+                                        knowledgeDb.retrieveKnowledge(
+                                            queryText = currentQuestion.content,
+                                            recentContextText = recentTailText,
+                                            groupEntries = groupLore,
+                                            forCharacter = null,
+                                        )
+                                    }
+                                    roleSystemPromptOverride = CharacterCreationService.buildCreationDirectorSystemPrompt(
+                                        baseSystemPrompt = settings.systemPrompt,
+                                        group = boundGroup,
+                                        cast = emptyList(),
+                                        pinnedDirectorLore = retrieval.pinnedLore,
+                                    )
+                                    roleQuestionPrefix = CharacterCreationService.buildDirectorTurnKnowledgePrefix(retrieval)
+                                }
+                            }
+                        }
+                    }
+                }
+
                 // Proactive 1M context switch (ONLY near the true 32,768 limit when search is disabled & no URLs)
                 val refreshedSession = loadedSessionById(sessionId)
                 var omitExtendedFor1M = !settings.searchEnabled && (sessionId in sessionsRequiring1M)
@@ -1348,10 +1466,15 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     val blockIndexMap = HashMap<Int, Int>()
                     var lastPublishMs = 0L
                     var localDraft = draft
-                    val qWithRecall = if (!localDraft.recalledMemory?.blockText.isNullOrBlank()) {
+                    val qWithRecallBase = if (!localDraft.recalledMemory?.blockText.isNullOrBlank()) {
                         val b = localDraft.recalledMemory!!.blockText!!
                         currentQuestion.copy(content = if (currentQuestion.content.isBlank()) b else "$b\n\n${currentQuestion.content}")
                     } else currentQuestion
+                    val qWithRecall = if (roleQuestionPrefix.isNotBlank()) {
+                        qWithRecallBase.copy(
+                            content = if (qWithRecallBase.content.isBlank()) roleQuestionPrefix else "$roleQuestionPrefix\n\n${qWithRecallBase.content}"
+                        )
+                    } else qWithRecallBase
 
                     try {
                         val params = StreamChatParams(
@@ -1360,7 +1483,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                             secret = secret,
                             useAccount = useAccount,
                             model = model,
-                            systemPrompt = settings.systemPrompt,
+                            systemPrompt = roleSystemPromptOverride ?: settings.systemPrompt,
                             history = currentHistory,
                             compactions = loadedSessionById(sessionId)?.compactions,
                             question = qWithRecall,
@@ -2605,6 +2728,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
         persistence.markDeleted(listOf(id))
         persistence.launchSerializedMutation { db.deleteSession(id) }
+        deleteCreationBindingsForSessions(listOf(id))
         viewModelScope.launch(searchWriteDispatcher) {
             runCatching { searchIndex.markSessionsDeleted(listOf(id)) }
         }
@@ -2644,6 +2768,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
         persistence.markDeleted(ids)
         persistence.launchSerializedMutation { db.deleteSessions(ids) }
+        deleteCreationBindingsForSessions(ids)
         viewModelScope.launch(searchWriteDispatcher) {
             runCatching { searchIndex.markSessionsDeleted(ids) }
         }
@@ -3490,6 +3615,704 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
         if (!inserted) out.add(item)
         return out
+    }
+
+    // MARK: - Character Studio, Creation Groups & Director Multi-Agent Orchestration
+
+    private fun loadCreationStudioStateAsync() {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val chars = knowledgeDb.loadAllCharacters()
+                val groups = knowledgeDb.loadAllCreationGroups()
+                val loreMap = knowledgeDb.loadAllWorldbookEntriesByGroup()
+                val bindings = knowledgeDb.loadAllSessionBindings()
+                withContext(Dispatchers.Main) {
+                    _creationStudioState.update { cur ->
+                        cur.copy(
+                            characters = chars,
+                            creationGroups = groups,
+                            worldbookByGroupId = loreMap,
+                            bindingsBySessionId = bindings,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private fun loadCharacterInvocationsForSessionAsync(sessionId: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val callsByMsg = knowledgeDb.loadCharacterCallsForSession(sessionId)
+                withContext(Dispatchers.Main) {
+                    _creationStudioState.update { cur ->
+                        cur.copy(invocationsByMessageId = cur.invocationsByMessageId + callsByMsg)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun deleteCreationBindingsForSessions(ids: Collection<String>) {
+        if (ids.isEmpty()) return
+        val idSet = ids.toHashSet()
+        _creationStudioState.update { cur ->
+            cur.copy(bindingsBySessionId = cur.bindingsBySessionId.filterKeys { it !in idSet })
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { knowledgeDb.deleteSessionBindings(ids) }
+        }
+    }
+
+    fun seedDemoCreationProject() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val group = knowledgeDb.seedDemoProject()
+            val chars = knowledgeDb.loadAllCharacters()
+            val groups = knowledgeDb.loadAllCreationGroups()
+            val loreMap = knowledgeDb.loadAllWorldbookEntriesByGroup()
+            withContext(Dispatchers.Main) {
+                _creationStudioState.update { cur ->
+                    cur.copy(
+                        characters = chars,
+                        creationGroups = groups,
+                        worldbookByGroupId = loreMap,
+                    )
+                }
+                showToast("已载入示例创作分组${group.name}（2 位角色 + 4 条分级世界书）")
+            }
+        }
+    }
+
+    fun saveCharacterCard(card: CharacterCard, attachToGroupId: String? = null) {
+        val updated = card.copy(updatedAt = System.currentTimeMillis())
+        viewModelScope.launch(Dispatchers.IO) {
+            knowledgeDb.upsertCharacter(updated)
+            for (mem in updated.memories) {
+                knowledgeDb.upsertCharacterMemory(mem.copy(characterId = updated.id))
+            }
+            var groups = knowledgeDb.loadAllCreationGroups()
+            if (!attachToGroupId.isNullOrBlank()) {
+                val targetGroup = groups.firstOrNull { it.id == attachToGroupId }
+                if (targetGroup != null && updated.id !in targetGroup.characterIds) {
+                    knowledgeDb.upsertCreationGroup(
+                        targetGroup.copy(
+                            characterIds = targetGroup.characterIds + updated.id,
+                            updatedAt = System.currentTimeMillis(),
+                        )
+                    )
+                    groups = knowledgeDb.loadAllCreationGroups()
+                }
+            }
+            val chars = knowledgeDb.loadAllCharacters()
+            withContext(Dispatchers.Main) {
+                _creationStudioState.update { it.copy(characters = chars, creationGroups = groups) }
+                showToast("角色卡「${updated.name}」已保存")
+            }
+        }
+    }
+
+    fun deleteCharacterCard(characterId: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            knowledgeDb.deleteCharacter(characterId)
+            val chars = knowledgeDb.loadAllCharacters()
+            // Also prune characterId from any CreationGroups referencing it
+            val groups = knowledgeDb.loadAllCreationGroups().map { g ->
+                if (characterId in g.characterIds) {
+                    val cleaned = g.copy(characterIds = g.characterIds - characterId, updatedAt = System.currentTimeMillis())
+                    knowledgeDb.upsertCreationGroup(cleaned)
+                    cleaned
+                } else g
+            }
+            withContext(Dispatchers.Main) {
+                _creationStudioState.update { it.copy(characters = chars, creationGroups = groups) }
+                showToast("已删除角色卡")
+            }
+        }
+    }
+
+    fun importCharacterAvatar(uri: Uri, onSavedPath: (String) -> Unit) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val dir = File(appContext.filesDir, "character_avatars").apply { mkdirs() }
+                val dest = File(dir, "char_${UUID.randomUUID()}.jpg")
+                val bytes = appContext.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                    ?: throw IllegalStateException("无法读取头像图片")
+                dest.writeBytes(bytes)
+                withContext(Dispatchers.Main) {
+                    onSavedPath(dest.absolutePath)
+                }
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    showToast(e.message ?: "导入角色头像失败")
+                }
+            }
+        }
+    }
+
+    fun saveCharacterMemory(memory: CharacterMemoryEntry) {
+        val updated = memory.copy(updatedAt = System.currentTimeMillis())
+        viewModelScope.launch(Dispatchers.IO) {
+            knowledgeDb.upsertCharacterMemory(updated)
+            val chars = knowledgeDb.loadAllCharacters()
+            withContext(Dispatchers.Main) {
+                _creationStudioState.update { it.copy(characters = chars) }
+            }
+        }
+    }
+
+    fun deleteCharacterMemory(memoryId: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            knowledgeDb.deleteCharacterMemory(memoryId)
+            val chars = knowledgeDb.loadAllCharacters()
+            withContext(Dispatchers.Main) {
+                _creationStudioState.update { it.copy(characters = chars) }
+            }
+        }
+    }
+
+    fun extractCharacterMemoriesFromActiveSession(characterId: String, transcriptOverride: String? = null) {
+        val studio = _creationStudioState.value
+        val card = studio.characterById(characterId) ?: return
+        if (studio.extractingMemoryCharacterId != null) return
+
+        val activeSession = _uiState.value.activeSession
+        val transcript = transcriptOverride?.takeIf { it.isNotBlank() } ?: run {
+            val msgs = activeSession?.visibleMessages().orEmpty()
+            if (msgs.isEmpty()) {
+                showToast("当前对话暂无可提炼的互动内容")
+                return
+            }
+            msgs.takeLast(16).joinToString("\n\n") { m ->
+                val speaker = if (m.role == "user") "【用户/对手戏】" else "【回复/剧情】"
+                "$speaker\n${m.fullTextContent.ifBlank { m.content }.trim()}"
+            }
+        }
+
+        _creationStudioState.update { it.copy(extractingMemoryCharacterId = characterId) }
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val extracted = CharacterCreationService.extractNewCharacterMemories(
+                    aiClient = aiClient,
+                    settings = _uiState.value.settings,
+                    character = card,
+                    dialogueTranscript = transcript,
+                    sourceSessionId = activeSession?.id,
+                )
+                if (extracted.isNotEmpty()) {
+                    for (mem in extracted) {
+                        knowledgeDb.upsertCharacterMemory(mem)
+                    }
+                    val chars = knowledgeDb.loadAllCharacters()
+                    withContext(Dispatchers.Main) {
+                        _creationStudioState.update { it.copy(characters = chars, extractingMemoryCharacterId = null) }
+                        showToast("已为「${card.name}」整理并新增 ${extracted.size} 条关键记忆")
+                    }
+                } else {
+                    withContext(Dispatchers.Main) {
+                        _creationStudioState.update { it.copy(extractingMemoryCharacterId = null) }
+                        showToast("未发现需要新增的不重复关键记忆")
+                    }
+                }
+            } catch (e: CancellationException) {
+                withContext(Dispatchers.Main) {
+                    _creationStudioState.update { it.copy(extractingMemoryCharacterId = null) }
+                }
+                throw e
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    _creationStudioState.update { it.copy(extractingMemoryCharacterId = null) }
+                    showToast("记忆提炼失败：${e.message ?: "请检查网络或账号配置"}")
+                }
+            }
+        }
+    }
+
+    fun saveCreationGroup(group: CreationGroup) {
+        val updated = group.copy(updatedAt = System.currentTimeMillis())
+        viewModelScope.launch(Dispatchers.IO) {
+            knowledgeDb.upsertCreationGroup(updated)
+            val groups = knowledgeDb.loadAllCreationGroups()
+            withContext(Dispatchers.Main) {
+                _creationStudioState.update { it.copy(creationGroups = groups) }
+                showToast("创作分组「${updated.name}」已保存")
+            }
+        }
+    }
+
+    fun deleteCreationGroup(groupId: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            knowledgeDb.deleteCreationGroup(groupId)
+            val groups = knowledgeDb.loadAllCreationGroups()
+            val loreMap = knowledgeDb.loadAllWorldbookEntriesByGroup()
+            val bindings = knowledgeDb.loadAllSessionBindings()
+            withContext(Dispatchers.Main) {
+                _creationStudioState.update { cur ->
+                    cur.copy(
+                        creationGroups = groups,
+                        worldbookByGroupId = loreMap,
+                        bindingsBySessionId = bindings,
+                        pendingNewSessionBinding = cur.pendingNewSessionBinding?.takeIf { it.groupId != groupId },
+                    )
+                }
+                showToast("已删除创作分组")
+            }
+        }
+    }
+
+    fun saveWorldbookEntry(entry: WorldbookEntry) {
+        val updated = entry.copy(updatedAt = System.currentTimeMillis())
+        viewModelScope.launch(Dispatchers.IO) {
+            knowledgeDb.upsertWorldbookEntry(updated)
+            val loreMap = knowledgeDb.loadAllWorldbookEntriesByGroup()
+            val groups = knowledgeDb.loadAllCreationGroups()
+            withContext(Dispatchers.Main) {
+                _creationStudioState.update { it.copy(worldbookByGroupId = loreMap, creationGroups = groups) }
+                showToast("世界书词条「${updated.title}」已保存")
+            }
+        }
+    }
+
+    fun deleteWorldbookEntry(entryId: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            knowledgeDb.deleteWorldbookEntry(entryId)
+            val loreMap = knowledgeDb.loadAllWorldbookEntriesByGroup()
+            withContext(Dispatchers.Main) {
+                _creationStudioState.update { it.copy(worldbookByGroupId = loreMap) }
+            }
+        }
+    }
+
+    suspend fun previewLocalKnowledge(
+        groupId: String?,
+        queryText: String,
+        forCharacterId: String?,
+    ): KnowledgeRetrievalResult = withContext(Dispatchers.IO) {
+        val snap = _creationStudioState.value
+        val entries = if (groupId != null) snap.worldbookByGroupId[groupId].orEmpty() else emptyList()
+        val character = snap.characterById(forCharacterId)
+        knowledgeDb.retrieveKnowledge(
+            queryText = queryText,
+            recentContextText = "",
+            groupEntries = entries,
+            forCharacter = character,
+        )
+    }
+
+    fun startNewCharacterSession(characterId: String, groupId: String? = null) {
+        val charCard = _creationStudioState.value.characterById(characterId) ?: return
+        newChat(silentIfAlreadyNew = true)
+        _creationStudioState.update { cur ->
+            cur.copy(
+                pendingNewSessionBinding = SessionCreationBinding(
+                    sessionId = NEW_CHAT_DRAFT_KEY,
+                    mode = SessionRoleMode.CHARACTER_CHAT,
+                    groupId = groupId,
+                    characterId = characterId,
+                )
+            )
+        }
+        showToast("已进入角色「${charCard.name}」对话模式")
+    }
+
+    fun startNewCreationSession(groupId: String) {
+        val group = _creationStudioState.value.groupById(groupId) ?: return
+        newChat(silentIfAlreadyNew = true)
+        _creationStudioState.update { cur ->
+            cur.copy(
+                pendingNewSessionBinding = SessionCreationBinding(
+                    sessionId = NEW_CHAT_DRAFT_KEY,
+                    mode = SessionRoleMode.CREATION_SESSION,
+                    groupId = groupId,
+                    characterId = null,
+                )
+            )
+        }
+        showToast("已新建「${group.name}」创作主会话（支持调用角色对话接口）")
+    }
+
+    fun insertCharacterMentionToDraft(characterName: String) {
+        val cur = _composerDraft.value.text
+        val mention = "@$characterName "
+        if (cur.contains("@$characterName")) return
+        val next = if (cur.isEmpty() || cur.endsWith(" ") || cur.endsWith("\n")) "$cur$mention" else "$cur $mention"
+        updateComposerText(next)
+    }
+
+    /**
+     * Two-stage Creation Director -> Isolated Character Dialogue API -> Narrative Synthesis execution engine.
+     */
+    private suspend fun executeCreationDirectorTurn(
+        generation: Long,
+        sessionId: String,
+        assistantId: String,
+        initialDraft: ChatMessage,
+        currentHistory: List<ChatMessage>,
+        currentQuestion: ChatMessage,
+        latestReminder: String?,
+        wantsTitle: Boolean,
+        settings: AppSettings,
+        group: CreationGroup,
+        cast: List<CharacterCard>,
+        groupLore: List<WorldbookEntry>,
+    ) {
+        val protocol = settings.effectiveProtocol
+        val baseUrl = settings.effectiveBaseUrl
+        val secret = settings.effectiveSecret
+        val useAccount = settings.isUsingDeepSeekAccount
+        val model = settings.effectiveModel(settings.thinkingEnabled)
+
+        val recentTailText = currentHistory.takeLast(4).joinToString("\n") { it.fullTextContent.ifBlank { it.content } }
+        val directorRetrieval = withContext(Dispatchers.IO) {
+            knowledgeDb.retrieveKnowledge(
+                queryText = currentQuestion.content,
+                recentContextText = recentTailText,
+                groupEntries = groupLore,
+                forCharacter = null,
+            )
+        }
+        val directorSysPrompt = CharacterCreationService.buildCreationDirectorSystemPrompt(
+            baseSystemPrompt = settings.systemPrompt,
+            group = group,
+            cast = cast,
+            pinnedDirectorLore = directorRetrieval.pinnedLore,
+        )
+        val directorKnowledgePrefix = CharacterCreationService.buildDirectorTurnKnowledgePrefix(directorRetrieval)
+
+        val qBase = if (!initialDraft.recalledMemory?.blockText.isNullOrBlank()) {
+            val b = initialDraft.recalledMemory!!.blockText!!
+            currentQuestion.copy(content = if (currentQuestion.content.isBlank()) b else "$b\n\n${currentQuestion.content}")
+        } else currentQuestion
+        val qPass1 = if (directorKnowledgePrefix.isNotBlank()) {
+            qBase.copy(content = if (qBase.content.isBlank()) directorKnowledgePrefix else "$directorKnowledgePrefix\n\n${qBase.content}")
+        } else qBase
+
+        var omitExtendedFor1M = !settings.searchEnabled && (sessionId in sessionsRequiring1M)
+        if (!omitExtendedFor1M && !settings.searchEnabled && !Regex("https?://", RegexOption.IGNORE_CASE).containsMatchIn(qPass1.content)) {
+            val stats = ContextCompaction.inspectContextStats(currentHistory, loadedSessionById(sessionId)?.compactions, loadedSessionById(sessionId)?.compactionsUpdatedAt)
+            if (stats.effectiveTokens + ContextCompaction.estimateTextTokens(qPass1.content) >= ContextCompaction.PROACTIVE_1M_TOKEN_THRESHOLD) {
+                omitExtendedFor1M = true
+                sessionsRequiring1M.add(sessionId)
+            }
+        }
+
+        // --- Pass 1: Director Planning / Direct Response / `<call_character>` Emission ---
+        val pass1RawText = StringBuilder()
+        val pass1Thinking = StringBuilder()
+        var thinkingStartMs: Long? = null
+        var thinkingElapsedSec: Double? = null
+        var pendingTitle: String? = null
+        var lastUsage: MessageTokenUsage? = null
+        var lastStopReason: String? = null
+        var lastPublishMs = 0L
+
+        fun buildLiveSnapshot(visibleText: String, status: ReplyStatus = ReplyStatus.STREAMING): ChatMessage {
+            val blocks = ArrayList<ReplyBlock>(2)
+            if (pass1Thinking.isNotEmpty()) {
+                blocks.add(
+                    ReplyBlock.Thinking(
+                        text = pass1Thinking.toString(),
+                        startedAtMs = thinkingStartMs,
+                        endedAtMs = if (visibleText.isNotEmpty() || status != ReplyStatus.STREAMING) System.currentTimeMillis() else null,
+                        elapsedSeconds = thinkingElapsedSec,
+                    )
+                )
+            }
+            if (visibleText.isNotEmpty()) {
+                blocks.add(ReplyBlock.Text(text = visibleText))
+            }
+            return initialDraft.copy(
+                content = visibleText,
+                reasoning = pass1Thinking.toString(),
+                thinkingSeconds = thinkingElapsedSec,
+                blocks = blocks,
+                usage = lastUsage ?: initialDraft.usage,
+                stopReason = lastStopReason,
+                status = status,
+            )
+        }
+
+        val pass1Params = StreamChatParams(
+            protocol = protocol,
+            baseUrl = baseUrl,
+            secret = secret,
+            useAccount = useAccount,
+            model = model,
+            systemPrompt = directorSysPrompt,
+            history = currentHistory,
+            compactions = loadedSessionById(sessionId)?.compactions,
+            question = qPass1,
+            prefixReply = null,
+            thinkingEnabled = settings.thinkingEnabled,
+            searchEnabled = settings.searchEnabled,
+            wantsTitle = wantsTitle,
+            latestReminder = latestReminder,
+            omitExtendedFor1M = omitExtendedFor1M,
+            imageCap = AiStreamClient.MAX_REQUEST_IMAGES,
+            rejectedImageIds = rejectedHistoryImages.toSet(),
+        )
+
+        class EarlyCharacterCutoverException : Exception()
+
+        try {
+            withContext(streamWorkDispatcher) {
+                aiClient.streamChat(pass1Params).collect { ev ->
+                    if (activeStreamGeneration.get() != generation) throw CancellationException()
+                    when (ev) {
+                        is StreamEvent.BlockStart -> {
+                            if (ev.block is ReplyBlock.Thinking) {
+                                if (thinkingStartMs == null) thinkingStartMs = System.currentTimeMillis()
+                                if (ev.block.text.isNotEmpty()) pass1Thinking.append(ev.block.text)
+                            } else if (ev.block is ReplyBlock.Text && ev.block.text.isNotEmpty()) {
+                                pass1RawText.append(ev.block.text)
+                            }
+                        }
+                        is StreamEvent.ThinkingDelta -> {
+                            if (thinkingStartMs == null) thinkingStartMs = System.currentTimeMillis()
+                            pass1Thinking.append(ev.text)
+                        }
+                        is StreamEvent.BlockStop -> {
+                            if (thinkingStartMs != null && thinkingElapsedSec == null && pass1Thinking.isNotEmpty()) {
+                                thinkingElapsedSec = ((System.currentTimeMillis() - thinkingStartMs!!) / 1000.0).coerceAtLeast(0.1)
+                            }
+                        }
+                        is StreamEvent.TextDelta -> {
+                            pass1RawText.append(ev.text)
+                        }
+                        is StreamEvent.Meta -> {
+                            if (!ev.stopReason.isNullOrBlank()) lastStopReason = ev.stopReason
+                            if (!ev.title.isNullOrBlank()) pendingTitle = ev.title
+                        }
+                        is StreamEvent.Usage -> {
+                            lastUsage = MessageTokenUsage(
+                                inputTokens = ev.inputTokens ?: lastUsage?.inputTokens,
+                                outputTokens = ev.outputTokens ?: lastUsage?.outputTokens,
+                                cachedInputTokens = ev.cachedInputTokens ?: lastUsage?.cachedInputTokens,
+                            )
+                        }
+                        else -> Unit
+                    }
+
+                    val fullRaw = pass1RawText.toString()
+                    if (CharacterCreationService.shouldCutoverToCharacterExecution(fullRaw)) {
+                        throw EarlyCharacterCutoverException()
+                    }
+                    val nowMs = System.currentTimeMillis()
+                    if (nowMs - lastPublishMs >= 32L) {
+                        lastPublishMs = nowMs
+                        val safeVisible = CharacterCreationService.visibleDirectorStreamPrefix(fullRaw)
+                        _liveReply.value = buildLiveSnapshot(safeVisible)
+                    }
+                }
+            }
+        } catch (_: EarlyCharacterCutoverException) {
+            // Cutover cleanly right after `</call_character>` finished!
+        }
+
+        if (activeStreamGeneration.get() != generation) return
+
+        val (preNarrative, parsedCalls) = CharacterCreationService.extractCharacterCalls(pass1RawText.toString())
+
+        // If the Director answered directly without invoking any character, finalize Pass 1 immediately (0 extra latency!)
+        if (parsedCalls.isEmpty()) {
+            val cleanDirect = CharacterCreationService.visibleDirectorStreamPrefix(pass1RawText.toString()).trim()
+            val finalTitle = pendingTitle ?: if (wantsTitle) {
+                currentQuestion.content.replace(Regex("""\s+"""), " ").trim().take(24).ifEmpty { group.name }
+            } else null
+            val doneDraft = buildLiveSnapshot(cleanDirect, status = ReplyStatus.DONE)
+            _liveReply.value = null
+            commitLiveReply(sessionId, doneDraft, title = finalTitle)
+            if (!_uiState.value.settings.ttsMuted && _uiState.value.activeSessionId == sessionId && cleanDirect.isNotBlank()) {
+                speechService.toggleSpeak(doneDraft.id, cleanDirect, _uiState.value.settings) { showToast(it) }
+            }
+            return
+        }
+
+        // Freeze pre-invocation visible text while characters respond
+        _liveReply.value = buildLiveSnapshot(preNarrative)
+
+        // --- Stage 2: Execute Isolated Character Dialogue API Calls Live ---
+        val completedResponses = mutableListOf<Pair<CharacterCard, String>>()
+        val liveRecords = ArrayList<CharacterInvocationRecord>(parsedCalls.size)
+
+        fun publishInvocationRecords() {
+            val copyList = liveRecords.toList()
+            _creationStudioState.update { cur ->
+                cur.copy(invocationsByMessageId = cur.invocationsByMessageId + (assistantId to copyList))
+            }
+        }
+
+        for ((seqIdx, call) in parsedCalls.withIndex()) {
+            if (activeStreamGeneration.get() != generation) return
+            val latestCast = _creationStudioState.value.let { snap ->
+                group.characterIds.mapNotNull { snap.characterById(it) }.ifEmpty { cast }
+            }
+            val matchedChar = CharacterCreationService.matchCharacterInCast(call.characterName, latestCast)
+                ?: latestCast.first()
+
+            val recordId = UUID.randomUUID().toString()
+            var record = CharacterInvocationRecord(
+                id = recordId,
+                sessionId = sessionId,
+                assistantMessageId = assistantId,
+                characterId = matchedChar.id,
+                characterName = matchedChar.name,
+                avatarPreset = matchedChar.avatarPreset,
+                avatarUri = matchedChar.avatarUri,
+                injectedKnowledge = call.injectedKnowledge,
+                promptToCharacter = call.promptToCharacter,
+                characterReply = "",
+                status = CharacterCallStatus.STREAMING,
+                seqOrder = seqIdx,
+            )
+            liveRecords.add(record)
+            val recPos = liveRecords.lastIndex
+            publishInvocationRecords()
+
+            var lastCharUiUpdateMs = 0L
+            try {
+                val outcome = withContext(Dispatchers.IO) {
+                    CharacterCreationService.invokeCharacterDialogue(
+                        aiClient = aiClient,
+                        knowledgeDb = knowledgeDb,
+                        settings = _uiState.value.settings,
+                        character = matchedChar,
+                        group = group,
+                        groupWorldbook = groupLore,
+                        injectedKnowledge = call.injectedKnowledge,
+                        promptToCharacter = call.promptToCharacter,
+                        onDelta = { partial ->
+                            val now = System.currentTimeMillis()
+                            if (now - lastCharUiUpdateMs >= 40L) {
+                                lastCharUiUpdateMs = now
+                                record = record.copy(characterReply = partial)
+                                liveRecords[recPos] = record
+                                publishInvocationRecords()
+                            }
+                        },
+                    )
+                }
+                record = record.copy(
+                    characterReply = outcome.replyText,
+                    recalledMemoriesUsed = outcome.retrieval.pinnedMemories.size + outcome.retrieval.recalledMemories.size,
+                    triggeredLoreTitles = outcome.retrieval.allMatchedLoreTitles,
+                    status = CharacterCallStatus.DONE,
+                    elapsedMs = outcome.elapsedMs,
+                )
+                liveRecords[recPos] = record
+                publishInvocationRecords()
+                withContext(Dispatchers.IO) { knowledgeDb.upsertCharacterCall(record) }
+                completedResponses.add(matchedChar to outcome.replyText)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                record = record.copy(
+                    characterReply = "（角色对话接口调用异常：${e.message ?: "网络波动"}）",
+                    status = CharacterCallStatus.ERROR,
+                )
+                liveRecords[recPos] = record
+                publishInvocationRecords()
+                withContext(Dispatchers.IO) { knowledgeDb.upsertCharacterCall(record) }
+            }
+        }
+
+        if (activeStreamGeneration.get() != generation) return
+
+        // --- Pass 2: Director Final Narrative Synthesis Using Character Dialogue Responses ---
+        val characterFeedbackBlock = completedResponses.joinToString("\n\n") { (charCard, replyText) ->
+            "<character_response name=\"${charCard.name}\">\n$replyText\n</character_response>"
+        }
+        val synthesisPrompt = buildString {
+            append(qPass1.content).append("\n\n")
+            if (preNarrative.isNotBlank()) {
+                append("【你已写出的开场铺垫（请自然续接其后，不要重复抄写这段开场）】\n")
+                append(preNarrative).append("\n\n")
+            }
+            append("【角色对话接口真实返回结果】\n")
+            append(characterFeedbackBlock).append("\n\n")
+            append("请综合以上角色真实回应中的语气、口癖、神态动作与态度立场，直接输出完整连贯的最终正文内容（严禁再输出任何 `<call_character>` 或 `<character_response>` XML 标签）。")
+        }
+
+        val pass2Buf = StringBuilder()
+        if (preNarrative.isNotBlank()) {
+            pass2Buf.append(preNarrative).append("\n\n")
+        }
+        val pass2BaseLen = pass2Buf.length
+
+        val pass2Params = StreamChatParams(
+            protocol = protocol,
+            baseUrl = baseUrl,
+            secret = secret,
+            useAccount = useAccount,
+            model = model,
+            systemPrompt = directorSysPrompt,
+            history = currentHistory,
+            compactions = loadedSessionById(sessionId)?.compactions,
+            question = currentQuestion.copy(content = synthesisPrompt),
+            prefixReply = null,
+            thinkingEnabled = false, // Director already planned in Pass 1; stream crisp synthesis immediately!
+            searchEnabled = false,
+            wantsTitle = wantsTitle && pendingTitle.isNullOrBlank(),
+            latestReminder = latestReminder,
+            omitExtendedFor1M = omitExtendedFor1M,
+            imageCap = AiStreamClient.MAX_REQUEST_IMAGES,
+            rejectedImageIds = rejectedHistoryImages.toSet(),
+        )
+
+        withContext(streamWorkDispatcher) {
+            aiClient.streamChat(pass2Params).collect { ev ->
+                if (activeStreamGeneration.get() != generation) throw CancellationException()
+                when (ev) {
+                    is StreamEvent.BlockStart -> {
+                        if (ev.block is ReplyBlock.Text && ev.block.text.isNotEmpty()) {
+                            pass2Buf.append(ev.block.text)
+                        }
+                    }
+                    is StreamEvent.TextDelta -> {
+                        pass2Buf.append(ev.text)
+                    }
+                    is StreamEvent.Meta -> {
+                        if (!ev.stopReason.isNullOrBlank()) lastStopReason = ev.stopReason
+                        if (!ev.title.isNullOrBlank()) pendingTitle = ev.title
+                    }
+                    is StreamEvent.Usage -> {
+                        lastUsage = MessageTokenUsage(
+                            inputTokens = (lastUsage?.inputTokens ?: 0) + (ev.inputTokens ?: 0),
+                            outputTokens = (lastUsage?.outputTokens ?: 0) + (ev.outputTokens ?: 0),
+                            cachedInputTokens = (lastUsage?.cachedInputTokens ?: 0) + (ev.cachedInputTokens ?: 0),
+                        )
+                    }
+                    else -> Unit
+                }
+                val nowMs = System.currentTimeMillis()
+                if (nowMs - lastPublishMs >= 32L) {
+                    lastPublishMs = nowMs
+                    val clean = CharacterCreationService.visibleDirectorStreamPrefix(pass2Buf.toString())
+                    _liveReply.value = buildLiveSnapshot(clean)
+                }
+            }
+        }
+
+        if (activeStreamGeneration.get() != generation) return
+
+        val finalAnswer = if (pass2Buf.length > pass2BaseLen) {
+            CharacterCreationService.visibleDirectorStreamPrefix(pass2Buf.toString()).trim()
+        } else {
+            completedResponses.joinToString("\n\n") { (c, r) -> "**${c.name}**：$r" }
+        }
+        val finalTitle = pendingTitle ?: if (wantsTitle) {
+            currentQuestion.content.replace(Regex("""\s+"""), " ").trim().take(24).ifEmpty { group.name }
+        } else null
+        val doneDraft = buildLiveSnapshot(finalAnswer, status = ReplyStatus.DONE)
+        _liveReply.value = null
+        commitLiveReply(sessionId, doneDraft, title = finalTitle)
+
+        if (!_uiState.value.settings.ttsMuted && _uiState.value.activeSessionId == sessionId && finalAnswer.isNotBlank()) {
+            speechService.toggleSpeak(doneDraft.id, finalAnswer, _uiState.value.settings) { showToast(it) }
+        }
+        viewModelScope.launch {
+            delay(2500)
+            refreshBalance(force = true)
+        }
     }
 
     override fun onCleared() {

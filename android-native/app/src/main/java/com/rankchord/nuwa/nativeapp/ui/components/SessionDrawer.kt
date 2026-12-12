@@ -245,6 +245,7 @@ fun SessionDrawer(
     onBatchDelete: (Set<String>) -> Unit,
     onOpenSettings: () -> Unit,
     onOpenBalance: () -> Unit,
+    headerContent: (@Composable () -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val palette = LocalNuwaPalette.current
@@ -513,33 +514,52 @@ fun SessionDrawer(
                     }
                 }
                 totalSessionCount == 0 -> {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(horizontal = 24.dp)
-                            .padding(bottom = emptyBottomPad),
+                    LazyColumn(
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(
+                            start = 12.dp,
+                            end = 12.dp,
+                            top = 4.dp,
+                            bottom = emptyBottomPad,
+                        ),
                         horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterVertically),
                     ) {
-                        Text(L10n.t("emptyTitle", locale), fontSize = 16.sp, fontWeight = FontWeight.Medium, color = palette.labelPrimary)
-                        Text(
-                            text = L10n.t("emptySubtitle", locale),
-                            fontSize = 14.sp,
-                            color = palette.labelTertiary,
-                            textAlign = TextAlign.Center,
-                            lineHeight = 20.sp,
-                        )
-                        Spacer(modifier = Modifier.height(6.dp))
-                        Box(
-                            modifier = Modifier
-                                .heightIn(min = 40.dp)
-                                .clip(CircleShape)
-                                .background(palette.brand)
-                                .clickable(onClick = onNewChat)
-                                .padding(horizontal = 20.dp, vertical = 10.dp),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text(L10n.t("newChat", locale), fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
+                        if (!multiSelectMode && searchQuery.isBlank() && headerContent != null) {
+                            item(key = "__character_creation_hub_empty__", contentType = "studio_hub") {
+                                Box(modifier = Modifier.fillMaxWidth().padding(bottom = 16.dp)) {
+                                    headerContent()
+                                }
+                            }
+                        }
+                        item(key = "__empty_placeholder__", contentType = "empty_state") {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 28.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Text(L10n.t("emptyTitle", locale), fontSize = 16.sp, fontWeight = FontWeight.Medium, color = palette.labelPrimary)
+                                Text(
+                                    text = L10n.t("emptySubtitle", locale),
+                                    fontSize = 14.sp,
+                                    color = palette.labelTertiary,
+                                    textAlign = TextAlign.Center,
+                                    lineHeight = 20.sp,
+                                )
+                                Spacer(modifier = Modifier.height(6.dp))
+                                Box(
+                                    modifier = Modifier
+                                        .heightIn(min = 40.dp)
+                                        .clip(CircleShape)
+                                        .background(palette.brand)
+                                        .clickable(onClick = onNewChat)
+                                        .padding(horizontal = 20.dp, vertical = 10.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(L10n.t("newChat", locale), fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
+                                }
+                            }
                         }
                     }
                 }
@@ -565,6 +585,11 @@ fun SessionDrawer(
                         ),
                         verticalArrangement = Arrangement.spacedBy(2.dp),
                     ) {
+                        if (!multiSelectMode && searchQuery.isBlank() && headerContent != null) {
+                            item(key = "__character_creation_hub__", contentType = "studio_hub") {
+                                headerContent()
+                            }
+                        }
                         items(
                             items = snapshot.rows,
                             key = { it.key },

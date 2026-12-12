@@ -165,7 +165,11 @@ import com.rankchord.nuwa.nativeapp.model.NuwaDefaults
 import com.rankchord.nuwa.nativeapp.model.NuwaVisualTier
 import com.rankchord.nuwa.nativeapp.model.ReplyPresentation
 import com.rankchord.nuwa.nativeapp.model.AppSettings
+import com.rankchord.nuwa.nativeapp.model.CharacterCard
+import com.rankchord.nuwa.nativeapp.model.CreationGroup
+import com.rankchord.nuwa.nativeapp.model.CreationStudioUiState
 import com.rankchord.nuwa.nativeapp.model.ReplyStep
+import com.rankchord.nuwa.nativeapp.model.SessionRoleMode
 import com.rankchord.nuwa.nativeapp.model.SessionSummary
 import com.rankchord.nuwa.nativeapp.model.WebSearchResultItem
 import com.rankchord.nuwa.nativeapp.service.AttachmentStore
@@ -198,6 +202,7 @@ import com.rankchord.nuwa.nativeapp.ui.components.ThinkingDisplayMode
 import com.rankchord.nuwa.nativeapp.ui.components.resolveThinkingDisplayMode
 import com.rankchord.nuwa.nativeapp.ui.components.SearchSourcesSheet
 import com.rankchord.nuwa.nativeapp.ui.components.SearchSourcesSummaryButton
+import com.rankchord.nuwa.nativeapp.ui.components.DrawerRow
 import com.rankchord.nuwa.nativeapp.ui.components.SessionDrawer
 import com.rankchord.nuwa.nativeapp.ui.components.copyToClipboard
 import com.rankchord.nuwa.nativeapp.ui.components.markdownBlockTopGapDp
@@ -333,6 +338,7 @@ private class CachedStaticMessageRows(
     val compactProgress: CompactionProgress?,
     val thinkingExpanded: Boolean,
     val classicUi: Boolean,
+    val hasCharCalls: Boolean,
     val rows: List<ChatListRow>,
 )
 
@@ -347,6 +353,7 @@ private fun buildFlatChatRowsMemoized(
     alwaysExpandThinking: Boolean = false,
     classicUi: Boolean = false,
     disclosureOverrides: Map<String, ThinkingDisplayMode> = emptyMap(),
+    hasCharacterCallMessageIds: Set<String> = emptySet(),
 ): List<ChatListRow> {
     if (messages.isEmpty()) {
         cache.clear()
@@ -375,6 +382,7 @@ private fun buildFlatChatRowsMemoized(
             false
         }
 
+        val hasCharCalls = msg.id in hasCharacterCallMessageIds
         val cached = cache[msg.id]
         if (cached != null &&
             cached.message === msg &&
@@ -384,7 +392,8 @@ private fun buildFlatChatRowsMemoized(
             cached.isLast == isLast &&
             cached.compactProgress == effectiveCompact &&
             cached.thinkingExpanded == thinkingExpanded &&
-            cached.classicUi == classicUi
+            cached.classicUi == classicUi &&
+            cached.hasCharCalls == hasCharCalls
         ) {
             rows.addAll(cached.rows)
             return@forEachIndexed
@@ -401,7 +410,8 @@ private fun buildFlatChatRowsMemoized(
         } else {
             val nonNullPres = pres!!
             val compactingBefore = isLast && msg.isStreaming && effectiveCompact != null
-            val showHeader = msg.recalledMemory != null ||
+            val showHeader = hasCharCalls ||
+                msg.recalledMemory != null ||
                 nonNullPres.hasDisclosure ||
                 nonNullPres.steps.isNotEmpty() ||
                 (nonNullPres.answer.isEmpty() && (compactingBefore || msg.isStreaming))
@@ -505,6 +515,7 @@ private fun buildFlatChatRowsMemoized(
             compactProgress = effectiveCompact,
             thinkingExpanded = thinkingExpanded,
             classicUi = classicUi,
+            hasCharCalls = hasCharCalls,
             rows = msgRows,
         )
         rows.addAll(msgRows)
@@ -531,6 +542,7 @@ fun ChatScreen(
 ) {
     val state by viewModel.uiState.collectAsState()
     val speechState by viewModel.speechState.collectAsState()
+    val studioState by viewModel.creationStudioState.collectAsState()
     val palette = LocalNuwaPalette.current
     val scope = rememberCoroutineScope()
     val keyboard = LocalSoftwareKeyboardController.current
@@ -551,6 +563,27 @@ fun ChatScreen(
     var previewBitmap by remember { mutableStateOf<Bitmap?>(null) }
     var renameTarget by remember { mutableStateOf<SessionSummary?>(null) }
     var billingEstimateToShow by remember { mutableStateOf<ReplyBillingEstimate?>(null) }
+
+    // Standalone Character Card & Creation Group / Worldbook modal states
+    var showCharacterSheet by remember { mutableStateOf(false) }
+    var editingCharacterTarget by remember { mutableStateOf<CharacterCard?>(null) }
+    var createCharacterImmediately by remember { mutableStateOf(false) }
+    var attachCharacterToGroupId by remember { mutableStateOf<String?>(null) }
+    var showCreationGroupSheet by remember { mutableStateOf(false) }
+    var editingCreationGroupTarget by remember { mutableStateOf<CreationGroup?>(null) }
+    var newInGroupChoiceTarget by remember { mutableStateOf<CreationGroup?>(null) }
+
+    fun openCharacterStudio(target: CharacterCard?, createImmediately: Boolean = false, attachGroupId: String? = null) {
+        editingCharacterTarget = target
+        createCharacterImmediately = createImmediately
+        attachCharacterToGroupId = attachGroupId
+        showCharacterSheet = true
+    }
+
+    fun openCreationGroupStudio(target: CreationGroup?) {
+        editingCreationGroupTarget = target
+        showCreationGroupSheet = true
+    }
 
     // Intercept Back for transient composer/inline-edit panels before MainActivity's root moveTaskToBack(true).
     BackHandler(enabled = editingMessageId != null) {
@@ -634,6 +667,7 @@ fun ChatScreen(
         val renderDrawer: @Composable () -> Unit = {
             SessionDrawerHost(
                 viewModel = viewModel,
+                studioState = studioState,
                 settings = state.settings,
                 onNewChat = {
                     viewModel.newChat()
@@ -675,6 +709,28 @@ fun ChatScreen(
                         onOpenUrl(NuwaDefaults.DEEPSEEK_TOP_UP_URL)
                     }
                 },
+                onOpenCharacterHub = { target ->
+                    openCharacterStudio(target = target, createImmediately = false)
+                },
+                onCreateCharacter = { groupId ->
+                    openCharacterStudio(target = null, createImmediately = true, attachGroupId = groupId)
+                },
+                onStartCharacterChat = { charId, groupId ->
+                    focusManager.clearFocus(force = true)
+                    keyboard?.hide()
+                    editingMessageId = null
+                    viewModel.startNewCharacterSession(charId, groupId)
+                    if (!isWide) closeDrawer()
+                },
+                onOpenCreationGroupSheet = { group ->
+                    openCreationGroupStudio(group)
+                },
+                onOpenNewInGroupChoice = { group ->
+                    newInGroupChoiceTarget = group
+                },
+                onSeedDemoProject = {
+                    viewModel.seedDemoCreationProject()
+                },
                 modifier = Modifier.width(drawerWidthDp),
             )
         }
@@ -690,6 +746,7 @@ fun ChatScreen(
                 ChatMainSurface(
                     viewModel = viewModel,
                     state = state,
+                    studioState = studioState,
                     speechState = speechState,
                     isWide = true,
                     drawerProgress = drawerProgress,
@@ -703,6 +760,8 @@ fun ChatScreen(
                     onCloseDrawer = { wideSidebarOpen = false },
                     onOpenSettings = onOpenSettings,
                     onOpenContextSheet = onOpenContextSheet,
+                    onOpenCharacterHub = { openCharacterStudio(it) },
+                    onOpenCreationGroupSheet = { openCreationGroupStudio(it) },
                     onOpenSources = { list, hi ->
                         searchSourcesHighlightIndex = hi
                         searchSourcesToShow = list
@@ -718,7 +777,12 @@ fun ChatScreen(
                 )
             }
         } else {
-            val swipeEnabled = editingMessageId == null && previewBitmap == null && billingEstimateToShow == null
+            val swipeEnabled = editingMessageId == null &&
+                previewBitmap == null &&
+                billingEstimateToShow == null &&
+                !showCharacterSheet &&
+                !showCreationGroupSheet &&
+                newInGroupChoiceTarget == null
             val isSmooth = visualTier == NuwaVisualTier.SMOOTH
             val effectiveParallaxPx = if (isSmooth) with(density) { 16.dp.toPx() } else parallaxPx
             // Stationary gesture container: handles full-screen right-swipe to open drawer AND
@@ -853,6 +917,7 @@ fun ChatScreen(
                 ChatMainSurface(
                     viewModel = viewModel,
                     state = state,
+                    studioState = studioState,
                     speechState = speechState,
                     isWide = false,
                     drawerProgress = drawerProgress,
@@ -866,6 +931,8 @@ fun ChatScreen(
                     onCloseDrawer = { closeDrawer() },
                     onOpenSettings = onOpenSettings,
                     onOpenContextSheet = onOpenContextSheet,
+                    onOpenCharacterHub = { openCharacterStudio(it) },
+                    onOpenCreationGroupSheet = { openCreationGroupStudio(it) },
                     onOpenSources = { list, hi ->
                         searchSourcesHighlightIndex = hi
                         searchSourcesToShow = list
@@ -954,6 +1021,117 @@ fun ChatScreen(
             },
         )
     }
+
+    newInGroupChoiceTarget?.let { group ->
+        val groupChars = remember(group.characterIds, studioState.characters) {
+            group.characterIds.mapNotNull { cid -> studioState.characters.firstOrNull { it.id == cid } }
+        }
+        NewInCreationGroupChoiceDialog(
+            group = group,
+            charactersInGroup = groupChars,
+            allCharacters = studioState.characters,
+            onDismiss = { newInGroupChoiceTarget = null },
+            onStartCreationSession = { gid ->
+                newInGroupChoiceTarget = null
+                focusManager.clearFocus(force = true)
+                keyboard?.hide()
+                editingMessageId = null
+                viewModel.startNewCreationSession(gid)
+                if (drawerProgress.value > 0.01f) closeDrawer()
+            },
+            onStartCharacterChat = { charId, gid ->
+                newInGroupChoiceTarget = null
+                focusManager.clearFocus(force = true)
+                keyboard?.hide()
+                editingMessageId = null
+                viewModel.startNewCharacterSession(charId, gid)
+                if (drawerProgress.value > 0.01f) closeDrawer()
+            },
+            onCreateNewCharacterForGroup = { gid ->
+                newInGroupChoiceTarget = null
+                openCharacterStudio(target = null, createImmediately = true, attachGroupId = gid)
+            },
+        )
+    }
+
+    if (showCharacterSheet) {
+        CharacterStudioSheet(
+            studioState = studioState,
+            initialEditingCharacter = editingCharacterTarget,
+            createNewImmediately = createCharacterImmediately,
+            attachToGroupIdOnSave = attachCharacterToGroupId,
+            hasActiveSessionMessages = !state.activeTimeline?.messages.isNullOrEmpty(),
+            onDismiss = {
+                showCharacterSheet = false
+                editingCharacterTarget = null
+                createCharacterImmediately = false
+                attachCharacterToGroupId = null
+            },
+            onSaveCharacter = { card, attachGid ->
+                viewModel.saveCharacterCard(card = card, attachToGroupId = attachGid)
+            },
+            onDeleteCharacter = { charId ->
+                viewModel.deleteCharacterCard(charId)
+            },
+            onImportAvatarUri = { uri, cb ->
+                viewModel.importCharacterAvatar(uri, cb)
+            },
+            onSaveMemory = { mem ->
+                viewModel.saveCharacterMemory(mem)
+            },
+            onDeleteMemory = { memId ->
+                viewModel.deleteCharacterMemory(memId)
+            },
+            onExtractMemoriesFromSession = { charId ->
+                viewModel.extractCharacterMemoriesFromActiveSession(charId)
+            },
+            onStartChatWithCharacter = { charId ->
+                showCharacterSheet = false
+                focusManager.clearFocus(force = true)
+                keyboard?.hide()
+                editingMessageId = null
+                viewModel.startNewCharacterSession(charId, attachCharacterToGroupId)
+                if (drawerProgress.value > 0.01f) closeDrawer()
+            },
+        )
+    }
+
+    if (showCreationGroupSheet) {
+        CreationGroupWorldbookSheet(
+            studioState = studioState,
+            initialGroup = editingCreationGroupTarget,
+            onDismiss = {
+                showCreationGroupSheet = false
+                editingCreationGroupTarget = null
+            },
+            onSaveGroup = { group ->
+                viewModel.saveCreationGroup(group)
+            },
+            onDeleteGroup = { gid ->
+                viewModel.deleteCreationGroup(gid)
+            },
+            onSaveWorldbookEntry = { entry ->
+                viewModel.saveWorldbookEntry(entry)
+            },
+            onDeleteWorldbookEntry = { eid ->
+                viewModel.deleteWorldbookEntry(eid)
+            },
+            onRequestCreateCharacterForGroup = { gid ->
+                openCharacterStudio(target = null, createImmediately = true, attachGroupId = gid)
+            },
+            onStartCreationSession = { gid ->
+                showCreationGroupSheet = false
+                focusManager.clearFocus(force = true)
+                keyboard?.hide()
+                editingMessageId = null
+                viewModel.startNewCreationSession(gid)
+                if (drawerProgress.value > 0.01f) closeDrawer()
+            },
+            onPreviewKnowledge = { gid, query, charId ->
+                viewModel.previewLocalKnowledge(groupId = gid, queryText = query, forCharacterId = charId)
+            },
+        )
+    }
 }
 
 @Composable
@@ -972,6 +1150,7 @@ private fun DrawerBackHandler(
 @Composable
 private fun SessionDrawerHost(
     viewModel: ChatViewModel,
+    studioState: CreationStudioUiState,
     settings: AppSettings,
     onNewChat: () -> Unit,
     onSelectSession: (String, String?) -> Unit,
@@ -982,9 +1161,18 @@ private fun SessionDrawerHost(
     onShareSession: (SessionSummary) -> Unit,
     onOpenSettings: () -> Unit,
     onOpenBalance: () -> Unit,
+    onOpenCharacterHub: (CharacterCard?) -> Unit,
+    onCreateCharacter: (String?) -> Unit,
+    onStartCharacterChat: (String, String?) -> Unit,
+    onOpenCreationGroupSheet: (CreationGroup?) -> Unit,
+    onOpenNewInGroupChoice: (CreationGroup) -> Unit,
+    onSeedDemoProject: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val drawer by viewModel.drawerState.collectAsState()
+    val allSummaries = remember(drawer.snapshot.version, drawer.snapshot.rows) {
+        drawer.snapshot.rows.mapNotNull { (it as? DrawerRow.Session)?.summary }
+    }
     SessionDrawer(
         snapshot = drawer.snapshot,
         totalSessionCount = drawer.totalSessionCount,
@@ -1007,6 +1195,20 @@ private fun SessionDrawerHost(
         onBatchDelete = viewModel::deleteSessions,
         onOpenSettings = onOpenSettings,
         onOpenBalance = onOpenBalance,
+        headerContent = {
+            DrawerCharacterCreationSection(
+                studioState = studioState,
+                allSummaries = allSummaries,
+                activeSessionId = drawer.activeSessionId,
+                onOpenCharacterHub = onOpenCharacterHub,
+                onCreateCharacter = onCreateCharacter,
+                onStartCharacterChat = onStartCharacterChat,
+                onOpenCreationGroupSheet = onOpenCreationGroupSheet,
+                onOpenNewInGroupChoice = onOpenNewInGroupChoice,
+                onSelectSession = { sid -> onSelectSession(sid, null) },
+                onSeedDemoProject = onSeedDemoProject,
+            )
+        },
         modifier = modifier,
     )
 }
@@ -1192,6 +1394,7 @@ private fun DrawerScrimOverlay(
 private fun ChatMainSurface(
     viewModel: ChatViewModel,
     state: ChatUiState,
+    studioState: CreationStudioUiState,
     speechState: com.rankchord.nuwa.nativeapp.service.SpeechUiState,
     isWide: Boolean,
     drawerProgress: Animatable<Float, *>,
@@ -1205,6 +1408,8 @@ private fun ChatMainSurface(
     onCloseDrawer: () -> Unit,
     onOpenSettings: (SettingsPage) -> Unit,
     onOpenContextSheet: () -> Unit,
+    onOpenCharacterHub: (CharacterCard?) -> Unit,
+    onOpenCreationGroupSheet: (CreationGroup?) -> Unit,
     onOpenSources: (List<WebSearchResultItem>, Int?) -> Unit,
     onPreviewBitmap: (Bitmap?) -> Unit,
     onOpenBilling: (ReplyBillingEstimate) -> Unit,
@@ -1221,6 +1426,7 @@ private fun ChatMainSurface(
     val focusManager = LocalFocusManager.current
     val density = LocalDensity.current
     val locale = state.settings.locale
+    val activeRoleBinding = studioState.activeBinding(state.activeSessionId)
     val isAttachmentPanelOpenState = rememberUpdatedState(isAttachmentPanelOpen)
     val isInlineCameraOpenState = rememberUpdatedState(isInlineCameraOpen)
     val listState = rememberLazyListState()
@@ -1511,11 +1717,29 @@ private fun ChatMainSurface(
                                 }
                             },
                     ) {
-                        AuthenticWelcomeView(
-                            locale = locale,
-                            topClearance = headerTotalHeightDp,
-                            bottomClearance = composerTotalHeightDp,
-                        )
+                        if (activeRoleBinding != null && !isPushingUpNewChat) {
+                            RoleCreationWelcomeOverlay(
+                                binding = activeRoleBinding,
+                                studioState = studioState,
+                                topClearance = headerTotalHeightDp,
+                                bottomClearance = composerTotalHeightDp,
+                                onFillStarterPrompt = { prompt ->
+                                    viewModel.updateComposerText(prompt)
+                                },
+                                onOpenCharacterCard = { ch ->
+                                    onOpenCharacterHub(ch)
+                                },
+                                onOpenWorldbook = { grp ->
+                                    onOpenCreationGroupSheet(grp)
+                                },
+                            )
+                        } else {
+                            AuthenticWelcomeView(
+                                locale = locale,
+                                topClearance = headerTotalHeightDp,
+                                bottomClearance = composerTotalHeightDp,
+                            )
+                        }
                     }
                 }
 
@@ -1523,6 +1747,7 @@ private fun ChatMainSurface(
                 if (showTimelineLayer) {
                     ChatTimelinePane(
                         viewModel = viewModel,
+                        studioState = studioState,
                         listState = listState,
                         windowState = windowState,
                         timeline = displayTimeline,
@@ -1636,13 +1861,28 @@ private fun ChatMainSurface(
                 }
             }
 
+            val pendingRoleTitle = remember(activeRoleBinding, studioState.characters, studioState.creationGroups) {
+                when (activeRoleBinding?.mode) {
+                    SessionRoleMode.CHARACTER_CHAT -> {
+                        val ch = activeRoleBinding.characterId?.let { cid -> studioState.characters.firstOrNull { it.id == cid } }
+                        if (ch != null) "角色 · ${ch.name}" else ""
+                    }
+                    SessionRoleMode.CREATION_SESSION -> {
+                        val grp = activeRoleBinding.groupId?.let { gid -> studioState.creationGroups.firstOrNull { it.id == gid } }
+                        if (grp != null) "创作 · ${grp.name}" else ""
+                    }
+                    null -> ""
+                }
+            }
+
             NuwaFloatingHeader(
                 isWide = isWide,
-                hasMessages = hasMessages || isPushingUpNewChat,
-                sessionTitle = if (isPushingUpNewChat) {
-                    frozenOutgoingTitle
-                } else {
-                    state.activeSession?.title?.ifBlank { L10n.t("untitledChat", locale) } ?: ""
+                hasMessages = hasMessages || isPushingUpNewChat || pendingRoleTitle.isNotBlank(),
+                sessionTitle = when {
+                    isPushingUpNewChat -> frozenOutgoingTitle
+                    state.activeSession != null -> state.activeSession.title.ifBlank { L10n.t("untitledChat", locale) }
+                    pendingRoleTitle.isNotBlank() -> pendingRoleTitle
+                    else -> ""
                 },
                 titlePushOutProgressProvider = { if (isPushingUpNewChat) pushUpProgress.value else 0f },
                 autoCompactEnabled = state.activeSession?.autoCompact == true,
@@ -1694,27 +1934,47 @@ private fun ChatMainSurface(
             }
         }
 
-        // Bottom Floating Composer (isolated from ChatUiState so typing never recomposes the timeline or drawer!)
-        ChatComposerHost(
-            viewModel = viewModel,
-            settings = state.settings,
-            isGenerating = isActiveSessionGenerating,
-            importingHistory = state.importingHistory,
-            isAttachmentPanelOpen = isAttachmentPanelOpen,
-            isInlineCameraOpen = isInlineCameraOpen,
-            speechState = speechState,
-            onOpenSettings = onOpenSettings,
-            onSetAttachmentPanelOpen = onSetAttachmentPanelOpen,
-            onSetInlineCameraOpen = onSetInlineCameraOpen,
-            onPickCamera = onPickCamera,
-            onPickGallery = onPickGallery,
-            onPickFiles = onPickFiles,
-            onStartHoldVoiceWithPermission = onStartHoldVoiceWithPermission,
+        // Bottom Floating Composer + Optional Role/Creation Mode Strip
+        Column(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
+                .fillMaxWidth()
                 .then(if (classicUi) Modifier.background(palette.bgBase) else Modifier)
                 .onSizeChanged { if (it.height > 0) composerTotalHeightPx = it.height },
-        )
+        ) {
+            if (activeRoleBinding != null && !isPushingUpNewChat) {
+                ActiveRoleCreationComposerBar(
+                    binding = activeRoleBinding,
+                    studioState = studioState,
+                    hasMessages = hasMessages,
+                    onOpenCharacterCard = { onOpenCharacterHub(it) },
+                    onExtractCharacterMemory = { charId ->
+                        viewModel.extractCharacterMemoriesFromActiveSession(charId)
+                    },
+                    onOpenWorldbook = { onOpenCreationGroupSheet(it) },
+                    onMentionCharacter = { charName ->
+                        viewModel.insertCharacterMentionToDraft(charName)
+                    },
+                )
+            }
+            ChatComposerHost(
+                viewModel = viewModel,
+                settings = state.settings,
+                isGenerating = isActiveSessionGenerating,
+                importingHistory = state.importingHistory,
+                isAttachmentPanelOpen = isAttachmentPanelOpen,
+                isInlineCameraOpen = isInlineCameraOpen,
+                speechState = speechState,
+                onOpenSettings = onOpenSettings,
+                onSetAttachmentPanelOpen = onSetAttachmentPanelOpen,
+                onSetInlineCameraOpen = onSetInlineCameraOpen,
+                onPickCamera = onPickCamera,
+                onPickGallery = onPickGallery,
+                onPickFiles = onPickFiles,
+                onStartHoldVoiceWithPermission = onStartHoldVoiceWithPermission,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
 
         // Full-width bottom glowing blue aurora overlay for Hold-to-Talk ("松手发送，上滑取消" -> "识别中")
         HoldToTalkAuroraOverlay(
@@ -2200,6 +2460,7 @@ private data class ExpandEarlierAnchor(
 @Composable
 private fun ChatTimelinePane(
     viewModel: ChatViewModel,
+    studioState: CreationStudioUiState,
     listState: LazyListState,
     windowState: ChatHistoryWindowState,
     timeline: ActiveTimeline?,
@@ -2280,6 +2541,9 @@ private fun ChatTimelinePane(
             staticMessages.subList(windowRange.startIndex, windowRange.endIndexExclusive)
         }
     }
+    val hasCharCallMsgIds = remember(studioState.invocationsByMessageId.keys.size, activeSessionId) {
+        studioState.invocationsByMessageId.filterValues { it.isNotEmpty() }.keys.toSet()
+    }
     val staticRows = remember(
         windowedStaticMessages,
         timeline,
@@ -2290,6 +2554,7 @@ private fun ChatTimelinePane(
         settings.alwaysExpandThinking,
         settings.uiStyle,
         disclosureVersion,
+        hasCharCallMsgIds,
     ) {
         buildFlatChatRowsMemoized(
             messages = windowedStaticMessages,
@@ -2302,6 +2567,7 @@ private fun ChatTimelinePane(
             alwaysExpandThinking = settings.alwaysExpandThinking,
             classicUi = settings.isClassicUi,
             disclosureOverrides = disclosureOverrides,
+            hasCharacterCallMessageIds = hasCharCallMsgIds,
         )
     }
 
@@ -3067,6 +3333,7 @@ private fun ChatTimelinePane(
                 }
 
                 is ChatListRow.AssistantHeader -> {
+                    val charCalls = studioState.invocationsByMessageId[row.message.id].orEmpty()
                     Column(
                         modifier = Modifier.fillMaxWidth().padding(top = row.topPadding),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -3088,6 +3355,19 @@ private fun ChatTimelinePane(
                             onOpenUrl = onOpenUrl,
                         )
 
+                        if (charCalls.isNotEmpty()) {
+                            CharacterInvocationTimelineList(
+                                records = charCalls,
+                                extractingCharacterId = studioState.extractingMemoryCharacterId,
+                                onExtractMemoryFromRecord = { rec ->
+                                    viewModel.extractCharacterMemoriesFromActiveSession(
+                                        rec.characterId,
+                                        "【情境】${rec.promptToCharacter}\n【${rec.characterName}回应】${rec.characterReply}",
+                                    )
+                                },
+                            )
+                        }
+
                         if (row.presentation.answer.isEmpty()) {
                             when {
                                 row.compactingBeforeReply -> {
@@ -3103,7 +3383,7 @@ private fun ChatTimelinePane(
                                         Text(label, fontSize = 14.sp, color = palette.labelSecondary)
                                     }
                                 }
-                                row.message.isStreaming && !row.presentation.hasDisclosure && row.presentation.steps.isEmpty() -> {
+                                row.message.isStreaming && !row.presentation.hasDisclosure && row.presentation.steps.isEmpty() && charCalls.isEmpty() -> {
                                     if (LocalNuwaClassicUi.current) {
                                         ClassicWaitingDots()
                                     } else {
@@ -3641,10 +3921,31 @@ private fun ChatTimelinePane(
                 }
             }
             if (liveId != null && hiddenAfterCount == 0) {
-                // Isolated live header slot: only recomposes while thinking/tool steps update
+                // Isolated live header slot: only recomposes while thinking/tool/character-call steps update
                 item(key = "live_hdr_$liveId", contentType = "asst_hdr") {
                     val hdr = liveStreamState.headerRow
-                    if (hdr != null) renderRow(hdr)
+                    val liveCalls = studioState.invocationsByMessageId[liveId].orEmpty()
+                    if (hdr != null) {
+                        renderRow(hdr)
+                    } else if (liveCalls.isNotEmpty()) {
+                        Column(
+                            modifier = Modifier
+                                .widthIn(max = 748.dp)
+                                .fillMaxWidth()
+                                .padding(top = if (windowedStaticMessages.isEmpty()) 0.dp else 18.dp),
+                        ) {
+                            CharacterInvocationTimelineList(
+                                records = liveCalls,
+                                extractingCharacterId = studioState.extractingMemoryCharacterId,
+                                onExtractMemoryFromRecord = { rec ->
+                                    viewModel.extractCharacterMemoriesFromActiveSession(
+                                        rec.characterId,
+                                        "【情境】${rec.promptToCharacter}\n【${rec.characterName}回应】${rec.characterReply}",
+                                    )
+                                },
+                            )
+                        }
+                    }
                 }
                 // Completed paragraphs of the streaming chapter: only appends once per finished paragraph!
                 items(
