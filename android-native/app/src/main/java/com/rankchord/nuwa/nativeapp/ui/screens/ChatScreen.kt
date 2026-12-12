@@ -4568,6 +4568,15 @@ private fun AssistantFooterRow(
                             )
                         }
                         if (!isGenerating) {
+                            if (isLast && message.canContinueReply) {
+                                Text(
+                                    text = L10n.t("continueGen", locale),
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = palette.brandText,
+                                    modifier = Modifier.clickable(onClick = onContinue),
+                                )
+                            }
                             Text(
                                 text = "重试",
                                 fontSize = 14.sp,
@@ -4611,6 +4620,15 @@ private fun AssistantFooterRow(
                             )
                         }
                         if (!isGenerating) {
+                            if (isLast && message.canContinueReply) {
+                                Text(
+                                    text = L10n.t("continueGen", locale),
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = palette.brandText,
+                                    modifier = Modifier.clickable(onClick = onContinue),
+                                )
+                            }
                             Text(
                                 text = "重试",
                                 fontSize = 12.5.sp,

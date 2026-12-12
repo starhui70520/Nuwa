@@ -2294,7 +2294,7 @@ final class ChatStore: ObservableObject {
                     guard generationID == generation else { return }
                     // 计费安全：模型 POST 已发出后若网络中断或切后台断连，无法确认服务端是否受理，
                     // 绝不静默重发第二次；统一落为错误状态由用户主动决定是否重试。
-                    let friendlyMsg = Self.friendlyStreamErrorMessage(error, locale: settings.locale)
+                    let friendlyMsg = Self.friendlyStreamErrorMessage(error, locale: settings.locale, receivedContent: receivedContent)
                     AppLogStore.shared.record(.error, source: "chatStore.stream", message: error.localizedDescription)
                     if var partial = working, receivedContent {
                         partial.status = .error
@@ -2971,7 +2971,7 @@ final class ChatStore: ObservableObject {
 
     // MARK: - Import / Export / Share Link / Pending Migration / iCloud Auto-Backup
 
-    private static func friendlyStreamErrorMessage(_ error: Error, locale: AppLocale) -> String {
+    private static func friendlyStreamErrorMessage(_ error: Error, locale: AppLocale, receivedContent: Bool = true) -> String {
         if let aiErr = error as? AIClientError {
             return aiErr.localizedDescription
         }
@@ -2989,6 +2989,9 @@ final class ChatStore: ObservableObject {
             case .secureConnectionFailed, .serverCertificateUntrusted, .serverCertificateHasBadDate, .serverCertificateHasUnknownRoot:
                 return isEn ? "Secure TLS connection failed. Check your network or system clock." : "安全连接（TLS/SSL）建立失败，请检查网络环境或系统时间后重试"
             case .networkConnectionLost:
+                if !receivedContent {
+                    return isEn ? "Connection dropped before the server responded. Please retry." : "网络连接意外断开，未能收到服务端响应，请稍后重试"
+                }
                 return isEn ? "Connection dropped before the reply finished. Please retry." : "连接中途意外断开，未能完整接收回复，请稍后重试"
             default:
                 break

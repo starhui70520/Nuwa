@@ -427,7 +427,9 @@ struct ChatMessage: Identifiable, Codable, Equatable {
             }
         }
         if hasServerTools { return false }
-        return status == .stopped || (status == .done && stopReason == "max_tokens")
+        return status == .stopped
+            || (status == .done && stopReason == "max_tokens")
+            || (status == .error && !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
     }
 
     init(

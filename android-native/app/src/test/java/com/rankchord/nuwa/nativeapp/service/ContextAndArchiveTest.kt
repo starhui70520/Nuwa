@@ -359,4 +359,76 @@ class ContextAndArchiveTest {
             tmpZip.delete()
         }
     }
+
+    @Test
+    fun sharePayloadSchema_handlesMessageIdOnlyNullIdAndFileOnlyOpeningTurn() {
+        val shareBizJson = """
+            {
+              "title": "Shared Conversation",
+              "model_type": "deepseek_chat",
+              "messages": [
+                {
+                  "id": null,
+                  "message_id": 1,
+                  "parent_id": null,
+                  "role": "USER",
+                  "status": "FINISHED",
+                  "inserted_at": 1796076767.614,
+                  "fragments": [
+                    {
+                      "id": 1,
+                      "type": "FILE",
+                      "files": [
+                        { "id": "file-1", "file_name": "设定集大纲.txt", "file_size": 32818 }
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "id": null,
+                  "message_id": 2,
+                  "parent_id": 1,
+                  "role": "ASSISTANT",
+                  "status": "FINISHED",
+                  "thinking_enabled": true,
+                  "inserted_at": 1796076770.100,
+                  "fragments": [
+                    { "type": "THINK", "content": "梳理大纲设定", "elapsed_secs": 3.5 },
+                    { "type": "RESPONSE", "content": "已阅读完《设定集大纲.txt》，请告诉我第一章从哪里开篇。" }
+                  ]
+                },
+                {
+                  "message_id": 3,
+                  "parent_id": 999,
+                  "role": "USER",
+                  "status": "FINISHED",
+                  "inserted_at": 1796076780.000,
+                  "fragments": [
+                    { "type": "REQUEST", "content": "从雨夜渡口第一章开始写" }
+                  ]
+                },
+                {
+                  "message_id": 4,
+                  "parent_id": 3,
+                  "role": "ASSISTANT",
+                  "status": "FINISHED",
+                  "inserted_at": 1796076795.000,
+                  "fragments": [
+                    { "type": "RESPONSE", "content": "第一章：江雾锁寒津。" }
+                  ]
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val sessions = DeepSeekArchiveCodec.importFromJsonBytes(shareBizJson.toByteArray(Charsets.UTF_8))
+        assertEquals(1, sessions.size)
+        val vis = sessions[0].visibleMessages()
+        assertEquals(4, vis.size)
+        assertEquals(1, vis[0].files.size)
+        assertEquals("设定集大纲.txt", vis[0].files[0].name)
+        assertEquals("梳理大纲设定", vis[1].reasoning)
+        assertEquals("从雨夜渡口第一章开始写", vis[2].content)
+        assertEquals("第一章：江雾锁寒津。", vis[3].fullTextContent)
+    }
 }

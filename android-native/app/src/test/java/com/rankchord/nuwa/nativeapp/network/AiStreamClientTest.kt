@@ -4,6 +4,7 @@ import com.rankchord.nuwa.nativeapp.model.ApiProtocol
 import com.rankchord.nuwa.nativeapp.model.AppLocale
 import com.rankchord.nuwa.nativeapp.model.ChatMessage
 import com.rankchord.nuwa.nativeapp.model.ReplyBlock
+import com.rankchord.nuwa.nativeapp.model.ReplyStatus
 import com.rankchord.nuwa.nativeapp.model.ServerToolUseInfo
 import com.rankchord.nuwa.nativeapp.model.WebFetchResultInfo
 import org.junit.Assert.assertEquals
@@ -13,8 +14,11 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayInputStream
 import java.io.EOFException
+import java.io.IOException
+import java.net.SocketException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
+import javax.net.ssl.SSLException
 
 class AiStreamClientTest {
 
@@ -276,5 +280,56 @@ class AiStreamClientTest {
         assertEquals(2, unsignedArr.length())
         assertEquals("引言", unsignedArr.getJSONObject(0).getString("text"))
         assertEquals("\n\n结论", unsignedArr.getJSONObject(1).getString("text"))
+    }
+
+    @Test
+    fun preHeaderSocketRetryPolicy_sseCoalescedDoneAndMidStreamErrorContinue() {
+        // 1. Pre-header stale socket failures are retryable; timeouts / TLS / DNS / cancel are NEVER retried
+        assertTrue(AiStreamClient.isPreHeaderSafeSocketRetryable(EOFException("\\n not found: limit=0")))
+        assertTrue(AiStreamClient.isPreHeaderSafeSocketRetryable(IOException("unexpected end of stream on https://api.deepseek.com/...")))
+        assertTrue(AiStreamClient.isPreHeaderSafeSocketRetryable(IOException("stream was reset: REFUSED_STREAM")))
+        assertTrue(AiStreamClient.isPreHeaderSafeSocketRetryable(SocketException("Connection reset")))
+        assertTrue(AiStreamClient.isPreHeaderSafeSocketRetryable(SocketException("Software caused connection abort")))
+
+        assertFalse(AiStreamClient.isPreHeaderSafeSocketRetryable(SocketTimeoutException("Read timed out")))
+        assertFalse(AiStreamClient.isPreHeaderSafeSocketRetryable(SSLException("Handshake failed")))
+        assertFalse(AiStreamClient.isPreHeaderSafeSocketRetryable(UnknownHostException("api.deepseek.com")))
+        assertFalse(AiStreamClient.isPreHeaderSafeSocketRetryable(IOException("Canceled")))
+
+        // 2. Error copy accurately distinguishes 0-token pre-response drop vs mid-reply drop
+        val preMsg = AiStreamClient.friendlyNetworkErrorMessage(EOFException("eof"), AppLocale.ZH_CN, receivedAnyContent = false)
+        val midMsg = AiStreamClient.friendlyNetworkErrorMessage(EOFException("eof"), AppLocale.ZH_CN, receivedAnyContent = true)
+        assertTrue(preMsg.contains("未能收到服务端响应"))
+        assertTrue(midMsg.contains("连接中途意外断开"))
+
+        // 3. Coalesced OpenAI SSE data: JSON + data: [DONE] without blank line must NOT throw InterruptedStream
+        val client = AiStreamClient()
+        val coalescedSse =
+            "data: {\"choices\":[{\"delta\":{\"content\":\"收尾句\"},\"finish_reason\":null}]}\n" +
+                "data: [DONE]\n"
+        val events = mutableListOf<StreamEvent>()
+        client.parseOpenAISse(ByteArrayInputStream(coalescedSse.toByteArray(Charsets.UTF_8))) { events.add(it) }
+        val texts = events.filterIsInstance<StreamEvent.TextDelta>().joinToString("") { it.text }
+        assertEquals("收尾句", texts)
+
+        // 4. Mid-stream interrupted reply with partial content enables canContinueReply; empty error reply does not
+        val partialErrorMsg = ChatMessage(
+            id = "a-err-partial",
+            role = "assistant",
+            content = "已生成的两千字小说前半章",
+            blocks = listOf(ReplyBlock.Text(text = "已生成的两千字小说前半章")),
+            status = ReplyStatus.ERROR,
+            errorMessage = midMsg,
+        )
+        assertTrue(partialErrorMsg.canContinueReply)
+
+        val emptyErrorMsg = ChatMessage(
+            id = "a-err-empty",
+            role = "assistant",
+            content = "",
+            status = ReplyStatus.ERROR,
+            errorMessage = preMsg,
+        )
+        assertFalse(emptyErrorMsg.canContinueReply)
     }
 }

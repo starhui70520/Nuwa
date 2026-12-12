@@ -170,9 +170,10 @@ enum ShareLinkImporter {
         }
 
         var request = URLRequest(url: url)
-        request.timeoutInterval = 20
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-        request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
+        request.timeoutInterval = 60
+        request.setValue("application/json, text/plain, */*", forHTTPHeaderField: "Accept")
+        request.setValue("https://chat.deepseek.com/share/\(encoded)", forHTTPHeaderField: "Referer")
+        request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1", forHTTPHeaderField: "User-Agent")
 
         let (data, response) = try await URLSession.shared.data(for: request)
         guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
@@ -216,9 +217,20 @@ enum ShareLinkImporter {
             guard let numId else { continue }
             let localId = UUID()
             idMap[numId] = localId
-            let parentId = (item["parent_id"] as? Int).flatMap { idMap[$0] }
-            let insertedDate = parseDate(item["inserted_at"], fallback: now)
             let roleStr = (item["role"] as? String ?? "").uppercased()
+            let rawParentNum = item["parent_id"] as? Int
+            let parentId: UUID?
+            if let rawParentNum, rawParentNum > 0 {
+                if let mapped = idMap[rawParentNum] {
+                    parentId = mapped
+                } else {
+                    let expectedParentRole: MessageRole = (roleStr == "USER") ? .assistant : .user
+                    parentId = messages.last(where: { $0.role == expectedParentRole })?.id ?? messages.last?.id
+                }
+            } else {
+                parentId = nil
+            }
+            let insertedDate = parseDate(item["inserted_at"], fallback: now)
             let fragments = item["fragments"] as? [[String: Any]] ?? []
 
             if roleStr == "USER" {
@@ -227,8 +239,32 @@ enum ShareLinkImporter {
                     .compactMap { $0["content"] as? String }
                     .joined(separator: "\n")
                     .trimmingCharacters(in: .whitespacesAndNewlines)
-                if firstUserText.isEmpty && !text.isEmpty {
-                    firstUserText = text
+                var attachedFiles: [FileAttachment] = []
+                for frag in fragments where (frag["type"] as? String)?.uppercased() == "FILE" {
+                    if let rawFiles = frag["files"] as? [[String: Any]] {
+                        for fo in rawFiles {
+                            let fname = (fo["file_name"] as? String) ?? (fo["name"] as? String) ?? "file"
+                            let fsize = (fo["file_size"] as? Int) ?? (fo["size"] as? Int) ?? 0
+                            let lower = fname.lowercased()
+                            let isImg = (fo["is_image"] as? Bool)
+                                ?? (lower.hasSuffix(".png") || lower.hasSuffix(".jpg") || lower.hasSuffix(".jpeg") || lower.hasSuffix(".webp") || lower.hasSuffix(".gif"))
+                            attachedFiles.append(
+                                FileAttachment(
+                                    name: fname,
+                                    size: fsize,
+                                    isImage: isImg,
+                                    mimeType: isImg ? "image/jpeg" : "application/octet-stream"
+                                )
+                            )
+                        }
+                    }
+                }
+                if firstUserText.isEmpty {
+                    if !text.isEmpty {
+                        firstUserText = text
+                    } else if let firstFile = attachedFiles.first?.name, !firstFile.isEmpty {
+                        firstUserText = firstFile
+                    }
                 }
                 messages.append(
                     ChatMessage(
@@ -236,6 +272,7 @@ enum ShareLinkImporter {
                         parentId: parentId,
                         role: .user,
                         content: text,
+                        files: attachedFiles,
                         createdAt: insertedDate
                     )
                 )

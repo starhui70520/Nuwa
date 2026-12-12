@@ -48,10 +48,12 @@ data class ArchiveImportReport(
 object DeepSeekArchiveCodec {
     private const val MAX_SINGLE_ENTRY_BYTES = 180L * 1024L * 1024L
     private const val MAX_REMOTE_ARCHIVE_BYTES = 512L * 1024L * 1024L
+    private const val SHARE_BROWSER_USER_AGENT =
+        "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
 
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
-        .readTimeout(60, TimeUnit.SECONDS)
+        .readTimeout(90, TimeUnit.SECONDS)
         .followRedirects(true)
         .build()
 
@@ -707,7 +709,12 @@ object DeepSeekArchiveCodec {
             ?: throw IllegalStateException("未识别到有效的 DeepSeek 分享链接或导出包地址")
         val targetUrl = urlMatch.value.trimEnd('.', ',', ';', ':', '!', '?', '。', '，', '；', '：', '！', '？')
         onStage?.invoke("正在下载链接内容...")
-        val req = Request.Builder().url(targetUrl).get().build()
+        val req = Request.Builder()
+            .url(targetUrl)
+            .header("User-Agent", SHARE_BROWSER_USER_AGENT)
+            .header("Accept", "*/*")
+            .get()
+            .build()
         httpClient.newCall(req).execute().use { res ->
             val finalUrl = res.request.url.toString()
             extractShareId(finalUrl)?.let { id ->
@@ -775,25 +782,48 @@ object DeepSeekArchiveCodec {
     }
 
     private fun fetchShareSession(shareId: String): ChatSession {
-        val url = "https://chat.deepseek.com/api/v0/share/content?share_id=${java.net.URLEncoder.encode(shareId, "UTF-8")}"
-        val req = Request.Builder().url(url).header("Accept", "application/json").get().build()
-        httpClient.newCall(req).execute().use { res ->
-            if (!res.isSuccessful) throw IllegalStateException("获取分享内容失败（HTTP ${res.code}）")
-            val root = JSONObject(res.body?.string().orEmpty())
-            val data = root.optJSONObject("data")
-            if (root.optInt("code", -1) != 0 || data == null || data.optInt("biz_code", -1) != 0) {
-                throw IllegalStateException(data?.optString("biz_msg")?.takeIf { it.isNotBlank() } ?: "分享链接已失效或无法访问")
+        val encodedId = java.net.URLEncoder.encode(shareId, "UTF-8")
+        val url = "https://chat.deepseek.com/api/v0/share/content?share_id=$encodedId"
+        val referer = "https://chat.deepseek.com/share/$encodedId"
+        var lastCode = 0
+        for (attempt in 0..1) {
+            val req = Request.Builder()
+                .url(url)
+                .header("Accept", "application/json, text/plain, */*")
+                .header("User-Agent", SHARE_BROWSER_USER_AGENT)
+                .header("Referer", referer)
+                .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
+                .get()
+                .build()
+            httpClient.newCall(req).execute().use { res ->
+                lastCode = res.code
+                if (res.code in setOf(429, 502, 503, 504) && attempt == 0) {
+                    Thread.sleep(1200L)
+                    return@use
+                }
+                if (!res.isSuccessful) throw IllegalStateException("获取分享内容失败（HTTP ${res.code}）")
+                val root = JSONObject(res.body?.string().orEmpty())
+                val data = root.optJSONObject("data")
+                if (root.optInt("code", -1) != 0 || data == null || data.optInt("biz_code", -1) != 0) {
+                    throw IllegalStateException(data?.optString("biz_msg")?.takeIf { it.isNotBlank() } ?: "分享链接已失效或无法访问")
+                }
+                val biz = data.optJSONObject("biz_data") ?: throw IllegalStateException("分享数据为空")
+                val session = parseDeepSeekSessionJson(biz, emptyMap())
+                val genericTitles = setOf("", "Shared Conversation", "来自分享的对话")
+                val resolvedTitle = if (session.title.trim() in genericTitles) {
+                    val userMsgs = session.visibleMessages().filter { it.role == "user" }
+                    val firstPrompt = userMsgs.firstOrNull { it.content.isNotBlank() }?.content
+                        ?.replace(Regex("""\s+"""), " ")?.trim()?.take(28)
+                    val firstFile = userMsgs.firstOrNull { it.files.isNotEmpty() }?.files?.firstOrNull()?.name
+                        ?.trim()?.take(28)
+                    firstPrompt?.takeIf { it.isNotEmpty() }
+                        ?: firstFile?.takeIf { it.isNotEmpty() }
+                        ?: "分享导入的对话"
+                } else session.title
+                return session.copy(id = UUID.randomUUID().toString(), title = resolvedTitle)
             }
-            val biz = data.optJSONObject("biz_data") ?: throw IllegalStateException("分享数据为空")
-            val session = parseDeepSeekSessionJson(biz, emptyMap())
-            val genericTitles = setOf("", "Shared Conversation", "来自分享的对话")
-            val resolvedTitle = if (session.title.trim() in genericTitles) {
-                session.visibleMessages().firstOrNull { it.role == "user" }?.content
-                    ?.replace(Regex("""\s+"""), " ")?.trim()?.take(28)?.ifEmpty { "分享导入的对话" }
-                    ?: "分享导入的对话"
-            } else session.title
-            return session.copy(id = UUID.randomUUID().toString(), title = resolvedTitle)
         }
+        throw IllegalStateException("获取分享内容失败（HTTP $lastCode）")
     }
 
     // MARK: - Internal Helpers
@@ -967,9 +997,15 @@ object DeepSeekArchiveCodec {
         // Sort by numeric id when possible
         rawMsgs.sortBy { it.optInt("id", it.optInt("message_id", Int.MAX_VALUE)) }
 
+        fun JSONObject.optRawIdKey(): String? {
+            val idVal = if (isNull("id")) null else opt("id")
+            val msgIdVal = if (isNull("message_id")) null else opt("message_id")
+            return (idVal ?: msgIdVal)?.toString()?.takeIf { it.isNotBlank() }
+        }
+
         val uuidByRawKey = HashMap<String, String>(rawMsgs.size * 2)
         for (m in rawMsgs) {
-            val rawKey = (m.opt("id") ?: m.opt("message_id"))?.toString() ?: continue
+            val rawKey = m.optRawIdKey() ?: continue
             uuidByRawKey[rawKey] = UUID.randomUUID().toString()
         }
 
@@ -977,17 +1013,22 @@ object DeepSeekArchiveCodec {
         val parentKeyByUuid = HashMap<String, String?>()
 
         for (m in rawMsgs) {
-            val rawKey = (m.opt("id") ?: m.opt("message_id"))?.toString()
+            val rawKey = m.optRawIdKey()
             val uuid = rawKey?.let { uuidByRawKey[it] } ?: UUID.randomUUID().toString()
-            val rawParent = if (m.isNull("parent_id")) null else m.opt("parent_id")?.toString()
-            val parentUuid = rawParent?.let { uuidByRawKey[it] }
-            parentKeyByUuid[uuid] = parentUuid
-
             val roleRaw = m.optString("role", "").uppercase()
             val frags = m.optJSONArray("fragments")
             val isUser = if (roleRaw.isNotEmpty()) roleRaw == "USER" else {
                 frags != null && (0 until frags.length()).any { frags.optJSONObject(it)?.optString("type") == "REQUEST" }
             }
+            val targetParentRole = if (isUser) "assistant" else "user"
+            val rawParent = if (m.isNull("parent_id")) null else m.opt("parent_id")?.toString()?.takeIf { it.isNotBlank() && it != "0" }
+            val parentUuid = if (rawParent != null) {
+                uuidByRawKey[rawParent]
+                    ?: parsedMsgs.lastOrNull { it.role == targetParentRole }?.id
+                    ?: parsedMsgs.lastOrNull()?.id
+            } else null
+            parentKeyByUuid[uuid] = parentUuid
+
             val msgTs = parseTimestampMs(m.opt("inserted_at") ?: m.opt("created_at")) ?: createdAt
 
             if (isUser) {

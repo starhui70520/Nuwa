@@ -12,20 +12,26 @@ const BARE_SHARE_ID = /^[A-Za-z0-9_-]{8,64}$/;
 const HTTP_URL_PATTERN = /https?:\/\/[^\s<>"'`）)】》]+/i;
 const MAX_INPUT = 8_192;
 const MAX_HTML_SCAN_INPUT = 512 * 1024;
-const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
+const MAX_RESPONSE_BYTES = 64 * 1024 * 1024;
 const MAX_DOWNLOAD_BYTES = 512 * 1024 * 1024;
 const MAX_REDIRECT_HOPS = 6;
-const MAX_MESSAGES = 4_000;
+const MAX_MESSAGES = 20_000;
 const MAX_FRAGMENTS = 512;
-const MAX_MESSAGE_TEXT = 512 * 1024;
+const MAX_MESSAGE_TEXT = 2 * 1024 * 1024;
 const MAX_TIMESTAMP = 253_402_300_799_999;
-const SHARE_USER_AGENT = 'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) ' +
-  'Chrome/120.0.0.0 Mobile Safari/537.36';
+const SHARE_USER_AGENT = 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) ' +
+  'Chrome/131.0.0.0 Mobile Safari/537.36';
+
+interface ShareFileEntry {
+  file_name?: string;
+  name?: string;
+}
 
 interface ShareFragment {
   type?: string;
   content?: string;
   elapsed_secs?: number | null;
+  files?: ShareFileEntry[];
 }
 
 interface ShareRow {
@@ -144,13 +150,17 @@ async function fetchShare(id: string): Promise<ShareResponse> {
     try {
       response = await request.request(SHARE_ENDPOINT + encodeURIComponent(id), {
         method: http.RequestMethod.GET,
-        header: { 'accept': 'application/json', 'user-agent': SHARE_USER_AGENT },
+        header: {
+          'accept': 'application/json, text/plain, */*',
+          'user-agent': SHARE_USER_AGENT,
+          'referer': 'https://chat.deepseek.com/share/' + encodeURIComponent(id),
+        },
         expectDataType: http.HttpDataType.ARRAY_BUFFER,
         usingCache: false,
         maxLimit: MAX_RESPONSE_BYTES,
         maxRedirects: 0,
-        connectTimeout: 15000,
-        readTimeout: 20000,
+        connectTimeout: 20000,
+        readTimeout: 60000,
       });
     } catch {
       throw new Error('无法读取分享对话，请检查网络或链接是否有效');
@@ -211,8 +221,23 @@ function normalizedNode(row: ShareRow, role: string, now: number): ShareNode {
     return tooLarge();
   }
   let length = 0;
+  const fileNames: string[] = [];
   for (const fragment of raw) {
-    if (!fragment || typeof fragment.content !== 'string') {
+    if (!fragment) {
+      continue;
+    }
+    const fragFiles = fragment.files;
+    if (role === 'USER' && fragment.type === 'FILE' && Array.isArray(fragFiles)) {
+      for (const fo of fragFiles) {
+        const rawFileName = fo ? fo.file_name : undefined;
+        const rawAltName = fo ? fo.name : undefined;
+        const fn = (typeof rawFileName === 'string' && rawFileName.trim().length > 0)
+          ? rawFileName.trim()
+          : (typeof rawAltName === 'string' && rawAltName.trim().length > 0 ? rawAltName.trim() : '');
+        if (fn.length > 0) fileNames.push(fn);
+      }
+    }
+    if (typeof fragment.content !== 'string') {
       continue;
     }
     length += fragment.content.length;
@@ -239,7 +264,10 @@ function normalizedNode(row: ShareRow, role: string, now: number): ShareNode {
       });
     }
   }
-  const content = role === 'USER' ? response.join('\n').trim() : response.join('');
+  let content = role === 'USER' ? response.join('\n').trim() : response.join('');
+  if (role === 'USER' && !content && fileNames.length > 0) {
+    content = fileNames.map((fn: string): string => `[附件: ${fn}]`).join('\n');
+  }
   if (role === 'USER' && content) {
     fragments.push({ type: 'REQUEST', content: content });
   }
@@ -314,7 +342,8 @@ function buildSession(payload: SharePayload, raw: ShareRow[], now: number,
     throw new Error('该分享链接中没有可导入的对话内容');
   }
   const roots: ShareNode[] = [];
-  for (const node of inputOrder) {
+  for (let idx = 0; idx < inputOrder.length; idx++) {
+    const node = inputOrder[idx];
     const parentId = node.message.parentId;
     if (parentId === null || (parentId === '0' && !byId.has('0'))) {
       if (node.message.role !== 'user') {
@@ -325,7 +354,24 @@ function buildSession(payload: SharePayload, raw: ShareRow[], now: number,
       roots.push(node);
       continue;
     }
-    const parent = byId.get(parentId);
+    let parent = byId.get(parentId);
+    if (!parent) {
+      // DeepSeek partial share links omit unselected/deleted intermediate turns while keeping downstream parent_id.
+      for (let p = idx - 1; p >= 0; p--) {
+        if (inputOrder[p].message.role !== node.message.role) {
+          parent = inputOrder[p];
+          node.message.parentId = parent.message.id;
+          node.archived.parent_id = parent.archived.id;
+          break;
+        }
+      }
+      if (!parent && node.message.role === 'user') {
+        node.message.parentId = null;
+        node.archived.parent_id = null;
+        roots.push(node);
+        continue;
+      }
+    }
     if (!parent || parent.message.role === node.message.role) {
       return invalidGraph();
     }

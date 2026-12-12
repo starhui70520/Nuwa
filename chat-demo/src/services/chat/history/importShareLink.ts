@@ -128,11 +128,27 @@ const buildSessionFromShare = (
     }
     const localId = createId()
     idMap.set(numId, localId)
-    const parentId =
-      typeof item.parent_id === 'number' ? (idMap.get(item.parent_id) ?? null) : null
     const createdAt = parseTimestampMs(item.inserted_at, now)
     const fragments = Array.isArray(item.fragments) ? item.fragments : []
     const role = (item.role || '').toUpperCase()
+    let parentId: string | null = null
+    if (typeof item.parent_id === 'number' && item.parent_id > 0) {
+      const mapped = idMap.get(item.parent_id)
+      if (mapped) {
+        parentId = mapped
+      } else {
+        const expectedRole = role === 'USER' ? 'assistant' : 'user'
+        for (let p = messages.length - 1; p >= 0; p--) {
+          if (messages[p]?.role === expectedRole) {
+            parentId = messages[p]!.id
+            break
+          }
+        }
+        if (!parentId && messages.length > 0) {
+          parentId = messages[messages.length - 1]!.id
+        }
+      }
+    }
 
     if (role === 'USER') {
       const content = fragments

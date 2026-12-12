@@ -211,6 +211,20 @@ enum AIClient {
         return URLSession(configuration: config)
     }()
 
+    /// Opens SSE response headers with 1-shot recovery ONLY when URLSession hits a stale pooled keep-alive
+    /// socket (`URLError.networkConnectionLost`) BEFORE receiving any HTTP response headers.
+    private static func openStreamBytes(for request: URLRequest) async throws -> (URLSession.AsyncBytes, URLResponse) {
+        do {
+            return try await streamSession.bytes(for: request)
+        } catch let urlErr as URLError where urlErr.code == .networkConnectionLost {
+            try await Task.sleep(nanoseconds: 200_000_000)
+            try Task.checkCancellation()
+            var freshReq = request
+            freshReq.setValue("close", forHTTPHeaderField: "Connection")
+            return try await streamSession.bytes(for: freshReq)
+        }
+    }
+
     static func normalizeOrigin(_ rawBaseUrl: String) -> String {
         let trimmed = rawBaseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
             .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
@@ -1199,7 +1213,7 @@ enum AIClient {
         }
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
 
-        let (bytes, response) = try await streamSession.bytes(for: request)
+        let (bytes, response) = try await openStreamBytes(for: request)
         guard let http = response as? HTTPURLResponse else {
             throw AIClientError.decodingError
         }
@@ -1928,7 +1942,7 @@ enum AIClient {
             }
         }
 
-        let (bytes, response) = try await streamSession.bytes(for: request)
+        let (bytes, response) = try await openStreamBytes(for: request)
         guard let http = response as? HTTPURLResponse else {
             throw AIClientError.decodingError
         }
@@ -2602,7 +2616,7 @@ enum AIClient {
                 }
             }
 
-            let (bytes, response) = try await streamSession.bytes(for: request)
+            let (bytes, response) = try await openStreamBytes(for: request)
             guard let http = response as? HTTPURLResponse else {
                 throw AIClientError.decodingError
             }

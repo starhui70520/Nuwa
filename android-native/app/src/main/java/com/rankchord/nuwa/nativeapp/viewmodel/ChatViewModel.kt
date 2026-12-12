@@ -1454,7 +1454,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                                 )
                             }
 
-                            aiClient.streamChat(params).collect { event ->
+                            try {
+                                aiClient.streamChat(params).collect { event ->
                                 when (event) {
                                     is StreamEvent.BlockStart -> {
                                         receivedContent = true
@@ -1614,10 +1615,11 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                                     }
                                 }
                             }
-
-                            trailingFlushJob?.cancel()
-                            trailingFlushJob = null
-                            localDraft = materializeDraft()
+                            } finally {
+                                trailingFlushJob?.cancel()
+                                trailingFlushJob = null
+                                localDraft = materializeDraft()
+                            }
                         }
 
                         if (activeStreamGeneration.get() != generation) return@launch
@@ -1772,7 +1774,11 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                         _liveReply.value = null
                         val errDraft = localDraft.copy(
                             status = ReplyStatus.ERROR,
-                            errorMessage = AiStreamClient.friendlyNetworkErrorMessage(e, settings.locale),
+                            errorMessage = AiStreamClient.friendlyNetworkErrorMessage(
+                                e = e,
+                                locale = settings.locale,
+                                receivedAnyContent = receivedContent,
+                            ),
                         )
                         commitLiveReply(sessionId, errDraft, title = null)
                         break

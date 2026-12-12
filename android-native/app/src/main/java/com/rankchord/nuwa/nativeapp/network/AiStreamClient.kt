@@ -107,13 +107,58 @@ data class StreamChatParams(
 )
 
 class AiStreamClient(private val attachmentStore: AttachmentStore? = null) {
+    private val streamConnectionPool = okhttp3.ConnectionPool(5, 45, TimeUnit.SECONDS)
+
     private val streamClient = OkHttpClient.Builder()
+        .connectionPool(streamConnectionPool)
         .connectTimeout(30, TimeUnit.SECONDS)
         .readTimeout(300, TimeUnit.SECONDS)
-        .writeTimeout(60, TimeUnit.SECONDS)
+        .writeTimeout(90, TimeUnit.SECONDS)
         .callTimeout(3600, TimeUnit.SECONDS)
-        .retryOnConnectionFailure(false) // NEVER silently retry paid model POSTs
+        .pingInterval(20, TimeUnit.SECONDS) // Keep HTTP/2 alive across 5G CGNAT during long thinking pauses & detect dead muxes
+        .retryOnConnectionFailure(false) // NEVER silently retry post-header paid model POSTs; pre-header stale sockets handled explicitly
         .build()
+
+    fun evictStaleConnections() {
+        runCatching { streamConnectionPool.evictAll() }
+    }
+
+    private fun executeStreamWithPreHeaderRecovery(
+        req: Request,
+        onResponse: (okhttp3.Response) -> Unit,
+    ) {
+        var attempt = 0
+        while (true) {
+            var responseHeadersReceived = false
+            val callReq = if (attempt == 0) {
+                req
+            } else {
+                req.newBuilder().header("Connection", "close").build()
+            }
+            try {
+                streamClient.newCall(callReq).execute().use { res ->
+                    responseHeadersReceived = true
+                    onResponse(res)
+                }
+                return
+            } catch (e: java.io.IOException) {
+                if (isBrokenSocketTransportError(e)) {
+                    evictStaleConnections()
+                }
+                if (!responseHeadersReceived && attempt == 0 && isPreHeaderSafeSocketRetryable(e)) {
+                    attempt += 1
+                    try {
+                        Thread.sleep(200L)
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        throw e
+                    }
+                    continue
+                }
+                throw e
+            }
+        }
+    }
 
     private val uploadClient = OkHttpClient.Builder()
         .connectTimeout(30, TimeUnit.SECONDS)
@@ -445,8 +490,7 @@ class AiStreamClient(private val attachmentStore: AttachmentStore? = null) {
             .post(body.toString().toRequestBody(jsonMediaType))
             .build()
 
-        val call = streamClient.newCall(req)
-        call.execute().use { res ->
+        executeStreamWithPreHeaderRecovery(req) { res ->
             if (!res.isSuccessful) {
                 throw classifyHttpError(res.code, res.body?.string().orEmpty(), ApiProtocol.ANTHROPIC)
             }
@@ -474,7 +518,11 @@ class AiStreamClient(private val attachmentStore: AttachmentStore? = null) {
             val curEvent = eventName
             dataLines.clear()
             eventName = ""
-            if (raw.isEmpty() || raw == "[DONE]") return
+            if (raw.isEmpty()) return
+            if (raw == "[DONE]") {
+                gotStopReason = true
+                return
+            }
             val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return
             val type = obj.optString("type", curEvent)
 
@@ -563,6 +611,12 @@ class AiStreamClient(private val attachmentStore: AttachmentStore? = null) {
                         }
                     }
                 }
+                "message_stop" -> {
+                    if (!gotStopReason) {
+                        gotStopReason = true
+                        emit(StreamEvent.Meta(stopReason = "end_turn"))
+                    }
+                }
             }
         }
 
@@ -575,7 +629,15 @@ class AiStreamClient(private val attachmentStore: AttachmentStore? = null) {
                 }
                 when {
                     line.startsWith("event:") -> eventName = line.removePrefix("event:").trim()
-                    line.startsWith("data:") -> dataLines.add(line.removePrefix("data:").trimStart())
+                    line.startsWith("data:") -> {
+                        val payload = line.removePrefix("data:").trimStart()
+                        if (payload == "[DONE]") {
+                            flush()
+                            gotStopReason = true
+                        } else {
+                            dataLines.add(payload)
+                        }
+                    }
                 }
             }
             flush()
@@ -836,7 +898,7 @@ class AiStreamClient(private val attachmentStore: AttachmentStore? = null) {
             .post(body.toString().toRequestBody(jsonMediaType))
             .build()
 
-        streamClient.newCall(req).execute().use { res ->
+        executeStreamWithPreHeaderRecovery(req) { res ->
             if (!res.isSuccessful) {
                 throw classifyHttpError(res.code, res.body?.string().orEmpty(), ApiProtocol.OPENAI)
             }
@@ -1103,7 +1165,13 @@ class AiStreamClient(private val attachmentStore: AttachmentStore? = null) {
                     continue
                 }
                 if (line.startsWith("data:")) {
-                    dataLines.add(line.removePrefix("data:").trimStart())
+                    val payload = line.removePrefix("data:").trimStart()
+                    if (payload == "[DONE]") {
+                        flush()
+                        sawDoneOrFinish = true
+                    } else {
+                        dataLines.add(payload)
+                    }
                 }
             }
             flush()
@@ -1143,7 +1211,8 @@ class AiStreamClient(private val attachmentStore: AttachmentStore? = null) {
                 .post(body.toString().toRequestBody(jsonMediaType))
                 .build()
 
-            streamClient.newCall(req).execute().use { res ->
+            var shouldContinueAttempt = false
+            executeStreamWithPreHeaderRecovery(req) { res ->
                 if (!res.isSuccessful) {
                     val raw = res.body?.string().orEmpty()
                     if (attempt < 2) {
@@ -1151,7 +1220,8 @@ class AiStreamClient(private val attachmentStore: AttachmentStore? = null) {
                             Regex("thinkingConfig|includeThoughts|thinking_config|include_thoughts|thinking is not supported|thought summaries", RegexOption.IGNORE_CASE).containsMatchIn(raw)
                         ) {
                             includeThinking = false
-                            return@use
+                            shouldContinueAttempt = true
+                            return@executeStreamWithPreHeaderRecovery
                         }
                         if (includeSearch && (
                                 ((res.code == 400 || res.code == 422) &&
@@ -1160,15 +1230,16 @@ class AiStreamClient(private val attachmentStore: AttachmentStore? = null) {
                                 )
                         ) {
                             includeSearch = false
-                            return@use
+                            shouldContinueAttempt = true
+                            return@executeStreamWithPreHeaderRecovery
                         }
                     }
                     throw classifyHttpError(res.code, raw, ApiProtocol.GEMINI)
                 }
                 val stream = res.body?.byteStream() ?: throw AiStreamException("服务端未返回有效流")
                 parseGeminiSse(stream, emit)
-                return
             }
+            if (!shouldContinueAttempt) return
         }
     }
 
@@ -1875,7 +1946,40 @@ class AiStreamClient(private val attachmentStore: AttachmentStore? = null) {
 
         fun isKnownDeepSeekFilesHost(url: String): Boolean = isDeepSeekHost(url) || isRankAIHost(url)
 
-        fun friendlyNetworkErrorMessage(e: Throwable, locale: AppLocale = AppLocale.ZH_CN): String {
+        internal fun isBrokenSocketTransportError(e: Throwable): Boolean {
+            val msg = e.message.orEmpty().lowercase()
+            val cls = e.javaClass.simpleName.lowercase()
+            return e is java.io.EOFException ||
+                cls.contains("connectionshutdown") ||
+                cls.contains("streamreset") ||
+                msg.contains("unexpected end of stream") ||
+                msg.contains("stream was reset") ||
+                msg.contains("connection reset") ||
+                msg.contains("broken pipe") ||
+                msg.contains("connection abort") ||
+                msg.contains("socket closed")
+        }
+
+        internal fun isPreHeaderSafeSocketRetryable(e: Throwable): Boolean {
+            if (e is java.net.SocketTimeoutException ||
+                e is java.io.InterruptedIOException ||
+                e is javax.net.ssl.SSLException ||
+                e is java.net.UnknownHostException
+            ) {
+                return false
+            }
+            val msg = e.message.orEmpty().lowercase()
+            if (msg.contains("timed out") || msg.contains("timeout") || msg.contains("canceled") || msg.contains("cancelled")) {
+                return false
+            }
+            return isBrokenSocketTransportError(e)
+        }
+
+        fun friendlyNetworkErrorMessage(
+            e: Throwable,
+            locale: AppLocale = AppLocale.ZH_CN,
+            receivedAnyContent: Boolean = true,
+        ): String {
             val isEn = locale == AppLocale.EN_US
             val msg = e.message.orEmpty().lowercase()
             return when {
@@ -1891,9 +1995,14 @@ class AiStreamClient(private val attachmentStore: AttachmentStore? = null) {
                 e is javax.net.ssl.SSLException ->
                     if (isEn) "Secure TLS connection failed. Check your network or system clock."
                     else "安全连接（TLS/SSL）建立失败，请检查网络环境或系统时间后重试"
-                e is java.io.EOFException || msg.contains("unexpected end of stream") || msg.contains("stream was reset") || msg.contains("connection reset") ->
-                    if (isEn) "Connection dropped before the reply finished. Please retry."
-                    else "连接中途意外断开，未能完整接收回复，请稍后重试"
+                isBrokenSocketTransportError(e) ->
+                    if (!receivedAnyContent) {
+                        if (isEn) "Connection dropped before the server responded. Please retry."
+                        else "网络连接意外断开，未能收到服务端响应，请稍后重试"
+                    } else {
+                        if (isEn) "Connection dropped before the reply finished. Please retry."
+                        else "连接中途意外断开，未能完整接收回复，请稍后重试"
+                    }
                 else ->
                     if (isEn) "Network connection interrupted. Please check your network and retry."
                     else "网络连接中断，请检查网络状况后重试"

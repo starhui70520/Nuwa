@@ -435,7 +435,9 @@ data class ChatMessage(
                     (it is ReplyBlock.Text && it.isTemplate)
             }
             if (hasToolsOrTemplate) return false
-            return status == ReplyStatus.STOPPED || (status == ReplyStatus.DONE && stopReason == "max_tokens")
+            return status == ReplyStatus.STOPPED ||
+                (status == ReplyStatus.DONE && stopReason == "max_tokens") ||
+                (status == ReplyStatus.ERROR && content.isNotBlank())
         }
 }
 
