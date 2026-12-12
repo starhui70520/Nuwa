@@ -9770,7 +9770,7 @@ struct NativeChat {
                   Span(session.searchHit.snippet.slice(0, session.searchHit.highlightStart))
                   Span(session.searchHit.snippet.slice(session.searchHit.highlightStart, session.searchHit.highlightEnd))
                     .fontColor($r('app.color.native_chat_blue_text'))
-                    .fontWeight(FontWeight.SemiBold)
+                    .fontWeight(FontWeight.Medium)
                   Span(session.searchHit.snippet.slice(session.searchHit.highlightEnd))
                 }
                 .fontSize(this.appFontSize(this.wide() ? 14 : 16)).width('100%').maxLines(1)
@@ -9788,7 +9788,7 @@ struct NativeChat {
                   Span(session.searchHit.snippet.slice(0, session.searchHit.highlightStart))
                   Span(session.searchHit.snippet.slice(session.searchHit.highlightStart, session.searchHit.highlightEnd))
                     .fontColor($r('app.color.native_chat_blue_text'))
-                    .fontWeight(FontWeight.SemiBold)
+                    .fontWeight(FontWeight.Medium)
                   Span(session.searchHit.snippet.slice(session.searchHit.highlightEnd))
                 }
                 .fontSize(this.appFontSize(12))
