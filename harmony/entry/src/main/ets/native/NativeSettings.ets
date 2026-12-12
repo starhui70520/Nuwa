@@ -100,6 +100,7 @@ export interface NativeSettings {
   speechVoice: HarmonySpeechVoice;
   hapticFeedback: boolean;
   alwaysExpandThinking: boolean;
+  pullUpNewChat: boolean;
   migrationPromptHandled: boolean;
   desktopSidebarCollapsed: boolean;
 }
@@ -246,6 +247,7 @@ export class NativeSettingsController {
     const speechVoice = await store.get('speechVoice', 'stella') as string;
     const hapticFeedback = await store.get('hapticFeedback', true) as boolean;
     const alwaysExpandThinking = await store.get('alwaysExpandThinking', false) === true;
+    const pullUpNewChat = await store.get('pullUpNewChat', true) !== false;
     const migrationPromptHandled = await store.get('migrationPromptHandled', false) as boolean;
     const desktopSidebarCollapsed = await store.get('desktopSidebarCollapsed', false) as boolean;
     const credentialDraft = signedOut ? null : parseCredentialDraft(await store.get('credentialDraft', '') as string);
@@ -278,6 +280,7 @@ export class NativeSettingsController {
       speechVoice: speechVoice === 'tide' ? 'tide' : 'stella',
       hapticFeedback,
       alwaysExpandThinking,
+      pullUpNewChat,
       migrationPromptHandled,
       desktopSidebarCollapsed,
     };
@@ -352,6 +355,7 @@ export class NativeSettingsController {
           store.put('speechVoice', settings.speechVoice),
           store.put('hapticFeedback', settings.hapticFeedback),
           store.put('alwaysExpandThinking', settings.alwaysExpandThinking),
+          store.put('pullUpNewChat', settings.pullUpNewChat),
           store.put('migrationPromptHandled', settings.migrationPromptHandled),
           store.put('desktopSidebarCollapsed', settings.desktopSidebarCollapsed),
         ];

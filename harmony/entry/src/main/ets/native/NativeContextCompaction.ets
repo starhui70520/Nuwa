@@ -40,6 +40,7 @@ export interface NativeCompactionTarget {
   title: string;
   originalTokensEstimate: number;
   previousSummaries: NativeCompactionSpan[];
+  strippedPreviousSummaries?: boolean;
 }
 
 export interface NativeContextStats {
@@ -123,11 +124,12 @@ export interface NativeCompactionMessagePair {
 export const PROTECTED_TAIL_ROUNDS: number = 8;
 export const AUTO_COMPACT_UNCOMPACTED_ROUNDS: number = 20;
 export const AUTO_COMPACT_TOKEN_THRESHOLD: number = 28_000;
+export const PROACTIVE_1M_TOKEN_THRESHOLD: number = 31_000;
 export const AUTO_MIN_COMPACTABLE_ROUNDS: number = 6;
-export const MAX_COMPACT_ROUNDS_PER_SPAN: number = 50;
-export const MAX_COMPACT_TOKENS_PER_SPAN: number = 60_000;
-export const BATCH_MAX_ROUNDS_PER_SPAN: number = 80;
-export const BATCH_MAX_TOKENS_PER_SPAN: number = 75_000;
+export const MAX_COMPACT_ROUNDS_PER_SPAN: number = 25;
+export const MAX_COMPACT_TOKENS_PER_SPAN: number = 26_000;
+export const BATCH_MAX_ROUNDS_PER_SPAN: number = 40;
+export const BATCH_MAX_TOKENS_PER_SPAN: number = 32_000;
 export const MANUAL_MIN_TAIL_ROUNDS: number = 2;
 export const MANUAL_MIN_COMPACTABLE_ROUNDS: number = 2;
 export const DISPLAY_CONTEXT_WINDOW_TOKENS: number = 1_000_000;
@@ -246,7 +248,8 @@ export function estimateNativeTextTokens(text: string): number {
       other += 1;
     }
   }
-  const est = Math.max(1, Math.ceil(cjk * 1.5 + other * 0.3));
+  // Calibrated to DeepSeek's Chinese BPE tokenizer (~0.6-0.65 tokens/char) so <32K chats never jump to 1M prematurely.
+  const est = Math.max(1, Math.ceil(cjk * 0.65 + other * 0.3));
   if (cacheKey) {
     tokenEstimateCache.set(cacheKey, est);
     if (tokenEstimateCache.size > TOKEN_ESTIMATE_CACHE_LIMIT) {
@@ -314,19 +317,49 @@ export function extractNativeContextRounds(session: NativeConversation | undefin
   return rounds;
 }
 
-export function detectNativeConversationScene(rounds: NativeContextRound[]): NativeConversationScene {
+function scoreCreativeSample(sample: NativeContextRound[]): number {
   let score = 0;
-  const sampleCount = Math.min(rounds.length, 6);
-  for (let i = 0; i < sampleCount; i++) {
-    const text = `${rounds[i].question.content}\n${assistantContextText(rounds[i].reply)}`;
+  const headCount = Math.min(sample.length, 6);
+  for (let i = 0; i < headCount; i++) {
+    const text = `${sample[i].question.content}\n${assistantContextText(sample[i].reply)}`;
     CREATIVE_SCENE_REGEX.lastIndex = 0;
     let match = CREATIVE_SCENE_REGEX.exec(text);
     while (match !== null) {
       score += 1;
+      if (score >= 3) return score;
       match = CREATIVE_SCENE_REGEX.exec(text);
     }
   }
-  return score >= 3 ? 'creative' : 'general';
+  if (sample.length > headCount) {
+    const tailStart = Math.max(headCount, sample.length - 4);
+    for (let i = tailStart; i < sample.length; i++) {
+      const text = `${sample[i].question.content}\n${assistantContextText(sample[i].reply)}`;
+      CREATIVE_SCENE_REGEX.lastIndex = 0;
+      let match = CREATIVE_SCENE_REGEX.exec(text);
+      while (match !== null) {
+        score += 1;
+        if (score >= 3) return score;
+        match = CREATIVE_SCENE_REGEX.exec(text);
+      }
+    }
+  }
+  return score;
+}
+
+export function detectNativeConversationScene(
+  rounds: NativeContextRound[],
+  sessionRounds?: NativeContextRound[],
+  activeCompactions?: NativeResolvedCompaction[]
+): NativeConversationScene {
+  if (scoreCreativeSample(rounds) >= 3) return 'creative';
+  if (activeCompactions && activeCompactions.some((item: NativeResolvedCompaction): boolean =>
+    item.span.title.indexOf('剧情记忆') >= 0)) {
+    return 'creative';
+  }
+  if (sessionRounds && sessionRounds !== rounds && scoreCreativeSample(sessionRounds) >= 3) {
+    return 'creative';
+  }
+  return 'general';
 }
 
 export function resolveActiveNativeCompactions(rounds: NativeContextRound[],
@@ -470,9 +503,29 @@ function recentPreviousSummaries(active: NativeResolvedCompaction[], beforeRound
       preceding.push(item.span);
     }
   }
-  return preceding.length > MAX_PREVIOUS_SUMMARIES_IN_PROMPT
-    ? preceding.slice(preceding.length - MAX_PREVIOUS_SUMMARIES_IN_PROMPT)
-    : preceding;
+  if (preceding.length <= MAX_PREVIOUS_SUMMARIES_IN_PROMPT) {
+    return preceding;
+  }
+  const kept: NativeCompactionSpan[] = [preceding[0]];
+  const tailStart = preceding.length - (MAX_PREVIOUS_SUMMARIES_IN_PROMPT - 1);
+  for (let i = tailStart; i < preceding.length; i++) {
+    kept.push(preceding[i]);
+  }
+  return kept;
+}
+
+export function resolveNativeRecentPreviousSummaries(
+  session: NativeConversation | undefined,
+  beforeRoundIndex: number,
+  ignoreDisabled: boolean = false
+): NativeCompactionSpan[] {
+  if (!session) return [];
+  const rounds = extractNativeContextRounds(session);
+  const spans = ignoreDisabled
+    ? (session.compactions ?? []).filter((s: NativeCompactionSpan): boolean => s.disabled !== true)
+    : session.compactions;
+  const active = resolveActiveNativeCompactions(rounds, spans);
+  return recentPreviousSummaries(active, beforeRoundIndex);
 }
 
 export function inspectNativeContextStats(session: NativeConversation | undefined,
@@ -577,11 +630,12 @@ function capCompactionSlice(slice: NativeContextRound[], maxRounds: number, maxT
 }
 
 function buildTarget(rawSlice: NativeContextRound[], startOffset: number, previousSummaries: NativeCompactionSpan[],
-  maxRounds: number = MAX_COMPACT_ROUNDS_PER_SPAN, maxTokens: number = MAX_COMPACT_TOKENS_PER_SPAN): NativeCompactionTarget {
+  maxRounds: number = MAX_COMPACT_ROUNDS_PER_SPAN, maxTokens: number = MAX_COMPACT_TOKENS_PER_SPAN,
+  sessionRounds?: NativeContextRound[], activeCompactions?: NativeResolvedCompaction[]): NativeCompactionTarget {
   const slice = capCompactionSlice(rawSlice, maxRounds, maxTokens);
   const startRoundNumber = startOffset + 1;
   const endRoundNumber = startOffset + slice.length;
-  const scene = detectNativeConversationScene(slice);
+  const scene = detectNativeConversationScene(slice, sessionRounds, activeCompactions);
   let originalTokensEstimate = 0;
   for (const r of slice) {
     originalTokensEstimate += estimateNativeRoundTokens(r);
@@ -603,21 +657,64 @@ function buildTarget(rawSlice: NativeContextRound[], startOffset: number, previo
 }
 
 export function selectAutoNativeCompactionTarget(session: NativeConversation | undefined): NativeCompactionTarget | null {
-  if (!session) return null;
-  const rounds = extractNativeContextRounds(session);
-  const active = resolveActiveNativeCompactions(rounds, session.compactions);
+  const targets = selectAutoNativeCompactionTargets(session);
+  return targets.length > 0 ? targets[0] : null;
+}
+
+export function selectAutoNativeCompactionTargets(session: NativeConversation | undefined): NativeCompactionTarget[] {
+  if (!session) return [];
   const stats = inspectNativeContextStats(session);
-  if (!stats.shouldAutoCompact) return null;
+  if (!stats.shouldAutoCompact) return [];
+  const rounds = extractNativeContextRounds(session);
+  const active = stats.activeCompactions;
   const protectedStart = Math.max(0, rounds.length - PROTECTED_TAIL_ROUNDS);
   const ranges = collectUncoveredRanges(rounds.length, active, protectedStart)
     .filter((r: UncoveredRange): boolean => (r.end - r.start + 1) >= MANUAL_MIN_COMPACTABLE_ROUNDS);
-  if (ranges.length === 0) return null;
-  const first = ranges[0];
-  return buildTarget(
-    rounds.slice(first.start, first.end + 1),
-    first.start,
-    recentPreviousSummaries(active, first.start)
-  );
+  if (ranges.length === 0) return [];
+
+  let remainingUncompacted = stats.uncompactedCount;
+  let remainingProjectedTokens = stats.estimatedProjectedTokens;
+  const targets: NativeCompactionTarget[] = [];
+
+  for (const range of ranges) {
+    const rangeSlice = rounds.slice(range.start, range.end + 1);
+    let cursor = 0;
+    while (cursor < rangeSlice.length) {
+      const remaining = rangeSlice.slice(cursor);
+      if (remaining.length < MANUAL_MIN_COMPACTABLE_ROUNDS) break;
+      const chunkStart = range.start + cursor;
+      let target = buildTarget(
+        remaining,
+        chunkStart,
+        recentPreviousSummaries(active, chunkStart),
+        MAX_COMPACT_ROUNDS_PER_SPAN,
+        MAX_COMPACT_TOKENS_PER_SPAN,
+        rounds,
+        active
+      );
+      const leftover = remaining.length - target.rounds.length;
+      if (leftover === 1 && target.rounds.length > MANUAL_MIN_COMPACTABLE_ROUNDS) {
+        target = buildTarget(
+          remaining.slice(0, target.rounds.length - 1),
+          chunkStart,
+          recentPreviousSummaries(active, chunkStart),
+          target.rounds.length - 1,
+          MAX_COMPACT_TOKENS_PER_SPAN,
+          rounds,
+          active
+        );
+      }
+      targets.push(target);
+      remainingUncompacted = Math.max(0, remainingUncompacted - target.rounds.length);
+      remainingProjectedTokens = Math.max(0, remainingProjectedTokens - target.originalTokensEstimate + 900);
+      if (remainingUncompacted < AUTO_COMPACT_UNCOMPACTED_ROUNDS &&
+        remainingProjectedTokens < AUTO_COMPACT_TOKEN_THRESHOLD) {
+        return targets;
+      }
+      cursor += target.rounds.length;
+    }
+  }
+  return targets;
 }
 
 export function selectBatchNativeCompactionTargets(session: NativeConversation | undefined): NativeCompactionTarget[] {
@@ -638,26 +735,30 @@ export function selectBatchNativeCompactionTargets(session: NativeConversation |
   for (const range of ranges) {
     const rangeSlice = rounds.slice(range.start, range.end + 1);
     if (rangeSlice.length < MANUAL_MIN_COMPACTABLE_ROUNDS) continue;
-    const priorSummaries = recentPreviousSummaries(active, range.start);
     let cursor = 0;
     while (cursor < rangeSlice.length) {
       const remaining = rangeSlice.slice(cursor);
       if (remaining.length < MANUAL_MIN_COMPACTABLE_ROUNDS) break;
+      const chunkStart = range.start + cursor;
       let target = buildTarget(
         remaining,
-        range.start + cursor,
-        cursor === 0 ? priorSummaries : [],
+        chunkStart,
+        recentPreviousSummaries(active, chunkStart),
         BATCH_MAX_ROUNDS_PER_SPAN,
-        BATCH_MAX_TOKENS_PER_SPAN
+        BATCH_MAX_TOKENS_PER_SPAN,
+        rounds,
+        active
       );
       const leftover = remaining.length - target.rounds.length;
       if (leftover === 1 && target.rounds.length > MANUAL_MIN_COMPACTABLE_ROUNDS) {
         target = buildTarget(
           remaining.slice(0, target.rounds.length - 1),
-          range.start + cursor,
-          cursor === 0 ? priorSummaries : [],
+          chunkStart,
+          recentPreviousSummaries(active, chunkStart),
           target.rounds.length - 1,
-          BATCH_MAX_TOKENS_PER_SPAN
+          BATCH_MAX_TOKENS_PER_SPAN,
+          rounds,
+          active
         );
       }
       targets.push(target);
@@ -922,12 +1023,29 @@ function extractRecallTerms(rawText: string): string[] {
   return ordered;
 }
 
+function cropAroundHit(text: string, lowerTerms: string[], maxLen: number): string {
+  if (text.length <= maxLen) return text;
+  const lower = text.toLowerCase();
+  let earliestHit = -1;
+  for (const term of lowerTerms) {
+    const pos = lower.indexOf(term);
+    if (pos >= 0 && (earliestHit === -1 || pos < earliestHit)) {
+      earliestHit = pos;
+    }
+  }
+  if (earliestHit <= Math.floor(maxLen / 2)) {
+    return text.slice(0, maxLen);
+  }
+  const start = Math.min(text.length - maxLen, Math.max(0, earliestHit - Math.floor(maxLen / 3)));
+  return (start > 0 ? '…' : '') + text.slice(start, start + maxLen);
+}
+
 function extractFocusedSnippet(text: string, terms: string[], maxLen: number = 700): string {
   const trimmed = text.trim();
   if (trimmed.length <= maxLen) return trimmed;
-  const paras = trimmed.split(/\r?\n/).filter((p: string): boolean => p.length > 0);
-  if (paras.length === 0) return trimmed.slice(0, maxLen);
   const lowerTerms = terms.map((t: string): string => t.toLowerCase());
+  const paras = trimmed.split(/\r?\n+/).filter((p: string): boolean => p.length > 0);
+  if (paras.length <= 1) return cropAroundHit(trimmed, lowerTerms, maxLen);
   let bestIdx = paras.length - 1;
   let bestHits = -1;
   for (let i = 0; i < paras.length; i++) {
@@ -943,7 +1061,7 @@ function extractFocusedSnippet(text: string, terms: string[], maxLen: number = 7
   }
   const start = Math.max(0, bestIdx - 1);
   const end = Math.min(paras.length, bestIdx + 2);
-  return paras.slice(start, end).join('\n').slice(0, maxLen);
+  return cropAroundHit(paras.slice(start, end).join('\n'), lowerTerms, maxLen);
 }
 
 export function recallNativeRelevantHistory(queryText: string,
@@ -986,8 +1104,11 @@ export function recallNativeRelevantHistory(queryText: string,
     if (!coveredIndexes.has(i)) {
       tailParts.push(rounds[i].question.content);
       tailParts.push(assistantContextText(rounds[i].reply));
-      for (const num of rounds[i].reply.recalledMemory?.roundNumbers ?? []) {
-        alreadyRecalledInTail.add(num);
+      const rec = rounds[i].reply.recalledMemory;
+      if (rec && rec.blockText && rec.blockText.length > 0) {
+        for (const num of rec.roundNumbers) {
+          alreadyRecalledInTail.add(num);
+        }
       }
     }
   }
@@ -1257,58 +1378,86 @@ export class NativeCompactionRunner {
     return this.aborted;
   }
 
+  private sleepMs(ms: number): Promise<void> {
+    if (ms <= 0 || this.aborted) return Promise.resolve();
+    return new Promise<void>((resolve): void => {
+      setTimeout((): void => { resolve(); }, ms);
+    });
+  }
+
   private async summarizeTarget(baseConfig: NativeChatConfig, target: NativeCompactionTarget,
     source: 'auto' | 'manual'): Promise<NativeCompactionSpan> {
-    const client = new NativeChatClient();
-    this.activeClients.add(client);
-    try {
-      const config: NativeChatConfig = {
-        baseUrl: baseConfig.baseUrl,
-        apiKey: baseConfig.apiKey,
-        model: baseConfig.model,
-        protocol: baseConfig.protocol,
-        accountToken: baseConfig.accountToken,
-        system: systemPromptForCompactionScene(target.scene),
-        thinking: false,
-        search: false,
-        omitExtended: true,
-        requestTitle: false,
-      };
-      const promptMsg: NativeChatMessage = {
-        role: 'user',
-        content: formatTranscriptForNativeCompaction(target),
-      };
-      let rawText = '';
-      await client.send(config, [promptMsg], (content: string, _reasoning: string): void => {
-        if (content) {
-          rawText += content;
-        }
-      });
+    let lastErr: Error | undefined = undefined;
+    for (let attempt = 0; attempt < 3; attempt++) {
       if (this.aborted) {
         throw new Error('aborted');
       }
-      const parsed = parseNativeSummaryAndKeywords(rawText);
-      if (!parsed.summary.trim()) {
-        throw new Error('empty_compaction_summary');
+      const client = new NativeChatClient();
+      this.activeClients.add(client);
+      try {
+        const config: NativeChatConfig = {
+          baseUrl: baseConfig.baseUrl,
+          apiKey: baseConfig.apiKey,
+          model: baseConfig.model,
+          protocol: baseConfig.protocol,
+          accountToken: baseConfig.accountToken,
+          system: systemPromptForCompactionScene(target.scene),
+          thinking: false,
+          openAIIncludeThinking: true,
+          search: false,
+          omitExtended: true,
+          requestTitle: false,
+        };
+        const promptMsg: NativeChatMessage = {
+          role: 'user',
+          content: formatTranscriptForNativeCompaction(target),
+        };
+        let rawText = '';
+        await client.send(config, [promptMsg], (content: string, _reasoning: string): void => {
+          if (content) {
+            rawText += content;
+          }
+        });
+        if (this.aborted) {
+          throw new Error('aborted');
+        }
+        const parsed = parseNativeSummaryAndKeywords(rawText);
+        if (!parsed.summary.trim()) {
+          throw new Error('empty_compaction_summary');
+        }
+        const now = Date.now();
+        return {
+          id: util.generateRandomUUID(true),
+          startMessageId: target.startMessageId,
+          endMessageId: target.endMessageId,
+          coveredRounds: target.rounds.length,
+          originalTokensEstimate: target.originalTokensEstimate,
+          summaryTokensEstimate: estimateNativeTextTokens(parsed.summary),
+          title: target.title,
+          summary: parsed.summary,
+          keywords: parsed.keywords.length > 0 ? parsed.keywords : undefined,
+          createdAt: now,
+          updatedAt: now,
+          source: source,
+        };
+      } catch (err) {
+        lastErr = err instanceof Error ? err : new Error('compaction_failed');
+        if (this.aborted) throw lastErr;
+        const status = err instanceof NativeModelError ? err.status : undefined;
+        const nonRetryable = status === 400 || status === 401 || status === 402 || status === 413 ||
+          (err instanceof NativeModelError && err.inputLimit);
+        if (nonRetryable || attempt >= 2) {
+          throw lastErr;
+        }
+        const delayMs = status === 429
+          ? (attempt === 0 ? 2500 : 5000)
+          : (attempt === 0 ? 1500 : 3500);
+        await this.sleepMs(delayMs);
+      } finally {
+        this.activeClients.delete(client);
       }
-      const now = Date.now();
-      return {
-        id: util.generateRandomUUID(true),
-        startMessageId: target.startMessageId,
-        endMessageId: target.endMessageId,
-        coveredRounds: target.rounds.length,
-        originalTokensEstimate: target.originalTokensEstimate,
-        summaryTokensEstimate: estimateNativeTextTokens(parsed.summary),
-        title: target.title,
-        summary: parsed.summary,
-        keywords: parsed.keywords.length > 0 ? parsed.keywords : undefined,
-        createdAt: now,
-        updatedAt: now,
-        source: source,
-      };
-    } finally {
-      this.activeClients.delete(client);
     }
+    throw lastErr ?? new Error('compaction_failed');
   }
 
   async runTargets(
@@ -1316,7 +1465,8 @@ export class NativeCompactionRunner {
     initialTargets: NativeCompactionTarget[],
     source: 'auto' | 'manual',
     onSpanCompleted: (span: NativeCompactionSpan) => void,
-    onProgress?: (progress: NativeCompactionProgress) => void
+    onProgress?: (progress: NativeCompactionProgress) => void,
+    getLivePreviousSummaries?: (beforeRoundIndex: number) => NativeCompactionSpan[]
   ): Promise<NativeCompactionOutcome> {
     if (initialTargets.length === 0) {
       return { status: 'empty', succeeded: 0, failed: 0, total: 0 };
@@ -1332,53 +1482,100 @@ export class NativeCompactionRunner {
 
     onProgress?.({ done: 0, total: totalCount });
 
+    const processOne = async (rawTarget: NativeCompactionTarget): Promise<void> => {
+      const livePrev = rawTarget.strippedPreviousSummaries === true
+        ? []
+        : (getLivePreviousSummaries ? getLivePreviousSummaries(rawTarget.startRoundNumber - 1) : rawTarget.previousSummaries);
+      const nextTarget: NativeCompactionTarget = {
+        rounds: rawTarget.rounds,
+        startMessageId: rawTarget.startMessageId,
+        endMessageId: rawTarget.endMessageId,
+        startRoundNumber: rawTarget.startRoundNumber,
+        endRoundNumber: rawTarget.endRoundNumber,
+        scene: rawTarget.scene,
+        title: rawTarget.title,
+        originalTokensEstimate: rawTarget.originalTokensEstimate,
+        previousSummaries: livePrev,
+        strippedPreviousSummaries: rawTarget.strippedPreviousSummaries,
+      };
+      try {
+        const span = await this.summarizeTarget(baseConfig, nextTarget, source);
+        if (this.aborted) return;
+        succeeded += 1;
+        doneCount += 1;
+        onSpanCompleted(span);
+        onProgress?.({ done: doneCount, total: totalCount });
+      } catch (err) {
+        if (this.aborted) return;
+        const status = err instanceof NativeModelError ? err.status : undefined;
+        const isPayloadTooLarge = status === 400 || status === 413 ||
+          (err instanceof NativeModelError && err.inputLimit);
+        if (isPayloadTooLarge) {
+          const split = splitNativeCompactionTarget(nextTarget);
+          if (split) {
+            queue.unshift(split.left, split.right);
+            totalCount += 1;
+            onProgress?.({ done: doneCount, total: totalCount });
+            return;
+          }
+          if (nextTarget.strippedPreviousSummaries !== true && nextTarget.previousSummaries.length > 0) {
+            const stripped: NativeCompactionTarget = {
+              rounds: nextTarget.rounds,
+              startMessageId: nextTarget.startMessageId,
+              endMessageId: nextTarget.endMessageId,
+              startRoundNumber: nextTarget.startRoundNumber,
+              endRoundNumber: nextTarget.endRoundNumber,
+              scene: nextTarget.scene,
+              title: nextTarget.title,
+              originalTokensEstimate: nextTarget.originalTokensEstimate,
+              previousSummaries: [],
+              strippedPreviousSummaries: true,
+            };
+            queue.unshift(stripped);
+            return;
+          }
+        }
+        if (status === 401 || status === 402) {
+          quotaExhausted = true;
+        }
+        failed += 1;
+        doneCount += 1;
+        if (firstErrorCode === undefined && status !== undefined) {
+          firstErrorCode = status;
+        }
+        if (firstErrorMsg === undefined && err instanceof Error) {
+          firstErrorMsg = err.message;
+        }
+        onProgress?.({ done: doneCount, total: totalCount });
+      }
+    };
+
     const worker = async (): Promise<void> => {
       while (!this.aborted && !quotaExhausted) {
         const nextTarget = queue.shift();
         if (!nextTarget) break;
-        try {
-          const span = await this.summarizeTarget(baseConfig, nextTarget, source);
-          if (this.aborted) break;
-          succeeded += 1;
-          doneCount += 1;
-          onSpanCompleted(span);
-          onProgress?.({ done: doneCount, total: totalCount });
-        } catch (err) {
-          if (this.aborted) break;
-          const status = err instanceof NativeModelError ? err.status : undefined;
-          const isPayloadTooLarge = status === 400 || status === 413 ||
-            (err instanceof NativeModelError && err.inputLimit);
-          if (isPayloadTooLarge) {
-            const split = splitNativeCompactionTarget(nextTarget);
-            if (split) {
-              queue.unshift(split.left, split.right);
-              totalCount += 1;
-              onProgress?.({ done: doneCount, total: totalCount });
-              continue;
-            }
-          }
-          if (status === 402) {
-            quotaExhausted = true;
-          }
-          failed += 1;
-          doneCount += 1;
-          if (firstErrorCode === undefined && status !== undefined) {
-            firstErrorCode = status;
-          }
-          if (firstErrorMsg === undefined && err instanceof Error) {
-            firstErrorMsg = err.message;
-          }
-          onProgress?.({ done: doneCount, total: totalCount });
-        }
+        await processOne(nextTarget);
       }
     };
 
-    const workerCount = Math.min(BATCH_COMPACT_CONCURRENCY, Math.max(1, queue.length));
-    const workers: Promise<void>[] = [];
-    for (let i = 0; i < workerCount; i++) {
-      workers.push(worker());
+    if (initialTargets.length <= 3) {
+      await worker();
+    } else {
+      while (!this.aborted && !quotaExhausted && queue.length > 0 && queue[0].startRoundNumber === 1) {
+        const opening = queue.shift();
+        if (!opening) break;
+        await processOne(opening);
+        if (succeeded > 0) break;
+      }
+      if (!this.aborted && !quotaExhausted && queue.length > 0) {
+        const workerCount = Math.min(BATCH_COMPACT_CONCURRENCY, Math.max(1, queue.length));
+        const workers: Promise<void>[] = [];
+        for (let i = 0; i < workerCount; i++) {
+          workers.push(worker());
+        }
+        await Promise.all(workers);
+      }
     }
-    await Promise.all(workers);
 
     if (this.aborted) {
       return { status: 'aborted', succeeded: succeeded, failed: failed, total: totalCount };

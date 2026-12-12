@@ -100,6 +100,8 @@ import {
   inspectContextStats,
   projectContextItems,
   recallRelevantHistory,
+  resolveRecentPreviousSummaries,
+  selectAutoCompactionTargets,
   selectBatchCompactionTargets,
   selectCompactionTarget,
   splitCompactionTarget,
@@ -138,7 +140,7 @@ const FILE_RETRY_BASE_DELAY = 1000
 /** 已触达 DeepSeek 32K 扩展工具上限的会话集合，后续未开搜索时直走 1M 通道，避免每轮白撞 400 与破坏前缀缓存 */
 const sessionsRequiring1M = new Set<string>()
 /** 预估上下文达到该 Token 阈值且未开搜索/无链接时，直接省去扩展工具与标题字段走 1M 通道，避免冷启首轮白撞 32K 400 */
-const PROACTIVE_1M_CONTEXT_TOKENS = 28_000
+const PROACTIVE_1M_CONTEXT_TOKENS = 31_000
 
 /**
  * 扩展工具会触发服务端 32K 输入上限；仅在需要时声明：
@@ -2676,7 +2678,10 @@ export const compactSession = async (
   ) {
     return { status: 'empty', succeeded: 0, failed: 0, total: 0 }
   }
-  const initialTargets = selectBatchCompactionTargets(visible, session.compactions)
+  const initialTargets =
+    source === 'auto'
+      ? selectAutoCompactionTargets(visible, session.compactions, session.compactionsUpdatedAt)
+      : selectBatchCompactionTargets(visible, session.compactions)
   if (initialTargets.length === 0) {
     return { status: 'empty', succeeded: 0, failed: 0, total: 0 }
   }
@@ -2710,132 +2715,160 @@ export const compactSession = async (
   syncStreamKeepAlive()
 
   try {
-    const workerCount = Math.min(BATCH_COMPACT_CONCURRENCY, total)
-    const runWorker = async () => {
-      while (!controller.signal.aborted) {
-        const target = queue.shift()
-        if (!target) {
+    const processNextTarget = async (rawTarget: CompactionTarget): Promise<void> => {
+      let handledBySplit = false
+      let chunkSucceeded = false
+      let lastError: unknown = null
+
+      const liveSpans = pendingPurgeDisabled
+        ? get().sessionCache[sessionId]?.compactions?.filter((item) => !item.disabled)
+        : get().sessionCache[sessionId]?.compactions
+      const livePrev = rawTarget.strippedPreviousSummaries
+        ? []
+        : resolveRecentPreviousSummaries(visible, liveSpans, rawTarget.startRoundNumber - 1)
+      const target: CompactionTarget = { ...rawTarget, previousSummaries: livePrev }
+
+      for (let attempt = 0; attempt <= COMPACTION_TRANSIENT_MAX_RETRIES; attempt++) {
+        if (controller.signal.aborted) {
           break
         }
-        let handledBySplit = false
-        let chunkSucceeded = false
-        let lastError: unknown = null
-
-        for (let attempt = 0; attempt <= COMPACTION_TRANSIENT_MAX_RETRIES; attempt++) {
+        const waitMs = cooldownUntil - Date.now()
+        if (waitMs > 0) {
+          await sleepWithSignal(waitMs, controller.signal)
           if (controller.signal.aborted) {
             break
           }
-          const waitMs = cooldownUntil - Date.now()
-          if (waitMs > 0) {
-            await sleepWithSignal(waitMs, controller.signal)
-            if (controller.signal.aborted) {
-              break
-            }
-          }
-          try {
-            const span = await generateCompactionSpan(target, source, controller.signal)
-            if (
-              controller.signal.aborted ||
-              !get().sessionCache[sessionId] ||
-              get().importingHistory
-            ) {
-              return
-            }
-            const doPurge = pendingPurgeDisabled
-            pendingPurgeDisabled = false
-            updateSession(sessionId, (current) =>
-              upsertCompactionSpan(current, span, { purgeDisabled: doPurge })
-            )
-            persist(sessionId)
-            succeeded += 1
-            chunkSucceeded = true
-            break
-          } catch (error) {
-            if (controller.signal.aborted) {
-              break
-            }
-            lastError = error
-
-            // 1. 401/402 额度/鉴权失败：立刻全局熔断，只记 1 条日志，停止剩余并发请求
-            const breakerStatus = isCompactionCircuitBreakerError(error)
-            if (breakerStatus !== null) {
-              const info = describeCompactionError(error)
-              if (!errorBox.first) {
-                errorBox.first = info
-              }
-              if (!circuitBroken) {
-                circuitBroken = true
-                recordAppLog(
-                  'error',
-                  'chat.compaction',
-                  `compaction (${source}) circuit breaker tripped (HTTP ${breakerStatus}) for session ${sessionId}`,
-                  error instanceof Error ? error.message : String(error)
-                )
-                controller.abort()
-              }
-              break
-            }
-
-            // 2. 400/413 单块超窗：若可拆分则自动对半重排入队，或去掉历史前置摘要重试
-            const tooLargeStatus = isCompactionChunkTooLargeError(error)
-            if (tooLargeStatus !== null) {
-              const parts = splitCompactionTarget(target)
-              if (parts) {
-                queue.unshift(parts[0], parts[1])
-                total += 1
-                handledBySplit = true
-                updateProgress()
-                break
-              }
-              if (target.previousSummaries.length > 0) {
-                queue.unshift({ ...target, previousSummaries: [] })
-                handledBySplit = true
-                break
-              }
-              break
-            }
-
-            // 3. 429 / 5xx / 网络瞬断：有限退避重试（429 同步放慢全体并发节奏）
-            const transient = isCompactionTransientError(error)
-            if (transient.retryable && attempt < COMPACTION_TRANSIENT_MAX_RETRIES) {
-              const delay = transient.isRateLimit
-                ? COMPACTION_429_COOLDOWN_MS[attempt] ?? 5000
-                : COMPACTION_RETRY_DELAYS_MS[attempt] ?? 3500
-              if (transient.isRateLimit) {
-                cooldownUntil = Math.max(cooldownUntil, Date.now() + delay)
-              }
-              await sleepWithSignal(delay, controller.signal)
-              continue
-            }
-
-            break
-          }
         }
-
-        if (handledBySplit) {
-          continue
-        }
-        if (!chunkSucceeded && !controller.signal.aborted && lastError !== null) {
-          failed += 1
-          const info = describeCompactionError(lastError)
-          if (!errorBox.first) {
-            errorBox.first = info
+        try {
+          const span = await generateCompactionSpan(target, source, controller.signal)
+          if (
+            controller.signal.aborted ||
+            !get().sessionCache[sessionId] ||
+            get().importingHistory
+          ) {
+            return
           }
-          recordAppLog(
-            'error',
-            'chat.compaction',
-            `compaction (${source}) rounds ${target.startRoundNumber}-${target.endRoundNumber} failed for session ${sessionId}`,
-            lastError instanceof Error ? lastError.message : String(lastError)
+          const doPurge = pendingPurgeDisabled
+          pendingPurgeDisabled = false
+          updateSession(sessionId, (current) =>
+            upsertCompactionSpan(current, span, { purgeDisabled: doPurge })
           )
+          persist(sessionId)
+          succeeded += 1
+          chunkSucceeded = true
+          break
+        } catch (error) {
+          if (controller.signal.aborted) {
+            break
+          }
+          lastError = error
+
+          // 1. 401/402 额度/鉴权失败：立刻全局熔断，只记 1 条日志，停止剩余并发请求
+          const breakerStatus = isCompactionCircuitBreakerError(error)
+          if (breakerStatus !== null) {
+            const info = describeCompactionError(error)
+            if (!errorBox.first) {
+              errorBox.first = info
+            }
+            if (!circuitBroken) {
+              circuitBroken = true
+              recordAppLog(
+                'error',
+                'chat.compaction',
+                `compaction (${source}) circuit breaker tripped (HTTP ${breakerStatus}) for session ${sessionId}`,
+                error instanceof Error ? error.message : String(error)
+              )
+              controller.abort()
+            }
+            break
+          }
+
+          // 2. 400/413 单块超窗：若可拆分则自动对半重排入队，或去掉历史前置摘要重试
+          const tooLargeStatus = isCompactionChunkTooLargeError(error)
+          if (tooLargeStatus !== null) {
+            const parts = splitCompactionTarget(target)
+            if (parts) {
+              queue.unshift(parts[0], parts[1])
+              total += 1
+              handledBySplit = true
+              updateProgress()
+              break
+            }
+            if (!target.strippedPreviousSummaries && target.previousSummaries.length > 0) {
+              queue.unshift({
+                ...target,
+                previousSummaries: [],
+                strippedPreviousSummaries: true,
+              })
+              handledBySplit = true
+              break
+            }
+            break
+          }
+
+          // 3. 429 / 5xx / 网络瞬断：有限退避重试（429 同步放慢全体并发节奏）
+          const transient = isCompactionTransientError(error)
+          if (transient.retryable && attempt < COMPACTION_TRANSIENT_MAX_RETRIES) {
+            const delay = transient.isRateLimit
+              ? COMPACTION_429_COOLDOWN_MS[attempt] ?? 5000
+              : COMPACTION_RETRY_DELAYS_MS[attempt] ?? 3500
+            if (transient.isRateLimit) {
+              cooldownUntil = Math.max(cooldownUntil, Date.now() + delay)
+            }
+            await sleepWithSignal(delay, controller.signal)
+            continue
+          }
+
+          break
         }
-        completed += 1
-        if (!controller.signal.aborted) {
-          updateProgress()
+      }
+
+      if (handledBySplit) {
+        return
+      }
+      if (!chunkSucceeded && !controller.signal.aborted && lastError !== null) {
+        failed += 1
+        const info = describeCompactionError(lastError)
+        if (!errorBox.first) {
+          errorBox.first = info
         }
+        recordAppLog(
+          'error',
+          'chat.compaction',
+          `compaction (${source}) rounds ${target.startRoundNumber}-${target.endRoundNumber} failed for session ${sessionId}`,
+          lastError instanceof Error ? lastError.message : String(lastError)
+        )
+      }
+      completed += 1
+      if (!controller.signal.aborted) {
+        updateProgress()
       }
     }
 
-    await Promise.all(Array.from({ length: workerCount }, () => runWorker()))
+    const runWorker = async () => {
+      while (!controller.signal.aborted) {
+        const nextTarget = queue.shift()
+        if (!nextTarget) {
+          break
+        }
+        await processNextTarget(nextTarget)
+      }
+    }
+
+    if (initialTargets.length <= 3) {
+      // 常规对话（<= 3 块）：严格串行执行，确保后一块 100% 拿到前一块最新摘要，消除跨块记忆断层
+      await runWorker()
+    } else {
+      // 超长历史批量导入（> 3 块）：若首块包含第 1 轮，先完成首段开篇人设/世界观锚点，再 3 路并发追赶
+      while (!controller.signal.aborted && queue[0]?.startRoundNumber === 1) {
+        const opening = queue.shift()
+        if (!opening) break
+        await processNextTarget(opening)
+        if (succeeded > 0) break
+      }
+      const workerCount = Math.min(BATCH_COMPACT_CONCURRENCY, Math.max(1, queue.length))
+      await Promise.all(Array.from({ length: workerCount }, () => runWorker()))
+    }
 
     const userAborted = controller.signal.aborted && !circuitBroken
     if (userAborted) {

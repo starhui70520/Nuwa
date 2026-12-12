@@ -1525,7 +1525,7 @@ class AiStreamClient(private val attachmentStore: AttachmentStore? = null) {
         return blocks to usedFile
     }
 
-    private fun buildAnthropicAssistantBlocks(
+    internal fun buildAnthropicAssistantBlocks(
         reply: ChatMessage,
         isPrefix: Boolean,
         includeThinking: Boolean,
@@ -1554,8 +1554,9 @@ class AiStreamClient(private val attachmentStore: AttachmentStore? = null) {
                     textBuf.append(b.text)
                 }
                 is ReplyBlock.Thinking -> {
-                    if (isPrefix && includeThinking && b.text.isNotBlank()) {
-                        flushText()
+                    if (isPrefix && b.text.isBlank()) continue
+                    flushText()
+                    if (isPrefix && includeThinking) {
                         out.put(
                             JSONObject()
                                 .put("type", "thinking")
@@ -1565,15 +1566,16 @@ class AiStreamClient(private val attachmentStore: AttachmentStore? = null) {
                     }
                 }
                 is ReplyBlock.ServerToolUse -> {
-                    if (includeReadLinks && b.info.action == "read_link") {
+                    flushText()
+                    if (includeReadLinks && b.info.kind == "read_link") {
                         val res = fetchById[b.info.id] ?: continue
                         if (res.result.errorCode == null && res.signature.isNullOrBlank()) continue
-                        flushText()
                         out.put(
                             JSONObject()
                                 .put("type", "server_tool_use")
                                 .put("id", b.info.id)
                                 .put("name", b.info.name)
+                                .put("kind", "read_link")
                                 .put("input", JSONObject().apply {
                                     put("action", "read_link")
                                     if (b.info.url != null) put("url", b.info.url)
@@ -1582,6 +1584,7 @@ class AiStreamClient(private val attachmentStore: AttachmentStore? = null) {
                         val resultObj = JSONObject()
                             .put("type", "web_fetch_tool_result")
                             .put("tool_use_id", b.info.id)
+                            .put("kind", "read_link")
                         if (res.signature != null) resultObj.put("signature", res.signature)
                         if (res.result.errorCode != null) {
                             resultObj.put("content", JSONObject().put("type", "web_fetch_tool_result_error").put("error_code", res.result.errorCode))
@@ -1591,19 +1594,29 @@ class AiStreamClient(private val attachmentStore: AttachmentStore? = null) {
                                 JSONObject()
                                     .put("type", "web_fetch_result")
                                     .put("url", res.result.url ?: b.info.url ?: "")
+                                    .put("published_at", res.result.publishedAt ?: JSONObject.NULL)
                                     .put(
                                         "content",
                                         JSONObject()
                                             .put("type", "document")
-                                            .put("title", res.result.title ?: "")
-                                            .put("source", JSONObject().put("type", "text").put("data", res.result.documentText ?: ""))
+                                            .put("title", res.result.title ?: JSONObject.NULL)
+                                            .put(
+                                                "source",
+                                                JSONObject()
+                                                    .put("type", "text")
+                                                    .put("media_type", "text/plain")
+                                                    .put("data", res.result.documentText ?: "")
+                                            )
                                     )
                             )
                         }
                         out.put(resultObj)
                     }
                 }
-                else -> Unit
+                is ReplyBlock.WebSearchResult,
+                is ReplyBlock.WebFetchResult -> {
+                    flushText()
+                }
             }
         }
         flushText()

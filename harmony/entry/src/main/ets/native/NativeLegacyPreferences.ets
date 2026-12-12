@@ -73,6 +73,7 @@ export async function migrateNativeLegacyPreferences(context: common.UIAbilityCo
     speechVoice: current.speechVoice,
     hapticFeedback: current.hapticFeedback,
     alwaysExpandThinking: current.alwaysExpandThinking,
+    pullUpNewChat: current.pullUpNewChat,
     migrationPromptHandled: current.migrationPromptHandled,
     desktopSidebarCollapsed: current.desktopSidebarCollapsed,
   };
@@ -165,6 +166,13 @@ export async function migrateNativeLegacyPreferences(context: common.UIAbilityCo
     next.apiKey = legacyApiKey;
     next.authMode = 'api-key';
     next.signedOut = false;
+    // Legacy WebView defaulted to OpenAI + deepseek-chat when api-protocol / api-model were unset in localStorage.
+    if (!await saved('protocol') && protocol !== 'openai' && protocol !== 'anthropic' && protocol !== 'gemini') {
+      next.protocol = 'openai';
+    }
+    if (!await saved('model') && (!model || model.trim().length === 0) && next.protocol === 'openai') {
+      next.model = 'deepseek-chat';
+    }
   } else if (!protectApiBinding && !current.signedOut && !await saved('authMode')) {
     next.authMode = legacyAuthMode === 'deepseek-account' ? 'deepseek-account' : 'api-key';
   }

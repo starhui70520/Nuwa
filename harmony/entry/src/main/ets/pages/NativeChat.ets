@@ -105,11 +105,12 @@ import {
   buildFilteredConversationForRounds, buildNativeSessionHandoffText, clearNativeTokenEstimateCache,
   disableAllNativeCompactionSpans,
   disableNativeCompactionSpan, emptyNativeContextStats, enableDisabledNativeCompactionSpans,
-  exportSelectedNativeRoundsMarkdown, extractNativeContextRounds, inspectNativeContextStats,
+  estimateNativeTextTokens, exportSelectedNativeRoundsMarkdown, extractNativeContextRounds, inspectNativeContextStats,
   NativeCompactionOutcome, NativeCompactionProgress, NativeCompactionRunner, NativeCompactionTarget,
-  NativeContextStats, nativeContextStatusColor, projectNativeContextItems, recallNativeRelevantHistory,
-  resolveActiveNativeCompactions, selectAutoNativeCompactionTarget, selectBatchNativeCompactionTargets,
-  toNativeCompactionMessagePair, updateNativeCompactionSummary, upsertNativeCompactionSpan,
+  NativeContextStats, nativeContextStatusColor, PROACTIVE_1M_TOKEN_THRESHOLD, projectNativeContextItems,
+  recallNativeRelevantHistory, resolveActiveNativeCompactions, resolveNativeRecentPreviousSummaries,
+  selectAutoNativeCompactionTargets, selectBatchNativeCompactionTargets, toNativeCompactionMessagePair,
+  updateNativeCompactionSummary, upsertNativeCompactionSpan,
 } from '../native/NativeContextCompaction';
 import {
   NativeCompactionTimelineCard, NativeContextMemorySheet, NativeRecalledMemoryPill,
@@ -279,7 +280,7 @@ struct NativeChat {
     signedOut: false,
     theme: 'system', visualEffectMode: 'auto', chatFontSize: 16, followSystemFontSize: false, attachmentBinding: '',
     thinking: false, search: false, autoCompactEnabled: false, ttsMuted: true,
-    speechEngine: 'auto', speechVoice: 'stella', hapticFeedback: true, alwaysExpandThinking: false,
+    speechEngine: 'auto', speechVoice: 'stella', hapticFeedback: true, alwaysExpandThinking: false, pullUpNewChat: true,
     migrationPromptHandled: false,
     desktopSidebarCollapsed: false,
     locale: defaultNativeLocale(), location: null,
@@ -443,8 +444,12 @@ struct NativeChat {
   private holdTouchTriggered: boolean = false;
   private requestingMicPermission: boolean = false;
   // Viscous bottom pull-up to create a new chat & bottom-to-top push-up transition
+  private readonly sessionsRequiring1M: Set<string> = new Set<string>();
   @State private pullUpRawVp: number = 0;
   @State private pullUpReady: boolean = false;
+  private pullUpStartedAtBottom: boolean = false;
+  private pullUpChargeStartMs: number = 0;
+  private pullUpHoldTimer: number = -1;
   private pullUpInnerScrolledVp: number = 0;
   private pullUpInnerLatched: boolean = false;
   private pullUpActive: boolean = false;
@@ -1166,6 +1171,7 @@ struct NativeChat {
       speechEngine: this.settings.speechEngine, speechVoice: this.settings.speechVoice,
       hapticFeedback: this.settings.hapticFeedback,
       alwaysExpandThinking: this.settings.alwaysExpandThinking,
+      pullUpNewChat: this.settings.pullUpNewChat,
       migrationPromptHandled: this.settings.migrationPromptHandled,
       desktopSidebarCollapsed: this.settings.desktopSidebarCollapsed,
       theme: this.settings.theme, visualEffectMode: this.settings.visualEffectMode,
@@ -2307,6 +2313,23 @@ struct NativeChat {
     this.jumpBlinkTimer = setTimeout(runNext, 240);
   }
 
+  private clearPullUpHoldTimer(): void {
+    if (this.pullUpHoldTimer >= 0) {
+      clearTimeout(this.pullUpHoldTimer);
+      this.pullUpHoldTimer = -1;
+    }
+  }
+
+  private atStrictBottomForPullUp(): boolean {
+    if (this.laterCount > 0 || this.smoothScrollMode !== 'none') return false;
+    if (this.scroller.isAtEnd()) return true;
+    const index = this.messageList.totalCount() - 1 + Number(this.earlierCount > 0);
+    if (index < 0 || this.listViewportHeight <= 0) return index < 0;
+    const frame = this.scroller.getItemRect(index);
+    const padEnd = this.floatingImmersiveChat() && this.viewportHeight > 260 ? Math.max(124, this.composerHeight + 14) : 16;
+    return frame.height > 0 && (frame.y + frame.height + padEnd - this.listViewportHeight) <= 4;
+  }
+
   private nearListEnd(): boolean {
     if (this.laterCount > 0) return false;
     if (this.scroller.isAtEnd()) return true;
@@ -2391,7 +2414,7 @@ struct NativeChat {
     if (offset !== 0) {
       this.dismissComposerTooltip();
       this.pullUpInnerScrolledVp += Math.abs(offset);
-      if (this.pullUpInnerScrolledVp > 18) {
+      if (this.pullUpInnerScrolledVp > 6) {
         this.pullUpInnerLatched = true;
       }
     }
@@ -2596,7 +2619,8 @@ struct NativeChat {
   }
 
   private canPullUpNewChat(): boolean {
-    return this.history.activeId !== null &&
+    return this.settings.pullUpNewChat &&
+      this.history.activeId !== null &&
       this.messages().length > 0 &&
       !this.isPushingUpNewChat &&
       !this.reply() &&
@@ -2610,8 +2634,8 @@ struct NativeChat {
 
   private rubberBandPullUpVp(rawVp: number): number {
     if (rawVp <= 0) return 0;
-    const maxVisual = 78;
-    const coeff = 0.52;
+    const maxVisual = 56;
+    const coeff = 0.30;
     return (rawVp * coeff * maxVisual) / (rawVp * coeff + maxVisual);
   }
 
@@ -2657,6 +2681,9 @@ struct NativeChat {
     if (!event.touches || event.touches.length === 0) return;
     const touch = event.touches[0];
     if (event.type === TouchType.Down) {
+      this.clearPullUpHoldTimer();
+      this.pullUpStartedAtBottom = this.atStrictBottomForPullUp();
+      this.pullUpChargeStartMs = 0;
       this.pullUpInnerScrolledVp = 0;
       this.pullUpInnerLatched = false;
       this.pullUpActive = false;
@@ -2667,10 +2694,12 @@ struct NativeChat {
     } else if (event.type === TouchType.Move) {
       const dyStep = this.pullUpLastY - touch.windowY; // positive when dragging finger UP
       this.pullUpLastY = touch.windowY;
-      if (!this.canPullUpNewChat() || this.pullUpInnerLatched) {
+      if (!this.pullUpStartedAtBottom || !this.canPullUpNewChat() || this.pullUpInnerLatched) {
         if (this.pullUpActive || this.pullUpRawVp > 0) {
+          this.clearPullUpHoldTimer();
           this.pullUpActive = false;
           this.pullUpReady = false;
+          this.pullUpChargeStartMs = 0;
           this.pullUpRawVp = 0;
         }
         return;
@@ -2678,35 +2707,67 @@ struct NativeChat {
       if (!this.pullUpActive) {
         const totalUp = this.pullUpTouchStartY - touch.windowY;
         const totalHoriz = Math.abs(touch.windowX - this.pullUpTouchStartX);
-        if (totalUp > 10 && totalUp > totalHoriz * 1.25 && this.nearListEnd()) {
+        if (totalUp > 28 && totalUp > totalHoriz * 1.35 && this.atStrictBottomForPullUp()) {
           this.pullUpActive = true;
-          this.pullUpRawVp = Math.max(0, Math.min(108 * 2.8, totalUp - 10));
-          this.drawPullUpArc(this.pullUpRawVp / 108);
+          this.pullUpChargeStartMs = Date.now();
+          this.pullUpRawVp = Math.max(0, Math.min(168 * 2.2, (totalUp - 28) * 0.85));
+          this.drawPullUpArc(this.pullUpRawVp / 168);
         }
       } else {
-        const nextRaw = Math.max(0, Math.min(108 * 2.8, this.pullUpRawVp + dyStep));
+        const effRatio = Math.min(1.4, this.pullUpRawVp / 168);
+        const stepDelta = dyStep > 0 ? dyStep / (1 + effRatio * 0.72) : dyStep;
+        const nextRaw = Math.max(0, Math.min(168 * 2.2, this.pullUpRawVp + stepDelta));
+        if (nextRaw > 0 && this.pullUpChargeStartMs <= 0) {
+          this.pullUpChargeStartMs = Date.now();
+        }
         this.pullUpRawVp = nextRaw;
-        this.drawPullUpArc(nextRaw / 108);
-        const readyNow = nextRaw >= 108;
+        this.drawPullUpArc(nextRaw / 168);
+        const elapsedMs = this.pullUpChargeStartMs > 0 ? (Date.now() - this.pullUpChargeStartMs) : 0;
+        const reachedDistance = nextRaw >= 168;
+        const heldLongEnough = this.pullUpChargeStartMs > 0 && elapsedMs >= 180;
+        const readyNow = heldLongEnough && reachedDistance;
         if (readyNow && !this.pullUpReady) {
+          this.clearPullUpHoldTimer();
           this.pullUpReady = true;
           triggerNativeHaptic('medium');
-        } else if (!readyNow && this.pullUpReady) {
-          this.pullUpReady = false;
+        } else if (reachedDistance && !this.pullUpReady && this.pullUpHoldTimer < 0) {
+          const remainingMs = Math.max(16, 180 - elapsedMs);
+          this.pullUpHoldTimer = setTimeout((): void => {
+            this.pullUpHoldTimer = -1;
+            if (this.pullUpActive && !this.pullUpReady && this.canPullUpNewChat() && this.pullUpRawVp >= 168) {
+              this.pullUpReady = true;
+              triggerNativeHaptic('medium');
+            }
+          }, remainingMs);
+        } else if (!reachedDistance) {
+          this.clearPullUpHoldTimer();
+          if (this.pullUpReady) {
+            this.pullUpReady = false;
+          }
         }
         if (nextRaw <= 0.5 && dyStep < 0) {
+          this.clearPullUpHoldTimer();
           this.pullUpActive = false;
           this.pullUpReady = false;
+          this.pullUpChargeStartMs = 0;
           this.pullUpRawVp = 0;
         }
       }
     } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+      this.clearPullUpHoldTimer();
       if (this.pullUpActive || this.pullUpRawVp > 0.5) {
         const raw = this.pullUpRawVp;
         const visual = this.rubberBandPullUpVp(raw);
-        const shouldCreate = event.type === TouchType.Up && this.canPullUpNewChat() && raw >= 108;
+        const heldLongEnough = this.pullUpChargeStartMs > 0 && (Date.now() - this.pullUpChargeStartMs) >= 180;
+        const shouldCreate = event.type === TouchType.Up &&
+          (this.pullUpReady || heldLongEnough) &&
+          heldLongEnough &&
+          this.canPullUpNewChat() &&
+          raw >= 168;
         this.pullUpActive = false;
         this.pullUpReady = false;
+        this.pullUpStartedAtBottom = false;
+        this.pullUpChargeStartMs = 0;
         if (shouldCreate) {
           triggerNativeHaptic('selection');
           this.pullUpRawVp = 0;
@@ -2716,6 +2777,9 @@ struct NativeChat {
             this.pullUpRawVp = 0;
           });
         }
+      } else {
+        this.pullUpStartedAtBottom = false;
+        this.pullUpChargeStartMs = 0;
       }
     }
   }
@@ -4041,10 +4105,15 @@ struct NativeChat {
         }
       }
       let content = message.content || (rejectedImageRemoved && files.length === 0 ? '[图片]' : '');
-      if (isCurrentPrompt && reply.transientRecallBlock) {
-        content = content
-          ? `${reply.transientRecallBlock}\n\n${content}`
-          : reply.transientRecallBlock;
+      if (message.role === 'user') {
+        const recalledBlock = isCurrentPrompt
+          ? (reply.transientRecallBlock || reply.message.recalledMemory?.blockText)
+          : associatedReply?.recalledMemory?.blockText;
+        if (recalledBlock) {
+          content = content
+            ? `${recalledBlock}\n\n${content}`
+            : recalledBlock;
+        }
       }
       if (content || files.length) {
         const reminder = isCurrentPrompt ? reply.message.latestReminder : associatedReply?.latestReminder;
@@ -4369,6 +4438,24 @@ struct NativeChat {
       triedOpenAISearchModes.add(openAISearchMode);
     }
     let openAIIncludeThinking = openAIMode && shouldIncludeNativeOpenAIThinking(config.baseUrl, config.model);
+    if (!config.omitExtended && config.search !== true) {
+      if (this.sessionsRequiring1M.has(session.id)) {
+        config.omitExtended = true;
+      } else {
+        const latestForStats = this.session(session.id) ?? session;
+        const fullPath = visibleMessages(latestForStats);
+        const promptMsg = fullPath.length >= 2 ? fullPath[fullPath.length - 2] : undefined;
+        const histSlice = fullPath.length >= 2 ? fullPath.slice(0, fullPath.length - 2) : [];
+        const promptContent = promptMsg?.role === 'user' ? promptMsg.content : '';
+        if (!/https?:\/\//i.test(promptContent)) {
+          const stats = inspectNativeContextStats(latestForStats, histSlice);
+          if (stats.effectiveTokens + estimateNativeTextTokens(promptContent) >= PROACTIVE_1M_TOKEN_THRESHOLD) {
+            config.omitExtended = true;
+            this.sessionsRequiring1M.add(session.id);
+          }
+        }
+      }
+    }
     while (!reply.stopped) {
       let messages: NativeChatMessage[];
       try {
@@ -4519,6 +4606,7 @@ struct NativeChat {
         }
         if (cause.inputLimit && usesExtendedNativeRequest(config, messages)) {
           config.omitExtended = true;
+          this.sessionsRequiring1M.add(session.id);
           if (config.search === true) {
             this.toast(this.label(
               '当前对话超过 32K，已切至长上下文模式（本轮暂不联网搜索，整理记忆后可恢复）',
@@ -4768,7 +4856,7 @@ struct NativeChat {
     try {
       if (!config.prefill) {
         const beforeSend = this.session(session.id) ?? session;
-        if (beforeSend.autoCompact === true && !this.compactionRunners.has(session.id)) {
+        if (this.settings.autoCompactEnabled && beforeSend.autoCompact === true && !this.compactionRunners.has(session.id)) {
           await this.runAutoCompactionBeforeSend(context, session.id);
         }
         if (!reply.stopped) {
@@ -4783,6 +4871,7 @@ struct NativeChat {
               reply.message.recalledMemory = {
                 roundNumbers: recalled.roundNumbers,
                 spanTitles: recalled.spanTitles,
+                blockText: recalled.blockText,
               };
               this.paintLiveReplies();
             }
@@ -4923,18 +5012,17 @@ struct NativeChat {
   }
 
   private compactionRequestConfig(): NativeChatConfig {
-    if (this.isRankChordSignedIn()) {
-      return {
-        baseUrl: RANKAI_BASE_URL,
-        model: RANKAI_MODEL,
-        apiKey: this.activeRankAISecret(),
-        protocol: 'openai',
-        thinking: false,
-        search: false,
-        accountToken: '',
-      };
-    }
-    return this.requestConfig();
+    // Always route context compaction to built-in free RankAI (thinking disabled) without consuming user API quota.
+    return {
+      baseUrl: RANKAI_BASE_URL,
+      model: RANKAI_MODEL,
+      apiKey: this.activeRankAISecret(),
+      protocol: 'openai',
+      thinking: false,
+      openAIIncludeThinking: true,
+      search: false,
+      accountToken: '',
+    };
   }
 
   private activeContextStats(): NativeContextStats {
@@ -5024,16 +5112,16 @@ struct NativeChat {
   private async runAutoCompactionBeforeSend(context: common.UIAbilityContext, sessionId: string): Promise<void> {
     const initial = this.session(sessionId);
     if (!initial || initial.unloaded || initial.unreadable || this.compactionRunners.has(sessionId)) return;
-    const target = selectAutoNativeCompactionTarget(initial);
-    if (!target) return;
+    const targets = selectAutoNativeCompactionTargets(initial);
+    if (targets.length === 0) return;
     const runner = new NativeCompactionRunner();
     this.compactionRunners.set(sessionId, runner);
     this.activeCompactSessionId = sessionId;
-    this.activeCompactProgress = { done: 0, total: 1 };
+    this.activeCompactProgress = { done: 0, total: targets.length };
     try {
       await runner.runTargets(
         this.compactionRequestConfig(),
-        [target],
+        targets,
         'auto',
         (span: NativeCompactionSpan): void => {
           const cur = this.session(sessionId);
@@ -5046,7 +5134,9 @@ struct NativeChat {
           if (this.activeCompactSessionId === sessionId) {
             this.activeCompactProgress = { done: progress.done, total: progress.total };
           }
-        }
+        },
+        (beforeRoundIndex: number): NativeCompactionSpan[] =>
+          resolveNativeRecentPreviousSummaries(this.session(sessionId), beforeRoundIndex, false)
       );
     } catch {
       // Auto-compaction failure never blocks sending the user's message.
@@ -5112,7 +5202,9 @@ struct NativeChat {
           if (this.activeCompactSessionId === sessionId) {
             this.activeCompactProgress = { done: progress.done, total: progress.total };
           }
-        }
+        },
+        (beforeRoundIndex: number): NativeCompactionSpan[] =>
+          resolveNativeRecentPreviousSummaries(this.session(sessionId), beforeRoundIndex, purgeDisabled && firstSpan)
       );
       if (outcome.status === 'success') {
         this.toast(this.label(`已整理 ${outcome.succeeded} 段阶段记忆`, `Compacted ${outcome.succeeded} memory blocks`));
@@ -8831,6 +8923,27 @@ struct NativeChat {
       }
       .width('100%').constraintSize({ minHeight: 50 }).padding({ left: 16, right: 16, top: 4, bottom: 4 })
       Divider().color($r('app.color.native_chat_stroke'))
+      Row({ space: 12 }) {
+        this.settingsIcon($r('app.media.native_new_chat'))
+        Text(this.label('上滑创建新会话', 'Pull up for new chat'))
+          .layoutWeight(1).fontSize(this.appFontSize(15)).fontColor($r('app.color.native_chat_primary'))
+        Toggle({ type: ToggleType.Switch, isOn: this.settings.pullUpNewChat })
+          .selectedColor($r('app.color.native_chat_blue'))
+          .accessibilityText(this.label('上滑创建新会话', 'Pull up for new chat'))
+          .onChange((isOn: boolean) => {
+            if (this.settings.pullUpNewChat === isOn) return;
+            this.settings.pullUpNewChat = isOn;
+            if (!isOn) {
+              this.clearPullUpHoldTimer();
+              this.pullUpActive = false;
+              this.pullUpReady = false;
+              this.pullUpRawVp = 0;
+            }
+            void this.saveSettings();
+          })
+      }
+      .width('100%').constraintSize({ minHeight: 50 }).padding({ left: 16, right: 16, top: 4, bottom: 4 })
+      Divider().color($r('app.color.native_chat_stroke'))
       this.locationRows()
     }
     .width('100%').borderRadius(16).clip(true).backgroundColor($r('app.color.native_chat_surface'))
@@ -10339,7 +10452,7 @@ struct NativeChat {
 
   @Builder
   private pullUpNewChatPill() {
-    if (this.pullUpRawVp > 4) {
+    if (this.pullUpRawVp > 6) {
       Row({ space: 7 }) {
         Stack({ alignContent: Alignment.Center }) {
           if (this.pullUpReady) {
@@ -10354,7 +10467,7 @@ struct NativeChat {
               .height(15)
               .onReady(() => {
                 this.pullUpArcReady = true;
-                this.drawPullUpArc(this.pullUpRawVp / 108);
+                this.drawPullUpArc(this.pullUpRawVp / 168);
               })
           }
         }
@@ -10379,10 +10492,10 @@ struct NativeChat {
       .shadow({ radius: 12, offsetY: 4, color: '#18000000' })
       .scale(this.pullUpReady
         ? { x: 1.04, y: 1.04 }
-        : { x: 0.94 + 0.06 * Math.min(1, this.pullUpRawVp / 108), y: 0.94 + 0.06 * Math.min(1, this.pullUpRawVp / 108) })
-      .opacity(Math.min(1, (this.pullUpRawVp / 108) * 1.45))
+        : { x: 0.94 + 0.06 * Math.min(1, this.pullUpRawVp / 168), y: 0.94 + 0.06 * Math.min(1, this.pullUpRawVp / 168) })
+      .opacity(Math.min(1, (this.pullUpRawVp / 168) * 1.45))
       .translate({
-        y: (1 - Math.min(1, this.pullUpRawVp / 108)) * 16 - this.rubberBandPullUpVp(this.pullUpRawVp) * 0.22,
+        y: (1 - Math.min(1, this.pullUpRawVp / 168)) * 16 - this.rubberBandPullUpVp(this.pullUpRawVp) * 0.22,
       })
       .animation({ duration: 140, curve: Curve.EaseOut })
       .margin({ bottom: Math.max(108, this.composerHeight + 12) })
@@ -10497,7 +10610,7 @@ struct NativeChat {
       })
       .hitTestBehavior(HitTestMode.None)
 
-    if ((!this.followLatest || this.laterCount > 0) && !this.isPushingUpNewChat && this.pullUpRawVp <= 4) {
+    if ((!this.followLatest || this.laterCount > 0) && !this.isPushingUpNewChat && this.pullUpRawVp <= 6) {
       Row() {
         Button({ type: ButtonType.Circle }) {
           Image($r('app.media.native_chevron_down'))

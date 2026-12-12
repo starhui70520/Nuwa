@@ -1781,16 +1781,17 @@ final class ChatStore: ObservableObject {
                         let hasUrlInQuestion = prepared.question.content.range(of: "https?://", options: [.regularExpression, .caseInsensitive]) != nil
                         if !hasUrlInQuestion {
                             let historySnapshot = prepared.history
+                            let questionText = requestQuestion.content
                             let compactionsUpdatedAt = latestSessionForStats?.compactionsUpdatedAt
                             let estimatedTokens = await Task.detached(priority: .userInitiated) {
                                 ContextCompaction.inspectContextStats(
                                     visibleMessages: historySnapshot,
                                     compactions: sessionCompactions,
                                     compactionsUpdatedAt: compactionsUpdatedAt
-                                ).effectiveTokens
+                                ).effectiveTokens + ContextCompaction.estimateTextTokens(questionText)
                             }.value
                             guard generationID == generation else { return }
-                            if estimatedTokens >= 28_000 {
+                            if estimatedTokens >= ContextCompaction.proactive1MTokenThreshold {
                                 omitExtendedFor1M = true
                                 sessionsRequiring1M.insert(sessionId)
                             }
@@ -2525,23 +2526,26 @@ final class ChatStore: ObservableObject {
 
         let visible = historyOverride ?? session.visibleMessages()
         if source == .auto,
-           !settings.autoCompactEnabled
-               || session.autoCompact != true
-               || ContextCompaction.selectCompactionTarget(
-                   visibleMessages: visible,
-                   compactions: session.compactions,
-                   source: .auto,
-                   compactionsUpdatedAt: session.compactionsUpdatedAt
-               ) == nil {
+           !settings.autoCompactEnabled || session.autoCompact != true {
             return CompactionOutcome(status: .empty)
         }
-        let initialTargets = ContextCompaction.selectBatchCompactionTargets(
-            visibleMessages: visible,
-            compactions: session.compactions
-        )
+        let initialTargets: [CompactionTarget]
+        if source == .auto {
+            initialTargets = ContextCompaction.selectAutoCompactionTargets(
+                visibleMessages: visible,
+                compactions: session.compactions,
+                compactionsUpdatedAt: session.compactionsUpdatedAt
+            )
+        } else {
+            initialTargets = ContextCompaction.selectBatchCompactionTargets(
+                visibleMessages: visible,
+                compactions: session.compactions
+            )
+        }
         guard !initialTargets.isEmpty else { return CompactionOutcome(status: .empty) }
 
         let model = SettingsStore.rankAIModel
+        let compactionSecret = settings.activeRankAISecret
         let locale = settings.locale
 
         compactingProgress[sessionId] = CompactionProgress(done: 0, total: initialTargets.count)
@@ -2572,33 +2576,51 @@ final class ChatStore: ObservableObject {
             var cooldownUntilTs: TimeInterval = 0
             var pendingPurgeDisabled = purgeDisabled
             var firstError: (status: Int?, message: String)? = nil
+            // Normal sessions (<= 3 chunks) run sequentially for 100% lossless summary chain continuity;
+            // large archives (> 3 chunks) finish the opening Round 1..N anchor first before fanning out 3 workers.
+            let baseConcurrency = initialTargets.count <= 3 ? 1 : ContextCompaction.batchCompactConcurrency
+            var openingAnchorBarrier = initialTargets.count > 3 && initialTargets.first?.startRoundNumber == 1
 
             await withTaskGroup(of: (CompactionTarget, ChunkResult).self) { group in
                 func enqueueUpToCapacity() {
+                    let allowedConcurrency = openingAnchorBarrier ? 1 : baseConcurrency
                     while !Task.isCancelled
                             && !circuitBroken
-                            && inFlight < ContextCompaction.batchCompactConcurrency
+                            && inFlight < allowedConcurrency
                             && !queue.isEmpty {
-                        let target = queue.removeFirst()
+                        var target = queue.removeFirst()
+                        if !target.strippedPreviousSummaries,
+                           let sIdx = self.sessions.firstIndex(where: { $0.id == sessionId }) {
+                            let liveSpans = pendingPurgeDisabled
+                                ? self.sessions[sIdx].compactions?.filter { $0.disabled != true }
+                                : self.sessions[sIdx].compactions
+                            target.previousSummaries = ContextCompaction.recentPreviousSummariesForMessages(
+                                visibleMessages: visible,
+                                compactions: liveSpans,
+                                beforeRoundIndex: target.startRoundNumber - 1
+                            )
+                        }
                         inFlight += 1
-                        let promptText = ContextCompaction.formatTranscriptForCompaction(target)
-                        let systemPrompt = ContextCompaction.systemPrompt(for: target.scene)
+                        let frozenTarget = target
+                        let promptText = ContextCompaction.formatTranscriptForCompaction(frozenTarget)
+                        let systemPrompt = ContextCompaction.systemPrompt(for: frozenTarget.scene)
                         let initialDelaySec = max(0.0, cooldownUntilTs - Date().timeIntervalSinceReferenceDate)
 
                         group.addTask {
                             if initialDelaySec > 0 {
                                 try? await Task.sleep(nanoseconds: UInt64(initialDelaySec * 1_000_000_000))
-                                if Task.isCancelled { return (target, .cancelled) }
+                                if Task.isCancelled { return (frozenTarget, .cancelled) }
                             }
                             let retryDelaysNs: [UInt64] = [1_500_000_000, 3_500_000_000]
                             let rateLimitDelaysNs: [UInt64] = [2_500_000_000, 5_000_000_000]
 
                             for attempt in 0...2 {
-                                if Task.isCancelled { return (target, .cancelled) }
+                                if Task.isCancelled { return (frozenTarget, .cancelled) }
                                 do {
                                     let raw = try await AIClient.generateCompactionSummary(
                                         promptText: promptText,
-                                        systemPrompt: systemPrompt
+                                        systemPrompt: systemPrompt,
+                                        secret: compactionSecret
                                     )
                                     let parsed = ContextCompaction.parseSummaryAndKeywords(raw)
                                     guard !parsed.summary.isEmpty else {
@@ -2607,64 +2629,65 @@ final class ChatStore: ObservableObject {
                                     let now = Date()
                                     let span = CompactionSpan(
                                         id: UUID(),
-                                        startMessageId: target.startMessageId,
-                                        endMessageId: target.endMessageId,
-                                        title: target.title,
+                                        startMessageId: frozenTarget.startMessageId,
+                                        endMessageId: frozenTarget.endMessageId,
+                                        title: frozenTarget.title,
                                         summary: parsed.summary,
                                         keywords: parsed.keywords.isEmpty ? nil : parsed.keywords,
                                         editedByUser: nil,
                                         source: source,
-                                        coveredRounds: target.rounds.count,
-                                        originalTokensEstimate: target.originalTokensEstimate,
+                                        coveredRounds: frozenTarget.rounds.count,
+                                        originalTokensEstimate: frozenTarget.originalTokensEstimate,
                                         summaryTokensEstimate: ContextCompaction.estimateTextTokens(parsed.summary),
                                         model: model,
                                         createdAt: now,
                                         updatedAt: now
                                     )
-                                    return (target, .success(span))
+                                    return (frozenTarget, .success(span))
                                 } catch {
                                     if Task.isCancelled || error is CancellationError {
-                                        return (target, .cancelled)
+                                        return (frozenTarget, .cancelled)
                                     }
                                     if case AIClientError.httpError(let code, _) = error {
                                         if code == 401 || code == 402 {
                                             let info = Self.describeCompactionError(error, locale: locale)
-                                            return (target, .circuitBreaker(status: code, message: info.message, detail: error.localizedDescription))
+                                            return (frozenTarget, .circuitBreaker(status: code, message: info.message, detail: error.localizedDescription))
                                         }
                                         if code == 400 || code == 413 {
-                                            if let (left, right) = ContextCompaction.splitCompactionTarget(target) {
-                                                return (target, .split([left, right]))
+                                            if let (left, right) = ContextCompaction.splitCompactionTarget(frozenTarget) {
+                                                return (frozenTarget, .split([left, right]))
                                             }
-                                            if !target.previousSummaries.isEmpty {
+                                            if !frozenTarget.strippedPreviousSummaries && !frozenTarget.previousSummaries.isEmpty {
                                                 let stripped = CompactionTarget(
-                                                    rounds: target.rounds,
-                                                    startMessageId: target.startMessageId,
-                                                    endMessageId: target.endMessageId,
-                                                    startRoundNumber: target.startRoundNumber,
-                                                    endRoundNumber: target.endRoundNumber,
-                                                    scene: target.scene,
-                                                    title: target.title,
-                                                    originalTokensEstimate: target.originalTokensEstimate,
-                                                    previousSummaries: []
+                                                    rounds: frozenTarget.rounds,
+                                                    startMessageId: frozenTarget.startMessageId,
+                                                    endMessageId: frozenTarget.endMessageId,
+                                                    startRoundNumber: frozenTarget.startRoundNumber,
+                                                    endRoundNumber: frozenTarget.endRoundNumber,
+                                                    scene: frozenTarget.scene,
+                                                    title: frozenTarget.title,
+                                                    originalTokensEstimate: frozenTarget.originalTokensEstimate,
+                                                    previousSummaries: [],
+                                                    strippedPreviousSummaries: true
                                                 )
-                                                return (target, .split([stripped]))
+                                                return (frozenTarget, .split([stripped]))
                                             }
                                             let info = Self.describeCompactionError(error, locale: locale)
-                                            return (target, .failed(status: info.status, message: info.message, detail: error.localizedDescription))
+                                            return (frozenTarget, .failed(status: info.status, message: info.message, detail: error.localizedDescription))
                                         }
                                     }
                                     let transient = Self.compactionTransientInfo(error)
                                     if transient.retryable && attempt < 2 {
                                         let ns = transient.isRateLimit ? rateLimitDelaysNs[attempt] : retryDelaysNs[attempt]
                                         try? await Task.sleep(nanoseconds: ns)
-                                        if Task.isCancelled { return (target, .cancelled) }
+                                        if Task.isCancelled { return (frozenTarget, .cancelled) }
                                         continue
                                     }
                                     let info = Self.describeCompactionError(error, locale: locale)
-                                    return (target, .failed(status: info.status, message: info.message, detail: error.localizedDescription))
+                                    return (frozenTarget, .failed(status: info.status, message: info.message, detail: error.localizedDescription))
                                 }
                             }
-                            return (target, .failed(status: nil, message: L10n.t("compactMemoryFailed", locale: locale), detail: "max retries reached"))
+                            return (frozenTarget, .failed(status: nil, message: L10n.t("compactMemoryFailed", locale: locale), detail: "max retries reached"))
                         }
                     }
                 }
@@ -2675,6 +2698,9 @@ final class ChatStore: ObservableObject {
                     inFlight = max(0, inFlight - 1)
                     switch result {
                     case .success(let span):
+                        if target.startRoundNumber == 1 {
+                            openingAnchorBarrier = false
+                        }
                         if !Task.isCancelled && !circuitBroken,
                            !self.importingHistory,
                            let sIdx = self.sessions.firstIndex(where: { $0.id == sessionId }),
@@ -2715,6 +2741,9 @@ final class ChatStore: ObservableObject {
                         }
                         completed += 1
                     case .failed(let status, let message, let detail):
+                        if target.startRoundNumber == 1 {
+                            openingAnchorBarrier = false
+                        }
                         if status == 429 {
                             let nextCooldown = Date().timeIntervalSinceReferenceDate + 3.0
                             if nextCooldown > cooldownUntilTs {

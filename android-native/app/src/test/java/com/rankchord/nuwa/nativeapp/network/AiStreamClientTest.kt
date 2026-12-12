@@ -2,7 +2,10 @@ package com.rankchord.nuwa.nativeapp.network
 
 import com.rankchord.nuwa.nativeapp.model.ApiProtocol
 import com.rankchord.nuwa.nativeapp.model.AppLocale
+import com.rankchord.nuwa.nativeapp.model.ChatMessage
 import com.rankchord.nuwa.nativeapp.model.ReplyBlock
+import com.rankchord.nuwa.nativeapp.model.ServerToolUseInfo
+import com.rankchord.nuwa.nativeapp.model.WebFetchResultInfo
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -159,5 +162,119 @@ class AiStreamClientTest {
         assertEquals("¥12.50", AiStreamClient.formatCurrency("CNY", 12.5))
         assertEquals("\$0.0025", AiStreamClient.formatCurrency("USD", 0.0025))
         assertEquals("€3.00", AiStreamClient.formatCurrency("EUR", 3.0))
+    }
+
+    @Test
+    fun buildAnthropicAssistantBlocks_preservesDoubleNewlineAcrossOmittedThinkingAndFullReadLinkFields() {
+        val client = AiStreamClient()
+        val msg = ChatMessage(
+            role = "assistant",
+            content = "第一段正文第二段正文",
+            blocks = listOf(
+                ReplyBlock.Text(text = "第一段正文"),
+                ReplyBlock.Thinking(text = "中间思考块在历史轮次省略", signature = "sig-think"),
+                ReplyBlock.Text(text = "第二段正文"),
+                ReplyBlock.ServerToolUse(
+                    info = ServerToolUseInfo(
+                        id = "srvtoolu_rl_9",
+                        name = "deepseek_read_url",
+                        kind = "read_link",
+                        action = "read_link",
+                        url = "https://example.com/article",
+                    )
+                ),
+                ReplyBlock.WebFetchResult(
+                    toolUseId = "srvtoolu_rl_9",
+                    kind = "read_link",
+                    signature = "sig-page-1",
+                    result = WebFetchResultInfo(
+                        url = "https://example.com/article",
+                        title = "示例标题",
+                        publishedAt = "2026-05-01",
+                        documentText = "网页正文",
+                    ),
+                ),
+                ReplyBlock.Text(text = "第三段总结"),
+            ),
+        )
+
+        val arr = client.buildAnthropicAssistantBlocks(
+            reply = msg,
+            isPrefix = false,
+            includeThinking = false,
+            includeReadLinks = true,
+        )
+        assertEquals(5, arr.length())
+        assertEquals("第一段正文", arr.getJSONObject(0).getString("text"))
+        assertEquals("\n\n第二段正文", arr.getJSONObject(1).getString("text"))
+        val callObj = arr.getJSONObject(2)
+        assertEquals("read_link", callObj.getString("kind"))
+        val resObj = arr.getJSONObject(3)
+        assertEquals("read_link", resObj.getString("kind"))
+        assertEquals("sig-page-1", resObj.getString("signature"))
+        val contentObj = resObj.getJSONObject("content")
+        assertEquals("2026-05-01", contentObj.getString("published_at"))
+        val sourceObj = contentObj.getJSONObject("content").getJSONObject("source")
+        assertEquals("text/plain", sourceObj.getString("media_type"))
+        assertEquals("网页正文", sourceObj.getString("data"))
+        assertEquals("\n\n第三段总结", arr.getJSONObject(4).getString("text"))
+    }
+
+    @Test
+    fun buildAnthropicAssistantBlocks_handlesEmptyPrefixThinkingAndOmitsUnsignedReadLinksCleanly() {
+        val client = AiStreamClient()
+        // 1. Prefix continuation with empty thinking block must NOT insert spurious \n\n between adjacent text blocks
+        val prefixWithEmptyThink = ChatMessage(
+            id = "a-pref",
+            role = "assistant",
+            blocks = listOf(
+                ReplyBlock.Thinking(text = "   ", signature = ""),
+                ReplyBlock.Text(text = "前半句"),
+                ReplyBlock.Thinking(text = "", signature = null),
+                ReplyBlock.Text(text = "后半句"),
+            ),
+        )
+        val prefArr = client.buildAnthropicAssistantBlocks(
+            reply = prefixWithEmptyThink,
+            isPrefix = true,
+            includeThinking = true,
+            includeReadLinks = true,
+        )
+        assertEquals(1, prefArr.length())
+        assertEquals("前半句后半句", prefArr.getJSONObject(0).getString("text"))
+
+        // 2. Historical unsigned read_link (missing signature) omits both tool call & result while preserving \n\n across text
+        val unsignedReadLinkMsg = ChatMessage(
+            id = "a-unsigned",
+            role = "assistant",
+            blocks = listOf(
+                ReplyBlock.Text(text = "引言"),
+                ReplyBlock.ServerToolUse(
+                    info = ServerToolUseInfo(
+                        id = "srvtoolu_unsigned",
+                        name = "deepseek_read_url",
+                        kind = "read_link",
+                        action = "read_link",
+                        url = "https://example.com/unsigned",
+                    )
+                ),
+                ReplyBlock.WebFetchResult(
+                    toolUseId = "srvtoolu_unsigned",
+                    kind = "read_link",
+                    signature = null,
+                    result = WebFetchResultInfo(url = "https://example.com/unsigned", title = null, documentText = "无签名正文"),
+                ),
+                ReplyBlock.Text(text = "结论"),
+            ),
+        )
+        val unsignedArr = client.buildAnthropicAssistantBlocks(
+            reply = unsignedReadLinkMsg,
+            isPrefix = false,
+            includeThinking = false,
+            includeReadLinks = true,
+        )
+        assertEquals(2, unsignedArr.length())
+        assertEquals("引言", unsignedArr.getJSONObject(0).getString("text"))
+        assertEquals("\n\n结论", unsignedArr.getJSONObject(1).getString("text"))
     }
 }

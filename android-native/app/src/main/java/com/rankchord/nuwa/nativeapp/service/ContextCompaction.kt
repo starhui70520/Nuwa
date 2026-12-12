@@ -27,8 +27,11 @@ data class CompactionTarget(
     val startRoundIndex: Int,
     val endRoundIndex: Int, // inclusive
     val rounds: List<ContextRound>,
+    val scene: CompactionScene,
+    val title: String,
     val originalTokensEstimate: Int,
     val previousSummaries: List<CompactionSpan>,
+    val strippedPreviousSummaries: Boolean = false,
 )
 
 data class ContextStats(
@@ -64,11 +67,12 @@ object ContextCompaction {
     const val PROTECTED_TAIL_ROUNDS = 8
     const val AUTO_COMPACT_UNCOMPACTED_ROUNDS = 20
     const val AUTO_COMPACT_TOKEN_THRESHOLD = 28_000
+    const val PROACTIVE_1M_TOKEN_THRESHOLD = 31_000
     const val AUTO_MIN_COMPACTABLE_ROUNDS = 6
-    const val MAX_COMPACT_ROUNDS_PER_SPAN = 50
-    const val MAX_COMPACT_TOKENS_PER_SPAN = 60_000
-    const val BATCH_MAX_ROUNDS_PER_SPAN = 80
-    const val BATCH_MAX_TOKENS_PER_SPAN = 75_000
+    const val MAX_COMPACT_ROUNDS_PER_SPAN = 25
+    const val MAX_COMPACT_TOKENS_PER_SPAN = 26_000
+    const val BATCH_MAX_ROUNDS_PER_SPAN = 40
+    const val BATCH_MAX_TOKENS_PER_SPAN = 32_000
     const val MANUAL_MIN_TAIL_ROUNDS = 2
     const val MANUAL_MIN_COMPACTABLE_ROUNDS = 2
     const val DISPLAY_CONTEXT_WINDOW_TOKENS = 1_000_000
@@ -142,7 +146,8 @@ object ContextCompaction {
                 other += 1
             }
         }
-        val est = max(1, ceil(cjk * 1.5 + other * 0.3).toInt())
+        // DeepSeek BPE tokenizer encodes Chinese at ~0.6-0.65 tokens/char; avoids 2.5x overestimation prematurely triggering 1M channel
+        val est = max(1, ceil(cjk * 0.65 + other * 0.3).toInt())
         if (cacheKey != null) {
             synchronized(tokenEstimateCache) {
                 tokenEstimateCache[cacheKey] = est
@@ -160,14 +165,58 @@ object ContextCompaction {
         else -> n.toString()
     }
 
-    fun detectScene(rounds: List<ContextRound>): CompactionScene {
-        var score = 0
-        for (r in rounds.take(6)) {
-            val sample = "${r.question.content}\n${r.reply.fullTextContent}"
-            score += CREATIVE_SCENE_REGEX.findAll(sample).count()
-            if (score >= 3) return CompactionScene.CREATIVE
+    fun detectScene(
+        rounds: List<ContextRound>,
+        sessionRounds: List<ContextRound>? = null,
+        activeCompactions: List<ResolvedCompactionSpan>? = null,
+    ): CompactionScene {
+        fun scoreSample(sampleRounds: List<ContextRound>): Int {
+            var score = 0
+            val headCount = min(sampleRounds.size, 6)
+            for (i in 0 until headCount) {
+                val r = sampleRounds[i]
+                score += CREATIVE_SCENE_REGEX.findAll("${r.question.content}\n${r.reply.fullTextContent}").count()
+                if (score >= 3) return score
+            }
+            if (sampleRounds.size > headCount) {
+                val tailStart = max(headCount, sampleRounds.size - 4)
+                for (i in tailStart until sampleRounds.size) {
+                    val r = sampleRounds[i]
+                    score += CREATIVE_SCENE_REGEX.findAll("${r.question.content}\n${r.reply.fullTextContent}").count()
+                    if (score >= 3) return score
+                }
+            }
+            return score
+        }
+
+        if (scoreSample(rounds) >= 3) return CompactionScene.CREATIVE
+        if (activeCompactions?.any { it.span.title.contains("剧情记忆") } == true) {
+            return CompactionScene.CREATIVE
+        }
+        if (sessionRounds != null && sessionRounds !== rounds && scoreSample(sessionRounds) >= 3) {
+            return CompactionScene.CREATIVE
         }
         return CompactionScene.GENERAL
+    }
+
+    fun recentPreviousSummaries(
+        active: List<ResolvedCompactionSpan>,
+        beforeRoundIndex: Int,
+    ): List<CompactionSpan> {
+        val preceding = active.filter { it.endRoundIndex < beforeRoundIndex }.map { it.span }
+        if (preceding.size <= MAX_PREVIOUS_SUMMARIES_IN_PROMPT) return preceding
+        // Always retain the opening Round 1..N persona/style/worldview anchor + most recent blocks
+        return listOf(preceding.first()) + preceding.takeLast(MAX_PREVIOUS_SUMMARIES_IN_PROMPT - 1)
+    }
+
+    fun recentPreviousSummariesForMessages(
+        visibleMessages: List<ChatMessage>,
+        compactions: List<CompactionSpan>?,
+        beforeRoundIndex: Int,
+    ): List<CompactionSpan> {
+        val rounds = contextRounds(visibleMessages)
+        val active = resolveActiveCompactions(rounds, compactions)
+        return recentPreviousSummaries(active, beforeRoundIndex)
     }
 
     fun resolveActiveCompactions(
@@ -322,6 +371,16 @@ object ContextCompaction {
             }
         }
         val uncompactedCount = rounds.size - compactedCount
+        var remainingUncompacted = uncompactedCount
+        var remainingProjectedTokens = active.sumOf { it.span.summaryTokensEstimate } +
+            rounds.indices.sumOf { idx -> if (!covered[idx]) estimateRoundTokens(rounds[idx]) else 0 }
+        if (isAuto &&
+            remainingUncompacted < AUTO_COMPACT_UNCOMPACTED_ROUNDS &&
+            remainingProjectedTokens < AUTO_COMPACT_TOKEN_THRESHOLD
+        ) {
+            return emptyList()
+        }
+
         val tailKeep = if (isAuto || uncompactedCount >= 10) PROTECTED_TAIL_ROUNDS else MANUAL_MIN_TAIL_ROUNDS
         val ranges = uncoveredRanges(rounds.size, covered, tailKeep)
             .filter { (s, e) -> (e - s + 1) >= MANUAL_MIN_COMPACTABLE_ROUNDS }
@@ -329,10 +388,10 @@ object ContextCompaction {
         val maxTokens = if (isAuto) MAX_COMPACT_TOKENS_PER_SPAN else BATCH_MAX_TOKENS_PER_SPAN
 
         val targets = mutableListOf<CompactionTarget>()
-        for ((rangeStart, rangeEnd) in ranges) {
+        outer@ for ((rangeStart, rangeEnd) in ranges) {
             var cursor = rangeStart
-            var firstChunk = true
             while (cursor <= rangeEnd) {
+                if (rangeEnd - cursor + 1 < MANUAL_MIN_COMPACTABLE_ROUNDS) break
                 var end = cursor
                 var tokens = estimateRoundTokens(rounds[cursor])
                 while (end + 1 <= rangeEnd) {
@@ -350,19 +409,29 @@ object ContextCompaction {
                     tokens -= estimateRoundTokens(rounds[end])
                     end -= 1
                 }
-                val prevSummaries = if (firstChunk) {
-                    active.filter { it.endRoundIndex < cursor }.takeLast(MAX_PREVIOUS_SUMMARIES_IN_PROMPT).map { it.span }
-                } else emptyList()
+                val slice = rounds.subList(cursor, end + 1)
+                val chunkScene = detectScene(slice, sessionRounds = rounds, activeCompactions = active)
+                val chunkTitle = makeSpanTitle(chunkScene, cursor + 1, end + 1)
+                val prevSummaries = recentPreviousSummaries(active, cursor)
                 targets.add(
                     CompactionTarget(
                         startRoundIndex = cursor,
                         endRoundIndex = end,
-                        rounds = rounds.subList(cursor, end + 1),
+                        rounds = slice,
+                        scene = chunkScene,
+                        title = chunkTitle,
                         originalTokensEstimate = tokens,
                         previousSummaries = prevSummaries,
                     )
                 )
-                firstChunk = false
+                remainingUncompacted = (remainingUncompacted - slice.size).coerceAtLeast(0)
+                remainingProjectedTokens = (remainingProjectedTokens - tokens + 900).coerceAtLeast(0)
+                if (isAuto &&
+                    remainingUncompacted < AUTO_COMPACT_UNCOMPACTED_ROUNDS &&
+                    remainingProjectedTokens < AUTO_COMPACT_TOKEN_THRESHOLD
+                ) {
+                    break@outer
+                }
                 cursor = end + 1
             }
         }
@@ -374,17 +443,23 @@ object ContextCompaction {
         val mid = target.rounds.size / 2
         val leftRounds = target.rounds.subList(0, mid)
         val rightRounds = target.rounds.subList(mid, target.rounds.size)
+        val leftEnd = target.startRoundIndex + mid - 1
+        val rightStart = target.startRoundIndex + mid
         val left = CompactionTarget(
             startRoundIndex = target.startRoundIndex,
-            endRoundIndex = target.startRoundIndex + mid - 1,
+            endRoundIndex = leftEnd,
             rounds = leftRounds,
+            scene = target.scene,
+            title = makeSpanTitle(target.scene, target.startRoundIndex + 1, leftEnd + 1),
             originalTokensEstimate = leftRounds.sumOf { estimateRoundTokens(it) },
             previousSummaries = target.previousSummaries,
         )
         val right = CompactionTarget(
-            startRoundIndex = target.startRoundIndex + mid,
+            startRoundIndex = rightStart,
             endRoundIndex = target.endRoundIndex,
             rounds = rightRounds,
+            scene = target.scene,
+            title = makeSpanTitle(target.scene, rightStart + 1, target.endRoundIndex + 1),
             originalTokensEstimate = rightRounds.sumOf { estimateRoundTokens(it) },
             previousSummaries = emptyList(),
         )
@@ -428,6 +503,7 @@ object ContextCompaction {
         }
         val start1 = target.startRoundIndex + 1
         val end1 = target.endRoundIndex + 1
+        val isOpeningBlock = start1 == 1
         val transcript = target.rounds.mapIndexed { idx, r ->
             val userText = r.question.content.trim().ifEmpty { "（附件消息）" }
             val replyText = r.reply.fullTextContent.trim()
@@ -436,26 +512,45 @@ object ContextCompaction {
         sections.add("【本次需要整理的对话片段（第 $start1–$end1 轮）】\n$transcript")
 
         val instructions = if (scene == CompactionScene.CREATIVE) {
+            val anchorHint = if (isOpeningBlock) {
+                "（完整提炼角色性格、称呼、口癖、文风要求与世界观规则）"
+            } else {
+                "（仅记录本段新增或变更的设定）"
+            }
             """
-            请按以下结构输出本片段的记忆档案：
-            1. 核心设定与人设锚点
-            2. 剧情脉络
-            3. 人物状态与关系变化
-            4. 关键物品、约定与未回收伏笔
-            5. 尾声衔接锚点
-            
-            请在正文末尾另起一行附上本片段检索关键词（5–12 个，涵盖核心人名、地名、道具、约定或事件）：
+            请按以下结构输出整理后的记忆档案（无内容的条目可省略）：
+            ### 1. 核心设定与人设锚点$anchorHint
+            - ...
+            ### 2. 剧情脉络
+            - ...
+            ### 3. 人物状态与关系变化
+            - 角色名：当前位置 / 状态 / 关系变化 / 秘密
+            ### 4. 关键物品、约定与未回收伏笔
+            - ...
+            ### 5. 尾声衔接锚点
+            - （本片段结束时的精确时间、地点、在场人物与动作）
+
+            最后另起一行，列出 5–12 个本段最核心的专有名词、人名、地点或道具关键词（用顿号分隔）：
             <!-- KEYWORDS: 关键词1、关键词2、关键词3 -->
             """.trimIndent()
         } else {
+            val goalHint = if (isOpeningBlock) {
+                "（提炼用户背景、核心需求、格式或风格要求）"
+            } else {
+                "（仅记录本段新增或变更的要求）"
+            }
             """
-            请按以下结构输出本片段的阶段记忆：
-            1. 核心目标与约束偏好
-            2. 已确认的结论与关键事实
-            3. 重要细节（数据 / 专有名词 / 路径 / 决策依据）
-            4. 未决问题与后续衔接点
-            
-            请在正文末尾另起一行附上本片段检索关键词（5–12 个，涵盖核心实体、项目名、术语或关键问题）：
+            请按以下结构输出整理后的阶段记忆（无内容的条目可省略）：
+            ### 1. 核心目标与约束偏好$goalHint
+            - ...
+            ### 2. 已确认的结论与关键事实
+            - ...
+            ### 3. 重要细节（数据 / 专有名词 / 路径 / 决策依据）
+            - ...
+            ### 4. 未决问题与后续衔接点
+            - ...
+
+            最后另起一行，列出 5–12 个本段最核心的专有名词、主题或实体关键词（用顿号分隔）：
             <!-- KEYWORDS: 关键词1、关键词2、关键词3 -->
             """.trimIndent()
         }
@@ -498,7 +593,7 @@ object ContextCompaction {
     }
 
     fun toCompactionMessagePair(span: CompactionSpan): Pair<String, String> {
-        val user = "<context_memory title=\"${span.title}\" rounds=\"${span.coveredRounds}\">\n${span.summary}\n</context_memory>\n以上是此前已整理的对话记忆，请严格遵循其中的设定、事实、约束与上下文状态，自然承接后续对话。"
+        val user = "<context_memory title=\"${span.title}\" rounds=\"${span.coveredRounds}\">\n${span.summary.trim()}\n</context_memory>\n以上是此前已整理的对话记忆，请严格遵循其中的设定、事实、约束与上下文状态，自然承接后续对话。"
         val assistant = "已载入此前记忆，我将保持上下文与设定连贯继续。"
         return user to assistant
     }
@@ -641,7 +736,10 @@ object ContextCompaction {
             if (i !in coveredSet) {
                 tailTextBuilder.append(rounds[i].question.content).append('\n')
                 tailTextBuilder.append(rounds[i].reply.fullTextContent).append('\n')
-                rounds[i].reply.recalledMemory?.roundNumbers?.forEach { alreadyRecalled.add(it) }
+                val rec = rounds[i].reply.recalledMemory
+                if (!rec?.blockText.isNullOrBlank()) {
+                    rec?.roundNumbers?.forEach { alreadyRecalled.add(it) }
+                }
             }
         }
         val tailLower = tailTextBuilder.toString().lowercase()
@@ -691,7 +789,6 @@ object ContextCompaction {
         if (scored.isEmpty()) return null
 
         val picked = scored.sortedByDescending { it.third }.take(2).sortedBy { it.first }
-        val termKeys = weightedTerms.map { it.first }
         val roundNums = mutableListOf<Int>()
         val spanTitles = mutableListOf<String>()
         val blocks = mutableListOf<String>()
@@ -700,8 +797,8 @@ object ContextCompaction {
             roundNums.add(roundNum)
             if (span.title !in spanTitles) spanTitles.add(span.title)
             val r = rounds[roundIdx]
-            val userSnip = focusedSnippet(r.question.content, termKeys, 700)
-            val replySnip = focusedSnippet(r.reply.fullTextContent, termKeys, 700)
+            val userSnip = focusedSnippet(r.question.content, terms, 700)
+            val replySnip = focusedSnippet(r.reply.fullTextContent, terms, 700)
             blocks.add("[第 $roundNum 轮原始片段 · ${span.title}]\n用户：$userSnip\n助手：$replySnip")
         }
         val blockText = "<recalled_memory note=\"以下仅是较早时间点的历史原文切片，仅供核对具体细节；人物当前关系与场景状态请严格以近期对话为准\">\n" +
@@ -735,7 +832,8 @@ object ContextCompaction {
         for (m in CJK_RUN_REGEX.findAll(query)) {
             if (out.size >= MAX_RECALL_TERMS) break
             val run = m.value
-            for (len in 2..3) {
+            // Prioritize 3-grams before 2-grams so 3-char proper nouns are never evicted by MAX_RECALL_TERMS
+            for (len in 3 downTo 2) {
                 if (run.length < len || out.size >= MAX_RECALL_TERMS) continue
                 for (i in 0..(run.length - len)) {
                     if (out.size >= MAX_RECALL_TERMS) break
@@ -747,22 +845,44 @@ object ContextCompaction {
         return out.toList()
     }
 
+    private fun cropAroundHit(text: String, lowerTerms: List<String>, maxLen: Int): String {
+        if (text.length <= maxLen) return text
+        val lower = text.lowercase()
+        var earliestHit = -1
+        for (term in lowerTerms) {
+            val pos = lower.indexOf(term)
+            if (pos >= 0 && (earliestHit == -1 || pos < earliestHit)) {
+                earliestHit = pos
+            }
+        }
+        if (earliestHit <= maxLen / 2) {
+            return text.take(maxLen) + "…"
+        }
+        val start = (earliestHit - maxLen / 3).coerceIn(0, text.length - maxLen)
+        val end = min(text.length, start + maxLen)
+        val prefix = if (start > 0) "…" else ""
+        val suffix = if (end < text.length) "…" else ""
+        return prefix + text.substring(start, end) + suffix
+    }
+
     private fun focusedSnippet(text: String, terms: List<String>, maxLen: Int): String {
         val trimmed = text.trim()
         if (trimmed.length <= maxLen) return trimmed
-        val paras = trimmed.split(Regex("""\n{2,}""")).filter { it.isNotBlank() }
-        if (paras.size <= 1) return trimmed.take(maxLen) + "…"
-        var bestIdx = 0
+        val lowerTerms = terms.map { it.lowercase() }
+        // Split on single OR multiple newlines so single-newline Chinese novels/dialogues never fall back to head-700 truncation
+        val paras = trimmed.split(Regex("""\r?\n+""")).filter { it.isNotBlank() }
+        if (paras.size <= 1) return cropAroundHit(trimmed, lowerTerms, maxLen)
+        var bestIdx = paras.lastIndex
         var bestHits = -1
         paras.forEachIndexed { idx, p ->
             val low = p.lowercase()
-            val hits = terms.count { low.contains(it) }
+            val hits = lowerTerms.count { low.contains(it) }
             if (hits >= bestHits) {
                 bestHits = hits
                 bestIdx = idx
             }
         }
-        val slice = paras.subList(max(0, bestIdx - 1), min(paras.size, bestIdx + 2)).joinToString("\n\n")
-        return if (slice.length > maxLen) slice.take(maxLen) + "…" else slice
+        val slice = paras.subList(max(0, bestIdx - 1), min(paras.size, bestIdx + 2)).joinToString("\n")
+        return cropAroundHit(slice, lowerTerms, maxLen)
     }
 }

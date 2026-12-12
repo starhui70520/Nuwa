@@ -31,6 +31,33 @@ final class BugfixStressPerfTests: XCTestCase {
         XCTAssertFalse(store.alwaysExpandThinking)
     }
 
+    @MainActor
+    func testPullUpNewChatSettingsDefaultAndRoundTrip() {
+        let key = "nuwa.pullUpNewChatEnabled"
+        let prevObj = UserDefaults.standard.object(forKey: key)
+        defer {
+            if let prevObj {
+                UserDefaults.standard.set(prevObj, forKey: key)
+            } else {
+                UserDefaults.standard.removeObject(forKey: key)
+            }
+        }
+
+        UserDefaults.standard.removeObject(forKey: key)
+        let freshStore = SettingsStore()
+        XCTAssertTrue(freshStore.pullUpNewChatEnabled)
+
+        freshStore.pullUpNewChatEnabled = false
+        XCTAssertFalse(freshStore.pullUpNewChatEnabled)
+
+        let reloadedOff = SettingsStore()
+        XCTAssertFalse(reloadedOff.pullUpNewChatEnabled)
+
+        reloadedOff.pullUpNewChatEnabled = true
+        let reloadedOn = SettingsStore()
+        XCTAssertTrue(reloadedOn.pullUpNewChatEnabled)
+    }
+
     func testLongChat32KTokenInspection1000RoundsThroughput() {
         var messages: [ChatMessage] = []
         messages.reserveCapacity(2000)

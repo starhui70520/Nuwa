@@ -61,6 +61,7 @@ import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.automirrored.rounded.MenuBook
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
+import androidx.compose.material.icons.rounded.AddComment
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
@@ -710,6 +711,13 @@ fun SettingsScreenDialog(
                                 title = if (locale == AppLocale.EN_US) "Haptic feedback" else "触感反馈",
                                 checked = s.hapticFeedbackEnabled,
                                 onCheckedChange = { next -> viewModel.updateSettings { it.copy(hapticFeedbackEnabled = next) } },
+                            )
+                            SettingsRowDivider()
+                            SettingsSwitchRow(
+                                icon = if (classicUi) ClassicWebViewIcons.NewChatBubble20 else Icons.Rounded.AddComment,
+                                title = if (locale == AppLocale.EN_US) "Pull up for new chat" else "上滑创建新会话",
+                                checked = s.pullUpNewChatEnabled,
+                                onCheckedChange = { next -> viewModel.updateSettings { it.copy(pullUpNewChatEnabled = next) } },
                             )
                             SettingsRowDivider()
                             SettingsSwitchRow(

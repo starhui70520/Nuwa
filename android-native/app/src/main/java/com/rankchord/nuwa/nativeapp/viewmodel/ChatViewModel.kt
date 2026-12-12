@@ -1320,13 +1320,13 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
 
-                // Proactive 1M context switch (ONLY when search is disabled so long sessions still attempt web search!)
+                // Proactive 1M context switch (ONLY near the true 32,768 limit when search is disabled & no URLs)
                 val refreshedSession = loadedSessionById(sessionId)
                 var omitExtendedFor1M = !settings.searchEnabled && (sessionId in sessionsRequiring1M)
                 if (!omitExtendedFor1M && !settings.searchEnabled && !Regex("https?://", RegexOption.IGNORE_CASE).containsMatchIn(currentQuestion.content)) {
                     val stats = ContextCompaction.inspectContextStats(currentHistory, refreshedSession?.compactions, refreshedSession?.compactionsUpdatedAt)
                     val totalWithQuestion = stats.effectiveTokens + ContextCompaction.estimateTextTokens(currentQuestion.content)
-                    if (totalWithQuestion >= ContextCompaction.AUTO_COMPACT_TOKEN_THRESHOLD) {
+                    if (totalWithQuestion >= ContextCompaction.PROACTIVE_1M_TOKEN_THRESHOLD) {
                         omitExtendedFor1M = true
                         sessionsRequiring1M.add(sessionId)
                     }
@@ -1986,84 +1986,124 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
-        val scene = ContextCompaction.detectScene(ContextCompaction.contextRounds(visible))
-        val sysPrompt = ContextCompaction.compactionSystemPrompt(scene)
         acquireKeepAlive()
         val totalCount = AtomicInteger(targets.size)
         val doneCount = AtomicInteger(0)
         val succeededCount = AtomicInteger(0)
         val circuitBroken = AtomicBoolean(false)
-        var pendingPurge = purgeDisabled
+        val pendingPurge = AtomicBoolean(purgeDisabled)
         var lastError: String? = null
 
         _uiState.update { it.copy(compactingProgress = it.compactingProgress + (sessionId to CompactionProgress(0, totalCount.get()))) }
 
-        try {
-            val semaphore = Semaphore(ContextCompaction.BATCH_COMPACT_CONCURRENCY)
-            coroutineScope {
-                targets.map { target ->
-                    async(Dispatchers.IO) {
-                        semaphore.withPermit {
-                            if (circuitBroken.get()) return@withPermit
-                            val subTargets = listOf(target)
-                            val queue = ArrayDeque(subTargets)
-                            while (queue.isNotEmpty() && !circuitBroken.get()) {
-                                val cur = queue.removeFirst()
-                                try {
-                                    val rawSummary = generateCompactionSummaryWithRetries(scene, sysPrompt, cur, circuitBroken)
-                                    val (cleanSummary, keywords) = ContextCompaction.extractSummaryAndKeywords(rawSummary)
-                                    val start1 = cur.startRoundIndex + 1
-                                    val end1 = cur.endRoundIndex + 1
-                                    val span = CompactionSpan(
-                                        startMessageId = cur.rounds.first().question.id,
-                                        endMessageId = cur.rounds.last().reply.id,
-                                        title = ContextCompaction.makeSpanTitle(scene, start1, end1),
-                                        summary = cleanSummary,
-                                        keywords = keywords.ifEmpty { null },
-                                        source = if (isAuto) CompactionSource.AUTO else CompactionSource.MANUAL,
-                                        coveredRounds = cur.rounds.size,
-                                        originalTokensEstimate = cur.originalTokensEstimate,
-                                        summaryTokensEstimate = ContextCompaction.estimateTextTokens(cleanSummary),
-                                        model = NuwaDefaults.RANKAI_MODEL,
-                                    )
-                                    withContext(Dispatchers.Main) {
-                                        val doPurge = pendingPurge
-                                        pendingPurge = false
-                                        val latest = loadedSessionById(sessionId)
-                                        if (latest != null) {
-                                            val updatedSpans = ContextCompaction.upsertSpan(span, latest.compactions, purgeDisabled = doPurge)
-                                            commitSessionUpdate(latest.copy(compactions = updatedSpans, compactionsUpdatedAt = System.currentTimeMillis()))
-                                        }
-                                        succeededCount.incrementAndGet()
-                                    }
-                                } catch (e: AiStreamException) {
-                                    if (e.httpStatus == 400 || e.httpStatus == 413) {
-                                        val split = ContextCompaction.splitCompactionTarget(cur)
-                                        if (split != null) {
-                                            val newTotal = totalCount.incrementAndGet()
-                                            withContext(Dispatchers.Main) {
-                                                _uiState.update { it.copy(compactingProgress = it.compactingProgress + (sessionId to CompactionProgress(doneCount.get(), newTotal))) }
-                                            }
-                                            queue.addFirst(split.second)
-                                            queue.addFirst(split.first)
-                                            continue
-                                        }
-                                    }
-                                    lastError = e.message
-                                } catch (e: CancellationException) {
-                                    throw e
-                                } catch (e: Exception) {
-                                    lastError = e.message
-                                }
-                            }
-                            val done = doneCount.incrementAndGet()
-                            val curTotal = totalCount.get()
+        suspend fun processTargetChain(initialTarget: CompactionTarget) {
+            if (circuitBroken.get()) return
+            val queue = ArrayDeque(listOf(initialTarget))
+            while (queue.isNotEmpty() && !circuitBroken.get()) {
+                val cur = queue.removeFirst()
+                val latestCompactions = withContext(Dispatchers.Main) {
+                    val currentSpans = loadedSessionById(sessionId)?.compactions
+                    if (pendingPurge.get()) currentSpans?.filterNot { it.disabled == true } else currentSpans
+                }
+                val livePrev = if (cur.strippedPreviousSummaries) {
+                    emptyList()
+                } else {
+                    ContextCompaction.recentPreviousSummariesForMessages(visible, latestCompactions, cur.startRoundIndex)
+                }
+                val effectiveTarget = if (livePrev == cur.previousSummaries) cur else cur.copy(previousSummaries = livePrev)
+                val sysPrompt = ContextCompaction.compactionSystemPrompt(effectiveTarget.scene)
+                try {
+                    val rawSummary = generateCompactionSummaryWithRetries(effectiveTarget.scene, sysPrompt, effectiveTarget, circuitBroken)
+                    val (cleanSummary, keywords) = ContextCompaction.extractSummaryAndKeywords(rawSummary)
+                    val span = CompactionSpan(
+                        startMessageId = effectiveTarget.rounds.first().question.id,
+                        endMessageId = effectiveTarget.rounds.last().reply.id,
+                        title = effectiveTarget.title,
+                        summary = cleanSummary,
+                        keywords = keywords.ifEmpty { null },
+                        source = if (isAuto) CompactionSource.AUTO else CompactionSource.MANUAL,
+                        coveredRounds = effectiveTarget.rounds.size,
+                        originalTokensEstimate = effectiveTarget.originalTokensEstimate,
+                        summaryTokensEstimate = ContextCompaction.estimateTextTokens(cleanSummary),
+                        model = NuwaDefaults.RANKAI_MODEL,
+                    )
+                    val done = doneCount.incrementAndGet()
+                    val curTotal = totalCount.get()
+                    withContext(Dispatchers.Main) {
+                        val doPurge = pendingPurge.getAndSet(false)
+                        val latest = loadedSessionById(sessionId)
+                        if (latest != null) {
+                            val updatedSpans = ContextCompaction.upsertSpan(span, latest.compactions, purgeDisabled = doPurge)
+                            commitSessionUpdate(latest.copy(compactions = updatedSpans, compactionsUpdatedAt = System.currentTimeMillis()))
+                        }
+                        succeededCount.incrementAndGet()
+                        _uiState.update { it.copy(compactingProgress = it.compactingProgress + (sessionId to CompactionProgress(done, curTotal))) }
+                    }
+                } catch (e: AiStreamException) {
+                    if (e.httpStatus == 400 || e.httpStatus == 413) {
+                        val split = ContextCompaction.splitCompactionTarget(effectiveTarget)
+                        if (split != null) {
+                            val newTotal = totalCount.incrementAndGet()
                             withContext(Dispatchers.Main) {
-                                _uiState.update { it.copy(compactingProgress = it.compactingProgress + (sessionId to CompactionProgress(done, curTotal))) }
+                                _uiState.update { it.copy(compactingProgress = it.compactingProgress + (sessionId to CompactionProgress(doneCount.get(), newTotal))) }
                             }
+                            queue.addFirst(split.second)
+                            queue.addFirst(split.first)
+                            continue
+                        }
+                        if (!effectiveTarget.strippedPreviousSummaries && effectiveTarget.previousSummaries.isNotEmpty()) {
+                            queue.addFirst(effectiveTarget.copy(previousSummaries = emptyList(), strippedPreviousSummaries = true))
+                            continue
                         }
                     }
-                }.awaitAll()
+                    lastError = e.message
+                    val done = doneCount.incrementAndGet()
+                    val curTotal = totalCount.get()
+                    withContext(Dispatchers.Main) {
+                        _uiState.update { it.copy(compactingProgress = it.compactingProgress + (sessionId to CompactionProgress(done, curTotal))) }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    lastError = e.message
+                    val done = doneCount.incrementAndGet()
+                    val curTotal = totalCount.get()
+                    withContext(Dispatchers.Main) {
+                        _uiState.update { it.copy(compactingProgress = it.compactingProgress + (sessionId to CompactionProgress(done, curTotal))) }
+                    }
+                }
+            }
+        }
+
+        try {
+            if (targets.size <= 3) {
+                // Normal sessions (<= 3 chunks): strictly sequential so every chunk receives the exact preceding summary chain
+                withContext(Dispatchers.IO) {
+                    for (t in targets) {
+                        if (circuitBroken.get()) break
+                        processTargetChain(t)
+                    }
+                }
+            } else {
+                // Large multi-chunk archives (> 3 chunks): summarize opening anchor first (if Round 1..N is uncovered)
+                // so all parallel workers inherit the core persona/style/worldview anchor!
+                val needsOpeningAnchorFirst = targets.first().startRoundIndex == 0
+                val remainingTargets = if (needsOpeningAnchorFirst) {
+                    withContext(Dispatchers.IO) { processTargetChain(targets.first()) }
+                    targets.drop(1)
+                } else targets
+                if (!circuitBroken.get() && remainingTargets.isNotEmpty()) {
+                    val semaphore = Semaphore(ContextCompaction.BATCH_COMPACT_CONCURRENCY)
+                    coroutineScope {
+                        remainingTargets.map { target ->
+                            async(Dispatchers.IO) {
+                                semaphore.withPermit {
+                                    processTargetChain(target)
+                                }
+                            }
+                        }.awaitAll()
+                    }
+                }
             }
 
             if (!isAuto) {

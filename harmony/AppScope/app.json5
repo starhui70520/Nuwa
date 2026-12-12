@@ -2,8 +2,8 @@
   "app": {
     "bundleName": "com.rankchord.nuwa",
     "vendor": "rankchord",
-    "versionCode": 30001,
-    "versionName": "0.3.1",
+    "versionCode": 30002,
+    "versionName": "0.3.2",
     "icon": "$media:app_icon",
     "label": "$string:app_name"
   }

@@ -44,6 +44,7 @@ struct ChatTimeline<Row: View>: View {
     let latestLabel: String
     let pullUpHintLabel: String
     let pullUpReleaseLabel: String
+    let pullUpNewChatEnabled: Bool
     let hapticEnabled: Bool
     let onBackgroundTap: () -> Void
     let onBeginDragging: () -> Void
@@ -64,10 +65,10 @@ struct ChatTimeline<Row: View>: View {
             collectionView
                 .ignoresSafeArea(.container, edges: .vertical)
 
-            if pullOverscroll > 6 {
+            if pullOverscroll > 24 {
                 pullUpNewChatPill
                     .frame(maxWidth: .infinity, alignment: .center)
-                    .padding(.bottom, (usesSystemSafeAreaBars ? 14 : bottomSafeInset + bottomInset + 14) + min(26, pullOverscroll * 0.28))
+                    .padding(.bottom, (usesSystemSafeAreaBars ? 14 : bottomSafeInset + bottomInset + 14) + min(18, (pullOverscroll - 24) * 0.18))
                     .transition(.opacity)
                     .allowsHitTesting(false)
             }
@@ -127,7 +128,7 @@ struct ChatTimeline<Row: View>: View {
             }
         }
         .scaleEffect(pullArmed ? 1.03 : (0.94 + 0.06 * clampedProgress))
-        .opacity(min(1, Double((pullOverscroll - 6) / 22)))
+        .opacity(min(1, max(0, Double((pullOverscroll - 24) / 28))))
         .animation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.82), value: pullArmed)
         .accessibilityIdentifier("nuwa.timeline.pullUpNewChatPill")
     }
@@ -157,6 +158,7 @@ struct ChatTimeline<Row: View>: View {
             onJumpHandled: onJumpHandled,
             streamingCoordinator: streamingCoordinator,
             animateBoundaryJumps: animateBoundaryJumps && !reduceMotion,
+            pullUpNewChatEnabled: pullUpNewChatEnabled,
             hapticEnabled: hapticEnabled,
             onBackgroundTap: onBackgroundTap,
             onBeginDragging: onBeginDragging,
@@ -196,6 +198,7 @@ private struct TimelineCollection<Row: View>: UIViewRepresentable {
     let onJumpHandled: (UUID) -> Void
     let streamingCoordinator: TimelineStreamingCoordinator
     let animateBoundaryJumps: Bool
+    let pullUpNewChatEnabled: Bool
     let hapticEnabled: Bool
     let onBackgroundTap: () -> Void
     let onBeginDragging: () -> Void
@@ -280,6 +283,8 @@ private struct TimelineCollection<Row: View>: UIViewRepresentable {
         private var handledJumpToken = 0
         private var canPullUpNewChat = false
         private var pullUpArmed = false
+        private var pullChargeStartUptime: TimeInterval = 0
+        private var pullHoldArmWorkItem: DispatchWorkItem?
         private var lastReportedPullOverscroll: CGFloat = 0
         private let pullArmedHaptic = UIImpactFeedbackGenerator(style: .medium)
         private let pullUnarmedHaptic = UIImpactFeedbackGenerator(style: .light)
@@ -359,6 +364,10 @@ private struct TimelineCollection<Row: View>: UIViewRepresentable {
         func update(_ updated: TimelineCollection, view: TimelineCollectionView) {
             let previous = input
             input = updated
+            if !updated.pullUpNewChatEnabled && (canPullUpNewChat || lastReportedPullOverscroll > 0 || pullUpArmed) {
+                canPullUpNewChat = false
+                resetPullUpNewChat()
+            }
             guard let dataSource, !isApplyingSnapshot else { return }
 
             #if compiler(>=6.2)
@@ -568,10 +577,12 @@ private struct TimelineCollection<Row: View>: UIViewRepresentable {
         func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
             if let view = scrollView as? TimelineCollectionView {
                 view.beginDragging()
-                // Strict anti-accidental-trigger latch: only arm bottom pull-up when the user
-                // starts dragging while already resting at the bottom of a non-generating chat.
-                canPullUpNewChat = view.isNearBottom && !input.appearance.isGenerating && !renderedMessages.isEmpty
+                // Strict anti-accidental-trigger latch: ONLY arm bottom pull-up when the user
+                // starts dragging while ALREADY resting stationary right at the true bottom
+                // (not 40pt above and not catching an active deceleration bounce).
+                canPullUpNewChat = input.pullUpNewChatEnabled && view.isStrictlyAtBottomForPull && !view.isDecelerating && !input.appearance.isGenerating && !renderedMessages.isEmpty
                 pullUpArmed = false
+                pullChargeStartUptime = 0
                 if canPullUpNewChat && input.hapticEnabled {
                     pullArmedHaptic.prepare()
                 }
@@ -587,7 +598,7 @@ private struct TimelineCollection<Row: View>: UIViewRepresentable {
 
         func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate: Bool) {
             guard let view = scrollView as? TimelineCollectionView else { return }
-            let shouldTriggerNewChat = canPullUpNewChat && pullUpArmed && !input.appearance.isGenerating && !renderedMessages.isEmpty
+            let shouldTriggerNewChat = input.pullUpNewChatEnabled && canPullUpNewChat && pullUpArmed && !input.appearance.isGenerating && !renderedMessages.isEmpty
             resetPullUpNewChat()
             if !willDecelerate { updateFollowing(view) }
             if shouldTriggerNewChat {
@@ -601,7 +612,7 @@ private struct TimelineCollection<Row: View>: UIViewRepresentable {
         }
 
         private func updatePullUpNewChat(_ view: TimelineCollectionView) {
-            guard view.isDragging, canPullUpNewChat, !input.appearance.isGenerating else {
+            guard view.isDragging, input.pullUpNewChatEnabled, canPullUpNewChat, !input.appearance.isGenerating else {
                 if lastReportedPullOverscroll > 0 || pullUpArmed {
                     resetPullUpNewChat()
                 }
@@ -616,27 +627,59 @@ private struct TimelineCollection<Row: View>: UIViewRepresentable {
                 }
                 return
             }
-            let deadzone: CGFloat = 16
-            let triggerSpan: CGFloat = 72
-            let progress = min(1, max(0, (rawOverscroll - deadzone) / triggerSpan))
-            let armed = rawOverscroll >= (deadzone + triggerSpan)
+            let deadzone: CGFloat = 28
+            let triggerSpan: CGFloat = 108
+            if rawOverscroll <= deadzone {
+                pullChargeStartUptime = 0
+                pullHoldArmWorkItem?.cancel()
+                pullHoldArmWorkItem = nil
+            } else if pullChargeStartUptime == 0 {
+                pullChargeStartUptime = ProcessInfo.processInfo.systemUptime
+            }
+            let linearProgress = min(1, max(0, (rawOverscroll - deadzone) / triggerSpan))
+            // Progressive heavy viscous feel: slow initial ramp requiring deliberate sustained pull (~250pt finger travel)
+            let progress = CGFloat(pow(Double(linearProgress), 1.32))
+            let elapsed = pullChargeStartUptime > 0 ? (ProcessInfo.processInfo.systemUptime - pullChargeStartUptime) : 0
+            let reachedDistance = rawOverscroll >= (deadzone + triggerSpan)
+            let heldLongEnough = pullChargeStartUptime > 0 && elapsed >= 0.18
+            let armed = heldLongEnough && reachedDistance
+            if reachedDistance && !armed && pullHoldArmWorkItem == nil {
+                let remaining = max(0.016, 0.18 - elapsed)
+                let work = DispatchWorkItem { [weak self, weak view] in
+                    guard let self, let view else { return }
+                    self.pullHoldArmWorkItem = nil
+                    if view.isDragging && self.canPullUpNewChat {
+                        self.updatePullUpNewChat(view)
+                    }
+                }
+                pullHoldArmWorkItem = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + remaining, execute: work)
+            } else if !reachedDistance {
+                pullHoldArmWorkItem?.cancel()
+                pullHoldArmWorkItem = nil
+            }
             if armed != pullUpArmed {
-                pullUpArmed = armed
-                if input.hapticEnabled {
-                    if armed {
-                        pullArmedHaptic.impactOccurred(intensity: 0.9)
-                    } else {
-                        pullUnarmedHaptic.impactOccurred(intensity: 0.55)
+                if armed || !reachedDistance {
+                    pullUpArmed = armed
+                    if input.hapticEnabled {
+                        if armed {
+                            pullArmedHaptic.impactOccurred(intensity: 0.9)
+                        } else {
+                            pullUnarmedHaptic.impactOccurred(intensity: 0.55)
+                        }
                     }
                 }
             }
             lastReportedPullOverscroll = rawOverscroll
-            input.onPullUpProgress(rawOverscroll, progress, armed)
+            input.onPullUpProgress(rawOverscroll, progress, pullUpArmed)
         }
 
         private func resetPullUpNewChat() {
+            pullHoldArmWorkItem?.cancel()
+            pullHoldArmWorkItem = nil
             canPullUpNewChat = false
             pullUpArmed = false
+            pullChargeStartUptime = 0
             if lastReportedPullOverscroll > 0 {
                 lastReportedPullOverscroll = 0
                 input.onPullUpProgress(0, 0, false)
@@ -1025,6 +1068,7 @@ private final class TimelineCollectionView: UICollectionView {
         )
     }
     var isNearBottom: Bool { contentOffset.y >= bottomOffset - 40 }
+    var isStrictlyAtBottomForPull: Bool { contentOffset.y >= bottomOffset - 4 }
     var bottomOverscrollDistance: CGFloat { max(0, contentOffset.y - bottomOffset) }
 
     func setStreamingState(active: Bool, lastIndex: Int) {

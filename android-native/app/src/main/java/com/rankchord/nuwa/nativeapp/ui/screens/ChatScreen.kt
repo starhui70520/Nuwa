@@ -1540,7 +1540,8 @@ private fun ChatMainSurface(
                         bottomContentPadding = composerTotalHeightDp + 16.dp,
                         editingMessageId = if (isPushingUpNewChat) null else editingMessageId,
                         isAtBottom = isAtBottom,
-                        canPullUpNewChat = hasMessages && !isPushingUpNewChat && !isActiveSessionGenerating &&
+                        canPullUpNewChat = state.settings.pullUpNewChatEnabled && hasMessages &&
+                            !isPushingUpNewChat && !isActiveSessionGenerating &&
                             !isAttachmentPanelOpen && !isInlineCameraOpen && editingMessageId == null,
                         isDrawerOpenProvider = { !isWide && drawerProgress.value > 0.002f },
                         isPushingUpOut = isPushingUpNewChat,
@@ -3273,29 +3274,53 @@ private fun ChatTimelinePane(
     }
 
     // Viscous rubber-band pull-up at bottom to start a new chat ("继续上滑创建新对话" -> "松手创建新对话")
-    val maxVisualPullPx = with(density) { 78.dp.toPx() }
-    val triggerRawPullPx = with(density) { 108.dp.toPx() }
-    val scrollLatchSlopPx = with(density) { 18.dp.toPx() }
+    // Strict anti-accidental-trigger tuning:
+    // 1. Gesture MUST begin while already resting at true bottom (!canScrollForward && !isScrollInProgress);
+    // 2. Any >6dp real content scroll immediately latches the gesture as normal reading;
+    // 3. 28dp silent deadzone + progressive heavy viscous damping (168dp effective charge ~ 250dp finger drag) + 180ms min hold.
+    val maxVisualPullPx = with(density) { 56.dp.toPx() }
+    val deadzoneRawPx = with(density) { 28.dp.toPx() }
+    val pillRevealExtraPx = with(density) { 6.dp.toPx() }
+    val triggerEffectivePullPx = with(density) { 168.dp.toPx() }
+    val scrollLatchSlopPx = with(density) { 6.dp.toPx() }
+    val subPixelBottomTolerancePx = with(density) { 4.dp.toPx() }
     val rawPullUpAnim = remember(activeSessionId) { Animatable(0f) }
+    var pullUpReady by remember(activeSessionId) { mutableStateOf(false) }
     val canPullUpNewChatState = rememberUpdatedState(canPullUpNewChat)
     val isDrawerOpenProviderState = rememberUpdatedState(isDrawerOpenProvider)
     val hapticEnabledState = rememberUpdatedState(hapticEnabled)
     val onPullUpNewChatState = rememberUpdatedState(onPullUpNewChat)
     val pullState = remember(activeSessionId) {
         object {
+            var startedRestingAtBottom = false
+            var pullChargeStartMs = 0L
+            var holdArmJob: kotlinx.coroutines.Job? = null
             var innerScrolledDistancePx = 0f
             var innerScrolledThisGesture = false
             var pullingUpActive = false
-            var wasReady = false
             var handledRelease = false
             var consumedPullFlingThisGesture = false
         }
     }
 
+    fun isStrictlyRestingAtBottom(): Boolean {
+        if (listState.isScrollInProgress || liveHiddenAfterState.value > 0) return false
+        if (!listState.canScrollForward) return true
+        val info = listState.layoutInfo
+        val total = info.totalItemsCount
+        if (total == 0) return true
+        val lastVisible = info.visibleItemsInfo.lastOrNull() ?: return false
+        val visibleContentEnd = info.viewportEndOffset - info.afterContentPadding
+        return lastVisible.index >= total - 1 &&
+            (lastVisible.offset + lastVisible.size) <= visibleContentEnd + subPixelBottomTolerancePx
+    }
+
     LaunchedEffect(canPullUpNewChat, isPushingUpOut) {
         if (!canPullUpNewChat && !isPushingUpOut && rawPullUpAnim.value > 0f) {
+            pullState.holdArmJob?.cancel()
+            pullState.holdArmJob = null
             pullState.pullingUpActive = false
-            pullState.wasReady = false
+            pullUpReady = false
             rawPullUpAnim.animateTo(
                 targetValue = 0f,
                 animationSpec = spring(dampingRatio = 0.78f, stiffness = 460f),
@@ -3303,21 +3328,35 @@ private fun ChatTimelinePane(
         }
     }
 
+    fun effectivePullOffset(rawPx: Float): Float =
+        (rawPx - deadzoneRawPx).coerceAtLeast(0f)
+
     fun rubberBandPullOffset(rawPx: Float): Float {
-        if (rawPx <= 0f) return 0f
-        val coeff = 0.52f
-        return (rawPx * coeff * maxVisualPullPx) / (rawPx * coeff + maxVisualPullPx)
+        val eff = effectivePullOffset(rawPx)
+        if (eff <= 0f) return 0f
+        val coeff = 0.30f
+        return (eff * coeff * maxVisualPullPx) / (eff * coeff + maxVisualPullPx)
     }
 
     fun settlePullUp(allowTrigger: Boolean) {
         if (pullState.handledRelease) return
+        pullState.holdArmJob?.cancel()
+        pullState.holdArmJob = null
         val curRaw = rawPullUpAnim.value
         if (curRaw <= 0.5f && !pullState.pullingUpActive) return
         pullState.handledRelease = true
         pullState.consumedPullFlingThisGesture = true
-        val shouldCreate = allowTrigger && canPullUpNewChatState.value && !isDrawerOpenProviderState.value() && curRaw >= triggerRawPullPx
+        val heldLongEnough = pullState.pullChargeStartMs > 0L &&
+            (System.currentTimeMillis() - pullState.pullChargeStartMs) >= 180L
+        val shouldCreate = allowTrigger &&
+            (pullUpReady || heldLongEnough) &&
+            heldLongEnough &&
+            canPullUpNewChatState.value &&
+            !isDrawerOpenProviderState.value() &&
+            effectivePullOffset(curRaw) >= triggerEffectivePullPx
         pullState.pullingUpActive = false
-        pullState.wasReady = false
+        pullUpReady = false
+        pullState.pullChargeStartMs = 0L
         if (shouldCreate) {
             if (hapticEnabledState.value) {
                 haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -3329,15 +3368,15 @@ private fun ChatTimelinePane(
                 rawPullUpAnim.animateTo(
                     targetValue = 0f,
                     animationSpec = spring(
-                        dampingRatio = 0.72f,
-                        stiffness = 420f,
+                        dampingRatio = 0.76f,
+                        stiffness = 440f,
                     ),
                 )
             }
         }
     }
 
-    val pullUpNewChatNestedScroll = remember(activeSessionId, triggerRawPullPx, scrollLatchSlopPx) {
+    val pullUpNewChatNestedScroll = remember(activeSessionId, deadzoneRawPx, triggerEffectivePullPx, scrollLatchSlopPx) {
         object : NestedScrollConnection {
             override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
                 if (source != NestedScrollSource.UserInput) return Offset.Zero
@@ -3349,8 +3388,13 @@ private fun ChatTimelinePane(
                     scope.launch(start = CoroutineStart.UNDISPATCHED) {
                         rawPullUpAnim.snapTo(next)
                     }
-                    if (next < triggerRawPullPx) {
-                        pullState.wasReady = false
+                    if (effectivePullOffset(next) < triggerEffectivePullPx) {
+                        pullState.holdArmJob?.cancel()
+                        pullState.holdArmJob = null
+                        pullUpReady = false
+                    }
+                    if (next <= deadzoneRawPx) {
+                        pullState.pullChargeStartMs = 0L
                     }
                     if (next <= 0.5f) {
                         pullState.pullingUpActive = false
@@ -3366,8 +3410,6 @@ private fun ChatTimelinePane(
                 source: NestedScrollSource,
             ): Offset {
                 if (abs(consumed.y) > 0.5f) {
-                    // Accumulate real inner scroll distance so a tiny 2-6px subpixel wobble doesn't block pull-up,
-                    // while scrolling down through chat history cleanly latches and prevents accidental triggers.
                     pullState.innerScrolledDistancePx += abs(consumed.y)
                     if (pullState.innerScrolledDistancePx > scrollLatchSlopPx) {
                         pullState.innerScrolledThisGesture = true
@@ -3384,18 +3426,64 @@ private fun ChatTimelinePane(
                     requestExpandLaterHistory()
                     return Offset.Zero
                 }
-                if (canPullUpNewChatState.value && !isDrawerOpenProviderState.value() && !pullState.innerScrolledThisGesture && available.y < 0f) {
+                if (pullState.startedRestingAtBottom &&
+                    canPullUpNewChatState.value &&
+                    !isDrawerOpenProviderState.value() &&
+                    !pullState.innerScrolledThisGesture &&
+                    available.y < 0f
+                ) {
                     pullState.pullingUpActive = true
-                    val next = (rawPullUpAnim.value - available.y).coerceAtMost(triggerRawPullPx * 2.8f)
+                    val cur = rawPullUpAnim.value
+                    val rawDelta = -available.y
+                    val next = if (cur < deadzoneRawPx) {
+                        val toDeadzone = (deadzoneRawPx - cur).coerceAtMost(rawDelta)
+                        val remAfterDeadzone = (rawDelta - toDeadzone).coerceAtLeast(0f)
+                        cur + toDeadzone + remAfterDeadzone * 0.85f
+                    } else {
+                        val effRatio = (effectivePullOffset(cur) / triggerEffectivePullPx).coerceIn(0f, 1.4f)
+                        val progressiveGain = 1f / (1f + effRatio * 0.72f)
+                        cur + rawDelta * progressiveGain
+                    }.coerceAtMost(deadzoneRawPx + triggerEffectivePullPx * 2.2f)
+
+                    if (next > deadzoneRawPx && pullState.pullChargeStartMs == 0L) {
+                        pullState.pullChargeStartMs = System.currentTimeMillis()
+                    }
                     scope.launch(start = CoroutineStart.UNDISPATCHED) {
                         rawPullUpAnim.snapTo(next)
                     }
-                    val readyNow = next >= triggerRawPullPx
-                    if (readyNow && !pullState.wasReady) {
-                        pullState.wasReady = true
+                    val elapsedChargeMs = if (pullState.pullChargeStartMs > 0L) {
+                        System.currentTimeMillis() - pullState.pullChargeStartMs
+                    } else 0L
+                    val reachedDistance = effectivePullOffset(next) >= triggerEffectivePullPx
+                    val readyNow = reachedDistance && elapsedChargeMs >= 180L
+                    if (readyNow && !pullUpReady) {
+                        pullState.holdArmJob?.cancel()
+                        pullState.holdArmJob = null
+                        pullUpReady = true
                         if (hapticEnabledState.value) {
                             haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                         }
+                    } else if (reachedDistance && !pullUpReady && pullState.holdArmJob?.isActive != true) {
+                        val remainingMs = (180L - elapsedChargeMs).coerceAtLeast(16L)
+                        pullState.holdArmJob = scope.launch {
+                            kotlinx.coroutines.delay(remainingMs)
+                            if (pullState.pullingUpActive &&
+                                !pullState.handledRelease &&
+                                !pullUpReady &&
+                                canPullUpNewChatState.value &&
+                                !isDrawerOpenProviderState.value() &&
+                                effectivePullOffset(rawPullUpAnim.value) >= triggerEffectivePullPx
+                            ) {
+                                pullUpReady = true
+                                if (hapticEnabledState.value) {
+                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                }
+                            }
+                        }
+                    } else if (!reachedDistance) {
+                        pullState.holdArmJob?.cancel()
+                        pullState.holdArmJob = null
+                        if (pullUpReady) pullUpReady = false
                     }
                     return Offset(0f, available.y)
                 }
@@ -3420,8 +3508,8 @@ private fun ChatTimelinePane(
         }
     }
 
-    val showPullUpPill by remember(activeSessionId) {
-        derivedStateOf { rawPullUpAnim.value > 4f }
+    val showPullUpPill by remember(activeSessionId, deadzoneRawPx, pillRevealExtraPx) {
+        derivedStateOf { rawPullUpAnim.value > deadzoneRawPx + pillRevealExtraPx }
     }
 
     Box(
@@ -3430,19 +3518,30 @@ private fun ChatTimelinePane(
             .pointerInput(activeSessionId) {
                 awaitEachGesture {
                     awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                    pullState.holdArmJob?.cancel()
+                    pullState.holdArmJob = null
+                    pullState.startedRestingAtBottom = isStrictlyRestingAtBottom()
+                    pullState.pullChargeStartMs = 0L
                     pullState.innerScrolledDistancePx = 0f
                     pullState.innerScrolledThisGesture = false
                     pullState.pullingUpActive = false
-                    pullState.wasReady = false
+                    pullUpReady = false
                     pullState.handledRelease = false
                     pullState.consumedPullFlingThisGesture = false
-                    var anyDown = true
-                    while (anyDown) {
-                        val ev = awaitPointerEvent(PointerEventPass.Initial)
-                        anyDown = ev.changes.any { it.pressed }
-                    }
-                    if (!pullState.handledRelease && (pullState.pullingUpActive || rawPullUpAnim.value > 0.5f)) {
-                        settlePullUp(allowTrigger = true)
+                    try {
+                        var anyDown = true
+                        while (anyDown) {
+                            val ev = awaitPointerEvent(PointerEventPass.Initial)
+                            anyDown = ev.changes.any { it.pressed }
+                        }
+                        if (!pullState.handledRelease && (pullState.pullingUpActive || rawPullUpAnim.value > 0.5f)) {
+                            settlePullUp(allowTrigger = true)
+                        }
+                    } catch (cancelEx: kotlinx.coroutines.CancellationException) {
+                        if (!pullState.handledRelease && (pullState.pullingUpActive || rawPullUpAnim.value > 0.5f)) {
+                            settlePullUp(allowTrigger = false)
+                        }
+                        throw cancelEx
                     }
                 }
             },
@@ -3579,8 +3678,9 @@ private fun ChatTimelinePane(
 
         if (showPullUpPill) {
             PullUpNewChatPill(
-                rawPullProvider = { rawPullUpAnim.value },
-                triggerThresholdPx = triggerRawPullPx,
+                rawPullProvider = { effectivePullOffset(rawPullUpAnim.value) },
+                triggerThresholdPx = triggerEffectivePullPx,
+                isReadyProvider = { pullUpReady },
                 visualPullProvider = { rubberBandPullOffset(rawPullUpAnim.value) },
                 pushUpProgressProvider = { if (isPushingUpOut) pushUpProgressProvider() else 0f },
                 locale = locale,
@@ -3644,6 +3744,7 @@ internal fun countFollowingRoundsAfter(messages: List<ChatMessage>, messageId: S
 private fun PullUpNewChatPill(
     rawPullProvider: () -> Float,
     triggerThresholdPx: Float,
+    isReadyProvider: () -> Boolean,
     visualPullProvider: () -> Float,
     pushUpProgressProvider: () -> Float,
     locale: AppLocale,
@@ -3652,7 +3753,7 @@ private fun PullUpNewChatPill(
     val palette = LocalNuwaPalette.current
     val raw = rawPullProvider()
     val progress = (raw / triggerThresholdPx).coerceIn(0f, 1f)
-    val isReady = raw >= triggerThresholdPx
+    val isReady = isReadyProvider()
     val readyScale by animateFloatAsState(
         targetValue = if (isReady) 1.04f else 0.94f + 0.06f * progress,
         animationSpec = spring(dampingRatio = 0.65f, stiffness = 560f),

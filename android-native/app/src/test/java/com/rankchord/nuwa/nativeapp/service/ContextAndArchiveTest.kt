@@ -29,6 +29,13 @@ class ContextAndArchiveTest {
         assertEquals(3, rounds.size)
         assertEquals(CompactionScene.CREATIVE, ContextCompaction.detectScene(rounds))
         assertTrue(ContextCompaction.estimateTextTokens("你好世界 hello world") >= 6)
+        // 20,000 Chinese chars (~13k real tokens) must NEVER prematurely exceed PROACTIVE_1M_TOKEN_THRESHOLD (31,000)
+        val mediumNovelTokens = ContextCompaction.estimateTextTokens("长安秋雨落满朱雀大街，他心中微凛，不动声色地合上折扇。".repeat(740))
+        assertTrue("20k-char Chinese text ($mediumNovelTokens) must stay well below 31k 1M threshold", mediumNovelTokens in 10_000..16_000)
+        assertTrue(mediumNovelTokens < ContextCompaction.PROACTIVE_1M_TOKEN_THRESHOLD)
+        // 50,000+ Chinese chars (~33k real tokens) SHOULD exceed PROACTIVE_1M_TOKEN_THRESHOLD (31,000)
+        val longNovelTokens = ContextCompaction.estimateTextTokens("长安秋雨落满朱雀大街，他心中微凛，不动声色地合上折扇。".repeat(1900))
+        assertTrue("51k-char Chinese text ($longNovelTokens) must exceed 31k 1M threshold", longNovelTokens >= ContextCompaction.PROACTIVE_1M_TOKEN_THRESHOLD)
 
         val span = CompactionSpan(
             id = "sp1",
@@ -96,6 +103,201 @@ class ContextAndArchiveTest {
         )
         assertNotNull(recalled)
         assertEquals(listOf(1), recalled!!.roundNumbers)
+    }
+
+    @Test
+    fun compactionFidelity_preservesOpeningPersonaPromptSingleNewlineRecallProgressiveAutoAndOpeningAnchor() {
+        // 1. Conversation starts with 4 general Q&A rounds, then shifts to creative roleplay with single-newline paragraphs
+        val msgs = mutableListOf<ChatMessage>()
+        for (i in 1..4) {
+            msgs.add(ChatMessage(id = "u$i", role = "user", content = "帮我分析一下第 $i 项历史资料的年代结构。"))
+            msgs.add(ChatMessage(id = "a$i", role = "assistant", content = "该项资料大致归属于唐代中期，主要依据如下。"))
+        }
+        // Round 5 has a 2,200-char single-newline novel chapter with the secret detail near char 1,800 (>700 chars)
+        val fillerLines = (1..36).joinToString("\n") { "第${it}段景物描写：夜雨敲打着青石长街，远处更鼓沉沉响起，灯火在风中摇曳。" }
+        val r5Reply = "$fillerLines\n他低声说道：「记住，开启地宫的口令是『赤霄剑诀』，绝不可外传。」\n她轻笑点头，将残卷收入袖中。"
+        msgs.add(ChatMessage(id = "u5", role = "user", content = "进入角色扮演小说正文，严格保持冷峻古风文风与人设口癖。"))
+        msgs.add(ChatMessage(id = "a5", role = "assistant", content = r5Reply))
+        for (i in 6..40) {
+            msgs.add(ChatMessage(id = "u$i", role = "user", content = "继续推进第 $i 轮剧情发展。"))
+            msgs.add(ChatMessage(id = "a$i", role = "assistant", content = "他皱眉问道：「前方山谷可有伏兵？」众人屏息前行。"))
+        }
+
+        // 2. Progressive auto-compaction on 40 rounds: folds first 25-round chunk (Rounds 1..25),
+        // leaving 15 verbatim rounds (< 20) untouched instead of crushing Rounds 26..32 unnecessarily!
+        val autoTargets = ContextCompaction.selectBatchCompactionTargets(msgs, compactions = null, isAuto = true)
+        assertEquals(1, autoTargets.size)
+        assertEquals(0, autoTargets[0].startRoundIndex)
+        assertEquals(24, autoTargets[0].endRoundIndex)
+        assertEquals(CompactionScene.CREATIVE, autoTargets[0].scene)
+
+        // 3. Opening block prompt includes full persona/style/catchphrase instructions & detailed slot schema
+        val openingPrompt = ContextCompaction.buildCompactionUserPrompt(autoTargets[0].scene, autoTargets[0])
+        assertTrue(openingPrompt.contains("（完整提炼角色性格、称呼、口癖、文风要求与世界观规则）"))
+        assertTrue(openingPrompt.contains("角色名：当前位置 / 状态 / 关系变化 / 秘密"))
+        assertTrue(openingPrompt.contains("（本片段结束时的精确时间、地点、在场人物与动作）"))
+
+        // Manual catch-up produces 2 chunks (1..32 -> [0..24? no, batch max 40 -> 0..31]); if Round 1..10 is already compacted:
+        val sp1 = CompactionSpan(
+            id = "sp1", startMessageId = "u1", endMessageId = "a10",
+            title = "第 1–10 轮剧情记忆", summary = "开篇核心人设与赤霄剑诀伏笔。",
+            keywords = listOf("赤霄剑诀", "地宫"), coveredRounds = 10,
+            originalTokensEstimate = 2000, summaryTokensEstimate = 120,
+        )
+        val incrementalTargets = ContextCompaction.selectBatchCompactionTargets(msgs, listOf(sp1), isAuto = true)
+        assertEquals(1, incrementalTargets.size)
+        val incPrompt = ContextCompaction.buildCompactionUserPrompt(incrementalTargets[0].scene, incrementalTargets[0])
+        assertTrue(incPrompt.contains("（仅记录本段新增或变更的设定）"))
+
+        // 4. Single-newline recall extracts paragraph at char ~1,800 containing '赤霄剑诀' (not truncated at first 700 chars!)
+        val recalled = ContextCompaction.recallRelevantHistory(
+            query = "你还记得开启地宫的口令赤霄剑诀来着吗？",
+            visibleMessages = msgs,
+            compactions = listOf(sp1),
+        )
+        assertNotNull(recalled)
+        assertTrue("Recall snippet must include deep paragraph hit '赤霄剑诀'", recalled!!.blockText.contains("赤霄剑诀"))
+
+        // 5. Opening anchor retention across >3 spans: sp1 (opening anchor) + latest 2 spans are kept
+        val fiveSpans = listOf(
+            sp1,
+            CompactionSpan(id = "sp2", startMessageId = "u11", endMessageId = "a15", title = "第 11–15 轮剧情记忆", summary = "s2", coveredRounds = 5, originalTokensEstimate = 500, summaryTokensEstimate = 50),
+            CompactionSpan(id = "sp3", startMessageId = "u16", endMessageId = "a20", title = "第 16–20 轮剧情记忆", summary = "s3", coveredRounds = 5, originalTokensEstimate = 500, summaryTokensEstimate = 50),
+            CompactionSpan(id = "sp4", startMessageId = "u21", endMessageId = "a25", title = "第 21–25 轮剧情记忆", summary = "s4", coveredRounds = 5, originalTokensEstimate = 500, summaryTokensEstimate = 50),
+            CompactionSpan(id = "sp5", startMessageId = "u26", endMessageId = "a30", title = "第 26–30 轮剧情记忆", summary = "s5", coveredRounds = 5, originalTokensEstimate = 500, summaryTokensEstimate = 50),
+        )
+        val retained = ContextCompaction.recentPreviousSummariesForMessages(msgs, fiveSpans, beforeRoundIndex = 30)
+        assertEquals(listOf("sp1", "sp4", "sp5"), retained.map { it.id })
+    }
+
+    @Test
+    fun exhaustiveBoundaries_creativeInheritanceOrphanAvoidanceWallOfTextRecallAndPullUpDampingCurve() {
+        // A. Creative inheritance Direction B: dialogue-only middle chapters inherit creative scene from active "剧情记忆" span
+        val dialogueMsgs = mutableListOf<ChatMessage>()
+        for (i in 1..30) {
+            dialogueMsgs.add(ChatMessage(id = "du$i", role = "user", content = "今天天气不错，我们去城东集市看看吧。"))
+            dialogueMsgs.add(ChatMessage(id = "da$i", role = "assistant", content = "好啊，正好去买点干粮准备明天的行程。"))
+        }
+        // Without creative span or creative keywords -> GENERAL
+        val generalTargets = ContextCompaction.selectBatchCompactionTargets(dialogueMsgs, compactions = null, isAuto = true)
+        assertEquals(1, generalTargets.size)
+        assertEquals(CompactionScene.GENERAL, generalTargets[0].scene)
+        assertEquals("第 1–22 轮对话记忆", generalTargets[0].title)
+
+        // With existing opening "剧情记忆" span -> subsequent plain-dialogue chunk inherits CREATIVE!
+        val openingCreativeSpan = CompactionSpan(
+            id = "sp-open", startMessageId = "du1", endMessageId = "da8",
+            title = "第 1–8 轮剧情记忆", summary = "开篇古风角色扮演设定。",
+            coveredRounds = 8, originalTokensEstimate = 1000, summaryTokensEstimate = 100,
+        )
+        val inheritedTargets = ContextCompaction.selectBatchCompactionTargets(dialogueMsgs, listOf(openingCreativeSpan), isAuto = true)
+        assertEquals(1, inheritedTargets.size)
+        assertEquals(CompactionScene.CREATIVE, inheritedTargets[0].scene)
+        assertEquals("第 9–22 轮剧情记忆", inheritedTargets[0].title)
+
+        // B. Orphan-1-round avoidance: 34 rounds total -> tailKeep=8 -> 26 uncovered rounds (0..25), maxRounds=25 -> first chunk takes 24 (0..23), NOT 25!
+        val rounds34 = (1..34).flatMap { idx ->
+            listOf(
+                ChatMessage(id = "ou$idx", role = "user", content = "第 $idx 轮普通技术问题"),
+                ChatMessage(id = "oa$idx", role = "assistant", content = "第 $idx 轮普通技术解答"),
+            )
+        }
+        val orphanSafeAuto = ContextCompaction.selectBatchCompactionTargets(rounds34, compactions = null, isAuto = true)
+        assertEquals(1, orphanSafeAuto.size)
+        assertEquals(0, orphanSafeAuto[0].startRoundIndex)
+        assertEquals(23, orphanSafeAuto[0].endRoundIndex) // 24 rounds, leaving 24..25 + 26..33 = 10 verbatim rounds (<20)
+
+        // C. splitCompactionTarget preserves scene, 1-based titles, and left-only previousSummaries
+        val splitPair = ContextCompaction.splitCompactionTarget(
+            orphanSafeAuto[0].copy(
+                scene = CompactionScene.CREATIVE,
+                title = "第 1–24 轮剧情记忆",
+                previousSummaries = listOf(openingCreativeSpan),
+            )
+        )
+        assertNotNull(splitPair)
+        assertEquals("第 1–12 轮剧情记忆", splitPair!!.first.title)
+        assertEquals("第 13–24 轮剧情记忆", splitPair.second.title)
+        assertEquals(1, splitPair.first.previousSummaries.size)
+        assertTrue(splitPair.second.previousSummaries.isEmpty())
+
+        // D. Zero-newline 3,000-char wall-of-text paragraph recall + empty-blockText dedup safety
+        val wallPrefix = "漫长无换行的背景铺垫文字，讲述山川地理与市井风貌，没有任何换行符。".repeat(70) // ~2,100 chars
+        val wallSecret = "就在石碑背面最不起眼的角落里，刻着失传百年的秘宝坐标『天枢星盘』，唯有满月之夜方能显形。"
+        val wallSuffix = "随后众人继续赶路，穿过迷雾森林。".repeat(25)
+        val wallMsgs = listOf(
+            ChatMessage(id = "wu1", role = "user", content = "详细描写石碑周围的景象。"),
+            ChatMessage(id = "wa1", role = "assistant", content = wallPrefix + wallSecret + wallSuffix),
+            ChatMessage(id = "wu2", role = "user", content = "继续赶路。"),
+            ChatMessage(
+                id = "wa2",
+                role = "assistant",
+                content = "好的。",
+                // Empty blockText (e.g. migrated incomplete metadata) must NOT suppress recall!
+                recalledMemory = com.rankchord.nuwa.nativeapp.model.RecalledMemory(roundNumbers = listOf(1), spanTitles = listOf("第 1 轮剧情记忆"), blockText = null),
+            ),
+        )
+        val wallSpan = CompactionSpan(
+            id = "sp-wall", startMessageId = "wu1", endMessageId = "wa1",
+            title = "第 1 轮剧情记忆", summary = "石碑探索。",
+            keywords = listOf("天枢星盘"), coveredRounds = 1,
+            originalTokensEstimate = 1800, summaryTokensEstimate = 30,
+        )
+        val wallRecall = ContextCompaction.recallRelevantHistory("你还记得石碑背面刻着的天枢星盘来着吗？", wallMsgs, listOf(wallSpan))
+        assertNotNull(wallRecall)
+        assertTrue("Zero-newline 3,000-char text must center snippet around '天枢星盘'", wallRecall!!.blockText.contains("天枢星盘"))
+
+        // When tail already has non-blank blockText for round 1, duplicate recall is cleanly suppressed
+        val wallMsgsAlreadyRecalled = wallMsgs.dropLast(1) + wallMsgs.last().copy(
+            recalledMemory = com.rankchord.nuwa.nativeapp.model.RecalledMemory(
+                roundNumbers = listOf(1),
+                spanTitles = listOf("第 1 轮剧情记忆"),
+                blockText = wallRecall.blockText,
+            )
+        )
+        val duplicateSuppressed = ContextCompaction.recallRelevantHistory("你还记得石碑背面刻着的天枢星盘来着吗？", wallMsgsAlreadyRecalled, listOf(wallSpan))
+        assertEquals(null, duplicateSuppressed)
+
+        // E.Emoji surrogate-pair & >64-char token cache determinism
+        val mixedEmoji = "你好世界😊🚀✨ DeepSeek long context calibration test! ".repeat(5)
+        val firstEst = ContextCompaction.estimateTextTokens(mixedEmoji)
+        val secondEst = ContextCompaction.estimateTextTokens(mixedEmoji)
+        assertEquals(firstEst, secondEst)
+        assertTrue(firstEst in 40..120)
+
+        // F. Pull-up viscous damping curve simulation (1dp increments):
+        // Casual drags (<= 200dp) NEVER arm; deliberate sustained pull (>= 260dp) arms cleanly with visual offset <= 56dp
+        val deadzone = 28f
+        val triggerEff = 168f
+        val maxVisual = 56f
+        fun simulateFingerPullDp(totalFingerDp: Int): Pair<Float, Float> {
+            var cur = 0f
+            repeat(totalFingerDp) {
+                val rawDelta = 1f
+                cur = if (cur < deadzone) {
+                    val toDz = (deadzone - cur).coerceAtMost(rawDelta)
+                    val rem = (rawDelta - toDz).coerceAtLeast(0f)
+                    cur + toDz + rem * 0.85f
+                } else {
+                    val effRatio = ((cur - deadzone).coerceAtLeast(0f) / triggerEff).coerceIn(0f, 1.4f)
+                    cur + rawDelta * (1f / (1f + effRatio * 0.72f))
+                }.coerceAtMost(deadzone + triggerEff * 2.2f)
+            }
+            val eff = (cur - deadzone).coerceAtLeast(0f)
+            val visual = if (eff <= 0f) 0f else (eff * 0.30f * maxVisual) / (eff * 0.30f + maxVisual)
+            return eff to visual
+        }
+        val (eff25, vis25) = simulateFingerPullDp(25)
+        assertEquals(0f, eff25, 0.01f)
+        assertEquals(0f, vis25, 0.01f)
+        val (eff120, vis120) = simulateFingerPullDp(120)
+        assertTrue("120dp casual drag ($eff120) must be far below 168dp trigger", eff120 < 95f)
+        assertTrue(vis120 < 24f)
+        val (eff200, _) = simulateFingerPullDp(200)
+        assertTrue("200dp medium drag ($eff200) must still not arm", eff200 < triggerEff)
+        val (eff260, vis260) = simulateFingerPullDp(260)
+        assertTrue("260dp deliberate heavy pull ($eff260) must reach 168dp trigger", eff260 >= triggerEff)
+        assertTrue("Visual bounce ($vis260) must stay tightly damped below 56dp", vis260 in 24f..45f)
     }
 
     @Test

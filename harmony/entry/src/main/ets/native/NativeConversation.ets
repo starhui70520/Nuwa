@@ -15,6 +15,7 @@ export interface NativeMessageUsage {
 export interface NativeRecalledMemory {
   roundNumbers: number[];
   spanTitles: string[];
+  blockText?: string;
 }
 
 export interface NativeCompactionSpan {
@@ -211,6 +212,7 @@ function copyMessage(message: NativeConversationMessage): NativeConversationMess
       ? {
           roundNumbers: message.recalledMemory.roundNumbers.slice(),
           spanTitles: message.recalledMemory.spanTitles.slice(),
+          blockText: message.recalledMemory.blockText,
         }
       : undefined,
   };

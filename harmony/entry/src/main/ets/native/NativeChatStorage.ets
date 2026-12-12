@@ -276,7 +276,8 @@ function validRecalledMemory(recalled: NativeRecalledMemory): boolean {
   return !!recalled && Array.isArray(recalled.roundNumbers) &&
     recalled.roundNumbers.every((n: number): boolean => Number.isSafeInteger(n) && n > 0) &&
     Array.isArray(recalled.spanTitles) &&
-    recalled.spanTitles.every((t: string): boolean => typeof t === 'string');
+    recalled.spanTitles.every((t: string): boolean => typeof t === 'string') &&
+    (recalled.blockText === undefined || typeof recalled.blockText === 'string');
 }
 
 function validCompactionSpan(span: NativeCompactionSpan): boolean {

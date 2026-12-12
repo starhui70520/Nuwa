@@ -811,6 +811,7 @@ data class AppSettings(
     val followSystemFontScale: Boolean = false,
     val useClassicTextViewForThemeFont: Boolean = false,
     val alwaysExpandThinking: Boolean = false,
+    val pullUpNewChatEnabled: Boolean = true,
     val cachedBalance: AccountBalance? = null,
     val legacyFreeNoticeDismissed: Boolean = false,
 ) {

@@ -20,13 +20,13 @@ export const AUTO_COMPACT_UNCOMPACTED_ROUNDS = 20
 export const AUTO_COMPACT_TOKEN_THRESHOLD = 28_000
 /** 自动压缩单次至少需要折叠的轮数，避免频繁碎块打碎缓存 */
 const AUTO_MIN_COMPACTABLE_ROUNDS = 6
-/** 单次压缩区块的最大轮数上限，避免导入上千轮超长会话时单次摘要请求超窗 */
-const MAX_COMPACT_ROUNDS_PER_SPAN = 50
-/** 单次压缩区块的最大估算 Token 上限（兼容 128K 模型） */
-const MAX_COMPACT_TOKENS_PER_SPAN = 60_000
-/** 手动批量追赶时，每块的最大轮数与估算 Token 上限（减少上千轮会话的总请求次数） */
-const BATCH_MAX_ROUNDS_PER_SPAN = 80
-const BATCH_MAX_TOKENS_PER_SPAN = 75_000
+/** 单次压缩区块的最大轮数上限，保持高信息密度，避免单块压入过多章节丢失细节 */
+const MAX_COMPACT_ROUNDS_PER_SPAN = 25
+/** 单次压缩区块的最大估算 Token 上限（按 0.65 校准后对应约 4 万汉字） */
+const MAX_COMPACT_TOKENS_PER_SPAN = 26_000
+/** 手动批量追赶时，每块的最大轮数与估算 Token 上限（对应约 4.9 万汉字） */
+const BATCH_MAX_ROUNDS_PER_SPAN = 40
+const BATCH_MAX_TOKENS_PER_SPAN = 32_000
 /** 手动触发时，对话较短也至少保留的近期原文轮数 */
 const MANUAL_MIN_TAIL_ROUNDS = 2
 /** 手动触发最少可折叠轮数 */
@@ -63,21 +63,51 @@ type ConversationScene = 'creative' | 'general'
 const CREATIVE_SCENE_RE =
   /角色扮演|扮演|人设|世界观|小说|剧情|伏笔|口癖|第一章|第一卷|章节|主控|设定|修仙|穿越|重生|「[^」]{2,}」|『[^』]{2,}』|(?:他|她)[^。\n]{0,12}(?:说道|低声|轻笑|皱眉|冷声|问道)/
 
-/** 纯本地轻量场景识别：自动区分「写作/角色扮演」与「通用/工作/问答」对话，无需用户手动选择 */
+/** 纯本地轻量场景识别：自动区分「写作/角色扮演」与「通用/工作/问答」对话，支持继承会话级创作场景 */
 const detectConversationScene = (
-  rounds: [UserMessage, AssistantMessage][]
+  rounds: [UserMessage, AssistantMessage][],
+  sessionRounds?: [UserMessage, AssistantMessage][],
+  activeCompactions?: ResolvedCompaction[]
 ): ConversationScene => {
-  let score = 0
-  const sampleCount = Math.min(rounds.length, 6)
-  for (let i = 0; i < sampleCount; i++) {
-    const [user, reply] = rounds[i]
-    const text = `${user.content}\n${getReplyText(reply)}`
-    const matches = text.match(new RegExp(CREATIVE_SCENE_RE.source, 'g'))
-    if (matches) {
-      score += matches.length
+  const scoreSample = (sample: [UserMessage, AssistantMessage][]): number => {
+    let score = 0
+    const headCount = Math.min(sample.length, 6)
+    for (let i = 0; i < headCount; i++) {
+      const [user, reply] = sample[i]
+      const matches = `${user.content}\n${getReplyText(reply)}`.match(
+        new RegExp(CREATIVE_SCENE_RE.source, 'g')
+      )
+      if (matches) {
+        score += matches.length
+        if (score >= 3) return score
+      }
     }
+    if (sample.length > headCount) {
+      const tailStart = Math.max(headCount, sample.length - 4)
+      for (let i = tailStart; i < sample.length; i++) {
+        const [user, reply] = sample[i]
+        const matches = `${user.content}\n${getReplyText(reply)}`.match(
+          new RegExp(CREATIVE_SCENE_RE.source, 'g')
+        )
+        if (matches) {
+          score += matches.length
+          if (score >= 3) return score
+        }
+      }
+    }
+    return score
   }
-  return score >= 3 ? 'creative' : 'general'
+
+  if (scoreSample(rounds) >= 3) {
+    return 'creative'
+  }
+  if (activeCompactions?.some((item) => item.span.title.includes('剧情记忆'))) {
+    return 'creative'
+  }
+  if (sessionRounds && sessionRounds !== rounds && scoreSample(sessionRounds) >= 3) {
+    return 'creative'
+  }
+  return 'general'
 }
 
 const COMPACTION_SYSTEM_PROMPT_CREATIVE = `你是一位专业的小说编辑与剧情档案员，擅长为长篇写作与角色扮演整理高保真、低幻觉的记忆档案。
@@ -116,7 +146,7 @@ export const estimateTextTokens = (text: string): number => {
       other += 1
     }
   }
-  return Math.max(1, Math.ceil(cjk * 1.5 + other * 0.3))
+  return Math.max(1, Math.ceil(cjk * 0.65 + other * 0.3))
 }
 
 const estimateRoundTokens = ([user, reply]: [UserMessage, AssistantMessage]): number =>
@@ -287,6 +317,7 @@ export type CompactionTarget = {
   title: string
   originalTokensEstimate: number
   previousSummaries: CompactionSpan[]
+  strippedPreviousSummaries?: boolean
 }
 
 type UncoveredRange = {
@@ -339,7 +370,21 @@ const getRecentPreviousSummaries = (
   const preceding = active
     .filter((item) => item.endRoundIndex < beforeRoundIndex)
     .map((item) => item.span)
-  return preceding.slice(-MAX_PREVIOUS_SUMMARIES_IN_PROMPT)
+  if (preceding.length <= MAX_PREVIOUS_SUMMARIES_IN_PROMPT) {
+    return preceding
+  }
+  // 始终保留首段开篇核心设定/人设锚点 + 最近相邻阶段记忆，防止长对话后期丢失开篇人设与文风规则
+  return [preceding[0], ...preceding.slice(-(MAX_PREVIOUS_SUMMARIES_IN_PROMPT - 1))]
+}
+
+export const resolveRecentPreviousSummaries = (
+  visibleMessages: Message[],
+  compactions: CompactionSpan[] | undefined,
+  beforeRoundIndex: number
+): CompactionSpan[] => {
+  const rounds = getContextRounds(visibleMessages)
+  const active = resolveActiveCompactions(rounds, compactions)
+  return getRecentPreviousSummaries(active, beforeRoundIndex)
 }
 
 /**
@@ -456,7 +501,11 @@ export const selectCompactionTarget = (
     return buildTarget(
       rounds.slice(first.start, first.end + 1),
       first.start,
-      getRecentPreviousSummaries(active, first.start)
+      getRecentPreviousSummaries(active, first.start),
+      MAX_COMPACT_ROUNDS_PER_SPAN,
+      MAX_COMPACT_TOKENS_PER_SPAN,
+      rounds,
+      active
     )
   }
 
@@ -471,7 +520,11 @@ export const selectCompactionTarget = (
   return buildTarget(
     rounds.slice(first.start, first.end + 1),
     first.start,
-    getRecentPreviousSummaries(active, first.start)
+    getRecentPreviousSummaries(active, first.start),
+    MAX_COMPACT_ROUNDS_PER_SPAN,
+    MAX_COMPACT_TOKENS_PER_SPAN,
+    rounds,
+    active
   )
 }
 
@@ -501,12 +554,14 @@ const buildTarget = (
   startOffset: number,
   previousSummaries: CompactionSpan[],
   maxRounds = MAX_COMPACT_ROUNDS_PER_SPAN,
-  maxTokens = MAX_COMPACT_TOKENS_PER_SPAN
+  maxTokens = MAX_COMPACT_TOKENS_PER_SPAN,
+  sessionRounds?: [UserMessage, AssistantMessage][],
+  activeCompactions?: ResolvedCompaction[]
 ): CompactionTarget => {
   const slice = capCompactionSlice(rawSlice, maxRounds, maxTokens)
   const startRoundNumber = startOffset + 1
   const endRoundNumber = startOffset + slice.length
-  const scene = detectConversationScene(slice)
+  const scene = detectConversationScene(slice, sessionRounds, activeCompactions)
   const originalTokensEstimate = slice.reduce((sum, round) => sum + estimateRoundTokens(round), 0)
   return {
     rounds: slice,
@@ -525,9 +580,88 @@ const buildTarget = (
 }
 
 /**
- * 为手动「一键整理」与自动追赶生成全部待压缩区块列表：
+ * 为发送前自动压缩选取渐进式待压缩区块列表：
+ * - 按 25 轮 / 26K tokens 粒度从最早未压缩区间开始折叠；
+ * - 一旦剩余未压缩轮数 < 20 且投影估算 Token < 28K 即停止，最大化保留中近期原文与 Prefix Cache。
+ */
+export const selectAutoCompactionTargets = (
+  visibleMessages: Message[],
+  compactions: CompactionSpan[] | undefined,
+  compactionsUpdatedAt?: number
+): CompactionTarget[] => {
+  const stats = inspectContextStats(visibleMessages, compactions, compactionsUpdatedAt)
+  if (
+    stats.uncompactedCount < AUTO_COMPACT_UNCOMPACTED_ROUNDS &&
+    stats.effectiveTokens < AUTO_COMPACT_TOKEN_THRESHOLD
+  ) {
+    return []
+  }
+  const rounds = getContextRounds(visibleMessages)
+  const active = stats.activeCompactions
+  const protectedStart = Math.max(0, rounds.length - PROTECTED_TAIL_ROUNDS)
+  const ranges = collectUncoveredRanges(rounds.length, active, protectedStart).filter(
+    (range) => range.end - range.start + 1 >= MANUAL_MIN_COMPACTABLE_ROUNDS
+  )
+  const compactableCount = ranges.reduce((sum, r) => sum + (r.end - r.start + 1), 0)
+  if (ranges.length === 0 || compactableCount < AUTO_MIN_COMPACTABLE_ROUNDS) {
+    return []
+  }
+
+  let remainingUncompacted = stats.uncompactedCount
+  let remainingProjectedTokens = stats.estimatedProjectedTokens
+  const targets: CompactionTarget[] = []
+
+  for (const range of ranges) {
+    const rangeSlice = rounds.slice(range.start, range.end + 1)
+    let cursor = 0
+    while (cursor < rangeSlice.length) {
+      const remaining = rangeSlice.slice(cursor)
+      if (remaining.length < MANUAL_MIN_COMPACTABLE_ROUNDS) {
+        break
+      }
+      let target = buildTarget(
+        remaining,
+        range.start + cursor,
+        getRecentPreviousSummaries(active, range.start + cursor),
+        MAX_COMPACT_ROUNDS_PER_SPAN,
+        MAX_COMPACT_TOKENS_PER_SPAN,
+        rounds,
+        active
+      )
+      const leftover = remaining.length - target.rounds.length
+      if (leftover === 1 && target.rounds.length > MANUAL_MIN_COMPACTABLE_ROUNDS) {
+        target = buildTarget(
+          remaining.slice(0, target.rounds.length - 1),
+          range.start + cursor,
+          getRecentPreviousSummaries(active, range.start + cursor),
+          target.rounds.length - 1,
+          MAX_COMPACT_TOKENS_PER_SPAN,
+          rounds,
+          active
+        )
+      }
+      targets.push(target)
+      remainingUncompacted = Math.max(0, remainingUncompacted - target.rounds.length)
+      remainingProjectedTokens = Math.max(
+        0,
+        remainingProjectedTokens - target.originalTokensEstimate + 900
+      )
+      if (
+        remainingUncompacted < AUTO_COMPACT_UNCOMPACTED_ROUNDS &&
+        remainingProjectedTokens < AUTO_COMPACT_TOKEN_THRESHOLD
+      ) {
+        return targets
+      }
+      cursor += target.rounds.length
+    }
+  }
+  return targets
+}
+
+/**
+ * 为手动「一键整理」生成全部待压缩区块列表：
  * - 全量扫描保护尾部之前的所有未覆盖连续区间（包括此前失败或被撤销留下的前部空洞）；
- * - 导入的几百/上千轮超长历史自动按 80 轮 / 75K tokens 切分成多块，供并发批量追赶整理。
+ * - 导入的几百/上千轮超长历史自动按 40 轮 / 32K tokens 切分成多块，兼顾摘要保真度与整理速度。
  */
 export const selectBatchCompactionTargets = (
   visibleMessages: Message[],
@@ -550,29 +684,33 @@ export const selectBatchCompactionTargets = (
     if (rangeSlice.length < MANUAL_MIN_COMPACTABLE_ROUNDS) {
       continue
     }
-    const priorSummaries = getRecentPreviousSummaries(active, range.start)
     let cursor = 0
     while (cursor < rangeSlice.length) {
       const remaining = rangeSlice.slice(cursor)
       if (remaining.length < MANUAL_MIN_COMPACTABLE_ROUNDS) {
         break
       }
+      const chunkStart = range.start + cursor
       let target = buildTarget(
         remaining,
-        range.start + cursor,
-        cursor === 0 ? priorSummaries : [],
+        chunkStart,
+        getRecentPreviousSummaries(active, chunkStart),
         BATCH_MAX_ROUNDS_PER_SPAN,
-        BATCH_MAX_TOKENS_PER_SPAN
+        BATCH_MAX_TOKENS_PER_SPAN,
+        rounds,
+        active
       )
       // 避免区间末尾恰好余下 1 轮孤立轮次无法成块：若当前块 > 2 轮且剩余恰好 1 轮，让出 1 轮凑成 2 轮尾块
       const leftover = remaining.length - target.rounds.length
       if (leftover === 1 && target.rounds.length > MANUAL_MIN_COMPACTABLE_ROUNDS) {
         target = buildTarget(
           remaining.slice(0, target.rounds.length - 1),
-          range.start + cursor,
-          cursor === 0 ? priorSummaries : [],
+          chunkStart,
+          getRecentPreviousSummaries(active, chunkStart),
           target.rounds.length - 1,
-          BATCH_MAX_TOKENS_PER_SPAN
+          BATCH_MAX_TOKENS_PER_SPAN,
+          rounds,
+          active
         )
       }
       targets.push(target)
@@ -882,19 +1020,42 @@ const extractRecallTerms = (text: string): string[] => {
   return Array.from(terms)
 }
 
+const cropAroundHit = (text: string, lowerTerms: string[], maxLen: number): string => {
+  if (text.length <= maxLen) {
+    return text
+  }
+  const lower = text.toLowerCase()
+  let earliestHit = -1
+  for (const term of lowerTerms) {
+    const pos = lower.indexOf(term)
+    if (pos >= 0 && (earliestHit === -1 || pos < earliestHit)) {
+      earliestHit = pos
+    }
+  }
+  if (earliestHit <= Math.floor(maxLen / 2)) {
+    return text.slice(0, maxLen)
+  }
+  const start = Math.min(text.length - maxLen, Math.max(0, earliestHit - Math.floor(maxLen / 3)))
+  return `${start > 0 ? '…' : ''}${text.slice(start, start + maxLen)}`
+}
+
 const extractFocusedSnippet = (text: string, terms: string[], maxLen = 700): string => {
   const trimmed = text.trim()
   if (trimmed.length <= maxLen) {
     return trimmed
   }
-  const paras = trimmed.split(/\n+/)
+  const lowerTerms = terms.map((t) => t.toLowerCase())
+  const paras = trimmed.split(/\r?\n+/).filter((p) => p.length > 0)
+  if (paras.length <= 1) {
+    return cropAroundHit(trimmed, lowerTerms, maxLen)
+  }
   let bestIdx = paras.length - 1
   let bestHits = -1
   for (let i = 0; i < paras.length; i++) {
     const lower = paras[i].toLowerCase()
     let hits = 0
-    for (const term of terms) {
-      if (lower.includes(term.toLowerCase())) {
+    for (const term of lowerTerms) {
+      if (lower.includes(term)) {
         hits += 1
       }
     }
@@ -903,10 +1064,8 @@ const extractFocusedSnippet = (text: string, terms: string[], maxLen = 700): str
       bestIdx = i
     }
   }
-  return paras
-    .slice(Math.max(0, bestIdx - 1), bestIdx + 2)
-    .join('\n')
-    .slice(0, maxLen)
+  const slice = paras.slice(Math.max(0, bestIdx - 1), bestIdx + 2).join('\n')
+  return cropAroundHit(slice, lowerTerms, maxLen)
 }
 
 export type RecalledMemoryResult = {
@@ -974,8 +1133,11 @@ export const recallRelevantHistory = (
   for (let i = 0; i < rounds.length; i++) {
     if (!coveredIndexes.has(i)) {
       tailParts.push(rounds[i][0].content, getReplyText(rounds[i][1]))
-      for (const num of rounds[i][1].recalledMemory?.roundNumbers ?? []) {
-        alreadyRecalledInTail.add(num)
+      const recalled = rounds[i][1].recalledMemory
+      if (recalled?.blockText) {
+        for (const num of recalled.roundNumbers ?? []) {
+          alreadyRecalledInTail.add(num)
+        }
       }
     }
   }

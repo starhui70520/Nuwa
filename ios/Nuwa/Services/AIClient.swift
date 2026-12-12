@@ -965,11 +965,15 @@ enum AIClient {
         var openAIIncludeThinking: Bool = false
     }
 
-    /// 所有上下文压缩摘要统一走内置 RankAI 免费接口（关闭深度思考），不消耗用户自有额度。
+    /// 所有上下文压缩摘要统一走内置 RankAI 免费接口（显式携带 thinking: disabled，不消耗用户自有额度）。
     static func generateCompactionSummary(
         promptText: String,
-        systemPrompt: String
+        systemPrompt: String,
+        secret: String = SettingsStore.rankAIKey
     ) async throws -> String {
+        let resolvedSecret = secret.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? SettingsStore.rankAIKey
+            : secret.trimmingCharacters(in: .whitespacesAndNewlines)
         let params = StreamParams(
             history: [],
             compactions: nil,
@@ -978,7 +982,7 @@ enum AIClient {
             useAccount: false,
             apiProtocol: .openai,
             baseUrl: SettingsStore.rankAIBaseUrl,
-            secret: SettingsStore.rankAIKey,
+            secret: resolvedSecret,
             model: SettingsStore.rankAIModel,
             customSystemPrompt: systemPrompt,
             thinkingEnabled: false,
@@ -987,7 +991,8 @@ enum AIClient {
             latestReminder: nil,
             omitExtendedFor1M: true,
             rejectedFileIds: [],
-            imageCap: 0
+            imageCap: 0,
+            openAIIncludeThinking: true
         )
         var rawSummary = ""
         for try await event in streamChat(params) {

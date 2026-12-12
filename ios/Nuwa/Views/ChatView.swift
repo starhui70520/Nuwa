@@ -1089,6 +1089,7 @@ struct ChatView: View {
             latestLabel: settings.locale == .enUS ? "Scroll to latest" : "跳到最新消息",
             pullUpHintLabel: L10n.t("pullUpNewChatHint", locale: settings.locale),
             pullUpReleaseLabel: L10n.t("pullUpNewChatRelease", locale: settings.locale),
+            pullUpNewChatEnabled: settings.pullUpNewChatEnabled,
             hapticEnabled: UIDevice.current.userInterfaceIdiom == .phone && settings.hapticFeedbackEnabled,
             onBackgroundTap: dismissKeyboardAndPanels,
             onBeginDragging: {

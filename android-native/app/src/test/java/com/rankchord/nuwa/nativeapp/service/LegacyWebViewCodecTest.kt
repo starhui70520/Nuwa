@@ -1,5 +1,6 @@
 package com.rankchord.nuwa.nativeapp.service
 
+import com.rankchord.nuwa.nativeapp.data.LocationCatalog
 import com.rankchord.nuwa.nativeapp.model.ApiProtocol
 import com.rankchord.nuwa.nativeapp.model.AppLocale
 import com.rankchord.nuwa.nativeapp.model.AppSettings
@@ -9,6 +10,7 @@ import com.rankchord.nuwa.nativeapp.model.ReplyStatus
 import com.rankchord.nuwa.nativeapp.model.SpeechEngine
 import com.rankchord.nuwa.nativeapp.model.ThemeMode
 import com.rankchord.nuwa.nativeapp.model.TtsVoice
+import com.rankchord.nuwa.nativeapp.model.UserLocation
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -75,6 +77,8 @@ class LegacyWebViewCodecTest {
         assertEquals("CN", merged.location?.region)
         assertEquals("310000", merged.location?.province)
         assertEquals("310100", merged.location?.city)
+        assertEquals("上海市", com.rankchord.nuwa.nativeapp.data.LocationCatalog.displayName(merged.location, AppLocale.ZH_CN))
+        assertTrue(com.rankchord.nuwa.nativeapp.data.LocationCatalog.createLatestReminder(AppLocale.ZH_CN, merged.location).contains(",上海市,App,中文"))
         assertTrue(merged.migrationPromptHandled)
     }
 
@@ -109,6 +113,26 @@ class LegacyWebViewCodecTest {
         assertEquals(ApiProtocol.OPENAI, merged.apiProtocol)
         assertEquals("deepseek-chat", merged.apiModel)
         assertEquals("deepseek-reasoner", merged.effectiveModel(thinking = true))
+    }
+
+    @Test
+    fun pullUpNewChatEnabled_defaultsTrueAndPreservedAcrossLegacyMerge() {
+        val defaultSettings = AppSettings()
+        assertTrue(defaultSettings.pullUpNewChatEnabled)
+
+        val (mergedFromDefault, _) = LegacyWebViewCodec.mergeLegacySettings(
+            defaultSettings,
+            mapOf("chat-demo:theme-preference" to "dark"),
+        )
+        assertTrue(mergedFromDefault.pullUpNewChatEnabled)
+
+        val disabledSettings = defaultSettings.copy(pullUpNewChatEnabled = false)
+        assertFalse(disabledSettings.pullUpNewChatEnabled)
+        val (mergedFromDisabled, _) = LegacyWebViewCodec.mergeLegacySettings(
+            disabledSettings,
+            mapOf("chat-demo:theme-preference" to "light"),
+        )
+        assertFalse(mergedFromDisabled.pullUpNewChatEnabled)
     }
 
     @Test
@@ -315,5 +339,28 @@ class LegacyWebViewCodecTest {
         assertEquals(ReplyStatus.STOPPED, a2.status)
         assertEquals("网络连接中断", a2.errorMessage)
         assertEquals(listOf("m-u1", "m-a2"), sess.visibleMessages().map { it.id })
+    }
+
+    @Test
+    fun locationCatalog_resolvesMunicipalitiesMajorCitiesCountyFallbacksAndEnglishLocale() {
+        val cases = listOf(
+            UserLocation(region = "CN", province = "110000", city = "110100") to "北京市",
+            UserLocation(region = "CN", province = "120000", city = "120100") to "天津市",
+            UserLocation(region = "CN", province = "310000", city = "310100") to "上海市",
+            UserLocation(region = "CN", province = "500000", city = "500100") to "重庆市",
+            UserLocation(region = "CN", province = "440000", city = "440300") to "深圳市",
+            UserLocation(region = "CN", province = "330000", city = "330100") to "杭州市",
+            // Unknown 6-digit county code falls back cleanly to province without leaking raw digits
+            UserLocation(region = "CN", province = "440000", city = "440305") to "广东省",
+        )
+        for ((loc, expectedZh) in cases) {
+            val actual = LocationCatalog.displayName(loc, AppLocale.ZH_CN)
+            assertEquals(expectedZh, actual)
+            assertTrue("Must never leak raw 6-digit code in '$actual'", !Regex("""\d{6}""").containsMatchIn(actual))
+            val reminder = LocationCatalog.createLatestReminder(AppLocale.ZH_CN, loc)
+            assertTrue("latest_reminder must contain ',$expectedZh,App,中文' without 6-digit code: $reminder", reminder.contains(",$expectedZh,App,中文") && !Regex("""\d{6}""").containsMatchIn(reminder))
+        }
+        val enDisplay = LocationCatalog.displayName(UserLocation(region = "CN", province = "310000", city = "310100"), AppLocale.EN_US)
+        assertEquals("China", enDisplay)
     }
 }

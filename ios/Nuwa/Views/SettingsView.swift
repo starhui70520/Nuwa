@@ -586,6 +586,18 @@ struct SettingsView: View {
                         .accessibilityIdentifier("hapticFeedback")
                 }
             }
+            rowDivider
+            pickerRow(
+                icon: "plus.bubble",
+                label: loc == .enUS ? "Pull up for new chat" : "上滑创建新会话"
+            ) {
+                Toggle(
+                    loc == .enUS ? "Pull up for new chat" : "上滑创建新会话",
+                    isOn: $settings.pullUpNewChatEnabled
+                )
+                .labelsHidden()
+                .accessibilityIdentifier("nuwa.settings.toggle.pullUpNewChat")
+            }
         }
 
         groupTitle(L10n.t("groupVoice", locale: loc))

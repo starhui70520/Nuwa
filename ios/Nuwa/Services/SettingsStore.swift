@@ -81,6 +81,7 @@ final class SettingsStore: ObservableObject {
         static let ttsMuted = "nuwa.ttsMuted"
         static let hapticFeedbackEnabled = "nuwa.hapticFeedbackEnabled"
         static let alwaysExpandThinking = "nuwa.alwaysExpandThinking"
+        static let pullUpNewChatEnabled = "nuwa.pullUpNewChatEnabled"
         static let ttsVoice = "nuwa.ttsVoice"
         static let speechEngine = "nuwa.speechEngine"
         static let icloudAutoBackup = "nuwa.icloudAutoBackup"
@@ -201,6 +202,10 @@ final class SettingsStore: ObservableObject {
 
     @Published var alwaysExpandThinking: Bool {
         didSet { UserDefaults.standard.set(alwaysExpandThinking, forKey: Keys.alwaysExpandThinking) }
+    }
+
+    @Published var pullUpNewChatEnabled: Bool {
+        didSet { UserDefaults.standard.set(pullUpNewChatEnabled, forKey: Keys.pullUpNewChatEnabled) }
     }
 
     @Published var ttsVoice: TtsVoiceOption {
@@ -373,6 +378,7 @@ final class SettingsStore: ObservableObject {
         ttsMuted = defaults.object(forKey: Keys.ttsMuted) as? Bool ?? true
         hapticFeedbackEnabled = defaults.bool(forKey: Keys.hapticFeedbackEnabled)
         alwaysExpandThinking = defaults.bool(forKey: Keys.alwaysExpandThinking)
+        pullUpNewChatEnabled = defaults.object(forKey: Keys.pullUpNewChatEnabled) as? Bool ?? true
         ttsVoice = TtsVoiceOption(rawValue: defaults.string(forKey: Keys.ttsVoice) ?? "") ?? .stella
         speechEngine = SpeechEngineOption(rawValue: defaults.string(forKey: Keys.speechEngine) ?? "") ?? .auto
         icloudAutoBackup = defaults.bool(forKey: Keys.icloudAutoBackup)

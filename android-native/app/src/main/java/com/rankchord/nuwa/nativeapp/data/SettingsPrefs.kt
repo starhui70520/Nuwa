@@ -200,6 +200,7 @@ class SettingsPrefs(context: Context) {
             followSystemFontScale = prefs.getBoolean("nuwa.followSystemFontScale", false),
             useClassicTextViewForThemeFont = prefs.getBoolean("nuwa.useClassicTextViewV2", false),
             alwaysExpandThinking = prefs.getBoolean("nuwa.alwaysExpandThinking", false),
+            pullUpNewChatEnabled = prefs.getBoolean("nuwa.pullUpNewChatEnabled", true),
             cachedBalance = decodeBalance(prefs.getString("nuwa.cachedBalance", null)),
             legacyFreeNoticeDismissed = prefs.getBoolean("nuwa.legacyFreeNoticeDismissed", false),
         )
@@ -257,6 +258,7 @@ class SettingsPrefs(context: Context) {
             .putBoolean("nuwa.followSystemFontScale", settings.followSystemFontScale)
             .putBoolean("nuwa.useClassicTextViewV2", settings.useClassicTextViewForThemeFont)
             .putBoolean("nuwa.alwaysExpandThinking", settings.alwaysExpandThinking)
+            .putBoolean("nuwa.pullUpNewChatEnabled", settings.pullUpNewChatEnabled)
             .putString("nuwa.cachedBalance", encodeBalance(settings.cachedBalance))
             .putBoolean("nuwa.legacyFreeNoticeDismissed", settings.legacyFreeNoticeDismissed)
         if (sync) prefsEditor.commit() else prefsEditor.apply()
