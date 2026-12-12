@@ -48,6 +48,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
@@ -356,11 +357,11 @@ object NuwaSystemThemeFonts {
     }
 }
 
-val LocalNuwaPalette = staticCompositionLocalOf { NuwaLightPalette }
+val LocalNuwaPalette = compositionLocalOf { NuwaLightPalette }
 val LocalNuwaFontScale = staticCompositionLocalOf { 1.0f }
 val LocalUseClassicTextView = staticCompositionLocalOf { false }
-val LocalNuwaVisualTier = staticCompositionLocalOf { NuwaVisualTier.VISUAL }
-val LocalNuwaClassicUi = staticCompositionLocalOf { false }
+val LocalNuwaVisualTier = compositionLocalOf { NuwaVisualTier.VISUAL }
+val LocalNuwaClassicUi = compositionLocalOf { false }
 
 object NuwaDevicePerf {
     @Volatile
@@ -827,6 +828,61 @@ fun NuwaBrandLogoImage(
                 color = Color.White,
                 fontWeight = FontWeight.Bold,
                 fontSize = 18.sp,
+            )
+        }
+    }
+}
+
+private object DeepSeekBrandLogoCache {
+    @Volatile
+    private var cached: ImageBitmap? = null
+    private val lock = Any()
+
+    fun getOrLoad(context: Context): ImageBitmap? {
+        cached?.let { return it }
+        synchronized(lock) {
+            cached?.let { return it }
+            val loaded = runCatching {
+                val opts = BitmapFactory.Options().apply {
+                    inSampleSize = 2
+                    inPreferredConfig = Bitmap.Config.ARGB_8888
+                }
+                BitmapFactory.decodeResource(context.applicationContext.resources, R.drawable.deepseek_logo, opts)
+                    ?.asImageBitmap()
+            }.getOrNull()
+            if (loaded != null) {
+                cached = loaded
+            }
+            return loaded
+        }
+    }
+}
+
+@Composable
+fun DeepSeekLogoImage(
+    contentDescription: String?,
+    modifier: Modifier = Modifier,
+    contentScale: ContentScale = ContentScale.Crop,
+) {
+    val context = LocalContext.current
+    val logo = remember { DeepSeekBrandLogoCache.getOrLoad(context) }
+    if (logo != null) {
+        Image(
+            bitmap = logo,
+            contentDescription = contentDescription,
+            contentScale = contentScale,
+            modifier = modifier,
+        )
+    } else {
+        Box(
+            modifier = modifier.background(Color(0xFF4D6BFE)),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = "D",
+                color = Color.White,
+                fontWeight = FontWeight.Bold,
+                fontSize = 14.sp,
             )
         }
     }

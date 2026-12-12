@@ -1010,6 +1010,8 @@ struct MarkdownMessageView: View, Equatable {
     let searchSources: [WebSearchResultItem]
     let fontSize: Double
     let isStreaming: Bool
+    let searchBlinkQuery: String?
+    let searchBlinkToken: Int
     let onCopyCode: (String) -> Void
     let onTapCitation: ((Int) -> Void)?
 
@@ -1021,6 +1023,8 @@ struct MarkdownMessageView: View, Equatable {
         lhs.text == rhs.text && lhs.fontSize == rhs.fontSize && lhs.citations == rhs.citations
             && lhs.searchSources.count == rhs.searchSources.count
             && lhs.isStreaming == rhs.isStreaming
+            && lhs.searchBlinkToken == rhs.searchBlinkToken
+            && lhs.searchBlinkQuery == rhs.searchBlinkQuery
     }
 
     init(
@@ -1029,6 +1033,8 @@ struct MarkdownMessageView: View, Equatable {
         searchSources: [WebSearchResultItem] = [],
         fontSize: Double,
         isStreaming: Bool = false,
+        searchBlinkQuery: String? = nil,
+        searchBlinkToken: Int = 0,
         onCopyCode: @escaping (String) -> Void,
         onTapCitation: ((Int) -> Void)? = nil
     ) {
@@ -1037,6 +1043,8 @@ struct MarkdownMessageView: View, Equatable {
         self.searchSources = searchSources
         self.fontSize = fontSize
         self.isStreaming = isStreaming
+        self.searchBlinkQuery = searchBlinkQuery
+        self.searchBlinkToken = searchBlinkToken
         self.onCopyCode = onCopyCode
         self.onTapCitation = onTapCitation
     }
@@ -1088,11 +1096,48 @@ struct MarkdownMessageView: View, Equatable {
         }
     }
 
+    private static func plainText(of block: MarkdownBlock) -> String {
+        switch block.kind {
+        case .heading(_, let attr), .paragraph(let attr), .listItem(_, let attr), .blockquote(let attr):
+            return String(attr.characters)
+        case .code(_, let code):
+            return code
+        case .math(let formula):
+            return formula
+        case .table(let headers, let rows):
+            let h = headers.map { String($0.characters) }.joined(separator: " ")
+            let r = rows.flatMap { $0.map { String($0.characters) } }.joined(separator: " ")
+            return "\(h) \(r)"
+        case .divider:
+            return ""
+        }
+    }
+
+    private static func matchedBlinkBlockId(in blocks: [MarkdownBlock], query: String?) -> Int? {
+        guard let raw = query?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty,
+              let parsed = SearchTokenizer.parseQuery(raw)
+        else { return nil }
+        for block in blocks {
+            if SearchTokenizer.matchesAllClauses(plainText(of: block), clauses: parsed.clauses) {
+                return block.id
+            }
+        }
+        for block in blocks {
+            let norm = SearchTokenizer.normalizeForMatch(plainText(of: block))
+            if parsed.clauses.contains(where: { norm.contains($0) }) {
+                return block.id
+            }
+        }
+        return blocks.first?.id
+    }
+
     var body: some View {
         let darkMode = colorScheme == .dark
         let maxCitationIndex = searchSources.count
         let blocks = MarkdownParseCache.parse(text, isStreaming: isStreaming, darkMode: darkMode, maxCitationIndex: maxCitationIndex)
         let lastBlockId = blocks.last?.id
+        let blinkBlockId = searchBlinkToken > 0 ? Self.matchedBlinkBlockId(in: blocks, query: searchBlinkQuery) : nil
         VStack(alignment: .leading, spacing: 0) {
             ForEach(Array(blocks.enumerated()), id: \.element.id) { idx, block in
                 let prev = idx > 0 ? blocks[idx - 1] : nil
@@ -1107,6 +1152,13 @@ struct MarkdownMessageView: View, Equatable {
                     onTapCitation: handleCitationTap
                 )
                 .equatable()
+                .background {
+                    if block.id == blinkBlockId && searchBlinkToken > 0 {
+                        SearchParagraphBlinkOverlay(token: searchBlinkToken)
+                            .padding(.horizontal, -8)
+                            .padding(.vertical, -5)
+                    }
+                }
                 .padding(.top, topGap)
             }
 
@@ -2043,5 +2095,40 @@ struct ImageLightboxOverlay: View {
                 }
             }
         }
+    }
+}
+
+/// Smooth 3-pulse paragraph highlight played after jumping from sidebar search (symmetric, zero layout shift).
+struct SearchParagraphBlinkOverlay: View {
+    let token: Int
+    var cornerRadius: CGFloat = 10
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var pulseOpacity: Double = 0
+
+    var body: some View {
+        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+            .fill(Color.nuwaBrand.opacity((colorScheme == .dark ? 0.24 : 0.14) * pulseOpacity))
+            .allowsHitTesting(false)
+            .task(id: token) {
+                guard token > 0 else {
+                    pulseOpacity = 0
+                    return
+                }
+                pulseOpacity = 0
+                try? await Task.sleep(nanoseconds: 240_000_000)
+                for _ in 0..<3 {
+                    if Task.isCancelled { break }
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        pulseOpacity = 1
+                    }
+                    try? await Task.sleep(nanoseconds: 240_000_000)
+                    if Task.isCancelled { break }
+                    withAnimation(.easeInOut(duration: 0.21)) {
+                        pulseOpacity = 0
+                    }
+                    try? await Task.sleep(nanoseconds: 215_000_000)
+                }
+                pulseOpacity = 0
+            }
     }
 }

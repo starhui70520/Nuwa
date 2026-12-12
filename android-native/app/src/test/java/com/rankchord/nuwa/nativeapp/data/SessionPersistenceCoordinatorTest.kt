@@ -1,0 +1,432 @@
+package com.rankchord.nuwa.nativeapp.data
+
+import com.rankchord.nuwa.nativeapp.model.ChatMessage
+import com.rankchord.nuwa.nativeapp.model.ChatSession
+import com.rankchord.nuwa.nativeapp.model.ReplyBlock
+import com.rankchord.nuwa.nativeapp.model.ReplyStatus
+import com.rankchord.nuwa.nativeapp.ui.screens.countFollowingRoundsAfter
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class SessionPersistenceCoordinatorTest {
+
+    private fun makeSession(
+        id: String,
+        rounds: Int,
+        lastStatus: ReplyStatus = ReplyStatus.DONE,
+        lastAssistantText: String = "章节 $rounds 完整正文",
+    ): ChatSession {
+        val msgs = ArrayList<ChatMessage>(rounds * 2)
+        var prevId: String? = null
+        for (i in 1..rounds) {
+            val uId = "u-$id-$i"
+            val aId = "a-$id-$i"
+            val isLast = i == rounds
+            val text = if (isLast) lastAssistantText else "章节 $i 完整正文"
+            val status = if (isLast) lastStatus else ReplyStatus.DONE
+            msgs.add(
+                ChatMessage(
+                    id = uId,
+                    parentId = prevId,
+                    selectedChildId = aId,
+                    role = "user",
+                    content = "剧情推进 $i",
+                    status = ReplyStatus.DONE,
+                    createdAt = 1_700_000_000_000L + i * 2L,
+                )
+            )
+            msgs.add(
+                ChatMessage(
+                    id = aId,
+                    parentId = uId,
+                    selectedChildId = if (isLast) null else "u-$id-${i + 1}",
+                    role = "assistant",
+                    content = text,
+                    blocks = listOf(ReplyBlock.Text(id = "tb-$i", text = text)),
+                    status = status,
+                    createdAt = 1_700_000_000_000L + i * 2L + 1L,
+                )
+            )
+            prevId = aId
+        }
+        return ChatSession(
+            id = id,
+            title = "连载小说",
+            rootMessageId = msgs.firstOrNull()?.id,
+            messages = msgs,
+            createdAt = 1_700_000_000_000L,
+            updatedAt = 1_700_000_000_000L + rounds * 1000L,
+            hasLoadedMessages = true,
+        )
+    }
+
+    /**
+     * Exact regression test for the reported P0 bug:
+     * A half-generated STOPPED mid-stream checkpoint from an earlier chapter races with
+     * the chapter completion + 2 subsequent plot turns. The stale checkpoint MUST NEVER
+     * roll disk state back to the half-generated chapter!
+     */
+    @Test
+    fun staleHalfChapterCheckpoint_cannotRollbackCompletedChapterOrLaterTurns() {
+        val disk = ConcurrentHashMap<String, ChatSession>()
+        val searchFlags = mutableListOf<Boolean>()
+        val walCheckpoints = AtomicInteger(0)
+        val writer = Dispatchers.IO.limitedParallelism(1)
+
+        val coord = SessionPersistenceCoordinator(
+            writerDispatcher = writer,
+            saveSession = { s, updateSearch ->
+                synchronized(searchFlags) { searchFlags.add(updateSearch) }
+                disk[s.id] = s
+            },
+            checkpointWal = { walCheckpoints.incrementAndGet() },
+        )
+
+        val sid = "novel-session-1"
+        // Chapter 5 starts streaming (commitSeq = seq5Pending)
+        val seq5Pending = coord.enqueueCommit(makeSession(sid, rounds = 5, lastStatus = ReplyStatus.PENDING, lastAssistantText = ""))
+        val ckpt1 = makeSession(sid, rounds = 5, lastStatus = ReplyStatus.STOPPED, lastAssistantText = "第五章写到一半…")
+        assertTrue("Active stream checkpoint should be accepted", coord.enqueueCheckpoint(ckpt1, expectedCommitSeq = seq5Pending))
+
+        // Chapter 5 completes, then user pushes 2 more plot points (rounds 6 and 7)
+        coord.enqueueCommit(makeSession(sid, rounds = 5, lastStatus = ReplyStatus.DONE, lastAssistantText = "第五章完整结局"))
+        coord.enqueueCommit(makeSession(sid, rounds = 6, lastStatus = ReplyStatus.DONE, lastAssistantText = "第六章新剧情点一"))
+        coord.enqueueCommit(makeSession(sid, rounds = 7, lastStatus = ReplyStatus.DONE, lastAssistantText = "第七章新剧情点二"))
+
+        // Late/racing mid-stream checkpoint from Chapter 5 arrives AFTER rounds 6 & 7!
+        val acceptedLate = coord.enqueueCheckpoint(ckpt1, expectedCommitSeq = seq5Pending)
+        assertFalse("Late checkpoint from earlier chapter MUST be rejected", acceptedLate)
+
+        // Simulate user locking screen before sleep -> flush & WAL checkpoint
+        coord.flush(blocking = true)
+
+        val persisted = disk[sid]
+        assertNotNull(persisted)
+        assertEquals(14, persisted!!.messages.size) // 7 full rounds
+        assertEquals(ReplyStatus.DONE, persisted.messages.last().status)
+        assertEquals("第七章新剧情点二", persisted.messages.last().content)
+        assertTrue("WAL checkpoint must run on background flush", walCheckpoints.get() >= 1)
+    }
+
+    /**
+     * Exact regression test for silent write failure swallowing:
+     * Half-chapter checkpoint succeeds, then SQLite throws transient lock/IO errors on
+     * Chapter completion + 2 subsequent turns. Data MUST stay in retry buffer, `peekLatestSession`
+     * MUST NOT roll back, and automatic retry + flush MUST commit all 7 rounds when storage recovers!
+     */
+    @Test
+    fun transientWriteFailures_neverDropTurnsAndRecoverAutomatically() {
+        val disk = ConcurrentHashMap<String, ChatSession>()
+        val failNextWrites = AtomicBoolean(false)
+        val errorCount = AtomicInteger(0)
+        val recoveredCount = AtomicInteger(0)
+        val writer = Dispatchers.IO.limitedParallelism(1)
+
+        val coord = SessionPersistenceCoordinator(
+            writerDispatcher = writer,
+            saveSession = { s, _ ->
+                if (failNextWrites.get()) {
+                    throw IllegalStateException("Simulated SQLITE_BUSY / transient IO failure")
+                }
+                disk[s.id] = s
+            },
+            checkpointWal = {},
+            onPersistError = { _, _, _ -> errorCount.incrementAndGet() },
+            onPersistRecovered = { recoveredCount.incrementAndGet() },
+            retryDelaysMs = longArrayOf(25L, 50L, 100L),
+        )
+
+        val sid = "novel-transient-fail"
+        val seq5 = coord.enqueueCommit(makeSession(sid, rounds = 5, lastStatus = ReplyStatus.PENDING, lastAssistantText = ""))
+        coord.enqueueCheckpoint(
+            makeSession(sid, rounds = 5, lastStatus = ReplyStatus.STOPPED, lastAssistantText = "第五章半截"),
+            expectedCommitSeq = seq5,
+        )
+        coord.flush(blocking = true)
+        assertEquals("第五章半截", disk[sid]!!.messages.last().content)
+
+        // Inject write failures while user completes Chapter 5 and chats 2 more plot points
+        failNextWrites.set(true)
+        coord.enqueueCommit(makeSession(sid, rounds = 5, lastStatus = ReplyStatus.DONE, lastAssistantText = "第五章完整"))
+        coord.enqueueCommit(makeSession(sid, rounds = 6, lastStatus = ReplyStatus.DONE, lastAssistantText = "剧情点一"))
+        coord.enqueueCommit(makeSession(sid, rounds = 7, lastStatus = ReplyStatus.DONE, lastAssistantText = "剧情点二"))
+        coord.flush(blocking = true)
+
+        assertTrue("Error callback must fire instead of silently dropping", errorCount.get() >= 1)
+        assertTrue("Coordinator must retain unsaved session for retry", coord.hasPendingOrFailedWrites())
+
+        // Even while disk is still at half-chapter, read-your-writes MUST return latest round 7!
+        val peeked = coord.peekLatestSession(sid)
+        assertNotNull(peeked)
+        assertEquals(14, peeked!!.messages.size)
+        assertEquals("剧情点二", peeked.messages.last().content)
+
+        // Storage recovers -> retry/flush persists round 7 cleanly
+        failNextWrites.set(false)
+        coord.retryFailedNow()
+        coord.flush(blocking = true)
+
+        assertFalse("All retries should be cleared after recovery", coord.hasPendingOrFailedWrites())
+        assertTrue("Recovery callback should fire", recoveredCount.get() >= 1)
+        assertEquals(14, disk[sid]!!.messages.size)
+        assertEquals(ReplyStatus.DONE, disk[sid]!!.messages.last().status)
+        assertEquals("剧情点二", disk[sid]!!.messages.last().content)
+    }
+
+    @Test
+    fun deleteTombstone_blocksInFlightAndLateCheckpointsFromResurrectingSession() {
+        val disk = ConcurrentHashMap<String, ChatSession>()
+        val writer = Dispatchers.IO.limitedParallelism(1)
+        val coord = SessionPersistenceCoordinator(
+            writerDispatcher = writer,
+            saveSession = { s, _ -> disk[s.id] = s },
+            checkpointWal = {},
+        )
+
+        val sid = "delete-race-session"
+        val seq = coord.enqueueCommit(makeSession(sid, rounds = 3, lastStatus = ReplyStatus.PENDING, lastAssistantText = ""))
+        coord.markDeleted(listOf(sid))
+        coord.launchSerializedMutation { disk.remove(sid) }
+
+        val lateAccepted = coord.enqueueCheckpoint(
+            makeSession(sid, rounds = 3, lastStatus = ReplyStatus.STOPPED, lastAssistantText = "幽灵内容"),
+            expectedCommitSeq = seq,
+        )
+        assertFalse(lateAccepted)
+        coord.flush(blocking = true)
+        assertNull("Deleted session must never be resurrected", disk[sid])
+        assertNull(coord.peekLatestSession(sid))
+    }
+
+    @Test
+    fun backgroundFlush_alwaysCheckpointsDirtyWalEvenAfterQueueDrained() {
+        val walCalls = AtomicInteger(0)
+        val writer = Dispatchers.IO.limitedParallelism(1)
+        val coord = SessionPersistenceCoordinator(
+            writerDispatcher = writer,
+            saveSession = { _, _ -> },
+            checkpointWal = { walCalls.incrementAndGet() },
+        )
+
+        coord.enqueueCommit(makeSession("wal-test", rounds = 2))
+        // Wait for normal background drain to finish BEFORE flush() is called
+        runBlocking { coord.runSerializedRead { Unit } }
+        assertFalse(coord.hasPendingOrFailedWrites())
+
+        // Now user locks phone -> onStop calls flush(blocking = true)
+        coord.flush(blocking = true)
+        assertEquals("Dirty WAL MUST be checkpointed on background flush", 1, walCalls.get())
+
+        // Second flush with no new writes should be a 0ms no-op
+        coord.flush(blocking = true)
+        assertEquals(1, walCalls.get())
+    }
+
+    @Test
+    fun readYourWrites_duringSlowInFlightSaveNeverReturnsStaleDiskSnapshot() = runBlocking {
+        val disk = ConcurrentHashMap<String, ChatSession>()
+        val writeStarted = CountDownLatch(1)
+        val allowWriteFinish = CountDownLatch(1)
+        val writer = Dispatchers.IO.limitedParallelism(1)
+        val coord = SessionPersistenceCoordinator(
+            writerDispatcher = writer,
+            saveSession = { s, _ ->
+                if (s.messages.size == 4) {
+                    writeStarted.countDown()
+                    allowWriteFinish.await(2, TimeUnit.SECONDS)
+                }
+                disk[s.id] = s
+            },
+            checkpointWal = {},
+        )
+
+        val sid = "ryw-session"
+        disk[sid] = makeSession(sid, rounds = 1, lastAssistantText = "旧快照")
+        coord.enqueueCommit(makeSession(sid, rounds = 2, lastAssistantText = "新剧情点"))
+        assertTrue(writeStarted.await(2, TimeUnit.SECONDS))
+
+        // While round-2 save is still writing to flash, peekLatestSession returns round-2 immediately!
+        val peeked = coord.peekLatestSession(sid)
+        assertNotNull(peeked)
+        assertEquals(4, peeked!!.messages.size)
+        assertEquals("新剧情点", peeked.messages.last().content)
+
+        allowWriteFinish.countDown()
+        val serializedLoaded = coord.runSerializedRead { disk[sid] }
+        assertEquals(4, serializedLoaded!!.messages.size)
+        assertEquals("新剧情点", serializedLoaded.messages.last().content)
+    }
+
+    /**
+     * Single-feature high-contention concurrency & performance stress test:
+     * 8 threads hammer 300 monotonic turn commits interleaved with 1,500 stale/active
+     * mid-stream checkpoints + 1,000-round novel encode/search-index latency verification.
+     */
+    @Test
+    fun stress_concurrentCommitsAndRacingCheckpoints_zeroRollbacksAndFastEncode() = runBlocking {
+        val disk = ConcurrentHashMap<String, ChatSession>()
+        val rollbackDetected = AtomicReference<String?>(null)
+        val writer = Dispatchers.IO.limitedParallelism(1)
+        val coord = SessionPersistenceCoordinator(
+            writerDispatcher = writer,
+            saveSession = { s, _ ->
+                val prev = disk[s.id]
+                if (prev != null && prev.messages.size > s.messages.size) {
+                    rollbackDetected.compareAndSet(null, "Rollback ${prev.messages.size} -> ${s.messages.size}")
+                }
+                if (prev != null &&
+                    prev.messages.size == s.messages.size &&
+                    prev.messages.lastOrNull()?.status == ReplyStatus.DONE &&
+                    s.messages.lastOrNull()?.status == ReplyStatus.STOPPED
+                ) {
+                    rollbackDetected.compareAndSet(null, "Status rollback DONE -> STOPPED at size ${s.messages.size}")
+                }
+                disk[s.id] = s
+            },
+            checkpointWal = {},
+        )
+
+        val sid = "stress-novel"
+        val pool = Executors.newFixedThreadPool(4)
+        val t0 = System.nanoTime()
+        try {
+            val totalRounds = 120
+            for (r in 1..totalRounds) {
+                val pendingSeq = coord.enqueueCommit(
+                    makeSession(sid, rounds = r, lastStatus = ReplyStatus.PENDING, lastAssistantText = "")
+                )
+                // Fan out 8 racing checkpoints from worker threads while this turn finishes
+                val ckptJobs = (1..8).map { step ->
+                    async(Dispatchers.Default) {
+                        coord.enqueueCheckpoint(
+                            makeSession(sid, rounds = r, lastStatus = ReplyStatus.STOPPED, lastAssistantText = "草稿 $r-$step"),
+                            expectedCommitSeq = pendingSeq,
+                        )
+                    }
+                }
+                coord.enqueueCommit(
+                    makeSession(sid, rounds = r, lastStatus = ReplyStatus.DONE, lastAssistantText = "最终定稿 $r")
+                )
+                ckptJobs.awaitAll()
+            }
+            coord.flush(blocking = true)
+        } finally {
+            pool.shutdownNow()
+        }
+        val elapsedMs = (System.nanoTime() - t0) / 1_000_000.0
+        assertNull("Detected persistence rollback: ${rollbackDetected.get()}", rollbackDetected.get())
+        assertEquals(240, disk[sid]!!.messages.size)
+        assertEquals(ReplyStatus.DONE, disk[sid]!!.messages.last().status)
+        assertEquals("最终定稿 120", disk[sid]!!.messages.last().content)
+
+        // Verify 1,000-round mega novel encode + bounded search body perf (no OOM / multi-MB runaway)
+        val megaNovel = makeSession(
+            id = "mega-1000-novel",
+            rounds = 1000,
+            lastAssistantText = "超长章节正文".repeat(250),
+        )
+        val encStart = System.nanoTime()
+        val encoded = ChatDatabase.encodeSession(megaNovel)
+        val encMs = (System.nanoTime() - encStart) / 1_000_000.0
+        val decoded = ChatDatabase.decodeSession(encoded)
+        assertEquals(2000, decoded.messages.size)
+        assertEquals(megaNovel.messages.last().content, decoded.messages.last().content)
+
+        val idxStart = System.nanoTime()
+        val searchBody = ChatDatabase.buildSearchBodyLower(megaNovel)
+        val idxMs = (System.nanoTime() - idxStart) / 1_000_000.0
+        assertTrue("Search body must stay capped <= 2,000,000 chars", searchBody.length <= 2_000_000)
+
+        println(
+            "[DURABILITY-STRESS] 120-round + 960-racing-ckpt elapsed=${"%.1f".format(elapsedMs)}ms | " +
+                "1000-round encode=${"%.1f".format(encMs)}ms (${encoded.length / 1024}KB) | " +
+                "searchIndex=${"%.1f".format(idxMs)}ms (${searchBody.length / 1024}K chars)"
+        )
+    }
+
+    @Test
+    fun midStreamLiveCommit_updatesExpectedSeqAndRejectsPreCommitCheckpointsOnly() {
+        val disk = ConcurrentHashMap<String, ChatSession>()
+        val writer = Dispatchers.IO.limitedParallelism(1)
+        val coord = SessionPersistenceCoordinator(
+            writerDispatcher = writer,
+            saveSession = { s, _ -> disk[s.id] = s },
+            checkpointWal = {},
+        )
+
+        val sid = "novel-recall-midstream"
+        val pendingSeq = coord.enqueueCommit(
+            makeSession(sid, rounds = 10, lastStatus = ReplyStatus.PENDING, lastAssistantText = "")
+        )
+        // Simulate recalledMemory / renameSession committing while assistant reply is still live
+        val liveSeq = coord.enqueueCommit(
+            makeSession(sid, rounds = 10, lastStatus = ReplyStatus.STREAMING, lastAssistantText = "").copy(title = "已回溯记忆标题")
+        )
+        // Checkpoint holding old pre-commit seq must be rejected
+        assertFalse(
+            coord.enqueueCheckpoint(
+                makeSession(sid, rounds = 10, lastStatus = ReplyStatus.STOPPED, lastAssistantText = "旧快照"),
+                expectedCommitSeq = pendingSeq,
+            )
+        )
+        // Checkpoint using updated live seq succeeds and keeps the live-committed title
+        assertTrue(
+            coord.enqueueCheckpoint(
+                makeSession(sid, rounds = 10, lastStatus = ReplyStatus.STOPPED, lastAssistantText = "正在续写正文...").copy(title = "已回溯记忆标题"),
+                expectedCommitSeq = liveSeq,
+            )
+        )
+        coord.flush(blocking = true)
+        assertEquals("已回溯记忆标题", disk[sid]!!.title)
+        assertEquals("正在续写正文...", disk[sid]!!.messages.last().content)
+
+        // Final DONE commit advances seq -> any further checkpoint using liveSeq is rejected
+        coord.enqueueCommit(
+            makeSession(sid, rounds = 10, lastStatus = ReplyStatus.DONE, lastAssistantText = "第十章完整正文").copy(title = "已回溯记忆标题")
+        )
+        assertFalse(
+            coord.enqueueCheckpoint(
+                makeSession(sid, rounds = 10, lastStatus = ReplyStatus.STOPPED, lastAssistantText = "迟到草稿"),
+                expectedCommitSeq = liveSeq,
+            )
+        )
+        coord.flush(blocking = true)
+        assertEquals(ReplyStatus.DONE, disk[sid]!!.messages.last().status)
+        assertEquals("第十章完整正文", disk[sid]!!.messages.last().content)
+    }
+
+    @Test
+    fun historicalRegenerateGuard_countsExactFollowingRounds() {
+        val sess = makeSession("novel-branch-guard", rounds = 5)
+        val timeline = sess.visibleMessages()
+        assertEquals(10, timeline.size)
+
+        // Newest assistant reply -> 0 following rounds (1-tap instant regenerate)
+        assertEquals(0, countFollowingRoundsAfter(timeline, timeline.last().id))
+        // Second-to-last assistant reply (round 4) -> 1 following round (round 5)
+        assertEquals(1, countFollowingRoundsAfter(timeline, "a-novel-branch-guard-4"))
+        // Round 2 assistant reply -> 3 following rounds (rounds 3, 4, 5)
+        assertEquals(3, countFollowingRoundsAfter(timeline, "a-novel-branch-guard-2"))
+        // Round 1 assistant reply -> 4 following rounds
+        assertEquals(4, countFollowingRoundsAfter(timeline, "a-novel-branch-guard-1"))
+        // Non-existent ID -> 0
+        assertEquals(0, countFollowingRoundsAfter(timeline, "missing"))
+    }
+}

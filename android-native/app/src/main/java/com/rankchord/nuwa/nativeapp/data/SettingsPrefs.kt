@@ -33,24 +33,32 @@ private object NuwaSecretVault {
     private const val PREFIX = "enc:v1:"
     private const val GCM_TAG_BITS = 128
 
-    @Synchronized
-    private fun getOrCreateSecretKey(): SecretKey? = runCatching {
-        val ks = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
-        val existing = ks.getEntry(KEY_ALIAS, null) as? KeyStore.SecretKeyEntry
-        if (existing != null) return@runCatching existing.secretKey
+    @Volatile
+    private var cachedKey: SecretKey? = null
 
-        val keyGen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE_PROVIDER)
-        val spec = KeyGenParameterSpec.Builder(
-            KEY_ALIAS,
-            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
-        )
-            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-            .setKeySize(256)
-            .build()
-        keyGen.init(spec)
-        keyGen.generateKey()
-    }.getOrNull()
+    @Synchronized
+    private fun getOrCreateSecretKey(): SecretKey? {
+        cachedKey?.let { return it }
+        val resolved = runCatching {
+            val ks = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
+            val existing = ks.getEntry(KEY_ALIAS, null) as? KeyStore.SecretKeyEntry
+            if (existing != null) return@runCatching existing.secretKey
+
+            val keyGen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE_PROVIDER)
+            val spec = KeyGenParameterSpec.Builder(
+                KEY_ALIAS,
+                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+            )
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .build()
+            keyGen.init(spec)
+            keyGen.generateKey()
+        }.getOrNull()
+        if (resolved != null) cachedKey = resolved
+        return resolved
+    }
 
     fun encrypt(plainText: String): String {
         if (plainText.isEmpty()) return ""
@@ -90,8 +98,18 @@ private object NuwaSecretVault {
 }
 
 class SettingsPrefs(context: Context) {
+    private data class SecretSnapshot(
+        val apiKey: String,
+        val dshToken: String,
+        val rcAccessToken: String,
+        val rcRefreshToken: String,
+        val rcRankaiApiKey: String,
+    )
+
     private val prefs = context.applicationContext.getSharedPreferences("nuwa_native_settings_v2", Context.MODE_PRIVATE)
     private val secrets = context.applicationContext.getSharedPreferences("nuwa_native_secrets_v2", Context.MODE_PRIVATE)
+    @Volatile
+    private var lastSavedSecrets: SecretSnapshot? = null
 
     fun load(): AppSettings {
         var deviceId = prefs.getString("nuwa.rcDeviceId", "").orEmpty()
@@ -113,6 +131,13 @@ class SettingsPrefs(context: Context) {
         val rcAccessToken = readSecret("nuwa_rc_access_token")
         val rcRefreshToken = readSecret("nuwa_rc_refresh_token")
         val rcRankaiApiKey = readSecret("nuwa_rc_rankai_api_key")
+        lastSavedSecrets = SecretSnapshot(
+            apiKey = apiKey,
+            dshToken = dshToken,
+            rcAccessToken = rcAccessToken,
+            rcRefreshToken = rcRefreshToken,
+            rcRankaiApiKey = rcRankaiApiKey,
+        )
         if (needsSecretMigration) {
             secrets.edit()
                 .putString("nuwa_api_key", NuwaSecretVault.encrypt(apiKey))
@@ -181,14 +206,25 @@ class SettingsPrefs(context: Context) {
     }
 
     fun save(settings: AppSettings, sync: Boolean = false) {
-        val secretEditor = secrets.edit()
-            .putString("nuwa_api_key", NuwaSecretVault.encrypt(settings.apiKey))
-            .putString("nuwa_dsh_token", NuwaSecretVault.encrypt(settings.dshToken))
-            .putString("nuwa_rc_access_token", NuwaSecretVault.encrypt(settings.rcAccessToken))
-            .putString("nuwa_rc_refresh_token", NuwaSecretVault.encrypt(settings.rcRefreshToken))
-            .putString("nuwa_rc_rankai_api_key", NuwaSecretVault.encrypt(settings.rcRankaiApiKey))
-        // Secrets always commit synchronously so crash/kill immediately after login or key edit never loses credentials.
-        secretEditor.commit()
+        val nextSecrets = SecretSnapshot(
+            apiKey = settings.apiKey,
+            dshToken = settings.dshToken,
+            rcAccessToken = settings.rcAccessToken,
+            rcRefreshToken = settings.rcRefreshToken,
+            rcRankaiApiKey = settings.rcRankaiApiKey,
+        )
+        // Skip 5x Android Keystore TEE AES-GCM IPC + synchronous disk fsync when credentials did not change.
+        if (sync || nextSecrets != lastSavedSecrets) {
+            val secretEditor = secrets.edit()
+                .putString("nuwa_api_key", NuwaSecretVault.encrypt(settings.apiKey))
+                .putString("nuwa_dsh_token", NuwaSecretVault.encrypt(settings.dshToken))
+                .putString("nuwa_rc_access_token", NuwaSecretVault.encrypt(settings.rcAccessToken))
+                .putString("nuwa_rc_refresh_token", NuwaSecretVault.encrypt(settings.rcRefreshToken))
+                .putString("nuwa_rc_rankai_api_key", NuwaSecretVault.encrypt(settings.rcRankaiApiKey))
+            // Secrets always commit synchronously so crash/kill immediately after login or key edit never loses credentials.
+            secretEditor.commit()
+            lastSavedSecrets = nextSecrets
+        }
 
         val prefsEditor = prefs.edit()
             .putString("nuwa.authMode", settings.authMode.key)

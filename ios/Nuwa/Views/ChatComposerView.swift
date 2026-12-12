@@ -862,8 +862,7 @@ struct ChatComposerView: View {
 
     private var sendButton: some View {
         Button {
-            isFocused = false
-            legacyFocused = false
+            dismissEditorKeyboard()
             isAttachmentPanelOpen = false
             if let captured = pendingCapturedPhoto {
                 commitCapturedPhoto(captured, autoSendAfterReady: true)

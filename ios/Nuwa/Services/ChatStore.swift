@@ -489,12 +489,20 @@ final class ChatStore: ObservableObject {
     }
     @Published private(set) var activeSessionLoadFailed = false
     @Published var isGenerating = false
+    @Published private(set) var streamingSessionId: UUID?
     @Published private(set) var compactingProgress: [UUID: CompactionProgress] = [:]
+
+    var isActiveSessionGenerating: Bool {
+        isGenerating && streamingSessionId != nil && streamingSessionId == activeSessionId
+    }
     @Published private(set) var importingHistory = false
     @Published private(set) var importProgress: ImportProgress?
     @Published var toastMessage: String?
     @Published var pendingIncomingFile: IncomingFileRequest?
     @Published var shareToChatFocusToken = 0
+    @Published private(set) var pendingJumpMessageId: UUID?
+    @Published private(set) var pendingJumpQuery: String?
+    @Published private(set) var pendingJumpToken: Int = 0
     @Published private(set) var historyLoaded = false
     @Published private(set) var historyLoadFailed = false
 
@@ -508,10 +516,14 @@ final class ChatStore: ObservableObject {
 
     private var activeTask: Task<Void, Never>?
     private var generationID: UUID?
+    private var streamingAssistantId: UUID?
     private var compactionTasks: [UUID: Task<CompactionOutcome, Never>] = [:]
     private var toastTask: Task<Void, Never>?
     private var saveWorkItem: DispatchWorkItem?
     private var saveToken: UUID?
+    private var saveRetryTask: Task<Void, Never>?
+    private var saveRetryAttempt = 0
+    private var walNeedsCheckpoint = false
     private var lastIcloudBackupAt: Date?
     private var manuallyRenamedSessions: Set<UUID> = []
     private var sessionsRequiring1M: Set<UUID> = []
@@ -535,12 +547,14 @@ final class ChatStore: ObservableObject {
     private var persistedRevisions: [UUID: UInt64] = [:]
     private var nextRevision: UInt64 = 1
     private var sessionLoadTask: Task<Void, Never>?
+    private var searchBackfillTask: Task<Void, Never>?
     private var activeKeepAliveCount = 0
     private var backgroundTaskId: UIBackgroundTaskIdentifier = .invalid
     private var flushBackgroundTaskId: UIBackgroundTaskIdentifier = .invalid
 
     private static let persistenceQueue = DispatchQueue(label: "com.rankchord.nuwa.persistence", qos: .utility)
     nonisolated(unsafe) private static let persistence = ChatHistoryPersistence()
+    private let searchIndex = SearchIndexStore(legacyURL: ChatStore.storageURL)
 
     private static var storageURL: URL {
         let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
@@ -555,6 +569,14 @@ final class ChatStore: ObservableObject {
 
     // MARK: - Background Stream Keep-Alive
 
+    func handleSceneInactive() {
+        guard !NuwaUITestMode.isStressTestEnabled, historyLoaded else { return }
+        let hasLive = isGenerating && liveReply.message != nil
+        if hasLive || saveWorkItem != nil || hasUnpersistedDirtySessions {
+            scheduleSave(immediate: true, checkpoint: hasLive)
+        }
+    }
+
     func handleBackground() {
         if activeKeepAliveCount > 0 {
             armBackgroundTaskIfNeeded()
@@ -562,13 +584,23 @@ final class ChatStore: ObservableObject {
         flushPersistenceForBackground()
     }
 
+    private var hasUnpersistedDirtySessions: Bool {
+        for id in loadedSessionIds {
+            let curRev = sessionRevisions[id] ?? 0
+            if curRev > 0 && persistedRevisions[id] != curRev {
+                return true
+            }
+        }
+        return false
+    }
+
     /// Cancels any debounced save timer and forces immediate SQLite WAL flush + active streaming checkpoint
     /// inside a short-lived UIKit background task so iOS does not suspend the app before disk commit completes.
     private func flushPersistenceForBackground() {
         guard !NuwaUITestMode.isStressTestEnabled, historyLoaded else { return }
-        let hasLive = liveReply.message != nil
-        let hasPendingWork = saveWorkItem != nil
-        guard hasLive || hasPendingWork else { return }
+        let hasLive = isGenerating && liveReply.message != nil
+        let hasPendingWork = saveWorkItem != nil || hasUnpersistedDirtySessions
+        guard hasLive || hasPendingWork || walNeedsCheckpoint else { return }
 
         endFlushBackgroundTask()
         flushBackgroundTaskId = UIApplication.shared.beginBackgroundTask(withName: "NuwaPersistenceFlush") { [weak self] in
@@ -576,11 +608,14 @@ final class ChatStore: ObservableObject {
                 self?.endFlushBackgroundTask()
             }
         }
-        scheduleSave(immediate: true, checkpoint: hasLive)
+        if hasLive || hasPendingWork {
+            scheduleSave(immediate: true, checkpoint: hasLive)
+        }
         let targetURL = Self.storageURL
         Self.persistenceQueue.async { [weak self] in
             Self.persistence.checkpointWalPassive(legacyURL: targetURL)
             Task { @MainActor [weak self] in
+                self?.walNeedsCheckpoint = false
                 self?.endFlushBackgroundTask()
             }
         }
@@ -597,6 +632,9 @@ final class ChatStore: ObservableObject {
         if activeKeepAliveCount > 0 {
             UIApplication.shared.isIdleTimerDisabled = true
             armBackgroundTaskIfNeeded()
+        }
+        if hasUnpersistedDirtySessions && saveWorkItem == nil {
+            scheduleSave(immediate: true)
         }
     }
 
@@ -796,7 +834,7 @@ final class ChatStore: ObservableObject {
         guard !NuwaUITestMode.isStressTestEnabled else { return }
         guard !loadedSessionIds.isEmpty else { return }
         var toEvict: [(Int, UUID)] = []
-        for id in loadedSessionIds where id != activeSessionId {
+        for id in loadedSessionIds where id != activeSessionId && id != streamingSessionId {
             let curRev = sessionRevisions[id] ?? 0
             if curRev > 0 && persistedRevisions[id] == curRev,
                let idx = sessionIndex(for: id),
@@ -857,47 +895,105 @@ final class ChatStore: ObservableObject {
     }
 
     func matchingSessionIDs(query: String) async -> Set<UUID> {
-        guard historyLoaded else { return [] }
+        let hits = await searchSessions(query: query)
+        return Set(hits.keys)
+    }
+
+    /// Extreme-scale inverted full-text search:
+    /// 1. Queries isolated `nuwa_search_index.sqlite3` FTS4 (`content=""`, `order=desc`) with C-level `sqlite3_interrupt` cancellation.
+    /// 2. Merges live/in-memory loaded sessions + title matches across unloaded/unindexed sessions.
+    /// Returns `[sessionId: SearchHit]` with highlighted snippet & exact target `messageId` / `roundNum`.
+    func searchSessions(query: String) async -> [UUID: SearchHit] {
+        guard historyLoaded else { return [:] }
+        guard let parsed = SearchTokenizer.parseQuery(query) else { return [:] }
+
         let snapshot = sessions
-        let url = Self.storageURL
         let skipDiskSearch = NuwaUITestMode.isStressTestEnabled
-        let compareOpts: String.CompareOptions = query.allSatisfy(\.isASCII)
-            ? [.caseInsensitive]
-            : [.caseInsensitive, .diacriticInsensitive]
-        let lookup = Task.detached(priority: .userInitiated) {
-            var matches = Set<UUID>()
-            var diskCandidateIDs: [UUID] = []
-            for record in snapshot {
-                if Task.isCancelled { return matches }
-                if record.title.range(of: query, options: compareOpts) != nil {
-                    matches.insert(record.id)
-                } else if record.hasLoadedMessages {
-                    if record.messages.contains(where: {
-                        $0.content.range(of: query, options: compareOpts) != nil
-                            || $0.reasoning.range(of: query, options: compareOpts) != nil
-                    }) {
-                        matches.insert(record.id)
-                    }
-                } else if !skipDiskSearch {
-                    diskCandidateIDs.append(record.id)
-                }
+        let indexStore = searchIndex
+        let cancelToken = SearchCancellationToken()
+
+        let lookup = Task.detached(priority: .userInitiated) { () -> [UUID: SearchHit] in
+            var hits: [UUID: SearchHit] = [:]
+            var titleById: [UUID: String] = [:]
+            titleById.reserveCapacity(snapshot.count)
+            for s in snapshot {
+                titleById[s.id] = s.title
             }
-            if !Task.isCancelled && !skipDiskSearch && !diskCandidateIDs.isEmpty {
-                matches.formUnion(
-                    ChatHistoryPersistence.searchDiskSessions(
-                        query: query,
-                        candidateIDs: diskCandidateIDs,
-                        legacyURL: url
-                    )
+
+            if !skipDiskSearch && !cancelToken.isCancelled && !Task.isCancelled {
+                hits = indexStore.search(
+                    query: query,
+                    limitSessions: 80,
+                    candidateCap: 600,
+                    titleBySessionId: titleById,
+                    cancellation: cancelToken
                 )
             }
-            return matches
+
+            for record in snapshot {
+                if cancelToken.isCancelled || Task.isCancelled { return hits }
+                if record.hasLoadedMessages {
+                    let visible = record.visibleMessages()
+                    var matchedMsg: (id: UUID, round: Int, text: String)?
+                    var currentRound = 0
+                    var msgRounds: [(ChatMessage, Int)] = []
+                    msgRounds.reserveCapacity(visible.count)
+                    for m in visible {
+                        if m.role == .user { currentRound += 1 }
+                        msgRounds.append((m, max(1, currentRound)))
+                    }
+                    for (m, round) in msgRounds.reversed() {
+                        let combined = m.reasoning.isEmpty
+                            ? m.content
+                            : (m.content.isEmpty ? m.reasoning : "\(m.content)\n\(m.reasoning)")
+                        if SearchTokenizer.matchesAllClauses(combined, clauses: parsed.clauses) {
+                            matchedMsg = (m.id, round, combined)
+                            break
+                        }
+                    }
+                    if let hitMsg = matchedMsg,
+                       let snip = SearchTokenizer.extractSnippet(hitMsg.text, clauses: parsed.clauses) {
+                        hits[record.id] = SearchHit(
+                            sessionId: record.id,
+                            messageId: hitMsg.id,
+                            roundNum: hitMsg.round,
+                            isTitleHit: false,
+                            snippet: snip.text,
+                            highlightStart: snip.highlightStart,
+                            highlightEnd: snip.highlightEnd,
+                            updatedAt: record.updatedAt.timeIntervalSince1970
+                        )
+                        continue
+                    }
+                }
+                if hits[record.id] == nil,
+                   let snip = SearchTokenizer.extractSnippet(record.title, clauses: parsed.clauses, radiusBefore: 24, radiusAfter: 48) {
+                    hits[record.id] = SearchHit(
+                        sessionId: record.id,
+                        messageId: nil,
+                        roundNum: 0,
+                        isTitleHit: true,
+                        snippet: snip.text,
+                        highlightStart: snip.highlightStart,
+                        highlightEnd: snip.highlightEnd,
+                        updatedAt: record.updatedAt.timeIntervalSince1970
+                    )
+                }
+            }
+            return hits
         }
+
         return await withTaskCancellationHandler {
             await lookup.value
         } onCancel: {
+            cancelToken.cancel()
             lookup.cancel()
         }
+    }
+
+    func consumePendingJump() {
+        pendingJumpMessageId = nil
+        pendingJumpQuery = nil
     }
 
     // MARK: - Session CRUD
@@ -905,7 +1001,8 @@ final class ChatStore: ObservableObject {
     @discardableResult
     func createNewSession(silentIfAlreadyNew: Bool = false) -> ChatSession? {
         guard !committingImport else { return nil }
-        stopGenerating()
+        pendingJumpMessageId = nil
+        // Keep any actively streaming session alive in background instead of aborting it when opening a new chat.
         if activeSessionId == nil || (activeSession?.hasLoadedMessages == true && activeSession?.messages.isEmpty == true) {
             if !silentIfAlreadyNew {
                 showToast("已在最新对话中")
@@ -917,10 +1014,15 @@ final class ChatStore: ObservableObject {
         return nil
     }
 
-    func selectSession(_ id: UUID) {
+    func selectSession(_ id: UUID, targetMessageId: UUID? = nil, targetQuery: String? = nil) {
         guard !committingImport else { return }
+        pendingJumpMessageId = targetMessageId
+        pendingJumpQuery = targetMessageId != nil ? targetQuery?.trimmingCharacters(in: .whitespacesAndNewlines) : nil
+        if targetMessageId != nil {
+            pendingJumpToken &+= 1
+        }
         if activeSessionId != id {
-            stopGenerating()
+            // Preserve ongoing generation in background when checking another chat (parity with Android/HarmonyOS).
             activeSessionId = id
         } else if activeSessionLoadFailed {
             loadActiveSessionIfNeeded()
@@ -961,6 +1063,11 @@ final class ChatStore: ObservableObject {
         sessions[idx].title = clean
         sessions[idx].updatedAt = Date()
         listStore.sync(from: sessions)
+        searchIndex.indexSessionTitleOnlyAsync(
+            sessionId: id,
+            title: clean,
+            updatedAt: sessions[idx].updatedAt.timeIntervalSince1970
+        )
         scheduleSave()
     }
 
@@ -972,7 +1079,7 @@ final class ChatStore: ObservableObject {
             guard !committingImport, !importingHistory,
                   sessions.contains(where: { $0.id == id })
             else { return nil }
-            if isGenerating, activeSessionId == id,
+            if isGenerating, streamingSessionId == id,
                let liveMsg = liveReply.message,
                let mIdx = source.messages.firstIndex(where: { $0.id == liveMsg.id }) {
                 source.messages[mIdx] = liveMsg
@@ -983,7 +1090,6 @@ final class ChatStore: ObservableObject {
                 untitledFallback: L10n.t("untitledChat", locale: locale),
                 branchSuffix: L10n.t("sessionBranchSuffix", locale: locale)
             )
-            stopGenerating()
             bumpSessionRevision(branched.id)
             sessions.insert(branched, at: 0)
             loadedSessionIds.insert(branched.id)
@@ -1006,8 +1112,10 @@ final class ChatStore: ObservableObject {
     func deleteSession(_ id: UUID) {
         guard !committingImport else { return }
         stopCompaction(id)
-        if activeSessionId == id {
+        if streamingSessionId == id {
             stopGenerating()
+        }
+        if activeSessionId == id {
             activeSessionId = nil
         }
         if let idx = sessionIndex(for: id) {
@@ -1020,14 +1128,17 @@ final class ChatStore: ObservableObject {
         persistedRevisions.removeValue(forKey: id)
         draftStore.removeDraft(for: id)
         listStore.sync(from: sessions)
+        searchIndex.markSessionsDeletedAsync([id])
         scheduleSave()
     }
 
     func deleteSessions(_ ids: Set<UUID>) {
         guard !committingImport else { return }
         for id in ids { stopCompaction(id) }
-        if let active = activeSessionId, ids.contains(active) {
+        if let streamSid = streamingSessionId, ids.contains(streamSid) {
             stopGenerating()
+        }
+        if let active = activeSessionId, ids.contains(active) {
             activeSessionId = nil
         }
         sessions.removeAll { ids.contains($0.id) }
@@ -1040,6 +1151,7 @@ final class ChatStore: ObservableObject {
             draftStore.removeDraft(for: id)
         }
         listStore.sync(from: sessions)
+        searchIndex.markSessionsDeletedAsync(Array(ids))
         scheduleSave()
     }
 
@@ -1056,6 +1168,9 @@ final class ChatStore: ObservableObject {
         draftStore.clearAll()
         activeSessionId = nil
         listStore.sync(from: sessions)
+        searchBackfillTask?.cancel()
+        searchBackfillTask = nil
+        searchIndex.clearAllAsync()
         Task.detached(priority: .utility) {
             AttachmentStore.deleteAllLocalFiles()
         }
@@ -1064,19 +1179,28 @@ final class ChatStore: ObservableObject {
 
     func stopGenerating() {
         guard isGenerating else { return }
-        if let sid = activeSessionId {
+        let targetSid = streamingSessionId ?? activeSessionId
+        if let sid = targetSid {
             stopCompaction(sid)
         }
         generationID = nil
+        let targetAid = streamingAssistantId
+        streamingSessionId = nil
+        streamingAssistantId = nil
         activeTask?.cancel()
         activeTask = nil
         isGenerating = false
-        if let activeSessionId, let sIdx = sessionIndex(for: activeSessionId) {
+        if let targetSid, let sIdx = sessionIndex(for: targetSid) {
             var session = sessions[sIdx]
             let streamingIndices = session.messages.indices.filter { session.messages[$0].isStreaming }
             for mIdx in streamingIndices {
-                if let message = liveReply.message, message.id == session.messages[mIdx].id {
-                    session.messages[mIdx] = message
+                if let message = liveReply.message,
+                   message.id == session.messages[mIdx].id,
+                   (targetAid == nil || message.id == targetAid) {
+                    var merged = message
+                    merged.parentId = session.messages[mIdx].parentId
+                    merged.selectedChildId = session.messages[mIdx].selectedChildId
+                    session.messages[mIdx] = merged
                 }
                 session.messages[mIdx].status = .stopped
             }
@@ -1093,8 +1217,21 @@ final class ChatStore: ObservableObject {
 
     // MARK: - Branching Chat Actions (Send / Edit / Regenerate / Continue / Switch Version)
 
+    private func warnIfOtherSessionGenerating(locale: AppLocale) -> Bool {
+        guard isGenerating else { return false }
+        if let streamSid = streamingSessionId, streamSid != activeSessionId {
+            showToast(
+                locale == .enUS
+                    ? "Another chat is still generating in the background. Please wait or switch back to stop it."
+                    : "原对话正在后台生成，请稍候完成或切回停止"
+            )
+        }
+        return true
+    }
+
     func sendCurrentDraft(settings: SettingsStore) {
         guard historyLoaded, activeSession?.hasLoadedMessages != false else { return }
+        if warnIfOtherSessionGenerating(locale: settings.locale) { return }
         let targetId = activeSessionId
         guard draftStore.canSend(for: targetId, isBusy: importingHistory || isGenerating) else { return }
         let d = draftStore.consumeDraft(for: targetId)
@@ -1145,6 +1282,7 @@ final class ChatStore: ObservableObject {
 
     func editUserMessage(messageId: UUID, newContent: String, settings: SettingsStore) {
         let trimmed = newContent.trimmingCharacters(in: .whitespacesAndNewlines)
+        if warnIfOtherSessionGenerating(locale: settings.locale) { return }
         guard !importingHistory, !isGenerating,
               let sessionId = activeSessionId,
               let sIdx = sessions.firstIndex(where: { $0.id == sessionId })
@@ -1187,6 +1325,7 @@ final class ChatStore: ObservableObject {
     }
 
     func regenerateReply(messageId: UUID? = nil, settings: SettingsStore) {
+        if warnIfOtherSessionGenerating(locale: settings.locale) { return }
         guard !importingHistory, !isGenerating,
               let sessionId = activeSessionId,
               let sIdx = sessions.firstIndex(where: { $0.id == sessionId })
@@ -1236,6 +1375,7 @@ final class ChatStore: ObservableObject {
     }
 
     func continueReply(messageId: UUID, settings: SettingsStore) {
+        if warnIfOtherSessionGenerating(locale: settings.locale) { return }
         guard !importingHistory, !isGenerating,
               let sessionId = activeSessionId,
               let sIdx = sessions.firstIndex(where: { $0.id == sessionId })
@@ -1273,7 +1413,7 @@ final class ChatStore: ObservableObject {
     }
 
     func selectVersion(messageId: UUID) {
-        guard !committingImport, !isGenerating,
+        guard !committingImport, !isActiveSessionGenerating,
               let sessionId = activeSessionId,
               let sIdx = sessions.firstIndex(where: { $0.id == sessionId })
         else { return }
@@ -1510,6 +1650,9 @@ final class ChatStore: ObservableObject {
             return
         }
 
+        streamingSessionId = sessionId
+        streamingAssistantId = assistantId
+
         activeTask = Task {
             beginNetworkKeepAlive()
             defer { endNetworkKeepAlive() }
@@ -1698,6 +1841,8 @@ final class ChatStore: ObservableObject {
                     var pendingReasoningQueue = ""
                     var pendingBlockQueues: [Int: String] = [:]
                     var lastThinkingElapsedUptime: TimeInterval = 0
+                    var lastCheckpointUptime = ProcessInfo.processInfo.systemUptime
+                    var lastCheckpointChars = liveContentBuffer.count + liveReasoningBuffer.count
                     var pendingFlush: Task<Void, Never>?
                     defer { pendingFlush?.cancel() }
 
@@ -2017,6 +2162,19 @@ final class ChatStore: ObservableObject {
                             } else {
                                 scheduleSmoothFlush()
                             }
+
+                            if receivedContent {
+                                let nowUptime = ProcessInfo.processInfo.systemUptime
+                                let totalChars = liveContentBuffer.count + liveReasoningBuffer.count
+                                let elapsedCkpt = nowUptime - lastCheckpointUptime
+                                let deltaChars = totalChars - lastCheckpointChars
+                                if elapsedCkpt >= 3.0 || (deltaChars >= 600 && elapsedCkpt >= 1.5) {
+                                    lastCheckpointUptime = nowUptime
+                                    lastCheckpointChars = totalChars
+                                    let fullSnap = materializeDraft()
+                                    scheduleSave(immediate: true, checkpoint: true, checkpointMessageOverride: fullSnap)
+                                }
+                            }
                         }
                     } catch {
                         working = materializeDraft()
@@ -2040,7 +2198,7 @@ final class ChatStore: ObservableObject {
                     draft.status = .done
                     let fallbackTitle = question.content.trimmingCharacters(in: .whitespacesAndNewlines)
                     commitReply(draft, sessionId: sessionId, title: pendingTitle ?? (fallbackTitle.isEmpty ? "新对话" : String(fallbackTitle.prefix(24))))
-                    if !settings.ttsMuted && draft.stopReason != "refusal" && UIApplication.shared.applicationState == .active {
+                    if !settings.ttsMuted && activeSessionId == sessionId && draft.stopReason != "refusal" && UIApplication.shared.applicationState == .active {
                         let spokenAnswer = draft.fullTextContent.trimmingCharacters(in: .whitespacesAndNewlines)
                         if !spokenAnswer.isEmpty {
                             onAutoReadAloudReply?(draft.id, spokenAnswer)
@@ -2150,6 +2308,8 @@ final class ChatStore: ObservableObject {
 
             guard generationID == generation else { return }
             generationID = nil
+            streamingSessionId = nil
+            streamingAssistantId = nil
             liveReply.message = nil
             isGenerating = false
             activeTask = nil
@@ -2168,6 +2328,8 @@ final class ChatStore: ObservableObject {
     ) {
         let generation = UUID()
         generationID = generation
+        streamingSessionId = sessionId
+        streamingAssistantId = assistantId
         isGenerating = true
 
         activeTask = Task { @MainActor [weak self] in
@@ -2175,6 +2337,8 @@ final class ChatStore: ObservableObject {
             guard let sIdx = self.sessions.firstIndex(where: { $0.id == sessionId }),
                   let mIdx = self.sessions[sIdx].messages.firstIndex(where: { $0.id == assistantId })
             else {
+                self.streamingSessionId = nil
+                self.streamingAssistantId = nil
                 self.isGenerating = false
                 return
             }
@@ -2237,6 +2401,8 @@ final class ChatStore: ObservableObject {
                 title: fallbackTitle.isEmpty ? "压测新对话" : String(fallbackTitle.prefix(24))
             )
             self.generationID = nil
+            self.streamingSessionId = nil
+            self.streamingAssistantId = nil
             self.liveReply.message = nil
             self.isGenerating = false
             self.activeTask = nil
@@ -2249,7 +2415,10 @@ final class ChatStore: ObservableObject {
               let mIdx = sessions[sIdx].messages.firstIndex(where: { $0.id == reply.id })
         else { return }
         var session = sessions[sIdx]
-        session.messages[mIdx] = reply
+        var merged = reply
+        merged.parentId = session.messages[mIdx].parentId
+        merged.selectedChildId = session.messages[mIdx].selectedChildId
+        session.messages[mIdx] = merged
         session.updatedAt = Date()
         if let title, !manuallyRenamedSessions.contains(sessionId),
            session.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -3677,7 +3846,7 @@ final class ChatStore: ObservableObject {
 
     private func commitImportedSessions(_ incoming: [ChatSession]) async throws -> SessionImportOutcome {
         guard !committingImport else { throw HistoryImportInProgress() }
-        if isGenerating, incoming.contains(where: { $0.id == activeSessionId }) { stopGenerating() }
+        if isGenerating, let streamSid = streamingSessionId, incoming.contains(where: { $0.id == streamSid }) { stopGenerating() }
         committingImport = true
         saveWorkItem?.cancel()
         saveWorkItem = nil
@@ -3694,6 +3863,7 @@ final class ChatStore: ObservableObject {
                 saveDeferredByImport = false
                 scheduleSave(immediate: true, checkpoint: true)
             }
+            triggerSearchIndexBackfill()
         }
         do {
             let (changes, outcome, savedRevMap) = try await withCheckedThrowingContinuation {
@@ -3974,7 +4144,11 @@ final class ChatStore: ObservableObject {
         scheduleSave(immediate: true, checkpoint: true)
     }
 
-    private func scheduleSave(immediate: Bool = false, checkpoint: Bool = false) {
+    private func scheduleSave(
+        immediate: Bool = false,
+        checkpoint: Bool = false,
+        checkpointMessageOverride: ChatMessage? = nil
+    ) {
         guard !NuwaUITestMode.isStressTestEnabled else { return }
         guard historyLoaded else { return }
         if committingImport {
@@ -3985,11 +4159,18 @@ final class ChatStore: ObservableObject {
         var sessionsToSave = sessions
         var revisionsToSave = sessionRevisions
         var forcedDirty = Set<UUID>()
-        if checkpoint, let reply = liveReply.message, let activeSessionId,
-           let sIdx = sessionIndex(for: activeSessionId),
-           let mIdx = sessionsToSave[sIdx].messages.firstIndex(where: { $0.id == reply.id }) {
-            sessionsToSave[sIdx].messages[mIdx] = reply
-            forcedDirty.insert(activeSessionId)
+        let checkpointReply = checkpointMessageOverride ?? liveReply.message
+        if checkpoint, isGenerating, let reply = checkpointReply,
+           let streamSid = streamingSessionId, let streamAid = streamingAssistantId,
+           reply.id == streamAid,
+           let sIdx = sessionIndex(for: streamSid),
+           let mIdx = sessionsToSave[sIdx].messages.firstIndex(where: { $0.id == reply.id }),
+           sessionsToSave[sIdx].messages[mIdx].isStreaming {
+            var ckptMsg = reply
+            ckptMsg.parentId = sessionsToSave[sIdx].messages[mIdx].parentId
+            ckptMsg.selectedChildId = sessionsToSave[sIdx].messages[mIdx].selectedChildId
+            sessionsToSave[sIdx].messages[mIdx] = ckptMsg
+            forcedDirty.insert(streamSid)
         }
         for id in loadedSessionIds where revisionsToSave[id] == nil {
             if let sIdx = sessionIndex(for: id), sessionsToSave[sIdx].hasLoadedMessages {
@@ -4021,6 +4202,10 @@ final class ChatStore: ObservableObject {
                 }
                 switch result {
                 case .success:
+                    self?.walNeedsCheckpoint = true
+                    self?.saveRetryAttempt = 0
+                    self?.saveRetryTask?.cancel()
+                    self?.saveRetryTask = nil
                     self?.markPersistedAndEvict(
                         snapshot: snapshot,
                         savedRevisions: revSnapshot,
@@ -4028,6 +4213,7 @@ final class ChatStore: ObservableObject {
                     )
                 case .failure(let error):
                     AppLogStore.shared.record(.error, source: "chatStore.save", message: error.localizedDescription)
+                    self?.scheduleSaveRetryAfterFailure()
                 }
             }
         }
@@ -4039,6 +4225,22 @@ final class ChatStore: ObservableObject {
         }
     }
 
+    private func scheduleSaveRetryAfterFailure() {
+        let delays: [UInt64] = [500_000_000, 1_500_000_000, 4_000_000_000]
+        if saveRetryAttempt >= 2 {
+            showToast("本地对话保存异常，正在自动重试（请检查手机存储空间）")
+        }
+        guard saveRetryAttempt < delays.count else { return }
+        let waitNs = delays[saveRetryAttempt]
+        saveRetryAttempt += 1
+        saveRetryTask?.cancel()
+        saveRetryTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: waitNs)
+            guard !Task.isCancelled, let self, self.hasUnpersistedDirtySessions else { return }
+            self.scheduleSave(immediate: true)
+        }
+    }
+
     private func markPersistedAndEvict(
         snapshot: [ChatSession],
         savedRevisions: [UUID: UInt64],
@@ -4046,6 +4248,9 @@ final class ChatStore: ObservableObject {
     ) {
         for s in snapshot where s.hasLoadedMessages && !checkpointedIDs.contains(s.id) {
             if let rev = savedRevisions[s.id] {
+                if persistedRevisions[s.id] != rev {
+                    searchIndex.indexSessionIncrementalAsync(s)
+                }
                 persistedRevisions[s.id] = rev
             }
         }
@@ -4055,10 +4260,42 @@ final class ChatStore: ObservableObject {
         evictSavedSessions(savedRevisions: evictable)
     }
 
+    /// Low-priority background backfill for legacy sessions not yet present in `nuwa_search_index.sqlite3`.
+    /// Automatically yields while AI streaming (`isGenerating`) is active so frame pacing is unaffected.
+    private func triggerSearchIndexBackfill() {
+        guard !NuwaUITestMode.isStressTestEnabled else { return }
+        searchBackfillTask?.cancel()
+        let url = Self.storageURL
+        let indexStore = searchIndex
+        let sessionMeta = sessions.map { ($0.id, $0.updatedAt.timeIntervalSince1970) }
+        searchBackfillTask = Task.detached(priority: .background) { [weak self] in
+            let indexed = indexStore.getIndexedTimestampsSync()
+            let pending = sessionMeta.filter { (id, updatedAt) in
+                guard let indexedAt = indexed[id] else { return true }
+                return indexedAt + 0.5 < updatedAt
+            }
+            guard !pending.isEmpty else { return }
+            for (id, _) in pending {
+                if Task.isCancelled { return }
+                while await MainActor.run(body: { self?.isGenerating == true }) {
+                    try? await Task.sleep(nanoseconds: 600_000_000)
+                    if Task.isCancelled { return }
+                }
+                autoreleasepool {
+                    _ = try? ChatHistoryPersistence.withSessionLoader(legacyURL: url) { read in
+                        let session = try read(id)
+                        _ = indexStore.indexSessionIncrementalSync(session)
+                    }
+                }
+                try? await Task.sleep(nanoseconds: 25_000_000)
+            }
+        }
+    }
+
     private func evictSavedSessions(savedRevisions: [UUID: UInt64]) {
         guard !loadedSessionIds.isEmpty else { return }
         var toEvict: [(Int, UUID)] = []
-        for id in loadedSessionIds where id != activeSessionId {
+        for id in loadedSessionIds where id != activeSessionId && id != streamingSessionId {
             if let savedRev = savedRevisions[id],
                (sessionRevisions[id] ?? 0) == savedRev,
                let idx = sessionIndex(for: id),
@@ -4086,7 +4323,7 @@ final class ChatStore: ObservableObject {
 
         if !NuwaUITestMode.isStressTestEnabled {
             let hasDirtyNonActive = loadedSessionIds.contains { id in
-                guard id != activeSessionId else { return false }
+                guard id != activeSessionId && id != streamingSessionId else { return false }
                 let curRev = sessionRevisions[id] ?? 0
                 return curRev == 0 || persistedRevisions[id] != curRev
             }
@@ -4207,6 +4444,7 @@ final class ChatStore: ObservableObject {
                     self.listStore.applySnapshot(listSnapshot)
                     self.historyLoaded = true
                     self.consumePendingAutoImports()
+                    self.triggerSearchIndexBackfill()
                 case .failure(let error):
                     AppLogStore.shared.record(.error, source: "chatStore.load", message: error.localizedDescription)
                     self.historyLoadFailed = true

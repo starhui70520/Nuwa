@@ -26,14 +26,25 @@ import java.util.UUID
  * compact `session_search` native SQLite search index (zero JVM decode OOM across 100k+ records),
  * zero-DOM streaming JSON serialization, chunked CursorWindow-safe reading, and lazy full-session decoding.
  */
-class ChatDatabase(context: Context) : SQLiteOpenHelper(
+class ChatDatabase(
+    context: Context,
+    dbName: String = "nuwa_native_preview.db",
+) : SQLiteOpenHelper(
     context.applicationContext,
-    "nuwa_native_preview.db",
+    dbName,
     null,
     3
 ) {
     init {
         setWriteAheadLoggingEnabled(true)
+    }
+
+    override fun onConfigure(db: SQLiteDatabase) {
+        super.onConfigure(db)
+        runCatching { db.enableWriteAheadLogging() }
+        // Wait up to 8s on transient lock contention (e.g. concurrent search/checkpoint) instead of throwing SQLiteDatabaseLockedException.
+        runCatching { db.rawQuery("PRAGMA busy_timeout = 8000", null).use { it.moveToFirst() } }
+        runCatching { db.rawQuery("PRAGMA synchronous = NORMAL", null).use { it.moveToFirst() } }
     }
 
     override fun onCreate(db: SQLiteDatabase) {
@@ -209,10 +220,36 @@ class ChatDatabase(context: Context) : SQLiteOpenHelper(
         return runCatching { decodeSession(raw) }.getOrNull()
     }
 
+    /** Primary-key raw JSON fetch for O(1) verified snippet extraction without full session decode. */
+    fun readRawSessionJson(id: String): String? =
+        readPayloadJsonSafe(readableDatabase, id)
+
+    /** Lightweight `(id, updated_at)` page scan for throttled background FTS4 search index backfill. */
+    fun loadSessionTimestampsPage(limit: Int, offset: Int): List<Pair<String, Long>> {
+        val out = ArrayList<Pair<String, Long>>(limit.coerceAtLeast(1))
+        readableDatabase.rawQuery(
+            "SELECT id, updated_at FROM session_catalog ORDER BY updated_at DESC LIMIT ? OFFSET ?",
+            arrayOf(limit.toString(), offset.toString()),
+        ).use { c ->
+            while (c.moveToNext()) {
+                val id = c.getString(0) ?: continue
+                out.add(id to c.getLong(1))
+            }
+        }
+        return out
+    }
+
     /** Ultra-fast indexed lookup of a session's `updated_at` timestamp without reading `payload_json`. */
     fun getSessionUpdatedAt(id: String): Long? {
-        return readableDatabase.rawQuery(
+        val fromCatalog = readableDatabase.rawQuery(
             "SELECT updated_at FROM session_catalog WHERE id = ? LIMIT 1",
+            arrayOf(id)
+        ).use { c ->
+            if (c.moveToFirst() && !c.isNull(0)) c.getLong(0) else null
+        }
+        if (fromCatalog != null) return fromCatalog
+        return readableDatabase.rawQuery(
+            "SELECT updated_at FROM sessions WHERE id = ? LIMIT 1",
             arrayOf(id)
         ).use { c ->
             if (c.moveToFirst() && !c.isNull(0)) c.getLong(0) else null
@@ -241,7 +278,7 @@ class ChatDatabase(context: Context) : SQLiteOpenHelper(
     private fun hasSessionRow(db: SQLiteDatabase, id: String): Boolean =
         db.rawQuery("SELECT 1 FROM sessions WHERE id = ? LIMIT 1", arrayOf(id)).use { it.moveToFirst() }
 
-    private fun saveSingleSessionInTx(db: SQLiteDatabase, session: ChatSession) {
+    private fun saveSingleSessionInTx(db: SQLiteDatabase, session: ChatSession): ChatSession? {
         val resolved = if (session.hasLoadedMessages) {
             session
         } else {
@@ -258,7 +295,7 @@ class ChatDatabase(context: Context) : SQLiteOpenHelper(
                 }
                 db.update("sessions", metaValues, "id = ?", arrayOf(session.id))
                 upsertCatalogRow(db, session)
-                return
+                return null
             } else {
                 session
             }
@@ -272,43 +309,68 @@ class ChatDatabase(context: Context) : SQLiteOpenHelper(
         }
         db.insertWithOnConflict("sessions", null, values, SQLiteDatabase.CONFLICT_REPLACE)
         upsertCatalogRow(db, resolved)
-        upsertSearchRow(db, resolved)
+        return resolved
     }
 
-    fun saveSession(session: ChatSession) {
+    fun saveSession(session: ChatSession, updateSearchIndex: Boolean = true) {
         val db = writableDatabase
-        db.beginTransaction()
+        val committed: ChatSession?
+        // Use WAL-friendly BEGIN IMMEDIATE (`beginTransactionNonExclusive`) so concurrent reads never lock-fail.
+        db.beginTransactionNonExclusive()
         try {
-            saveSingleSessionInTx(db, session)
+            committed = saveSingleSessionInTx(db, session)
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
         }
+        // Decouple derived `session_search` index from primary commit so:
+        // 1) Mid-stream checkpoints skip multi-MB lowercase index rebuilds;
+        // 2) A memory spike or search-index error can NEVER roll back committed conversation data!
+        if (updateSearchIndex && committed != null) {
+            runCatching { upsertSearchRow(db, committed) }
+        }
     }
 
-    fun saveSessionsBatch(sessions: List<ChatSession>) {
+    fun saveSessionsBatch(sessions: List<ChatSession>, updateLegacySearchIndex: Boolean = true) {
         if (sessions.isEmpty()) return
         val db = writableDatabase
-        db.beginTransaction()
+        val committed = ArrayList<ChatSession>(sessions.size)
+        db.beginTransactionNonExclusive()
         try {
             for (session in sessions) {
-                saveSingleSessionInTx(db, session)
+                saveSingleSessionInTx(db, session)?.let { committed.add(it) }
             }
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
         }
-    }
-
-    fun checkpointWalPassive() {
-        runCatching {
-            writableDatabase.rawQuery("PRAGMA wal_checkpoint(PASSIVE)", null).use { it.moveToFirst() }
+        if (updateLegacySearchIndex && committed.isNotEmpty()) {
+            runCatching {
+                db.beginTransactionNonExclusive()
+                try {
+                    for (session in committed) {
+                        upsertSearchRow(db, session)
+                    }
+                    db.setTransactionSuccessful()
+                } finally {
+                    db.endTransaction()
+                }
+            }
         }
     }
 
+    fun checkpointWal(truncate: Boolean = false) {
+        runCatching {
+            val mode = if (truncate) "TRUNCATE" else "PASSIVE"
+            writableDatabase.rawQuery("PRAGMA wal_checkpoint($mode)", null).use { it.moveToFirst() }
+        }
+    }
+
+    fun checkpointWalPassive() = checkpointWal(truncate = false)
+
     fun deleteSession(id: String) {
         val db = writableDatabase
-        db.beginTransaction()
+        db.beginTransactionNonExclusive()
         try {
             db.delete("sessions", "id = ?", arrayOf(id))
             db.delete("session_catalog", "id = ?", arrayOf(id))
@@ -322,7 +384,7 @@ class ChatDatabase(context: Context) : SQLiteOpenHelper(
     fun deleteSessions(ids: Set<String>) {
         if (ids.isEmpty()) return
         val db = writableDatabase
-        db.beginTransaction()
+        db.beginTransactionNonExclusive()
         try {
             for (id in ids) {
                 db.delete("sessions", "id = ?", arrayOf(id))
@@ -337,7 +399,7 @@ class ChatDatabase(context: Context) : SQLiteOpenHelper(
 
     fun clearAll() {
         val db = writableDatabase
-        db.beginTransaction()
+        db.beginTransactionNonExclusive()
         try {
             db.delete("sessions", null, null)
             db.delete("session_catalog", null, null)
@@ -399,7 +461,7 @@ class ChatDatabase(context: Context) : SQLiteOpenHelper(
         val db = writableDatabase
         val now = System.currentTimeMillis()
         var changed = 0
-        db.beginTransaction()
+        db.beginTransactionNonExclusive()
         try {
             val ids = mutableListOf<String>()
             db.rawQuery("SELECT id FROM sessions", null).use { c ->
@@ -446,28 +508,34 @@ class ChatDatabase(context: Context) : SQLiteOpenHelper(
     }
 
     companion object {
+        private const val MAX_SEARCH_BODY_CHARS = 2_000_000
+
+        private fun appendLowerBounded(sb: StringBuilder, text: String, maxChars: Int) {
+            val remaining = maxChars - sb.length
+            if (remaining <= 1 || text.isEmpty()) return
+            val limit = minOf(text.length, remaining - 1)
+            for (i in 0 until limit) {
+                sb.append(text[i].lowercaseChar())
+            }
+            sb.append('\n')
+        }
+
         internal fun buildSearchBodyLower(session: ChatSession): String {
             var estCap = session.title.length + 64
             for (m in session.messages) {
                 estCap += m.fullTextContent.length + m.fullThinkingContent.length + 8
+                if (estCap >= MAX_SEARCH_BODY_CHARS) break
             }
-            val sb = StringBuilder(estCap.coerceAtMost(4_194_304))
-            if (session.title.isNotEmpty()) {
-                sb.append(session.title.lowercase()).append('\n')
-            }
+            val sb = StringBuilder(estCap.coerceAtMost(MAX_SEARCH_BODY_CHARS))
+            appendLowerBounded(sb, session.title, MAX_SEARCH_BODY_CHARS)
             for (m in session.messages) {
-                val txt = m.fullTextContent
-                if (txt.isNotEmpty()) {
-                    sb.append(txt.lowercase()).append('\n')
-                }
-                val thk = m.fullThinkingContent
-                if (thk.isNotEmpty()) {
-                    sb.append(thk.lowercase()).append('\n')
-                }
+                if (sb.length >= MAX_SEARCH_BODY_CHARS) break
+                appendLowerBounded(sb, m.fullTextContent, MAX_SEARCH_BODY_CHARS)
+                if (sb.length >= MAX_SEARCH_BODY_CHARS) break
+                appendLowerBounded(sb, m.fullThinkingContent, MAX_SEARCH_BODY_CHARS)
                 for (f in m.files) {
-                    if (f.name.isNotEmpty()) {
-                        sb.append(f.name.lowercase()).append('\n')
-                    }
+                    if (sb.length >= MAX_SEARCH_BODY_CHARS) break
+                    appendLowerBounded(sb, f.name, MAX_SEARCH_BODY_CHARS)
                 }
             }
             return sb.toString()

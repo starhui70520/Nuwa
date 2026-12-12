@@ -34,8 +34,19 @@ export struct NativeMigrationPrompt {
           .accessibilityText(this.label('关闭', 'Close')).onClick(this.onDismiss)
       }
       .width('100%')
-      Image($r('app.media.native_welcome_logo')).width(this.compact ? 36 : 52).height(this.compact ? 36 : 52)
-        .borderRadius(this.compact ? 10 : 14).draggable(false).accessibilityText('Nuwa')
+      Row({ space: this.compact ? 10 : 14 }) {
+        Image($r('app.media.native_deepseek_logo')).width(this.compact ? 36 : 50).height(this.compact ? 36 : 50)
+          .borderRadius(this.compact ? 10 : 14)
+          .border({ width: 0.75, color: $r('app.color.native_chat_stroke') })
+          .draggable(false).accessibilityText('DeepSeek')
+        Text('→')
+          .fontSize((this.compact ? 14 : 18) * this.fontScale)
+          .fontWeight(FontWeight.Medium)
+          .fontColor($r('app.color.native_chat_secondary'))
+        Image($r('app.media.native_welcome_logo')).width(this.compact ? 36 : 50).height(this.compact ? 36 : 50)
+          .borderRadius(this.compact ? 10 : 14).draggable(false).accessibilityText('Nuwa')
+      }
+      .alignItems(VerticalAlign.Center)
       Text(this.label(
         '将官方网页或 App 的历史会话增量合并到本机永久保存，不受 72 小时限制；也可稍后在设置中随时操作。',
         'Merge your official DeepSeek chats into local storage with no 72-hour limit. You can also do this later in Settings.'))

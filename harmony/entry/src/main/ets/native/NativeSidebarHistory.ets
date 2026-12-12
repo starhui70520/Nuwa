@@ -1,5 +1,6 @@
 import { NativeConversation, NativeConversationGroup, NativeConversationMessage } from './NativeConversation';
 import { isHarmonyLowPerfDevice } from './NativeDevicePerf';
+import { NativeSearchHit } from './NativeSearchIndex';
 import { NativeToolTimelineStep } from './NativeToolTimeline';
 
 export const SIDEBAR_HISTORY_PAGE_SIZE = 60;
@@ -12,6 +13,7 @@ export interface NativeSidebarSession {
   id: string;
   title: string;
   pinnedAt?: number;
+  searchHit?: NativeSearchHit;
 }
 
 export interface NativeSidebarRow {
@@ -57,17 +59,20 @@ export function filterSidebarGroups(groups: NativeConversationGroup[], query: st
   return result;
 }
 
-export function createSidebarRows(groups: NativeConversationGroup[], limit: number): NativeSidebarRow[] {
+export function createSidebarRows(groups: NativeConversationGroup[], limit: number,
+  searchHits?: Map<string, NativeSearchHit>): NativeSidebarRow[] {
   const rows: NativeSidebarRow[] = [];
   let remaining = limit;
   for (const group of groups) {
     if (remaining <= 0) break;
     rows.push({ key: 'group:' + group.key, groupKey: group.key, groupLabel: group.label });
     for (const session of group.sessions.slice(0, remaining)) {
+      const hit = searchHits?.get(session.id);
+      const hitKey = hit ? `\u001f${hit.roundNum}\u001f${hit.snippet}` : '';
       rows.push({
-        key: session.id + '\u001f' + session.title + '\u001f' + (session.pinnedAt ?? 0).toString(),
+        key: session.id + '\u001f' + session.title + '\u001f' + (session.pinnedAt ?? 0).toString() + hitKey,
         groupKey: group.key, groupLabel: group.label,
-        session: { id: session.id, title: session.title, pinnedAt: session.pinnedAt },
+        session: { id: session.id, title: session.title, pinnedAt: session.pinnedAt, searchHit: hit },
       });
       remaining--;
     }

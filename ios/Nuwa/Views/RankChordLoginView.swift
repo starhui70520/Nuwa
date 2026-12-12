@@ -2,10 +2,16 @@ import Combine
 import SwiftUI
 import UIKit
 
-/// Reusable avatar image backed by RankChord public avatar URL with NuwaLogo fallback (iOS 15.0+).
+/// Reusable avatar image backed by RankChord public avatar URL, DeepSeek logo default
+/// when signed in via DeepSeek account, or NuwaLogo fallback (iOS 15.0+).
 struct RankChordAvatarImage: View {
     let urlString: String?
     let size: CGFloat
+    var useDeepSeekDefault: Bool = false
+
+    private var defaultAssetName: String {
+        useDeepSeekDefault ? "DeepSeekLogo" : "NuwaLogo"
+    }
 
     var body: some View {
         Group {
@@ -17,15 +23,20 @@ struct RankChordAvatarImage: View {
                     case .success(let image):
                         image.resizable().scaledToFill()
                     default:
-                        Image("NuwaLogo").resizable().scaledToFill()
+                        Image(defaultAssetName).resizable().scaledToFill()
                     }
                 }
             } else {
-                Image("NuwaLogo").resizable().scaledToFill()
+                Image(defaultAssetName).resizable().scaledToFill()
             }
         }
         .frame(width: size, height: size)
         .clipShape(Circle())
+        .overlay {
+            if useDeepSeekDefault {
+                Circle().strokeBorder(Color.nuwaControlBorder, lineWidth: 0.75)
+            }
+        }
     }
 }
 

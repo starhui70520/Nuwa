@@ -10,7 +10,9 @@ import android.graphics.Color as AndroidColor
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -18,18 +20,31 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Color
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -47,6 +62,7 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import com.rankchord.nuwa.nativeapp.model.AppLocale
 import com.rankchord.nuwa.nativeapp.model.ThemeMode
+import com.rankchord.nuwa.nativeapp.model.UiStyle
 import com.rankchord.nuwa.nativeapp.platform.InAppBrowserHelper
 import com.rankchord.nuwa.nativeapp.platform.MigrationWebViewActivity
 import com.rankchord.nuwa.nativeapp.platform.PlatformAuthActivity
@@ -81,6 +97,18 @@ class MainActivity : ComponentActivity() {
         InAppBrowserHelper.getInstance().init(applicationContext)
         handleIncomingIntent(intent)
 
+        // Root Back handler (registered BEFORE setContent so Compose BackHandlers for drawers,
+        // sheets, editors, and attachment panels take priority in LIFO order):
+        // Mirrors legacy WebView MainActivity.setupBackNavigation() -> moveTaskToBack(true) so
+        // pressing Back or accidentally triggering Android edge-swipe Back NEVER finishes MainActivity,
+        // NEVER triggers ViewModel.onCleared(), and NEVER kills an active novel generation mid-stream!
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                viewModel.flushPersistenceForBackground(blocking = false)
+                moveTaskToBack(true)
+            }
+        })
+
         setContent {
             val state by viewModel.uiState.collectAsState()
             val scope = rememberCoroutineScope()
@@ -88,6 +116,15 @@ class MainActivity : ComponentActivity() {
                 ThemeMode.SYSTEM -> isSystemInDarkTheme()
                 ThemeMode.LIGHT -> false
                 ThemeMode.DARK -> true
+            }
+
+            // Keep screen awake while generating a long novel chapter (1:1 parity with legacy WebView, iOS & HarmonyOS).
+            LaunchedEffect(state.isGenerating) {
+                if (state.isGenerating) {
+                    window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                } else {
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                }
             }
 
             LaunchedEffect(dark) {
@@ -368,6 +405,89 @@ class MainActivity : ComponentActivity() {
                         onOpenUrl = ::openUrl,
                     )
                 }
+
+                // Smooth branded overlay while switching between Modern and Classic v0.1 UI styles
+                // (prevents silent dimmed-gray freeze while icons & Markdown blocks pre-warm off the main thread).
+                var lastSwitchingTarget by remember { mutableStateOf<UiStyle?>(null) }
+                if (state.switchingUiStyleTarget != null) {
+                    lastSwitchingTarget = state.switchingUiStyleTarget
+                }
+                AnimatedVisibility(
+                    visible = state.switchingUiStyleTarget != null,
+                    enter = fadeIn(animationSpec = tween(durationMillis = 80)),
+                    exit = fadeOut(animationSpec = tween(durationMillis = 160)),
+                    modifier = Modifier.fillMaxSize(),
+                ) {
+                    val palette = LocalNuwaPalette.current
+                    val target = state.switchingUiStyleTarget ?: lastSwitchingTarget ?: UiStyle.MODERN
+                    val isEn = state.settings.locale == AppLocale.EN_US
+                    val title = if (isEn) {
+                        if (target == UiStyle.CLASSIC) "Switching to Classic v0.1" else "Switching to Latest"
+                    } else {
+                        if (target == UiStyle.CLASSIC) "正在切换至经典旧版" else "正在切换至最新版"
+                    }
+                    val subtitle = if (isEn) {
+                        "Preparing version environment, all chats & account stay intact…"
+                    } else {
+                        if (target == UiStyle.CLASSIC) "正在准备旧版环境，对话记录与账号完全保留…" else "正在准备新版环境，对话记录与账号完全保留…"
+                    }
+                    val cardShape = RoundedCornerShape(22.dp)
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(Color.Black.copy(alpha = if (palette.isDark) 0.52f else 0.30f))
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                                onClick = {},
+                            ),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .widthIn(min = 240.dp, max = 308.dp)
+                                .shadow(
+                                    elevation = 20.dp,
+                                    shape = cardShape,
+                                    ambientColor = Color.Black.copy(alpha = 0.24f),
+                                    spotColor = Color.Black.copy(alpha = 0.24f),
+                                )
+                                .clip(cardShape)
+                                .background(palette.cardBg)
+                                .border(0.75.dp, palette.controlBorder, cardShape)
+                                .padding(horizontal = 24.dp, vertical = 22.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            NuwaBrandLogoImage(
+                                contentDescription = "Nuwa",
+                                modifier = Modifier.size(42.dp),
+                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(18.dp),
+                                    strokeWidth = 2.2.dp,
+                                    color = palette.brand,
+                                )
+                                Text(
+                                    text = title,
+                                    fontSize = 15.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = palette.labelPrimary,
+                                )
+                            }
+                            Text(
+                                text = subtitle,
+                                fontSize = 12.5.sp,
+                                color = palette.labelSecondary,
+                                textAlign = TextAlign.Center,
+                            )
+                        }
+                    }
+                }
                 }
 
                 if (showContextSheet) {
@@ -510,6 +630,13 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         viewModel.onForeground()
+    }
+
+    override fun onPause() {
+        super.onPause()
+        // Kick off non-blocking persistence + WAL flush immediately on pause (screen off / recents / overlay)
+        // so writes are already committed to flash long before onStop() or aggressive OEM process kills.
+        viewModel.flushPersistenceForBackground(blocking = false)
     }
 
     override fun onStop() {

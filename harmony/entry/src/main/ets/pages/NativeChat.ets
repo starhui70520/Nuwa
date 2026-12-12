@@ -148,6 +148,9 @@ import {
   createSidebarRows, createSidebarSections, filterSidebarGroups, matchesSidebarBody, NativeSidebarRow, NativeSidebarSearch,
   NativeSidebarSection, NativeSidebarSession, normalizeSidebarQuery, SIDEBAR_HISTORY_PAGE_SIZE, visibleSidebarRowIndex,
 } from '../native/NativeSidebarHistory';
+import {
+  findInMemorySearchHit, NativeSearchHit, NativeSearchIndexStore, parseSearchQuery,
+} from '../native/NativeSearchIndex';
 
 import { NativeBalanceRequest, NativeBalanceStore, NativeDeepSeekBalance, NativeGrantedCreditLot } from '../native/NativeProviderBalance';
 import {
@@ -551,6 +554,17 @@ struct NativeChat {
   private readonly scroller = new Scroller();
   private readonly sidebarScroller = new ListScroller();
   private readonly sidebarSearch = new NativeSidebarSearch();
+  private readonly searchIndex = new NativeSearchIndexStore();
+  private sidebarSearchHits: Map<string, NativeSearchHit> = new Map<string, NativeSearchHit>();
+  private searchQueryGen: number = 0;
+  private searchBackfillTimer: number = -1;
+  private searchBackfillRunning: boolean = false;
+  private pendingJumpMessageId: string = '';
+  @State private blinkingJumpMessageId: string = '';
+  @State private blinkingJumpPhaseOn: boolean = false;
+  private jumpBlinkTimer: number = -1;
+  private customWindowStart: number = -1;
+  private customWindowEnd: number = -1;
   private sidebarDrawerReady: boolean = false;
   private sidebarDrawerFirst?: VisibleListContentInfo;
   private sidebarDrawerPosition?: NativeSidebarScrollPosition;
@@ -747,6 +761,15 @@ struct NativeChat {
     this.fileDropHint = null;
     this.clearUploadQuota();
     this.sidebarSearch.cancel();
+    this.searchQueryGen++;
+    if (this.searchBackfillTimer >= 0) {
+      clearTimeout(this.searchBackfillTimer);
+      this.searchBackfillTimer = -1;
+    }
+    if (this.jumpBlinkTimer >= 0) {
+      clearTimeout(this.jumpBlinkTimer);
+      this.jumpBlinkTimer = -1;
+    }
     this.visible = false;
     if (this.replies.length > 0) {
       this.acquireReplySuspendDelay();
@@ -939,6 +962,7 @@ struct NativeChat {
       void this.attachments.pruneStaleTemps(context).catch(() => {});
       await this.loadMigrationUsed(context);
       this.loaded = true;
+      this.scheduleSearchIndexBackfill();
       if (legacyFreeUpgrade) {
         void this.promptLegacyRankAIFreeUpgrade();
       }
@@ -993,6 +1017,12 @@ struct NativeChat {
       if (full) {
         this.conversationCache.confirm(snapshot.sessions);
         this.historyFullSaveSequence = Math.max(sequence, this.historyFullSaveSequence);
+        const activeReplyIds = new Set<string>(this.replies.map((r: NativeReply): string => r.sessionId));
+        for (const s of snapshot.sessions) {
+          if (!s.unloaded && !s.unreadable && !activeReplyIds.has(s.id)) {
+            void this.searchIndex.indexSessionIncremental(context, s);
+          }
+        }
         if (!this.hasPendingHistorySave()) {
           this.historySaveError = false;
           this.historySaveRetryAttempt = 0;
@@ -2109,7 +2139,11 @@ struct NativeChat {
       this.history = upsertConversation(this.history, recovered);
       this.conversationCache.confirm(this.history.sessions, new Set<string>([id]));
       if (this.history.activeId !== id) this.conversationCache.touch(id);
-      if (this.history.activeId === id) this.scrollToLatest();
+      if (this.history.activeId === id) {
+        if (!this.applyPendingJumpIfReady()) {
+          this.scrollToLatest();
+        }
+      }
       if (this.removedDraftFiles.size > 0) this.scheduleDraftSave(true);
     } catch {
       if (previous.unloaded && !this.deletingSessionIds.has(id) && this.session(id) === previous) {
@@ -2171,6 +2205,8 @@ struct NativeChat {
       this.branchScrollAnchor.cancel();
       this.messageLimit = CHAT_PAGE_SIZE;
       this.rangeFromTop = false;
+      this.customWindowStart = -1;
+      this.customWindowEnd = -1;
       this.firstVisibleRow = 0;
       this.listViewportHeight = 0;
       this.messageActionsId = '';
@@ -2196,11 +2232,79 @@ struct NativeChat {
   }
 
   private updateMessageWindow(keepReplyView: boolean = true): void {
-    const range = nativeMessageRange(this.messagePath.length, this.messageLimit, this.rangeFromTop);
+    const total = this.messagePath.length;
+    let range: NativeMessageRange;
+    if (this.customWindowStart >= 0 && this.customWindowEnd > this.customWindowStart && total > 0) {
+      const start = Math.max(0, Math.min(this.customWindowStart, total - 1));
+      const end = Math.max(start + 1, Math.min(this.customWindowEnd, total));
+      range = { start, end };
+    } else {
+      range = nativeMessageRange(total, this.messageLimit, this.rangeFromTop);
+    }
     this.messageRange = range;
     this.earlierCount = range.start;
-    this.laterCount = this.messagePath.length - range.end;
+    this.laterCount = total - range.end;
     this.messageList.update(this.messagePath, range, keepReplyView);
+  }
+
+  private applyPendingJumpIfReady(): boolean {
+    const targetId = this.pendingJumpMessageId;
+    if (!targetId) return false;
+    const session = this.session();
+    if (!session || session.unloaded || session.unreadable || this.messagePath.length === 0) return false;
+    const targetIdx = this.messagePath.findIndex((m: NativeConversationMessage): boolean => m.id === targetId);
+    this.pendingJumpMessageId = '';
+    if (targetIdx < 0) return false;
+    const total = this.messagePath.length;
+    const start = Math.max(0, targetIdx - 16);
+    const end = Math.min(total, start + CHAT_PAGE_SIZE);
+    this.customWindowStart = start;
+    this.customWindowEnd = end;
+    this.followLatest = false;
+    this.updateMessageWindow(false);
+    const listIdx = (targetIdx - this.messageRange.start) + Number(this.earlierCount > 0);
+    const activeId = this.history.activeId;
+    setTimeout((): void => {
+      if (this.history.activeId === activeId && this.visible) {
+        try {
+          this.scroller.scrollToIndex(listIdx, false, ScrollAlign.CENTER);
+        } catch {
+          // Ignore scroll race.
+        }
+        this.triggerJumpParagraphBlink(targetId);
+      }
+    }, 64);
+    return true;
+  }
+
+  private triggerJumpParagraphBlink(targetId: string): void {
+    if (this.jumpBlinkTimer >= 0) {
+      clearTimeout(this.jumpBlinkTimer);
+      this.jumpBlinkTimer = -1;
+    }
+    this.blinkingJumpMessageId = targetId;
+    this.blinkingJumpPhaseOn = false;
+    let step = 0;
+    const runNext = (): void => {
+      if (!this.visible || this.blinkingJumpMessageId !== targetId) {
+        this.blinkingJumpPhaseOn = false;
+        this.jumpBlinkTimer = -1;
+        return;
+      }
+      if (step >= 6) {
+        this.blinkingJumpPhaseOn = false;
+        this.blinkingJumpMessageId = '';
+        this.jumpBlinkTimer = -1;
+        return;
+      }
+      const turnOn = (step % 2) === 0;
+      step++;
+      this.getUIContext().animateTo({ duration: turnOn ? 180 : 210, curve: Curve.EaseInOut }, () => {
+        this.blinkingJumpPhaseOn = turnOn;
+      });
+      this.jumpBlinkTimer = setTimeout(runNext, turnOn ? 240 : 215);
+    };
+    this.jumpBlinkTimer = setTimeout(runNext, 240);
   }
 
   private nearListEnd(): boolean {
@@ -2237,15 +2341,34 @@ struct NativeChat {
     const top = this.scroller.getItemRect(row).y;
     const messageIndex = this.messageRange.start + row - header;
     this.followLatest = false;
-    this.messageLimit += CHAT_PAGE_SIZE;
+    if (this.customWindowStart >= 0 && this.customWindowEnd > this.customWindowStart) {
+      if (earlier) {
+        this.customWindowStart = Math.max(0, this.customWindowStart - CHAT_PAGE_SIZE);
+      } else {
+        const nextEnd = Math.min(this.messagePath.length, this.customWindowEnd + CHAT_PAGE_SIZE);
+        if (nextEnd >= this.messagePath.length) {
+          const keepCount = Math.max(CHAT_PAGE_SIZE, this.messagePath.length - this.customWindowStart);
+          this.customWindowStart = -1;
+          this.customWindowEnd = -1;
+          this.rangeFromTop = false;
+          this.messageLimit = keepCount;
+        } else {
+          this.customWindowEnd = nextEnd;
+        }
+      }
+    } else {
+      this.messageLimit += CHAT_PAGE_SIZE;
+    }
     this.updateMessageWindow();
     this.restoreListPosition(messageIndex - this.messageRange.start + Number(this.earlierCount > 0), top);
   }
 
   private jumpToNewestMessages(): void {
     this.cancelSmoothScroll();
-    if (this.rangeFromTop) {
+    if (this.rangeFromTop || this.customWindowStart >= 0) {
       this.rangeFromTop = false;
+      this.customWindowStart = -1;
+      this.customWindowEnd = -1;
       this.messageLimit = CHAT_PAGE_SIZE;
       this.updateMessageWindow();
     }
@@ -2672,7 +2795,7 @@ struct NativeChat {
     this.pushUpTimer = setInterval(step, 16);
   }
 
-  private activate(id: string | null): void {
+  private activate(id: string | null, targetMessageId: string = ''): void {
     if (!this.canModifyHistory()) {
       return;
     }
@@ -2683,6 +2806,7 @@ struct NativeChat {
     this.pullUpRawVp = 0;
     this.pullUpActive = false;
     this.pullUpReady = false;
+    this.pendingJumpMessageId = targetMessageId;
     if (this.history.activeId !== id) {
       this.closeInlineCamera(true);
       this.rememberCurrentDraft();
@@ -2692,13 +2816,19 @@ struct NativeChat {
       this.closeMessageEditor();
       this.titleTap = 0;
       this.status = '';
-      this.scrollToLatest();
+      if (!targetMessageId) {
+        this.scrollToLatest();
+      }
       // Switching chats only changes the index. Ongoing replies still need checkpoints.
       void this.save(this.host(), true);
     }
     this.setDrawer(false);
     const selected = this.session(id);
-    if (id && (selected?.unloaded || selected?.unreadable)) void this.retryConversation(id);
+    if (id && (selected?.unloaded || selected?.unreadable)) {
+      void this.retryConversation(id);
+    } else if (targetMessageId) {
+      this.applyPendingJumpIfReady();
+    }
     this.syncContinuationState();
   }
 
@@ -2793,30 +2923,123 @@ struct NativeChat {
     this.sidebarDrawerPosition = undefined;
     this.sidebarDrawerFirst = undefined;
     this.sidebarMatches = new Set<string>();
+    this.sidebarSearchHits = new Map<string, NativeSearchHit>();
     this.sidebarLimit = SIDEBAR_HISTORY_PAGE_SIZE;
     this.refreshSidebarResults();
     this.sidebarScroller.scrollEdge(Edge.Top);
     this.scheduleSidebarSearch();
   }
 
-  private scheduleSidebarSearch(): void {
-    const skipIds = new Set<string>();
-    const query = this.sidebarQuery;
-    if (query) {
-      const untitled = this.label('新对话', 'New chat').toLowerCase();
-      for (const session of this.history.sessions) {
-        const title = session.title ? session.title.toLowerCase() : untitled;
-        if (title.includes(query)) skipIds.add(session.id);
+  private scheduleSearchIndexBackfill(): void {
+    if (this.searchBackfillRunning || this.searchBackfillTimer >= 0) return;
+    this.searchBackfillTimer = setTimeout((): void => {
+      this.searchBackfillTimer = -1;
+      void this.runSearchIndexBackfill();
+    }, 1200);
+  }
+
+  private async runSearchIndexBackfill(): Promise<void> {
+    if (this.searchBackfillRunning || !this.loaded) return;
+    this.searchBackfillRunning = true;
+    try {
+      const context = this.host();
+      const indexed = await this.searchIndex.getIndexedTimestamps(context);
+      const snapshot = this.history.sessions.slice();
+      for (let i = 0; i < snapshot.length; i++) {
+        if (!this.loaded || this.deletingSessions) return;
+        const s = snapshot[i];
+        const indexedAt = indexed.get(s.id);
+        if (indexedAt !== undefined && indexedAt >= s.updatedAt) continue;
+        // Pause backfill while any AI response is actively streaming so rendering stays lock-free.
+        while (this.replies.length > 0) {
+          await new Promise<void>((resolve): void => { setTimeout(resolve, 600); });
+          if (!this.loaded || this.deletingSessions) return;
+        }
+        try {
+          const fullSession = (s.unloaded || s.unreadable)
+            ? await this.storage.loadConversation(context, s.id, true)
+            : s;
+          if (fullSession && !fullSession.unloaded && !fullSession.unreadable) {
+            await this.searchIndex.indexSessionIncremental(context, fullSession);
+          }
+        } catch {
+          // Skip corrupt individual session without interrupting backfill.
+        }
+        await new Promise<void>((resolve): void => { setTimeout(resolve, 30); });
       }
+    } finally {
+      this.searchBackfillRunning = false;
     }
-    this.sidebarSearch.schedule(this.history.sessions, query, (matches: Set<string>): void => {
-      this.sidebarMatches = matches;
+  }
+
+  private scheduleSidebarSearch(): void {
+    const query = this.sidebarQuery;
+    const gen = ++this.searchQueryGen;
+    this.sidebarSearch.cancel();
+    if (!query) {
+      this.sidebarMatches = new Set<string>();
+      this.sidebarSearchHits = new Map<string, NativeSearchHit>();
+      return;
+    }
+    const parsed = parseSearchQuery(query);
+    if (!parsed) return;
+    const context = this.host();
+    const sessionsSnapshot = this.history.sessions.slice();
+    const titleById = new Map<string, string>();
+    for (let i = 0; i < sessionsSnapshot.length; i++) {
+      titleById.set(sessionsSnapshot[i].id, sessionsSnapshot[i].title);
+    }
+
+    void (async (): Promise<void> => {
+      // 1. O(log N) inverted SQLite RDB FTS4 search (`order=desc` early termination)
+      const ftsHits = await this.searchIndex.search(
+        context,
+        query,
+        titleById,
+        (sessionId: string): Promise<NativeConversation | undefined> =>
+          this.storage.loadConversation(context, sessionId, true).catch((): undefined => undefined),
+        (): boolean => gen !== this.searchQueryGen,
+      );
+      if (gen !== this.searchQueryGen) return;
+
+      // 2. Supplement with in-memory loaded sessions + titles for un-backfilled sessions
+      const combinedHits = new Map<string, NativeSearchHit>(ftsHits);
+      for (let i = 0; i < sessionsSnapshot.length; i++) {
+        if (gen !== this.searchQueryGen) return;
+        const s = sessionsSnapshot[i];
+        const memHit = findInMemorySearchHit(s, parsed);
+        if (memHit) {
+          if (!memHit.isTitleHit || !combinedHits.has(s.id)) {
+            combinedHits.set(s.id, memHit);
+          }
+        }
+      }
+      if (gen !== this.searchQueryGen) return;
+
+      const matchedSet = new Set<string>();
+      combinedHits.forEach((_hit: NativeSearchHit, sid: string): void => { matchedSet.add(sid); });
+      this.sidebarSearchHits = combinedHits;
+      this.sidebarMatches = matchedSet;
       this.refreshSidebarResults();
-    }, (session: NativeConversation): Promise<NativeConversation> =>
-      this.storage.loadConversation(this.host(), session.id, true), skipIds,
-      (ids: string[], targetQuery: string): Promise<string[]> =>
-        this.storage.searchConversationMatches(this.host(), ids, targetQuery,
-          (loaded: NativeConversation): boolean => matchesSidebarBody(loaded, targetQuery)));
+
+      // 3. If background backfill hasn't finished yet, also run incremental fallback scan on remaining unloaded sessions
+      if (this.searchBackfillRunning) {
+        const skipIds = new Set<string>(matchedSet);
+        this.sidebarSearch.schedule(sessionsSnapshot, query, (extraMatches: Set<string>): void => {
+          if (gen !== this.searchQueryGen) return;
+          if (extraMatches.size > 0) {
+            const merged = new Set<string>(this.sidebarMatches);
+            extraMatches.forEach((id: string): void => { merged.add(id); });
+            this.sidebarMatches = merged;
+            this.refreshSidebarResults();
+          }
+        }, (session: NativeConversation): Promise<NativeConversation> =>
+          this.storage.loadConversation(context, session.id, true), skipIds,
+          (ids: string[], targetQuery: string): Promise<string[]> =>
+            this.storage.searchConversationMatches(context, ids, targetQuery,
+              (loaded: NativeConversation): boolean => matchesSidebarBody(loaded, targetQuery)));
+      }
+    })();
   }
 
   private refreshSidebarResults(): void {
@@ -2828,7 +3051,8 @@ struct NativeChat {
   }
 
   private updateSidebarRows(): void {
-    const rows = createSidebarRows(this.filteredSidebarGroups, this.sidebarLimit);
+    const rows = createSidebarRows(this.filteredSidebarGroups, this.sidebarLimit,
+      this.sidebarQuery ? this.sidebarSearchHits : undefined);
     if (this.renamingId) {
       const previous = this.sidebarRows.find((row: NativeSidebarRow): boolean => row.session?.id === this.renamingId);
       const editing = rows.find((row: NativeSidebarRow): boolean => row.session?.id === this.renamingId);
@@ -2990,7 +3214,12 @@ struct NativeChat {
         }
       }
       this.draftDirty = true;
-      if (deleteAll) await this.clearAllDrafts(context);
+      if (deleteAll) {
+        void this.searchIndex.clearAll(context);
+        await this.clearAllDrafts(context);
+      } else {
+        void this.searchIndex.markSessionsDeleted(context, ids);
+      }
     } finally {
       this.deletingSessions = false;
       this.deletingSessionIds.clear();
@@ -5156,11 +5385,48 @@ struct NativeChat {
     this.resumeReplyInPlace(session, failed, config);
   }
 
-  private retry(message: NativeConversationMessage): void {
+  private countFollowingRoundsAfter(messageId: string): number {
+    const path = this.messages();
+    const idx = path.findIndex((item: NativeConversationMessage): boolean => item.id === messageId);
+    if (idx < 0 || idx >= path.length - 1) return 0;
+    let userTurns = 0;
+    for (let i = idx + 1; i < path.length; i++) {
+      if (path[i].role === 'user') userTurns += 1;
+    }
+    return userTurns > 0 ? userTurns : 1;
+  }
+
+  private performRetry(message: NativeConversationMessage): void {
     const session = this.session();
     if (session && this.startReply(session, message.parentId)) {
       this.stopReadAloud();
     }
+  }
+
+  private retry(message: NativeConversationMessage): void {
+    const session = this.session();
+    if (!session) return;
+    const followingRounds = this.countFollowingRoundsAfter(message.id);
+    if (followingRounds <= 0) {
+      this.performRetry(message);
+      return;
+    }
+    const targetSessionId = session.id;
+    void this.getUIContext().getPromptAction().showDialog({
+      title: this.label('重新生成该历史回复？', 'Regenerate earlier reply?'),
+      message: this.label(
+        `该条回复下方还有 ${followingRounds} 轮后续对话。重新生成将创建新分支并暂时折叠后续内容（原剧情不会丢失，随时可点击消息下方的「< 1/2 >」切回原分支）。`,
+        `There are ${followingRounds} later turn(s) below this reply. Regenerating creates a new branch and temporarily hides later turns (nothing is lost — tap "< 1/2 >" below the message anytime to switch back).`
+      ),
+      buttons: [
+        { text: this.label('取消', 'Cancel'), color: '#61666B' },
+        { text: this.label('继续重新生成', 'Regenerate'), color: '#2563EB' },
+      ],
+    }).then((res) => {
+      if (res.index !== 1) return;
+      if (this.session()?.id !== targetSessionId) return;
+      this.performRetry(message);
+    }).catch(() => {});
   }
 
   private openMessageEditor(message: NativeConversationMessage): void {
@@ -5739,8 +6005,10 @@ struct NativeChat {
 
   private scrollActiveChatToTop(): void {
     this.followLatest = false;
-    if (this.earlierCount > 0) {
+    if (this.earlierCount > 0 || this.customWindowStart >= 0) {
       this.rangeFromTop = true;
+      this.customWindowStart = -1;
+      this.customWindowEnd = -1;
       this.messageLimit = CHAT_PAGE_SIZE;
       this.updateMessageWindow();
       this.restoreListPosition(0, 0);
@@ -7441,6 +7709,7 @@ struct NativeChat {
       if (settingsFile) this.historyImportProgress = '';
       this.committingHistoryImport = false;
       this.backupBusy = false;
+      this.scheduleSearchIndexBackfill();
       this.trimConversationCache();
     }
   }
@@ -7586,6 +7855,7 @@ struct NativeChat {
       }
       this.committingHistoryImport = false;
       this.backupBusy = false;
+      this.scheduleSearchIndexBackfill();
       this.trimConversationCache();
     }
   }
@@ -7768,6 +8038,7 @@ struct NativeChat {
       }
       this.committingHistoryImport = false;
       this.backupBusy = false;
+      this.scheduleSearchIndexBackfill();
       this.shareImportStage = '';
       if (lateChanges) void this.save();
       this.trimConversationCache();
@@ -8766,8 +9037,17 @@ struct NativeChat {
       Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.SpaceBetween, alignItems: ItemAlign.Center,
         space: { main: LengthMetrics.vp(10), cross: LengthMetrics.vp(10) } }) {
         Column({ space: 6 }) {
-          Text(this.label('DeepSeek API 账号', 'DeepSeek API Account')).fontSize(this.appFontSize(14))
-            .fontWeight(FontWeight.Medium).fontColor($r('app.color.native_chat_primary'))
+          Row({ space: 6 }) {
+            if (this.account) {
+              Image($r('app.media.native_deepseek_logo'))
+                .width(22).height(22).borderRadius(11).objectFit(ImageFit.Cover)
+                .border({ width: 0.75, color: $r('app.color.native_chat_stroke') })
+                .draggable(false).accessibilityLevel('no')
+            }
+            Text(this.label('DeepSeek API 账号', 'DeepSeek API Account')).fontSize(this.appFontSize(14))
+              .fontWeight(FontWeight.Medium).fontColor($r('app.color.native_chat_primary'))
+          }
+          .alignItems(VerticalAlign.Center)
           if (this.account) {
             Text(this.accountToken() ? this.label(`当前生效：${this.account.label}`, `Active: ${this.account.label}`) :
               (this.isUsingRankAIFree() ?
@@ -9284,6 +9564,7 @@ struct NativeChat {
       return;
     }
     this.history = renameConversation(this.history, id, trimmed);
+    void this.searchIndex.indexSessionTitleOnly(this.host(), id, trimmed, Date.now());
     void this.save();
   }
 
@@ -9483,22 +9764,56 @@ struct NativeChat {
               Image($r('app.media.native_pin')).width(13).height(13).margin({ right: 5 }).opacity(0.85)
                 .colorFilter(nativeIconTint($r('app.color.native_chat_blue_text'))).draggable(false).accessibilityLevel('no')
             }
-            Text(this.sidebarSessionTitle(session.title)).fontSize(this.appFontSize(this.wide() ? 14 : 16)).layoutWeight(1).maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-              .fontColor(session.id === this.history.activeId ?
-                $r('app.color.native_chat_blue_text') : $r('app.color.native_chat_primary'))
+            Column({ space: 2 }) {
+              if (session.searchHit && session.searchHit.isTitleHit && session.searchHit.highlightEnd > session.searchHit.highlightStart) {
+                Text() {
+                  Span(session.searchHit.snippet.slice(0, session.searchHit.highlightStart))
+                  Span(session.searchHit.snippet.slice(session.searchHit.highlightStart, session.searchHit.highlightEnd))
+                    .fontColor($r('app.color.native_chat_blue_text'))
+                    .fontWeight(FontWeight.SemiBold)
+                  Span(session.searchHit.snippet.slice(session.searchHit.highlightEnd))
+                }
+                .fontSize(this.appFontSize(this.wide() ? 14 : 16)).width('100%').maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .fontColor(session.id === this.history.activeId ?
+                  $r('app.color.native_chat_blue_text') : $r('app.color.native_chat_primary'))
+              } else {
+                Text(this.sidebarSessionTitle(session.title)).fontSize(this.appFontSize(this.wide() ? 14 : 16)).width('100%').maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .fontColor(session.id === this.history.activeId ?
+                    $r('app.color.native_chat_blue_text') : $r('app.color.native_chat_primary'))
+              }
+              if (session.searchHit && !session.searchHit.isTitleHit && session.searchHit.snippet.length > 0) {
+                Text() {
+                  Span(session.searchHit.snippet.slice(0, session.searchHit.highlightStart))
+                  Span(session.searchHit.snippet.slice(session.searchHit.highlightStart, session.searchHit.highlightEnd))
+                    .fontColor($r('app.color.native_chat_blue_text'))
+                    .fontWeight(FontWeight.SemiBold)
+                  Span(session.searchHit.snippet.slice(session.searchHit.highlightEnd))
+                }
+                .fontSize(this.appFontSize(12))
+                .fontColor($r('app.color.native_chat_secondary'))
+                .width('100%')
+                .maxLines(2)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+              }
+            }
+            .layoutWeight(1)
+            .alignItems(HorizontalAlign.Start)
           }
-          .height('100%').layoutWeight(1).focusable(true)
+          .constraintSize({ minHeight: this.wide() ? 28 : 32 }).layoutWeight(1).focusable(true)
           .onClick(() => {
             triggerNativeHaptic('selection');
-            this.activate(session.id);
+            const targetMsg = session.searchHit && !session.searchHit.isTitleHit ? (session.searchHit.messageId ?? '') : '';
+            this.activate(session.id, targetMsg);
           })
           .bindContextMenu(this.sessionMenu(session), ResponseType.LongPress)
           if (session.id === this.history.activeId || this.wide()) {
             this.sidebarMenuTrigger(session, this.sidebarMenuAnchorInset())
           }
         }
-        .height(this.wide() ? 40 : 44).width('100%').padding({ left: this.wide() ? 10 : 12, right: SIDEBAR_ROW_END_PADDING })
+        .constraintSize({ minHeight: this.wide() ? 40 : 44 }).width('100%')
+        .padding({ left: this.wide() ? 10 : 12, right: SIDEBAR_ROW_END_PADDING, top: 6, bottom: 6 })
         .borderRadius(this.wide() ? 12 : 16)
         .backgroundColor(session.id === this.history.activeId ?
           $r('app.color.native_chat_active_session') : Color.Transparent)
@@ -9771,9 +10086,12 @@ struct NativeChat {
           } else {
             Row({ space: 10 }) {
               Row({ space: 10 }) {
-                Image(this.isUsingRankAIFree() ? this.rankChordAvatarSource() : $r('app.media.native_welcome_logo'))
-                  .alt($r('app.media.native_welcome_logo'))
+                Image(this.isUsingRankAIFree()
+                  ? this.rankChordAvatarSource()
+                  : (this.accountToken() ? $r('app.media.native_deepseek_logo') : $r('app.media.native_welcome_logo')))
+                  .alt(this.accountToken() ? $r('app.media.native_deepseek_logo') : $r('app.media.native_welcome_logo'))
                   .width(34).height(34).borderRadius(17).objectFit(ImageFit.Cover)
+                  .border({ width: !this.isUsingRankAIFree() && !!this.accountToken() ? 0.75 : 0, color: $r('app.color.native_chat_stroke') })
                   .draggable(false).accessibilityLevel('no')
                 Text(this.sidebarProfileName()).fontSize(this.appFontSize(15.5)).fontWeight(FontWeight.Medium)
                   .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).fontColor($r('app.color.native_chat_primary'))
@@ -9953,6 +10271,12 @@ struct NativeChat {
               }
             }
             .width('100%')
+            .borderRadius(10)
+            .backgroundColor(
+              this.blinkingJumpMessageId === row.message.id && this.blinkingJumpPhaseOn
+                ? 'rgba(37, 99, 235, 0.14)'
+                : Color.Transparent
+            )
           }
         }
       }, (row: NativeMessageRow): string => row.key.toString())
@@ -9967,7 +10291,11 @@ struct NativeChat {
       if (this.history.activeId === id) this.firstVisibleRow = start;
     })
     .onAppear(() => {
-      if (this.history.activeId === id) this.scrollToLatest();
+      if (this.history.activeId === id) {
+        if (!this.applyPendingJumpIfReady()) {
+          this.scrollToLatest();
+        }
+      }
     })
     .onScrollFrameBegin((offset: number, _state: ScrollState): OnScrollFrameBeginHandlerResult => {
       if (this.isPushingUpNewChat || (this.pullUpActive && offset > 0)) {

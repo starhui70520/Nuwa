@@ -1034,6 +1034,16 @@ object ClassicWebViewIcons {
         }.build()
     }
 
+    @Volatile
+    private var prewarmed = false
+
+    /** Pre-parses all SVG ImageVectors off the main thread before switching to Classic UI. */
+    fun prewarm() {
+        if (prewarmed) return
+        allForVerification()
+        prewarmed = true
+    }
+
     /** All icons exported for unit test verification (ensures zero malformed SVG paths). */
     fun allForVerification(): List<ImageVector> = listOf(
         NativeMenu20,

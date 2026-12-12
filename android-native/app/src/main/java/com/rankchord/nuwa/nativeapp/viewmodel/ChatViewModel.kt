@@ -3,6 +3,8 @@ package com.rankchord.nuwa.nativeapp.viewmodel
 import android.app.Application
 import android.content.Intent
 import android.net.Uri
+import android.os.CancellationSignal
+import android.os.Process
 import android.provider.OpenableColumns
 import androidx.compose.runtime.Immutable
 import androidx.core.content.FileProvider
@@ -12,6 +14,10 @@ import com.rankchord.nuwa.nativeapp.data.AppLogLevel
 import com.rankchord.nuwa.nativeapp.data.AppLogStore
 import com.rankchord.nuwa.nativeapp.data.ChatDatabase
 import com.rankchord.nuwa.nativeapp.data.LocationCatalog
+import com.rankchord.nuwa.nativeapp.data.SearchHit
+import com.rankchord.nuwa.nativeapp.data.SearchIndexDatabase
+import com.rankchord.nuwa.nativeapp.data.SearchTokenizer
+import com.rankchord.nuwa.nativeapp.data.SessionPersistenceCoordinator
 import com.rankchord.nuwa.nativeapp.data.SettingsPrefs
 import com.rankchord.nuwa.nativeapp.i18n.L10n
 import com.rankchord.nuwa.nativeapp.model.ApiProtocol
@@ -35,8 +41,11 @@ import com.rankchord.nuwa.nativeapp.model.RecalledMemory
 import com.rankchord.nuwa.nativeapp.model.ReplyBlock
 import com.rankchord.nuwa.nativeapp.model.ReplyPresentation
 import com.rankchord.nuwa.nativeapp.model.ReplyStatus
+import com.rankchord.nuwa.nativeapp.model.ReplyStep
 import com.rankchord.nuwa.nativeapp.model.SessionImportOutcome
 import com.rankchord.nuwa.nativeapp.model.SessionSummary
+import com.rankchord.nuwa.nativeapp.model.UiStyle
+import com.rankchord.nuwa.nativeapp.ui.components.ClassicWebViewIcons
 import com.rankchord.nuwa.nativeapp.ui.components.DrawerRowsSnapshot
 import com.rankchord.nuwa.nativeapp.ui.components.buildDrawerRowsSnapshot
 import com.rankchord.nuwa.nativeapp.ui.components.parseMarkdownBlocksCached
@@ -92,6 +101,7 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 @Immutable
 data class ActiveTimeline(
@@ -132,6 +142,7 @@ data class DrawerUiState(
     val searchQuery: String = "",
     val isSearching: Boolean = false,
     val totalSessionCount: Int = 0,
+    val searchHitsBySessionId: Map<String, SearchHit> = emptyMap(),
 )
 
 @Immutable
@@ -145,7 +156,11 @@ data class ChatUiState(
     val activeSessionLoading: Boolean = false,
     val activeSessionLoadFailed: Boolean = false,
     val activeTimeline: ActiveTimeline? = null,
+    val pendingJumpMessageId: String? = null,
+    val pendingJumpQuery: String? = null,
+    val pendingJumpToken: Long = 0L,
     val isGenerating: Boolean = false,
+    val streamingSessionId: String? = null,
     val compactingProgress: Map<String, CompactionProgress> = emptyMap(),
     val importingHistory: Boolean = false,
     val importProgress: ImportProgress? = null,
@@ -159,11 +174,13 @@ data class ChatUiState(
     val checkingUpdate: Boolean = false,
     val downloadingUpdate: Boolean = false,
     val updateDownloadProgress: Float = 0f,
+    val switchingUiStyleTarget: UiStyle? = null,
 )
 
 class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private val appContext = application.applicationContext
     val db = ChatDatabase(appContext)
+    val searchIndex = SearchIndexDatabase(appContext)
     val prefs = SettingsPrefs(appContext)
     val logStore = AppLogStore(appContext)
     val attachmentStore = AttachmentStore(appContext)
@@ -203,6 +220,10 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private var catalogSummaries: List<SessionSummary> = emptyList()
     private var catalogById: HashMap<String, SessionSummary> = HashMap()
     private var searchMatchedIdsCache: Set<String>? = null
+    private var searchHitsCache: Map<String, SearchHit> = emptyMap()
+    @Volatile
+    private var activeSearchSignal: CancellationSignal? = null
+    private var searchBackfillJob: Job? = null
     private var drawerSnapshotVersion = 0L
     private var drawerRebuildJob: Job? = null
 
@@ -221,8 +242,12 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private var lastBalanceFetchMs = 0L
     private var lastAutoUpdateCheckMs = 0L
 
+    /** Holds the full ChatSession of an actively streaming session while the user browses another chat or welcome screen. */
+    private val streamingSessions = ConcurrentHashMap<String, ChatSession>()
+
     private fun loadedSessionById(sessionId: String): ChatSession? =
         _uiState.value.activeSession?.takeIf { it.id == sessionId && it.hasLoadedMessages }
+            ?: streamingSessions[sessionId]?.takeIf { it.hasLoadedMessages }
 
     private fun filterSummariesForDrawer(
         summaries: List<SessionSummary>,
@@ -282,6 +307,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         locale: AppLocale,
         activeSessionId: String? = _drawerState.value.activeSessionId,
         isSearching: Boolean = _drawerState.value.isSearching,
+        searchHits: Map<String, SearchHit> = searchHitsCache,
     ) {
         drawerRebuildJob?.cancel()
         val version = ++drawerSnapshotVersion
@@ -294,6 +320,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 searchQuery = query,
                 isSearching = isSearching,
                 totalSessionCount = summaries.size,
+                searchHitsBySessionId = if (query.isBlank()) emptyMap() else searchHits,
             )
             return
         }
@@ -305,6 +332,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 searchQuery = query,
                 isSearching = isSearching,
                 totalSessionCount = summaries.size,
+                searchHitsBySessionId = if (query.isBlank()) emptyMap() else searchHits,
             )
         }
         drawerRebuildJob = viewModelScope.launch(Dispatchers.Default) {
@@ -316,6 +344,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     cur.copy(
                         snapshot = snap,
                         totalSessionCount = summaries.size,
+                        searchHitsBySessionId = if (query.isBlank()) emptyMap() else searchHits,
                     )
                 }
             }
@@ -324,85 +353,107 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     private val dbWriteDispatcher = Dispatchers.IO.limitedParallelism(1)
-    private val persistScope = CoroutineScope(SupervisorJob() + dbWriteDispatcher)
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    private val searchWriteDispatcher = Dispatchers.IO.limitedParallelism(1)
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    private val searchQueryDispatcher = Dispatchers.IO.limitedParallelism(2)
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     private val streamWorkDispatcher = Dispatchers.Default.limitedParallelism(1)
-    private val pendingDbSaves = java.util.concurrent.ConcurrentHashMap<String, ChatSession>()
-    private val dbSaveScheduled = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val activeStreamGeneration = AtomicLong(0L)
     @Volatile
     private var streamingSessionId: String? = null
+    @Volatile
+    private var activeStreamAssistantId: String? = null
+    @Volatile
+    private var activeStreamBaseSeq: Long = 0L
+    private val lastPersistErrorToastMs = AtomicLong(0L)
 
-    private fun drainPendingDbSavesNow() {
-        while (true) {
-            val keys = pendingDbSaves.keys.toList()
-            if (keys.isEmpty()) break
-            for (k in keys) {
-                val latest = pendingDbSaves.remove(k) ?: continue
-                runCatching { db.saveSession(latest) }.onFailure { err ->
-                    logStore.record(AppLogLevel.ERROR, "chatDb.save", "session=$k: ${err.message}")
+    private val persistence = SessionPersistenceCoordinator(
+        writerDispatcher = dbWriteDispatcher,
+        saveSession = { sess, _ ->
+            // Primary chat DB skips the legacy linear `session_search` write; dedicated `nuwa_search_index.db`
+            // performs O(delta) inverted FTS4 indexing asynchronously with zero WAL lock contention!
+            db.saveSession(sess, updateSearchIndex = false)
+        },
+        checkpointWal = { truncate ->
+            db.checkpointWal(truncate = truncate)
+        },
+        onPersistError = { sid, err, failCount ->
+            logStore.record(
+                AppLogLevel.ERROR,
+                "chatDb.save",
+                "session=$sid attempt=$failCount: ${err.javaClass.simpleName}: ${err.message}",
+            )
+            val now = System.currentTimeMillis()
+            val prev = lastPersistErrorToastMs.get()
+            if (failCount >= 2 && now - prev >= 12_000L && lastPersistErrorToastMs.compareAndSet(prev, now)) {
+                viewModelScope.launch(Dispatchers.Main) {
+                    val isEn = _uiState.value.settings.locale == AppLocale.EN_US
+                    showToast(
+                        if (isEn) {
+                            "Local save failed — retrying automatically (please check device storage)"
+                        } else {
+                            "本地对话保存异常，正在自动重试（请检查手机存储空间）"
+                        }
+                    )
                 }
             }
-        }
-    }
+        },
+    )
 
-    private fun scheduleSessionPersist(session: ChatSession) {
-        pendingDbSaves[session.id] = session
-        if (dbSaveScheduled.compareAndSet(false, true)) {
-            persistScope.launch {
-                try {
-                    drainPendingDbSavesNow()
-                } finally {
-                    dbSaveScheduled.set(false)
-                    if (pendingDbSaves.isNotEmpty()) {
-                        val remaining = pendingDbSaves.keys.firstOrNull()?.let { pendingDbSaves[it] }
-                        if (remaining != null) scheduleSessionPersist(remaining)
-                    }
-                }
-            }
-        }
-    }
+    private fun scheduleSessionPersist(session: ChatSession): Long =
+        persistence.enqueueCommit(session)
 
-    private fun buildLiveCheckpointSession(sessionId: String, liveMsg: ChatMessage): ChatSession? {
+    private fun buildLiveCheckpointSession(
+        sessionId: String,
+        liveMsg: ChatMessage,
+        expectedAssistantId: String,
+    ): ChatSession? {
+        if (liveMsg.id != expectedAssistantId) return null
         val cur = loadedSessionById(sessionId) ?: return null
-        val persistedMsg = liveMsg.copy(status = ReplyStatus.STOPPED)
-        val hasTarget = cur.messages.any { it.id == persistedMsg.id }
-        val nextMsgs = if (hasTarget) {
-            cur.messages.map { if (it.id == persistedMsg.id) persistedMsg else it }
-        } else {
-            cur.messages + persistedMsg
+        var matched = false
+        val nextMsgs = cur.messages.map { existing ->
+            // CRITICAL SAFETY GUARD: only checkpoint an actively live message of the same ID,
+            // never overwrite an already-finalized reply or append a foreign message, and always
+            // preserve tree pointers (`parentId`, `selectedChildId`)!
+            if (existing.id == expectedAssistantId && existing.status.isLive) {
+                matched = true
+                liveMsg.copy(
+                    parentId = existing.parentId,
+                    selectedChildId = existing.selectedChildId,
+                    status = ReplyStatus.STOPPED,
+                )
+            } else {
+                existing
+            }
         }
+        if (!matched) return null
         return cur.copy(messages = nextMsgs, updatedAt = System.currentTimeMillis())
     }
 
     /**
-     * Crash-safe lifecycle flush invoked on Activity `onStop()` and ViewModel `onCleared()`:
-     * snapshots any actively streaming reply (marked STOPPED on disk so users can resume cleanly after kill)
-     * and drains `pendingDbSaves` to SQLite WAL before the OS can suspend or reclaim the process.
+     * Crash-safe lifecycle flush invoked on Activity `onPause()`, `onStop()`, and ViewModel `onCleared()`:
+     * snapshots any actively streaming reply (marked STOPPED on disk so users can resume cleanly after kill),
+     * drains all queued/failed saves to SQLite WAL, and checkpoints dirty WAL frames into the main DB file.
      */
     fun flushPersistenceForBackground(blocking: Boolean = false) {
+        val gen = activeStreamGeneration.get()
         val live = _liveReply.value
-        val activeStreamSid = streamingSessionId ?: _uiState.value.activeSessionId
-        if (live != null && activeStreamSid != null) {
-            buildLiveCheckpointSession(activeStreamSid, live)?.let { snap ->
-                pendingDbSaves[snap.id] = snap
+        val activeStreamSid = streamingSessionId
+        val activeAssistantId = activeStreamAssistantId
+        val baseSeq = activeStreamBaseSeq
+        if (_uiState.value.isGenerating &&
+            live != null &&
+            activeStreamSid != null &&
+            activeAssistantId != null &&
+            live.id == activeAssistantId &&
+            activeStreamGeneration.get() == gen
+        ) {
+            buildLiveCheckpointSession(activeStreamSid, live, activeAssistantId)?.let { snap ->
+                persistence.enqueueCheckpoint(snap, expectedCommitSeq = baseSeq)
             }
         }
-        if (pendingDbSaves.isEmpty() && !dbSaveScheduled.get()) return
-        if (blocking) {
-            runBlocking {
-                withTimeoutOrNull(2500L) {
-                    withContext(dbWriteDispatcher) {
-                        drainPendingDbSavesNow()
-                        db.checkpointWalPassive()
-                    }
-                }
-            }
-        } else {
-            persistScope.launch {
-                drainPendingDbSavesNow()
-                db.checkpointWalPassive()
-            }
-        }
+        persistence.flush(blocking = blocking, truncateWal = false)
     }
 
     init {
@@ -484,6 +535,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 if (msg != null) showToast(msg)
             }
+            triggerSearchIndexBackfill()
             syncOnForeground(silentUpdate = true)
         }
     }
@@ -491,6 +543,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     // MARK: - Lifecycle & Foreground Sync
 
     fun onForeground() {
+        persistence.retryFailedNow()
         viewModelScope.launch {
             syncOnForeground(silentUpdate = true)
         }
@@ -559,6 +612,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                             historyLoadFailed = false,
                         )
                     }
+                    triggerSearchIndexBackfill()
                 }
             } catch (e: Exception) {
                 logStore.record(AppLogLevel.ERROR, "chatStore.load", e.message ?: "load failed")
@@ -569,17 +623,38 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun selectSession(id: String) {
+    fun selectSession(id: String, targetMessageId: String? = null, targetQuery: String? = null) {
+        val effectiveQuery = (targetQuery ?: _drawerState.value.searchQuery)
+            .trim()
+            .takeIf { it.isNotEmpty() }
         val st = _uiState.value
-        if (st.activeSessionId == id && !st.activeSessionLoadFailed) return
+        if (st.activeSessionId == id && !st.activeSessionLoadFailed) {
+            if (targetMessageId != null) {
+                _uiState.update {
+                    it.copy(
+                        pendingJumpMessageId = targetMessageId,
+                        pendingJumpQuery = effectiveQuery,
+                        pendingJumpToken = it.pendingJumpToken + 1L,
+                    )
+                }
+            }
+            return
+        }
         saveCurrentDraftToMemory()
-        stopGenerating()
+        // Keep any actively streaming session running in background (1:1 parity with legacy WebView & HarmonyOS!)
+        // instead of aborting a novel chapter mid-token when the user checks another chat.
+        st.activeSession?.takeIf { it.hasLoadedMessages && it.id == streamingSessionId }?.let { activeStreaming ->
+            streamingSessions[activeStreaming.id] = activeStreaming
+        }
         speechService.stopSpeaking()
 
         val alreadyLoaded = st.activeSession?.takeIf { it.id == id && it.hasLoadedMessages }
+            ?: streamingSessions[id]?.takeIf { it.hasLoadedMessages }
+            ?: persistence.peekLatestSession(id)
         val meta = catalogById[id]
-        val initialSession = alreadyLoaded ?: meta?.toMetadataSession()
-        val nextTimeline = if (alreadyLoaded != null) buildTimeline(alreadyLoaded) else null
+        val initialSession = alreadyLoaded?.let { loaded -> meta?.let { loaded.applyMetadataFrom(it.toMetadataSession()) } ?: loaded }
+            ?: meta?.toMetadataSession()
+        val nextTimeline = if (initialSession != null && initialSession.hasLoadedMessages) buildTimeline(initialSession) else null
 
         _drawerState.update { if (it.activeSessionId == id) it else it.copy(activeSessionId = id) }
         _composerDraft.value = ComposerDraftState(
@@ -593,6 +668,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 activeSessionLoading = initialSession != null && !initialSession.hasLoadedMessages,
                 activeSessionLoadFailed = false,
                 activeTimeline = nextTimeline,
+                pendingJumpMessageId = targetMessageId,
+                pendingJumpQuery = if (targetMessageId != null) effectiveQuery else null,
+                pendingJumpToken = if (targetMessageId != null) it.pendingJumpToken + 1L else it.pendingJumpToken,
             )
         }
 
@@ -600,7 +678,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             loadSessionJob?.cancel()
             loadSessionJob = viewModelScope.launch(Dispatchers.IO) {
                 try {
-                    val loaded = db.loadSession(id) ?: throw IllegalStateException("Session missing")
+                    val loaded = persistence.peekLatestSession(id)
+                        ?: persistence.runSerializedRead { db.loadSession(id) }
+                        ?: throw IllegalStateException("Session missing")
                     val merged = catalogById[id]?.let { loaded.applyMetadataFrom(it.toMetadataSession()) } ?: loaded
                     val timeline = buildTimeline(merged, prewarmInitialWindow = true)
                     withContext(Dispatchers.Main) {
@@ -634,11 +714,20 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         selectSession(id)
     }
 
+    fun consumePendingJump() {
+        if (_uiState.value.pendingJumpMessageId != null || _uiState.value.pendingJumpQuery != null) {
+            _uiState.update { it.copy(pendingJumpMessageId = null, pendingJumpQuery = null) }
+        }
+    }
+
     fun newChat(silentIfAlreadyNew: Boolean = false) {
         saveCurrentDraftToMemory()
-        stopGenerating()
-        speechService.stopSpeaking()
         val cur = _uiState.value
+        // Preserve any ongoing stream in background when starting or peeking at a new chat.
+        cur.activeSession?.takeIf { it.hasLoadedMessages && it.id == streamingSessionId }?.let { activeStreaming ->
+            streamingSessions[activeStreaming.id] = activeStreaming
+        }
+        speechService.stopSpeaking()
         val alreadyEmpty = cur.activeSessionId == null || (cur.activeSession?.hasLoadedMessages == true && cur.activeSession.messages.isEmpty())
         _drawerState.update { if (it.activeSessionId == null) it else it.copy(activeSessionId = null) }
         _composerDraft.value = ComposerDraftState(
@@ -699,6 +788,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         val next = if (prev.isBlank()) clean else "$prev $clean"
         updateComposerText(next)
         val st = _uiState.value
+        if (warnIfOtherSessionGenerating(st)) return
         if (_composerDraft.value.canSend(st.isGenerating, st.importingHistory)) {
             sendCurrentDraft()
         }
@@ -869,8 +959,24 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     // MARK: - Branching Chat Actions (Send / Edit / Regenerate / Continue / Select Version)
 
+    private fun warnIfOtherSessionGenerating(st: ChatUiState): Boolean {
+        if (!st.isGenerating) return false
+        if (st.streamingSessionId != null && st.streamingSessionId != st.activeSessionId) {
+            showToast(
+                if (st.settings.locale == AppLocale.EN_US) {
+                    "Another chat is still generating in the background. Please wait or switch back to stop it."
+                } else {
+                    "原对话正在后台生成，请稍候完成或切回停止"
+                }
+            )
+        }
+        return true
+    }
+
     fun sendCurrentDraft() {
         val st = _uiState.value
+        if (st.activeSession?.hasLoadedMessages == false) return
+        if (warnIfOtherSessionGenerating(st)) return
         val draftNow = _composerDraft.value
         if (!draftNow.canSend(st.isGenerating, st.importingHistory)) return
         if (!st.settings.hasActiveCredential) {
@@ -937,7 +1043,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     fun editUserMessage(messageId: String, newContent: String) {
         val st = _uiState.value
-        if (st.isGenerating) return
+        if (warnIfOtherSessionGenerating(st)) return
         val session = st.activeSession?.takeIf { it.hasLoadedMessages } ?: return
         val path = session.visibleMessages()
         val idx = path.indexOfFirst { it.id == messageId && it.role == "user" }
@@ -987,7 +1093,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     fun regenerateReply(assistantMessageId: String? = null) {
         val st = _uiState.value
-        if (st.isGenerating) return
+        if (warnIfOtherSessionGenerating(st)) return
         val session = st.activeSession?.takeIf { it.hasLoadedMessages } ?: return
         val path = session.visibleMessages()
         val targetIdx = if (assistantMessageId != null) {
@@ -1032,7 +1138,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     fun continueReply(assistantMessageId: String) {
         val st = _uiState.value
-        if (st.isGenerating) return
+        if (warnIfOtherSessionGenerating(st)) return
         val session = st.activeSession?.takeIf { it.hasLoadedMessages } ?: return
         val path = session.visibleMessages()
         val idx = path.indexOfFirst { it.id == assistantMessageId }
@@ -1062,26 +1168,37 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     fun selectVersion(messageId: String) {
         val st = _uiState.value
-        if (st.isGenerating) return
+        if (st.isGenerating && st.streamingSessionId == st.activeSessionId) return
         val session = st.activeSession?.takeIf { it.hasLoadedMessages } ?: return
         val updated = session.selectVersion(messageId)
         commitSessionUpdate(updated)
     }
 
     fun stopGenerating() {
+        // Invalidate current stream generation FIRST so any in-flight background worker / trailing flush
+        // on `streamWorkDispatcher` is strictly prevented from resurrecting `_liveReply` or enqueueing checkpoints!
+        activeStreamGeneration.incrementAndGet()
         streamJob?.cancel()
         streamJob = null
         val live = _liveReply.value
+        val targetSid = streamingSessionId ?: _uiState.value.activeSessionId
+        val targetAid = activeStreamAssistantId
+        streamingSessionId = null
+        activeStreamAssistantId = null
         _liveReply.value = null
-        val activeId = _uiState.value.activeSessionId
-        if (activeId != null) {
-            val session = loadedSessionById(activeId)
+        if (targetSid != null) {
+            val session = loadedSessionById(targetSid)
+            streamingSessions.remove(targetSid)
             if (session != null) {
                 var changed = false
                 val nextMsgs = session.messages.map { m ->
-                    if (live != null && m.id == live.id) {
+                    if (live != null && m.id == live.id && (targetAid == null || m.id == targetAid) && m.status.isLive) {
                         changed = true
-                        live.copy(status = ReplyStatus.STOPPED)
+                        live.copy(
+                            parentId = m.parentId,
+                            selectedChildId = m.selectedChildId,
+                            status = ReplyStatus.STOPPED,
+                        )
                     } else if (m.isStreaming) {
                         changed = true
                         m.copy(status = ReplyStatus.STOPPED)
@@ -1092,9 +1209,10 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         }
-        if (_uiState.value.isGenerating) {
-            _uiState.update { it.copy(isGenerating = false) }
-            releaseKeepAlive()
+        if (_uiState.value.isGenerating || _uiState.value.streamingSessionId != null) {
+            val wasGenerating = _uiState.value.isGenerating
+            _uiState.update { it.copy(isGenerating = false, streamingSessionId = null) }
+            if (wasGenerating) releaseKeepAlive()
         }
     }
 
@@ -1109,10 +1227,18 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         latestReminder: String?,
         wantsTitle: Boolean,
     ) {
+        val generation = activeStreamGeneration.incrementAndGet()
         streamJob?.cancel()
         streamingSessionId = sessionId
-        _uiState.update { it.copy(isGenerating = true) }
-        acquireKeepAlive()
+        activeStreamAssistantId = assistantId
+        activeStreamBaseSeq = persistence.currentCommitSeq(sessionId)
+        loadedSessionById(sessionId)?.let { streamingSessions[sessionId] = it }
+        _liveReply.value = null
+        val wasGenerating = _uiState.value.isGenerating
+        _uiState.update { it.copy(isGenerating = true, streamingSessionId = sessionId) }
+        if (!wasGenerating) {
+            acquireKeepAlive()
+        }
 
         streamJob = viewModelScope.launch {
             var currentHistory = history
@@ -1132,6 +1258,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                         runCompactionInternal(sessionId, isAuto = true, purgeDisabled = false)
                     }
                 }
+                if (activeStreamGeneration.get() != generation) return@launch
 
                 // 2. Pure-local 0ms historical detail recall over active compactions
                 val latestSession = loadedSessionById(sessionId)
@@ -1181,6 +1308,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                         currentHistory = refreshedPair.first
                         currentQuestion = refreshedPair.second
                     } catch (authOrQuotaEx: AiStreamException) {
+                        if (activeStreamGeneration.get() != generation) return@launch
                         logStore.record(AppLogLevel.ERROR, "attachment.prepare", authOrQuotaEx.message ?: "upload auth error")
                         _liveReply.value = null
                         commitLiveReply(
@@ -1252,6 +1380,10 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
                         // Execute SSE collection, StringBuilder buffering & snapshot materialization off Main Thread
                         // (Dispatchers.Default) so long 10,000-char novel streams cause ZERO Main-Thread GC/copy stalls!
+                        val streamCommitSeq = persistence.currentCommitSeq(sessionId)
+                        if (activeStreamGeneration.get() == generation) {
+                            activeStreamBaseSeq = streamCommitSeq
+                        }
                         val isSmoothMode = settings.visualEffectMode == com.rankchord.nuwa.nativeapp.model.VisualEffectMode.SMOOTH
                         withContext(streamWorkDispatcher) {
                             val liveBlocks = localDraft.blocks.toMutableList()
@@ -1451,25 +1583,33 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                                 if (_liveReply.value == null || elapsed >= throttleMs) {
                                     trailingFlushJob?.cancel()
                                     trailingFlushJob = null
+                                    if (activeStreamGeneration.get() != generation) return@collect
                                     lastPublishMs = nowMs
                                     localDraft = materializeDraft()
+                                    if (activeStreamGeneration.get() != generation) return@collect
                                     _liveReply.value = localDraft
                                     val sinceCkptMs = nowMs - lastCheckpointMs
                                     val deltaChars = streamedCharCount - lastCheckpointChars
                                     if (receivedContent && (sinceCkptMs >= 3000L || (deltaChars >= 600 && sinceCkptMs >= 1500L))) {
                                         lastCheckpointMs = nowMs
                                         lastCheckpointChars = streamedCharCount
-                                        buildLiveCheckpointSession(sessionId, localDraft)?.let { snap ->
-                                            scheduleSessionPersist(snap)
+                                        if (activeStreamGeneration.get() == generation) {
+                                            val ckptSeq = activeStreamBaseSeq
+                                            buildLiveCheckpointSession(sessionId, localDraft, assistantId)?.let { snap ->
+                                                persistence.enqueueCheckpoint(snap, expectedCommitSeq = ckptSeq)
+                                            }
                                         }
                                     }
                                 } else if (trailingFlushJob == null) {
                                     val waitMs = (throttleMs - elapsed).coerceAtLeast(16L)
                                     trailingFlushJob = launch {
                                         delay(waitMs)
+                                        if (activeStreamGeneration.get() != generation) return@launch
                                         lastPublishMs = System.currentTimeMillis()
                                         localDraft = materializeDraft()
-                                        _liveReply.value = localDraft
+                                        if (activeStreamGeneration.get() == generation) {
+                                            _liveReply.value = localDraft
+                                        }
                                         trailingFlushJob = null
                                     }
                                 }
@@ -1479,6 +1619,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                             trailingFlushJob = null
                             localDraft = materializeDraft()
                         }
+
+                        if (activeStreamGeneration.get() != generation) return@launch
 
                         // Stream succeeded! Normalize refusal if needed
                         if (localDraft.stopReason == "refusal") {
@@ -1496,8 +1638,12 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                         _liveReply.value = null
                         commitLiveReply(sessionId, draft, title = finalTitle)
 
-                        // Auto read-aloud if unmuted
-                        if (!_uiState.value.settings.ttsMuted && draft.stopReason != "refusal" && draft.fullTextContent.isNotBlank()) {
+                        // Auto read-aloud if unmuted and user is currently viewing this conversation
+                        if (!_uiState.value.settings.ttsMuted &&
+                            _uiState.value.activeSessionId == sessionId &&
+                            draft.stopReason != "refusal" &&
+                            draft.fullTextContent.isNotBlank()
+                        ) {
                             speechService.toggleSpeak(draft.id, draft.fullTextContent, _uiState.value.settings) { showToast(it) }
                         }
                         // Post-reply balance refresh (2.5s and 12s)
@@ -1611,6 +1757,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                                 else -> Unit
                             }
                         }
+                        if (activeStreamGeneration.get() != generation) return@launch
                         logStore.record(AppLogLevel.ERROR, "chatStore.stream", e.message ?: "stream error")
                         _liveReply.value = null
                         val errDraft = localDraft.copy(
@@ -1620,6 +1767,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                         commitLiveReply(sessionId, errDraft, title = null)
                         break
                     } catch (e: Exception) {
+                        if (activeStreamGeneration.get() != generation) return@launch
                         logStore.record(AppLogLevel.ERROR, "chatStore.stream", "${e.javaClass.simpleName}: ${e.message ?: "network error"}")
                         _liveReply.value = null
                         val errDraft = localDraft.copy(
@@ -1633,12 +1781,14 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             } catch (_: CancellationException) {
                 // Handled by stopGenerating
             } finally {
-                if (streamingSessionId == sessionId) {
+                if (activeStreamGeneration.get() == generation) {
+                    streamingSessions.remove(sessionId)
                     streamingSessionId = null
-                }
-                if (_uiState.value.isGenerating) {
-                    _uiState.update { it.copy(isGenerating = false) }
-                    releaseKeepAlive()
+                    activeStreamAssistantId = null
+                    _liveReply.value = null
+                    val wasGen = _uiState.value.isGenerating
+                    _uiState.update { it.copy(isGenerating = false, streamingSessionId = null) }
+                    if (wasGen) releaseKeepAlive()
                 }
             }
         }
@@ -1795,7 +1945,15 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun commitLiveReply(sessionId: String, reply: ChatMessage, title: String?) {
         val session = loadedSessionById(sessionId) ?: return
-        val updatedMsgs = session.messages.map { if (it.id == reply.id) reply else it }
+        val updatedMsgs = session.messages.map { existing ->
+            if (existing.id == reply.id) {
+                // Always preserve existing conversation tree pointers (`parentId`, `selectedChildId`)!
+                reply.copy(
+                    parentId = existing.parentId,
+                    selectedChildId = existing.selectedChildId,
+                )
+            } else existing
+        }
         val allowAutoTitle = sessionId !in manuallyRenamedSessions && session.title.isBlank()
         val nextTitle = if (!title.isNullOrBlank() && allowAutoTitle) title else session.title
         commitSessionUpdate(session.copy(title = nextTitle, messages = updatedMsgs, updatedAt = System.currentTimeMillis()))
@@ -2058,7 +2216,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     activeSession = cur.activeSession?.let { if (it.autoCompact == true) it.copy(autoCompact = false) else it },
                 )
             }
-            viewModelScope.launch(Dispatchers.IO) { db.disableAllCompactions(disableSpans = false) }
+            persistence.launchSerializedMutation { db.disableAllCompactions(disableSpans = false) }
             showToast("已全局关闭所有对话的自动压缩")
         }
     }
@@ -2084,11 +2242,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 activeTimeline = nextActive?.takeIf { it.hasLoadedMessages }?.let { buildTimeline(it) } ?: cur.activeTimeline,
             )
         }
-        viewModelScope.launch(Dispatchers.IO) {
-            val count = db.disableAllCompactions(disableSpans = true)
-            withContext(Dispatchers.Main) {
-                showToast(if (count > 0) "已停用 $count 个对话的压缩记忆并还原原文" else "当前没有需要还原的压缩记忆")
-            }
+        viewModelScope.launch {
+            val count = persistence.runSerializedMutation { db.disableAllCompactions(disableSpans = true) }
+            showToast(if (count > 0) "已停用 $count 个对话的压缩记忆并还原原文" else "当前没有需要还原的压缩记忆")
         }
     }
 
@@ -2107,41 +2263,202 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     // MARK: - Session Management & Drawer Search
 
     fun updateSearchQuery(query: String) {
+        activeSearchSignal?.cancel()
+        activeSearchSignal = null
         searchJob?.cancel()
         val trimmed = query.trim()
         val locale = _uiState.value.settings.locale
         if (trimmed.isEmpty()) {
             searchMatchedIdsCache = null
+            searchHitsCache = emptyMap()
             scheduleDrawerSnapshotRebuild(
                 summaries = catalogSummaries,
                 query = query,
                 matchedIds = null,
                 locale = locale,
                 isSearching = false,
+                searchHits = emptyMap(),
             )
             return
         }
         searchMatchedIdsCache = null
-        // Immediately filter by title off-main-thread while debouncing full SQLite body search
+        // Immediately filter by title off-main-thread while debouncing inverted FTS4 full-text search
         scheduleDrawerSnapshotRebuild(
             summaries = catalogSummaries,
             query = query,
             matchedIds = null,
             locale = locale,
             isSearching = true,
+            searchHits = searchHitsCache,
         )
+        val signal = CancellationSignal()
+        activeSearchSignal = signal
         searchJob = viewModelScope.launch {
-            delay(180)
-            val ids = withContext(Dispatchers.IO) { db.searchSessionIds(trimmed) }
-            if (_drawerState.value.searchQuery.trim() != trimmed) return@launch
-            searchMatchedIdsCache = ids
+            delay(120)
+            val hits = withContext(searchQueryDispatcher) {
+                runInvertedSearch(trimmed, signal)
+            }
+            if (signal.isCanceled || _drawerState.value.searchQuery.trim() != trimmed) return@launch
+            val hitsMap = LinkedHashMap<String, SearchHit>(hits.size * 2)
+            for (h in hits) hitsMap[h.sessionId] = h
+            searchMatchedIdsCache = hitsMap.keys
+            searchHitsCache = hitsMap
             scheduleDrawerSnapshotRebuild(
                 summaries = catalogSummaries,
                 query = _drawerState.value.searchQuery,
-                matchedIds = ids,
+                matchedIds = hitsMap.keys,
                 locale = _uiState.value.settings.locale,
                 isSearching = false,
+                searchHits = hitsMap,
             )
+        }
+    }
+
+    private fun runInvertedSearch(trimmedQuery: String, signal: CancellationSignal): List<SearchHit> {
+        val parsed = SearchTokenizer.parseQuery(trimmedQuery) ?: return emptyList()
+        val hits = ArrayList<SearchHit>(SearchIndexDatabase.DEFAULT_SEARCH_LIMIT)
+        val seenSessions = HashSet<String>(SearchIndexDatabase.DEFAULT_SEARCH_LIMIT * 2)
+
+        // 1. Check currently loaded active session in memory first (0ms freshness even before async index commits)
+        _uiState.value.activeSession?.takeIf { it.hasLoadedMessages }?.let { active ->
+            findInMemorySessionHit(active, parsed)?.let { hit ->
+                seenSessions.add(hit.sessionId)
+                hits.add(hit)
+            }
+        }
+
+        // 2. Primary O(log N) FTS4 inverted index search in isolated `nuwa_search_index.db` (`order=desc` early stop)
+        val indexedHits = searchIndex.search(
+            rawQuery = trimmedQuery,
+            loadRawSessionJson = { sid ->
+                persistence.peekLatestSession(sid)?.let { ChatDatabase.encodeSession(it) }
+                    ?: db.readRawSessionJson(sid)
+            },
+            loadSessionTitle = { sid -> catalogById[sid]?.title },
+            limit = SearchIndexDatabase.DEFAULT_SEARCH_LIMIT,
+            cancellationSignal = signal,
+        )
+        for (h in indexedHits) {
+            if (signal.isCanceled) return emptyList()
+            if (seenSessions.add(h.sessionId)) {
+                hits.add(h)
+                if (hits.size >= SearchIndexDatabase.DEFAULT_SEARCH_LIMIT) break
+            }
+        }
+
+        // 3. Instant title-match supplement for any not-yet-backfilled sessions during initial post-upgrade indexing
+        if (hits.size < SearchIndexDatabase.DEFAULT_SEARCH_LIMIT && !signal.isCanceled) {
+            val snapshot = catalogSummaries
+            for (summary in snapshot) {
+                if (signal.isCanceled) return emptyList()
+                if (summary.id in seenSessions) continue
+                val title = summary.title
+                if (title.isBlank()) continue
+                val snippet = SearchTokenizer.extractSnippet(title, parsed.clauses, radiusBefore = 24, radiusAfter = 40)
+                    ?: continue
+                seenSessions.add(summary.id)
+                hits.add(
+                    SearchHit(
+                        sessionId = summary.id,
+                        messageId = null,
+                        roundNumber = 0,
+                        role = SearchIndexDatabase.ROLE_TITLE,
+                        updatedAt = summary.updatedAt,
+                        snippetText = snippet.text,
+                        highlightStart = snippet.highlightStart,
+                        highlightEnd = snippet.highlightEnd,
+                        matchedTitle = true,
+                    )
+                )
+                if (hits.size >= SearchIndexDatabase.DEFAULT_SEARCH_LIMIT) break
+            }
+        }
+        return hits
+    }
+
+    private fun findInMemorySessionHit(session: ChatSession, parsed: com.rankchord.nuwa.nativeapp.data.ParsedSearchQuery): SearchHit? {
+        val visible = session.visibleMessages()
+        var round = 0
+        val roundById = HashMap<String, Int>(visible.size * 2)
+        for (m in visible) {
+            if (m.role == "user") round += 1
+            roundById[m.id] = round.coerceAtLeast(1)
+        }
+        for (i in visible.indices.reversed()) {
+            val m = visible[i]
+            val combined = if (m.reasoning.isBlank()) m.content else "${m.content}\n${m.reasoning}"
+            val snippet = SearchTokenizer.extractSnippet(combined, parsed.clauses) ?: continue
+            return SearchHit(
+                sessionId = session.id,
+                messageId = m.id,
+                roundNumber = roundById[m.id] ?: 0,
+                role = m.role,
+                updatedAt = if (m.createdAt > 0L) m.createdAt else session.updatedAt,
+                snippetText = snippet.text,
+                highlightStart = snippet.highlightStart,
+                highlightEnd = snippet.highlightEnd,
+                matchedTitle = false,
+            )
+        }
+        if (session.title.isNotBlank()) {
+            val titleSnip = SearchTokenizer.extractSnippet(session.title, parsed.clauses, radiusBefore = 24, radiusAfter = 40)
+            if (titleSnip != null) {
+                return SearchHit(
+                    sessionId = session.id,
+                    messageId = null,
+                    roundNumber = 0,
+                    role = SearchIndexDatabase.ROLE_TITLE,
+                    updatedAt = session.updatedAt,
+                    snippetText = titleSnip.text,
+                    highlightStart = titleSnip.highlightStart,
+                    highlightEnd = titleSnip.highlightEnd,
+                    matchedTitle = true,
+                )
+            }
+        }
+        return null
+    }
+
+    private fun enqueueSearchIndexUpdate(session: ChatSession) {
+        viewModelScope.launch(searchWriteDispatcher) {
+            runCatching {
+                Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
+                searchIndex.indexSessionIncremental(session)
+            }
+        }
+    }
+
+    private fun triggerSearchIndexBackfill() {
+        if (searchBackfillJob?.isActive == true) return
+        searchBackfillJob = viewModelScope.launch(searchWriteDispatcher) {
+            runCatching {
+                Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
+                delay(600L)
+                val indexedMap = searchIndex.getIndexedSessionTimestamps()
+                var offset = 0
+                val pageSize = 200
+                while (true) {
+                    val page = db.loadSessionTimestampsPage(limit = pageSize, offset = offset)
+                    if (page.isEmpty()) break
+                    offset += page.size
+                    var processedInBurst = 0
+                    for ((sid, updatedAt) in page) {
+                        val prevTs = indexedMap[sid]
+                        if (prevTs != null && prevTs >= updatedAt) continue
+                        while (_uiState.value.isGenerating) {
+                            delay(800L)
+                        }
+                        val full = persistence.peekLatestSession(sid) ?: db.loadSession(sid) ?: continue
+                        searchIndex.indexSessionIncremental(full)
+                        processedInBurst += 1
+                        if (processedInBurst >= 15) {
+                            processedInBurst = 0
+                            delay(40L)
+                        }
+                    }
+                    if (page.size < pageSize) break
+                }
+            }
         }
     }
 
@@ -2177,7 +2494,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 if (cur.activeSessionId == updatedActive!!.id) cur.copy(activeSession = updatedActive) else cur
             }
         }
-        viewModelScope.launch(Dispatchers.IO) { db.saveSessionsBatch(changed) }
+        persistence.launchSerializedMutation { db.saveSessionsBatch(changed) }
     }
 
     fun renameSession(id: String, newTitle: String) {
@@ -2197,10 +2514,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 return@launch
             }
             val live = _liveReply.value
-            val prepared = if (_uiState.value.isGenerating && _uiState.value.activeSessionId == id && live != null) {
+            val prepared = if (_uiState.value.isGenerating && streamingSessionId == id && live != null) {
                 source.copy(messages = source.messages.map { if (it.id == live.id) live else it })
             } else source
-            stopGenerating()
             val existingTitles = catalogSummaries.mapTo(HashSet(catalogSummaries.size)) { it.title }
             val branched = prepared.clonedAsBranch(
                 existingTitles = existingTitles,
@@ -2213,8 +2529,10 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun deleteSession(id: String) {
-        if (_uiState.value.activeSessionId == id) {
+        if (streamingSessionId == id) {
             stopGenerating()
+        }
+        if (_uiState.value.activeSessionId == id) {
             speechService.stopSpeaking()
         }
         compactionJobs.remove(id)?.cancel()
@@ -2239,13 +2557,19 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 activeTimeline = if (clearNow) null else cur.activeTimeline,
             )
         }
-        viewModelScope.launch(Dispatchers.IO) { db.deleteSession(id) }
+        persistence.markDeleted(listOf(id))
+        persistence.launchSerializedMutation { db.deleteSession(id) }
+        viewModelScope.launch(searchWriteDispatcher) {
+            runCatching { searchIndex.markSessionsDeleted(listOf(id)) }
+        }
     }
 
     fun deleteSessions(ids: Set<String>) {
         if (ids.isEmpty()) return
-        if (_uiState.value.activeSessionId in ids) {
+        if (streamingSessionId != null && streamingSessionId in ids) {
             stopGenerating()
+        }
+        if (_uiState.value.activeSessionId in ids) {
             speechService.stopSpeaking()
         }
         ids.forEach {
@@ -2272,7 +2596,11 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 activeTimeline = if (clearNow) null else cur.activeTimeline,
             )
         }
-        viewModelScope.launch(Dispatchers.IO) { db.deleteSessions(ids) }
+        persistence.markDeleted(ids)
+        persistence.launchSerializedMutation { db.deleteSessions(ids) }
+        viewModelScope.launch(searchWriteDispatcher) {
+            runCatching { searchIndex.markSessionsDeleted(ids) }
+        }
     }
 
     fun clearAllSessions() {
@@ -2283,6 +2611,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         draftTextBySession.clear()
         draftFilesBySession.clear()
         searchMatchedIdsCache = null
+        searchHitsCache = emptyMap()
         _composerDraft.value = ComposerDraftState()
         publishCatalogSummaries(
             sortedSummaries = emptyList(),
@@ -2299,9 +2628,13 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 compactingProgress = emptyMap(),
             )
         }
-        viewModelScope.launch(Dispatchers.IO) {
+        persistence.markAllDeleted()
+        persistence.launchSerializedMutation {
             db.clearAll()
             attachmentStore.clearAllFiles()
+        }
+        viewModelScope.launch(searchWriteDispatcher) {
+            runCatching { searchIndex.clearAll() }
         }
         showToast("已清空所有历史对话")
     }
@@ -2464,16 +2797,16 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         val existingSnapshot = catalogSummaries.map { s ->
             if (activeSnap != null && activeSnap.id == s.id && activeSnap.hasLoadedMessages) activeSnap else s.toMetadataSession()
         }
-        val (merge, sortedSummaries, prebuiltSnap, updatedActiveSession, updatedActiveTimeline) = withContext(Dispatchers.IO) {
+        val (merge, sortedSummaries, prebuiltSnap, updatedActiveSession, updatedActiveTimeline) = persistence.runSerializedMutation {
             val res = DeepSeekArchiveCodec.mergeSessions(
                 incoming = incoming,
                 existing = existingSnapshot,
-                loadExisting = { s -> db.loadSession(s.id) ?: s },
+                loadExisting = { s -> persistence.peekLatestSession(s.id) ?: db.loadSession(s.id) ?: s },
             )
             val toSave = res.mergedSessions.filter { it.id in res.changedIds }
             // Save in bounded chunks so a 2,000-session import never risks giant transaction rollback / OOM
             toSave.chunked(100).forEach { chunk ->
-                db.saveSessionsBatch(chunk)
+                db.saveSessionsBatch(chunk, updateLegacySearchIndex = false)
             }
             val summaries = sortSummaries(res.mergedSessions.map { it.toSummary() })
             val ver = ++drawerSnapshotVersion
@@ -2505,6 +2838,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         if (o.focusSessionId != null && o.totalChanged > 0) {
             selectSession(o.focusSessionId)
         }
+        triggerSearchIndexBackfill()
     }
 
     suspend fun exportSessionsToTempZip(sessionIds: Set<String>? = null): Pair<String, File> = withContext(Dispatchers.IO) {
@@ -2526,7 +2860,12 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 output = fos,
                 sessions = targets,
                 attachmentStore = attachmentStore,
-                loadSession = { s -> if (s.hasLoadedMessages) s else (db.loadSession(s.id)?.applyMetadataFrom(s) ?: s) },
+                loadSession = { s ->
+                    if (s.hasLoadedMessages) s
+                    else (persistence.peekLatestSession(s.id)?.applyMetadataFrom(s)
+                        ?: db.loadSession(s.id)?.applyMetadataFrom(s)
+                        ?: s)
+                },
             )
         }
         fileName to outFile
@@ -2876,6 +3215,59 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     // MARK: - Settings Updates & Helpers
 
+    private var uiStyleSwitchJob: Job? = null
+
+    fun switchUiStyle(target: UiStyle) {
+        val current = _uiState.value
+        if (current.settings.uiStyle == target && current.switchingUiStyleTarget == null) return
+        if (current.switchingUiStyleTarget == target) return
+        uiStyleSwitchJob?.cancel()
+        uiStyleSwitchJob = viewModelScope.launch {
+            _uiState.update { it.copy(switchingUiStyleTarget = target) }
+            // Yield briefly so the opaque HUD card finishes fading in and the dropdown finishes exiting.
+            delay(90L)
+            val timelineSnap = _uiState.value.activeTimeline
+            withContext(Dispatchers.Default) {
+                if (target == UiStyle.CLASSIC) {
+                    ClassicWebViewIcons.prewarm()
+                }
+                // Pre-warm Markdown AST blocks (including reasoning steps that Classic expands by default)
+                // so the upcoming ChatTimelinePane recomposition hits 100% cache with zero main-thread stall.
+                val msgs = timelineSnap?.messages.orEmpty()
+                if (msgs.isNotEmpty()) {
+                    val startIdx = (msgs.size - 60).coerceAtLeast(0)
+                    for (i in startIdx until msgs.size) {
+                        val msg = msgs[i]
+                        if (msg.role != "user") {
+                            val pres = timelineSnap?.prebuiltPresentations?.get(msg.id) ?: ReplyPresentation.build(msg)
+                            if (pres.answer.isNotEmpty()) {
+                                parseMarkdownBlocksCached(pres.answer)
+                            }
+                            for (step in pres.steps) {
+                                when (step) {
+                                    is ReplyStep.Thought -> if (step.text.isNotEmpty()) parseMarkdownBlocksCached(step.text)
+                                    is ReplyStep.Preamble -> if (step.text.isNotEmpty()) parseMarkdownBlocksCached(step.text)
+                                    else -> Unit
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            updateSettings { it.copy(uiStyle = target) }
+            // Keep overlay up briefly while the cached tree settles so there is never an abrupt gray flash.
+            delay(160L)
+            _uiState.update { it.copy(switchingUiStyleTarget = null) }
+            val locale = _uiState.value.settings.locale
+            val toastText = if (locale == AppLocale.EN_US) {
+                if (target == UiStyle.CLASSIC) "Switched to Classic (v0.1)" else "Switched to Latest"
+            } else {
+                if (target == UiStyle.CLASSIC) "已切换至经典旧版 (v0.1)" else "已切换至最新版"
+            }
+            showToast(toastText)
+        }
+    }
+
     fun updateSettings(transform: (AppSettings) -> AppSettings) {
         val prev = _uiState.value.settings
         val updated = transform(prev)
@@ -2920,7 +3312,10 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         val inMem = loadedSessionById(id)
         if (inMem != null) return inMem
         val meta = catalogById[id]?.toMetadataSession()
-        return withContext(Dispatchers.IO) {
+        persistence.peekLatestSession(id)?.let { pending ->
+            return meta?.let { pending.applyMetadataFrom(it) } ?: pending
+        }
+        return persistence.runSerializedRead {
             db.loadSession(id)?.let { loaded -> meta?.let { loaded.applyMetadataFrom(it) } ?: loaded }
         }
     }
@@ -2930,6 +3325,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         insertIfNew: Boolean = false,
         makeActive: Boolean = false,
     ) {
+        if (updated.hasLoadedMessages && (updated.id == streamingSessionId || streamingSessions.containsKey(updated.id))) {
+            streamingSessions[updated.id] = updated
+        }
         val isTargetActive = makeActive || _uiState.value.activeSessionId == updated.id
         val timeline = if (updated.hasLoadedMessages && isTargetActive) {
             buildTimeline(updated)
@@ -2960,7 +3358,16 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 activeTimeline = timeline ?: cur.activeTimeline,
             )
         }
-        scheduleSessionPersist(updated)
+        val nextSeq = scheduleSessionPersist(updated)
+        if (updated.id == streamingSessionId) {
+            val aid = activeStreamAssistantId
+            if (aid != null && updated.messages.any { it.id == aid && it.status.isLive }) {
+                activeStreamBaseSeq = nextSeq
+            }
+        }
+        if (!updated.hasLoadedMessages || updated.messages.none { it.isStreaming }) {
+            enqueueSearchIndexUpdate(updated)
+        }
     }
 
     private fun buildTimeline(session: ChatSession, prewarmInitialWindow: Boolean = false): ActiveTimeline {
@@ -3040,6 +3447,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     override fun onCleared() {
+        activeSearchSignal?.cancel()
+        searchBackfillJob?.cancel()
         flushPersistenceForBackground(blocking = true)
         super.onCleared()
         streamJob?.cancel()
@@ -3049,6 +3458,6 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     companion object {
         private const val NEW_CHAT_DRAFT_KEY = "__new__"
-        private const val PREWARM_HISTORY_WINDOW = 40
+        private const val PREWARM_HISTORY_WINDOW = 60
     }
 }

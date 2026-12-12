@@ -47,13 +47,27 @@ export struct NativeDataSettings {
 
   @Builder
   private settingRow(label: () => string, description: () => string, buttonLabel: () => string,
-    variant: string, enabled: () => boolean, action: () => void, error: () => boolean = () => false) {
+    variant: string, enabled: () => boolean, action: () => void, error: () => boolean = () => false,
+    showDeepSeekLogo: boolean = false) {
     Row({ space: 8 }) {
       Column({ space: 4 }) {
-        Text(label())
-          .fontSize(14 * this.fontScale)
-          .lineHeight(22 * this.fontScale)
-          .fontColor($r('app.color.native_chat_primary'))
+        Row({ space: 7 }) {
+          if (showDeepSeekLogo) {
+            Image($r('app.media.native_deepseek_logo'))
+              .width(22)
+              .height(22)
+              .borderRadius(6)
+              .border({ width: 0.75, color: $r('app.color.native_chat_stroke') })
+              .objectFit(ImageFit.Cover)
+              .draggable(false)
+              .accessibilityLevel('no')
+          }
+          Text(label())
+            .fontSize(14 * this.fontScale)
+            .lineHeight(22 * this.fontScale)
+            .fontColor($r('app.color.native_chat_primary'))
+        }
+        .alignItems(VerticalAlign.Center)
         if (description()) {
           Text(description())
             .fontSize(12 * this.fontScale)
@@ -84,6 +98,8 @@ export struct NativeDataSettings {
           'primary',
           () => !this.busy,
           this.onMigration,
+          () => false,
+          true,
         )
         this.settingRow(
           () => this.text('通过链接导入', 'Import from link'),

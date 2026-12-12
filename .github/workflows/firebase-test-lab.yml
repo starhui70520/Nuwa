@@ -68,7 +68,7 @@ jobs:
           if [ -f "chat-demo/package.json" ]; then
             VER=$(node -p "require('./chat-demo/package.json').version")
           else
-            VER="0.3.0"
+            VER="0.3.1"
           fi
           echo "name=${VER}" >> "$GITHUB_OUTPUT"
           echo "build=${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"

@@ -557,4 +557,81 @@ class BugfixStressPerfTest {
         println("[PERF][ClassicUI Mode] 100,000 palette+mode+gap evaluations completed in ${"%.2f".format(elapsedMs)}ms (acc=$acc)")
         assertTrue("100k Classic UI style evaluations must stay under 250ms (was ${elapsedMs}ms)", elapsedMs < 250.0)
     }
+
+    /**
+     * Targeted single-feature performance stress test for Modern <-> Classic UI style switching:
+     * 1. Prewarming all 54 ClassicWebViewIcons SVG vectors is idempotent and O(1) on repeat calls.
+     * 2. Prewarming 60 heavy messages (thinking + answer Markdown ASTs) makes subsequent main-thread
+     *    recomposition lookups hit 100% cache (< 1ms total across all 60 messages!).
+     */
+    @Test
+    fun stress_uiStyleSwitchPrewarm_iconAnd60MsgThinkingCache() {
+        // 1. Prewarm ClassicWebViewIcons (simulating Dispatchers.Default step)
+        val tIconCold = System.nanoTime()
+        com.rankchord.nuwa.nativeapp.ui.components.ClassicWebViewIcons.prewarm()
+        val iconColdMs = (System.nanoTime() - tIconCold) / 1_000_000.0
+
+        val tIconWarm = System.nanoTime()
+        repeat(1_000) {
+            com.rankchord.nuwa.nativeapp.ui.components.ClassicWebViewIcons.prewarm()
+        }
+        val iconWarmMs = (System.nanoTime() - tIconWarm) / 1_000_000.0
+        assertTrue("1,000 repeated prewarm() calls must be O(1) no-op < 5ms (was ${iconWarmMs}ms)", iconWarmMs < 5.0)
+
+        // 2. Simulate switching Modern -> Classic with a 60-message heavy reasoning window open
+        val heavyMessages = (0 until 60).map { idx ->
+            val thought = (1..12).joinToString("\n\n") { step ->
+                "**推理步骤 $idx-$step**：梳理人物动线、场景光影与伏笔回收，确保情绪递进自然且不跑偏。"
+            }
+            val answer = "### 第 ${idx + 1} 场分镜\n\n夜色渐深，主角翻开旧日记本，逐字核对时间线。\n\n- 镜头一：中景推镜\n- 镜头二：特写停顿"
+            ChatMessage(
+                id = "switch-msg-$idx",
+                role = "assistant",
+                content = answer,
+                thinkingEnabled = true,
+                status = ReplyStatus.DONE,
+                blocks = listOf(
+                    ReplyBlock.Thinking(text = thought, elapsedSeconds = 4.2),
+                    ReplyBlock.Text(text = answer),
+                ),
+            )
+        }
+
+        // Background prewarm pass (Dispatchers.Default)
+        val tBg0 = System.nanoTime()
+        val presentations = heavyMessages.map { ReplyPresentation.build(it) }
+        for (pres in presentations) {
+            if (pres.answer.isNotEmpty()) parseMarkdownBlocksCached(pres.answer)
+            for (step in pres.steps) {
+                if (step is com.rankchord.nuwa.nativeapp.model.ReplyStep.Thought) {
+                    parseMarkdownBlocksCached(step.text)
+                }
+            }
+        }
+        val bgPrewarmMs = (System.nanoTime() - tBg0) / 1_000_000.0
+
+        // Main-thread recomposition pass (20 consecutive Modern <-> Classic toggles)
+        val mainFrameNanos = ArrayList<Long>(20)
+        repeat(20) {
+            val tMain0 = System.nanoTime()
+            for (pres in presentations) {
+                if (pres.answer.isNotEmpty()) parseMarkdownBlocksCached(pres.answer)
+                for (step in pres.steps) {
+                    if (step is com.rankchord.nuwa.nativeapp.model.ReplyStep.Thought) {
+                        parseMarkdownBlocksCached(step.text)
+                    }
+                }
+            }
+            mainFrameNanos.add(System.nanoTime() - tMain0)
+        }
+        mainFrameNanos.sort()
+        val mainP50 = percentileMs(mainFrameNanos, 0.5)
+        val mainP99 = percentileMs(mainFrameNanos, 0.99)
+        println(
+            "[PERF][UiStyleSwitch] iconCold=${"%.2f".format(iconColdMs)}ms iconWarm1k=${"%.3f".format(iconWarmMs)}ms | " +
+                "bgPrewarm60Msgs=${"%.2f".format(bgPrewarmMs)}ms | " +
+                "mainThreadRecompose20x p50=${"%.3f".format(mainP50)}ms p99=${"%.3f".format(mainP99)}ms"
+        )
+        assertTrue("Main-thread 60-msg cached switch lookup p99 must be < 5ms (was ${mainP99}ms)", mainP99 < 5.0)
+    }
 }

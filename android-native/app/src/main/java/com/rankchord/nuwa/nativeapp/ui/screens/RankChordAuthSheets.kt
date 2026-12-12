@@ -72,6 +72,7 @@ import com.rankchord.nuwa.nativeapp.network.RankChordAccountService
 import com.rankchord.nuwa.nativeapp.network.RankChordApiException
 import com.rankchord.nuwa.nativeapp.network.RankChordAuthResult
 import com.rankchord.nuwa.nativeapp.network.RankChordMfaChallenge
+import com.rankchord.nuwa.nativeapp.ui.theme.DeepSeekLogoImage
 import com.rankchord.nuwa.nativeapp.ui.theme.LocalNuwaPalette
 import com.rankchord.nuwa.nativeapp.ui.theme.NuwaBrandLogoImage
 import com.rankchord.nuwa.nativeapp.ui.theme.NuwaProvideFontScale
@@ -163,16 +164,19 @@ fun trimAvatarMemoryCache() {
 }
 
 /**
- * Reusable circular RankChord account avatar backed by real `avatarUrl` with
- * memory+disk cache and crisp NuwaLogo fallback.
+ * Reusable circular account avatar backed by real `avatarUrl` with
+ * memory+disk cache, DeepSeek logo default when signed in via DeepSeek account,
+ * and crisp NuwaLogo fallback otherwise.
  */
 @Composable
 fun RankChordAvatarImage(
     urlString: String?,
     size: Dp,
+    useDeepSeekDefault: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
+    val palette = LocalNuwaPalette.current
     val resolvedUrl = remember(urlString) { AvatarImageLoader.resolveUrl(urlString) }
     var bitmap by remember(resolvedUrl) {
         mutableStateOf(resolvedUrl?.let { AvatarImageLoader.peekMemory(it) })
@@ -193,6 +197,15 @@ fun RankChordAvatarImage(
             modifier = modifier
                 .size(size)
                 .clip(CircleShape),
+        )
+    } else if (useDeepSeekDefault) {
+        DeepSeekLogoImage(
+            contentDescription = "DeepSeek",
+            contentScale = ContentScale.Crop,
+            modifier = modifier
+                .size(size)
+                .clip(CircleShape)
+                .border(0.75.dp, palette.controlBorder, CircleShape),
         )
     } else {
         NuwaBrandLogoImage(

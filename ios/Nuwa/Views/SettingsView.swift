@@ -754,9 +754,19 @@ struct SettingsView: View {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack {
                         VStack(alignment: .leading, spacing: 4) {
-                            Text("DeepSeek API 账号")
-                                .font(NuwaFont.controlMedium(fontScale))
-                                .foregroundStyle(Color.nuwaLabelPrimary)
+                            HStack(spacing: 6) {
+                                if !settings.dshToken.isEmpty {
+                                    Image("DeepSeekLogo")
+                                        .resizable()
+                                        .scaledToFill()
+                                        .frame(width: 22, height: 22)
+                                        .clipShape(Circle())
+                                        .overlay(Circle().strokeBorder(Color.nuwaControlBorder, lineWidth: 0.75))
+                                }
+                                Text("DeepSeek API 账号")
+                                    .font(NuwaFont.controlMedium(fontScale))
+                                    .foregroundStyle(Color.nuwaLabelPrimary)
+                            }
                             if !settings.dshToken.isEmpty {
                                 Text(settings.isUsingDeepSeekAccount
                                      ? "当前生效：\(settings.dshAccountLabel.isEmpty ? "DeepSeek API 账号" : settings.dshAccountLabel)"
@@ -1208,7 +1218,8 @@ struct SettingsView: View {
                 subtitle: "登录官方网页端自动触发导出并合并到本机",
                 buttonTitle: "一键导入",
                 primary: true,
-                disabled: historyBusy
+                disabled: historyBusy,
+                showDeepSeekLogo: true
             ) {
                 if settings.hasUsedOneClickMigration || !chatStore.sessions.isEmpty {
                     showMigrationChooser = true
@@ -1540,13 +1551,6 @@ struct SettingsView: View {
 
     @ViewBuilder
     private func visualEffectSwitchRow(locale: AppLocale) -> some View {
-        let hintKey: String = {
-            switch settings.visualEffectMode {
-            case .auto: return "visualModeHintAuto"
-            case .smooth: return "visualModeHintSmooth"
-            case .visual: return "visualModeHintVisual"
-            }
-        }()
         let activeBadge: String? = {
             guard settings.visualEffectMode == .auto else { return nil }
             let activeName = settings.effectiveVisualTier == .smooth
@@ -1555,72 +1559,64 @@ struct SettingsView: View {
             return locale == .enUS ? "Active: \(activeName)" : "当前：\(activeName)"
         }()
 
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                Image(systemName: "wand.and.stars")
-                    .font(NuwaFont.sized(16, scale: fontScale))
-                    .foregroundStyle(Color.nuwaLabelSecondary)
-                    .frame(width: 22)
+        HStack(spacing: 8) {
+            Image(systemName: "wand.and.stars")
+                .font(NuwaFont.sized(16, scale: fontScale))
+                .foregroundStyle(Color.nuwaLabelSecondary)
+                .frame(width: 22)
 
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(L10n.t("visualEffectMode", locale: locale))
-                        .font(NuwaFont.rowTitle(fontScale))
-                        .foregroundStyle(Color.nuwaLabelPrimary)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(L10n.t("visualEffectMode", locale: locale))
+                    .font(NuwaFont.rowTitle(fontScale))
+                    .foregroundStyle(Color.nuwaLabelPrimary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+                if let activeBadge {
+                    Text(activeBadge)
+                        .font(NuwaFont.badge(fontScale))
+                        .foregroundStyle(Color.nuwaBrandText)
                         .lineLimit(1)
                         .minimumScaleFactor(0.85)
-                    if let activeBadge {
-                        Text(activeBadge)
-                            .font(NuwaFont.badge(fontScale))
-                            .foregroundStyle(Color.nuwaBrandText)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.85)
-                    }
                 }
-
-                Spacer(minLength: 4)
-
-                HStack(spacing: 3) {
-                    ForEach(VisualEffectMode.allCases) { mode in
-                        let selected = settings.visualEffectMode == mode
-                        Button {
-                            if settings.visualEffectMode != mode {
-                                withAnimation(.easeOut(duration: 0.16)) {
-                                    settings.visualEffectMode = mode
-                                }
-                            }
-                        } label: {
-                            Text(mode.displayName(locale: locale))
-                                .font(selected ? NuwaFont.captionMedium(fontScale) : NuwaFont.caption(fontScale))
-                                .foregroundStyle(selected ? .white : Color.nuwaLabelSecondary)
-                                .lineLimit(1)
-                                .fixedSize(horizontal: true, vertical: false)
-                                .padding(.horizontal, 10)
-                                .frame(minHeight: 30)
-                                .background(
-                                    selected ? Color.nuwaBrand : Color.clear,
-                                    in: Capsule()
-                                )
-                                .contentShape(Capsule())
-                        }
-                        .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.92))
-                        .accessibilityIdentifier("nuwa.settings.visualMode.\(mode.rawValue)")
-                    }
-                }
-                .fixedSize(horizontal: true, vertical: false)
-                .layoutPriority(1)
-                .padding(3)
-                .background(Color.nuwaControlFill, in: Capsule())
-                .overlay(
-                    Capsule()
-                        .strokeBorder(Color.nuwaControlBorder, lineWidth: 0.75)
-                )
             }
 
-            Text(L10n.t(hintKey, locale: locale))
-                .font(NuwaFont.badge(fontScale))
-                .foregroundStyle(Color.nuwaLabelTertiary)
-                .padding(.leading, 30)
-                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 4)
+
+            HStack(spacing: 3) {
+                ForEach(VisualEffectMode.allCases) { mode in
+                    let selected = settings.visualEffectMode == mode
+                    Button {
+                        if settings.visualEffectMode != mode {
+                            withAnimation(.easeOut(duration: 0.16)) {
+                                settings.visualEffectMode = mode
+                            }
+                        }
+                    } label: {
+                        Text(mode.displayName(locale: locale))
+                            .font(selected ? NuwaFont.captionMedium(fontScale) : NuwaFont.caption(fontScale))
+                            .foregroundStyle(selected ? .white : Color.nuwaLabelSecondary)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .padding(.horizontal, 10)
+                            .frame(minHeight: 30)
+                            .background(
+                                selected ? Color.nuwaBrand : Color.clear,
+                                in: Capsule()
+                            )
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.92))
+                    .accessibilityIdentifier("nuwa.settings.visualMode.\(mode.rawValue)")
+                }
+            }
+            .fixedSize(horizontal: true, vertical: false)
+            .layoutPriority(1)
+            .padding(3)
+            .background(Color.nuwaControlFill, in: Capsule())
+            .overlay(
+                Capsule()
+                    .strokeBorder(Color.nuwaControlBorder, lineWidth: 0.75)
+            )
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
@@ -1827,13 +1823,27 @@ struct SettingsView: View {
         primary: Bool = false,
         destructive: Bool = false,
         disabled: Bool = false,
+        showDeepSeekLogo: Bool = false,
         action: @escaping () -> Void
     ) -> some View {
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 3) {
-                Text(title)
-                    .font(NuwaFont.rowTitleMedium(fontScale))
-                    .foregroundStyle(Color.nuwaLabelPrimary)
+                HStack(spacing: 7) {
+                    if showDeepSeekLogo {
+                        Image("DeepSeekLogo")
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: 22, height: 22)
+                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .strokeBorder(Color.nuwaControlBorder, lineWidth: 0.75)
+                            )
+                    }
+                    Text(title)
+                        .font(NuwaFont.rowTitleMedium(fontScale))
+                        .foregroundStyle(Color.nuwaLabelPrimary)
+                }
                 Text(subtitle)
                     .font(NuwaFont.caption(fontScale))
                     .foregroundStyle(Color.nuwaLabelTertiary)
@@ -1882,9 +1892,20 @@ struct SettingsView: View {
         let english = settings.locale == .enUS
         let content = VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text(english ? "Choose Migration Method" : "选择迁移方式")
-                    .font(NuwaFont.navTitle(fontScale))
-                    .accessibilityAddTraits(.isHeader)
+                HStack(spacing: 8) {
+                    Image("DeepSeekLogo")
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: 24, height: 24)
+                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .strokeBorder(Color.nuwaControlBorder, lineWidth: 0.75)
+                        )
+                    Text(english ? "Choose Migration Method" : "选择迁移方式")
+                        .font(NuwaFont.navTitle(fontScale))
+                        .accessibilityAddTraits(.isHeader)
+                }
                 Spacer()
                 Button {
                     showMigrationChooser = false

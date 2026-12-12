@@ -460,12 +460,29 @@ struct MigrationPromptModalView: View {
                     .buttonStyle(NuwaTactileButtonStyle())
                 }
 
-                Image("NuwaLogo")
-                    .resizable()
-                    .scaledToFill()
-                    .frame(width: 56, height: 56)
-                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    .shadow(color: Color.black.opacity(0.08), radius: 10, x: 0, y: 4)
+                HStack(spacing: 14) {
+                    Image("DeepSeekLogo")
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: 52, height: 52)
+                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .strokeBorder(Color.nuwaControlBorder, lineWidth: 0.75)
+                        )
+                        .shadow(color: Color.black.opacity(0.06), radius: 8, x: 0, y: 3)
+
+                    Image(systemName: "arrow.right")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(Color.nuwaLabelTertiary)
+
+                    Image("NuwaLogo")
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: 52, height: 52)
+                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .shadow(color: Color.black.opacity(0.08), radius: 10, x: 0, y: 4)
+                }
 
                 Text("将官方网页或 App 的历史会话增量合并到本机永久保存，不受 72 小时限制；也可稍后在设置中随时操作。")
                     .font(NuwaFont.sublabel(fontScale))

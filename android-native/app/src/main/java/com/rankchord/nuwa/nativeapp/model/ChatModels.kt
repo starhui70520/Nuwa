@@ -25,7 +25,7 @@ enum class ThemeMode(val key: String, val zhLabel: String, val enLabel: String) 
 }
 
 enum class UiStyle(val key: String, val zhLabel: String, val enLabel: String) {
-    MODERN("modern", "现代新版", "Modern"),
+    MODERN("modern", "最新版", "Latest"),
     CLASSIC("classic", "经典旧版 (v0.1)", "Classic (v0.1)");
 
     fun label(locale: AppLocale): String = if (locale == AppLocale.EN_US) enLabel else zhLabel

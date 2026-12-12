@@ -17,6 +17,8 @@ struct ChatTimelineAppearance: Equatable {
     let compactionAfterMessage: [UUID: CompactionSpan]
     let compactionExpandedIDs: Set<UUID>
     let compactingProgress: CompactionProgress?
+    let searchBlinkMessageID: UUID?
+    let searchBlinkToken: Int
 }
 
 struct ChatTimeline<Row: View>: View {
@@ -34,6 +36,9 @@ struct ChatTimeline<Row: View>: View {
     let topCommand: Int
     let disclosureAnchorID: UUID?
     let disclosureAnchorToken: Int
+    let jumpTargetMessageID: UUID?
+    let jumpTargetToken: Int
+    let onJumpHandled: (UUID) -> Void
     let streamingCoordinator: TimelineStreamingCoordinator
     let animateBoundaryJumps: Bool
     let latestLabel: String
@@ -147,6 +152,9 @@ struct ChatTimeline<Row: View>: View {
             latestCommand: latestCommand,
             disclosureAnchorID: disclosureAnchorID,
             disclosureAnchorToken: disclosureAnchorToken,
+            jumpTargetMessageID: jumpTargetMessageID,
+            jumpTargetToken: jumpTargetToken,
+            onJumpHandled: onJumpHandled,
             streamingCoordinator: streamingCoordinator,
             animateBoundaryJumps: animateBoundaryJumps && !reduceMotion,
             hapticEnabled: hapticEnabled,
@@ -183,6 +191,9 @@ private struct TimelineCollection<Row: View>: UIViewRepresentable {
     let latestCommand: Int
     let disclosureAnchorID: UUID?
     let disclosureAnchorToken: Int
+    let jumpTargetMessageID: UUID?
+    let jumpTargetToken: Int
+    let onJumpHandled: (UUID) -> Void
     let streamingCoordinator: TimelineStreamingCoordinator
     let animateBoundaryJumps: Bool
     let hapticEnabled: Bool
@@ -266,6 +277,7 @@ private struct TimelineCollection<Row: View>: UIViewRepresentable {
         private var itemIDs: [UUID] = []
         private var dataSource: UICollectionViewDiffableDataSource<Int, UUID>?
         private var isApplyingSnapshot = false
+        private var handledJumpToken = 0
         private var canPullUpNewChat = false
         private var pullUpArmed = false
         private var lastReportedPullOverscroll: CGFloat = 0
@@ -416,15 +428,36 @@ private struct TimelineCollection<Row: View>: UIViewRepresentable {
                         reloadedFromEmpty = true
                         dataSource.applySnapshotUsingReloadData(snapshot)
                         if sessionSwitched {
-                            // Jump straight to the last item BEFORE layoutIfNeeded() so UIKit never wastes CPU
-                            // dequeuing, parsing Markdown/LaTeX, and self-sizing unseen top cells 0..8 on 2,400-msg sessions.
-                            if !uniqueIds.isEmpty && view.bounds.width > 0 && view.bounds.height > 0 {
-                                let lastIP = IndexPath(item: uniqueIds.count - 1, section: 0)
-                                view.scrollToItem(at: lastIP, at: .bottom, animated: false)
+                            // Jump straight to search-hit message if a jump is pending, otherwise last item BEFORE layoutIfNeeded()
+                            // so UIKit never wastes CPU dequeuing unseen top cells 0..8 on 2,400-msg sessions.
+                            let pendingTargetIdx: Int? = {
+                                guard updated.jumpTargetToken != handledJumpToken,
+                                      let targetId = updated.jumpTargetMessageID
+                                else { return nil }
+                                return nextIndices[targetId]
+                            }()
+                            if let targetIdx = pendingTargetIdx, let targetId = updated.jumpTargetMessageID {
+                                handledJumpToken = updated.jumpTargetToken
+                                let targetIP = IndexPath(item: targetIdx, section: 0)
+                                if view.bounds.width > 0 && view.bounds.height > 0 {
+                                    view.scrollToItem(at: targetIP, at: .centeredVertically, animated: false)
+                                }
+                                view.setNeedsLayout()
+                                view.layoutIfNeeded()
+                                view.jump(toItemAt: targetIP, animated: false)
+                                publish(false, from: view)
+                                Task { @MainActor in
+                                    updated.onJumpHandled(targetId)
+                                }
+                            } else {
+                                if !uniqueIds.isEmpty && view.bounds.width > 0 && view.bounds.height > 0 {
+                                    let lastIP = IndexPath(item: uniqueIds.count - 1, section: 0)
+                                    view.scrollToItem(at: lastIP, at: .bottom, animated: false)
+                                }
+                                view.setNeedsLayout()
+                                view.layoutIfNeeded()
+                                view.jump(toBottom: true, animated: false)
                             }
-                            view.setNeedsLayout()
-                            view.layoutIfNeeded()
-                            view.jump(toBottom: true, animated: false)
                         }
                     } else {
                         dataSource.apply(snapshot, animatingDifferences: false)
@@ -485,6 +518,16 @@ private struct TimelineCollection<Row: View>: UIViewRepresentable {
                 publish(false, from: view)
             } else if previous.latestCommand != updated.latestCommand {
                 view.jump(toBottom: true, animated: updated.animateBoundaryJumps)
+            } else if updated.jumpTargetToken != handledJumpToken,
+                      let targetId = updated.jumpTargetMessageID,
+                      let targetIdx = indices[targetId] {
+                handledJumpToken = updated.jumpTargetToken
+                let targetIP = IndexPath(item: targetIdx, section: 0)
+                view.jump(toItemAt: targetIP, animated: updated.animateBoundaryJumps)
+                publish(false, from: view)
+                Task { @MainActor in
+                    updated.onJumpHandled(targetId)
+                }
             }
         }
 
@@ -514,6 +557,7 @@ private struct TimelineCollection<Row: View>: UIViewRepresentable {
                 compactionSpan: compactionSpan,
                 compactionExpanded: compactionSpan.map { appearance.compactionExpandedIDs.contains($0.id) } ?? false,
                 compactingProgress: (isLast && appearance.isGenerating) ? appearance.compactingProgress : nil,
+                searchBlinkToken: appearance.searchBlinkMessageID == id ? appearance.searchBlinkToken : 0,
                 colorScheme: input.colorScheme
             )
             guard cell.key != key else { return false }
@@ -659,6 +703,7 @@ private struct TimelineCellKey: Equatable {
     let compactionSpan: CompactionSpan?
     let compactionExpanded: Bool
     let compactingProgress: CompactionProgress?
+    let searchBlinkToken: Int
     let colorScheme: ColorScheme
 }
 
@@ -936,6 +981,7 @@ private final class TimelineCollectionView: UICollectionView {
     private var hardwareBottomInset: CGFloat = 0
     private var focusAnchor: (IndexPath, CGFloat)?
     private var disclosureAnchor: (IndexPath, CGFloat)?
+    private var pendingJumpIndexPath: IndexPath?
     var hasDisclosureAnchor: Bool { disclosureAnchor != nil }
     private var disclosureAnchorGeneration = 0
     private weak var touchedInput: UIView?
@@ -1318,6 +1364,14 @@ private final class TimelineCollectionView: UICollectionView {
             if let frame = layoutFrame(for: anchorIP) {
                 applyBoundedLayoutOffset(max(topOffset, min(bottomOffset, frame.minY - relativeToOffset)))
             }
+        } else if let pendingIP = pendingJumpIndexPath,
+                  bounds.width > 0, bounds.height > 0,
+                  pendingIP.section < numberOfSections,
+                  pendingIP.item < numberOfItems(inSection: pendingIP.section) {
+            pendingJumpIndexPath = nil
+            followsLatest = false
+            pinnedToTop = false
+            scrollToItem(at: pendingIP, at: .centeredVertically, animated: false)
         } else if (followsLatest || pinnedToTop) && !isDragging && !isTracking && !isDecelerating && (!animatingBoundary || sizeChanged) {
             animatingBoundary = false
             applyBoundedLayoutOffset(pinnedToTop ? topOffset : bottomOffset)
@@ -1339,6 +1393,26 @@ private final class TimelineCollectionView: UICollectionView {
         let distance = abs(contentOffset.y - y)
         animatingBoundary = animated && distance > 1 && distance <= bounds.height
         setContentOffset(CGPoint(x: 0, y: y), animated: animatingBoundary)
+        setNeedsLayout()
+    }
+
+    func jump(toItemAt indexPath: IndexPath, animated: Bool) {
+        clearFocusAnchor()
+        disclosureAnchor = nil
+        disclosureAnchorGeneration += 1
+        followsLatest = false
+        pinnedToTop = false
+        animatingBoundary = false
+        guard indexPath.section < numberOfSections,
+              indexPath.item < numberOfItems(inSection: indexPath.section)
+        else { return }
+        if bounds.width <= 0 || bounds.height <= 0 {
+            pendingJumpIndexPath = indexPath
+            setNeedsLayout()
+            return
+        }
+        pendingJumpIndexPath = nil
+        scrollToItem(at: indexPath, at: .centeredVertically, animated: animated)
         setNeedsLayout()
     }
 

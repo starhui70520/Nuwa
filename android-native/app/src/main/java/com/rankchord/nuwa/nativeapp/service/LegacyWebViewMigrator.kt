@@ -357,14 +357,22 @@ object LegacyWebViewMigrator {
                 return
             }
             val existingUpdatedAt = db.getSessionUpdatedAt(converted.id)
-            if (existingUpdatedAt == null || converted.updatedAt > existingUpdatedAt) {
+            if (existingUpdatedAt == null) {
                 db.saveSession(converted)
             } else {
-                // If an earlier vault-only rescue saved this session without attachments, backfill recovered localFileNames!
                 val existingSession = db.loadSession(converted.id)
-                val backfilled = existingSession?.let { LegacyWebViewCodec.backfillMissingAttachments(it, converted) }
-                if (backfilled != null) {
-                    db.saveSession(backfilled)
+                // NEVER overwrite an existing native session that already has more messages (protects against clock drift
+                // when an earlier incomplete migration resumes on a subsequent launch).
+                val legacyIsStrictlyNewerAndNotShorter = converted.updatedAt > existingUpdatedAt &&
+                    (existingSession == null || converted.messages.size >= existingSession.messages.size)
+                if (legacyIsStrictlyNewerAndNotShorter) {
+                    db.saveSession(converted)
+                } else {
+                    // If an earlier vault-only rescue saved this session without attachments, backfill recovered localFileNames!
+                    val backfilled = existingSession?.let { LegacyWebViewCodec.backfillMissingAttachments(it, converted) }
+                    if (backfilled != null) {
+                        db.saveSession(backfilled)
+                    }
                 }
             }
             val done = sessionsMigrated.incrementAndGet()
@@ -776,15 +784,22 @@ object LegacyWebViewMigrator {
                     return@runCatching
                 }
                 val existingUpdatedAt = db.getSessionUpdatedAt(converted.id)
-                if (existingUpdatedAt == null || converted.updatedAt > existingUpdatedAt) {
+                if (existingUpdatedAt == null) {
                     db.saveSession(converted)
                     rescued += 1
                 } else {
                     val existingSession = db.loadSession(converted.id)
-                    val backfilled = existingSession?.let { LegacyWebViewCodec.backfillMissingAttachments(it, converted) }
-                    if (backfilled != null) {
-                        db.saveSession(backfilled)
+                    val vaultIsStrictlyNewerAndNotShorter = converted.updatedAt > existingUpdatedAt &&
+                        (existingSession == null || converted.messages.size >= existingSession.messages.size)
+                    if (vaultIsStrictlyNewerAndNotShorter) {
+                        db.saveSession(converted)
                         rescued += 1
+                    } else {
+                        val backfilled = existingSession?.let { LegacyWebViewCodec.backfillMissingAttachments(it, converted) }
+                        if (backfilled != null) {
+                            db.saveSession(backfilled)
+                            rescued += 1
+                        }
                     }
                 }
             }.onFailure { e ->

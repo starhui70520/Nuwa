@@ -120,6 +120,7 @@ import com.rankchord.nuwa.nativeapp.service.RecentPhotoItem
 import com.rankchord.nuwa.nativeapp.service.SpeechUiState
 import com.rankchord.nuwa.nativeapp.ui.theme.LocalNuwaClassicUi
 import com.rankchord.nuwa.nativeapp.ui.theme.LocalNuwaPalette
+import com.rankchord.nuwa.nativeapp.ui.theme.NuwaSystemThemeFonts
 import com.rankchord.nuwa.nativeapp.ui.theme.nuwaGlassSurface
 import com.rankchord.nuwa.nativeapp.ui.theme.nuwaPillSurface
 import com.rankchord.nuwa.nativeapp.ui.theme.nuwaTactileClickable
@@ -231,6 +232,9 @@ fun ChatComposer(
         }
         if (attachments.size >= expected && canSend) {
             autoSendExpectedCount = null
+            focusManager.clearFocus(force = true)
+            keyboard?.hide()
+            onToggleAttachmentPanel(false)
             onSend()
         }
     }
@@ -454,6 +458,7 @@ fun ChatComposer(
                                 color = palette.labelPrimary,
                                 fontSize = 16.sp,
                                 lineHeight = if (classicUi) 24.sp else 23.sp,
+                                fontFamily = NuwaSystemThemeFonts.regular,
                             ),
                             cursorBrush = SolidColor(palette.brand),
                             modifier = Modifier
@@ -915,6 +920,9 @@ fun ChatComposer(
                                                     if (isGenerating) {
                                                         onStop()
                                                     } else {
+                                                        focusManager.clearFocus(force = true)
+                                                        keyboard?.hide()
+                                                        onToggleAttachmentPanel(false)
                                                         val captured = pendingCapturedPhoto
                                                         if (captured != null) {
                                                             commitCapturedPhoto(captured, autoSend = true)

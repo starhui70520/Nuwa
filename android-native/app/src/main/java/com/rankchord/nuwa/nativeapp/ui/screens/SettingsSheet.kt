@@ -69,10 +69,10 @@ import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Feedback
 import androidx.compose.material.icons.rounded.FormatSize
 import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.LightMode
-import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.PrivacyTip
 import androidx.compose.material.icons.rounded.Storage
@@ -162,6 +162,7 @@ import com.rankchord.nuwa.nativeapp.model.VisualEffectMode
 import com.rankchord.nuwa.nativeapp.network.ReleaseHistoryItem
 import com.rankchord.nuwa.nativeapp.ui.components.ClassicWebViewIcons
 import com.rankchord.nuwa.nativeapp.ui.components.copyToClipboard
+import com.rankchord.nuwa.nativeapp.ui.theme.DeepSeekLogoImage
 import com.rankchord.nuwa.nativeapp.ui.theme.LocalNuwaClassicUi
 import com.rankchord.nuwa.nativeapp.ui.theme.LocalNuwaPalette
 import com.rankchord.nuwa.nativeapp.ui.theme.LocalNuwaVisualTier
@@ -641,26 +642,17 @@ fun SettingsScreenDialog(
                             )
                             SettingsRowDivider()
                             SettingsDropdownRow(
-                                icon = if (classicUi) ClassicWebViewIcons.SparkleOutline18 else Icons.Rounded.Palette,
-                                title = if (locale == AppLocale.EN_US) "Interface style" else "界面风格",
-                                selectedValue = s.uiStyle,
-                                selectedLabel = s.uiStyle.label(locale),
+                                icon = if (classicUi) ClassicWebViewIcons.SparkleOutline18 else Icons.Rounded.History,
+                                title = if (locale == AppLocale.EN_US) "App version" else "版本切换",
+                                selectedValue = state.switchingUiStyleTarget ?: s.uiStyle,
+                                selectedLabel = if (state.switchingUiStyleTarget != null) {
+                                    if (locale == AppLocale.EN_US) "Switching…" else "切换中…"
+                                } else {
+                                    s.uiStyle.label(locale)
+                                },
                                 options = UiStyle.entries.map { it to it.label(locale) },
-                                onSelect = { style -> viewModel.updateSettings { it.copy(uiStyle = style) } },
+                                onSelect = { style -> viewModel.switchUiStyle(style) },
                             )
-                            if (s.isClassicUi) {
-                                Text(
-                                    text = if (locale == AppLocale.EN_US) {
-                                        "Classic v0.1 style: 1:1 original WebView proportions, SVG icons, centered 14px title & full reasoning timeline on the native engine."
-                                    } else {
-                                        "经典旧版 1:1 还原 v0.1 原版布局、比例与图标，底层保留原生流畅引擎，随时无损切换"
-                                    },
-                                    fontSize = 11.5.sp,
-                                    lineHeight = 16.sp,
-                                    color = palette.labelTertiary,
-                                    modifier = Modifier.padding(start = 50.dp, end = 16.dp, bottom = 10.dp),
-                                )
-                            }
                             SettingsRowDivider()
                             SettingsVisualEffectRow(
                                 mode = s.visualEffectMode,
@@ -694,7 +686,7 @@ fun SettingsScreenDialog(
                             SettingsSwitchRow(
                                 icon = if (classicUi) ClassicWebViewIcons.FontSizeOutline18 else Icons.Rounded.FormatSize,
                                 title = "传统 TextView 字体兼容",
-                                subtitle = "原生渲染已自动适配系统主题字体；仅在特殊 ROM 未生效时开启",
+                                subtitle = "仅系统主题字体未生效时开启",
                                 checked = s.useClassicTextViewForThemeFont,
                                 onCheckedChange = { next -> viewModel.updateSettings { it.copy(useClassicTextViewForThemeFont = next) } },
                             )
@@ -709,11 +701,6 @@ fun SettingsScreenDialog(
                             SettingsSwitchRow(
                                 icon = if (classicUi) ClassicWebViewIcons.ThinkOutline16 else Icons.Rounded.AutoAwesome,
                                 title = if (locale == AppLocale.EN_US) "Always expand thinking" else "思考过程全程展开",
-                                subtitle = if (locale == AppLocale.EN_US) {
-                                    "Show full reasoning steps without compact preview or auto-collapse"
-                                } else {
-                                    "开启后深度思考全程完整展开，生成正文后不自动折叠"
-                                },
                                 checked = s.alwaysExpandThinking,
                                 onCheckedChange = { next -> viewModel.updateSettings { it.copy(alwaysExpandThinking = next) } },
                             )
@@ -966,13 +953,25 @@ fun SettingsScreenDialog(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
-                            Text(
-                                text = if (isEn) "Choose Migration Method" else "选择迁移方式",
-                                fontSize = 17.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = palette.labelPrimary,
+                            Row(
                                 modifier = Modifier.weight(1f),
-                            )
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                DeepSeekLogoImage(
+                                    contentDescription = "DeepSeek",
+                                    modifier = Modifier
+                                        .size(24.dp)
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .border(0.75.dp, palette.controlBorder, RoundedCornerShape(6.dp)),
+                                )
+                                Text(
+                                    text = if (isEn) "Choose Migration Method" else "选择迁移方式",
+                                    fontSize = 17.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = palette.labelPrimary,
+                                )
+                            }
                             Box(
                                 modifier = Modifier
                                     .size(32.dp)
@@ -1415,14 +1414,28 @@ private fun AccountSettingsSubpage(
                     modifier = Modifier.weight(1f),
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    Text(
-                        text = "DeepSeek API 账号",
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = palette.labelPrimary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        if (s.dshToken.isNotBlank()) {
+                            DeepSeekLogoImage(
+                                contentDescription = "DeepSeek",
+                                modifier = Modifier
+                                    .size(22.dp)
+                                    .clip(CircleShape)
+                                    .border(0.75.dp, palette.controlBorder, CircleShape),
+                            )
+                        }
+                        Text(
+                            text = "DeepSeek API 账号",
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = palette.labelPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                     val dshSub = if (s.dshToken.isBlank()) {
                         "通过 DeepSeek 开放平台授权登录，免手动复制 API Key"
                     } else if (s.isUsingDeepSeekAccount) {
@@ -1725,6 +1738,15 @@ private fun DataManagementSubpage(
                 subtitle = "登录 DeepSeek 网页自动拉取全部历史对话",
                 buttonLabel = "一键导入",
                 isPrimary = true,
+                titleLeading = {
+                    DeepSeekLogoImage(
+                        contentDescription = "DeepSeek",
+                        modifier = Modifier
+                            .size(22.dp)
+                            .clip(RoundedCornerShape(6.dp))
+                            .border(0.75.dp, palette.controlBorder, RoundedCornerShape(6.dp)),
+                    )
+                },
                 onClick = onTriggerMigration,
             )
             SettingsRowDivider(startPadding = 16)
@@ -1805,6 +1827,7 @@ private fun DataActionRow(
     isPrimary: Boolean = false,
     isDestructive: Boolean = false,
     enabled: Boolean = true,
+    titleLeading: (@Composable () -> Unit)? = null,
     onClick: () -> Unit,
 ) {
     val palette = LocalNuwaPalette.current
@@ -1814,7 +1837,17 @@ private fun DataActionRow(
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(title, fontSize = 15.5.sp, fontWeight = FontWeight.Medium, color = if (isDestructive) palette.error else palette.labelPrimary)
+            if (titleLeading != null) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+                ) {
+                    titleLeading()
+                    Text(title, fontSize = 15.5.sp, fontWeight = FontWeight.Medium, color = if (isDestructive) palette.error else palette.labelPrimary)
+                }
+            } else {
+                Text(title, fontSize = 15.5.sp, fontWeight = FontWeight.Medium, color = if (isDestructive) palette.error else palette.labelPrimary)
+            }
             Text(subtitle, fontSize = 12.sp, color = palette.labelTertiary)
         }
         val mod = when {
@@ -2435,8 +2468,8 @@ private fun SettingsDropdownOverlay(
                                 .padding(horizontal = 4.dp)
                                 .clip(RoundedCornerShape(10.dp))
                                 .nuwaTactileClickable(pressedScale = 0.985f) {
-                                    opt.onSelect()
                                     onDismiss()
+                                    opt.onSelect()
                                 }
                                 .padding(horizontal = 10.dp, vertical = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
@@ -2555,94 +2588,77 @@ private fun SettingsVisualEffectRow(
         if (locale == AppLocale.EN_US) "Active: $tierLabel" else "当前：$tierLabel"
     } else null
 
-    val hintKey = when (mode) {
-        VisualEffectMode.AUTO -> "visualModeHintAuto"
-        VisualEffectMode.SMOOTH -> "visualModeHintSmooth"
-        VisualEffectMode.VISUAL -> "visualModeHintVisual"
-    }
-
-    Column(
+    Row(
         modifier = Modifier
             .fillMaxWidth()
+            .heightIn(min = 52.dp)
             .padding(horizontal = 16.dp, vertical = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        val classicUi = LocalNuwaClassicUi.current
+        Icon(
+            imageVector = if (classicUi) ClassicWebViewIcons.SparkleOutline18 else Icons.Rounded.AutoAwesome,
+            contentDescription = null,
+            tint = palette.labelSecondary,
+            modifier = Modifier.size(if (classicUi) 18.dp else 21.dp),
+        )
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
-            val classicUi = LocalNuwaClassicUi.current
-            Icon(
-                imageVector = if (classicUi) ClassicWebViewIcons.SparkleOutline18 else Icons.Rounded.AutoAwesome,
-                contentDescription = null,
-                tint = palette.labelSecondary,
-                modifier = Modifier.size(if (classicUi) 18.dp else 21.dp),
+            Text(
+                text = L10n.t("visualEffectMode", locale),
+                fontSize = 15.5.sp,
+                color = palette.labelPrimary,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
             )
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(2.dp),
-            ) {
+            if (activeBadge != null) {
                 Text(
-                    text = L10n.t("visualEffectMode", locale),
-                    fontSize = 15.5.sp,
-                    color = palette.labelPrimary,
+                    text = activeBadge,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = palette.brandText,
                     maxLines = 1,
                     softWrap = false,
                     overflow = TextOverflow.Ellipsis,
                 )
-                if (activeBadge != null) {
-                    Text(
-                        text = activeBadge,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = palette.brandText,
-                        maxLines = 1,
-                        softWrap = false,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
-
-            Row(
-                modifier = Modifier
-                    .clip(CircleShape)
-                    .background(palette.controlFill)
-                    .border(0.75.dp, palette.controlBorder, CircleShape)
-                    .padding(3.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(3.dp),
-            ) {
-                for (item in VisualEffectMode.entries) {
-                    val selected = mode == item
-                    Box(
-                        modifier = Modifier
-                            .heightIn(min = 30.dp)
-                            .clip(CircleShape)
-                            .background(if (selected) palette.brand else Color.Transparent)
-                            .nuwaTactileClickable(pressedScale = 0.92f) { onSelect(item) }
-                            .padding(horizontal = 10.dp, vertical = 5.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = L10n.t(item.displayNameKey(), locale),
-                            fontSize = 12.5.sp,
-                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                            color = if (selected) Color.White else palette.labelSecondary,
-                            maxLines = 1,
-                            softWrap = false,
-                        )
-                    }
-                }
             }
         }
 
-        Text(
-            text = L10n.t(hintKey, locale),
-            fontSize = 12.sp,
-            color = palette.labelTertiary,
-            modifier = Modifier.padding(start = 29.dp),
-        )
+        Row(
+            modifier = Modifier
+                .clip(CircleShape)
+                .background(palette.controlFill)
+                .border(0.75.dp, palette.controlBorder, CircleShape)
+                .padding(3.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(3.dp),
+        ) {
+            for (item in VisualEffectMode.entries) {
+                val selected = mode == item
+                Box(
+                    modifier = Modifier
+                        .heightIn(min = 30.dp)
+                        .clip(CircleShape)
+                        .background(if (selected) palette.brand else Color.Transparent)
+                        .nuwaTactileClickable(pressedScale = 0.92f) { onSelect(item) }
+                        .padding(horizontal = 10.dp, vertical = 5.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = L10n.t(item.displayNameKey(), locale),
+                        fontSize = 12.5.sp,
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                        color = if (selected) Color.White else palette.labelSecondary,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                }
+            }
+        }
     }
 }
 

@@ -79,6 +79,8 @@ struct NuwaApp: App {
                             chatStore.showToast(toast)
                         }
                     }
+                } else if phase == .inactive {
+                    chatStore.handleSceneInactive()
                 } else if phase == .background {
                     chatStore.handleBackground()
                     updateMonitor.handleBackground()

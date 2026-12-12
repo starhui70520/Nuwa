@@ -33,7 +33,13 @@ struct ChatView: View {
     @State private var exportingBatchIds: Set<UUID>?
     @State private var sessionExportBusyMode: ExportDestination?
 
+    private struct HistoricalRegeneratePrompt: Identifiable {
+        let id: UUID
+        let followingRounds: Int
+    }
+
     @State private var editingMessageId: UUID?
+    @State private var pendingHistoricalRegenerate: HistoricalRegeneratePrompt?
     @State private var billingSheetTarget: ReplyBillingEstimate?
     @State private var searchPanelResults: [WebSearchResultItem]?
     @State private var searchPanelHighlightIndex: Int?
@@ -44,6 +50,9 @@ struct ChatView: View {
     @State private var disclosureOverrides: [UUID: Bool] = [:]
     @State private var disclosureAnchorID: UUID?
     @State private var disclosureAnchorToken = 0
+    @State private var searchBlinkMessageId: UUID?
+    @State private var searchBlinkQuery: String?
+    @State private var searchBlinkToken = 0
     @State private var headerHeight: CGFloat = 58
     @State private var composerHeight: CGFloat = 114
     @State private var streamingCoordinator = TimelineStreamingCoordinator()
@@ -130,7 +139,7 @@ struct ChatView: View {
                                         wideSidebarSearchFocused = false
                                     }
                                 },
-                                onSelectSession: { chatStore.selectSession($0) },
+                                onSelectSession: { sid, mid, q in chatStore.selectSession(sid, targetMessageId: mid, targetQuery: q) },
                                 onCreateNewSession: { chatStore.createNewSession(silentIfAlreadyNew: true) },
                                 onTogglePin: { chatStore.togglePin($0) },
                                 onBranchSession: { id in
@@ -171,7 +180,7 @@ struct ChatView: View {
                                 },
                                 onDeleteSession: { chatStore.deleteSession($0) },
                                 onDeleteSessions: { chatStore.deleteSessions($0) },
-                                onSearch: { await chatStore.matchingSessionIDs(query: $0) },
+                                onSearch: { await chatStore.searchSessions(query: $0) },
                                 onClose: { if !wide { closeDrawer() } },
                                 onOpenSettings: { openSettingsFromDrawer(initialPage: .root) },
                                 onOpenBalance: { openSettingsFromDrawer(initialPage: .balance) }
@@ -365,6 +374,29 @@ struct ChatView: View {
                 }
             } message: {
                 Text(L10n.t("legacyFreeUpgradeDesc", locale: settings.locale))
+            }
+            .alert(
+                settings.locale == .enUS ? "Regenerate earlier reply?" : "重新生成该历史回复？",
+                isPresented: Binding(
+                    get: { pendingHistoricalRegenerate != nil },
+                    set: { if !$0 { pendingHistoricalRegenerate = nil } }
+                ),
+                presenting: pendingHistoricalRegenerate
+            ) { prompt in
+                Button(L10n.t("cancel", locale: settings.locale), role: .cancel) {
+                    pendingHistoricalRegenerate = nil
+                }
+                Button(settings.locale == .enUS ? "Regenerate" : "继续重新生成") {
+                    let targetId = prompt.id
+                    pendingHistoricalRegenerate = nil
+                    chatStore.regenerateReply(messageId: targetId, settings: settings)
+                }
+            } message: { prompt in
+                Text(
+                    settings.locale == .enUS
+                        ? "There are \(prompt.followingRounds) later turn(s) below this reply. Regenerating creates a new branch and temporarily hides later turns (nothing is lost — tap \"< 1/2 >\" below the message anytime to switch back)."
+                        : "该条回复下方还有 \(prompt.followingRounds) 轮后续对话。重新生成将创建新分支并暂时折叠后续内容（原剧情不会丢失，随时可点击消息下方的「< 1/2 >」切回原分支）。"
+                )
             }
             .sheet(isPresented: $showContextMemory) {
                 ContextMemorySheetView(
@@ -832,7 +864,7 @@ struct ChatView: View {
             sessionId: chatStore.activeSessionId,
             isAttachmentPanelOpen: $isAttachmentPanelOpen,
             isInlineCameraOpen: $isInlineCameraOpen,
-            isGenerating: chatStore.isGenerating,
+            isGenerating: chatStore.isActiveSessionGenerating,
             isImporting: chatStore.importingHistory || !chatStore.historyLoaded
                 || chatStore.activeSessionIsLoading || chatStore.activeSessionLoadFailed,
             allowPressEffect: allowComposerPress,
@@ -1025,13 +1057,15 @@ struct ChatView: View {
             appearance: ChatTimelineAppearance(
                 fontSize: settings.effectiveChatFontSize,
                 locale: settings.locale,
-                isGenerating: chatStore.isGenerating,
+                isGenerating: chatStore.isActiveSessionGenerating,
                 editingMessageID: editingMessageId,
                 disclosureOverrides: disclosureOverrides,
                 alwaysExpandThinking: settings.alwaysExpandThinking,
                 compactionAfterMessage: compactionAfterMessage,
                 compactionExpandedIDs: compactionExpandedIDs,
-                compactingProgress: compactingProgress
+                compactingProgress: compactingProgress,
+                searchBlinkMessageID: searchBlinkMessageId,
+                searchBlinkToken: searchBlinkToken
             ),
             topInset: headerHeight,
             bottomInset: composerHeight,
@@ -1041,6 +1075,15 @@ struct ChatView: View {
             topCommand: scrollToTopToken,
             disclosureAnchorID: disclosureAnchorID,
             disclosureAnchorToken: disclosureAnchorToken,
+            jumpTargetMessageID: chatStore.pendingJumpMessageId,
+            jumpTargetToken: chatStore.pendingJumpToken,
+            onJumpHandled: { targetId in
+                let q = chatStore.pendingJumpQuery
+                chatStore.consumePendingJump()
+                searchBlinkMessageId = targetId
+                searchBlinkQuery = q
+                searchBlinkToken &+= 1
+            },
             streamingCoordinator: streamingCoordinator,
             animateBoundaryJumps: messages.count <= 240,
             latestLabel: settings.locale == .enUS ? "Scroll to latest" : "跳到最新消息",
@@ -1058,7 +1101,7 @@ struct ChatView: View {
             }
         ) { message in
             Group {
-                if message.id == last?.id && message.isStreaming && chatStore.isGenerating {
+                if message.id == last?.id && message.isStreaming && chatStore.isActiveSessionGenerating {
                     LiveReplyRow(
                         store: chatStore.liveReply,
                         fallback: message,
@@ -1111,11 +1154,13 @@ struct ChatView: View {
                         hasFiles: !message.files.isEmpty,
                         fontSize: settings.effectiveChatFontSize,
                         locale: settings.locale,
-                        isGenerating: chatStore.isGenerating,
+                        isGenerating: chatStore.isActiveSessionGenerating,
                         onCancel: {
+                            dismissKeyboard()
                             editingMessageId = nil
                         },
                         onSubmit: { updatedText in
+                            dismissKeyboard()
                             speech.stopSpeaking()
                             chatStore.editUserMessage(messageId: message.id, newContent: updatedText, settings: settings)
                             editingMessageId = nil
@@ -1139,6 +1184,17 @@ struct ChatView: View {
                                         bottomTrailingRadius: 6, topTrailingRadius: 22
                                     )
                                 )
+                                .overlay {
+                                    if searchBlinkMessageId == message.id && searchBlinkToken > 0 {
+                                        SearchParagraphBlinkOverlay(token: searchBlinkToken, cornerRadius: 20)
+                                            .clipShape(
+                                                NuwaUnevenRoundedRectangle(
+                                                    topLeadingRadius: 22, bottomLeadingRadius: 22,
+                                                    bottomTrailingRadius: 6, topTrailingRadius: 22
+                                                )
+                                            )
+                                    }
+                                }
                                 .contextMenu {
                                     Button {
                                         UIPasteboard.general.string = message.content
@@ -1169,7 +1225,7 @@ struct ChatView: View {
                             .buttonStyle(NuwaTactileButtonStyle())
                         }
 
-                        if !chatStore.isGenerating {
+                        if !chatStore.isActiveSessionGenerating {
                             Button {
                                 editingMessageId = message.id
                             } label: {
@@ -1242,6 +1298,8 @@ struct ChatView: View {
                         searchSources: reply.sources,
                         fontSize: settings.effectiveChatFontSize,
                         isStreaming: message.isStreaming,
+                        searchBlinkQuery: searchBlinkMessageId == message.id ? searchBlinkQuery : nil,
+                        searchBlinkToken: searchBlinkMessageId == message.id ? searchBlinkToken : 0,
                         onCopyCode: { _ in chatStore.showToast(L10n.t("copied", locale: settings.locale)) },
                         onTapCitation: { citationNum in
                             let panelList = reply.sources.isEmpty ? reply.results : reply.sources
@@ -1307,9 +1365,9 @@ struct ChatView: View {
                                 }
                                 .buttonStyle(NuwaTactileButtonStyle())
                             }
-                            if !chatStore.isGenerating {
+                            if !chatStore.isActiveSessionGenerating {
                                 Button {
-                                    chatStore.regenerateReply(messageId: message.id, settings: settings)
+                                    requestRegenerate(messageId: message.id, isLast: isLast)
                                 } label: {
                                     Text("重试")
                                         .font(NuwaFont.sized(12, weight: .semibold, scale: fontScale))
@@ -1400,10 +1458,9 @@ struct ChatView: View {
 
                         Spacer(minLength: 0)
 
-                        if !refused {
+                        if !refused && !chatStore.isActiveSessionGenerating {
                             Button {
-                                speech.stopSpeaking()
-                                chatStore.regenerateReply(messageId: message.id, settings: settings)
+                                requestRegenerate(messageId: message.id, isLast: isLast)
                             } label: {
                                 Image(systemName: "arrow.clockwise")
                                     .font(.system(size: 16))
@@ -1611,8 +1668,7 @@ struct ChatView: View {
     }
 
     private func sendMessage() {
-        isAttachmentPanelOpen = false
-        isInlineCameraOpen = false
+        dismissKeyboardAndPanels()
         guard settings.hasActiveCredential else {
             showSettings = true
             return
@@ -1622,6 +1678,30 @@ struct ChatView: View {
         }
         speech.stopSpeaking()
         chatStore.sendCurrentDraft(settings: settings)
+    }
+
+    private func requestRegenerate(messageId: UUID, isLast: Bool) {
+        speech.stopSpeaking()
+        if chatStore.isGenerating {
+            chatStore.regenerateReply(messageId: messageId, settings: settings)
+            return
+        }
+        if !isLast, let messages = chatStore.activeTimeline?.messages {
+            let following = Self.countFollowingRoundsAfter(messages: messages, messageId: messageId)
+            if following > 0 {
+                pendingHistoricalRegenerate = HistoricalRegeneratePrompt(id: messageId, followingRounds: following)
+                return
+            }
+        }
+        chatStore.regenerateReply(messageId: messageId, settings: settings)
+    }
+
+    static func countFollowingRoundsAfter(messages: [ChatMessage], messageId: UUID) -> Int {
+        guard let idx = messages.firstIndex(where: { $0.id == messageId }),
+              idx < messages.count - 1
+        else { return 0 }
+        let userTurns = messages[(idx + 1)...].reduce(0) { $0 + ($1.role == .user ? 1 : 0) }
+        return max(1, userTurns)
     }
 }
 

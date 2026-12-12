@@ -58,12 +58,16 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.rankchord.nuwa.nativeapp.data.SearchHit
 import com.rankchord.nuwa.nativeapp.i18n.L10n
 import com.rankchord.nuwa.nativeapp.model.AppLocale
 import com.rankchord.nuwa.nativeapp.model.AppSettings
@@ -225,10 +229,11 @@ fun SessionDrawer(
     activeSessionId: String?,
     searchQuery: String,
     isSearching: Boolean,
+    searchHitsBySessionId: Map<String, SearchHit> = emptyMap(),
     settings: AppSettings,
     onSearchChange: (String) -> Unit,
     onNewChat: () -> Unit,
-    onSelectSession: (String) -> Unit,
+    onSelectSession: (String, String?) -> Unit,
     onTogglePin: (String) -> Unit,
     onBatchSetPinned: (Set<String>, Boolean) -> Unit,
     onBranchSession: (String) -> Unit,
@@ -447,6 +452,7 @@ fun SessionDrawer(
                     RankChordAvatarImage(
                         urlString = if (settings.isUsingRankAIFree) settings.rcUser?.avatarUrl else null,
                         size = if (classicUi) 32.dp else 34.dp,
+                        useDeepSeekDefault = settings.isUsingDeepSeekAccount,
                     )
                     Text(
                         text = settings.profileDisplayName,
@@ -584,6 +590,7 @@ fun SessionDrawer(
                                     val isActive = summary.id == activeSessionId
                                     val isChecked = multiSelectMode && (summary.id in selectedIds)
                                     val showMenu = menuSessionId == summary.id
+                                    val searchHit = if (searchQuery.isNotBlank()) searchHitsBySessionId[summary.id] else null
                                     DrawerSessionRow(
                                         summary = summary,
                                         untitledLabel = untitledLabel,
@@ -591,6 +598,7 @@ fun SessionDrawer(
                                         multiSelectMode = multiSelectMode,
                                         isChecked = isChecked,
                                         showMenu = showMenu,
+                                        searchHit = searchHit,
                                         locale = locale,
                                         palette = palette,
                                         classicUi = classicUi,
@@ -598,7 +606,10 @@ fun SessionDrawer(
                                             if (multiSelectMode) {
                                                 selectedIds = if (isChecked) selectedIds - summary.id else selectedIds + summary.id
                                             } else {
-                                                onSelectSession(summary.id)
+                                                onSelectSession(
+                                                    summary.id,
+                                                    searchHit?.takeIf { !it.matchedTitle }?.messageId,
+                                                )
                                             }
                                         },
                                         onOpenMenu = {
@@ -795,6 +806,7 @@ private fun DrawerSessionRow(
     multiSelectMode: Boolean,
     isChecked: Boolean,
     showMenu: Boolean,
+    searchHit: SearchHit?,
     locale: AppLocale,
     palette: NuwaPalette,
     classicUi: Boolean = false,
@@ -875,15 +887,69 @@ private fun DrawerSessionRow(
                 )
             }
 
-            Text(
-                text = summary.title.ifBlank { untitledLabel },
-                fontSize = if (classicUi) 16.sp else 15.5.sp,
-                fontWeight = if (classicUi) FontWeight.Normal else if (isActive && !multiSelectMode) FontWeight.Medium else FontWeight.Normal,
-                color = if (isActive && !multiSelectMode) activeLabelColor else palette.labelPrimary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
+            Column(
                 modifier = Modifier.weight(1f),
-            )
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                val rawTitle = summary.title.ifBlank { untitledLabel }
+                val titleColor = if (isActive && !multiSelectMode) activeLabelColor else palette.labelPrimary
+                if (searchHit != null && searchHit.matchedTitle && searchHit.highlightEnd > searchHit.highlightStart) {
+                    val annotatedTitle = remember(rawTitle, searchHit, palette.brandText, titleColor) {
+                        val s = searchHit.snippetText
+                        val hs = searchHit.highlightStart.coerceIn(0, s.length)
+                        val he = searchHit.highlightEnd.coerceIn(hs, s.length)
+                        buildAnnotatedString {
+                            append(s.substring(0, hs))
+                            withStyle(SpanStyle(color = palette.brandText, fontWeight = FontWeight.SemiBold)) {
+                                append(s.substring(hs, he))
+                            }
+                            append(s.substring(he))
+                        }
+                    }
+                    Text(
+                        text = annotatedTitle,
+                        fontSize = if (classicUi) 16.sp else 15.5.sp,
+                        fontWeight = if (classicUi) FontWeight.Normal else if (isActive && !multiSelectMode) FontWeight.Medium else FontWeight.Normal,
+                        color = titleColor,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                } else {
+                    Text(
+                        text = rawTitle,
+                        fontSize = if (classicUi) 16.sp else 15.5.sp,
+                        fontWeight = if (classicUi) FontWeight.Normal else if (isActive && !multiSelectMode) FontWeight.Medium else FontWeight.Normal,
+                        color = titleColor,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+
+                if (searchHit != null && !searchHit.matchedTitle && searchHit.snippetText.isNotEmpty()) {
+                    val annotatedSnippet = remember(searchHit, palette.brandText, palette.labelTertiary) {
+                        val s = searchHit.snippetText
+                        val hs = searchHit.highlightStart.coerceIn(0, s.length)
+                        val he = searchHit.highlightEnd.coerceIn(hs, s.length)
+                        buildAnnotatedString {
+                            append(s.substring(0, hs))
+                            if (he > hs) {
+                                withStyle(SpanStyle(color = palette.brandText, fontWeight = FontWeight.SemiBold)) {
+                                    append(s.substring(hs, he))
+                                }
+                            }
+                            append(s.substring(he))
+                        }
+                    }
+                    Text(
+                        text = annotatedSnippet,
+                        fontSize = 12.sp,
+                        lineHeight = 16.sp,
+                        color = palette.labelTertiary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
 
             if (showEllipsisBtn) {
                 Box(

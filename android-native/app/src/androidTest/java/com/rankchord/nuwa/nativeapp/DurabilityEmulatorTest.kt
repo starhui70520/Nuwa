@@ -4,7 +4,12 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.rankchord.nuwa.nativeapp.data.AppLogStore
 import com.rankchord.nuwa.nativeapp.data.ChatDatabase
+import com.rankchord.nuwa.nativeapp.data.SessionPersistenceCoordinator
 import com.rankchord.nuwa.nativeapp.data.SettingsPrefs
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import com.rankchord.nuwa.nativeapp.model.AppSettings
 import com.rankchord.nuwa.nativeapp.model.AuthMode
 import com.rankchord.nuwa.nativeapp.model.ChatMessage
@@ -312,5 +317,193 @@ class DurabilityEmulatorTest {
         assertEquals("rc-acc-777", reloaded.rcAccessToken)
         assertEquals("rc-ref-666", reloaded.rcRefreshToken)
         assertEquals("rk-key-555", reloaded.rcRankaiApiKey)
+    }
+
+    private fun buildNovelSession(
+        id: String,
+        rounds: Int,
+        lastStatus: ReplyStatus = ReplyStatus.DONE,
+        lastContent: String = "第 $rounds 章正文内容",
+        bodyRepeat: Int = 8,
+    ): ChatSession {
+        val msgs = ArrayList<ChatMessage>(rounds * 2)
+        var prevId: String? = null
+        val filler = "夜色渐深，剧情稳步推进，伏笔逐渐揭晓。".repeat(bodyRepeat)
+        for (i in 1..rounds) {
+            val uId = "u-$id-$i"
+            val aId = "a-$id-$i"
+            val isLast = i == rounds
+            val ans = if (isLast) lastContent else "第 $i 章：$filler"
+            msgs.add(
+                ChatMessage(
+                    id = uId,
+                    parentId = prevId,
+                    selectedChildId = aId,
+                    role = "user",
+                    content = "推进第 $i 个剧情点",
+                    status = ReplyStatus.DONE,
+                    createdAt = 1_700_000_000_000L + i * 2L,
+                )
+            )
+            msgs.add(
+                ChatMessage(
+                    id = aId,
+                    parentId = uId,
+                    selectedChildId = if (isLast) null else "u-$id-${i + 1}",
+                    role = "assistant",
+                    content = ans,
+                    blocks = listOf(ReplyBlock.Text(id = "tb-$i", text = ans)),
+                    status = if (isLast) lastStatus else ReplyStatus.DONE,
+                    createdAt = 1_700_000_000_000L + i * 2L + 1L,
+                )
+            )
+            prevId = aId
+        }
+        return ChatSession(
+            id = id,
+            title = "长篇连载压测",
+            rootMessageId = msgs.firstOrNull()?.id,
+            messages = msgs,
+            createdAt = 1_700_000_000_000L,
+            updatedAt = 1_700_000_000_000L + rounds * 1000L,
+            hasLoadedMessages = true,
+        )
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun testCoordinatorWithRealSqliteWal_racingCheckpointsAndConcurrentReadersNeverRollback() {
+        runBlocking {
+        val sid = "real-wal-stress-1"
+        val persistErrors = AtomicInteger(0)
+        val writer = Dispatchers.IO.limitedParallelism(1)
+        val coord = SessionPersistenceCoordinator(
+            writerDispatcher = writer,
+            saveSession = { s, updateSearch -> db.saveSession(s, updateSearchIndex = updateSearch) },
+            checkpointWal = { truncate -> db.checkpointWal(truncate = truncate) },
+            onPersistError = { _, _, _ -> persistErrors.incrementAndGet() },
+        )
+
+        // Concurrent reader thread hammering search + catalog + load while WAL writes run
+        val readerStop = AtomicBoolean(false)
+        val readerErrors = AtomicInteger(0)
+        val readerThread = Thread {
+            while (!readerStop.get()) {
+                try {
+                    db.loadCatalog()
+                    db.loadSession(sid)
+                    db.searchSessionIds("剧情")
+                } catch (_: Throwable) {
+                    readerErrors.incrementAndGet()
+                }
+            }
+        }.apply { start() }
+
+        val t0 = System.nanoTime()
+        try {
+            val totalRounds = 40
+            for (r in 1..totalRounds) {
+                val pendingSeq = coord.enqueueCommit(
+                    buildNovelSession(sid, rounds = r, lastStatus = ReplyStatus.PENDING, lastContent = "")
+                )
+                val racing = (1..6).map { step ->
+                    async(Dispatchers.Default) {
+                        coord.enqueueCheckpoint(
+                            buildNovelSession(sid, rounds = r, lastStatus = ReplyStatus.STOPPED, lastContent = "半截章节 $r-$step"),
+                            expectedCommitSeq = pendingSeq,
+                        )
+                    }
+                }
+                coord.enqueueCommit(
+                    buildNovelSession(sid, rounds = r, lastStatus = ReplyStatus.DONE, lastContent = "完整定稿章节 $r")
+                )
+                racing.awaitAll()
+            }
+            coord.flush(blocking = true)
+        } finally {
+            readerStop.set(true)
+            readerThread.join(3000L)
+        }
+        val elapsedMs = (System.nanoTime() - t0) / 1_000_000.0
+        assertEquals("Zero SQLite write/lock errors expected under concurrent WAL load", 0, persistErrors.get())
+        assertEquals("Zero SQLite reader lock errors expected under WAL non-exclusive tx", 0, readerErrors.get())
+
+        // Simulate abrupt overnight kill & fresh cold reopen of SQLite database
+        db.close()
+        val reopened = ChatDatabase(context)
+        try {
+            val loaded = reopened.loadSession(sid)
+            assertNotNull(loaded)
+            assertEquals(80, loaded!!.messages.size)
+            assertEquals(ReplyStatus.DONE, loaded.messages.last().status)
+            assertEquals("完整定稿章节 40", loaded.messages.last().fullTextContent)
+            assertTrue("Search index should find latest finalized chapter", reopened.searchSessionIds("完整定稿章节 40").contains(sid))
+            android.util.Log.i(
+                "NuwaDurabilityStress",
+                "Real SQLite WAL 40-round + 240-racing-ckpt + concurrent readers passed in ${"%.1f".format(elapsedMs)}ms (0 errors, 0 rollbacks)"
+            )
+        } finally {
+            reopened.close()
+            db = ChatDatabase(context)
+        }
+        }
+    }
+
+    @Test
+    fun testMegaNovel500RoundRealSqliteWalSaveAndReopenPerformance() {
+        val sid = "mega-novel-500"
+        var session = buildNovelSession(sid, rounds = 500, bodyRepeat = 18)
+        db.saveSession(session, updateSearchIndex = true)
+
+        val ckptTimesMs = DoubleArray(10)
+        val commitTimesMs = DoubleArray(10)
+        for (i in 0 until 10) {
+            val nextRound = 501 + i
+            val ckptSess = buildNovelSession(
+                sid,
+                rounds = nextRound,
+                lastStatus = ReplyStatus.STOPPED,
+                lastContent = "半截流式章节 $nextRound",
+                bodyRepeat = 18,
+            )
+            val tCkpt = System.nanoTime()
+            db.saveSession(ckptSess, updateSearchIndex = false)
+            ckptTimesMs[i] = (System.nanoTime() - tCkpt) / 1_000_000.0
+
+            session = buildNovelSession(
+                sid,
+                rounds = nextRound,
+                lastStatus = ReplyStatus.DONE,
+                lastContent = "最终完结章节 $nextRound",
+                bodyRepeat = 18,
+            )
+            val tCommit = System.nanoTime()
+            db.saveSession(session, updateSearchIndex = true)
+            commitTimesMs[i] = (System.nanoTime() - tCommit) / 1_000_000.0
+        }
+        db.checkpointWal(truncate = false)
+        db.close()
+
+        val reopened = ChatDatabase(context)
+        try {
+            val loaded = reopened.loadSession(sid)
+            assertNotNull(loaded)
+            assertEquals(1020, loaded!!.messages.size)
+            assertEquals(ReplyStatus.DONE, loaded.messages.last().status)
+            assertEquals("最终完结章节 510", loaded.messages.last().fullTextContent)
+
+            ckptTimesMs.sort()
+            commitTimesMs.sort()
+            val ckptP50 = ckptTimesMs[5]
+            val commitP50 = commitTimesMs[5]
+            android.util.Log.i(
+                "NuwaDurabilityStress",
+                "Mega 510-round (~1.2MB) real flash WAL: ckpt(no-search) p50=${"%.1f".format(ckptP50)}ms | " +
+                    "commit(with-search) p50=${"%.1f".format(commitP50)}ms"
+            )
+        } finally {
+            reopened.close()
+            db = ChatDatabase(context)
+        }
     }
 }

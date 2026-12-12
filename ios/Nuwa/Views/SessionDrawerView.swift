@@ -8,7 +8,7 @@ struct SessionDrawerView: View {
     let isOpen: Bool
     let suppressSearchFocus: Bool
     let onSearchFocusChanged: (Bool) -> Void
-    let onSelectSession: (UUID) -> Void
+    let onSelectSession: (UUID, UUID?, String?) -> Void
     let onCreateNewSession: () -> Void
     let onTogglePin: (UUID) -> Void
     let onBranchSession: (UUID) -> Void
@@ -19,7 +19,7 @@ struct SessionDrawerView: View {
     let onShareSession: (UUID) -> Void
     let onDeleteSession: (UUID) -> Void
     let onDeleteSessions: (Set<UUID>) -> Void
-    let onSearch: (String) async -> Set<UUID>
+    let onSearch: (String) async -> [UUID: SearchHit]
     let onClose: () -> Void
     let onOpenSettings: () -> Void
     var onOpenBalance: (() -> Void)? = nil
@@ -29,7 +29,7 @@ struct SessionDrawerView: View {
     @Environment(\.nuwaFontScale) private var fontScale
     @FocusState private var isSearchFocused: Bool
     @State private var searchText = ""
-    @State private var searchResult: (query: String, buckets: [SessionBucket], totalCount: Int)?
+    @State private var searchResult: (query: String, buckets: [SessionBucket], hits: [UUID: SearchHit], totalCount: Int)?
     @State private var visibleRowLimit = 120
     @State private var selectMode = false
     @State private var selectedIds: Set<UUID> = []
@@ -456,7 +456,8 @@ struct SessionDrawerView: View {
                                 HStack(spacing: 10) {
                                     RankChordAvatarImage(
                                         urlString: settings.isUsingRankAIFree ? settings.rcUser?.avatarUrl : nil,
-                                        size: 34
+                                        size: 34,
+                                        useDeepSeekDefault: settings.isUsingDeepSeekAccount
                                     )
 
                                     Text(settings.profileDisplayName)
@@ -553,19 +554,19 @@ struct SessionDrawerView: View {
             visibleRowLimit = Self.initialVisibleRows
             try? await Task.sleep(nanoseconds: 180_000_000)
             guard !Task.isCancelled else { return }
-            let ids = await onSearch(searchInput.query)
+            let hits = await onSearch(searchInput.query)
             guard !Task.isCancelled else { return }
             let summariesSnapshot = listStore.summaries
             let grouped = await Task.detached(priority: .userInitiated) { () -> ([SessionBucket], Int) in
                 var matched: [SessionSummaryItem] = []
-                matched.reserveCapacity(min(ids.count, summariesSnapshot.count))
-                for item in summariesSnapshot where ids.contains(item.id) {
+                matched.reserveCapacity(min(hits.count, summariesSnapshot.count))
+                for item in summariesSnapshot where hits[item.id] != nil {
                     matched.append(item)
                 }
                 return (SessionListStore.groupSummaries(matched), matched.count)
             }.value
             if !Task.isCancelled {
-                searchResult = (searchInput.query, grouped.0, grouped.1)
+                searchResult = (searchInput.query, grouped.0, hits, grouped.1)
             }
         }
         .nuwaOnChange(of: isSearchFocused) { focused in
@@ -634,10 +635,25 @@ struct SessionDrawerView: View {
         }
     }
 
+    private func highlightedAttributed(_ text: String, start: Int, end: Int) -> AttributedString {
+        var attr = AttributedString(text)
+        guard start >= 0, end > start, end <= text.count else { return attr }
+        let sIdx = text.index(text.startIndex, offsetBy: start)
+        let eIdx = text.index(text.startIndex, offsetBy: end)
+        if let attrStart = AttributedString.Index(sIdx, within: attr),
+           let attrEnd = AttributedString.Index(eIdx, within: attr) {
+            attr[attrStart..<attrEnd].foregroundColor = Color.nuwaBrandText
+            attr[attrStart..<attrEnd].backgroundColor = Color.nuwaBrand.opacity(0.16)
+        }
+        return attr
+    }
+
     @ViewBuilder
     private func sessionRow(_ session: SessionSummaryItem) -> some View {
         let isActive = !selectMode && session.id == activeSessionId
         let isSelected = selectedIds.contains(session.id)
+        let hit: SearchHit? = (!query.isEmpty && searchResult?.query == query) ? searchResult?.hits[session.id] : nil
+        let displayTitle = session.title.isEmpty ? L10n.t("untitledChat", locale: loc) : session.title
 
         HStack(spacing: 4) {
             Button {
@@ -646,7 +662,8 @@ struct SessionDrawerView: View {
                     triggerLightHaptic()
                     toggleSelected(session.id)
                 } else {
-                    onSelectSession(session.id)
+                    let targetMsgId = (hit?.isTitleHit == false) ? hit?.messageId : nil
+                    onSelectSession(session.id, targetMsgId, targetMsgId != nil ? query : nil)
                     onClose()
                 }
             } label: {
@@ -661,16 +678,32 @@ struct SessionDrawerView: View {
                             .foregroundStyle(Color.nuwaBrandText)
                     }
 
-                    Text(session.title.isEmpty ? L10n.t("untitledChat", locale: loc) : session.title)
-                        .font(isActive ? NuwaFont.rowTitleMedium(fontScale) : NuwaFont.rowTitle(fontScale))
-                        .foregroundStyle(isActive ? Color.nuwaBrandText : Color.nuwaLabelPrimary)
-                        .lineLimit(1)
+                    VStack(alignment: .leading, spacing: 2) {
+                        if let hit, hit.isTitleHit, hit.highlightEnd > hit.highlightStart {
+                            Text(highlightedAttributed(hit.snippet, start: hit.highlightStart, end: hit.highlightEnd))
+                                .font(isActive ? NuwaFont.rowTitleMedium(fontScale) : NuwaFont.rowTitle(fontScale))
+                                .foregroundStyle(isActive ? Color.nuwaBrandText : Color.nuwaLabelPrimary)
+                                .lineLimit(1)
+                        } else {
+                            Text(displayTitle)
+                                .font(isActive ? NuwaFont.rowTitleMedium(fontScale) : NuwaFont.rowTitle(fontScale))
+                                .foregroundStyle(isActive ? Color.nuwaBrandText : Color.nuwaLabelPrimary)
+                                .lineLimit(1)
+                        }
+
+                        if let hit, !hit.isTitleHit, !hit.snippet.isEmpty {
+                            Text(highlightedAttributed(hit.snippet, start: hit.highlightStart, end: hit.highlightEnd))
+                                .font(NuwaFont.caption(fontScale))
+                                .foregroundStyle(Color.nuwaLabelTertiary)
+                                .lineLimit(2)
+                        }
+                    }
 
                     Spacer(minLength: 4)
                 }
                 .padding(.leading, 14)
                 .padding(.trailing, isActive && !selectMode ? 4 : 14)
-                .padding(.vertical, 6)
+                .padding(.vertical, hit != nil && hit?.isTitleHit == false ? 8 : 6)
                 .frame(maxWidth: .infinity, minHeight: max(46, 30 + 16 * fontScale), alignment: .leading)
                 .contentShape(Rectangle())
             }

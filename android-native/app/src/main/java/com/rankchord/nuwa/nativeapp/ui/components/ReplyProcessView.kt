@@ -888,6 +888,7 @@ internal fun LazyThoughtBlockRow(
     drawRailBelow: Boolean,
     topPadding: Dp,
     baseFontSizeSp: Float,
+    blinkAlphaProvider: (() -> Float)? = null,
 ) {
     val palette = LocalNuwaPalette.current
     val classicUi = LocalNuwaClassicUi.current
@@ -939,7 +940,33 @@ internal fun LazyThoughtBlockRow(
             } else {
                 Spacer(modifier = Modifier.width(16.dp))
             }
-            Box(modifier = Modifier.weight(1f)) {
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .then(
+                        if (blinkAlphaProvider != null) {
+                            Modifier.drawBehind {
+                                val a = blinkAlphaProvider()
+                                if (a > 0.004f) {
+                                    val hPad = 8.dp.toPx()
+                                    val vPad = 5.dp.toPx()
+                                    val r = 10.dp.toPx()
+                                    drawRoundRect(
+                                        color = palette.brand.copy(alpha = (if (palette.isDark) 0.24f else 0.14f) * a),
+                                        topLeft = Offset(-hPad, -vPad),
+                                        size = androidx.compose.ui.geometry.Size(
+                                            width = size.width + hPad * 2f,
+                                            height = size.height + vPad * 2f,
+                                        ),
+                                        cornerRadius = androidx.compose.ui.geometry.CornerRadius(r, r),
+                                    )
+                                }
+                            }
+                        } else {
+                            Modifier
+                        }
+                    ),
+            ) {
                 RenderNuwaMdBlock(
                     block = block,
                     baseTextSizeSp = baseFontSizeSp * 0.875f,
