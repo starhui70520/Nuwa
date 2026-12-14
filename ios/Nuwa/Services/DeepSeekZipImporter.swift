@@ -701,7 +701,7 @@ enum DeepSeekZipImporter {
     ) -> Data? {
         guard maxBytes > 0, data.count >= 30 else { return nil }
         let entries: [ZipEntry]
-        if let parsed = try? parseEntries(from: data), !parsed.isEmpty {
+        if let parsed = try? readCentralDirectory(from: data), !parsed.isEmpty {
             entries = parsed
         } else {
             entries = scanLocalFileHeaders(from: data)

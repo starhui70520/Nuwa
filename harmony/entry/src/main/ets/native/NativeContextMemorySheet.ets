@@ -122,6 +122,7 @@ export struct NativeContextMemorySheet {
     disabledCompactions: [],
     compactedRounds: 0,
     uncompactedCount: 0,
+    uncompactedTokens: 0,
     effectiveTokens: 0,
     estimatedProjectedTokens: 0,
     pressure: 0,

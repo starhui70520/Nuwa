@@ -3,8 +3,6 @@ import { extractNativeWordXmlPlainText } from './NativeBackupZip';
 import { nativeArchivedReplyTemplate } from './NativeChatBackup';
 import { NativeAttachment } from './NativeChatAttachments';
 import { NativeChatClient, NativeChatConfig, NativeChatMessage, NativeModelError } from './NativeChatClient';
-
-export { extractNativeWordXmlPlainText };
 import {
   copyCompactionSpan,
   NativeCompactionSpan,
@@ -13,6 +11,8 @@ import {
   visibleMessages,
 } from './NativeConversation';
 import { NativeLocale } from './NativeLocation';
+
+export { extractNativeWordXmlPlainText };
 
 export type NativeConversationScene = 'creative' | 'general';
 

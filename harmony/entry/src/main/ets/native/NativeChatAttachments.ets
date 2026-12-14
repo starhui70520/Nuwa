@@ -925,6 +925,7 @@ export class NativeChatAttachments {
       if (ext === 'docx') {
         if (item.size > 12 * 1024 * 1024) return null;
         const zipBytes = await this.readOriginal(context, item);
+        if (!zipBytes || zipBytes.length === 0) return null;
         return await extractDocxPlainTextFromZipBytes(zipBytes, maxChars);
       }
       const byteCap = Math.min(64 * 1024, Math.max(4_096, maxChars * 4));

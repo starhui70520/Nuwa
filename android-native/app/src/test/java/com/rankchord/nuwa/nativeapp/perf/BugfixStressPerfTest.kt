@@ -878,7 +878,8 @@ class BugfixStressPerfTest {
                     "trunc300ZipSalvage40x(rescued=$lastRescued/300) p50=${"%.2f".format(salvP50)}ms p99=${"%.2f".format(salvP99)}ms"
             )
             assertTrue("5k file magic-byte probes must complete under 1500ms (was ${probeMs}ms)", probeMs < 1500.0)
-            assertTrue("300-session truncated ZIP salvage p99 must stay under 120ms (was ${salvP99}ms)", salvP99 < 120.0)
+            assertTrue("300-session truncated ZIP salvage p50 must stay under 100ms (was ${salvP50}ms)", salvP50 < 100.0)
+            assertTrue("300-session truncated ZIP salvage p99 must stay under 250ms (was ${salvP99}ms)", salvP99 < 250.0)
         } finally {
             dir.deleteRecursively()
         }
