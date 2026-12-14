@@ -228,7 +228,44 @@ object StudioPackageCodec {
                 null
             }
 
-            if (parsedGroup == null && parsedChars.isEmpty() && parsedLore.isEmpty()) return null
+            if (parsedGroup == null && parsedChars.isEmpty() && parsedLore.isEmpty()) {
+                // 3. Fallback: single SillyTavern Character Card V1/V2/V3 JSON (e.g. `白棠-卡.json`)
+                val singleCard = CharacterCardImageCodec.parseCharacterCardJson(cleaned)
+                if (singleCard != null) {
+                    val cid = UUID.randomUUID().toString()
+                    val card = CharacterCard(
+                        id = cid,
+                        name = singleCard.name,
+                        aliases = singleCard.aliases,
+                        avatarPreset = CharacterAvatarPreset.INK_SWORD,
+                        avatarUri = null,
+                        personality = "",
+                        persona = singleCard.persona,
+                        openingGreeting = singleCard.openingGreeting,
+                        memories = emptyList(),
+                        createdAt = now,
+                        updatedAt = now,
+                    )
+                    val loreWithGroup = singleCard.embeddedWorldbook.map { it.copy(groupId = resolvedGroupId) }
+                    val groupForCard = if (targetGroupId == null && loreWithGroup.isNotEmpty()) {
+                        CreationGroup(
+                            id = resolvedGroupId,
+                            name = singleCard.worldbookName.ifBlank { "${singleCard.name} · 角色世界书" },
+                            description = singleCard.creatorNotes.take(240),
+                            characterIds = listOf(cid),
+                            createdAt = now,
+                            updatedAt = now,
+                        )
+                    } else null
+                    return StudioPackagePayload(
+                        group = groupForCard,
+                        characters = listOf(card),
+                        worldbook = loreWithGroup,
+                        sourceFormat = "sillytavern_card",
+                    )
+                }
+                return null
+            }
             StudioPackagePayload(
                 group = parsedGroup,
                 characters = parsedChars,

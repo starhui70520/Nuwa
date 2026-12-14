@@ -1151,14 +1151,22 @@ fun ChatScreen(
                 createCharacterImmediately = false
                 attachCharacterToGroupId = null
             },
-            onSaveCharacter = { card, attachGid ->
-                viewModel.saveCharacterCard(card = card, attachToGroupId = attachGid)
+            onSaveCharacter = { card, attachGid, embeddedLore, loreName ->
+                viewModel.saveCharacterCard(
+                    card = card,
+                    attachToGroupId = attachGid,
+                    embeddedWorldbook = embeddedLore,
+                    embeddedWorldbookName = loreName,
+                )
             },
             onDeleteCharacter = { charId ->
                 viewModel.deleteCharacterCard(charId)
             },
             onImportAvatarUri = { uri, cb ->
                 viewModel.importCharacterAvatar(uri, cb)
+            },
+            onImportCharacterCardUri = { uri, onProgress, onResult ->
+                viewModel.importCharacterCardFromUri(uri, onProgress, onResult)
             },
             onSaveMemory = { mem ->
                 viewModel.saveCharacterMemory(mem)

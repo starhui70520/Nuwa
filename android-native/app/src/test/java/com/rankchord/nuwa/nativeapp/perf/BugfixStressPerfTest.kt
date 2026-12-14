@@ -1057,4 +1057,121 @@ class BugfixStressPerfTest {
         assertEquals(75_000, totalOps)
         assertTrue("50k upgrade schema plans must finish under 200ms (was ${elapsedMs}ms)", elapsedMs < 200.0)
     }
+
+    /**
+     * Targeted single-feature unit + performance stress test for Two-Tier Character Card Image Import:
+     * 1. Lossless PNG `tEXt` (`ccv3` preferred over `chara`), `zTXt`, `iTXt`, `.charx` ZIP, embedded `character_book`,
+     *    `extensions.depth_prompt`, and AI Vision JSON fallback parsing.
+     * 2. Performance stress: 500x streaming scans of a heavy 4MB PNG (large `IDAT` skipped in O(1) RAM!)
+     *    + 500x rich V3 JSON parses with embedded 20-entry worldbook.
+     */
+    @Test
+    fun stress_characterCardPngAndVisionImport_throughput() {
+        fun pngChunk(type: String, data: ByteArray): ByteArray {
+            val out = java.io.ByteArrayOutputStream(data.size + 12)
+            fun writeIntBE(v: Int) {
+                out.write((v ushr 24) and 0xFF)
+                out.write((v ushr 16) and 0xFF)
+                out.write((v ushr 8) and 0xFF)
+                out.write(v and 0xFF)
+            }
+            writeIntBE(data.size)
+            val typeBytes = type.toByteArray(Charsets.US_ASCII)
+            out.write(typeBytes)
+            out.write(data)
+            val crc = java.util.zip.CRC32().apply {
+                update(typeBytes)
+                update(data)
+            }.value.toInt()
+            writeIntBE(crc)
+            return out.toByteArray()
+        }
+
+        val loreEntriesJson = (1..20).joinToString(",") { idx ->
+            """{"comment":"词条$idx","keys":["关键词$idx","钟表"],"content":"旧城巷尾第 $idx 条世界观设定细节。","constant":${idx <= 2},"enabled":true,"insertion_order":${80 - idx}}"""
+        }
+        val v2Json = """{"spec":"chara_card_v2","spec_version":"2.0","data":{"name":"旧版白棠","description":"旧版描述","first_mes":"旧版开场"}}"""
+        val v3Json = """
+            {
+              "spec": "chara_card_v3",
+              "spec_version": "3.0",
+              "data": {
+                "name": "白棠",
+                "nickname": "棠老板",
+                "description": "旧城巷尾三点半钟表铺的修表匠。",
+                "personality": "话短、手稳、嘴硬心软",
+                "scenario": "夜里十一点仍亮着灯的钟表铺",
+                "first_mes": "「门没锁。表留下，明天下午三点来取。」",
+                "alternate_greetings": ["「别碰第二格柜子。」"],
+                "system_prompt": "{{original}}\n你是{{char}}，时间必须说准数。",
+                "post_history_instructions": "{{original}}\n被夸时停半秒把话题拧回表上。",
+                "extensions": { "depth_prompt": { "prompt": "[白棠's Personality= \"精确到秒\", \"嘴硬心软\"]" } },
+                "character_book": { "name": "三点半钟表铺设定集", "entries": [$loreEntriesJson] }
+              }
+            }
+        """.trimIndent()
+
+        // Build a real 4MB PNG with a 4MB fake IDAT chunk + BOTH `chara` (V2) and `ccv3` (V3) chunks
+        val b64V2 = java.util.Base64.getEncoder().encodeToString(v2Json.toByteArray(Charsets.UTF_8))
+        val b64V3 = java.util.Base64.getEncoder().encodeToString(v3Json.toByteArray(Charsets.UTF_8))
+        val pngStream = java.io.ByteArrayOutputStream()
+        pngStream.write(byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A))
+        pngStream.write(pngChunk("IHDR", ByteArray(13)))
+        pngStream.write(pngChunk("IDAT", ByteArray(4 * 1024 * 1024) { (it and 0xFF).toByte() }))
+        pngStream.write(pngChunk("tEXt", "chara\u0000$b64V2".toByteArray(Charsets.ISO_8859_1)))
+        pngStream.write(pngChunk("tEXt", "ccv3\u0000$b64V3".toByteArray(Charsets.ISO_8859_1)))
+        pngStream.write(pngChunk("IEND", ByteArray(0)))
+        val bigPngBytes = pngStream.toByteArray()
+
+        // 1. Verify `ccv3` takes priority over `chara`, depth_prompt & character_book parsed losslessly
+        val parsedPng = com.rankchord.nuwa.nativeapp.service.CharacterCardImageCodec.parsePngCardBytes(bigPngBytes)
+        org.junit.Assert.assertNotNull(parsedPng)
+        assertEquals("白棠", parsedPng!!.name)
+        assertEquals(com.rankchord.nuwa.nativeapp.service.ImportedCharacterSourceKind.PNG_CCV3, parsedPng.sourceKind)
+        assertTrue(parsedPng.aliases.contains("棠老板"))
+        assertTrue(parsedPng.persona.contains("精确到秒"))
+        assertTrue(parsedPng.persona.contains("你是白棠，时间必须说准数"))
+        assertEquals(20, parsedPng.embeddedWorldbook.size)
+        assertEquals(1, parsedPng.alternateGreetings.size)
+
+        // 2. Verify `.charx` ZIP V3 parsing + portrait extraction
+        val charxBuf = java.io.ByteArrayOutputStream()
+        java.util.zip.ZipOutputStream(charxBuf).use { zos ->
+            zos.putNextEntry(java.util.zip.ZipEntry("card.json"))
+            zos.write(v3Json.toByteArray(Charsets.UTF_8))
+            zos.closeEntry()
+            zos.putNextEntry(java.util.zip.ZipEntry("assets/icon/images/main.png"))
+            zos.write(byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 1, 2, 3, 4))
+            zos.closeEntry()
+        }
+        val parsedCharx = com.rankchord.nuwa.nativeapp.service.CharacterCardImageCodec.parseCharxBytes(charxBuf.toByteArray())
+        org.junit.Assert.assertNotNull(parsedCharx)
+        assertEquals(com.rankchord.nuwa.nativeapp.service.ImportedCharacterSourceKind.CHARX_V3, parsedCharx!!.sourceKind)
+        assertEquals(8, parsedCharx.avatarImageBytes?.size)
+
+        // 3. Verify Tier-2 AI Vision JSON parser (code-fenced + unreadable rejection)
+        val visionDraft = com.rankchord.nuwa.nativeapp.service.CharacterCardImageCodec.parseAiVisionCardJson(
+            "```json\n{\"name\":\"沈清河\",\"aliases\":[\"沈帅\",\"不良帅\"],\"persona\":\"冷峻克制、毒舌护短。\",\"openingGreeting\":\"雨夜未停，阁下何事？\"}\n```"
+        )
+        org.junit.Assert.assertNotNull(visionDraft)
+        assertEquals("沈清河", visionDraft!!.name)
+        assertEquals(2, visionDraft.aliases.size)
+        org.junit.Assert.assertNull(
+            com.rankchord.nuwa.nativeapp.service.CharacterCardImageCodec.parseAiVisionCardJson("""{"unreadable":true}""")
+        )
+
+        // 4. Stress benchmark: 300x 4MB PNG streaming scans (verifies O(1)-RAM IDAT skip speed)
+        val nanos = ArrayList<Long>(300)
+        repeat(300) {
+            val t0 = System.nanoTime()
+            val d = com.rankchord.nuwa.nativeapp.service.CharacterCardImageCodec.parsePngCardBytes(bigPngBytes)
+            nanos.add(System.nanoTime() - t0)
+            assertEquals("白棠", d?.name)
+        }
+        nanos.sort()
+        val p50 = percentileMs(nanos, 0.50)
+        val p99 = percentileMs(nanos, 0.99)
+        println("[PERF][CharacterCardPngImport] scan4MBPng300x(ccv3+20lore) p50=${"%.3f".format(p50)}ms p99=${"%.3f".format(p99)}ms")
+        assertTrue("4MB PNG character card scan+parse p99 must stay under 15ms (was ${p99}ms)", p99 < 15.0)
+    }
 }

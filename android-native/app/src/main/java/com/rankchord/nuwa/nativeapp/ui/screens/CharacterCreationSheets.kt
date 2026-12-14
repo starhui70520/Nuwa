@@ -661,9 +661,14 @@ fun CharacterStudioSheet(
     attachToGroupIdOnSave: String?,
     hasActiveSessionMessages: Boolean,
     onDismiss: () -> Unit,
-    onSaveCharacter: (CharacterCard, String?) -> Unit,
+    onSaveCharacter: (CharacterCard, String?, List<WorldbookEntry>, String) -> Unit,
     onDeleteCharacter: (String) -> Unit,
     onImportAvatarUri: (Uri, (String) -> Unit) -> Unit,
+    onImportCharacterCardUri: (
+        Uri,
+        (String) -> Unit,
+        (com.rankchord.nuwa.nativeapp.service.CharacterCardImportOutcome) -> Unit,
+    ) -> Unit,
     onSaveMemory: (CharacterMemoryEntry) -> Unit,
     onDeleteMemory: (String) -> Unit,
     onExtractMemoriesFromSession: (String) -> Unit,
@@ -680,6 +685,14 @@ fun CharacterStudioSheet(
                 else -> null
             }
         )
+    }
+    var pendingAutoImportUri by remember { mutableStateOf<Uri?>(null) }
+
+    val rosterCardImportPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+        if (uri != null) {
+            pendingAutoImportUri = uri
+            editingCardId = "__new__"
+        }
     }
 
     val liveEditingCard = remember(editingCardId, studioState.characters, initialEditingCharacter) {
@@ -709,21 +722,42 @@ fun CharacterStudioSheet(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    Column {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text("独立角色卡中心", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = palette.labelPrimary)
                         Text("配置角色头像、设定与长期关键记忆", fontSize = 12.5.sp, color = palette.labelSecondary)
                     }
                     Row(
-                        modifier = Modifier
-                            .clip(CircleShape)
-                            .background(palette.brand)
-                            .clickable { editingCardId = "__new__" }
-                            .padding(horizontal = 13.dp, vertical = 7.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Icon(Icons.Rounded.PersonAdd, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
-                        Text("新建角色", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
+                        Row(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .border(0.85.dp, palette.controlBorder, CircleShape)
+                                .clickable {
+                                    rosterCardImportPicker.launch(
+                                        arrayOf("image/png", "image/jpeg", "image/webp", "image/*", "application/json", "application/octet-stream")
+                                    )
+                                }
+                                .padding(horizontal = 11.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Icon(Icons.Rounded.Upload, contentDescription = null, tint = palette.labelPrimary, modifier = Modifier.size(15.dp))
+                            Text("导入", fontSize = 12.5.sp, fontWeight = FontWeight.Medium, color = palette.labelPrimary)
+                        }
+                        Row(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(palette.brand)
+                                .clickable { editingCardId = "__new__" }
+                                .padding(horizontal = 13.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Icon(Icons.Rounded.PersonAdd, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
+                            Text("新建角色", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
+                        }
                     }
                 }
 
@@ -831,9 +865,77 @@ fun CharacterStudioSheet(
                 var newMemoryPinned by remember { mutableStateOf(false) }
                 var editingMemoryItem by remember { mutableStateOf<CharacterMemoryEntry?>(null) }
 
+                // Two-tier character card import state (PNG V1/V2/V3 + CHARX + JSON + AI Vision fallback)
+                var cardImportRunning by remember(cardId) { mutableStateOf(false) }
+                var cardImportProgress by remember(cardId) { mutableStateOf("") }
+                var cardImportNotice by remember(cardId) { mutableStateOf<String?>(null) }
+                var cardImportError by remember(cardId) { mutableStateOf<String?>(null) }
+                var candidateScreenshotAvatarPath by remember(cardId) { mutableStateOf<String?>(null) }
+                var importedAltGreetings by remember(cardId) { mutableStateOf<List<String>>(emptyList()) }
+                var importedEmbeddedLore by remember(cardId) { mutableStateOf<List<WorldbookEntry>>(emptyList()) }
+                var importedLoreName by remember(cardId) { mutableStateOf("") }
+                var includeImportedLoreOnSave by remember(cardId) { mutableStateOf(true) }
+
+                val triggerCardImport: (Uri) -> Unit = { uri ->
+                    cardImportRunning = true
+                    cardImportProgress = "正在读取并解析角色卡…"
+                    cardImportNotice = null
+                    cardImportError = null
+                    candidateScreenshotAvatarPath = null
+                    onImportCharacterCardUri(
+                        uri,
+                        { stepMsg -> cardImportProgress = stepMsg },
+                        { outcome ->
+                            cardImportRunning = false
+                            cardImportProgress = ""
+                            when (outcome) {
+                                is com.rankchord.nuwa.nativeapp.service.CharacterCardImportOutcome.Success -> {
+                                    val d = outcome.draft
+                                    if (d.name.isNotBlank()) name = d.name
+                                    if (d.aliases.isNotEmpty()) aliasesRaw = d.aliases.joinToString("、")
+                                    if (d.persona.isNotBlank()) persona = d.persona
+                                    if (d.openingGreeting.isNotBlank()) openingGreeting = d.openingGreeting
+                                    if (!outcome.savedAvatarPath.isNullOrBlank()) {
+                                        avatarUri = outcome.savedAvatarPath
+                                    } else if (!outcome.candidateAvatarPath.isNullOrBlank()) {
+                                        candidateScreenshotAvatarPath = outcome.candidateAvatarPath
+                                    }
+                                    importedAltGreetings = buildList {
+                                        if (d.openingGreeting.isNotBlank()) add(d.openingGreeting)
+                                        addAll(d.alternateGreetings)
+                                    }.distinct()
+                                    importedEmbeddedLore = d.embeddedWorldbook
+                                    importedLoreName = d.worldbookName
+                                    includeImportedLoreOnSave = d.embeddedWorldbook.isNotEmpty()
+                                    val loreSuffix = if (d.embeddedWorldbook.isNotEmpty()) {
+                                        " · 含 ${d.embeddedWorldbook.size} 条内嵌世界书"
+                                    } else ""
+                                    cardImportNotice = "已导入：${d.sourceKind.label}$loreSuffix，可核对微调后点右上角保存"
+                                }
+                                is com.rankchord.nuwa.nativeapp.service.CharacterCardImportOutcome.Failure -> {
+                                    cardImportError = outcome.message
+                                }
+                            }
+                        },
+                    )
+                }
+
+                androidx.compose.runtime.LaunchedEffect(pendingAutoImportUri, cardId) {
+                    val uri = pendingAutoImportUri
+                    if (uri != null) {
+                        pendingAutoImportUri = null
+                        triggerCardImport(uri)
+                    }
+                }
+
                 val photoPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
                     if (uri != null) {
                         onImportAvatarUri(uri) { savedPath -> avatarUri = savedPath }
+                    }
+                }
+                val cardImportPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+                    if (uri != null) {
+                        triggerCardImport(uri)
                     }
                 }
 
@@ -872,8 +974,8 @@ fun CharacterStudioSheet(
                         Box(
                             modifier = Modifier
                                 .clip(CircleShape)
-                                .background(if (name.trim().isNotEmpty()) palette.brand else palette.controlBorder)
-                                .clickable(enabled = name.trim().isNotEmpty()) {
+                                .background(if (name.trim().isNotEmpty() && !cardImportRunning) palette.brand else palette.controlBorder)
+                                .clickable(enabled = name.trim().isNotEmpty() && !cardImportRunning) {
                                     val aliases = aliasesRaw.split(Regex("""[、,，/｜|\s]+""")).map { it.trim() }.filter { it.isNotEmpty() }
                                     val built = CharacterCard(
                                         id = cardId,
@@ -888,7 +990,8 @@ fun CharacterStudioSheet(
                                         createdAt = liveEditingCard.createdAt,
                                         updatedAt = System.currentTimeMillis(),
                                     )
-                                    onSaveCharacter(built, attachToGroupIdOnSave)
+                                    val loreToSave = if (includeImportedLoreOnSave) importedEmbeddedLore else emptyList()
+                                    onSaveCharacter(built, attachToGroupIdOnSave, loreToSave, importedLoreName)
                                     if (initialEditingCharacter != null || createNewImmediately) onDismiss() else editingCardId = null
                                 }
                                 .padding(horizontal = 14.dp, vertical = 6.5.dp),
@@ -950,6 +1053,179 @@ fun CharacterStudioSheet(
                                     .clip(CircleShape)
                                     .clickable { avatarUri = null }
                                     .padding(horizontal = 10.dp, vertical = 3.dp),
+                            )
+                        }
+                    }
+
+                    // 1.5 Two-Tier Character Card Import Banner (PNG V1/V2/V3 + CHARX + JSON + AI Vision Screenshot)
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(if (palette.isDark) Color(0x16FFFFFF) else Color(0x07000000))
+                            .border(0.75.dp, palette.controlBorder, RoundedCornerShape(14.dp))
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "从图片 / 角色卡快速填入",
+                                    fontSize = 13.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = palette.labelPrimary,
+                                )
+                                Text(
+                                    text = "支持酒馆 PNG/JSON/CHARX 原图无损解析；普通人设截图自动 AI 识图提取",
+                                    fontSize = 11.5.sp,
+                                    color = palette.labelSecondary,
+                                    lineHeight = 16.sp,
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Row(
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(if (cardImportRunning) palette.controlBorder else palette.brand.copy(alpha = 0.14f))
+                                    .border(0.75.dp, palette.brand.copy(alpha = 0.35f), CircleShape)
+                                    .clickable(enabled = !cardImportRunning) {
+                                        cardImportPicker.launch(
+                                            arrayOf("image/png", "image/jpeg", "image/webp", "image/*", "application/json", "application/octet-stream")
+                                        )
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
+                                if (cardImportRunning) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(14.dp),
+                                        strokeWidth = 2.dp,
+                                        color = palette.brand,
+                                    )
+                                    Text("识别中…", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = palette.brandText)
+                                } else {
+                                    Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = palette.brand, modifier = Modifier.size(14.dp))
+                                    Text("选择图片/卡", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = palette.brandText)
+                                }
+                            }
+                        }
+
+                        if (cardImportRunning && cardImportProgress.isNotBlank()) {
+                            Text(
+                                text = cardImportProgress,
+                                fontSize = 12.sp,
+                                color = palette.brandText,
+                            )
+                        }
+
+                        cardImportNotice?.let { notice ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(palette.brand.copy(alpha = 0.10f))
+                                    .padding(horizontal = 10.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Icon(Icons.Rounded.Check, contentDescription = null, tint = palette.brand, modifier = Modifier.size(15.dp))
+                                Text(
+                                    text = notice,
+                                    fontSize = 12.sp,
+                                    color = palette.brandText,
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                        }
+
+                        if (!candidateScreenshotAvatarPath.isNullOrBlank() && avatarUri.isNullOrBlank()) {
+                            Row(
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .border(0.75.dp, palette.controlBorder, CircleShape)
+                                    .clickable {
+                                        avatarUri = candidateScreenshotAvatarPath
+                                        candidateScreenshotAvatarPath = null
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
+                                Icon(Icons.Rounded.PhotoLibrary, contentDescription = null, tint = palette.labelSecondary, modifier = Modifier.size(13.dp))
+                                Text("将刚选的截图也设为头像", fontSize = 12.sp, color = palette.labelSecondary)
+                            }
+                        }
+
+                        if (importedEmbeddedLore.isNotEmpty()) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable { includeImportedLoreOnSave = !includeImportedLoreOnSave }
+                                    .padding(vertical = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(18.dp)
+                                        .clip(RoundedCornerShape(5.dp))
+                                        .background(if (includeImportedLoreOnSave) palette.brand else Color.Transparent)
+                                        .border(1.dp, if (includeImportedLoreOnSave) palette.brand else palette.controlBorder, RoundedCornerShape(5.dp)),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    if (includeImportedLoreOnSave) {
+                                        Icon(Icons.Rounded.Check, contentDescription = null, tint = Color.White, modifier = Modifier.size(13.dp))
+                                    }
+                                }
+                                Text(
+                                    text = "保存时同时将内嵌的 ${importedEmbeddedLore.size} 条世界书建为创作项目",
+                                    fontSize = 12.sp,
+                                    color = palette.labelPrimary,
+                                )
+                            }
+                        }
+
+                        if (importedAltGreetings.size > 1) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text("切换开场白：", fontSize = 11.5.sp, color = palette.labelTertiary)
+                                importedAltGreetings.forEachIndexed { idx, greet ->
+                                    val selected = openingGreeting == greet
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(CircleShape)
+                                            .background(if (selected) palette.brand.copy(alpha = 0.16f) else Color.Transparent)
+                                            .border(0.75.dp, if (selected) palette.brand else palette.controlBorder, CircleShape)
+                                            .clickable { openingGreeting = greet }
+                                            .padding(horizontal = 9.dp, vertical = 4.dp),
+                                    ) {
+                                        Text(
+                                            text = if (idx == 0) "默认" else "备选 ${idx + 1}",
+                                            fontSize = 11.5.sp,
+                                            color = if (selected) palette.brandText else palette.labelSecondary,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        cardImportError?.let { errMsg ->
+                            Text(
+                                text = errMsg,
+                                fontSize = 12.sp,
+                                color = palette.error,
+                                lineHeight = 17.sp,
                             )
                         }
                     }

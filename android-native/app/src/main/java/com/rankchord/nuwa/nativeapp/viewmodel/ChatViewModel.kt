@@ -3926,7 +3926,12 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun saveCharacterCard(card: CharacterCard, attachToGroupId: String? = null) {
+    fun saveCharacterCard(
+        card: CharacterCard,
+        attachToGroupId: String? = null,
+        embeddedWorldbook: List<WorldbookEntry> = emptyList(),
+        embeddedWorldbookName: String = "",
+    ) {
         val updated = card.copy(updatedAt = System.currentTimeMillis())
         viewModelScope.launch(Dispatchers.IO) {
             knowledgeDb.upsertCharacter(updated)
@@ -3934,6 +3939,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 knowledgeDb.upsertCharacterMemory(mem.copy(characterId = updated.id))
             }
             var groups = knowledgeDb.loadAllCreationGroups()
+            var targetGroupIdForLore = attachToGroupId?.takeIf { it.isNotBlank() }
             if (!attachToGroupId.isNullOrBlank()) {
                 val targetGroup = groups.firstOrNull { it.id == attachToGroupId }
                 if (targetGroup != null && updated.id !in targetGroup.characterIds) {
@@ -3945,11 +3951,48 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     )
                     groups = knowledgeDb.loadAllCreationGroups()
                 }
+            } else if (embeddedWorldbook.isNotEmpty()) {
+                val now = System.currentTimeMillis()
+                val newGroupId = UUID.randomUUID().toString()
+                val newGroup = CreationGroup(
+                    id = newGroupId,
+                    name = embeddedWorldbookName.trim().ifEmpty { "${updated.name} · 角色世界书" },
+                    description = "随角色卡「${updated.name}」自动导入的内嵌世界书（共 ${embeddedWorldbook.size} 条）",
+                    characterIds = listOf(updated.id),
+                    createdAt = now,
+                    updatedAt = now,
+                )
+                knowledgeDb.upsertCreationGroup(newGroup)
+                targetGroupIdForLore = newGroupId
+                groups = knowledgeDb.loadAllCreationGroups()
             }
+
+            if (embeddedWorldbook.isNotEmpty() && !targetGroupIdForLore.isNullOrBlank()) {
+                val now = System.currentTimeMillis()
+                embeddedWorldbook.forEachIndexed { idx, entry ->
+                    knowledgeDb.upsertWorldbookEntry(
+                        entry.copy(
+                            id = UUID.randomUUID().toString(),
+                            groupId = targetGroupIdForLore,
+                            createdAt = now + idx,
+                            updatedAt = now + idx,
+                        )
+                    )
+                }
+            }
+
             val chars = knowledgeDb.loadAllCharacters()
+            val loreMap = knowledgeDb.loadAllWorldbookEntriesByGroup()
             withContext(Dispatchers.Main) {
-                _creationStudioState.update { it.copy(characters = chars, creationGroups = groups) }
-                showToast("角色卡「${updated.name}」已保存")
+                _creationStudioState.update {
+                    it.copy(
+                        characters = chars,
+                        creationGroups = groups,
+                        worldbookByGroupId = loreMap,
+                    )
+                }
+                val loreNote = if (embeddedWorldbook.isNotEmpty()) "（同时导入 ${embeddedWorldbook.size} 条内嵌世界书）" else ""
+                showToast("角色卡「${updated.name}」已保存$loreNote")
             }
         }
     }
@@ -3994,13 +4037,11 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     fun importCharacterAvatar(uri: Uri, onSavedPath: (String) -> Unit) {
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                val dir = File(appContext.filesDir, "character_avatars").apply { mkdirs() }
-                val dest = File(dir, "char_${UUID.randomUUID()}.jpg")
-                val bytes = appContext.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                val bytes = appContext.contentResolver.openInputStream(uri)?.use { readStreamBounded(it, 24 * 1024 * 1024) }
                     ?: throw IllegalStateException("无法读取头像图片")
-                dest.writeBytes(bytes)
+                val path = saveCharacterAvatarBytes(bytes)
                 withContext(Dispatchers.Main) {
-                    onSavedPath(dest.absolutePath)
+                    onSavedPath(path)
                 }
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
@@ -4008,6 +4049,242 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         }
+    }
+
+    /**
+     * Two-tier character card import from image/file:
+     * - Tier 1 (<5ms, lossless, 0 tokens): SillyTavern/Chub PNG `ccv3`/`chara` metadata, `.charx` ZIP, or JSON card.
+     * - Tier 2 (fallback): Multimodal AI vision extraction for plain screenshots / metadata-stripped JPEGs.
+     */
+    fun importCharacterCardFromUri(
+        uri: Uri,
+        onProgress: (String) -> Unit,
+        onResult: (com.rankchord.nuwa.nativeapp.service.CharacterCardImportOutcome) -> Unit,
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                withContext(Dispatchers.Main) { onProgress("正在读取并解析角色卡数据…") }
+                val cr = appContext.contentResolver
+                var displayName = "character_card"
+                cr.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                    if (c.moveToFirst()) {
+                        c.getString(0)?.takeIf { it.isNotBlank() }?.let { displayName = it }
+                    }
+                }
+                val mime = cr.getType(uri)?.takeIf { it.isNotBlank() } ?: ""
+                val rawBytes = cr.openInputStream(uri)?.use { readStreamBounded(it, 24 * 1024 * 1024) }
+                    ?: throw IllegalStateException("无法读取所选文件")
+                if (rawBytes.isEmpty()) {
+                    throw IllegalStateException("所选文件为空（0 字节）")
+                }
+
+                // Tier 1A: Standard PNG Character Card (`ccv3` / `chara` metadata chunk)
+                if (com.rankchord.nuwa.nativeapp.service.CharacterCardImageCodec.isPngBytes(rawBytes)) {
+                    val pngDraft = com.rankchord.nuwa.nativeapp.service.CharacterCardImageCodec.parsePngCardBytes(rawBytes)
+                    if (pngDraft != null) {
+                        val avatarPath = runCatching { saveCharacterAvatarBytes(rawBytes) }.getOrNull()
+                        val outcome = com.rankchord.nuwa.nativeapp.service.CharacterCardImportOutcome.Success(
+                            draft = pngDraft.copy(avatarImageBytes = null),
+                            savedAvatarPath = avatarPath,
+                            candidateAvatarPath = avatarPath,
+                        )
+                        withContext(Dispatchers.Main) { onResult(outcome) }
+                        return@launch
+                    }
+                }
+
+                // Tier 1B: `.charx` (ZIP-packaged Character Card V3)
+                if (com.rankchord.nuwa.nativeapp.service.CharacterCardImageCodec.isZipBytes(rawBytes)) {
+                    val charxDraft = com.rankchord.nuwa.nativeapp.service.CharacterCardImageCodec.parseCharxBytes(rawBytes)
+                    if (charxDraft != null) {
+                        val avatarPath = charxDraft.avatarImageBytes?.let { bytes ->
+                            runCatching { saveCharacterAvatarBytes(bytes) }.getOrNull()
+                        }
+                        val outcome = com.rankchord.nuwa.nativeapp.service.CharacterCardImportOutcome.Success(
+                            draft = charxDraft.copy(avatarImageBytes = null),
+                            savedAvatarPath = avatarPath,
+                            candidateAvatarPath = avatarPath,
+                        )
+                        withContext(Dispatchers.Main) { onResult(outcome) }
+                        return@launch
+                    }
+                }
+
+                // Tier 1C: Raw SillyTavern / Nuwa JSON Character Card
+                val looksLikeImage = isImageMagicOrMime(rawBytes, displayName, mime)
+                if (!looksLikeImage && rawBytes.size <= com.rankchord.nuwa.nativeapp.service.CharacterCardImageCodec.MAX_JSON_CARD_BYTES) {
+                    val text = rawBytes.toString(Charsets.UTF_8)
+                    val jsonDraft = com.rankchord.nuwa.nativeapp.service.CharacterCardImageCodec.parseCharacterCardJson(text)
+                    if (jsonDraft != null) {
+                        val outcome = com.rankchord.nuwa.nativeapp.service.CharacterCardImportOutcome.Success(
+                            draft = jsonDraft,
+                            savedAvatarPath = null,
+                            candidateAvatarPath = null,
+                        )
+                        withContext(Dispatchers.Main) { onResult(outcome) }
+                        return@launch
+                    }
+                    withContext(Dispatchers.Main) {
+                        onResult(
+                            com.rankchord.nuwa.nativeapp.service.CharacterCardImportOutcome.Failure(
+                                "无法识别该文件格式，请选择标准 PNG/JSON/CHARX 角色卡或包含人设文字的图片截图。"
+                            )
+                        )
+                    }
+                    return@launch
+                }
+
+                // Tier 2: Plain image / screenshot without PNG metadata -> AI Vision extraction fallback
+                val settings = _uiState.value.settings
+                if (!settings.hasActiveCredential) {
+                    withContext(Dispatchers.Main) {
+                        onResult(
+                            com.rankchord.nuwa.nativeapp.service.CharacterCardImportOutcome.Failure(
+                                "图片中未检测到标准 PNG 角色卡隐写数据；如需使用 AI 识图提取人设文字，请先在设置中登录账号或配置 API。"
+                            )
+                        )
+                    }
+                    return@launch
+                }
+
+                withContext(Dispatchers.Main) {
+                    onProgress("未检测到 PNG 隐写数据，正在用 AI 识图提取角色设定…")
+                }
+                val candidateAvatarPath = runCatching { saveCharacterAvatarBytes(rawBytes) }.getOrNull()
+                val safeName = if (displayName.contains('.')) displayName else "$displayName.jpg"
+                val safeMime = mime.ifBlank { "image/jpeg" }
+                val staged = attachmentStore.saveBytes(rawBytes, safeName, safeMime)
+                val stagedFile = attachmentStore.localFile(staged)
+                try {
+                    val preparedAttachment = if (settings.effectiveProtocol != ApiProtocol.GEMINI && stagedFile != null) {
+                        val uploadedId = runCatching { aiClient.uploadFile(stagedFile, staged, settings) }.getOrNull()
+                        if (!uploadedId.isNullOrBlank()) {
+                            val scope = AiStreamClient.providerScope(
+                                settings.effectiveProtocol,
+                                settings.effectiveBaseUrl,
+                                settings.effectiveSecret,
+                                settings.isUsingDeepSeekAccount,
+                            )
+                            staged.copy(serverId = uploadedId, serverIdScope = scope)
+                        } else if (!settings.isUsingDeepSeekAccount && settings.effectiveProtocol == ApiProtocol.OPENAI) {
+                            staged
+                        } else {
+                            throw IllegalStateException("上传图片到当前模型服务失败，请检查网络或模型是否支持图片输入")
+                        }
+                    } else {
+                        staged
+                    }
+
+                    val visionDraft = com.rankchord.nuwa.nativeapp.service.CharacterCreationService.extractCharacterCardFromImage(
+                        aiClient = aiClient,
+                        settings = settings,
+                        imageAttachment = preparedAttachment,
+                    )
+                    if (visionDraft == null) {
+                        withContext(Dispatchers.Main) {
+                            onResult(
+                                com.rankchord.nuwa.nativeapp.service.CharacterCardImportOutcome.Failure(
+                                    "未能从该图片识别出角色设定文字。如果这是酒馆 PNG 角色卡，请确认选择的是未被微信/相册二次压缩过的原图。"
+                                )
+                            )
+                        }
+                    } else {
+                        val outcome = com.rankchord.nuwa.nativeapp.service.CharacterCardImportOutcome.Success(
+                            draft = visionDraft,
+                            savedAvatarPath = null,
+                            candidateAvatarPath = candidateAvatarPath,
+                        )
+                        withContext(Dispatchers.Main) { onResult(outcome) }
+                    }
+                } finally {
+                    runCatching { stagedFile?.delete() }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val hint = e.message?.take(120).orEmpty().ifBlank { "解析失败" }
+                withContext(Dispatchers.Main) {
+                    onResult(
+                        com.rankchord.nuwa.nativeapp.service.CharacterCardImportOutcome.Failure(
+                            "角色卡导入失败：$hint"
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    private fun readStreamBounded(input: java.io.InputStream, maxBytes: Int): ByteArray {
+        val out = java.io.ByteArrayOutputStream()
+        val buf = ByteArray(16_384)
+        var total = 0
+        while (true) {
+            val n = input.read(buf)
+            if (n < 0) break
+            total += n
+            if (total > maxBytes) {
+                throw IllegalStateException("文件体积超过 ${maxBytes / (1024 * 1024)}MB 上限")
+            }
+            out.write(buf, 0, n)
+        }
+        return out.toByteArray()
+    }
+
+    private fun isImageMagicOrMime(bytes: ByteArray, fileName: String, mime: String): Boolean {
+        if (com.rankchord.nuwa.nativeapp.service.CharacterCardImageCodec.isPngBytes(bytes)) return true
+        if (bytes.size >= 3 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xD8.toByte() && bytes[2] == 0xFF.toByte()) return true
+        if (bytes.size >= 12 &&
+            bytes[0] == 'R'.code.toByte() && bytes[1] == 'I'.code.toByte() &&
+            bytes[2] == 'F'.code.toByte() && bytes[3] == 'F'.code.toByte() &&
+            bytes[8] == 'W'.code.toByte() && bytes[9] == 'E'.code.toByte() &&
+            bytes[10] == 'B'.code.toByte() && bytes[11] == 'P'.code.toByte()
+        ) return true
+        if (bytes.size >= 6 &&
+            bytes[0] == 'G'.code.toByte() && bytes[1] == 'I'.code.toByte() && bytes[2] == 'F'.code.toByte()
+        ) return true
+        if (mime.startsWith("image/", ignoreCase = true)) return true
+        val ext = fileName.substringAfterLast('.', "").lowercase()
+        return ext in setOf("png", "jpg", "jpeg", "webp", "heic", "heif", "bmp", "gif")
+    }
+
+    private fun saveCharacterAvatarBytes(bytes: ByteArray): String {
+        val dir = File(appContext.filesDir, "character_avatars").apply { mkdirs() }
+        val dest = File(dir, "char_${UUID.randomUUID()}.jpg")
+        // Downsample large card images safely (<= 768px) to keep 4GB devices fast & low-RAM
+        val opts = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+        val maxSide = maxOf(opts.outWidth, opts.outHeight)
+        if (maxSide > 768) {
+            var sample = 1
+            while (maxSide / (sample * 2) >= 768) sample *= 2
+            val decodeOpts = android.graphics.BitmapFactory.Options().apply { inSampleSize = sample }
+            val bmp = android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts)
+            if (bmp != null) {
+                try {
+                    val scale = 768f / maxOf(bmp.width, bmp.height).coerceAtLeast(1)
+                    val finalBmp = if (scale < 0.99f) {
+                        android.graphics.Bitmap.createScaledBitmap(
+                            bmp,
+                            (bmp.width * scale).toInt().coerceAtLeast(1),
+                            (bmp.height * scale).toInt().coerceAtLeast(1),
+                            true,
+                        )
+                    } else bmp
+                    try {
+                        dest.outputStream().use { out ->
+                            finalBmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 90, out)
+                        }
+                    } finally {
+                        if (finalBmp !== bmp) finalBmp.recycle()
+                    }
+                    return dest.absolutePath
+                } finally {
+                    bmp.recycle()
+                }
+            }
+        }
+        dest.writeBytes(bytes)
+        return dest.absolutePath
     }
 
     fun saveCharacterMemory(memory: CharacterMemoryEntry) {
