@@ -588,6 +588,13 @@ class SearchIndexDatabase(
         val text: String,
     )
 
+    fun checkpointWal(truncate: Boolean = false) {
+        runCatching {
+            val mode = if (truncate) "TRUNCATE" else "PASSIVE"
+            writableDatabase.rawQuery("PRAGMA wal_checkpoint($mode)", null).use { }
+        }
+    }
+
     companion object {
         const val DB_NAME = "nuwa_search_index.db"
         private const val DB_VERSION = 1

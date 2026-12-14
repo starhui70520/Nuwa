@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -50,16 +51,19 @@ import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Forum
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.PersonAdd
 import androidx.compose.material.icons.rounded.PhotoLibrary
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.SupervisorAccount
 import androidx.compose.material.icons.rounded.Upload
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
@@ -91,8 +95,10 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -113,7 +119,9 @@ import com.rankchord.nuwa.nativeapp.model.SessionRoleMode
 import com.rankchord.nuwa.nativeapp.model.SessionSummary
 import com.rankchord.nuwa.nativeapp.model.WorldbookEntry
 import com.rankchord.nuwa.nativeapp.ui.theme.LocalNuwaPalette
+import com.rankchord.nuwa.nativeapp.ui.theme.NuwaProvideFontScale
 import com.rankchord.nuwa.nativeapp.ui.theme.nuwaGlassSurface
+import com.rankchord.nuwa.nativeapp.ui.theme.nuwaPillSurface
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -121,6 +129,44 @@ import java.util.UUID
 
 private val avatarBitmapCache = object : LinkedHashMap<String, ImageBitmap>(32, 0.75f, true) {
     override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ImageBitmap>?): Boolean = size > 48
+}
+
+@Composable
+private fun NuwaSelectChip(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    leadingIcon: ImageVector? = null,
+    modifier: Modifier = Modifier,
+) {
+    val palette = LocalNuwaPalette.current
+    val contentColor = if (selected) palette.brandText else palette.labelSecondary
+    Row(
+        modifier = modifier
+            .heightIn(min = 32.dp)
+            .nuwaPillSurface(palette = palette, selected = selected, shape = CircleShape)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 11.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        if (leadingIcon != null) {
+            Icon(
+                imageVector = leadingIcon,
+                contentDescription = null,
+                tint = if (selected) palette.brand else palette.labelTertiary,
+                modifier = Modifier.size(14.dp),
+            )
+        }
+        Text(
+            text = label,
+            fontSize = 12.sp,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+            color = contentColor,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
 }
 
 @Composable
@@ -145,7 +191,14 @@ fun CharacterAvatarBadge(
             runCatching {
                 val f = File(path)
                 if (!f.exists()) return@runCatching null
-                val opts = BitmapFactory.Options().apply { inSampleSize = 2 }
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeFile(f.absolutePath, bounds)
+                val maxSide = maxOf(bounds.outWidth, bounds.outHeight)
+                var sample = 1
+                while (maxSide > 0 && (maxSide / (sample * 2)) >= 256) {
+                    sample *= 2
+                }
+                val opts = BitmapFactory.Options().apply { inSampleSize = sample }
                 BitmapFactory.decodeFile(f.absolutePath, opts)?.asImageBitmap()
             }.getOrNull()
         }
@@ -178,7 +231,7 @@ fun CharacterAvatarBadge(
                 modifier = Modifier.matchParentSize(),
             )
         } else {
-            val glyph = name.trim().firstOrNull()?.toString() ?: preset.badgeEmoji
+            val glyph = name.trim().firstOrNull()?.toString() ?: preset.badgeGlyph
             Text(
                 text = glyph,
                 color = Color.White,
@@ -216,8 +269,8 @@ fun DrawerCharacterCreationSection(
         }
     }
 
-    val cardBg = if (palette.isDark) Color(0x18FFFFFF) else Color(0x0B000000)
-    val borderCol = if (palette.isDark) Color(0x22FFFFFF) else Color(0x14000000)
+    val cardBg = palette.cardBg
+    val borderCol = palette.controlBorder
 
     Column(
         modifier = modifier
@@ -302,14 +355,17 @@ fun DrawerCharacterCreationSection(
                             lineHeight = 16.sp,
                         )
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Box(
+                            Row(
                                 modifier = Modifier
                                     .clip(CircleShape)
                                     .background(palette.brand)
                                     .clickable(onClick = onSeedDemoProject)
                                     .padding(horizontal = 12.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
                             ) {
-                                Text("✨ 一键载入示例企划", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
+                                Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = Color.White, modifier = Modifier.size(13.dp))
+                                Text("一键载入示例企划", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
                             }
                             Box(
                                 modifier = Modifier
@@ -460,10 +516,9 @@ fun DrawerCharacterCreationSection(
                                         for ((sum, binding) in groupSessions) {
                                             val isSelected = sum.id == activeSessionId
                                             val roleBadge = if (binding.mode == SessionRoleMode.CHARACTER_CHAT) {
-                                                val cname = studioState.characterById(binding.characterId)?.name ?: "角色"
-                                                "🎭 $cname"
+                                                studioState.characterById(binding.characterId)?.name ?: "角色"
                                             } else {
-                                                "✍️ 创作主控"
+                                                "创作主控"
                                             }
                                             Row(
                                                 modifier = Modifier
@@ -555,9 +610,12 @@ fun NewInCreationGroupChoiceDialog(
     AlertDialog(
         onDismissRequest = onDismiss,
         title = {
-            Text("在「${group.name}」中新建", fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+            NuwaProvideFontScale {
+                Text("在「${group.name}」中新建", fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+            }
         },
         text = {
+            NuwaProvideFontScale {
             Column(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -567,8 +625,8 @@ fun NewInCreationGroupChoiceDialog(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(14.dp))
-                        .background(palette.brand.copy(alpha = 0.12f))
-                        .border(1.dp, palette.brand.copy(alpha = 0.45f), RoundedCornerShape(14.dp))
+                        .background(palette.toggleActiveFill)
+                        .border(1.dp, palette.toggleActiveBorder.takeIf { it != Color.Transparent } ?: palette.brand.copy(alpha = 0.35f), RoundedCornerShape(14.dp))
                         .clickable {
                             onDismiss()
                             onStartCreationSession(group.id)
@@ -578,10 +636,10 @@ fun NewInCreationGroupChoiceDialog(
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         Icon(Icons.Rounded.Forum, contentDescription = null, tint = palette.brand, modifier = Modifier.size(18.dp))
-                        Text("新建创作主会话（可调用角色接口）", fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold, color = palette.labelPrimary)
+                        Text("新建创作主会话", fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold, color = palette.labelPrimary)
                     }
                     Text(
-                        text = "挂载本分组世界书定义；会话 Agent 可选择性向角色透传背景知识、调用角色对话接口并整合输出正文。",
+                        text = "挂载本项目世界书，可按需调用角色接口并整合正文。",
                         fontSize = 12.sp,
                         color = palette.labelSecondary,
                         lineHeight = 17.sp,
@@ -593,8 +651,8 @@ fun NewInCreationGroupChoiceDialog(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(14.dp))
-                        .background(if (palette.isDark) Color(0x14FFFFFF) else Color(0x08000000))
-                        .border(0.8.dp, palette.controlBorder, RoundedCornerShape(14.dp))
+                        .background(palette.cardBg)
+                        .border(0.75.dp, palette.controlBorder, RoundedCornerShape(14.dp))
                         .padding(12.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
@@ -603,18 +661,22 @@ fun NewInCreationGroupChoiceDialog(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.weight(1f),
+                        ) {
                             Icon(Icons.Rounded.Person, contentDescription = null, tint = palette.labelPrimary, modifier = Modifier.size(18.dp))
-                            Text("角色（配置角色卡 / 1v1 角色对话）", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = palette.labelPrimary)
+                            Text("角色 1v1 对话", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = palette.labelPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                         Text(
-                            text = "+ 创建新角色",
+                            text = "+ 创建角色",
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = palette.brandText,
                             modifier = Modifier
                                 .clip(CircleShape)
-                                .background(palette.brand.copy(alpha = 0.14f))
+                                .background(palette.toggleActiveFill)
                                 .clickable {
                                     onDismiss()
                                     onCreateNewCharacterForGroup(group.id)
@@ -624,14 +686,14 @@ fun NewInCreationGroupChoiceDialog(
                     }
 
                     if (candidates.isEmpty()) {
-                        Text("当前暂无角色卡，点击右上「+ 创建新角色」立即定义。", fontSize = 12.sp, color = palette.labelTertiary)
+                        Text("暂无角色卡，点击右上角立即创建。", fontSize = 12.sp, color = palette.labelTertiary)
                     } else {
                         for (c in candidates) {
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(10.dp))
-                                    .background(if (palette.isDark) Color(0x18FFFFFF) else Color.White)
+                                    .background(palette.sheetBg)
                                     .clickable {
                                         onDismiss()
                                         onStartCharacterChat(c.id, group.id)
@@ -642,7 +704,7 @@ fun NewInCreationGroupChoiceDialog(
                             ) {
                                 CharacterAvatarBadge(name = c.name, preset = c.avatarPreset, avatarUri = c.avatarUri, size = 30.dp)
                                 Column(modifier = Modifier.weight(1f)) {
-                                    Text(c.name, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = palette.labelPrimary)
+                                    Text(c.name, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = palette.labelPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     Text(c.combinedPersona, fontSize = 11.5.sp, color = palette.labelSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }
                                 Text("直聊", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = palette.brandText)
@@ -651,9 +713,12 @@ fun NewInCreationGroupChoiceDialog(
                     }
                 }
             }
+            }
         },
         confirmButton = {
-            TextButton(onClick = onDismiss) { Text("关闭") }
+            NuwaProvideFontScale {
+                TextButton(onClick = onDismiss) { Text("关闭") }
+            }
         },
     )
 }
@@ -722,6 +787,7 @@ fun CharacterStudioSheet(
         dragHandle = null,
         containerColor = palette.sheetBg,
     ) {
+        NuwaProvideFontScale {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -729,6 +795,7 @@ fun CharacterStudioSheet(
                 .nestedScroll(BlockSheetSwipeNestedScroll)
                 .pointerInput(Unit) { detectVerticalDragGestures { _, _ -> } }
                 .navigationBarsPadding()
+                .imePadding()
                 .padding(top = 16.dp, start = 16.dp, end = 16.dp),
         ) {
             if (editingCardId == null) {
@@ -736,11 +803,11 @@ fun CharacterStudioSheet(
                 Row(
                     modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("独立角色卡中心", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = palette.labelPrimary)
-                        Text("配置角色头像、设定与长期关键记忆", fontSize = 12.5.sp, color = palette.labelSecondary)
+                        Text("角色卡中心", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = palette.labelPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text("管理角色设定与长期关键记忆", fontSize = 12.sp, color = palette.labelSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -748,41 +815,41 @@ fun CharacterStudioSheet(
                     ) {
                         Row(
                             modifier = Modifier
-                                .clip(CircleShape)
-                                .border(0.85.dp, palette.controlBorder, CircleShape)
+                                .heightIn(min = 34.dp)
+                                .nuwaPillSurface(palette)
                                 .clickable {
                                     rosterCardImportPicker.launch(
                                         arrayOf("image/png", "image/jpeg", "image/webp", "image/*", "application/json", "application/octet-stream")
                                     )
                                 }
-                                .padding(horizontal = 11.dp, vertical = 7.dp),
+                                .padding(horizontal = 11.dp, vertical = 6.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
-                            Icon(Icons.Rounded.Upload, contentDescription = null, tint = palette.labelPrimary, modifier = Modifier.size(15.dp))
-                            Text("导入", fontSize = 12.5.sp, fontWeight = FontWeight.Medium, color = palette.labelPrimary)
+                            Icon(Icons.Rounded.Upload, contentDescription = null, tint = palette.labelPrimary, modifier = Modifier.size(14.dp))
+                            Text("导入", fontSize = 12.5.sp, fontWeight = FontWeight.Medium, color = palette.labelPrimary, maxLines = 1)
                         }
                         Row(
                             modifier = Modifier
+                                .heightIn(min = 34.dp)
                                 .clip(CircleShape)
                                 .background(palette.brand)
                                 .clickable { editingCardId = "__new__" }
-                                .padding(horizontal = 13.dp, vertical = 7.dp),
+                                .padding(horizontal = 12.dp, vertical = 6.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
-                            Icon(Icons.Rounded.PersonAdd, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
-                            Text("新建角色", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
+                            Icon(Icons.Rounded.PersonAdd, contentDescription = null, tint = Color.White, modifier = Modifier.size(15.dp))
+                            Text("新建", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = Color.White, maxLines = 1)
                         }
                         Box(
                             modifier = Modifier
-                                .size(32.dp)
-                                .clip(CircleShape)
-                                .background(if (palette.isDark) Color(0x1EFFFFFF) else Color(0x0D000000))
+                                .size(34.dp)
+                                .nuwaGlassSurface(palette, CircleShape, elevation = 3.dp)
                                 .clickable(onClick = onDismiss),
                             contentAlignment = Alignment.Center,
                         ) {
-                            Icon(Icons.Rounded.Close, contentDescription = "关闭", tint = palette.labelSecondary, modifier = Modifier.size(17.dp))
+                            Icon(Icons.Rounded.Close, contentDescription = "关闭", tint = palette.labelPrimary, modifier = Modifier.size(17.dp))
                         }
                     }
                 }
@@ -792,7 +859,7 @@ fun CharacterStudioSheet(
                         modifier = Modifier.fillMaxWidth().weight(1f),
                         contentAlignment = Alignment.Center,
                     ) {
-                        Text("暂无角色卡，点击右上角「新建角色」创建第一位角色。", fontSize = 14.sp, color = palette.labelTertiary)
+                        Text("暂无角色卡，点击右上角「新建」创建第一位角色。", fontSize = 14.sp, color = palette.labelTertiary)
                     }
                 } else {
                     LazyColumn(
@@ -804,10 +871,10 @@ fun CharacterStudioSheet(
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clip(RoundedCornerShape(16.dp))
-                                    .background(if (palette.isDark) Color(0x16FFFFFF) else Color(0x08000000))
-                                    .border(0.75.dp, palette.controlBorder, RoundedCornerShape(16.dp))
-                                    .padding(13.dp),
+                                    .clip(RoundedCornerShape(18.dp))
+                                    .background(palette.cardBg)
+                                    .border(0.75.dp, palette.controlBorder, RoundedCornerShape(18.dp))
+                                    .padding(14.dp),
                                 verticalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
                                 Row(
@@ -818,36 +885,42 @@ fun CharacterStudioSheet(
                                         name = card.name,
                                         preset = card.avatarPreset,
                                         avatarUri = card.avatarUri,
-                                        size = 46.dp,
+                                        size = 44.dp,
                                     )
-                                    Column(modifier = Modifier.weight(1f)) {
+                                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                            Text(card.name, fontSize = 16.sp, fontWeight = FontWeight.Bold, color = palette.labelPrimary)
+                                            Text(card.name, fontSize = 15.5.sp, fontWeight = FontWeight.SemiBold, color = palette.labelPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                             if (card.aliases.isNotEmpty()) {
                                                 Text(
                                                     text = card.aliases.take(2).joinToString("/"),
                                                     fontSize = 11.5.sp,
                                                     color = palette.labelTertiary,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
                                                 )
                                             }
                                         }
                                         Text(
-                                            text = "关键记忆 ${card.memories.size} 条（常驻 ${card.pinnedMemoryCount} 条）",
+                                            text = "关键记忆 ${card.memories.size} 条 · 常驻 ${card.pinnedMemoryCount} 条",
                                             fontSize = 12.sp,
                                             color = palette.brandText,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
                                         )
                                     }
                                     Box(
                                         modifier = Modifier
-                                            .clip(CircleShape)
-                                            .border(0.75.dp, palette.controlBorder, CircleShape)
+                                            .heightIn(min = 32.dp)
+                                            .nuwaPillSurface(palette)
                                             .clickable { editingCardId = card.id }
                                             .padding(horizontal = 11.dp, vertical = 6.dp),
+                                        contentAlignment = Alignment.Center,
                                     ) {
-                                        Text("配置/记忆", fontSize = 12.5.sp, fontWeight = FontWeight.Medium, color = palette.labelPrimary)
+                                        Text("编辑", fontSize = 12.5.sp, fontWeight = FontWeight.Medium, color = palette.labelPrimary, maxLines = 1)
                                     }
                                     Box(
                                         modifier = Modifier
+                                            .heightIn(min = 32.dp)
                                             .clip(CircleShape)
                                             .background(palette.brand)
                                             .clickable {
@@ -855,8 +928,9 @@ fun CharacterStudioSheet(
                                                 onStartChatWithCharacter(card.id)
                                             }
                                             .padding(horizontal = 12.dp, vertical = 6.dp),
+                                        contentAlignment = Alignment.Center,
                                     ) {
-                                        Text("对话", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
+                                        Text("对话", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = Color.White, maxLines = 1)
                                     }
                                 }
                                 if (card.combinedPersona.isNotBlank()) {
@@ -864,7 +938,8 @@ fun CharacterStudioSheet(
                                         text = card.combinedPersona,
                                         fontSize = 12.5.sp,
                                         color = palette.labelSecondary,
-                                        maxLines = 3,
+                                        lineHeight = 18.sp,
+                                        maxLines = 2,
                                         overflow = TextOverflow.Ellipsis,
                                     )
                                 }
@@ -965,43 +1040,67 @@ fun CharacterStudioSheet(
                     }
                 }
 
-                // Editor Top Bar
+                val editorScrollState = rememberScrollState()
+                // Editor Top Bar (unified Nuwa glass close button + crisp title + pill save)
                 Row(
                     modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    TextButton(onClick = {
-                        if (initialEditingCharacter != null || createNewImmediately) onDismiss() else editingCardId = null
-                    }) {
-                        Text(if (initialEditingCharacter != null || createNewImmediately) "关闭" else "返回列表")
+                    if (initialEditingCharacter != null || createNewImmediately) {
+                        Box(
+                            modifier = Modifier
+                                .size(34.dp)
+                                .nuwaGlassSurface(palette, CircleShape, elevation = 3.dp)
+                                .clickable { onDismiss() },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(Icons.Rounded.Close, contentDescription = "关闭", tint = palette.labelPrimary, modifier = Modifier.size(17.dp))
+                        }
+                    } else {
+                        Box(
+                            modifier = Modifier
+                                .heightIn(min = 34.dp)
+                                .nuwaPillSurface(palette)
+                                .clickable { editingCardId = null }
+                                .padding(horizontal = 12.dp, vertical = 6.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text("返回", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = palette.labelPrimary, maxLines = 1)
+                        }
                     }
                     Text(
-                        text = if (isNew) "创建角色卡" else "编辑角色卡 · ${liveEditingCard.name}",
+                        text = if (isNew) "创建角色卡" else "编辑 · ${liveEditingCard.name}",
                         fontSize = 16.5.sp,
-                        fontWeight = FontWeight.Bold,
+                        fontWeight = FontWeight.SemiBold,
                         color = palette.labelPrimary,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f).padding(horizontal = 4.dp),
+                        modifier = Modifier.weight(1f),
                     )
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         if (!isNew) {
-                            Icon(
-                                imageVector = Icons.Rounded.Delete,
-                                contentDescription = "删除角色",
-                                tint = palette.error,
+                            Box(
                                 modifier = Modifier
-                                    .padding(end = 10.dp)
-                                    .size(20.dp)
+                                    .size(34.dp)
+                                    .nuwaPillSurface(palette, destructive = true)
                                     .clickable {
                                         onDeleteCharacter(cardId)
                                         if (initialEditingCharacter != null) onDismiss() else editingCardId = null
                                     },
-                            )
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Delete,
+                                    contentDescription = "删除角色",
+                                    tint = palette.error,
+                                    modifier = Modifier.size(17.dp),
+                                )
+                            }
                         }
                         Box(
                             modifier = Modifier
+                                .heightIn(min = 34.dp)
                                 .clip(CircleShape)
                                 .background(if (name.trim().isNotEmpty() && !cardImportRunning) palette.brand else palette.controlBorder)
                                 .clickable(enabled = name.trim().isNotEmpty() && !cardImportRunning) {
@@ -1023,17 +1122,29 @@ fun CharacterStudioSheet(
                                     onSaveCharacter(built, attachToGroupIdOnSave, loreToSave, importedLoreName)
                                     if (initialEditingCharacter != null || createNewImmediately) onDismiss() else editingCardId = null
                                 }
-                                .padding(horizontal = 14.dp, vertical = 6.5.dp),
+                                .padding(horizontal = 16.dp, vertical = 7.dp),
+                            contentAlignment = Alignment.Center,
                         ) {
-                            Text("保存", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
+                            Text("保存", fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = Color.White, maxLines = 1)
                         }
                     }
                 }
+                if (editorScrollState.value > 4) {
+                    HorizontalDivider(thickness = 0.6.dp, color = palette.rowDivider)
+                }
 
+                val editorBottomFade = remember(palette.sheetBg) {
+                    Brush.verticalGradient(
+                        0.0f to Color.Transparent,
+                        0.60f to palette.sheetBg.copy(alpha = 0.80f),
+                        1.0f to palette.sheetBg,
+                    )
+                }
+                Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                 Column(
                     modifier = Modifier
-                        .weight(1f)
-                        .verticalScroll(rememberScrollState()),
+                        .fillMaxWidth()
+                        .verticalScroll(editorScrollState),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     // 1. Clean centered clickable Avatar (no redundant "角色头像" label)
@@ -1090,43 +1201,41 @@ fun CharacterStudioSheet(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(if (palette.isDark) Color(0x16FFFFFF) else Color(0x07000000))
-                            .border(0.75.dp, palette.controlBorder, RoundedCornerShape(14.dp))
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(palette.cardBg)
+                            .border(0.75.dp, palette.controlBorder, RoundedCornerShape(16.dp))
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Row(
+                        FlowRow(
                             modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            Column(modifier = Modifier.weight(1f)) {
+                            Column(modifier = Modifier.widthIn(min = 160.dp)) {
                                 Text(
                                     text = "从图片 / 角色卡快速填入",
-                                    fontSize = 13.5.sp,
+                                    fontSize = 14.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     color = palette.labelPrimary,
                                 )
                                 Text(
-                                    text = "支持酒馆 PNG/JSON/CHARX 原图无损解析；普通人设截图自动 AI 识图提取",
-                                    fontSize = 11.5.sp,
+                                    text = "支持 PNG / JSON / CHARX 角色卡或人设截图 AI 识图",
+                                    fontSize = 12.sp,
                                     color = palette.labelSecondary,
-                                    lineHeight = 16.sp,
+                                    lineHeight = 17.sp,
                                 )
                             }
-                            Spacer(modifier = Modifier.width(10.dp))
                             Row(
                                 modifier = Modifier
-                                    .clip(CircleShape)
-                                    .background(if (cardImportRunning) palette.controlBorder else palette.brand.copy(alpha = 0.14f))
-                                    .border(0.75.dp, palette.brand.copy(alpha = 0.35f), CircleShape)
+                                    .heightIn(min = 34.dp)
+                                    .nuwaPillSurface(palette, selected = !cardImportRunning)
                                     .clickable(enabled = !cardImportRunning) {
                                         cardImportPicker.launch(
                                             arrayOf("image/png", "image/jpeg", "image/webp", "image/*", "application/json", "application/octet-stream")
                                         )
                                     }
-                                    .padding(horizontal = 12.dp, vertical = 7.dp),
+                                    .padding(horizontal = 12.dp, vertical = 6.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(5.dp),
                             ) {
@@ -1136,10 +1245,10 @@ fun CharacterStudioSheet(
                                         strokeWidth = 2.dp,
                                         color = palette.brand,
                                     )
-                                    Text("识别中…", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = palette.brandText)
+                                    Text("识别中…", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = palette.brandText, maxLines = 1)
                                 } else {
                                     Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = palette.brand, modifier = Modifier.size(14.dp))
-                                    Text("选择图片/卡", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = palette.brandText)
+                                    Text("选择图片/卡", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = palette.brandText, maxLines = 1)
                                 }
                             }
                         }
@@ -1303,27 +1412,27 @@ fun CharacterStudioSheet(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(if (palette.isDark) Color(0x14FFFFFF) else Color(0x08000000))
-                            .border(0.75.dp, palette.controlBorder, RoundedCornerShape(14.dp))
-                            .padding(12.dp),
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(palette.cardBg)
+                            .border(0.75.dp, palette.controlBorder, RoundedCornerShape(16.dp))
+                            .padding(14.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        Row(
+                        FlowRow(
                             modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            Column(modifier = Modifier.weight(1f)) {
+                            Column(modifier = Modifier.widthIn(min = 140.dp)) {
                                 Text(
                                     text = "角色记忆（${displayedMemories.size} 条）",
                                     fontSize = 14.5.sp,
-                                    fontWeight = FontWeight.Bold,
+                                    fontWeight = FontWeight.SemiBold,
                                     color = palette.labelPrimary,
                                 )
                                 Text(
-                                    text = "聊满 5 轮或压缩时自动静默沉淀与更新，常驻必带、普通按需唤醒",
-                                    fontSize = 11.5.sp,
+                                    text = "对话中自动沉淀，常驻必带、普通按需唤醒",
+                                    fontSize = 12.sp,
                                     color = palette.labelSecondary,
                                 )
                             }
@@ -1331,10 +1440,11 @@ fun CharacterStudioSheet(
                                 val isExtracting = studioState.extractingMemoryCharacterId == cardId
                                 Row(
                                     modifier = Modifier
+                                        .heightIn(min = 32.dp)
                                         .clip(CircleShape)
                                         .background(palette.brand)
                                         .clickable(enabled = !isExtracting) { onExtractMemoriesFromSession(cardId) }
-                                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                                        .padding(horizontal = 11.dp, vertical = 6.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                                 ) {
@@ -1344,10 +1454,11 @@ fun CharacterStudioSheet(
                                         Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = Color.White, modifier = Modifier.size(13.dp))
                                     }
                                     Text(
-                                        text = if (isExtracting) "提炼中…" else "从当前会话提炼",
-                                        fontSize = 11.5.sp,
+                                        text = if (isExtracting) "提炼中…" else "从会话提炼",
+                                        fontSize = 12.sp,
                                         fontWeight = FontWeight.SemiBold,
                                         color = Color.White,
+                                        maxLines = 1,
                                     )
                                 }
                             }
@@ -1357,10 +1468,11 @@ fun CharacterStudioSheet(
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(if (palette.isDark) Color(0x16000000) else Color.White)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(palette.sheetBg)
+                                .border(0.6.dp, palette.controlBorder, RoundedCornerShape(12.dp))
                                 .padding(10.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             OutlinedTextField(
                                 value = newMemoryDraft,
@@ -1371,12 +1483,15 @@ fun CharacterStudioSheet(
                                 maxLines = 4,
                                 modifier = Modifier.fillMaxWidth(),
                             )
-                            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
                                 for (cat in CharacterMemoryEntry.CATEGORIES) {
-                                    FilterChip(
+                                    NuwaSelectChip(
+                                        label = cat,
                                         selected = newMemoryCategory == cat,
                                         onClick = { newMemoryCategory = cat },
-                                        label = { Text(cat, fontSize = 11.5.sp) },
                                     )
                                 }
                             }
@@ -1388,17 +1503,18 @@ fun CharacterStudioSheet(
                                 OutlinedTextField(
                                     value = newMemoryKeywordsDraft,
                                     onValueChange = { newMemoryKeywordsDraft = it },
-                                    label = { Text("检索关键词（顿号分隔）") },
+                                    label = { Text("检索关键词") },
                                     singleLine = true,
                                     modifier = Modifier.weight(1f),
                                 )
-                                FilterChip(
+                                NuwaSelectChip(
+                                    label = if (newMemoryPinned) "常驻" else "按需",
                                     selected = newMemoryPinned,
                                     onClick = { newMemoryPinned = !newMemoryPinned },
-                                    label = { Text(if (newMemoryPinned) "常驻" else "按需", fontSize = 12.sp) },
                                 )
                                 Box(
                                     modifier = Modifier
+                                        .heightIn(min = 34.dp)
                                         .clip(CircleShape)
                                         .background(if (newMemoryDraft.trim().isNotEmpty()) palette.brand else palette.controlBorder)
                                         .clickable(enabled = newMemoryDraft.trim().isNotEmpty()) {
@@ -1418,9 +1534,10 @@ fun CharacterStudioSheet(
                                             newMemoryDraft = ""
                                             newMemoryKeywordsDraft = ""
                                         }
-                                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                                        .padding(horizontal = 13.dp, vertical = 7.dp),
+                                    contentAlignment = Alignment.Center,
                                 ) {
-                                    Text("添加", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
+                                    Text("添加", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = Color.White, maxLines = 1)
                                 }
                             }
                         }
@@ -1430,10 +1547,10 @@ fun CharacterStudioSheet(
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(if (palette.isDark) Color(0x18FFFFFF) else Color.White)
-                                    .border(0.6.dp, palette.controlBorder, RoundedCornerShape(10.dp))
-                                    .padding(10.dp),
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(palette.sheetBg)
+                                    .border(0.6.dp, palette.controlBorder, RoundedCornerShape(12.dp))
+                                    .padding(11.dp),
                                 verticalArrangement = Arrangement.spacedBy(5.dp),
                             ) {
                                 Row(
@@ -1512,6 +1629,14 @@ fun CharacterStudioSheet(
 
                     Spacer(modifier = Modifier.height(28.dp))
                 }
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .height(18.dp)
+                        .background(editorBottomFade),
+                )
+                }
 
                 // Inline Memory Edit Dialog
                 editingMemoryItem?.let { targetMem ->
@@ -1520,15 +1645,19 @@ fun CharacterStudioSheet(
                     var editCat by remember(targetMem.id) { mutableStateOf(targetMem.category) }
                     AlertDialog(
                         onDismissRequest = { editingMemoryItem = null },
-                        title = { Text("修改角色记忆", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
+                        title = { NuwaProvideFontScale { Text("修改角色记忆", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) } },
                         text = {
+                            NuwaProvideFontScale {
                             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
                                     for (cat in CharacterMemoryEntry.CATEGORIES) {
-                                        FilterChip(
+                                        NuwaSelectChip(
+                                            label = cat,
                                             selected = editCat == cat,
                                             onClick = { editCat = cat },
-                                            label = { Text(cat, fontSize = 11.5.sp) },
                                         )
                                     }
                                 }
@@ -1547,8 +1676,10 @@ fun CharacterStudioSheet(
                                     modifier = Modifier.fillMaxWidth(),
                                 )
                             }
+                            }
                         },
                         confirmButton = {
+                            NuwaProvideFontScale {
                             TextButton(
                                 enabled = editContent.trim().isNotEmpty(),
                                 onClick = {
@@ -1562,13 +1693,17 @@ fun CharacterStudioSheet(
                                     editingMemoryItem = null
                                 },
                             ) { Text("保存") }
+                            }
                         },
                         dismissButton = {
+                            NuwaProvideFontScale {
                             TextButton(onClick = { editingMemoryItem = null }) { Text("取消") }
+                            }
                         },
                     )
                 }
             }
+        }
         }
     }
 }
@@ -1648,6 +1783,7 @@ fun CreationGroupWorldbookSheet(
         dragHandle = null,
         containerColor = palette.sheetBg,
     ) {
+        NuwaProvideFontScale {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1655,15 +1791,16 @@ fun CreationGroupWorldbookSheet(
                 .nestedScroll(BlockSheetSwipeNestedScroll)
                 .pointerInput(Unit) { detectVerticalDragGestures { _, _ -> } }
                 .navigationBarsPadding()
+                .imePadding()
                 .padding(top = 16.dp, start = 16.dp, end = 16.dp),
         ) {
             // Header
             Row(
-                modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp),
+                modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Column(modifier = Modifier.weight(1f)) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(
                         text = if (isCreatingNewGroup && liveGroup == null) "新建项目" else (liveGroup?.name ?: groupName),
                         fontSize = 17.5.sp,
@@ -1673,43 +1810,52 @@ fun CreationGroupWorldbookSheet(
                         overflow = TextOverflow.Ellipsis,
                     )
                     Text(
-                        text = "配置世界书定义、登场角色与视角隔离权限",
+                        text = "世界书、登场角色与视角隔离",
                         fontSize = 12.sp,
                         color = palette.labelSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     if (liveGroup != null) {
-                        Icon(
-                            imageVector = Icons.Rounded.Delete,
-                            contentDescription = "删除项目",
-                            tint = palette.error,
-                            modifier = Modifier
-                                .size(20.dp)
-                                .clickable { confirmDeleteGroup = true },
-                        )
                         Box(
                             modifier = Modifier
+                                .size(34.dp)
+                                .nuwaPillSurface(palette, destructive = true)
+                                .clickable { confirmDeleteGroup = true },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Delete,
+                                contentDescription = "删除项目",
+                                tint = palette.error,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .heightIn(min = 34.dp)
                                 .clip(CircleShape)
                                 .background(palette.brand)
                                 .clickable {
                                     onDismiss()
                                     onStartCreationSession(groupId)
                                 }
-                                .padding(horizontal = 12.dp, vertical = 6.5.dp),
+                                .padding(horizontal = 12.dp, vertical = 6.dp),
+                            contentAlignment = Alignment.Center,
                         ) {
-                            Text("开启项目会话", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
+                            Text("开始创作", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = Color.White, maxLines = 1)
                         }
                     }
                     Box(
                         modifier = Modifier
-                            .size(32.dp)
-                            .clip(CircleShape)
-                            .background(if (palette.isDark) Color(0x1EFFFFFF) else Color(0x0D000000))
+                            .size(34.dp)
+                            .nuwaGlassSurface(palette, CircleShape, elevation = 3.dp)
                             .clickable(onClick = onDismiss),
                         contentAlignment = Alignment.Center,
                     ) {
-                        Icon(Icons.Rounded.Close, contentDescription = "关闭", tint = palette.labelSecondary, modifier = Modifier.size(17.dp))
+                        Icon(Icons.Rounded.Close, contentDescription = "关闭", tint = palette.labelPrimary, modifier = Modifier.size(17.dp))
                     }
                 }
             }
@@ -1720,8 +1866,9 @@ fun CreationGroupWorldbookSheet(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(bottom = 12.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(if (palette.isDark) Color(0x16FFFFFF) else Color(0x0A000000))
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(palette.controlFill)
+                        .border(0.75.dp, palette.controlBorder, RoundedCornerShape(14.dp))
                         .padding(3.dp),
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
@@ -1731,10 +1878,11 @@ fun CreationGroupWorldbookSheet(
                         Box(
                             modifier = Modifier
                                 .weight(1f)
-                                .clip(RoundedCornerShape(9.dp))
+                                .heightIn(min = 34.dp)
+                                .clip(RoundedCornerShape(10.dp))
                                 .background(if (sel) palette.brand else Color.Transparent)
                                 .clickable { activeTab = idx }
-                                .padding(vertical = 7.dp),
+                                .padding(horizontal = 4.dp, vertical = 7.dp),
                             contentAlignment = Alignment.Center,
                         ) {
                             Text(
@@ -1742,6 +1890,8 @@ fun CreationGroupWorldbookSheet(
                                 fontSize = 12.5.sp,
                                 fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Medium,
                                 color = if (sel) Color.White else palette.labelSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                     }
@@ -1761,8 +1911,8 @@ fun CreationGroupWorldbookSheet(
                         ) {
                             Row(
                                 modifier = Modifier
-                                    .clip(CircleShape)
-                                    .background(if (palette.isDark) Color(0x1AFFFFFF) else Color(0x0D000000))
+                                    .heightIn(min = 32.dp)
+                                    .nuwaPillSurface(palette)
                                     .clickable { jsonImportLauncher.launch(arrayOf("application/json", "text/*", "*/*")) }
                                     .padding(horizontal = 11.dp, vertical = 6.dp),
                                 verticalAlignment = Alignment.CenterVertically,
@@ -1774,8 +1924,8 @@ fun CreationGroupWorldbookSheet(
                             if (liveGroup != null) {
                                 Row(
                                     modifier = Modifier
-                                        .clip(CircleShape)
-                                        .background(if (palette.isDark) Color(0x1AFFFFFF) else Color(0x0D000000))
+                                        .heightIn(min = 32.dp)
+                                        .nuwaPillSurface(palette)
                                         .clickable { onExportPackage(groupId) }
                                         .padding(horizontal = 11.dp, vertical = 6.dp),
                                     verticalAlignment = Alignment.CenterVertically,
@@ -1861,17 +2011,17 @@ fun CreationGroupWorldbookSheet(
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .clip(RoundedCornerShape(12.dp))
-                                        .background(if (checked) palette.brand.copy(alpha = 0.12f) else if (palette.isDark) Color(0x14FFFFFF) else Color(0x08000000))
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .background(if (checked) palette.toggleActiveFill else palette.cardBg)
                                         .border(
                                             width = if (checked) 1.dp else 0.75.dp,
                                             color = if (checked) palette.brand else palette.controlBorder,
-                                            shape = RoundedCornerShape(12.dp),
+                                            shape = RoundedCornerShape(14.dp),
                                         )
                                         .clickable {
                                             selectedCharIds = if (checked) selectedCharIds - c.id else selectedCharIds + c.id
                                         }
-                                        .padding(10.dp),
+                                        .padding(11.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                                 ) {
@@ -2001,23 +2151,23 @@ fun CreationGroupWorldbookSheet(
                             }
 
                             Text("触发与装载策略", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = palette.labelPrimary)
-                            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                 for (mode in LoreActivationMode.entries) {
-                                    FilterChip(
+                                    NuwaSelectChip(
+                                        label = mode.labelZh,
                                         selected = activation == mode,
                                         onClick = { activation = mode },
-                                        label = { Text(mode.labelZh, fontSize = 12.sp) },
                                     )
                                 }
                             }
 
                             Text("注入优先级（预算满时优先保留高优先级）", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = palette.labelPrimary)
-                            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                 listOf(35 to "低 (35)", 70 to "常规 (70)", 95 to "最高 (95)").forEach { (valP, lbl) ->
-                                    FilterChip(
+                                    NuwaSelectChip(
+                                        label = lbl,
                                         selected = (valP == 35 && priority < 55) || (valP == 70 && priority in 55..85) || (valP == 95 && priority > 85),
                                         onClick = { priority = valP },
-                                        label = { Text(lbl, fontSize = 12.sp) },
                                     )
                                 }
                             }
@@ -2034,24 +2184,24 @@ fun CreationGroupWorldbookSheet(
                             }
 
                             Text("角色知情权限（信息迷雾隔离）", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = palette.labelPrimary)
-                            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                 for (scope in LoreVisibilityScope.entries) {
-                                    FilterChip(
+                                    NuwaSelectChip(
+                                        label = scope.labelZh,
                                         selected = visibility == scope,
                                         onClick = { visibility = scope },
-                                        label = { Text(scope.labelZh, fontSize = 12.sp) },
                                     )
                                 }
                             }
 
                             if (visibility == LoreVisibilityScope.SPECIFIC_CHARACTERS) {
-                                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                     for (c in studioState.characters) {
                                         val ok = c.id in allowedChars
-                                        FilterChip(
+                                        NuwaSelectChip(
+                                            label = c.name,
                                             selected = ok,
                                             onClick = { allowedChars = if (ok) allowedChars - c.id else allowedChars + c.id },
-                                            label = { Text(c.name, fontSize = 12.sp) },
                                         )
                                     }
                                 }
@@ -2076,23 +2226,25 @@ fun CreationGroupWorldbookSheet(
                         val enabledCount = remember(entries) { entries.count { it.enabled } }
 
                         Row(
-                            modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp),
+                            modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Text("已启用 $enabledCount / ${entries.size} 条（FTS4 索引）", fontSize = 12.5.sp, color = palette.labelSecondary)
-                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text("已启用 $enabledCount / ${entries.size} 条", fontSize = 12.5.sp, color = palette.labelSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                                 Box(
                                     modifier = Modifier
-                                        .clip(CircleShape)
-                                        .background(if (palette.isDark) Color(0x1AFFFFFF) else Color(0x0D000000))
+                                        .heightIn(min = 32.dp)
+                                        .nuwaPillSurface(palette)
                                         .clickable { jsonImportLauncher.launch(arrayOf("application/json", "text/*", "*/*")) }
-                                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                                        .padding(horizontal = 11.dp, vertical = 6.dp),
+                                    contentAlignment = Alignment.Center,
                                 ) {
-                                    Text("导入", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = palette.labelPrimary)
+                                    Text("导入", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = palette.labelPrimary, maxLines = 1)
                                 }
                                 Row(
                                     modifier = Modifier
+                                        .heightIn(min = 32.dp)
                                         .clip(CircleShape)
                                         .background(palette.brand)
                                         .clickable { creatingNewLore = true }
@@ -2101,7 +2253,7 @@ fun CreationGroupWorldbookSheet(
                                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                                 ) {
                                     Icon(Icons.Rounded.Add, contentDescription = null, tint = Color.White, modifier = Modifier.size(15.dp))
-                                    Text("新增词条", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
+                                    Text("新增词条", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = Color.White, maxLines = 1)
                                 }
                             }
                         }
@@ -2110,20 +2262,20 @@ fun CreationGroupWorldbookSheet(
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(bottom = 6.dp)
+                                    .padding(bottom = 8.dp)
                                     .horizontalScroll(rememberScrollState()),
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
-                                FilterChip(
+                                NuwaSelectChip(
+                                    label = "全部 (${entries.size})",
                                     selected = selectedLoreCategory == null,
                                     onClick = { selectedLoreCategory = null },
-                                    label = { Text("全部 (${entries.size})", fontSize = 11.5.sp) },
                                 )
                                 for (cat in categories) {
-                                    FilterChip(
+                                    NuwaSelectChip(
+                                        label = cat,
                                         selected = selectedLoreCategory == cat,
                                         onClick = { selectedLoreCategory = if (selectedLoreCategory == cat) null else cat },
-                                        label = { Text(cat, fontSize = 11.5.sp) },
                                     )
                                 }
                             }
@@ -2131,7 +2283,7 @@ fun CreationGroupWorldbookSheet(
 
                         LazyColumn(
                             modifier = Modifier.weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
                             contentPadding = PaddingValues(bottom = 24.dp),
                         ) {
                             items(filteredEntries, key = { it.id }) { entry ->
@@ -2139,12 +2291,12 @@ fun CreationGroupWorldbookSheet(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .alpha(if (entry.enabled) 1f else 0.52f)
-                                        .clip(RoundedCornerShape(14.dp))
-                                        .background(if (palette.isDark) Color(0x16FFFFFF) else Color(0x08000000))
-                                        .border(0.75.dp, palette.controlBorder, RoundedCornerShape(14.dp))
+                                        .clip(RoundedCornerShape(16.dp))
+                                        .background(palette.cardBg)
+                                        .border(0.75.dp, palette.controlBorder, RoundedCornerShape(16.dp))
                                         .clickable { editingLore = entry }
-                                        .padding(12.dp),
-                                    verticalArrangement = Arrangement.spacedBy(5.dp),
+                                        .padding(14.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
                                 ) {
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
@@ -2159,10 +2311,10 @@ fun CreationGroupWorldbookSheet(
                                                 color = palette.brandText,
                                                 modifier = Modifier
                                                     .clip(RoundedCornerShape(6.dp))
-                                                    .background(palette.brand.copy(alpha = 0.14f))
+                                                    .background(palette.toggleActiveFill)
                                                     .padding(horizontal = 6.dp, vertical = 2.dp),
                                             )
-                                            Text(entry.title, fontSize = 14.5.sp, fontWeight = FontWeight.Bold, color = palette.labelPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            Text(entry.title, fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold, color = palette.labelPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                         }
                                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                             Text(
@@ -2172,7 +2324,7 @@ fun CreationGroupWorldbookSheet(
                                                 color = if (entry.enabled) palette.brandText else palette.labelTertiary,
                                                 modifier = Modifier
                                                     .clip(CircleShape)
-                                                    .background(if (entry.enabled) palette.brand.copy(alpha = 0.12f) else palette.controlFill)
+                                                    .background(if (entry.enabled) palette.toggleActiveFill else palette.controlFill)
                                                     .clickable { onSaveWorldbookEntry(entry.copy(enabled = !entry.enabled)) }
                                                     .padding(horizontal = 8.dp, vertical = 3.dp),
                                             )
@@ -2184,13 +2336,23 @@ fun CreationGroupWorldbookSheet(
                                             )
                                         }
                                     }
+                                    val metaSummary = buildString {
+                                        append(entry.activationMode.labelZh)
+                                        append(" · ")
+                                        append(entry.visibilityScope.labelZh)
+                                        if (entry.keywords.isNotEmpty()) {
+                                            append(" · ")
+                                            append(entry.keywords.take(4).joinToString("、"))
+                                        }
+                                    }
                                     Text(
-                                        text = "${entry.activationMode.labelZh} · ${entry.visibilityScope.labelZh} · 优先级 ${entry.priority}" +
-                                            if (entry.keywords.isNotEmpty()) " · 触发词：${entry.keywords.joinToString("、")}" else "",
+                                        text = metaSummary,
                                         fontSize = 11.5.sp,
                                         color = palette.labelTertiary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
                                     )
-                                    Text(entry.content, fontSize = 12.5.sp, color = palette.labelSecondary, maxLines = 3, overflow = TextOverflow.Ellipsis, lineHeight = 18.sp)
+                                    Text(entry.content, fontSize = 13.sp, color = palette.labelSecondary, maxLines = 2, overflow = TextOverflow.Ellipsis, lineHeight = 19.sp)
                                 }
                             }
                         }
@@ -2204,7 +2366,7 @@ fun CreationGroupWorldbookSheet(
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         Text(
-                            text = "输入任意剧情句子，切换不同角色视角，实时检验本地轻量知识库（常驻 + Lorebook 规则 + SQLite FTS4）的召回结果与机密隔离：",
+                            text = "输入剧情句子并切换视角，实时检验世界书与记忆召回效果：",
                             fontSize = 12.5.sp,
                             color = palette.labelSecondary,
                             lineHeight = 18.sp,
@@ -2218,21 +2380,26 @@ fun CreationGroupWorldbookSheet(
                             modifier = Modifier.fillMaxWidth(),
                         )
 
-                        Text("检视视角切换：", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = palette.labelPrimary)
-                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            FilterChip(
+                        Text("检视视角", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = palette.labelPrimary)
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            NuwaSelectChip(
+                                label = "主会话 (导演视角)",
                                 selected = sandboxPerspectiveCharId == null,
+                                leadingIcon = Icons.Rounded.SupervisorAccount,
                                 onClick = { sandboxPerspectiveCharId = null },
-                                label = { Text("🎬 主会话(导演全局视角)", fontSize = 12.sp) },
                             )
                             val groupChars = studioState.characters
                                 .filter { it.id in selectedCharIds }
                                 .ifEmpty { studioState.characters }
                             for (c in groupChars) {
-                                FilterChip(
+                                NuwaSelectChip(
+                                    label = "${c.name} 视角",
                                     selected = sandboxPerspectiveCharId == c.id,
+                                    leadingIcon = Icons.Rounded.Person,
                                     onClick = { sandboxPerspectiveCharId = c.id },
-                                    label = { Text("🎭 ${c.name}视角", fontSize = 12.sp) },
                                 )
                             }
                         }
@@ -2240,28 +2407,29 @@ fun CreationGroupWorldbookSheet(
                         val res = sandboxResult
                         if (res != null) {
                             KnowledgeBucketCard(
-                                title = "① 常驻核心层与实时槽位（Prefix Cache：${res.pinnedLore.size + res.pinnedMemories.size + res.activeStateMemories.size} 项）",
+                                title = "常驻核心与实时状态（${res.pinnedLore.size + res.pinnedMemories.size + res.activeStateMemories.size} 项）",
                                 items = res.pinnedLore.map { "【世界书】${it.title}：${it.content}" } +
-                                    res.pinnedMemories.map { "【角色常驻底色·${it.category}】${it.content}" } +
+                                    res.pinnedMemories.map { "【角色常驻·${it.category}】${it.content}" } +
                                     res.activeStateMemories.map { "【实时状态·${it.slotKey}】${it.content}" },
                                 accentColor = palette.brand,
                             )
                             KnowledgeBucketCard(
-                                title = "② Lorebook 规则与关联触发（${res.triggeredLore.size} 项）",
+                                title = "关键词规则触发（${res.triggeredLore.size} 项）",
                                 items = res.triggeredLore.map { "【${it.category}】${it.title}：${it.content}" },
-                                accentColor = Color(0xFF0D9488),
+                                accentColor = palette.amber,
                             )
                             KnowledgeBucketCard(
-                                title = "③ SQLite FTS4 + IDF 检索唤醒（${res.ftsRecalledLore.size + res.recalledMemories.size} 项）",
-                                items = res.ftsRecalledLore.map { "【世界书检索】${it.title}：${it.content}" } +
-                                    res.recalledMemories.map { "【角色记忆唤醒·${it.category}】${it.content}" },
-                                accentColor = Color(0xFF7C3AED),
+                                title = "本地全文检索唤醒（${res.ftsRecalledLore.size + res.recalledMemories.size} 项）",
+                                items = res.ftsRecalledLore.map { "【世界书】${it.title}：${it.content}" } +
+                                    res.recalledMemories.map { "【角色记忆·${it.category}】${it.content}" },
+                                accentColor = palette.brandText,
                             )
                             if (res.blockedSecretTitles.isNotEmpty()) {
                                 KnowledgeBucketCard(
-                                    title = "🔒 信息迷雾已拦截（该角色无权获知的机密：${res.blockedSecretTitles.size} 项）",
-                                    items = res.blockedSecretTitles.map { "已对当前角色屏蔽：《$it》（防上帝视角串戏）" },
+                                    title = "信息迷雾已拦截（无权获知的机密：${res.blockedSecretTitles.size} 项）",
+                                    items = res.blockedSecretTitles.map { "已对当前角色屏蔽：《$it》" },
                                     accentColor = palette.error,
+                                    leadingIcon = Icons.Rounded.Lock,
                                 )
                             }
                         }
@@ -2270,22 +2438,27 @@ fun CreationGroupWorldbookSheet(
                 }
             }
         }
+        }
     }
 
     if (confirmDeleteGroup) {
         AlertDialog(
             onDismissRequest = { confirmDeleteGroup = false },
-            title = { Text("删除项目「${liveGroup?.name ?: groupName}」") },
-            text = { Text("确定删除该项目及其全部世界书词条？已有角色卡与聊天记录不会被删除。") },
+            title = { NuwaProvideFontScale { Text("删除项目「${liveGroup?.name ?: groupName}」") } },
+            text = { NuwaProvideFontScale { Text("确定删除该项目及其全部世界书词条？已有角色卡与聊天记录不会被删除。") } },
             confirmButton = {
+                NuwaProvideFontScale {
                 TextButton(onClick = {
                     confirmDeleteGroup = false
                     onDeleteGroup(groupId)
                     onDismiss()
                 }) { Text("删除", color = palette.error) }
+                }
             },
             dismissButton = {
+                NuwaProvideFontScale {
                 TextButton(onClick = { confirmDeleteGroup = false }) { Text("取消") }
+                }
             },
         )
     }
@@ -2293,16 +2466,20 @@ fun CreationGroupWorldbookSheet(
     confirmDeleteLore?.let { targetLore ->
         AlertDialog(
             onDismissRequest = { confirmDeleteLore = null },
-            title = { Text("删除世界书词条") },
-            text = { Text("确认删除《${targetLore.title}》？如果只是暂时不用，可以先点击「启用/停用」关闭它。") },
+            title = { NuwaProvideFontScale { Text("删除世界书词条") } },
+            text = { NuwaProvideFontScale { Text("确认删除《${targetLore.title}》？如果只是暂时不用，可以先点击「启用/停用」关闭它。") } },
             confirmButton = {
+                NuwaProvideFontScale {
                 TextButton(onClick = {
                     onDeleteWorldbookEntry(targetLore.id)
                     confirmDeleteLore = null
                 }) { Text("删除", color = palette.error) }
+                }
             },
             dismissButton = {
+                NuwaProvideFontScale {
                 TextButton(onClick = { confirmDeleteLore = null }) { Text("取消") }
+                }
             },
         )
     }
@@ -2313,20 +2490,28 @@ private fun KnowledgeBucketCard(
     title: String,
     items: List<String>,
     accentColor: Color,
+    leadingIcon: ImageVector? = null,
 ) {
     val palette = LocalNuwaPalette.current
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
-            .background(accentColor.copy(alpha = if (palette.isDark) 0.14f else 0.08f))
-            .border(0.75.dp, accentColor.copy(alpha = 0.35f), RoundedCornerShape(12.dp))
-            .padding(10.dp),
-        verticalArrangement = Arrangement.spacedBy(5.dp),
+            .clip(RoundedCornerShape(14.dp))
+            .background(palette.cardBg)
+            .border(0.75.dp, accentColor.copy(alpha = 0.35f), RoundedCornerShape(14.dp))
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        Text(title, fontSize = 12.5.sp, fontWeight = FontWeight.Bold, color = palette.labelPrimary)
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            if (leadingIcon != null) {
+                Icon(leadingIcon, contentDescription = null, tint = accentColor, modifier = Modifier.size(14.dp))
+            } else {
+                Box(modifier = Modifier.size(7.dp).clip(CircleShape).background(accentColor))
+            }
+            Text(title, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = palette.labelPrimary)
+        }
         if (items.isEmpty()) {
-            Text("（本层未触发条目）", fontSize = 11.5.sp, color = palette.labelTertiary)
+            Text("本层未触发条目", fontSize = 11.5.sp, color = palette.labelTertiary)
         } else {
             for (line in items) {
                 Text("• $line", fontSize = 12.sp, color = palette.labelSecondary, maxLines = 3, overflow = TextOverflow.Ellipsis, lineHeight = 17.sp)
@@ -2470,11 +2655,11 @@ fun RoleCreationWelcomeOverlay(
                 .widthIn(max = 520.dp)
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(22.dp))
-                .background(if (palette.isDark) Color(0x18FFFFFF) else Color(0x09000000))
-                .border(0.8.dp, palette.controlBorder, RoundedCornerShape(22.dp))
-                .padding(20.dp),
+                .background(palette.cardBg)
+                .border(0.75.dp, palette.controlBorder, RoundedCornerShape(22.dp))
+                .padding(22.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             when (binding.mode) {
                 SessionRoleMode.CHARACTER_CHAT -> {
@@ -2488,11 +2673,12 @@ fun RoleCreationWelcomeOverlay(
                             .clip(CircleShape)
                             .clickable { onOpenCharacterCard(charCard) },
                     )
-                    Text(charCard.name, fontSize = 20.sp, fontWeight = FontWeight.Bold, color = palette.labelPrimary)
+                    Text(charCard.name, fontSize = 20.sp, fontWeight = FontWeight.Bold, color = palette.labelPrimary, textAlign = TextAlign.Center)
                     Text(
                         text = charCard.combinedPersona,
                         fontSize = 13.sp,
                         color = palette.labelSecondary,
+                        textAlign = TextAlign.Center,
                         maxLines = 3,
                         overflow = TextOverflow.Ellipsis,
                         lineHeight = 19.sp,
@@ -2502,7 +2688,7 @@ fun RoleCreationWelcomeOverlay(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(14.dp))
-                                .background(palette.cardBg)
+                                .background(palette.sheetBg)
                                 .border(0.75.dp, palette.controlBorder, RoundedCornerShape(14.dp))
                                 .padding(horizontal = 14.dp, vertical = 11.dp),
                             verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -2529,9 +2715,9 @@ fun RoleCreationWelcomeOverlay(
                             color = palette.brandText,
                             modifier = Modifier
                                 .clip(CircleShape)
-                                .background(palette.brand.copy(alpha = 0.13f))
+                                .background(palette.toggleActiveFill)
                                 .clickable { onOpenCharacterCard(charCard) }
-                                .padding(horizontal = 12.dp, vertical = 5.dp),
+                                .padding(horizontal = 13.dp, vertical = 6.dp),
                         )
                     }
                     if (charCard.openingGreeting.isBlank()) {
@@ -2548,34 +2734,34 @@ fun RoleCreationWelcomeOverlay(
                     val groupLore = studioState.worldbookByGroupId[group.id].orEmpty()
                     val loreCount = groupLore.count { it.enabled }
                     Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = palette.brand, modifier = Modifier.size(34.dp))
-                    Text(group.name, fontSize = 19.sp, fontWeight = FontWeight.Bold, color = palette.labelPrimary)
+                    Text(group.name, fontSize = 19.sp, fontWeight = FontWeight.Bold, color = palette.labelPrimary, textAlign = TextAlign.Center)
                     if (group.description.isNotBlank()) {
-                        Text(group.description, fontSize = 12.5.sp, color = palette.labelSecondary, maxLines = 2, lineHeight = 18.sp)
+                        Text(group.description, fontSize = 12.5.sp, color = palette.labelSecondary, textAlign = TextAlign.Center, maxLines = 2, lineHeight = 18.sp)
                     }
                     Text(
-                        text = "世界书 $loreCount 条 · 可引用角色 ${cast.size} 位（点击管理世界书）",
+                        text = "世界书 $loreCount 条 · 角色 ${cast.size} 位 · 管理世界书",
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Medium,
                         color = palette.brandText,
                         modifier = Modifier
                             .clip(CircleShape)
-                            .background(palette.brand.copy(alpha = 0.13f))
+                            .background(palette.toggleActiveFill)
                             .clickable { onOpenWorldbook(group) }
-                            .padding(horizontal = 12.dp, vertical = 5.dp),
+                            .padding(horizontal = 13.dp, vertical = 6.dp),
                     )
                     if (group.id == EnemyOfMankindPreset.GROUP_ID && cast.size >= 2) {
                         val sampleEom = "逃亡夜雨中，写一段 @高坂忧人 带着 @洛薇 躲避通缉时接到异响警报、同时远方 @龙童辰贵 正在追查使徒叛徒线索的对照场景，请先分别调用角色对话接口获取真实反应。"
-                        StarterPromptChip(text = "🎬 一键实测多角色调度：高坂忧人 × 洛薇 × 龙童辰贵", onClick = { onFillStarterPrompt(sampleEom) })
+                        StarterPromptChip(text = "一键实测多角色调度：高坂忧人 × 洛薇 × 龙童辰贵", leadingIcon = Icons.Rounded.PlayArrow, onClick = { onFillStarterPrompt(sampleEom) })
                     } else if (cast.size >= 2) {
                         val c1 = cast[0].name
                         val c2 = cast[1].name
                         val focusTopic = groupLore.firstOrNull { it.enabled }?.title ?: group.name
                         val sample1 = "围绕「$focusTopic」推进一段冲突对手戏，先调用 @$c1 与 @$c2 的角色对话接口分别获取真实反应，再融合成正文。"
-                        StarterPromptChip(text = "🎬 一键实测多角色调度：@$c1 × @$c2", onClick = { onFillStarterPrompt(sample1) })
+                        StarterPromptChip(text = "一键实测多角色调度：@$c1 × @$c2", leadingIcon = Icons.Rounded.PlayArrow, onClick = { onFillStarterPrompt(sample1) })
                     } else if (cast.size == 1) {
                         val c1 = cast[0].name
                         val sample1 = "推进一段危机降临的剧情，调用 @$c1 的角色对话接口看看TA在只知晓局部线索时的第一反应。"
-                        StarterPromptChip(text = "🎬 一键实测调用 @$c1 角色接口", onClick = { onFillStarterPrompt(sample1) })
+                        StarterPromptChip(text = "一键实测调用 @$c1 角色接口", leadingIcon = Icons.Rounded.PlayArrow, onClick = { onFillStarterPrompt(sample1) })
                     }
                 }
             }
@@ -2584,18 +2770,27 @@ fun RoleCreationWelcomeOverlay(
 }
 
 @Composable
-private fun StarterPromptChip(text: String, onClick: () -> Unit) {
+private fun StarterPromptChip(
+    text: String,
+    leadingIcon: ImageVector? = null,
+    onClick: () -> Unit,
+) {
     val palette = LocalNuwaPalette.current
-    Box(
+    Row(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(12.dp))
-            .background(if (palette.isDark) Color(0x1AFFFFFF) else Color.White)
-            .border(0.75.dp, palette.brand.copy(alpha = 0.35f), RoundedCornerShape(12.dp))
+            .background(palette.sheetBg)
+            .border(0.75.dp, palette.brand.copy(alpha = 0.30f), RoundedCornerShape(12.dp))
             .clickable(onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 9.dp),
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Text(text, fontSize = 12.5.sp, color = palette.labelPrimary, lineHeight = 18.sp)
+        if (leadingIcon != null) {
+            Icon(leadingIcon, contentDescription = null, tint = palette.brand, modifier = Modifier.size(16.dp))
+        }
+        Text(text, fontSize = 12.5.sp, color = palette.labelPrimary, lineHeight = 18.sp, modifier = Modifier.weight(1f))
     }
 }
 
@@ -2622,14 +2817,14 @@ fun CharacterInvocationTimelineList(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(14.dp))
-                    .background(if (palette.isDark) Color(0x18FFFFFF) else Color(0x09000000))
+                    .background(palette.cardBg)
                     .border(
                         width = 0.8.dp,
                         color = if (isLive) palette.brand.copy(alpha = 0.55f) else palette.controlBorder,
                         shape = RoundedCornerShape(14.dp),
                     )
                     .clickable { expanded = !expanded }
-                    .padding(horizontal = 12.dp, vertical = 9.dp),
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Row(
@@ -2708,9 +2903,10 @@ fun CharacterInvocationTimelineList(
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(9.dp))
-                                .background(if (palette.isDark) Color(0x16000000) else Color.White)
-                                .padding(9.dp),
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(palette.sheetBg)
+                                .border(0.6.dp, palette.controlBorder, RoundedCornerShape(10.dp))
+                                .padding(10.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             Text("「${rec.characterName}」原始回复：", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = palette.labelPrimary)

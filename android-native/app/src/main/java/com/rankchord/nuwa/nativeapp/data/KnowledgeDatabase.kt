@@ -91,6 +91,17 @@ class KnowledgeDatabase(
         }
     }
 
+    /**
+     * Flushes dirty SQLite WAL frames into the primary `nuwa_knowledge.db` file on disk.
+     * Safe to invoke from lifecycle `onPause`/`onStop`/`onCleared` and before backups.
+     */
+    fun checkpointWal(truncate: Boolean = false) {
+        runCatching {
+            val mode = if (truncate) "TRUNCATE" else "PASSIVE"
+            writableDatabase.rawQuery("PRAGMA wal_checkpoint($mode)", null).use { }
+        }
+    }
+
     // MARK: - FTS4 Indexing Helpers
 
     private fun indexEntityInTx(
@@ -100,33 +111,38 @@ class KnowledgeDatabase(
         ownerId: String,
         rawText: String,
     ) {
-        db.execSQL(
-            "UPDATE knowledge_fts_docs SET active = 0 WHERE doc_kind = ? AND entity_id = ? AND active = 1",
-            arrayOf(docKind, entityId),
-        )
-        val tokens = SearchTokenizer.tokenizeForIndex(rawText)
-        if (tokens.isEmpty()) return
-        val cv = ContentValues().apply {
-            put("doc_kind", docKind)
-            put("entity_id", entityId)
-            put("owner_id", ownerId)
-            put("active", 1)
-        }
-        val docId = db.insert("knowledge_fts_docs", null, cv)
-        if (docId > 0L) {
-            val ftsCv = ContentValues().apply {
-                put("docid", docId)
-                put("tokens", tokens)
+        // Derived FTS4 index errors must NEVER roll back primary character/memory/worldbook persistence.
+        runCatching {
+            db.execSQL(
+                "UPDATE knowledge_fts_docs SET active = 0 WHERE doc_kind = ? AND entity_id = ? AND active = 1",
+                arrayOf(docKind, entityId),
+            )
+            val tokens = SearchTokenizer.tokenizeForIndex(rawText)
+            if (tokens.isEmpty()) return
+            val cv = ContentValues().apply {
+                put("doc_kind", docKind)
+                put("entity_id", entityId)
+                put("owner_id", ownerId)
+                put("active", 1)
             }
-            db.insert("knowledge_fts", null, ftsCv)
+            val docId = db.insert("knowledge_fts_docs", null, cv)
+            if (docId > 0L) {
+                val ftsCv = ContentValues().apply {
+                    put("docid", docId)
+                    put("tokens", tokens)
+                }
+                db.insert("knowledge_fts", null, ftsCv)
+            }
         }
     }
 
     private fun deactivateEntityInTx(db: SQLiteDatabase, docKind: String, entityId: String) {
-        db.execSQL(
-            "UPDATE knowledge_fts_docs SET active = 0 WHERE doc_kind = ? AND entity_id = ? AND active = 1",
-            arrayOf(docKind, entityId),
-        )
+        runCatching {
+            db.execSQL(
+                "UPDATE knowledge_fts_docs SET active = 0 WHERE doc_kind = ? AND entity_id = ? AND active = 1",
+                arrayOf(docKind, entityId),
+            )
+        }
     }
 
     // MARK: - Characters & Character Memories CRUD
@@ -293,6 +309,7 @@ class KnowledgeDatabase(
                 }
             }
             db.delete("character_memories", "character_id = ?", arrayOf(characterId))
+            db.delete("session_creation_bindings", "character_id = ?", arrayOf(characterId))
             db.delete("characters", "id = ?", arrayOf(characterId))
             db.setTransactionSuccessful()
         } finally {
@@ -909,9 +926,14 @@ class KnowledgeDatabase(
                     upsertMemoryInTx(db, mem.copy(characterId = card.id))
                 }
             }
-            val targetGid = overrideGroupId ?: payload.group?.id
-            payload.group?.let { grp ->
-                val finalGroup = if (overrideGroupId != null) grp.copy(id = overrideGroupId) else grp
+            val allGroups = buildList {
+                payload.group?.let { add(it) }
+                for (g in payload.groups) {
+                    if (none { it.id == g.id }) add(g)
+                }
+            }
+            for (grp in allGroups) {
+                val finalGroup = if (overrideGroupId != null && allGroups.size == 1) grp.copy(id = overrideGroupId) else grp
                 val gcv = ContentValues().apply {
                     put("id", finalGroup.id)
                     put("name", finalGroup.name.trim())
@@ -922,8 +944,9 @@ class KnowledgeDatabase(
                 }
                 db.insertWithOnConflict("creation_groups", null, gcv, SQLiteDatabase.CONFLICT_REPLACE)
             }
+            val singleTargetGid = if (allGroups.size <= 1) (overrideGroupId ?: allGroups.firstOrNull()?.id) else null
             for (entry in payload.worldbook) {
-                val finalEntry = if (targetGid != null) entry.copy(groupId = targetGid) else entry
+                val finalEntry = if (singleTargetGid != null) entry.copy(groupId = singleTargetGid) else entry
                 upsertWorldbookInTx(db, finalEntry)
             }
             db.setTransactionSuccessful()

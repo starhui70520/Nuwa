@@ -488,11 +488,11 @@ fun Modifier.nuwaTactilePress(
     val scale by animateFloatAsState(
         targetValue = if (visualPressed) pressedScale else 1f,
         animationSpec = if (visualPressed) {
-            spring(dampingRatio = 0.78f, stiffness = Spring.StiffnessHigh)
+            spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessHigh)
         } else {
             spring(
-                dampingRatio = if (isRow) 0.72f else 0.52f,
-                stiffness = if (isRow) Spring.StiffnessMediumLow else Spring.StiffnessMedium,
+                dampingRatio = if (isRow) 0.82f else 0.78f,
+                stiffness = Spring.StiffnessHigh,
             )
         },
         label = "nuwaTactileScale",
@@ -520,7 +520,7 @@ fun Modifier.nuwaTactilePress(
                     visualPressed = false
                 } else {
                     val elapsed = (android.os.SystemClock.uptimeMillis() - pressStartMs).coerceAtLeast(0L)
-                    val remaining = (100L - elapsed).coerceAtLeast(20L)
+                    val remaining = (45L - elapsed).coerceAtLeast(16L)
                     releaseJob = scope.launch {
                         delay(remaining)
                         visualPressed = false
@@ -576,36 +576,38 @@ fun Modifier.nuwaPillSurface(
 fun NuwaEdgeFade(
     topToBottom: Boolean,
     modifier: Modifier = Modifier,
+    solidFraction: Float = 0.62f,
 ) {
     val bg = LocalNuwaPalette.current.chatBackground
     val tier = LocalNuwaVisualTier.current
     val classicUi = LocalNuwaClassicUi.current
-    val brush = remember(bg, topToBottom, tier, classicUi) {
+    val clampedSolid = solidFraction.coerceIn(0f, 0.92f)
+    val brush = remember(bg, topToBottom, tier, classicUi, clampedSolid) {
         val stops = if (classicUi) {
             if (topToBottom) {
-                arrayOf(0.0f to bg, 0.80f to bg, 1.0f to Color.Transparent)
+                arrayOf(0.0f to bg, 0.45f to bg.copy(alpha = 0.65f), 1.0f to Color.Transparent)
             } else {
-                arrayOf(0.0f to Color.Transparent, 0.18f to bg, 1.0f to bg)
-            }
-        } else if (tier == NuwaVisualTier.SMOOTH) {
-            if (topToBottom) {
-                arrayOf(0.0f to bg.copy(alpha = 0.94f), 0.65f to bg.copy(alpha = 0.35f), 1.0f to Color.Transparent)
-            } else {
-                arrayOf(0.0f to Color.Transparent, 0.35f to bg.copy(alpha = 0.35f), 1.0f to bg.copy(alpha = 0.94f))
+                arrayOf(0.0f to Color.Transparent, 0.55f to bg.copy(alpha = 0.65f), 1.0f to bg)
             }
         } else if (topToBottom) {
+            val s = clampedSolid
+            val rem = (1f - s).coerceAtLeast(0.05f)
             arrayOf(
-                0.0f to bg.copy(alpha = 0.88f),
-                0.45f to bg.copy(alpha = 0.45f),
-                0.78f to bg.copy(alpha = 0.10f),
+                0.0f to bg,
+                s to bg.copy(alpha = if (tier == NuwaVisualTier.SMOOTH) 0.98f else 0.96f),
+                (s + rem * 0.36f) to bg.copy(alpha = 0.68f),
+                (s + rem * 0.72f) to bg.copy(alpha = 0.22f),
                 1.0f to Color.Transparent,
             )
         } else {
+            val s = clampedSolid
+            val rem = (1f - s).coerceAtLeast(0.05f)
             arrayOf(
                 0.0f to Color.Transparent,
-                0.22f to bg.copy(alpha = 0.10f),
-                0.55f to bg.copy(alpha = 0.45f),
-                1.0f to bg.copy(alpha = 0.90f),
+                (rem * 0.28f) to bg.copy(alpha = 0.22f),
+                (rem * 0.64f) to bg.copy(alpha = 0.68f),
+                rem to bg.copy(alpha = if (tier == NuwaVisualTier.SMOOTH) 0.98f else 0.96f),
+                1.0f to bg,
             )
         }
         Brush.verticalGradient(colorStops = stops)
@@ -721,26 +723,44 @@ fun NuwaNativeTheme(
             darkColorScheme(
                 primary = palette.brand,
                 onPrimary = Color.White,
+                primaryContainer = palette.toggleActiveFill,
+                onPrimaryContainer = palette.brandText,
+                secondary = palette.brandText,
+                onSecondary = Color.White,
+                secondaryContainer = palette.toggleActiveFill,
+                onSecondaryContainer = palette.brandText,
                 background = palette.chatBackground,
                 onBackground = palette.labelPrimary,
                 surface = palette.cardBg,
                 onSurface = palette.labelPrimary,
                 surfaceVariant = palette.drawerCardFill,
                 onSurfaceVariant = palette.labelSecondary,
+                surfaceContainer = palette.sheetBg,
+                surfaceContainerHigh = palette.cardBg,
                 outline = palette.controlBorder,
+                outlineVariant = palette.rowDivider,
                 error = palette.error,
             )
         } else {
             lightColorScheme(
                 primary = palette.brand,
                 onPrimary = Color.White,
+                primaryContainer = palette.toggleActiveFill,
+                onPrimaryContainer = palette.brandText,
+                secondary = palette.brandText,
+                onSecondary = Color.White,
+                secondaryContainer = palette.toggleActiveFill,
+                onSecondaryContainer = palette.brandText,
                 background = palette.chatBackground,
                 onBackground = palette.labelPrimary,
                 surface = palette.cardBg,
                 onSurface = palette.labelPrimary,
                 surfaceVariant = palette.sheetBg,
                 onSurfaceVariant = palette.labelSecondary,
+                surfaceContainer = palette.sheetBg,
+                surfaceContainerHigh = palette.cardBg,
                 outline = palette.controlBorder,
+                outlineVariant = palette.rowDivider,
                 error = palette.error,
             )
         }

@@ -50,6 +50,13 @@ data class ArchiveImportReport(
     val recoveredFromTruncatedZip: Boolean = false,
 )
 
+data class ArchiveExportSummary(
+    val exportedSessions: Int = 0,
+    val skippedSessions: Int = 0,
+    val exportedAttachments: Int = 0,
+    val skippedAttachments: Int = 0,
+)
+
 enum class DetectedArchiveFormat {
     EMPTY,
     ZIP,
@@ -101,146 +108,225 @@ object DeepSeekArchiveCodec {
         return "nuwa-$clean-${SimpleDateFormat("yyyy-MM-dd", Locale.US).format(now)}.zip"
     }
 
+    /**
+     * Verifies a written ZIP archive on disk is non-empty and ends with a valid ZIP EOCD signature
+     * (`0x06054b50`) within the trailing 65,557 bytes (max 64KB comment + 22B EOCD).
+     */
+    fun verifyZipArchiveIntegrity(file: File): Boolean {
+        if (!file.exists() || !file.isFile) return false
+        val len = file.length()
+        if (len < 22L) return false
+        return runCatching {
+            val tailLen = minOf(len, 65_557L).toInt()
+            val tail = ByteArray(tailLen)
+            java.io.RandomAccessFile(file, "r").use { raf ->
+                raf.seek(len - tailLen)
+                raf.readFully(tail)
+            }
+            for (i in tail.size - 22 downTo 0) {
+                if (tail[i] == 0x50.toByte() &&
+                    tail[i + 1] == 0x4B.toByte() &&
+                    tail[i + 2] == 0x05.toByte() &&
+                    tail[i + 3] == 0x06.toByte()
+                ) {
+                    return@runCatching true
+                }
+            }
+            false
+        }.getOrDefault(false)
+    }
+
     fun exportSessionsToZipStream(
         output: OutputStream,
         sessions: List<ChatSession>,
         attachmentStore: AttachmentStore? = null,
         loadSession: (ChatSession) -> ChatSession = { it },
-    ) {
+    ): ArchiveExportSummary {
         val imageRefs = mutableListOf<Pair<String, File>>()
         val addedImagePaths = HashSet<String>()
         val indexArr = JSONArray()
+        var exportedSessions = 0
+        var skippedSessions = 0
+        var exportedAttachments = 0
+        var skippedAttachments = 0
 
         ZipOutputStream(BufferedOutputStream(output)).use { zos ->
             // 1. manifest.json MUST be first
             writeZipEntry(zos, "manifest.json", JSONObject().put("export_format_version", 3).toString(2).toByteArray(Charsets.UTF_8))
 
-            // 2. chat_sessions/<id>.json
+            // 2. chat_sessions/<id>.json (isolated per-session runCatching so 1 corrupt record NEVER blocks backup export)
             for (record in sessions) {
-                val session = loadSession(record).normalizedTree()
-                val sidLower = session.id.lowercase()
-                val insertedIso = formatIso(session.createdAt)
-                val updatedIso = formatIso(session.updatedAt)
-                val (ordered, numIdById) = numberMessagesIterative(session.messages)
+                val ok = runCatching {
+                    val session = loadSession(record).normalizedTree()
+                    val sidLower = session.id.lowercase()
+                    val insertedIso = formatIso(session.createdAt)
+                    val updatedIso = formatIso(session.updatedAt)
+                    val (ordered, numIdById) = numberMessagesIterative(session.messages)
 
-                val exportedMsgs = JSONArray()
-                for (msg in ordered) {
-                    val numId = numIdById[msg.id] ?: continue
-                    val parentNum: Any = msg.parentId?.let { numIdById[it] } ?: JSONObject.NULL
-                    val msgIso = formatIso(msg.createdAt)
-                    val fragments = JSONArray()
+                    val exportedMsgs = JSONArray()
+                    val sessionImageRefs = mutableListOf<Pair<String, File>>()
+                    for (msg in ordered) {
+                        val numId = numIdById[msg.id] ?: continue
+                        val parentNum: Any = msg.parentId?.let { numIdById[it] } ?: JSONObject.NULL
+                        val msgIso = formatIso(msg.createdAt)
+                        val fragments = JSONArray()
 
-                    if (msg.role == "user") {
-                        if (msg.files.isNotEmpty()) {
-                            val filesArr = JSONArray()
-                            for (f in msg.files) {
-                                var exportPath: Any = JSONObject.NULL
-                                if (f.isImage && attachmentStore != null) {
-                                    val local = attachmentStore.localFile(f)
-                                    if (local != null && local.length() > 0L) {
-                                        val safeName = "${f.id}_${f.name}".replace('/', '_')
-                                        val zipPath = "chat_sessions/${sidLower}_files/$safeName"
-                                        exportPath = zipPath
-                                        if (addedImagePaths.add(zipPath)) {
-                                            imageRefs.add(zipPath to local)
+                        if (msg.role == "user") {
+                            if (msg.files.isNotEmpty()) {
+                                val filesArr = JSONArray()
+                                for (f in msg.files) {
+                                    var exportPath: Any = JSONObject.NULL
+                                    if (f.isImage && attachmentStore != null) {
+                                        val local = runCatching { attachmentStore.localFile(f) }.getOrNull()
+                                        if (local != null && local.exists() && local.isFile && local.length() > 0L) {
+                                            val safeName = "${f.id}_${f.name}".replace('/', '_')
+                                            val zipPath = "chat_sessions/${sidLower}_files/$safeName"
+                                            exportPath = zipPath
+                                            if (addedImagePaths.add(zipPath)) {
+                                                sessionImageRefs.add(zipPath to local)
+                                            }
                                         }
                                     }
+                                    filesArr.put(JSONObject().apply {
+                                        put("id", f.id)
+                                        put("file_name", f.name)
+                                        put("file_size", f.size)
+                                        put("token_usage", JSONObject.NULL)
+                                        put("inserted_at", msgIso)
+                                        put("export_path", exportPath)
+                                        put("is_image", f.isImage)
+                                        put("width", JSONObject.NULL)
+                                        put("height", JSONObject.NULL)
+                                    })
                                 }
-                                filesArr.put(JSONObject().apply {
-                                    put("id", f.id)
-                                    put("file_name", f.name)
-                                    put("file_size", f.size)
-                                    put("token_usage", JSONObject.NULL)
-                                    put("inserted_at", msgIso)
-                                    put("export_path", exportPath)
-                                    put("is_image", f.isImage)
-                                    put("width", JSONObject.NULL)
-                                    put("height", JSONObject.NULL)
-                                })
+                                fragments.put(JSONObject().put("type", "FILE").put("files", filesArr))
                             }
-                            fragments.put(JSONObject().put("type", "FILE").put("files", filesArr))
+                            fragments.put(JSONObject().put("type", "REQUEST").put("content", msg.content))
+                        } else {
+                            exportAssistantFragments(msg).forEach { fragments.put(it) }
                         }
-                        fragments.put(JSONObject().put("type", "REQUEST").put("content", msg.content))
-                    } else {
-                        exportAssistantFragments(msg).forEach { fragments.put(it) }
+
+                        val statusStr = when {
+                            msg.role == "user" -> "FINISHED"
+                            msg.stopReason == "refusal" -> "CONTENT_FILTER"
+                            msg.status == ReplyStatus.ERROR -> "FAILED"
+                            msg.status == ReplyStatus.STOPPED -> "INCOMPLETE"
+                            msg.status == ReplyStatus.DONE -> if (msg.stopReason == "max_tokens") "INCOMPLETE" else "FINISHED"
+                            else -> "WIP"
+                        }
+
+                        exportedMsgs.put(JSONObject().apply {
+                            put("id", numId)
+                            put("parent_id", parentNum)
+                            put("role", if (msg.role == "user") "USER" else "ASSISTANT")
+                            put("status", statusStr)
+                            put("thinking_enabled", msg.thinkingEnabled)
+                            put("search_enabled", msg.searchEnabled)
+                            put("accumulated_token_usage", 0)
+                            put("inserted_at", msgIso)
+                            put("fragments", fragments)
+                        })
                     }
 
-                    val statusStr = when {
-                        msg.role == "user" -> "FINISHED"
-                        msg.stopReason == "refusal" -> "CONTENT_FILTER"
-                        msg.status == ReplyStatus.ERROR -> "FAILED"
-                        msg.status == ReplyStatus.STOPPED -> "INCOMPLETE"
-                        msg.status == ReplyStatus.DONE -> if (msg.stopReason == "max_tokens") "INCOMPLETE" else "FINISHED"
-                        else -> "WIP"
+                    val visible = session.visibleMessages()
+                    val currentId = visible.lastOrNull()?.let { numIdById[it.id] } ?: 0
+                    val sessionObj = JSONObject().apply {
+                        put("id", sidLower)
+                        put("title", if (session.title.isEmpty()) JSONObject.NULL else session.title)
+                        put("pinned", session.isPinned)
+                        if (session.pinnedAt != null) put("pinned_at", formatIso(session.pinnedAt))
+                        put("inserted_at", insertedIso)
+                        put("updated_at", updatedIso)
+                        put("current_message_id", currentId)
+                        put("messages", exportedMsgs)
                     }
+                    val entryBytes = sessionObj.toString().toByteArray(Charsets.UTF_8)
+                    writeZipEntry(zos, "chat_sessions/$sidLower.json", entryBytes)
 
-                    exportedMsgs.put(JSONObject().apply {
-                        put("id", numId)
-                        put("parent_id", parentNum)
-                        put("role", if (msg.role == "user") "USER" else "ASSISTANT")
-                        put("status", statusStr)
-                        put("thinking_enabled", msg.thinkingEnabled)
-                        put("search_enabled", msg.searchEnabled)
-                        put("accumulated_token_usage", 0)
-                        put("inserted_at", msgIso)
-                        put("fragments", fragments)
+                    indexArr.put(JSONObject().apply {
+                        put("id", sidLower)
+                        put("title", if (session.title.isEmpty()) JSONObject.NULL else session.title)
+                        put("pinned", session.isPinned)
+                        put("message_count", exportedMsgs.length())
+                        put("inserted_at", insertedIso)
+                        put("updated_at", updatedIso)
                     })
+                    imageRefs.addAll(sessionImageRefs)
+                    exportedSessions += 1
+                }.isSuccess
+                if (!ok) {
+                    skippedSessions += 1
                 }
-
-                val visible = session.visibleMessages()
-                val currentId = visible.lastOrNull()?.let { numIdById[it.id] } ?: 0
-                val sessionObj = JSONObject().apply {
-                    put("id", sidLower)
-                    put("title", if (session.title.isEmpty()) JSONObject.NULL else session.title)
-                    put("pinned", session.isPinned)
-                    if (session.pinnedAt != null) put("pinned_at", formatIso(session.pinnedAt))
-                    put("inserted_at", insertedIso)
-                    put("updated_at", updatedIso)
-                    put("current_message_id", currentId)
-                    put("messages", exportedMsgs)
-                }
-                writeZipEntry(zos, "chat_sessions/$sidLower.json", sessionObj.toString().toByteArray(Charsets.UTF_8))
-
-                indexArr.put(JSONObject().apply {
-                    put("id", sidLower)
-                    put("title", if (session.title.isEmpty()) JSONObject.NULL else session.title)
-                    put("pinned", session.isPinned)
-                    put("message_count", exportedMsgs.length())
-                    put("inserted_at", insertedIso)
-                    put("updated_at", updatedIso)
-                })
             }
 
             // 3. chat_session_index.json
             writeZipEntry(zos, "chat_session_index.json", indexArr.toString().toByteArray(Charsets.UTF_8))
 
-            // 4. Embedded image files (streamed in STORED mode to skip redundant Deflate CPU spin on compressed media)
+            // 4. Embedded image files (validated BEFORE putNextEntry so a unreadable/mutated file can NEVER corrupt the ZIP stream!)
             for ((zipPath, file) in imageRefs) {
-                runCatching {
-                    val fileLen = file.length()
-                    if (fileLen > 0L) {
+                if (!file.exists() || !file.isFile) {
+                    skippedAttachments += 1
+                    continue
+                }
+                val fileLen = runCatching { file.length() }.getOrDefault(0L)
+                if (fileLen <= 0L) {
+                    skippedAttachments += 1
+                    continue
+                }
+                if (fileLen <= 8L * 1024L * 1024L) {
+                    val bytes = runCatching { file.readBytes() }.getOrNull()
+                    if (bytes == null || bytes.isEmpty()) {
+                        skippedAttachments += 1
+                        continue
+                    }
+                    val crc = CRC32().apply { update(bytes) }
+                    val entry = ZipEntry(zipPath).apply {
+                        method = ZipEntry.STORED
+                        size = bytes.size.toLong()
+                        compressedSize = bytes.size.toLong()
+                        this.crc = crc.value
+                    }
+                    zos.putNextEntry(entry)
+                    zos.write(bytes)
+                    zos.closeEntry()
+                    exportedAttachments += 1
+                } else {
+                    val prepared = runCatching {
                         val crc = CRC32()
+                        var counted = 0L
                         file.inputStream().buffered().use { ins ->
                             val buf = ByteArray(32 * 1024)
                             while (true) {
                                 val r = ins.read(buf)
                                 if (r <= 0) break
                                 crc.update(buf, 0, r)
+                                counted += r
                             }
                         }
-                        val entry = ZipEntry(zipPath).apply {
-                            method = ZipEntry.STORED
-                            size = fileLen
-                            compressedSize = fileLen
-                            this.crc = crc.value
-                        }
-                        zos.putNextEntry(entry)
+                        if (counted > 0L) (counted to crc.value) else null
+                    }.getOrNull()
+                    if (prepared == null) {
+                        skippedAttachments += 1
+                        continue
+                    }
+                    // Use DEFLATED for >8MB files so even concurrent size change never throws ZipException on STORED mismatch
+                    val entry = ZipEntry(zipPath).apply { method = ZipEntry.DEFLATED }
+                    zos.putNextEntry(entry)
+                    try {
                         file.inputStream().buffered().use { it.copyTo(zos) }
+                    } finally {
                         zos.closeEntry()
                     }
+                    exportedAttachments += 1
                 }
             }
         }
+        return ArchiveExportSummary(
+            exportedSessions = exportedSessions,
+            skippedSessions = skippedSessions,
+            exportedAttachments = exportedAttachments,
+            skippedAttachments = skippedAttachments,
+        )
     }
 
     fun exportSelectedRoundsToMarkdown(title: String, rounds: List<ContextRound>): String {

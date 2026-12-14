@@ -19,6 +19,82 @@ import java.util.UUID
 object StudioPackageCodec {
 
     const val FORMAT_NUWA_V1 = "nuwa_studio_package_v1"
+    const val FORMAT_NUWA_FULL_BACKUP_V1 = "nuwa_studio_full_backup_v1"
+
+    fun exportAllStudioDataJson(
+        groups: List<CreationGroup>,
+        characters: List<CharacterCard>,
+        worldbookByGroupId: Map<String, List<WorldbookEntry>>,
+    ): String {
+        val root = JSONObject()
+        root.put("format", FORMAT_NUWA_FULL_BACKUP_V1)
+        root.put("exportedAt", System.currentTimeMillis())
+
+        val groupsArr = JSONArray()
+        for (g in groups) {
+            groupsArr.put(
+                JSONObject().apply {
+                    put("id", g.id)
+                    put("name", g.name)
+                    put("description", g.description)
+                    put("characterIds", JSONArray(g.characterIds))
+                }
+            )
+        }
+        root.put("groups", groupsArr)
+
+        val charArr = JSONArray()
+        for (c in characters) {
+            val memArr = JSONArray()
+            for (m in c.memories) {
+                memArr.put(
+                    JSONObject().apply {
+                        put("id", m.id)
+                        put("category", m.category)
+                        if (m.slotKey.isNotBlank()) put("slotKey", m.slotKey)
+                        put("content", m.content)
+                        put("keywords", JSONArray(m.keywords))
+                        put("isPinned", m.isPinned)
+                    }
+                )
+            }
+            charArr.put(
+                JSONObject().apply {
+                    put("id", c.id)
+                    put("name", c.name)
+                    put("aliases", JSONArray(c.aliases))
+                    put("avatarPreset", c.avatarPreset.key)
+                    put("persona", c.combinedPersona)
+                    put("openingGreeting", c.openingGreeting)
+                    put("memories", memArr)
+                }
+            )
+        }
+        root.put("characters", charArr)
+
+        val loreArr = JSONArray()
+        for ((gid, entries) in worldbookByGroupId) {
+            for (w in entries) {
+                loreArr.put(
+                    JSONObject().apply {
+                        put("id", w.id)
+                        put("groupId", w.groupId.ifBlank { gid })
+                        put("title", w.title)
+                        put("category", w.category)
+                        put("content", w.content)
+                        put("keywords", JSONArray(w.keywords))
+                        put("activationMode", w.activationMode.key)
+                        put("visibilityScope", w.visibilityScope.key)
+                        put("allowedCharacterIds", JSONArray(w.allowedCharacterIds))
+                        put("priority", w.priority)
+                        put("enabled", w.enabled)
+                    }
+                )
+            }
+        }
+        root.put("worldbook", loreArr)
+        return root.toString(2)
+    }
 
     fun exportProjectPackageJson(
         group: CreationGroup,
@@ -203,6 +279,49 @@ object StudioPackageCodec {
             val parsedLore = root.optJSONArray("worldbook")?.let {
                 parseFlexibleLoreArray(it, resolvedGroupId, now)
             }.orEmpty()
+
+            val parsedGroups = mutableListOf<CreationGroup>()
+            val groupsArr = root.optJSONArray("groups")
+            if (groupsArr != null) {
+                for (i in 0 until groupsArr.length()) {
+                    val go = groupsArr.optJSONObject(i) ?: continue
+                    val gid = go.optString("id", "").trim().ifEmpty { UUID.randomUUID().toString() }
+                    parsedGroups.add(
+                        CreationGroup(
+                            id = gid,
+                            name = go.optString("name", "").trim().ifEmpty { "导入的创作项目" },
+                            description = go.optString("description", "").trim(),
+                            characterIds = readStringArray(go.optJSONArray("characterIds")).distinct(),
+                            createdAt = now + i,
+                            updatedAt = now + i,
+                        )
+                    )
+                }
+            }
+
+            if (parsedGroups.isNotEmpty() || root.optString("format") == FORMAT_NUWA_FULL_BACKUP_V1) {
+                // Full Studio backup carrying multiple projects + characters + worldbooks
+                val loreWithOwnGroup = root.optJSONArray("worldbook")?.let { arr ->
+                    val list = mutableListOf<WorldbookEntry>()
+                    for (i in 0 until arr.length()) {
+                        val obj = arr.optJSONObject(i) ?: continue
+                        val fallbackGid = obj.optString("groupId", "").trim()
+                            .ifEmpty { parsedGroups.firstOrNull()?.id ?: resolvedGroupId }
+                        val parsedOne = parseFlexibleLoreArray(JSONArray().put(obj), fallbackGid, now + i)
+                        list.addAll(parsedOne)
+                    }
+                    list
+                }.orEmpty()
+                if (parsedGroups.isNotEmpty() || parsedChars.isNotEmpty() || loreWithOwnGroup.isNotEmpty()) {
+                    return StudioPackagePayload(
+                        group = parsedGroups.firstOrNull(),
+                        groups = parsedGroups,
+                        characters = parsedChars,
+                        worldbook = loreWithOwnGroup,
+                        sourceFormat = "nuwa_full_backup",
+                    )
+                }
+            }
 
             val parsedGroup = if (groupObj != null) {
                 val explicitCharIds = readStringArray(groupObj.optJSONArray("characterIds"))

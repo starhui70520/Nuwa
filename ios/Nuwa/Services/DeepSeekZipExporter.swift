@@ -141,6 +141,7 @@ enum DeepSeekZipExporter {
             Self.appendUInt32(&eocd, cdOffset)
             Self.appendUInt16(&eocd, 0)
             try handle.write(contentsOf: eocd)
+            try? handle.synchronize()
             isClosed = true
             try handle.close()
         }
@@ -174,7 +175,14 @@ enum DeepSeekZipExporter {
         let iso = ISO8601DateFormatter()
         iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
 
-        let writer = try StreamingZipWriter(url: destinationURL)
+        let tempURL = destinationURL.deletingLastPathComponent()
+            .appendingPathComponent(".tmp-\(UUID().uuidString)-\(destinationURL.lastPathComponent)")
+        let writer = try StreamingZipWriter(url: tempURL)
+        defer {
+            if FileManager.default.fileExists(atPath: tempURL.path) {
+                try? FileManager.default.removeItem(at: tempURL)
+            }
+        }
         var imageRefs: [PendingImageRef] = []
         var addedImagePaths = Set<String>()
 
@@ -183,12 +191,13 @@ enum DeepSeekZipExporter {
         let manifestData = try JSONSerialization.data(withJSONObject: manifestObj, options: [.prettyPrinted])
         try writer.writeEntry(path: "manifest.json", data: manifestData)
 
-        // 2. chat_sessions/<id>.json (streamed one session at a time inside autoreleasepool)
+        // 2. chat_sessions/<id>.json (streamed one session at a time inside autoreleasepool; skip unreadable session instead of aborting whole backup)
         var indexList: [[String: Any]] = []
         indexList.reserveCapacity(sessions.count)
 
         for record in sessions {
-            try autoreleasepool {
+            autoreleasepool {
+                do {
                 var session = try loadSession(record)
                 session.ensureTreeNormalized()
                 let sessionIdStr = session.id.uuidString.lowercased()
@@ -294,6 +303,9 @@ enum DeepSeekZipExporter {
                     "inserted_at": insertedStr,
                     "updated_at": updatedStr,
                 ])
+                } catch {
+                    // Skip a single malformed/unreadable session so the rest of the user's backup always succeeds.
+                }
             }
         }
 
@@ -311,6 +323,11 @@ enum DeepSeekZipExporter {
         }
 
         try writer.finish()
+        let fm = FileManager.default
+        if fm.fileExists(atPath: destinationURL.path) {
+            try fm.removeItem(at: destinationURL)
+        }
+        try fm.moveItem(at: tempURL, to: destinationURL)
     }
 
     static func exportSessionsToZip(

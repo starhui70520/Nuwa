@@ -509,35 +509,41 @@ fun ChatComposer(
                                     .matchParentSize()
                                     .pointerInput(cancelThresholdPx, hapticEnabled) {
                                         val touchSlop = viewConfiguration.touchSlop
+                                        val tapFocusSlopSq = (touchSlop * 1.5f) * (touchSlop * 1.5f)
                                         awaitEachGesture {
                                             val down = awaitFirstDown(requireUnconsumed = false)
                                             val downPos = down.position
-                                            var movedTooMuch = false
-                                            val releasedEarly = withTimeoutOrNull(210L) {
+                                            var movedPastHoldSlop = false
+                                            var movedPastTapSlop = false
+                                            val releasedEarly = withTimeoutOrNull(340L) {
                                                 while (true) {
                                                     val ev = awaitPointerEvent()
                                                     val ch = ev.changes.firstOrNull { it.id == down.id } ?: return@withTimeoutOrNull true
                                                     if (!ch.pressed) return@withTimeoutOrNull true
                                                     val dx = ch.position.x - downPos.x
                                                     val dy = ch.position.y - downPos.y
-                                                    if (dx * dx + dy * dy > touchSlop * touchSlop) {
-                                                        movedTooMuch = true
+                                                    val distSq = dx * dx + dy * dy
+                                                    if (distSq > tapFocusSlopSq) {
+                                                        movedPastTapSlop = true
+                                                        movedPastHoldSlop = true
                                                         return@withTimeoutOrNull true
+                                                    } else if (distSq > touchSlop * touchSlop) {
+                                                        movedPastHoldSlop = true
                                                     }
                                                 }
                                                 @Suppress("UNREACHABLE_CODE")
                                                 false
                                             }
 
-                                            if (releasedEarly == true) {
-                                                if (!movedTooMuch && !speechStateUpdated.value.isHoldToTalk) {
+                                            if (releasedEarly == true || movedPastHoldSlop) {
+                                                if (!movedPastTapSlop && !speechStateUpdated.value.isHoldToTalk) {
                                                     textFieldFocusRequester.requestFocus()
                                                     keyboard?.show()
                                                 }
                                                 return@awaitEachGesture
                                             }
 
-                                            // Held >= 210ms -> trigger Hold-to-Talk ("按住说话")
+                                            // Held >= 340ms with steady thumb -> trigger Hold-to-Talk ("按住说话")
                                             if (isAttachmentPanelOpen) onToggleAttachmentPanel(false)
                                             if (isInlineCameraOpen) {
                                                 val captured = pendingCapturedPhoto
@@ -1155,7 +1161,7 @@ private fun ComposerTogglePill(
     val contentTint = if (selected) palette.brandText else palette.labelPrimary
     Row(
         modifier = Modifier
-            .height(if (classicUi) 34.dp else 31.dp)
+            .heightIn(min = if (classicUi) 34.dp else 31.dp)
             .clip(CircleShape)
             .background(fillColor, CircleShape)
             .then(
@@ -1166,7 +1172,7 @@ private fun ComposerTogglePill(
                 }
             )
             .nuwaTactileClickable(pressedScale = 0.92f, onClick = onClick)
-            .padding(horizontal = if (classicUi) 12.dp else 10.5.dp),
+            .padding(horizontal = if (classicUi) 12.dp else 10.5.dp, vertical = 5.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(5.dp),
     ) {
@@ -1315,9 +1321,9 @@ private fun DraftAttachmentChip(
             } else {
                 Row(
                     modifier = Modifier
-                        .height(56.dp)
-                        .widthIn(max = 160.dp)
-                        .padding(horizontal = 10.dp),
+                        .heightIn(min = 56.dp)
+                        .widthIn(max = 168.dp)
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
@@ -1438,16 +1444,17 @@ private fun AttachmentActionTile(
     val palette = LocalNuwaPalette.current
     Column(
         modifier = modifier
-            .height(76.dp)
+            .heightIn(min = 76.dp)
             .clip(RoundedCornerShape(16.dp))
             .background(palette.controlFill)
             .border(0.75.dp, palette.controlBorder, RoundedCornerShape(16.dp))
-            .nuwaTactileClickable(pressedScale = 0.94f, onClick = onClick),
+            .nuwaTactileClickable(pressedScale = 0.94f, onClick = onClick)
+            .padding(horizontal = 6.dp, vertical = 10.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(7.dp, Alignment.CenterVertically),
     ) {
         Icon(icon, contentDescription = label, tint = palette.labelPrimary, modifier = Modifier.size(22.dp))
-        Text(label, fontSize = 13.sp, fontWeight = FontWeight.Medium, color = palette.labelSecondary)
+        Text(label, fontSize = 13.sp, fontWeight = FontWeight.Medium, color = palette.labelSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 

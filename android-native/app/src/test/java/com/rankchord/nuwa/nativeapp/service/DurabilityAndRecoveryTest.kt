@@ -183,4 +183,127 @@ class DurabilityAndRecoveryTest {
             tmpZip.delete()
         }
     }
+
+    @Test
+    fun exportSessionsToZipStream_isolatesFailingSessionAndPassesEocdIntegrity() {
+        val tmpZip = File.createTempFile("nuwa-export-resilient-", ".zip")
+        try {
+            val sessions = (1..5).map { i ->
+                ChatSession(
+                    id = "00000000-0000-0000-0000-00000000001$i",
+                    title = "对话 $i",
+                    messages = listOf(
+                        ChatMessage(id = "u$i", role = "user", content = "问题 $i"),
+                        ChatMessage(id = "a$i", parentId = "u$i", role = "assistant", content = "回答 $i"),
+                    ),
+                    hasLoadedMessages = true,
+                )
+            }
+            val summary = tmpZip.outputStream().use { fos ->
+                DeepSeekArchiveCodec.exportSessionsToZipStream(
+                    output = fos,
+                    sessions = sessions,
+                    loadSession = { s ->
+                        if (s.title == "对话 3") throw IllegalStateException("simulated corrupt sqlite row")
+                        s
+                    },
+                )
+            }
+            assertEquals(4, summary.exportedSessions)
+            assertEquals(1, summary.skippedSessions)
+            assertTrue("Exported ZIP must pass EOCD integrity check", DeepSeekArchiveCodec.verifyZipArchiveIntegrity(tmpZip))
+
+            val reimported = DeepSeekArchiveCodec.importFromZipFileDetailed(tmpZip)
+            assertEquals(4, reimported.sessions.size)
+            assertTrue(reimported.sessions.any { it.title == "对话 1" })
+            assertTrue(reimported.sessions.any { it.title == "对话 5" })
+
+            // Verify integrity check rejects truncated ZIP
+            val truncated = File.createTempFile("nuwa-trunc-check-", ".zip")
+            try {
+                val raw = tmpZip.readBytes()
+                truncated.writeBytes(raw.copyOf(raw.size / 2))
+                assertEquals(false, DeepSeekArchiveCodec.verifyZipArchiveIntegrity(truncated))
+            } finally {
+                truncated.delete()
+            }
+        } finally {
+            tmpZip.delete()
+        }
+    }
+
+    @Test
+    fun studioFullBackupCodec_roundTripsMultiProjectCharactersAndRejectsGarbage() {
+        val g1 = com.rankchord.nuwa.nativeapp.model.CreationGroup(
+            id = "grp-1",
+            name = "长安夜雨",
+            description = "悬疑古风",
+            characterIds = listOf("c-1", "c-2"),
+        )
+        val g2 = com.rankchord.nuwa.nativeapp.model.CreationGroup(
+            id = "grp-2",
+            name = "旧城钟表铺",
+            description = "现代日常",
+            characterIds = listOf("c-2"),
+        )
+        val c1 = com.rankchord.nuwa.nativeapp.model.CharacterCard(
+            id = "c-1",
+            name = "沈清河",
+            aliases = listOf("沈帅"),
+            persona = "冷峻克制",
+            openingGreeting = "阁下深夜造访有何要事？",
+            memories = listOf(
+                com.rankchord.nuwa.nativeapp.model.CharacterMemoryEntry(
+                    id = "m-1",
+                    characterId = "c-1",
+                    content = "当前伤势已愈",
+                    category = "状态",
+                    slotKey = "health_status",
+                    isPinned = true,
+                ),
+            ),
+        )
+        val c2 = com.rankchord.nuwa.nativeapp.model.CharacterCard(
+            id = "c-2",
+            name = "白棠",
+            persona = "三点半钟表铺修表匠",
+        )
+        val loreByGroup = mapOf(
+            "grp-1" to listOf(
+                com.rankchord.nuwa.nativeapp.model.WorldbookEntry(
+                    id = "w-1",
+                    groupId = "grp-1",
+                    title = "不良人司戒律",
+                    content = "执刀统领仅听命于天子密诏。",
+                    keywords = listOf("不良人"),
+                    priority = 90,
+                )
+            ),
+            "grp-2" to listOf(
+                com.rankchord.nuwa.nativeapp.model.WorldbookEntry(
+                    id = "w-2",
+                    groupId = "grp-2",
+                    title = "第二格柜子",
+                    content = "存放十年前未取走的怀表。",
+                    keywords = listOf("怀表"),
+                    priority = 80,
+                )
+            ),
+        )
+
+        val json = StudioPackageCodec.exportAllStudioDataJson(listOf(g1, g2), listOf(c1, c2), loreByGroup)
+        val parsed = StudioPackageCodec.importProjectOrWorldbookJson(json)
+        assertNotNull(parsed)
+        assertEquals("nuwa_full_backup", parsed!!.sourceFormat)
+        assertEquals(2, parsed.groups.size)
+        assertEquals(2, parsed.characters.size)
+        assertEquals(2, parsed.worldbook.size)
+        assertEquals("health_status", parsed.characters.first { it.id == "c-1" }.memories.first().slotKey)
+        assertEquals("grp-2", parsed.worldbook.first { it.id == "w-2" }.groupId)
+
+        // Malformed/empty JSON returns null gracefully
+        assertEquals(null, StudioPackageCodec.importProjectOrWorldbookJson(""))
+        assertEquals(null, StudioPackageCodec.importProjectOrWorldbookJson("{corrupt json"))
+        assertEquals(null, StudioPackageCodec.importProjectOrWorldbookJson("""{"unrelated": 123}"""))
+    }
 }

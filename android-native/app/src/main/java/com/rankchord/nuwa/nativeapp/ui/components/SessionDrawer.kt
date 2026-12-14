@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -64,6 +65,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -71,6 +73,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
@@ -99,6 +102,7 @@ import com.rankchord.nuwa.nativeapp.ui.screens.RankChordAvatarImage
 import com.rankchord.nuwa.nativeapp.ui.theme.LocalNuwaClassicUi
 import com.rankchord.nuwa.nativeapp.ui.theme.LocalNuwaPalette
 import com.rankchord.nuwa.nativeapp.ui.theme.NuwaPalette
+import com.rankchord.nuwa.nativeapp.ui.theme.NuwaProvideFontScale
 import com.rankchord.nuwa.nativeapp.ui.theme.nuwaGlassSurface
 import java.util.Calendar
 
@@ -364,8 +368,7 @@ fun SessionDrawer(
         modifier = modifier
             .fillMaxHeight()
             .background(palette.sidebarFill)
-            .statusBarsPadding()
-            .navigationBarsPadding(),
+            .statusBarsPadding(),
     ) {
         // Top Search Capsule OR Multi-select header (restored to original Nuwa top bar)
         Box(
@@ -486,19 +489,22 @@ fun SessionDrawer(
                     Box(
                         modifier = Modifier
                             .weight(1f)
-                            .height(44.dp)
+                            .heightIn(min = 44.dp)
                             .clip(ActionButtonShape)
                             .clickable(enabled = selectedIds.isNotEmpty()) {
                                 onBatchSetPinned(selectedIds, !allSelectedPinned)
                                 multiSelectMode = false
                                 selectedIds = emptySet()
-                            },
+                            }
+                            .padding(horizontal = 4.dp, vertical = 8.dp),
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
                             text = L10n.t(if (allSelectedPinned) "unpin" else "pin", locale),
                             fontSize = 15.sp,
                             fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                             color = if (selectedIds.isEmpty()) palette.labelTertiary else palette.labelPrimary,
                         )
                     }
@@ -506,20 +512,23 @@ fun SessionDrawer(
                     Box(
                         modifier = Modifier
                             .weight(1f)
-                            .height(44.dp)
+                            .heightIn(min = 44.dp)
                             .clip(ActionButtonShape)
                             .clickable(enabled = selectedIds.isNotEmpty()) {
                                 val ids = selectedIds
                                 multiSelectMode = false
                                 selectedIds = emptySet()
                                 onBatchExport(ids)
-                            },
+                            }
+                            .padding(horizontal = 4.dp, vertical = 8.dp),
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
                             text = "导出",
                             fontSize = 15.sp,
                             fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                             color = if (selectedIds.isEmpty()) palette.labelTertiary else palette.labelPrimary,
                         )
                     }
@@ -527,15 +536,18 @@ fun SessionDrawer(
                     Box(
                         modifier = Modifier
                             .weight(1f)
-                            .height(44.dp)
+                            .heightIn(min = 44.dp)
                             .clip(ActionButtonShape)
-                            .clickable(enabled = selectedIds.isNotEmpty()) { deleteConfirmBatch = true },
+                            .clickable(enabled = selectedIds.isNotEmpty()) { deleteConfirmBatch = true }
+                            .padding(horizontal = 4.dp, vertical = 8.dp),
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
                             text = L10n.t("delete", locale),
                             fontSize = 15.sp,
                             fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                             color = if (selectedIds.isEmpty()) palette.labelTertiary else palette.error,
                         )
                     }
@@ -601,8 +613,20 @@ fun SessionDrawer(
             }
         }
 
-        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-            val listBottomPad = if (classicUi) 12.dp else 82.dp
+        val showTopEdgeDivider by remember {
+            derivedStateOf { listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 4 }
+        }
+        val showBottomEdgeFade by remember {
+            derivedStateOf { listState.canScrollForward }
+        }
+
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .clipToBounds(),
+        ) {
+            val listBottomPad = if (classicUi) 12.dp else 20.dp
             if (isSearching && snapshot.visibleSessionCount == 0 && filteredCharacters.isEmpty() && filteredGroups.isEmpty()) {
                 Box(
                     modifier = Modifier
@@ -865,17 +889,18 @@ fun SessionDrawer(
                             val isChecked = multiSelectMode && (summary.id in selectedIds)
                             val showMenu = menuSessionId == summary.id
                             val searchHit = if (isSearchMode) searchHitsBySessionId[summary.id] else null
-                            val charPrefix = remember(summary.id, studioState.bindingsBySessionId, studioState.characters) {
+                            val charMeta = remember(summary.id, studioState.bindingsBySessionId, studioState.characters) {
                                 val bind = studioState.bindingsBySessionId[summary.id]
                                 if (bind?.mode == SessionRoleMode.CHARACTER_CHAT) {
                                     val c = studioState.characterById(bind.characterId)
-                                    if (c != null) "🎭 ${c.name} · " else "🎭 "
-                                } else ""
+                                    true to (if (c != null) "${c.name} · " else "角色 · ")
+                                } else false to ""
                             }
                             DrawerSessionRow(
                                 summary = summary,
                                 untitledLabel = untitledLabel,
-                                titlePrefix = charPrefix,
+                                titlePrefix = charMeta.second,
+                                leadingIcon = if (charMeta.first) Icons.Outlined.Person else null,
                                 indented = false,
                                 isActive = isActive,
                                 multiSelectMode = multiSelectMode,
@@ -928,55 +953,73 @@ fun SessionDrawer(
                     }
                 }
 
-                if (!classicUi) {
-                    val topFadeBrush = remember(palette.sidebarFill) {
+                if (showTopEdgeDivider) {
+                    if (classicUi) {
+                        Column(modifier = Modifier.align(Alignment.TopCenter).fillMaxWidth()) {
+                            HorizontalDivider(thickness = 0.6.dp, color = palette.rowDivider)
+                            val classicTopFade = remember(palette.sidebarFill) {
+                                Brush.verticalGradient(
+                                    0.0f to palette.sidebarFill.copy(alpha = 0.85f),
+                                    1.0f to Color.Transparent,
+                                )
+                            }
+                            Box(modifier = Modifier.fillMaxWidth().height(8.dp).background(classicTopFade))
+                        }
+                    } else {
+                        val topFadeBrush = remember(palette.sidebarFill) {
+                            Brush.verticalGradient(
+                                0.0f to palette.sidebarFill,
+                                0.45f to palette.sidebarFill.copy(alpha = 0.65f),
+                                1.0f to Color.Transparent,
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopCenter)
+                                .fillMaxWidth()
+                                .height(16.dp)
+                                .background(topFadeBrush),
+                        )
+                    }
+                }
+
+                // Soft bottom melt lip sits STRICTLY ABOVE the solid footer (zero overlap with user info!)
+                if (!classicUi && showBottomEdgeFade) {
+                    val bottomFadeBrush = remember(palette.sidebarFill) {
                         Brush.verticalGradient(
-                            0.0f to palette.sidebarFill,
-                            0.55f to palette.sidebarFill.copy(alpha = 0.45f),
-                            1.0f to palette.sidebarFill.copy(alpha = 0f),
+                            0.0f to Color.Transparent,
+                            0.42f to palette.sidebarFill.copy(alpha = 0.55f),
+                            0.82f to palette.sidebarFill.copy(alpha = 0.92f),
+                            1.0f to palette.sidebarFill,
                         )
                     }
                     Box(
                         modifier = Modifier
-                            .align(Alignment.TopCenter)
+                            .align(Alignment.BottomCenter)
                             .fillMaxWidth()
-                            .height(10.dp)
-                            .background(topFadeBrush),
+                            .height(24.dp)
+                            .background(bottomFadeBrush),
                     )
-                }
-            }
-
-            if (!classicUi) {
-                // Bottom Multi-Select Bar OR User Account Row with smooth vertical gradient transition (Modern)
-                val footerGradientBrush = remember(palette.sidebarFill) {
-                    Brush.verticalGradient(
-                        0.0f to palette.sidebarFill.copy(alpha = 0f),
-                        0.22f to palette.sidebarFill.copy(alpha = 0.52f),
-                        0.44f to palette.sidebarFill.copy(alpha = 0.90f),
-                        0.64f to palette.sidebarFill,
-                        1.0f to palette.sidebarFill,
-                    )
-                }
-                Column(
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .fillMaxWidth()
-                        .background(footerGradientBrush)
-                        .padding(horizontal = 16.dp)
-                        .padding(top = 26.dp, bottom = 10.dp),
-                ) {
-                    footerContent()
                 }
             }
         }
 
-        if (classicUi) {
-            // Classic v0.1.39 clean solid bottom flex footer (no gradient covering rows)
-            Column(
+        // Solid bottom footer (Modern & Classic) with navigationBarsPadding INSIDE the opaque background
+        // so scrolled list items NEVER bleed behind or underneath the user profile row at any fontScale!
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(palette.sidebarFill)
+                .navigationBarsPadding(),
+        ) {
+            if (classicUi) {
+                HorizontalDivider(thickness = 0.6.dp, color = palette.rowDivider)
+            }
+            Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(palette.sidebarFill)
-                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                    .padding(horizontal = 16.dp)
+                    .padding(top = if (classicUi) 10.dp else 6.dp, bottom = 10.dp),
             ) {
                 footerContent()
             }
@@ -986,16 +1029,20 @@ fun SessionDrawer(
     deleteConfirmSingle?.let { target ->
         AlertDialog(
             onDismissRequest = { deleteConfirmSingle = null },
-            title = { Text("永久删除对话") },
-            text = { Text("删除后，该对话将不可恢复。确认删除吗？") },
+            title = { NuwaProvideFontScale { Text("永久删除对话") } },
+            text = { NuwaProvideFontScale { Text("删除后，该对话将不可恢复。确认删除吗？") } },
             confirmButton = {
-                TextButton(onClick = {
-                    onDeleteSession(target.id)
-                    deleteConfirmSingle = null
-                }) { Text("删除", color = palette.error) }
+                NuwaProvideFontScale {
+                    TextButton(onClick = {
+                        onDeleteSession(target.id)
+                        deleteConfirmSingle = null
+                    }) { Text("删除", color = palette.error) }
+                }
             },
             dismissButton = {
-                TextButton(onClick = { deleteConfirmSingle = null }) { Text("取消") }
+                NuwaProvideFontScale {
+                    TextButton(onClick = { deleteConfirmSingle = null }) { Text("取消") }
+                }
             },
         )
     }
@@ -1003,18 +1050,22 @@ fun SessionDrawer(
     if (deleteConfirmBatch) {
         AlertDialog(
             onDismissRequest = { deleteConfirmBatch = false },
-            title = { Text("删除选中的 ${selectedIds.size} 个对话") },
-            text = { Text("删除后将无法恢复，确认继续吗？") },
+            title = { NuwaProvideFontScale { Text("删除选中的 ${selectedIds.size} 个对话") } },
+            text = { NuwaProvideFontScale { Text("删除后将无法恢复，确认继续吗？") } },
             confirmButton = {
-                TextButton(onClick = {
-                    onBatchDelete(selectedIds)
-                    selectedIds = emptySet()
-                    multiSelectMode = false
-                    deleteConfirmBatch = false
-                }) { Text("删除", color = palette.error) }
+                NuwaProvideFontScale {
+                    TextButton(onClick = {
+                        onBatchDelete(selectedIds)
+                        selectedIds = emptySet()
+                        multiSelectMode = false
+                        deleteConfirmBatch = false
+                    }) { Text("删除", color = palette.error) }
+                }
             },
             dismissButton = {
-                TextButton(onClick = { deleteConfirmBatch = false }) { Text("取消") }
+                NuwaProvideFontScale {
+                    TextButton(onClick = { deleteConfirmBatch = false }) { Text("取消") }
+                }
             },
         )
     }
@@ -1022,16 +1073,20 @@ fun SessionDrawer(
     deleteConfirmCharacter?.let { card ->
         AlertDialog(
             onDismissRequest = { deleteConfirmCharacter = null },
-            title = { Text("删除角色「${card.name}」") },
-            text = { Text("确定删除该角色卡及其全部角色记忆？此操作不可撤销。") },
+            title = { NuwaProvideFontScale { Text("删除角色「${card.name}」") } },
+            text = { NuwaProvideFontScale { Text("确定删除该角色卡及其全部角色记忆？此操作不可撤销。") } },
             confirmButton = {
-                TextButton(onClick = {
-                    onDeleteCharacter(card.id)
-                    deleteConfirmCharacter = null
-                }) { Text("删除", color = palette.error) }
+                NuwaProvideFontScale {
+                    TextButton(onClick = {
+                        onDeleteCharacter(card.id)
+                        deleteConfirmCharacter = null
+                    }) { Text("删除", color = palette.error) }
+                }
             },
             dismissButton = {
-                TextButton(onClick = { deleteConfirmCharacter = null }) { Text("取消") }
+                NuwaProvideFontScale {
+                    TextButton(onClick = { deleteConfirmCharacter = null }) { Text("取消") }
+                }
             },
         )
     }
@@ -1039,16 +1094,20 @@ fun SessionDrawer(
     deleteConfirmGroup?.let { grp ->
         AlertDialog(
             onDismissRequest = { deleteConfirmGroup = null },
-            title = { Text("删除项目「${grp.name}」") },
-            text = { Text("确定删除该项目及其全部世界书词条？已有对话不会被删除。") },
+            title = { NuwaProvideFontScale { Text("删除项目「${grp.name}」") } },
+            text = { NuwaProvideFontScale { Text("确定删除该项目及其全部世界书词条？已有对话不会被删除。") } },
             confirmButton = {
-                TextButton(onClick = {
-                    onDeleteCreationGroup(grp.id)
-                    deleteConfirmGroup = null
-                }) { Text("删除", color = palette.error) }
+                NuwaProvideFontScale {
+                    TextButton(onClick = {
+                        onDeleteCreationGroup(grp.id)
+                        deleteConfirmGroup = null
+                    }) { Text("删除", color = palette.error) }
+                }
             },
             dismissButton = {
-                TextButton(onClick = { deleteConfirmGroup = null }) { Text("取消") }
+                NuwaProvideFontScale {
+                    TextButton(onClick = { deleteConfirmGroup = null }) { Text("取消") }
+                }
             },
         )
     }
@@ -1167,8 +1226,10 @@ private fun FlatCharacterDrawerRow(
             tonalElevation = 0.dp,
             shadowElevation = 10.dp,
             border = BorderStroke(0.5.dp, palette.controlBorder.copy(alpha = 0.7f)),
-            modifier = Modifier.width(204.dp),
+            modifier = Modifier.widthIn(min = 204.dp, max = 264.dp),
         ) {
+            NuwaProvideFontScale {
+            Column {
             MinimalContextMenuRow(
                 label = "配置角色卡与记忆",
                 trailingIcon = Icons.Outlined.Edit,
@@ -1196,6 +1257,8 @@ private fun FlatCharacterDrawerRow(
                 fontWeight = FontWeight.Medium,
                 onClick = onRequestDelete,
             )
+            }
+            }
         }
     }
 }
@@ -1256,8 +1319,10 @@ private fun FlatProjectDrawerRow(
             tonalElevation = 0.dp,
             shadowElevation = 10.dp,
             border = BorderStroke(0.5.dp, palette.controlBorder.copy(alpha = 0.7f)),
-            modifier = Modifier.width(204.dp),
+            modifier = Modifier.widthIn(min = 204.dp, max = 264.dp),
         ) {
+            NuwaProvideFontScale {
+            Column {
             MinimalContextMenuRow(
                 label = "新建项目会话",
                 trailingIcon = Icons.Outlined.Forum,
@@ -1285,6 +1350,8 @@ private fun FlatProjectDrawerRow(
                 fontWeight = FontWeight.Medium,
                 onClick = onRequestDelete,
             )
+            }
+            }
         }
     }
 }
@@ -1471,8 +1538,10 @@ private fun DrawerSessionRow(
                 tonalElevation = 0.dp,
                 shadowElevation = 10.dp,
                 border = BorderStroke(0.5.dp, palette.controlBorder.copy(alpha = 0.7f)),
-                modifier = Modifier.width(204.dp),
+                modifier = Modifier.widthIn(min = 204.dp, max = 264.dp),
             ) {
+                NuwaProvideFontScale {
+                Column {
                 if (!moreSubmenu) {
                     MinimalContextMenuRow(
                         label = L10n.t(if (summary.isPinned) "unpin" else "pin", locale),
@@ -1568,6 +1637,8 @@ private fun DrawerSessionRow(
                             onClick = onStartMultiSelect,
                         )
                     }
+                }
+                }
                 }
             }
         }

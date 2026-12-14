@@ -5,19 +5,19 @@ import java.util.UUID
 
 enum class CharacterAvatarPreset(
     val key: String,
-    val badgeEmoji: String,
+    val badgeGlyph: String,
     val startColorHex: Long,
     val endColorHex: Long,
     val labelZh: String,
 ) {
-    INK_SWORD("ink_sword", "🗡️", 0xFF1E293B, 0xFF334155, "玄墨侠影"),
-    JADE_HERB("jade_herb", "🌿", 0xFF0F766E, 0xFF14B8A6, "青囊药香"),
-    CRIMSON_CROWN("crimson_crown", "🔥", 0xFF991B1B, 0xFFDC2626, "赤焰长歌"),
-    MOON_SCHOLAR("moon_scholar", "🌙", 0xFF312E81, 0xFF6366F1, "月华清辉"),
-    CYBER_NEON("cyber_neon", "⚡", 0xFF1D4ED8, 0xFF06B6D4, "霓虹骇客"),
-    AMBER_DETECTIVE("amber_detective", "🕵️", 0xFF92400E, 0xFFD97706, "迷雾探案"),
-    SAKURA_MUSE("sakura_muse", "🌸", 0xFF9D174D, 0xFFEC4899, "落樱幻梦"),
-    STAR_ORACLE("star_oracle", "✨", 0xFF4C1D95, 0xFF8B5CF6, "星穹秘语");
+    INK_SWORD("ink_sword", "侠", 0xFF1E293B, 0xFF334155, "玄墨侠影"),
+    JADE_HERB("jade_herb", "药", 0xFF0F766E, 0xFF14B8A6, "青囊药香"),
+    CRIMSON_CROWN("crimson_crown", "焰", 0xFF991B1B, 0xFFDC2626, "赤焰长歌"),
+    MOON_SCHOLAR("moon_scholar", "月", 0xFF312E81, 0xFF6366F1, "月华清辉"),
+    CYBER_NEON("cyber_neon", "电", 0xFF1D4ED8, 0xFF06B6D4, "霓虹骇客"),
+    AMBER_DETECTIVE("amber_detective", "探", 0xFF92400E, 0xFFD97706, "迷雾探案"),
+    SAKURA_MUSE("sakura_muse", "樱", 0xFF9D174D, 0xFFEC4899, "落樱幻梦"),
+    STAR_ORACLE("star_oracle", "星", 0xFF4C1D95, 0xFF8B5CF6, "星穹秘语");
 
     companion object {
         fun fromKey(key: String?): CharacterAvatarPreset =
@@ -71,6 +71,7 @@ data class CharacterCard(
 @Immutable
 data class StudioPackagePayload(
     val group: CreationGroup? = null,
+    val groups: List<CreationGroup> = emptyList(),
     val characters: List<CharacterCard> = emptyList(),
     val worldbook: List<WorldbookEntry> = emptyList(),
     val sourceFormat: String = "nuwa",

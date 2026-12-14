@@ -2305,12 +2305,16 @@ export class NativeChatBackup {
       const index: ArchiveIndexEntry[] = [];
       await writer.addJson(MANIFEST, manifest);
       for (const session of exportable) {
-        const previous = await loadArchiveOrigin(context, session).catch(() => undefined);
-        const candidates = new Map<string, BackupImageSource>();
-        const file = archiveSession(session, candidates, locale, previous);
-        await this.collectExportImages(context, file, candidates, images);
-        await writer.addJson(sessionPath(file.id), file);
-        index.push(summaryEntry(file));
+        try {
+          const previous = await loadArchiveOrigin(context, session).catch(() => undefined);
+          const candidates = new Map<string, BackupImageSource>();
+          const file = archiveSession(session, candidates, locale, previous);
+          await this.collectExportImages(context, file, candidates, images);
+          await writer.addJson(sessionPath(file.id), file);
+          index.push(summaryEntry(file));
+        } catch {
+          // Skip a single malformed session so the rest of the user's backup always exports cleanly.
+        }
       }
       await writer.addJson(SESSION_INDEX, index);
       for (const name of images.keys()) {

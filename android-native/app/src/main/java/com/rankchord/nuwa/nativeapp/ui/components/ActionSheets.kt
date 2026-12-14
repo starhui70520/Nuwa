@@ -113,12 +113,13 @@ fun ExportActionSheet(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(42.dp)
+                    .heightIn(min = 44.dp)
                     .clip(RoundedCornerShape(12.dp))
-                    .clickable(enabled = busyMode == null, onClick = onDismiss),
+                    .clickable(enabled = busyMode == null, onClick = onDismiss)
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
                 contentAlignment = Alignment.Center,
             ) {
-                Text(L10n.t("cancel", locale), fontSize = 15.sp, color = palette.labelSecondary)
+                Text(L10n.t("cancel", locale), fontSize = 15.sp, color = palette.labelSecondary, maxLines = 1)
             }
         }
         }
@@ -193,12 +194,13 @@ fun IncomingFileActionSheet(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(42.dp)
+                    .heightIn(min = 44.dp)
                     .clip(RoundedCornerShape(12.dp))
-                    .clickable(onClick = onDismiss),
+                    .clickable(onClick = onDismiss)
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
                 contentAlignment = Alignment.Center,
             ) {
-                Text("取消", fontSize = 15.sp, color = palette.labelSecondary)
+                Text("取消", fontSize = 15.sp, color = palette.labelSecondary, maxLines = 1)
             }
         }
         }
@@ -231,9 +233,17 @@ fun SelectiveRoundsExportSheet(
                 .padding(bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                Text("自选聊天内容导出（已选 ${selectedIndices.size}/${rounds.size} 轮）", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = palette.labelPrimary)
-                Box(modifier = Modifier.size(30.dp).nuwaPillSurface(palette).clickable(onClick = onDismiss), contentAlignment = Alignment.Center) {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = "自选聊天内容导出（已选 ${selectedIndices.size}/${rounds.size} 轮）",
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = palette.labelPrimary,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Box(modifier = Modifier.size(32.dp).nuwaPillSurface(palette).clickable(onClick = onDismiss), contentAlignment = Alignment.Center) {
                     Icon(Icons.Rounded.Close, contentDescription = "关闭", tint = palette.labelSecondary, modifier = Modifier.size(16.dp))
                 }
             }
@@ -291,21 +301,23 @@ fun SelectiveRoundsExportSheet(
                 Box(
                     modifier = Modifier
                         .weight(1f)
-                        .height(42.dp)
+                        .heightIn(min = 44.dp)
                         .clip(CircleShape)
                         .background(if (picked.isNotEmpty()) palette.brand else palette.brand.copy(alpha = 0.4f))
-                        .clickable(enabled = picked.isNotEmpty()) { onShare(picked, asMd) },
+                        .clickable(enabled = picked.isNotEmpty()) { onShare(picked, asMd) }
+                        .padding(horizontal = 10.dp, vertical = 10.dp),
                     contentAlignment = Alignment.Center,
-                ) { Text("发送到其他软件", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = Color.White) }
+                ) { Text("发送到其他软件", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis) }
 
                 Box(
                     modifier = Modifier
                         .weight(1f)
-                        .height(42.dp)
+                        .heightIn(min = 44.dp)
                         .nuwaPillSurface(palette)
-                        .clickable(enabled = picked.isNotEmpty()) { onSave(picked, asMd) },
+                        .clickable(enabled = picked.isNotEmpty()) { onSave(picked, asMd) }
+                        .padding(horizontal = 10.dp, vertical = 10.dp),
                     contentAlignment = Alignment.Center,
-                ) { Text("保存到本机", fontSize = 14.sp, fontWeight = FontWeight.Medium, color = palette.labelPrimary) }
+                ) { Text("保存到本机", fontSize = 14.sp, fontWeight = FontWeight.Medium, color = palette.labelPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis) }
             }
         }
         }
@@ -323,8 +335,9 @@ fun AppUpdateDialog(
     val palette = LocalNuwaPalette.current
     AlertDialog(
         onDismissRequest = { if (!downloading) onDismiss() },
-        title = { Text("发现新版本 v${info.latestVersion}") },
+        title = { NuwaProvideFontScale { Text("发现新版本 v${info.latestVersion}") } },
         text = {
+            NuwaProvideFontScale {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("当前版本 v${info.currentVersion}", fontSize = 12.5.sp, color = palette.labelTertiary)
                 if (info.notes.isNotBlank()) {
@@ -339,14 +352,19 @@ fun AppUpdateDialog(
                     Text("正在下载安装包 ${(progress * 100).toInt()}%...", fontSize = 12.sp, color = palette.labelSecondary)
                 }
             }
+            }
         },
         confirmButton = {
+            NuwaProvideFontScale {
             TextButton(enabled = !downloading, onClick = onInstall) {
                 Text(if (downloading) "下载中..." else "立即更新")
             }
+            }
         },
         dismissButton = {
+            NuwaProvideFontScale {
             TextButton(enabled = !downloading, onClick = onDismiss) { Text("稍后再说") }
+            }
         },
     )
 }

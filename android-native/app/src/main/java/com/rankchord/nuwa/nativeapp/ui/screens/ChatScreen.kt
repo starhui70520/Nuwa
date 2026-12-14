@@ -879,7 +879,9 @@ fun ChatScreen(
                     .pointerInput(drawerWidthPx, swipeEnabled) {
                         if (!swipeEnabled) return@pointerInput
                         val touchSlop = viewConfiguration.touchSlop
-                        val flingThresholdPxPerSec = 320f * this.density
+                        val flingThresholdPxPerSec = 480f * this.density
+                        val minFlingTravelPx = 24f * this.density
+                        val rightEdgeExclusionPx = 36f * this.density
                         val velocityTracker = VelocityTracker()
                         awaitEachGesture {
                             val down = awaitFirstDown(requireUnconsumed = false)
@@ -887,6 +889,7 @@ fun ChatScreen(
                             velocityTracker.addPosition(down.uptimeMillis, down.position)
 
                             val pointerId = down.id
+                            val startedNearRightEdge = down.position.x >= (size.width - rightEdgeExclusionPx)
                             var locked = false
                             var totalDx = 0f
                             var totalDy = 0f
@@ -899,11 +902,11 @@ fun ChatScreen(
                                     if (locked) {
                                         change?.consume()
                                         val vx = velocityTracker.calculateVelocity().x
-                                        val vNorm = (vx / drawerWidthPx).coerceIn(-15f, 15f)
+                                        val vNorm = (vx / drawerWidthPx).coerceIn(-12f, 12f)
                                         val shouldOpen = when {
-                                            vx > flingThresholdPxPerSec -> true
-                                            vx < -flingThresholdPxPerSec -> false
-                                            else -> currentProgress > 0.40f
+                                            vx > flingThresholdPxPerSec && totalDx > minFlingTravelPx -> true
+                                            vx < -flingThresholdPxPerSec && totalDx < -minFlingTravelPx -> false
+                                            else -> currentProgress > 0.42f
                                         }
                                         if (shouldOpen) openDrawer(vNorm) else closeDrawer(vNorm)
                                     }
@@ -922,9 +925,14 @@ fun ChatScreen(
                                         // Vertical scroll intent -> immediately bail out for 120fps LazyColumn
                                         break
                                     }
-                                    if (absX >= touchSlop && absX > absY * 1.25f) {
-                                        currentProgress = drawerProgress.value
-                                        val canEngage = (currentProgress > 0.01f) || (totalDx > 0f)
+                                    currentProgress = drawerProgress.value
+                                    val isCurrentlyClosed = currentProgress <= 0.01f
+                                    // Avoid hijacking Android predictive-back swipes starting from the far right edge while closed
+                                    if (isCurrentlyClosed && startedNearRightEdge) break
+                                    val requiredSlop = if (isCurrentlyClosed) touchSlop * 1.35f else touchSlop
+                                    val requiredAxisRatio = if (isCurrentlyClosed) 1.75f else 1.25f
+                                    if (absX >= requiredSlop && absX > absY * requiredAxisRatio) {
+                                        val canEngage = !isCurrentlyClosed || (totalDx > 0f)
                                         if (!canEngage) break
                                         locked = true
                                         if (!drawerMounted) drawerMounted = true
@@ -1439,6 +1447,8 @@ private fun BottomComposerEdgeFade(
     val composerAboveInsetsDp = with(density) {
         (composerTotalHeightPx - bottomInsets.getBottom(density)).coerceAtLeast(0).toDp()
     }
+    val palette = LocalNuwaPalette.current
+    val fadeLipDp = 24.dp
     Column(
         modifier = modifier
             .fillMaxWidth()
@@ -1448,15 +1458,22 @@ private fun BottomComposerEdgeFade(
     ) {
         NuwaEdgeFade(
             topToBottom = false,
+            solidFraction = 0.08f,
             modifier = Modifier
                 .fillMaxWidth()
-                .height(composerAboveInsetsDp + 18.dp),
+                .height(fadeLipDp),
+        )
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(composerAboveInsetsDp)
+                .background(palette.chatBackground),
         )
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .windowInsetsBottomHeight(bottomInsets)
-                .background(LocalNuwaPalette.current.chatBackground),
+                .background(palette.chatBackground),
         )
     }
 }
@@ -1905,15 +1922,21 @@ private fun ChatMainSurface(
         }
         }
 
-        // Top & bottom progressive edge fades (Modern only; Classic v0.1.39 uses crisp solid bgBase header & composer bars)
+        // Top & bottom progressive edge fades:
+        // - Modern: solid backdrop behind status bar/header & composer + 24dp smooth gradient lip (zero text ghosting!).
+        // - Classic: crisp solid bgBase header & composer bars + subtle 10dp soft edge lip so scrolled bubbles never hard-slice.
         val classicUi = LocalNuwaClassicUi.current
         if (!classicUi && (hasMessages || isPushingUpNewChat)) {
+            val topFadeLip = 24.dp
+            val topTotal = headerTotalHeightDp + topFadeLip
+            val topSolidFraction = (headerTotalHeightDp.value / topTotal.value.coerceAtLeast(1f)).coerceIn(0.55f, 0.88f)
             NuwaEdgeFade(
                 topToBottom = true,
+                solidFraction = topSolidFraction,
                 modifier = Modifier
                     .align(Alignment.TopCenter)
                     .fillMaxWidth()
-                    .height(headerTotalHeightDp + 16.dp)
+                    .height(topTotal)
                     .graphicsLayer {
                         if (isPushingUpNewChat) alpha = (1f - pushUpProgress.value).coerceIn(0f, 1f)
                     },
@@ -1923,6 +1946,29 @@ private fun ChatMainSurface(
                 isPushingUpNewChat = isPushingUpNewChat,
                 pushUpProgress = pushUpProgress,
                 modifier = Modifier.align(Alignment.BottomCenter),
+            )
+        } else if (classicUi && (hasMessages || isPushingUpNewChat)) {
+            NuwaEdgeFade(
+                topToBottom = true,
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .fillMaxWidth()
+                    .padding(top = headerTotalHeightDp)
+                    .height(10.dp)
+                    .graphicsLayer {
+                        if (isPushingUpNewChat) alpha = (1f - pushUpProgress.value).coerceIn(0f, 1f)
+                    },
+            )
+            NuwaEdgeFade(
+                topToBottom = false,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .padding(bottom = composerTotalHeightDp)
+                    .height(10.dp)
+                    .graphicsLayer {
+                        if (isPushingUpNewChat) alpha = (1f - pushUpProgress.value).coerceIn(0f, 1f)
+                    },
             )
         }
 

@@ -397,6 +397,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         },
         checkpointWal = { truncate ->
             db.checkpointWal(truncate = truncate)
+            knowledgeDb.checkpointWal(truncate = truncate)
+            searchIndex.checkpointWal(truncate = truncate)
         },
         onPersistError = { sid, err, failCount ->
             logStore.record(
@@ -2919,6 +2921,44 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(importingHistory = true, importProgress = ImportProgress("reading")) }
         viewModelScope.launch {
             try {
+                // Fast check: if user picked a Nuwa Studio backup (.nuwa.json / full backup JSON) via Settings -> Data -> Import,
+                // restore characters, memories, projects & worldbooks directly instead of rejecting as non-chat archive!
+                val studioPayload = withContext(Dispatchers.IO) {
+                    if (file.exists() && file.length() in 16L..(24L * 1024L * 1024L)) {
+                        val probe = DeepSeekArchiveCodec.probeArchiveFile(file)
+                        if (probe.format == com.rankchord.nuwa.nativeapp.service.DetectedArchiveFormat.JSON) {
+                            val raw = runCatching { file.readText(Charsets.UTF_8) }.getOrNull().orEmpty()
+                            if (raw.contains(StudioPackageCodec.FORMAT_NUWA_V1) ||
+                                raw.contains(StudioPackageCodec.FORMAT_NUWA_FULL_BACKUP_V1)
+                            ) {
+                                StudioPackageCodec.importProjectOrWorldbookJson(raw)
+                            } else null
+                        } else null
+                    } else null
+                }
+                if (studioPayload != null) {
+                    val (chars, groups, loreMap) = withContext(Dispatchers.IO) {
+                        knowledgeDb.importStudioPackage(studioPayload)
+                        knowledgeDb.checkpointWal(truncate = false)
+                        Triple(
+                            knowledgeDb.loadAllCharacters(),
+                            knowledgeDb.loadAllCreationGroups(),
+                            knowledgeDb.loadAllWorldbookEntriesByGroup(),
+                        )
+                    }
+                    _creationStudioState.update { cur ->
+                        cur.copy(characters = chars, creationGroups = groups, worldbookByGroupId = loreMap)
+                    }
+                    val groupCount = studioPayload.groups.size.takeIf { it > 0 } ?: if (studioPayload.group != null) 1 else 0
+                    val parts = buildList {
+                        if (groupCount > 0) add("$groupCount 个项目")
+                        if (studioPayload.characters.isNotEmpty()) add("${studioPayload.characters.size} 位角色")
+                        if (studioPayload.worldbook.isNotEmpty()) add("${studioPayload.worldbook.size} 条世界书")
+                    }.joinToString("、")
+                    showToast("已恢复角色与世界书备份（${parts.ifEmpty { "完成" }}）")
+                    return@launch
+                }
+
                 val report = withContext(Dispatchers.IO) {
                     DeepSeekArchiveCodec.importFromAnyLocalFileDetailed(file, attachmentStore) { sessCount, attCount ->
                         _uiState.update { it.copy(importProgress = ImportProgress("reading", sessCount, attCount)) }
@@ -3132,7 +3172,33 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         triggerSearchIndexBackfill()
     }
 
+    private fun writeFileAtomically(target: File, writeBlock: (FileOutputStream) -> Unit) {
+        val parent = target.parentFile
+        if (parent != null && !parent.exists()) parent.mkdirs()
+        val tmp = File(parent ?: appContext.cacheDir, "${target.name}.${System.nanoTime()}.tmp")
+        try {
+            FileOutputStream(tmp).use { fos ->
+                writeBlock(fos)
+                fos.flush()
+                runCatching { fos.fd.sync() }
+            }
+            if (target.exists() && !target.delete()) {
+                // Fallback overwrite if OS locked old file name
+                tmp.copyTo(target, overwrite = true)
+                tmp.delete()
+            } else if (!tmp.renameTo(target)) {
+                tmp.copyTo(target, overwrite = true)
+                tmp.delete()
+            }
+        } catch (t: Throwable) {
+            runCatching { tmp.delete() }
+            throw t
+        }
+    }
+
     suspend fun exportSessionsToTempZip(sessionIds: Set<String>? = null): Pair<String, File> = withContext(Dispatchers.IO) {
+        // Guarantee all in-flight turns & checkpoints hit SQLite before building the backup archive
+        runCatching { persistence.flush(blocking = true, truncateWal = false) }
         val active = _uiState.value.activeSession
         val all = catalogSummaries.map { s ->
             if (active != null && active.id == s.id && active.hasLoadedMessages) active else s.toMetadataSession()
@@ -3146,8 +3212,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
         val dir = File(appContext.cacheDir, "exports").apply { mkdirs() }
         val outFile = File(dir, fileName)
-        FileOutputStream(outFile).use { fos ->
-            DeepSeekArchiveCodec.exportSessionsToZipStream(
+        var summary = com.rankchord.nuwa.nativeapp.service.ArchiveExportSummary()
+        writeFileAtomically(outFile) { fos ->
+            summary = DeepSeekArchiveCodec.exportSessionsToZipStream(
                 output = fos,
                 sessions = targets,
                 attachmentStore = attachmentStore,
@@ -3158,6 +3225,15 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                         ?: s)
                 },
             )
+        }
+        if (summary.exportedSessions <= 0 || !DeepSeekArchiveCodec.verifyZipArchiveIntegrity(outFile)) {
+            runCatching { outFile.delete() }
+            throw IllegalStateException("导出文件校验失败，请检查设备剩余存储空间后重试")
+        }
+        if (summary.skippedSessions > 0) {
+            withContext(Dispatchers.Main) {
+                showToast("已导出 ${summary.exportedSessions} 条对话（自动跳过 ${summary.skippedSessions} 条异常记录）")
+            }
         }
         fileName to outFile
     }
@@ -3173,14 +3249,18 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             val md = DeepSeekArchiveCodec.exportSelectedRoundsToMarkdown(session.title, rounds)
             val name = "nuwa-$safeTitle.md"
             val f = File(dir, name)
-            f.writeText(md, Charsets.UTF_8)
+            writeFileAtomically(f) { fos -> fos.write(md.toByteArray(Charsets.UTF_8)) }
             name to f
         } else {
             val subset = DeepSeekArchiveCodec.exportSelectedRoundsToSession(session, rounds)
             val name = DeepSeekArchiveCodec.singleSessionFileName(subset.title)
             val f = File(dir, name)
-            FileOutputStream(f).use { fos ->
+            writeFileAtomically(f) { fos ->
                 DeepSeekArchiveCodec.exportSessionsToZipStream(fos, listOf(subset), attachmentStore)
+            }
+            if (!DeepSeekArchiveCodec.verifyZipArchiveIntegrity(f)) {
+                runCatching { f.delete() }
+                throw IllegalStateException("导出备份包校验失败，请检查存储空间后重试")
             }
             name to f
         }
@@ -3820,19 +3900,42 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     fun exportCreationGroupPackage(groupId: String, onReady: (File) -> Unit) {
         viewModelScope.launch(Dispatchers.IO) {
-            val snap = _creationStudioState.value
-            val group = snap.groupById(groupId) ?: return@launch
-            val chars = group.characterIds.mapNotNull { snap.characterById(it) }
-            val lore = snap.worldbookByGroupId[groupId].orEmpty()
-            val json = StudioPackageCodec.exportProjectPackageJson(group, chars, lore)
-            val exportDir = File(appContext.cacheDir, "exports").apply { mkdirs() }
-            val safeName = group.name.replace(Regex("""[\\/:*?"<>|\s]+"""), "_").take(36).ifEmpty { "nuwa_project" }
-            val outFile = File(exportDir, "${safeName}.nuwa.json")
-            outFile.writeText(json, Charsets.UTF_8)
+            val result = runCatching {
+                knowledgeDb.checkpointWal(truncate = false)
+                val snap = _creationStudioState.value
+                val group = snap.groupById(groupId) ?: throw IllegalStateException("未找到对应项目")
+                val chars = group.characterIds.mapNotNull { snap.characterById(it) }
+                val lore = snap.worldbookByGroupId[groupId].orEmpty()
+                val json = StudioPackageCodec.exportProjectPackageJson(group, chars, lore)
+                val exportDir = File(appContext.cacheDir, "exports").apply { mkdirs() }
+                val safeName = group.name.replace(Regex("""[\\/:*?"<>|\s]+"""), "_").take(36).ifEmpty { "nuwa_project" }
+                val outFile = File(exportDir, "${safeName}.nuwa.json")
+                writeFileAtomically(outFile) { fos -> fos.write(json.toByteArray(Charsets.UTF_8)) }
+                outFile
+            }
             withContext(Dispatchers.Main) {
-                onReady(outFile)
+                result.onSuccess(onReady).onFailure { err ->
+                    showToast("导出项目包失败：${err.localizedMessage ?: "请检查设备存储空间"}")
+                }
             }
         }
+    }
+
+    suspend fun exportAllStudioDataToTempJson(): Pair<String, File> = withContext(Dispatchers.IO) {
+        knowledgeDb.checkpointWal(truncate = false)
+        val chars = knowledgeDb.loadAllCharacters()
+        val groups = knowledgeDb.loadAllCreationGroups()
+        val loreByGroup = knowledgeDb.loadAllWorldbookEntriesByGroup()
+        if (chars.isEmpty() && groups.isEmpty() && loreByGroup.values.all { it.isEmpty() }) {
+            throw IllegalStateException("暂无可导出的角色卡或世界书数据")
+        }
+        val json = StudioPackageCodec.exportAllStudioDataJson(groups, chars, loreByGroup)
+        val day = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).format(java.util.Date())
+        val name = "nuwa-studio-backup-$day.nuwa.json"
+        val dir = File(appContext.cacheDir, "exports").apply { mkdirs() }
+        val outFile = File(dir, name)
+        writeFileAtomically(outFile) { fos -> fos.write(json.toByteArray(Charsets.UTF_8)) }
+        name to outFile
     }
 
     fun importStudioPackageFromUri(uri: Uri, targetGroupId: String? = null) {
@@ -3866,8 +3969,14 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                             worldbookByGroupId = loreMap,
                         )
                     }
-                    val formatLabel = if (payload.sourceFormat == "sillytavern") "SillyTavern 世界书" else "项目包"
+                    val formatLabel = when (payload.sourceFormat) {
+                        "sillytavern" -> "SillyTavern 世界书"
+                        "nuwa_full_backup" -> "角色与世界书完整备份"
+                        else -> "项目包"
+                    }
                     val parts = buildList {
+                        val groupCount = payload.groups.size.takeIf { it > 0 } ?: if (payload.group != null) 1 else 0
+                        if (groupCount > 0) add("$groupCount 个项目")
                         if (payload.characters.isNotEmpty()) add("${payload.characters.size} 位角色")
                         if (payload.worldbook.isNotEmpty()) add("${payload.worldbook.size} 条世界书")
                     }.joinToString("、")
@@ -3934,65 +4043,71 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     ) {
         val updated = card.copy(updatedAt = System.currentTimeMillis())
         viewModelScope.launch(Dispatchers.IO) {
-            knowledgeDb.upsertCharacter(updated)
-            for (mem in updated.memories) {
-                knowledgeDb.upsertCharacterMemory(mem.copy(characterId = updated.id))
-            }
-            var groups = knowledgeDb.loadAllCreationGroups()
-            var targetGroupIdForLore = attachToGroupId?.takeIf { it.isNotBlank() }
-            if (!attachToGroupId.isNullOrBlank()) {
-                val targetGroup = groups.firstOrNull { it.id == attachToGroupId }
-                if (targetGroup != null && updated.id !in targetGroup.characterIds) {
-                    knowledgeDb.upsertCreationGroup(
-                        targetGroup.copy(
-                            characterIds = targetGroup.characterIds + updated.id,
-                            updatedAt = System.currentTimeMillis(),
+            val saveOutcome = runCatching {
+                // `upsertCharacter` persists the card and all of its memories inside a single atomic transaction
+                knowledgeDb.upsertCharacter(updated)
+                var groups = knowledgeDb.loadAllCreationGroups()
+                var targetGroupIdForLore = attachToGroupId?.takeIf { it.isNotBlank() }
+                if (!attachToGroupId.isNullOrBlank()) {
+                    val targetGroup = groups.firstOrNull { it.id == attachToGroupId }
+                    if (targetGroup != null && updated.id !in targetGroup.characterIds) {
+                        knowledgeDb.upsertCreationGroup(
+                            targetGroup.copy(
+                                characterIds = targetGroup.characterIds + updated.id,
+                                updatedAt = System.currentTimeMillis(),
+                            )
                         )
+                        groups = knowledgeDb.loadAllCreationGroups()
+                    }
+                } else if (embeddedWorldbook.isNotEmpty()) {
+                    val now = System.currentTimeMillis()
+                    val newGroupId = UUID.randomUUID().toString()
+                    val newGroup = CreationGroup(
+                        id = newGroupId,
+                        name = embeddedWorldbookName.trim().ifEmpty { "${updated.name} · 角色世界书" },
+                        description = "随角色卡「${updated.name}」自动导入的内嵌世界书（共 ${embeddedWorldbook.size} 条）",
+                        characterIds = listOf(updated.id),
+                        createdAt = now,
+                        updatedAt = now,
                     )
+                    knowledgeDb.upsertCreationGroup(newGroup)
+                    targetGroupIdForLore = newGroupId
                     groups = knowledgeDb.loadAllCreationGroups()
                 }
-            } else if (embeddedWorldbook.isNotEmpty()) {
-                val now = System.currentTimeMillis()
-                val newGroupId = UUID.randomUUID().toString()
-                val newGroup = CreationGroup(
-                    id = newGroupId,
-                    name = embeddedWorldbookName.trim().ifEmpty { "${updated.name} · 角色世界书" },
-                    description = "随角色卡「${updated.name}」自动导入的内嵌世界书（共 ${embeddedWorldbook.size} 条）",
-                    characterIds = listOf(updated.id),
-                    createdAt = now,
-                    updatedAt = now,
-                )
-                knowledgeDb.upsertCreationGroup(newGroup)
-                targetGroupIdForLore = newGroupId
-                groups = knowledgeDb.loadAllCreationGroups()
-            }
 
-            if (embeddedWorldbook.isNotEmpty() && !targetGroupIdForLore.isNullOrBlank()) {
-                val now = System.currentTimeMillis()
-                embeddedWorldbook.forEachIndexed { idx, entry ->
-                    knowledgeDb.upsertWorldbookEntry(
-                        entry.copy(
-                            id = UUID.randomUUID().toString(),
-                            groupId = targetGroupIdForLore,
-                            createdAt = now + idx,
-                            updatedAt = now + idx,
+                if (embeddedWorldbook.isNotEmpty() && !targetGroupIdForLore.isNullOrBlank()) {
+                    val now = System.currentTimeMillis()
+                    embeddedWorldbook.forEachIndexed { idx, entry ->
+                        knowledgeDb.upsertWorldbookEntry(
+                            entry.copy(
+                                id = UUID.randomUUID().toString(),
+                                groupId = targetGroupIdForLore,
+                                createdAt = now + idx,
+                                updatedAt = now + idx,
+                            )
                         )
-                    )
+                    }
                 }
-            }
 
-            val chars = knowledgeDb.loadAllCharacters()
-            val loreMap = knowledgeDb.loadAllWorldbookEntriesByGroup()
+                val chars = knowledgeDb.loadAllCharacters()
+                val loreMap = knowledgeDb.loadAllWorldbookEntriesByGroup()
+                Triple(chars, groups, loreMap)
+            }
             withContext(Dispatchers.Main) {
-                _creationStudioState.update {
-                    it.copy(
-                        characters = chars,
-                        creationGroups = groups,
-                        worldbookByGroupId = loreMap,
-                    )
+                saveOutcome.onSuccess { (chars, groups, loreMap) ->
+                    _creationStudioState.update {
+                        it.copy(
+                            characters = chars,
+                            creationGroups = groups,
+                            worldbookByGroupId = loreMap,
+                        )
+                    }
+                    val loreNote = if (embeddedWorldbook.isNotEmpty()) "（同时导入 ${embeddedWorldbook.size} 条内嵌世界书）" else ""
+                    showToast("角色卡「${updated.name}」已保存$loreNote")
+                }.onFailure { err ->
+                    logStore.record(AppLogLevel.ERROR, "studio.saveCard", "${err.javaClass.simpleName}: ${err.message}")
+                    showToast("保存角色卡失败：${err.localizedMessage ?: "本地数据库写入异常，请检查存储空间"}")
                 }
-                val loreNote = if (embeddedWorldbook.isNotEmpty()) "（同时导入 ${embeddedWorldbook.size} 条内嵌世界书）" else ""
-                showToast("角色卡「${updated.name}」已保存$loreNote")
             }
         }
     }

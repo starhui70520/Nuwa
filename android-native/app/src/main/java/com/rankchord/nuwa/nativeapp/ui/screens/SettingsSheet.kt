@@ -74,8 +74,10 @@ import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.LightMode
+import androidx.compose.material.icons.rounded.LocationOn
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.PrivacyTip
+import androidx.compose.material.icons.rounded.Psychology
 import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.UnfoldMore
@@ -109,6 +111,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.TransformOrigin
@@ -197,6 +200,7 @@ fun SettingsScreenDialog(
     onLaunchOneClickMigration: (clearSession: Boolean, forceReExport: Boolean) -> Unit,
     onPickImportFile: () -> Unit,
     onRequestExportAll: () -> Unit,
+    onRequestExportStudioAll: () -> Unit = {},
     onSharePdf: (String, ByteArray) -> Unit,
     onSavePdf: (String, ByteArray) -> Unit,
     onOpenUrl: (String) -> Unit,
@@ -276,19 +280,21 @@ fun SettingsScreenDialog(
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val fullHeightPx = with(density) { maxHeight.toPx().coerceAtLeast(1f) }
-        val flingThresholdPxPerSec = with(density) { 420.dp.toPx() }
+        val flingThresholdPxPerSec = with(density) { 620.dp.toPx() }
+        val pullDeadzonePx = with(density) { 18.dp.toPx() }
         val sheetShape = remember(classicUi) { RoundedCornerShape(topStart = if (classicUi) 24.dp else 28.dp, topEnd = if (classicUi) 24.dp else 28.dp) }
 
         // Two-stage iOS .sheet pull-down-to-dismiss NestedScrollConnection:
         // 1) Scrolling/flinging from bottom back up to top catches & stops cleanly at the top detent.
-        // 2) A subsequent downward swipe started while already at the top drags and dismisses the drawer.
+        // 2) A subsequent downward swipe past an 18dp anti-mistap deadzone drags and dismisses the drawer.
         val detentState = remember {
             object {
                 var innerScrolledThisGesture = false
                 var sheetDraggedThisGesture = false
+                var deadzoneAccumPx = 0f
             }
         }
-        val sheetNestedScroll = remember(fullHeightPx, flingThresholdPxPerSec) {
+        val sheetNestedScroll = remember(fullHeightPx, flingThresholdPxPerSec, pullDeadzonePx) {
             object : NestedScrollConnection {
                 override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
                     if (closing || source != NestedScrollSource.UserInput) return Offset.Zero
@@ -304,6 +310,7 @@ fun SettingsScreenDialog(
                         }
                         if (next <= 0.0001f) {
                             detentState.sheetDraggedThisGesture = false
+                            detentState.deadzoneAccumPx = 0f
                         }
                         return Offset(0f, consumedY)
                     }
@@ -320,13 +327,22 @@ fun SettingsScreenDialog(
                         // Inner scroll moved during this gesture -> latch top detent so hitting top stops instead of dismissing
                         detentState.innerScrolledThisGesture = true
                         detentState.sheetDraggedThisGesture = false
+                        detentState.deadzoneAccumPx = 0f
                     }
                     // Ignore fling inertia (SideEffect): flinging to top always stops at top!
                     if (source != NestedScrollSource.UserInput) return Offset.Zero
-                    // Only drag the drawer down when the gesture started while already at the top
+                    // Only drag the drawer down when the gesture started while already at the top AND crossed deadzone
                     if (available.y > 0f && !detentState.innerScrolledThisGesture) {
-                        detentState.sheetDraggedThisGesture = true
-                        val next = ((sheetDismissProgress.value * fullHeightPx + available.y) / fullHeightPx).coerceIn(0f, 1f)
+                        var effectiveDy = available.y
+                        if (!detentState.sheetDraggedThisGesture) {
+                            detentState.deadzoneAccumPx += available.y
+                            if (detentState.deadzoneAccumPx < pullDeadzonePx) {
+                                return Offset(0f, available.y)
+                            }
+                            effectiveDy = detentState.deadzoneAccumPx - pullDeadzonePx
+                            detentState.sheetDraggedThisGesture = true
+                        }
+                        val next = ((sheetDismissProgress.value * fullHeightPx + effectiveDy) / fullHeightPx).coerceIn(0f, 1f)
                         scope.launch(start = CoroutineStart.UNDISPATCHED) {
                             sheetDismissProgress.snapTo(next)
                         }
@@ -338,11 +354,12 @@ fun SettingsScreenDialog(
                 override suspend fun onPreFling(available: Velocity): Velocity {
                     if (closing) return Velocity.Zero
                     val cur = sheetDismissProgress.value
+                    detentState.deadzoneAccumPx = 0f
                     if (detentState.sheetDraggedThisGesture && cur > 0f) {
                         detentState.sheetDraggedThisGesture = false
                         val vy = available.y
                         val vNorm = (vy / fullHeightPx).coerceIn(-12f, 12f)
-                        if (vy > flingThresholdPxPerSec || cur > 0.24f) {
+                        if ((vy > flingThresholdPxPerSec && cur > 0.06f) || cur > 0.34f) {
                             dismissSmoothly(vNorm)
                         } else {
                             scope.launch {
@@ -361,13 +378,14 @@ fun SettingsScreenDialog(
                 override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
                     if (closing) return Velocity.Zero
                     val cur = sheetDismissProgress.value
+                    detentState.deadzoneAccumPx = 0f
                     // Only settle/dismiss if the sheet was actually pulled down from top in this gesture;
                     // leftover fling momentum from scrolling back to top is cleanly absorbed at the top detent.
                     if (detentState.sheetDraggedThisGesture && cur > 0f) {
                         detentState.sheetDraggedThisGesture = false
                         val vy = available.y
                         val vNorm = (vy / fullHeightPx).coerceIn(-12f, 12f)
-                        if (vy > flingThresholdPxPerSec || cur > 0.24f) {
+                        if ((vy > flingThresholdPxPerSec && cur > 0.06f) || cur > 0.34f) {
                             dismissSmoothly(vNorm)
                         } else {
                             scope.launch {
@@ -570,12 +588,26 @@ fun SettingsScreenDialog(
                     modifier = Modifier.weight(1f).fillMaxWidth(),
                     label = "settingsPageTransition",
                 ) { activePage ->
+                    val pageScrollState = rememberScrollState()
+                    val sheetBottomFade = remember(palette.sheetBg) {
+                        Brush.verticalGradient(
+                            0.0f to Color.Transparent,
+                            0.55f to palette.sheetBg.copy(alpha = 0.78f),
+                            1.0f to palette.sheetBg,
+                        )
+                    }
+                    Column(modifier = Modifier.fillMaxSize()) {
+                    if (pageScrollState.value > 4) {
+                        HorizontalDivider(thickness = 0.6.dp, color = palette.rowDivider)
+                    }
+                    Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                     Column(
                         modifier = Modifier
                             .fillMaxSize()
-                            .verticalScroll(rememberScrollState())
+                            .verticalScroll(pageScrollState)
+                            .navigationBarsPadding()
                             .padding(horizontal = 16.dp)
-                            .padding(bottom = 32.dp),
+                            .padding(bottom = 36.dp),
                         verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         when (activePage) {
@@ -702,14 +734,14 @@ fun SettingsScreenDialog(
                             )
                             SettingsRowDivider()
                             SettingsNavRow(
-                                icon = if (classicUi) ClassicWebViewIcons.SparkleOutline18 else Icons.Rounded.AutoAwesome,
+                                icon = if (classicUi) ClassicWebViewIcons.SparkleOutline18 else Icons.Rounded.LocationOn,
                                 title = L10n.t("location", locale),
                                 trailingValue = LocationCatalog.displayName(s.location, locale),
                                 onClick = { page = SettingsPage.LOCATION },
                             )
                             SettingsRowDivider()
                             SettingsSwitchRow(
-                                icon = if (classicUi) ClassicWebViewIcons.ThinkOutline16 else Icons.Rounded.AutoAwesome,
+                                icon = if (classicUi) ClassicWebViewIcons.ThinkOutline16 else Icons.Rounded.Psychology,
                                 title = if (locale == AppLocale.EN_US) "Always expand thinking" else "思考过程全程展开",
                                 checked = s.alwaysExpandThinking,
                                 onCheckedChange = { next -> viewModel.updateSettings { it.copy(alwaysExpandThinking = next) } },
@@ -892,6 +924,7 @@ fun SettingsScreenDialog(
                             onOpenShareLinkImport = { showShareLinkDialog = true },
                             onPickImportFile = onPickImportFile,
                             onRequestExportAll = onRequestExportAll,
+                            onRequestExportStudioAll = onRequestExportStudioAll,
                             onRequestEnableAutoCompact = { showAutoCompactCaution = true },
                             onRequestDisableAllCompactions = { showDisableAllCompactionsConfirm = true },
                             onRequestClearAll = { showClearAllConfirm = true },
@@ -910,6 +943,27 @@ fun SettingsScreenDialog(
                         FeedbackReportSubpage(viewModel = viewModel, onOpenUrl = onOpenUrl)
                     }
                 }
+                    }
+                    // Soft bottom melt lip so scrolled Settings cards never hard-slice at the gesture bar
+                    Column(
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth(),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(18.dp)
+                                .background(sheetBottomFade),
+                        )
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(palette.sheetBg)
+                                .navigationBarsPadding(),
+                        )
+                    }
+                    }
                     }
                 }
             }
@@ -1740,13 +1794,17 @@ private fun DataManagementSubpage(
     onOpenShareLinkImport: () -> Unit,
     onPickImportFile: () -> Unit,
     onRequestExportAll: () -> Unit,
+    onRequestExportStudioAll: () -> Unit,
     onRequestEnableAutoCompact: () -> Unit,
     onRequestDisableAllCompactions: () -> Unit,
     onRequestClearAll: () -> Unit,
 ) {
     val state by viewModel.uiState.collectAsState()
+    val studioState by viewModel.creationStudioState.collectAsState()
     val palette = LocalNuwaPalette.current
     val locale = state.settings.locale
+    val studioItemCount = studioState.characters.size + studioState.creationGroups.size +
+        studioState.worldbookByGroupId.values.sumOf { it.size }
 
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         SettingsGroupCard {
@@ -1788,6 +1846,18 @@ private fun DataManagementSubpage(
                 buttonLabel = "导出",
                 enabled = state.sessionCount > 0,
                 onClick = onRequestExportAll,
+            )
+            SettingsRowDivider(startPadding = 16)
+            DataActionRow(
+                title = if (locale == AppLocale.EN_US) "Export characters & worldbooks" else "导出全部角色卡与世界书",
+                subtitle = if (studioItemCount > 0) {
+                    "包含 ${studioState.characters.size} 位角色、${studioState.creationGroups.size} 个项目及全部记忆与词条"
+                } else {
+                    "暂无角色卡或世界书数据"
+                },
+                buttonLabel = "导出",
+                enabled = studioItemCount > 0,
+                onClick = onRequestExportStudioAll,
             )
         }
 
@@ -2597,6 +2667,8 @@ private fun SettingsVisualEffectRow(
 ) {
     val palette = LocalNuwaPalette.current
     val effectiveTier = LocalNuwaVisualTier.current
+    val classicUi = LocalNuwaClassicUi.current
+    val fontScale = LocalDensity.current.fontScale
     val tierLabel = L10n.t(
         if (effectiveTier == NuwaVisualTier.SMOOTH) "visualModeSmooth" else "visualModeVisual",
         locale,
@@ -2607,46 +2679,10 @@ private fun SettingsVisualEffectRow(
         VisualEffectMode.VISUAL -> if (locale == AppLocale.EN_US) "Visual active" else "已开启视效"
     }
 
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .heightIn(min = 52.dp)
-            .padding(horizontal = 16.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        val classicUi = LocalNuwaClassicUi.current
-        Icon(
-            imageVector = if (classicUi) ClassicWebViewIcons.SparkleOutline18 else Icons.Rounded.AutoAwesome,
-            contentDescription = null,
-            tint = palette.labelSecondary,
-            modifier = Modifier.size(if (classicUi) 18.dp else 21.dp),
-        )
-        Column(
-            modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(2.dp),
-        ) {
-            Text(
-                text = L10n.t("visualEffectMode", locale),
-                fontSize = 15.5.sp,
-                color = palette.labelPrimary,
-                maxLines = 1,
-                softWrap = false,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Text(
-                text = activeBadge,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Medium,
-                color = palette.brandText,
-                maxLines = 1,
-                softWrap = false,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-
+    val segmentedPill: @Composable (Boolean) -> Unit = { fullWidth ->
         Row(
             modifier = Modifier
+                .then(if (fullWidth) Modifier.fillMaxWidth() else Modifier)
                 .clip(CircleShape)
                 .background(palette.controlFill)
                 .border(0.75.dp, palette.controlBorder, CircleShape)
@@ -2659,7 +2695,8 @@ private fun SettingsVisualEffectRow(
                     val selected = mode == item
                     Box(
                         modifier = Modifier
-                            .heightIn(min = 30.dp)
+                            .then(if (fullWidth) Modifier.weight(1f) else Modifier)
+                            .heightIn(min = 32.dp)
                             .nuwaTactileClickable(pressedScale = 0.92f) { onSelect(item) }
                             .clip(CircleShape)
                             .background(if (selected) palette.brand else Color.Transparent)
@@ -2676,6 +2713,83 @@ private fun SettingsVisualEffectRow(
                         )
                     }
                 }
+            }
+        }
+    }
+
+    BoxWithConstraints(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 52.dp)
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+    ) {
+        // Stack segmented control cleanly onto a second row on compact screens or large font scales
+        // so the title & active badge NEVER truncate into "动效与..." / "当前：流..."!
+        val stackVertically = maxWidth < 340.dp || fontScale > 1.15f
+        if (stackVertically) {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Icon(
+                        imageVector = if (classicUi) ClassicWebViewIcons.SparkleOutline18 else Icons.Rounded.AutoAwesome,
+                        contentDescription = null,
+                        tint = palette.labelSecondary,
+                        modifier = Modifier.size(if (classicUi) 18.dp else 21.dp),
+                    )
+                    Text(
+                        text = L10n.t("visualEffectMode", locale),
+                        fontSize = 15.5.sp,
+                        color = palette.labelPrimary,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Text(
+                        text = activeBadge,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = palette.brandText,
+                        maxLines = 1,
+                    )
+                }
+                segmentedPill(true)
+            }
+        } else {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(
+                    imageVector = if (classicUi) ClassicWebViewIcons.SparkleOutline18 else Icons.Rounded.AutoAwesome,
+                    contentDescription = null,
+                    tint = palette.labelSecondary,
+                    modifier = Modifier.size(if (classicUi) 18.dp else 21.dp),
+                )
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Text(
+                        text = L10n.t("visualEffectMode", locale),
+                        fontSize = 15.5.sp,
+                        color = palette.labelPrimary,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = activeBadge,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = palette.brandText,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                segmentedPill(false)
             }
         }
     }

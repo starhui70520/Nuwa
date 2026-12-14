@@ -154,20 +154,23 @@ fun RankAIBalanceSection(
                 Box(
                     modifier = Modifier
                         .weight(1f)
-                        .height(32.dp)
+                        .heightIn(min = 34.dp)
                         .clip(RoundedCornerShape(10.dp))
                         .background(
                             if (sel) (if (palette.isDark) Color.White.copy(alpha = 0.14f) else Color.White)
                             else Color.Transparent
                         )
-                        .clickable { activeTab = tab },
+                        .clickable { activeTab = tab }
+                        .padding(horizontal = 3.dp, vertical = 6.dp),
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
                         text = tab.label,
-                        fontSize = 13.sp,
+                        fontSize = 12.5.sp,
                         fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal,
                         color = if (sel) palette.labelPrimary else palette.labelSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
             }
@@ -258,7 +261,7 @@ fun RankAIBalanceSection(
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(38.dp)
+                                .heightIn(min = 40.dp)
                                 .clip(RoundedCornerShape(10.dp))
                                 .background(Color.White)
                                 .clickable {
@@ -267,10 +270,11 @@ fun RankAIBalanceSection(
                                         if (!ok) viewModel.showToast("今日已领取过签到赠金")
                                         loadTab(BalanceTab.OVERVIEW)
                                     }
-                                },
+                                }
+                                .padding(horizontal = 12.dp, vertical = 9.dp),
                             contentAlignment = Alignment.Center,
                         ) {
-                            Text("立即签到领赠金", fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFF1D4ED8))
+                            Text("立即签到领赠金", fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFF1D4ED8), maxLines = 1)
                         }
                     }
                 }
@@ -333,7 +337,7 @@ fun RankAIBalanceSection(
                         Box(
                             modifier = Modifier
                                 .weight(1f)
-                                .height(38.dp)
+                                .heightIn(min = 40.dp)
                                 .clip(RoundedCornerShape(10.dp))
                                 .background(palette.brand)
                                 .clickable(enabled = !exportingPdf) {
@@ -348,15 +352,16 @@ fun RankAIBalanceSection(
                                             exportingPdf = false
                                         }
                                     }
-                                },
+                                }
+                                .padding(horizontal = 10.dp, vertical = 9.dp),
                             contentAlignment = Alignment.Center,
                         ) {
-                            Text(if (exportingPdf) "导出中..." else "保存 PDF", fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
+                            Text(if (exportingPdf) "导出中..." else "保存 PDF", fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = Color.White, maxLines = 1)
                         }
                         Box(
                             modifier = Modifier
                                 .weight(1f)
-                                .height(38.dp)
+                                .heightIn(min = 40.dp)
                                 .clip(RoundedCornerShape(10.dp))
                                 .background(palette.controlFill)
                                 .clickable(enabled = !exportingPdf) {
@@ -371,10 +376,11 @@ fun RankAIBalanceSection(
                                             exportingPdf = false
                                         }
                                     }
-                                },
+                                }
+                                .padding(horizontal = 10.dp, vertical = 9.dp),
                             contentAlignment = Alignment.Center,
                         ) {
-                            Text("分享 PDF", fontSize = 13.5.sp, fontWeight = FontWeight.Medium, color = palette.labelPrimary)
+                            Text("分享 PDF", fontSize = 13.5.sp, fontWeight = FontWeight.Medium, color = palette.labelPrimary, maxLines = 1)
                         }
                     }
                 }
@@ -400,7 +406,7 @@ fun RankAIBalanceSection(
                             cursorBrush = SolidColor(palette.brand),
                             modifier = Modifier
                                 .weight(1f)
-                                .height(38.dp)
+                                .heightIn(min = 40.dp)
                                 .clip(RoundedCornerShape(10.dp))
                                 .background(palette.sheetBg)
                                 .padding(horizontal = 12.dp, vertical = 9.dp),
@@ -411,7 +417,7 @@ fun RankAIBalanceSection(
                         )
                         Box(
                             modifier = Modifier
-                                .height(38.dp)
+                                .heightIn(min = 40.dp)
                                 .clip(RoundedCornerShape(10.dp))
                                 .background(if (redeemCode.isNotBlank() && !redeeming) palette.brand else palette.brand.copy(alpha = 0.4f))
                                 .clickable(enabled = redeemCode.isNotBlank() && !redeeming) {
@@ -640,10 +646,10 @@ fun RankAIBalanceSection(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(38.dp)
+                        .heightIn(min = 40.dp)
                         .clip(RoundedCornerShape(10.dp))
                         .background(palette.cardBg)
-                        .padding(horizontal = 12.dp),
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {

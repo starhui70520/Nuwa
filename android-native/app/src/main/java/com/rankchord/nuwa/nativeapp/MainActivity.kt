@@ -151,6 +151,7 @@ class MainActivity : ComponentActivity() {
 
             // Export sheet state: (sessionIds or null=all, title)
             var pendingExportSheet by remember { mutableStateOf<Pair<Set<String>?, String>?>(null) }
+            var pendingStudioExportSheet by remember { mutableStateOf(false) }
             var exportBusyMode by remember { mutableStateOf<String?>(null) }
             var pendingSaveSourceFile by remember { mutableStateOf<File?>(null) }
             var pendingCameraFile by remember { mutableStateOf<File?>(null) }
@@ -400,6 +401,9 @@ class MainActivity : ComponentActivity() {
                         onRequestExportAll = {
                             pendingExportSheet = null to "导出所有历史对话"
                         },
+                        onRequestExportStudioAll = {
+                            pendingStudioExportSheet = true
+                        },
                         onSharePdf = { name, bytes -> shareTempBytes(name, bytes, "application/pdf") },
                         onSavePdf = { name, bytes -> saveTempBytes(name, bytes) },
                         onOpenUrl = ::openUrl,
@@ -602,6 +606,46 @@ class MainActivity : ComponentActivity() {
                             }
                         },
                         onDismiss = { pendingExportSheet = null },
+                    )
+                }
+
+                if (pendingStudioExportSheet) {
+                    ExportActionSheet(
+                        title = "导出全部角色卡与世界书",
+                        subtitle = "生成标准 .nuwa.json 完整备份包（包含全部角色卡、长期记忆、项目与世界书）",
+                        locale = state.settings.locale,
+                        busyMode = exportBusyMode,
+                        onShare = {
+                            exportBusyMode = "share"
+                            scope.launch {
+                                try {
+                                    val (name, file) = viewModel.exportAllStudioDataToTempJson()
+                                    pendingStudioExportSheet = false
+                                    val share = viewModel.buildShareIntentForFile(file, "application/json")
+                                    startActivity(Intent.createChooser(share, "分享 $name"))
+                                } catch (e: Exception) {
+                                    viewModel.showToast(e.message ?: "导出角色与世界书失败")
+                                } finally {
+                                    exportBusyMode = null
+                                }
+                            }
+                        },
+                        onSave = {
+                            exportBusyMode = "save"
+                            scope.launch {
+                                try {
+                                    val (name, file) = viewModel.exportAllStudioDataToTempJson()
+                                    pendingStudioExportSheet = false
+                                    pendingSaveSourceFile = file
+                                    createDocLauncher.launch(name)
+                                } catch (e: Exception) {
+                                    viewModel.showToast(e.message ?: "导出角色与世界书失败")
+                                } finally {
+                                    exportBusyMode = null
+                                }
+                            }
+                        },
+                        onDismiss = { pendingStudioExportSheet = false },
                     )
                 }
 
