@@ -15,9 +15,12 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.OutputStream
 import java.text.SimpleDateFormat
@@ -27,7 +30,9 @@ import java.util.TimeZone
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 import java.util.zip.CRC32
+import java.util.zip.GZIPInputStream
 import java.util.zip.ZipEntry
+import java.util.zip.ZipException
 import java.util.zip.ZipFile
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
@@ -44,6 +49,31 @@ data class ArchiveImportReport(
     val skippedAttachments: Int = 0,
     val recoveredFromTruncatedZip: Boolean = false,
 )
+
+enum class DetectedArchiveFormat {
+    EMPTY,
+    ZIP,
+    ZIP_WITH_PREAMBLE,
+    JSON,
+    GZIP,
+    HTML_OR_XML,
+    RAR,
+    SEVEN_ZIP,
+    UNKNOWN,
+}
+
+data class ArchiveFileProbe(
+    val format: DetectedArchiveFormat,
+    val sizeBytes: Long,
+    val magicHex: String,
+    val zipStartOffset: Long = 0L,
+)
+
+class ArchiveImportUserException(
+    val userMessage: String,
+    val technicalDetail: String? = null,
+    cause: Throwable? = null,
+) : IllegalStateException(userMessage, cause)
 
 object DeepSeekArchiveCodec {
     private const val MAX_SINGLE_ENTRY_BYTES = 180L * 1024L * 1024L
@@ -254,13 +284,280 @@ object DeepSeekArchiveCodec {
         )
     }
 
+    // MARK: - Content Magic-Byte Probing & Unified Local File Importer
+
+    fun probeArchiveFile(file: File): ArchiveFileProbe {
+        val size = if (file.exists()) file.length() else 0L
+        if (size <= 0L) {
+            return ArchiveFileProbe(DetectedArchiveFormat.EMPTY, 0L, "")
+        }
+        val head = ByteArray(minOf(size, 512L).toInt())
+        val readLen = runCatching {
+            FileInputStream(file).use { fis ->
+                var off = 0
+                while (off < head.size) {
+                    val n = fis.read(head, off, head.size - off)
+                    if (n <= 0) break
+                    off += n
+                }
+                off
+            }
+        }.getOrDefault(0)
+        if (readLen <= 0) {
+            return ArchiveFileProbe(DetectedArchiveFormat.EMPTY, 0L, "")
+        }
+        val magicLen = minOf(readLen, 8)
+        val magicHex = buildString(magicLen * 2) {
+            for (i in 0 until magicLen) {
+                val b = head[i].toInt() and 0xFF
+                append("0123456789abcdef"[b ushr 4])
+                append("0123456789abcdef"[b and 0x0F])
+            }
+        }
+
+        // 1. Direct binary magic signatures
+        if (readLen >= 4 && head[0] == 0x50.toByte() && head[1] == 0x4B.toByte() &&
+            ((head[2] == 0x03.toByte() && head[3] == 0x04.toByte()) ||
+                (head[2] == 0x05.toByte() && head[3] == 0x06.toByte()) ||
+                (head[2] == 0x07.toByte() && head[3] == 0x08.toByte()))
+        ) {
+            return ArchiveFileProbe(DetectedArchiveFormat.ZIP, size, magicHex, 0L)
+        }
+        if (readLen >= 2 && head[0] == 0x1F.toByte() && head[1] == 0x8B.toByte()) {
+            return ArchiveFileProbe(DetectedArchiveFormat.GZIP, size, magicHex)
+        }
+        if (readLen >= 4 && head[0] == 0x52.toByte() && head[1] == 0x61.toByte() &&
+            head[2] == 0x72.toByte() && head[3] == 0x21.toByte()
+        ) {
+            return ArchiveFileProbe(DetectedArchiveFormat.RAR, size, magicHex)
+        }
+        if (readLen >= 6 && head[0] == 0x37.toByte() && head[1] == 0x7A.toByte() &&
+            head[2] == 0xBC.toByte() && head[3] == 0xAF.toByte() &&
+            head[4] == 0x27.toByte() && head[5] == 0x1C.toByte()
+        ) {
+            return ArchiveFileProbe(DetectedArchiveFormat.SEVEN_ZIP, size, magicHex)
+        }
+
+        // 2. Text signatures (skip optional UTF-8 BOM EF BB BF and leading whitespace)
+        var textIdx = 0
+        if (readLen >= 3 && head[0] == 0xEF.toByte() && head[1] == 0xBB.toByte() && head[2] == 0xBF.toByte()) {
+            textIdx = 3
+        }
+        while (textIdx < readLen) {
+            val c = head[textIdx].toInt() and 0xFF
+            if (c == 0x20 || c == 0x09 || c == 0x0A || c == 0x0D) textIdx += 1 else break
+        }
+        if (textIdx < readLen) {
+            val firstByte = head[textIdx].toInt() and 0xFF
+            if (firstByte == '{'.code || firstByte == '['.code) {
+                return ArchiveFileProbe(DetectedArchiveFormat.JSON, size, magicHex)
+            }
+            if (firstByte == '<'.code) {
+                val snippet = String(head, textIdx, minOf(readLen - textIdx, 64), Charsets.US_ASCII).lowercase(Locale.US)
+                if (snippet.startsWith("<!doctype") ||
+                    snippet.startsWith("<html") ||
+                    snippet.startsWith("<head") ||
+                    snippet.startsWith("<body") ||
+                    snippet.startsWith("<?xml") ||
+                    snippet.startsWith("<error") ||
+                    snippet.startsWith("<script")
+                ) {
+                    return ArchiveFileProbe(DetectedArchiveFormat.HTML_OR_XML, size, magicHex)
+                }
+            }
+        }
+
+        // 3. Scan first 1 MB for embedded PK\x03\x04 local header (preamble / SFX / wrapper prefix)
+        val scanLimit = minOf(size, 1024L * 1024L)
+        val zipOffset = findZipLocalHeaderOffset(file, scanLimit)
+        if (zipOffset >= 0L) {
+            return ArchiveFileProbe(
+                format = if (zipOffset == 0L) DetectedArchiveFormat.ZIP else DetectedArchiveFormat.ZIP_WITH_PREAMBLE,
+                sizeBytes = size,
+                magicHex = magicHex,
+                zipStartOffset = zipOffset,
+            )
+        }
+        return ArchiveFileProbe(DetectedArchiveFormat.UNKNOWN, size, magicHex)
+    }
+
+    private fun findZipLocalHeaderOffset(file: File, maxScanBytes: Long): Long {
+        if (maxScanBytes < 4L) return -1L
+        return runCatching {
+            FileInputStream(file).use { fis ->
+                val buf = ByteArray(32 * 1024)
+                var filePos = 0L
+                var carry = 0
+                while (filePos < maxScanBytes) {
+                    val toRead = minOf((buf.size - carry).toLong(), maxScanBytes - filePos).toInt()
+                    if (toRead <= 0) break
+                    val n = fis.read(buf, carry, toRead)
+                    if (n <= 0) break
+                    val valid = carry + n
+                    val baseOffset = filePos - carry
+                    for (i in 0..(valid - 4)) {
+                        if (buf[i] == 0x50.toByte() && buf[i + 1] == 0x4B.toByte() &&
+                            buf[i + 2] == 0x03.toByte() && buf[i + 3] == 0x04.toByte()
+                        ) {
+                            return@runCatching baseOffset + i
+                        }
+                    }
+                    filePos += n
+                    if (valid >= 3) {
+                        buf[0] = buf[valid - 3]
+                        buf[1] = buf[valid - 2]
+                        buf[2] = buf[valid - 1]
+                        carry = 3
+                    } else {
+                        carry = valid
+                    }
+                }
+                -1L
+            }
+        }.getOrDefault(-1L)
+    }
+
+    fun formatArchiveDiagnostic(file: File, probe: ArchiveFileProbe = probeArchiveFile(file)): String {
+        val rawName = file.name
+        val dot = rawName.lastIndexOf('.')
+        val ext = if (dot >= 0 && dot < rawName.length - 1) {
+            rawName.substring(dot).lowercase(Locale.US).take(12).replace(Regex("""[^a-z0-9._-]"""), "")
+        } else {
+            "(none)"
+        }
+        return "ext=$ext size=${probe.sizeBytes} type=${probe.format.name.lowercase(Locale.US)} magic=${probe.magicHex}"
+    }
+
+    fun importFromAnyLocalFileDetailed(
+        file: File,
+        attachmentStore: AttachmentStore? = null,
+        onProgress: ((Int, Int) -> Unit)? = null,
+    ): ArchiveImportReport = importFromAnyLocalFileInternal(file, attachmentStore, onProgress, gzipDepth = 0)
+
+    private fun importFromAnyLocalFileInternal(
+        file: File,
+        attachmentStore: AttachmentStore?,
+        onProgress: ((Int, Int) -> Unit)?,
+        gzipDepth: Int,
+    ): ArchiveImportReport {
+        val probe = probeArchiveFile(file)
+        return when (probe.format) {
+            DetectedArchiveFormat.EMPTY -> throw ArchiveImportUserException(
+                userMessage = "所选文件为空（0 字节），可能尚未从云盘、微信或浏览器完整下载到本地。导出包本身可重复使用，请先完整下载后再导入。",
+                technicalDetail = formatArchiveDiagnostic(file, probe),
+            )
+            DetectedArchiveFormat.HTML_OR_XML -> throw ArchiveImportUserException(
+                userMessage = "所选文件实际是网页或错误提示页（常见于 DeepSeek 导出下载链接过期后被浏览器存为 .zip）。导出包本身可重复使用，请重新下载完整 ZIP 或使用「一键迁移」。",
+                technicalDetail = formatArchiveDiagnostic(file, probe),
+            )
+            DetectedArchiveFormat.RAR -> throw ArchiveImportUserException(
+                userMessage = "暂不支持 RAR 压缩包，请导入原始 .zip 导出包，或解压后直接导入里面的 conversations.json。",
+                technicalDetail = formatArchiveDiagnostic(file, probe),
+            )
+            DetectedArchiveFormat.SEVEN_ZIP -> throw ArchiveImportUserException(
+                userMessage = "暂不支持 7z 压缩包，请导入原始 .zip 导出包，或解压后直接导入里面的 conversations.json。",
+                technicalDetail = formatArchiveDiagnostic(file, probe),
+            )
+            DetectedArchiveFormat.JSON -> {
+                if (probe.sizeBytes > MAX_SINGLE_ENTRY_BYTES) {
+                    throw ArchiveImportUserException(
+                        userMessage = "备份 JSON 文件体积超过安全上限（180 MB），请改用标准 ZIP 导出包导入。",
+                        technicalDetail = formatArchiveDiagnostic(file, probe),
+                    )
+                }
+                val bytes = file.readBytes()
+                val (sessions, skipped, salvaged) = importFromJsonBytesWithSalvage(bytes)
+                if (sessions.isNotEmpty()) {
+                    onProgress?.invoke(sessions.size, 0)
+                    ArchiveImportReport(
+                        sessions = sessions,
+                        skippedSessions = skipped,
+                        skippedAttachments = 0,
+                        recoveredFromTruncatedZip = salvaged,
+                    )
+                } else {
+                    val trimmed = decodeUtf8NoBom(bytes).trim()
+                    val isApiErrorJson = runCatching {
+                        val obj = JSONObject(trimmed)
+                        obj.has("error") || (obj.has("code") && (obj.has("msg") || obj.has("message")))
+                    }.getOrDefault(false)
+                    if (isApiErrorJson) {
+                        throw ArchiveImportUserException(
+                            userMessage = "所选文件是接口报错 JSON（常见于导出下载链接已过期），而非对话记录。导出包本身可重复使用，请重新下载完整 ZIP 或使用「一键迁移」。",
+                            technicalDetail = formatArchiveDiagnostic(file, probe),
+                        )
+                    }
+                    throw ArchiveImportUserException(
+                        userMessage = "未在该 JSON / .nuwa 文件中找到可识别的 DeepSeek 或 Nuwa 对话记录。",
+                        technicalDetail = formatArchiveDiagnostic(file, probe),
+                    )
+                }
+            }
+            DetectedArchiveFormat.GZIP -> {
+                if (gzipDepth >= 1) {
+                    throw ArchiveImportUserException(
+                        userMessage = "压缩包嵌套过深或格式异常，请确认文件为标准 DeepSeek / Nuwa 导出包。",
+                        technicalDetail = formatArchiveDiagnostic(file, probe),
+                    )
+                }
+                val tmp = File.createTempFile("nuwa_gunzip_", ".bin", file.parentFile)
+                try {
+                    FileInputStream(file).use { fis ->
+                        GZIPInputStream(BufferedInputStream(fis), 16 * 1024).use { gz ->
+                            FileOutputStream(tmp).use { out ->
+                                val buf = ByteArray(16 * 1024)
+                                var total = 0L
+                                while (true) {
+                                    val n = gz.read(buf)
+                                    if (n <= 0) break
+                                    total += n
+                                    if (total > MAX_SINGLE_ENTRY_BYTES) {
+                                        throw ArchiveImportUserException(
+                                            userMessage = "解压后文件体积超过安全上限（180 MB）。",
+                                            technicalDetail = formatArchiveDiagnostic(file, probe),
+                                        )
+                                    }
+                                    out.write(buf, 0, n)
+                                }
+                            }
+                        }
+                    }
+                    importFromAnyLocalFileInternal(tmp, attachmentStore, onProgress, gzipDepth = gzipDepth + 1)
+                } catch (e: ArchiveImportUserException) {
+                    throw e
+                } catch (e: Exception) {
+                    throw ArchiveImportUserException(
+                        userMessage = "该 GZIP 压缩包已损坏或下载不完整，请重新下载完整导出包后再导入。",
+                        technicalDetail = "${formatArchiveDiagnostic(file, probe)} | ${e.message}",
+                        cause = e,
+                    )
+                } finally {
+                    runCatching { tmp.delete() }
+                }
+            }
+            DetectedArchiveFormat.ZIP, DetectedArchiveFormat.ZIP_WITH_PREAMBLE -> {
+                importFromZipFileDetailed(file, attachmentStore, onProgress, zipStartOffset = probe.zipStartOffset)
+            }
+            DetectedArchiveFormat.UNKNOWN -> {
+                throw ArchiveImportUserException(
+                    userMessage = "无法识别该文件（既非完整 ZIP 压缩包，也不是 JSON / .nuwa 备份）。导出包本身可重复使用，请确认文件已完整下载，或直接使用「一键迁移」。",
+                    technicalDetail = formatArchiveDiagnostic(file, probe),
+                )
+            }
+        }
+    }
+
     // MARK: - DeepSeek / Nuwa ZIP & JSON Importer
 
     fun detectArchiveSessionsCount(file: File): Pair<Int?, Int?> {
-        val lower = file.name.lowercase()
-        if (lower.endsWith(".json")) {
+        val probe = probeArchiveFile(file)
+        if (probe.format == DetectedArchiveFormat.JSON) {
+            if (probe.sizeBytes > MAX_SINGLE_ENTRY_BYTES) return null to null
             val count = runCatching { importFromJsonBytes(file.readBytes()).size }.getOrNull()
             return count to null
+        }
+        if (probe.format != DetectedArchiveFormat.ZIP) {
+            return null to null
         }
         return runCatching {
             ZipFile(file).use { zf ->
@@ -275,7 +572,7 @@ object DeepSeekArchiveCodec {
                     sessionJsons.size to entries.size
                 } else if (hasConversations) {
                     val e = entries.first { stripWrapper(it.name, entries) == "conversations.json" }
-                    val arr = JSONArray(readBoundedBytes(zf, e, MAX_SINGLE_ENTRY_BYTES).toString(Charsets.UTF_8))
+                    val arr = JSONArray(decodeUtf8NoBom(readBoundedBytes(zf, e, MAX_SINGLE_ENTRY_BYTES)))
                     arr.length() to entries.size
                 } else {
                     null to entries.size
@@ -294,155 +591,208 @@ object DeepSeekArchiveCodec {
         file: File,
         attachmentStore: AttachmentStore? = null,
         onProgress: ((Int, Int) -> Unit)? = null,
+        zipStartOffset: Long = 0L,
     ): ArchiveImportReport {
-        val primary = runCatching {
-            ZipFile(file).use { zf ->
-                val allEntries = zf.entries().toList().filter { !it.isDirectory && !it.name.contains("__MACOSX") && !it.name.endsWith(".DS_Store") }
-                val byPath = LinkedHashMap<String, ZipEntry>()
-                for (e in allEntries) {
-                    val p = stripWrapper(e.name, allEntries)
-                    if (p.isNotEmpty()) byPath[p] = e
-                }
+        val primary = if (zipStartOffset == 0L) {
+            runCatching {
+                ZipFile(file).use { zf ->
+                    val allEntries = zf.entries().toList().filter { !it.isDirectory && !it.name.contains("__MACOSX") && !it.name.endsWith(".DS_Store") }
+                    val byPath = LinkedHashMap<String, ZipEntry>()
+                    for (e in allEntries) {
+                        val p = stripWrapper(e.name, allEntries)
+                        if (p.isNotEmpty()) byPath[p] = e
+                    }
 
-                // 1. Extract embedded images first into content-addressed local files
-                val savedImageByZipPath = HashMap<String, String>()
-                var attachCount = 0
-                var skippedAttachments = 0
-                if (attachmentStore != null) {
-                    for ((path, entry) in byPath) {
-                        if (path.startsWith("chat_sessions/") && path.contains("_files/")) {
-                            val ok = runCatching {
-                                val bytes = readBoundedBytes(zf, entry, 64L * 1024L * 1024L)
-                                if (bytes.isNotEmpty()) {
-                                    val localName = attachmentStore.saveImageContentAddressed(bytes, path.substringAfterLast('/'))
-                                    savedImageByZipPath[path] = localName
-                                    attachCount += 1
-                                    true
-                                } else false
-                            }.getOrDefault(false)
-                            if (!ok) skippedAttachments += 1
+                    // 1. Extract embedded images first into content-addressed local files
+                    val savedImageByZipPath = HashMap<String, String>()
+                    var attachCount = 0
+                    var skippedAttachments = 0
+                    if (attachmentStore != null) {
+                        for ((path, entry) in byPath) {
+                            if (path.startsWith("chat_sessions/") && path.contains("_files/")) {
+                                val ok = runCatching {
+                                    val bytes = readBoundedBytes(zf, entry, 64L * 1024L * 1024L)
+                                    if (bytes.isNotEmpty()) {
+                                        val localName = attachmentStore.saveImageContentAddressed(bytes, path.substringAfterLast('/'))
+                                        savedImageByZipPath[path] = localName
+                                        attachCount += 1
+                                        true
+                                    } else false
+                                }.getOrDefault(false)
+                                if (!ok) skippedAttachments += 1
+                            }
                         }
                     }
-                }
 
-                // 2. DeepSeek/Nuwa v3 chat_sessions/*.json
-                val sessionPaths = byPath.keys.filter { it.startsWith("chat_sessions/") && it.endsWith(".json") }.sorted()
-                if (sessionPaths.isNotEmpty()) {
-                    val out = mutableListOf<ChatSession>()
-                    var skippedSessions = 0
-                    for (path in sessionPaths) {
-                        val entry = byPath[path] ?: continue
-                        val raw = runCatching { readBoundedBytes(zf, entry, MAX_SINGLE_ENTRY_BYTES).toString(Charsets.UTF_8) }.getOrNull()
-                        if (raw == null) {
-                            skippedSessions += 1
-                            continue
+                    // 2. DeepSeek/Nuwa v3 chat_sessions/*.json
+                    val sessionPaths = byPath.keys.filter { it.startsWith("chat_sessions/") && it.endsWith(".json") }.sorted()
+                    if (sessionPaths.isNotEmpty()) {
+                        val out = mutableListOf<ChatSession>()
+                        var skippedSessions = 0
+                        for (path in sessionPaths) {
+                            val entry = byPath[path] ?: continue
+                            val raw = runCatching { decodeUtf8NoBom(readBoundedBytes(zf, entry, MAX_SINGLE_ENTRY_BYTES)) }.getOrNull()
+                            if (raw == null) {
+                                skippedSessions += 1
+                                continue
+                            }
+                            val parsed = runCatching { parseDeepSeekSessionJson(JSONObject(raw), savedImageByZipPath) }.getOrNull()
+                            if (parsed != null) {
+                                out.add(parsed)
+                                onProgress?.invoke(out.size, attachCount)
+                            } else {
+                                skippedSessions += 1
+                            }
                         }
-                        val parsed = runCatching { parseDeepSeekSessionJson(JSONObject(raw), savedImageByZipPath) }.getOrNull()
-                        if (parsed != null) {
-                            out.add(parsed)
-                            onProgress?.invoke(out.size, attachCount)
-                        } else {
-                            skippedSessions += 1
+                        if (out.isNotEmpty()) {
+                            return@use ArchiveImportReport(out, skippedSessions, skippedAttachments, false)
                         }
                     }
-                    if (out.isNotEmpty()) {
-                        return@use ArchiveImportReport(out, skippedSessions, skippedAttachments, false)
-                    }
-                }
 
-                // 3. Official DeepSeek legacy conversations.json
-                byPath["conversations.json"]?.let { entry ->
-                    val bytes = readBoundedBytes(zf, entry, MAX_SINGLE_ENTRY_BYTES)
-                    val (sessions, skipped) = importFromJsonBytesWithStats(bytes, savedImageByZipPath)
-                    onProgress?.invoke(sessions.size, attachCount)
-                    if (sessions.isNotEmpty()) {
-                        return@use ArchiveImportReport(sessions, skipped, skippedAttachments, false)
-                    }
-                }
-
-                // 4. Fallback: any single JSON file inside zip
-                for ((path, entry) in byPath) {
-                    if (path.endsWith(".json") && path != "manifest.json" && path != "chat_session_index.json" && !path.startsWith("yejian")) {
-                        val bytes = runCatching { readBoundedBytes(zf, entry, MAX_SINGLE_ENTRY_BYTES) }.getOrNull() ?: continue
-                        val (sessions, skipped) = runCatching { importFromJsonBytesWithStats(bytes, savedImageByZipPath) }
-                            .getOrDefault(emptyList<ChatSession>() to 0)
+                    // 3. Official DeepSeek legacy conversations.json
+                    byPath["conversations.json"]?.let { entry ->
+                        val bytes = readBoundedBytes(zf, entry, MAX_SINGLE_ENTRY_BYTES)
+                        val (sessions, skipped, salvagedJson) = importFromJsonBytesWithSalvage(bytes, savedImageByZipPath)
+                        onProgress?.invoke(sessions.size, attachCount)
                         if (sessions.isNotEmpty()) {
-                            onProgress?.invoke(sessions.size, attachCount)
-                            return@use ArchiveImportReport(sessions, skipped, skippedAttachments, false)
+                            return@use ArchiveImportReport(sessions, skipped, skippedAttachments, salvagedJson)
                         }
                     }
+
+                    // 4. Fallback: any single JSON file inside zip
+                    for ((path, entry) in byPath) {
+                        if (path.endsWith(".json") && path != "manifest.json" && path != "chat_session_index.json" && !path.startsWith("yejian")) {
+                            val bytes = runCatching { readBoundedBytes(zf, entry, MAX_SINGLE_ENTRY_BYTES) }.getOrNull() ?: continue
+                            val (sessions, skipped, salvagedJson) = runCatching { importFromJsonBytesWithSalvage(bytes, savedImageByZipPath) }
+                                .getOrDefault(Triple(emptyList<ChatSession>(), 0, false))
+                            if (sessions.isNotEmpty()) {
+                                onProgress?.invoke(sessions.size, attachCount)
+                                return@use ArchiveImportReport(sessions, skipped, skippedAttachments, salvagedJson)
+                            }
+                        }
+                    }
+                    throw ArchiveImportUserException("未在压缩包中找到可识别的 DeepSeek / Nuwa 对话记录")
                 }
-                throw IllegalStateException("未在压缩包中找到可识别的 DeepSeek / Nuwa 对话记录")
             }
+        } else {
+            Result.failure(ZipException("zip preamble offset=$zipStartOffset"))
         }
         primary.onSuccess { return it }
 
-        // Sequential ZipInputStream salvage fallback when the ZIP central directory / tail is truncated!
-        val salvaged = runCatching { salvageTruncatedZip(file, attachmentStore, onProgress) }.getOrNull()
+        // Sequential ZipInputStream salvage fallback when the ZIP central directory / tail is truncated,
+        // has >64KB trailing garbage (e.g. overwritten file), or carries a preamble prefix!
+        val salvaged = runCatching { salvageTruncatedZip(file, attachmentStore, onProgress, zipStartOffset) }.getOrNull()
         if (salvaged != null && salvaged.sessions.isNotEmpty()) {
             return salvaged
         }
-        throw primary.exceptionOrNull() ?: IllegalStateException("未在压缩包中找到可识别的 DeepSeek / Nuwa 对话记录")
+
+        val err = primary.exceptionOrNull()
+        if (err is ArchiveImportUserException) throw err
+        val rawMsg = err?.message.orEmpty()
+        if (err is ZipException || rawMsg.contains("zip", ignoreCase = true) || rawMsg.contains("END header", ignoreCase = true)) {
+            throw ArchiveImportUserException(
+                userMessage = "该导出压缩包不完整或已损坏（无法读取压缩包目录，常见于下载中断、云盘未完整拉取或文件被截断）。导出包本身可重复使用，请重新下载完整 ZIP 或使用「一键迁移」。",
+                technicalDetail = "${formatArchiveDiagnostic(file)} | $rawMsg",
+                cause = err,
+            )
+        }
+        throw ArchiveImportUserException(
+            userMessage = rawMsg.ifBlank { "未在压缩包中找到可识别的 DeepSeek / Nuwa 对话记录" },
+            technicalDetail = "${formatArchiveDiagnostic(file)} | $rawMsg",
+            cause = err,
+        )
     }
 
     private fun salvageTruncatedZip(
         file: File,
         attachmentStore: AttachmentStore?,
         onProgress: ((Int, Int) -> Unit)?,
+        zipStartOffset: Long = 0L,
     ): ArchiveImportReport {
         val rawSessionJsons = LinkedHashMap<String, String>()
         var conversationsBytes: ByteArray? = null
+        val fallbackJsonEntries = LinkedHashMap<String, ByteArray>()
         val savedImageByPath = HashMap<String, String>()
         var attachCount = 0
         var skippedAttachments = 0
         var skippedSessions = 0
 
-        file.inputStream().buffered().use { rawIn ->
-            ZipInputStream(rawIn).use { zis ->
-                while (true) {
-                    val entry = runCatching { zis.nextEntry }.getOrNull() ?: break
-                    if (entry.isDirectory || entry.name.contains("__MACOSX") || entry.name.endsWith(".DS_Store")) continue
-                    val normalized = entry.name.replace('\\', '/').trimStart('/')
-                    val bytes = runCatching {
-                        val out = java.io.ByteArrayOutputStream()
+        FileInputStream(file).use { fis ->
+            if (zipStartOffset > 0L) {
+                var remaining = zipStartOffset
+                while (remaining > 0L) {
+                    val skipped = fis.skip(remaining)
+                    if (skipped <= 0L) break
+                    remaining -= skipped
+                }
+            }
+            BufferedInputStream(fis, 32 * 1024).use { rawIn ->
+                ZipInputStream(rawIn).use { zis ->
+                    while (true) {
+                        val entry = runCatching { zis.nextEntry }.getOrNull() ?: break
+                        if (entry.isDirectory || entry.name.contains("__MACOSX") || entry.name.endsWith(".DS_Store")) continue
+                        val normalized = entry.name.replace('\\', '/').trimStart('/')
+                        // Preserve already-inflated bytes even if EOFException / ZipException strikes mid-entry
+                        // (crucial for recovering 99% of a truncated single-file DeepSeek conversations.json!).
+                        val out = ByteArrayOutputStream()
                         val buf = ByteArray(16 * 1024)
                         var total = 0L
-                        while (true) {
-                            val n = zis.read(buf)
-                            if (n <= 0) break
-                            total += n
-                            if (total > MAX_SINGLE_ENTRY_BYTES) throw IllegalStateException("entry too large")
-                            out.write(buf, 0, n)
+                        var entryTruncated = false
+                        try {
+                            while (true) {
+                                val n = zis.read(buf)
+                                if (n <= 0) break
+                                total += n
+                                if (total > MAX_SINGLE_ENTRY_BYTES) {
+                                    entryTruncated = true
+                                    break
+                                }
+                                out.write(buf, 0, n)
+                            }
+                        } catch (_: Exception) {
+                            entryTruncated = true
                         }
-                        out.toByteArray()
-                    }.getOrNull()
-                    if (bytes == null || bytes.isEmpty()) {
-                        if (normalized.contains("_files/")) skippedAttachments += 1
-                        else if (normalized.endsWith(".json")) skippedSessions += 1
-                        continue
-                    }
-                    when {
-                        normalized.contains("chat_sessions/") && normalized.contains("_files/") -> {
-                            val rel = "chat_sessions/" + normalized.substringAfter("chat_sessions/")
-                            if (attachmentStore != null) {
-                                val saved = runCatching {
-                                    attachmentStore.saveImageContentAddressed(bytes, rel.substringAfterLast('/'))
-                                }.getOrNull()
-                                if (saved != null) {
-                                    savedImageByPath[rel] = saved
-                                    attachCount += 1
-                                } else {
+                        val bytes = out.toByteArray()
+                        if (bytes.isEmpty()) {
+                            if (normalized.contains("_files/")) skippedAttachments += 1
+                            else if (normalized.endsWith(".json")) skippedSessions += 1
+                            if (entryTruncated) break
+                            continue
+                        }
+                        val baseName = normalized.substringAfterLast('/').lowercase(Locale.US)
+                        when {
+                            normalized.contains("chat_sessions/") && normalized.contains("_files/") -> {
+                                if (!entryTruncated && attachmentStore != null) {
+                                    val rel = "chat_sessions/" + normalized.substringAfter("chat_sessions/")
+                                    val saved = runCatching {
+                                        attachmentStore.saveImageContentAddressed(bytes, rel.substringAfterLast('/'))
+                                    }.getOrNull()
+                                    if (saved != null) {
+                                        savedImageByPath[rel] = saved
+                                        attachCount += 1
+                                    } else {
+                                        skippedAttachments += 1
+                                    }
+                                } else if (entryTruncated) {
                                     skippedAttachments += 1
                                 }
                             }
+                            normalized.contains("chat_sessions/") && normalized.endsWith(".json", ignoreCase = true) -> {
+                                val rel = "chat_sessions/" + normalized.substringAfter("chat_sessions/")
+                                rawSessionJsons[rel] = decodeUtf8NoBom(bytes)
+                            }
+                            baseName == "conversations.json" -> {
+                                conversationsBytes = bytes
+                            }
+                            normalized.endsWith(".json", ignoreCase = true) &&
+                                baseName != "manifest.json" &&
+                                baseName != "chat_session_index.json" &&
+                                !baseName.startsWith("yejian") &&
+                                !normalized.startsWith("yejian/") -> {
+                                fallbackJsonEntries[normalized] = bytes
+                            }
                         }
-                        normalized.contains("chat_sessions/") && normalized.endsWith(".json") -> {
-                            val rel = "chat_sessions/" + normalized.substringAfter("chat_sessions/")
-                            rawSessionJsons[rel] = bytes.toString(Charsets.UTF_8)
-                        }
-                        normalized == "conversations.json" || normalized.endsWith("/conversations.json") -> {
-                            conversationsBytes = bytes
-                        }
+                        if (entryTruncated) break
                     }
                 }
             }
@@ -459,11 +809,23 @@ object DeepSeekArchiveCodec {
             }
         }
         if (out.isEmpty() && conversationsBytes != null) {
-            val (legacy, skipped) = runCatching { importFromJsonBytesWithStats(conversationsBytes!!, savedImageByPath) }
-                .getOrDefault(emptyList<ChatSession>() to 1)
+            val (legacy, skipped, _) = runCatching { importFromJsonBytesWithSalvage(conversationsBytes!!, savedImageByPath) }
+                .getOrDefault(Triple(emptyList<ChatSession>(), 1, true))
             out.addAll(legacy)
             skippedSessions += skipped
             onProgress?.invoke(out.size, attachCount)
+        }
+        if (out.isEmpty() && fallbackJsonEntries.isNotEmpty()) {
+            for ((_, bytes) in fallbackJsonEntries) {
+                val (extra, skipped, _) = runCatching { importFromJsonBytesWithSalvage(bytes, savedImageByPath) }
+                    .getOrDefault(Triple(emptyList<ChatSession>(), 0, true))
+                if (extra.isNotEmpty()) {
+                    out.addAll(extra)
+                    skippedSessions += skipped
+                    onProgress?.invoke(out.size, attachCount)
+                    break
+                }
+            }
         }
         return ArchiveImportReport(
             sessions = out,
@@ -471,6 +833,15 @@ object DeepSeekArchiveCodec {
             skippedAttachments = skippedAttachments,
             recoveredFromTruncatedZip = true,
         )
+    }
+
+    private fun decodeUtf8NoBom(bytes: ByteArray): String {
+        val offset = if (bytes.size >= 3 &&
+            bytes[0] == 0xEF.toByte() &&
+            bytes[1] == 0xBB.toByte() &&
+            bytes[2] == 0xBF.toByte()
+        ) 3 else 0
+        return String(bytes, offset, bytes.size - offset, Charsets.UTF_8)
     }
 
     fun importFromJsonBytes(
@@ -482,30 +853,127 @@ object DeepSeekArchiveCodec {
         bytes: ByteArray,
         savedImageByZipPath: Map<String, String> = emptyMap(),
     ): Pair<List<ChatSession>, Int> {
-        val raw = bytes.toString(Charsets.UTF_8).trim()
+        val (sessions, skipped, _) = importFromJsonBytesWithSalvage(bytes, savedImageByZipPath)
+        return sessions to skipped
+    }
+
+    /**
+     * Parses DeepSeek / Nuwa JSON backups (UTF-8 BOM safe) and automatically salvages complete
+     * top-level session objects from a truncated JSON array (`[ {...}, {...}, <cut off>`).
+     * Returns `(sessions, skippedCount, wasSalvagedFromTruncatedJson)`.
+     */
+    fun importFromJsonBytesWithSalvage(
+        bytes: ByteArray,
+        savedImageByZipPath: Map<String, String> = emptyMap(),
+    ): Triple<List<ChatSession>, Int, Boolean> {
+        val raw = decodeUtf8NoBom(bytes).trim()
+        if (raw.isEmpty()) return Triple(emptyList(), 0, false)
         if (raw.startsWith("[")) {
-            val arr = JSONArray(raw)
-            val out = mutableListOf<ChatSession>()
-            var skipped = 0
-            for (i in 0 until arr.length()) {
-                val o = arr.optJSONObject(i)
-                val parsed = o?.let { runCatching { parseDeepSeekSessionJson(it, savedImageByZipPath) }.getOrNull() }
-                if (parsed != null) out.add(parsed) else skipped += 1
+            val strict = runCatching {
+                val arr = JSONArray(raw)
+                val out = mutableListOf<ChatSession>()
+                var skipped = 0
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i)
+                    val parsed = o?.let { runCatching { parseDeepSeekSessionJson(it, savedImageByZipPath) }.getOrNull() }
+                    if (parsed != null) out.add(parsed) else skipped += 1
+                }
+                Triple(out as List<ChatSession>, skipped, false)
+            }.getOrNull()
+            if (strict != null) return strict
+
+            // Truncated JSON array salvage (e.g. incomplete conversations.json download!)
+            val (rescued, skipped) = salvageTruncatedJsonObjectArray(raw, savedImageByZipPath)
+            if (rescued.isNotEmpty()) {
+                return Triple(rescued, skipped + 1, true)
             }
-            return out to skipped
+            return Triple(emptyList(), 1, false)
         }
-        val obj = JSONObject(raw)
-        obj.optJSONArray("sessions")?.let { arr ->
-            val out = mutableListOf<ChatSession>()
-            var skipped = 0
-            for (i in 0 until arr.length()) {
-                val o = arr.optJSONObject(i)
-                val parsed = o?.let { runCatching { parseDeepSeekSessionJson(it, savedImageByZipPath) }.getOrNull() }
-                if (parsed != null) out.add(parsed) else skipped += 1
+        val strictObj = runCatching {
+            val obj = JSONObject(raw)
+            obj.optJSONArray("sessions")?.let { arr ->
+                val out = mutableListOf<ChatSession>()
+                var skipped = 0
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i)
+                    val parsed = o?.let { runCatching { parseDeepSeekSessionJson(it, savedImageByZipPath) }.getOrNull() }
+                    if (parsed != null) out.add(parsed) else skipped += 1
+                }
+                return@runCatching Triple(out as List<ChatSession>, skipped, false)
             }
-            return out to skipped
+            if (obj.has("messages") || obj.has("mapping")) {
+                val single = parseDeepSeekSessionJson(obj, savedImageByZipPath)
+                if (single.messages.isNotEmpty() || obj.optString("title").isNotBlank()) {
+                    return@runCatching Triple(listOf(single), 0, false)
+                }
+            }
+            Triple(emptyList<ChatSession>(), 1, false)
+        }.getOrNull()
+        if (strictObj != null) return strictObj
+
+        // Also handle truncated `{"sessions":[ {...}, {...}, <cut off>` wrapper!
+        val sessionsKeyIdx = raw.indexOf("\"sessions\"")
+        if (sessionsKeyIdx >= 0) {
+            val arrStart = raw.indexOf('[', sessionsKeyIdx)
+            if (arrStart >= 0) {
+                val (rescued, skipped) = salvageTruncatedJsonObjectArray(raw.substring(arrStart), savedImageByZipPath)
+                if (rescued.isNotEmpty()) {
+                    return Triple(rescued, skipped + 1, true)
+                }
+            }
         }
-        return listOf(parseDeepSeekSessionJson(obj, savedImageByZipPath)) to 0
+        return Triple(emptyList(), 1, false)
+    }
+
+    /**
+     * Linear O(N) bracket-balanced scanner extracting every complete top-level `{...}` session object
+     * before the truncation point inside a broken JSON array.
+     */
+    private fun salvageTruncatedJsonObjectArray(
+        rawArrayText: String,
+        savedImageByZipPath: Map<String, String>,
+    ): Pair<List<ChatSession>, Int> {
+        val out = mutableListOf<ChatSession>()
+        var skipped = 0
+        var inString = false
+        var escaped = false
+        var depth = 0
+        var objStart = -1
+        val len = rawArrayText.length
+        for (i in 0 until len) {
+            val ch = rawArrayText[i]
+            if (inString) {
+                if (escaped) {
+                    escaped = false
+                } else if (ch == '\\') {
+                    escaped = true
+                } else if (ch == '"') {
+                    inString = false
+                }
+                continue
+            }
+            when (ch) {
+                '"' -> inString = true
+                '{' -> {
+                    if (depth == 0) objStart = i
+                    depth += 1
+                }
+                '}' -> {
+                    if (depth > 0) {
+                        depth -= 1
+                        if (depth == 0 && objStart >= 0) {
+                            val slice = rawArrayText.substring(objStart, i + 1)
+                            val parsed = runCatching {
+                                parseDeepSeekSessionJson(JSONObject(slice), savedImageByZipPath)
+                            }.getOrNull()
+                            if (parsed != null) out.add(parsed) else skipped += 1
+                            objStart = -1
+                        }
+                    }
+                }
+            }
+        }
+        return out to skipped
     }
 
     // MARK: - Protected Incremental Merge Rules 1–4 (Bit-identical Dual FNV-1a)

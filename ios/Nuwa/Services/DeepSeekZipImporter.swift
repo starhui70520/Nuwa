@@ -6,15 +6,45 @@ import zlib
 enum DeepSeekZipError: LocalizedError {
     case invalidArchive
     case noSessionsFound
+    case emptyFile
+    case htmlOrErrorPage
+    case unsupportedArchiveFormat(String)
+    case truncatedOrCorruptZip
 
     var errorDescription: String? {
         switch self {
         case .invalidArchive:
-            return "无法识别该文件，请选择 DeepSeek 导出的历史对话 ZIP 或 Nuwa JSON 备份文件。"
+            return "无法识别该文件，请选择完整的 DeepSeek 历史对话 ZIP 或 Nuwa JSON / .nuwa 备份文件（导出包本身可重复使用）。"
         case .noSessionsFound:
             return "未在备份文件中找到可导入的会话记录。"
+        case .emptyFile:
+            return "所选文件为空（0 字节），可能尚未从 iCloud、微信或浏览器完整下载到本地。导出包本身可重复使用，请完整下载后再导入。"
+        case .htmlOrErrorPage:
+            return "所选文件实际是网页或错误提示页（常见于 DeepSeek 导出下载链接过期后被浏览器存为 .zip）。导出包本身可重复使用，请重新下载完整 ZIP 或使用「一键迁移」。"
+        case .unsupportedArchiveFormat(let fmt):
+            return "暂不支持 \(fmt) 压缩包，请导入原始 .zip 导出包，或解压后直接导入里面的 conversations.json。"
+        case .truncatedOrCorruptZip:
+            return "该导出压缩包不完整或已损坏（无法读取尾部目录，常见于下载中断或传输截断）。导出包本身可重复使用，请重新下载完整 ZIP 或使用「一键迁移」。"
         }
     }
+}
+
+enum ArchiveProbeKind: String {
+    case empty
+    case zip
+    case zipWithPreamble
+    case json
+    case htmlOrXml
+    case rar
+    case sevenZip
+    case unknown
+}
+
+struct ArchiveDataProbe {
+    let kind: ArchiveProbeKind
+    let sizeBytes: Int
+    let magicHex: String
+    let zipStartOffset: Int
 }
 
 /// Pure Foundation + Apple Compression ZIP reader for DeepSeek export archives (`deepseek_data-*.zip`).
@@ -56,6 +86,116 @@ enum DeepSeekZipImporter {
 
     static func isZipData(_ data: Data) -> Bool {
         data.count >= 4 && data[0] == 0x50 && data[1] == 0x4B && data[2] == 0x03 && data[3] == 0x04
+    }
+
+    static func probeArchiveData(_ data: Data) -> ArchiveDataProbe {
+        let size = data.count
+        guard size > 0 else {
+            return ArchiveDataProbe(kind: .empty, sizeBytes: 0, magicHex: "", zipStartOffset: 0)
+        }
+        let headLen = min(size, 512)
+        let head = [UInt8](data.prefix(headLen))
+        let magicHex = head.prefix(8).map { String(format: "%02x", $0) }.joined()
+
+        if headLen >= 4 && head[0] == 0x50 && head[1] == 0x4B &&
+            ((head[2] == 0x03 && head[3] == 0x04) || (head[2] == 0x05 && head[3] == 0x06)) {
+            return ArchiveDataProbe(kind: .zip, sizeBytes: size, magicHex: magicHex, zipStartOffset: 0)
+        }
+        if headLen >= 4 && head[0] == 0x52 && head[1] == 0x61 && head[2] == 0x72 && head[3] == 0x21 {
+            return ArchiveDataProbe(kind: .rar, sizeBytes: size, magicHex: magicHex, zipStartOffset: 0)
+        }
+        if headLen >= 6 && head[0] == 0x37 && head[1] == 0x7A && head[2] == 0xBC &&
+            head[3] == 0xAF && head[4] == 0x27 && head[5] == 0x1C {
+            return ArchiveDataProbe(kind: .sevenZip, sizeBytes: size, magicHex: magicHex, zipStartOffset: 0)
+        }
+
+        var idx = 0
+        if headLen >= 3 && head[0] == 0xEF && head[1] == 0xBB && head[2] == 0xBF {
+            idx = 3
+        }
+        while idx < headLen && (head[idx] == 0x20 || head[idx] == 0x09 || head[idx] == 0x0A || head[idx] == 0x0D) {
+            idx += 1
+        }
+        if idx < headLen {
+            let first = head[idx]
+            if first == 0x7B || first == 0x5B { // '{' or '['
+                return ArchiveDataProbe(kind: .json, sizeBytes: size, magicHex: magicHex, zipStartOffset: 0)
+            }
+            if first == 0x3C { // '<'
+                let snippetBytes = head[idx..<min(headLen, idx + 64)]
+                let snippet = String(bytes: snippetBytes, encoding: .ascii)?.lowercased() ?? ""
+                if snippet.hasPrefix("<!doctype") || snippet.hasPrefix("<html") || snippet.hasPrefix("<head") ||
+                    snippet.hasPrefix("<body") || snippet.hasPrefix("<?xml") || snippet.hasPrefix("<error") ||
+                    snippet.hasPrefix("<script") {
+                    return ArchiveDataProbe(kind: .htmlOrXml, sizeBytes: size, magicHex: magicHex, zipStartOffset: 0)
+                }
+            }
+        }
+
+        // Scan up to 1 MB for embedded PK\x03\x04 local header (preamble/wrapper ZIP)
+        let scanMax = min(size, 1024 * 1024)
+        if scanMax >= 4 {
+            let prefix = data.prefix(scanMax)
+            let sig = Data([0x50, 0x4B, 0x03, 0x04])
+            if let range = prefix.range(of: sig) {
+                let offset = prefix.distance(from: prefix.startIndex, to: range.lowerBound)
+                return ArchiveDataProbe(
+                    kind: offset == 0 ? .zip : .zipWithPreamble,
+                    sizeBytes: size,
+                    magicHex: magicHex,
+                    zipStartOffset: offset
+                )
+            }
+        }
+        return ArchiveDataProbe(kind: .unknown, sizeBytes: size, magicHex: magicHex, zipStartOffset: 0)
+    }
+
+    static func formatDiagnostic(url: URL, probe: ArchiveDataProbe) -> String {
+        let rawExt = url.pathExtension.lowercased()
+        let ext = rawExt.isEmpty ? "(none)" : ".\(rawExt.prefix(12))"
+        return "ext=\(ext) size=\(probe.sizeBytes) type=\(probe.kind.rawValue) magic=\(probe.magicHex)"
+    }
+
+    /// Parses direct JSON backups (NuwaBackupArchive, unzipped DeepSeek legacy `conversations.json` array,
+    /// single DeepSeek v3 `chat_sessions/<id>.json` object, or truncated JSON arrays) with UTF-8 BOM stripping.
+    static func parseDirectJsonData(_ data: Data) -> [ChatSession] {
+        let stripped: Data
+        if data.count >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF {
+            stripped = data.dropFirst(3)
+        } else {
+            stripped = data
+        }
+        // 1. NuwaBackupArchive (`{"sessions":[...]}`)
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        if let archive = try? decoder.decode(NuwaBackupArchive.self, from: stripped), !archive.sessions.isEmpty {
+            return archive.sessions.map { session in
+                var normalized = session
+                normalized.ensureTreeNormalized()
+                return normalized
+            }
+        }
+        // 2. DeepSeek legacy `conversations.json` array (with truncated-array object salvage!)
+        let legacy = parseLegacyConversations(stripped)
+        if !legacy.isEmpty {
+            return legacy
+        }
+        // 3. Single DeepSeek v3 session JSON (`{"id":...,"messages":[...]}`)
+        let tmpStaging = FileManager.default.temporaryDirectory.appendingPathComponent("nuwa-json-single-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpStaging) }
+        var dummyImages = 0
+        if let single = parseSessionFile(
+            stripped,
+            path: "chat_sessions/direct.json",
+            zipData: Data(),
+            entriesByPath: [:],
+            staging: tmpStaging,
+            strict: false,
+            extractedImagesCount: &dummyImages
+        ) {
+            return [single]
+        }
+        return []
     }
 
     /// Fast central-directory scan used by incoming file action sheet to detect whether a ZIP
@@ -233,16 +373,40 @@ enum DeepSeekZipImporter {
     }
 
     static func parseZipData(
-        _ data: Data,
+        _ rawData: Data,
         onProgress: ((_ sessions: Int, _ images: Int) -> Void)? = nil
     ) throws -> [ChatSession] {
+        let probe = probeArchiveData(rawData)
+        switch probe.kind {
+        case .empty:
+            throw DeepSeekZipError.emptyFile
+        case .htmlOrXml:
+            throw DeepSeekZipError.htmlOrErrorPage
+        case .rar:
+            throw DeepSeekZipError.unsupportedArchiveFormat("RAR")
+        case .sevenZip:
+            throw DeepSeekZipError.unsupportedArchiveFormat("7z")
+        case .json:
+            let direct = parseDirectJsonData(rawData)
+            guard !direct.isEmpty else { throw DeepSeekZipError.noSessionsFound }
+            onProgress?(direct.count, 0)
+            return direct
+        case .zip, .zipWithPreamble, .unknown:
+            break
+        }
+        let data = probe.zipStartOffset > 0 ? Data(rawData.dropFirst(probe.zipStartOffset)) : rawData
+
         var salvagedFromTruncated = false
         let rawEntries: [ZipEntry]
         if let cdEntries = try? readCentralDirectory(from: data) {
             rawEntries = cdEntries
         } else {
             let scanned = scanLocalFileHeaders(from: data)
-            guard !scanned.isEmpty else { throw DeepSeekZipError.invalidArchive }
+            guard !scanned.isEmpty else {
+                throw (probe.kind == .zip || probe.kind == .zipWithPreamble)
+                    ? DeepSeekZipError.truncatedOrCorruptZip
+                    : DeepSeekZipError.invalidArchive
+            }
             rawEntries = scanned
             salvagedFromTruncated = true
         }
@@ -1006,8 +1170,12 @@ enum DeepSeekZipImporter {
     }
 
     private static func parseLegacyConversations(_ data: Data) -> [ChatSession] {
-        guard let list = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
-            return []
+        let list: [[String: Any]]
+        if let parsed = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
+            list = parsed
+        } else {
+            list = salvageTruncatedJsonObjects(from: data)
+            guard !list.isEmpty else { return [] }
         }
         return list.compactMap { conv in
             let title = (conv["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -1074,6 +1242,48 @@ enum DeepSeekZipImporter {
             session.ensureTreeNormalized()
             return session
         }
+    }
+
+    /// Linear bracket-balanced scanner extracting complete top-level `{...}` JSON objects from a truncated array.
+    private static func salvageTruncatedJsonObjects(from data: Data) -> [[String: Any]] {
+        let bytes = [UInt8](data)
+        let n = bytes.count
+        var results: [[String: Any]] = []
+        var inString = false
+        var escaped = false
+        var depth = 0
+        var objStart = -1
+        for i in 0..<n {
+            let b = bytes[i]
+            if inString {
+                if escaped {
+                    escaped = false
+                } else if b == 0x5C { // '\\'
+                    escaped = true
+                } else if b == 0x22 { // '"'
+                    inString = false
+                }
+                continue
+            }
+            if b == 0x22 {
+                inString = true
+            } else if b == 0x7B { // '{'
+                if depth == 0 { objStart = i }
+                depth += 1
+            } else if b == 0x7D { // '}'
+                if depth > 0 {
+                    depth -= 1
+                    if depth == 0 && objStart >= 0 {
+                        let slice = Data(bytes[objStart...i])
+                        if let obj = try? JSONSerialization.jsonObject(with: slice) as? [String: Any] {
+                            results.append(obj)
+                        }
+                        objStart = -1
+                    }
+                }
+            }
+        }
+        return results
     }
 
     private static func stableUUID(for string: String) -> UUID {

@@ -2905,13 +2905,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             try {
                 val report = withContext(Dispatchers.IO) {
-                    if (file.name.lowercase().endsWith(".json")) {
-                        val (sessions, skipped) = DeepSeekArchiveCodec.importFromJsonBytesWithStats(file.readBytes())
-                        com.rankchord.nuwa.nativeapp.service.ArchiveImportReport(sessions, skippedSessions = skipped)
-                    } else {
-                        DeepSeekArchiveCodec.importFromZipFileDetailed(file, attachmentStore) { sessCount, attCount ->
-                            _uiState.update { it.copy(importProgress = ImportProgress("reading", sessCount, attCount)) }
-                        }
+                    DeepSeekArchiveCodec.importFromAnyLocalFileDetailed(file, attachmentStore) { sessCount, attCount ->
+                        _uiState.update { it.copy(importProgress = ImportProgress("reading", sessCount, attCount)) }
                     }
                 }
                 if (fromOneClickMigration) {
@@ -2922,9 +2917,32 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 if (report.skippedSessions > 0) extraNotes.add("跳过 ${report.skippedSessions} 条损坏对话")
                 if (report.skippedAttachments > 0) extraNotes.add("跳过 ${report.skippedAttachments} 个损坏附件")
                 commitImportedSessions(report.sessions, extraNotes.joinToString("，").ifEmpty { null })
+            } catch (e: com.rankchord.nuwa.nativeapp.service.ArchiveImportUserException) {
+                val diag = e.technicalDetail ?: withContext(Dispatchers.IO) {
+                    runCatching { DeepSeekArchiveCodec.formatArchiveDiagnostic(file) }.getOrNull()
+                }
+                logStore.record(
+                    AppLogLevel.ERROR,
+                    "import.file",
+                    if (!diag.isNullOrBlank()) "$diag | ${e.userMessage}" else e.userMessage,
+                )
+                showToast(e.userMessage)
             } catch (e: Exception) {
-                logStore.record(AppLogLevel.ERROR, "import.file", e.message ?: "import failed")
-                showToast(e.message ?: "导入失败，请确认文件为 DeepSeek / Nuwa 导出包")
+                val diag = withContext(Dispatchers.IO) {
+                    runCatching { DeepSeekArchiveCodec.formatArchiveDiagnostic(file) }.getOrNull()
+                }
+                val raw = e.message ?: "import failed"
+                logStore.record(
+                    AppLogLevel.ERROR,
+                    "import.file",
+                    if (!diag.isNullOrBlank()) "$diag | $raw" else raw,
+                )
+                val friendly = if (raw.contains("zip", ignoreCase = true) || raw.contains("END header", ignoreCase = true)) {
+                    "该导出压缩包不完整或已损坏，无法解析。导出包本身可重复使用，请重新下载完整 ZIP 或使用「一键迁移」。"
+                } else {
+                    raw.ifBlank { "导入失败，请确认文件为 DeepSeek / Nuwa 导出包" }
+                }
+                showToast(friendly)
             } finally {
                 _uiState.update { it.copy(importingHistory = false, importProgress = null) }
             }
@@ -3165,9 +3183,15 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     fun copyFileToUri(source: File, targetUri: Uri, onDone: (Boolean) -> Unit) {
         viewModelScope.launch(Dispatchers.IO) {
             val ok = runCatching {
-                appContext.contentResolver.openOutputStream(targetUri)?.use { out ->
-                    source.inputStream().use { it.copyTo(out) }
-                } ?: error("无法打开目标文件")
+                // Use "wt" (write + truncate) on Android 10–16 SAF so overwriting a previously larger export
+                // NEVER leaves >64KB of stale trailing bytes after the ZIP EOCD ("zip END header not found").
+                val stream = runCatching { appContext.contentResolver.openOutputStream(targetUri, "wt") }.getOrNull()
+                    ?: appContext.contentResolver.openOutputStream(targetUri)
+                    ?: error("无法打开目标文件")
+                stream.use { out ->
+                    source.inputStream().buffered().use { it.copyTo(out) }
+                    out.flush()
+                }
                 true
             }.getOrDefault(false)
             withContext(Dispatchers.Main) { onDone(ok) }

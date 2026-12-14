@@ -431,4 +431,102 @@ class ContextAndArchiveTest {
         assertEquals("从雨夜渡口第一章开始写", vis[2].content)
         assertEquals("第一章：江雾锁寒津。", vis[3].fullTextContent)
     }
+
+    @Test
+    fun archiveMagicSniffing_handlesNuwaExtensionlessBomGzipTrailingJunkPreambleAndTruncatedConversations() {
+        val dir = kotlin.io.path.createTempDirectory("nuwa_archive_fix_").toFile()
+        try {
+            fun makeLegacyConversationsJson(count: Int): String = (1..count).joinToString(",", "[", "]") { i ->
+                """{"id":"conv-$i","title":"小说第${i}卷","inserted_at":"2026-12-12T10:00:00Z","updated_at":"2026-12-12T10:05:00Z","mapping":{"root":{"children":["m1"]},"m1":{"message":{"inserted_at":"2026-12-12T10:00:00Z","fragments":[{"type":"REQUEST","content":"写第${i}章"}]},"children":["m2"]},"m2":{"message":{"inserted_at":"2026-12-12T10:01:00Z","fragments":[{"type":"RESPONSE","content":"第${i}章正文内容。"}]},"children":[]}}}"""
+            }
+            val jsonStr = makeLegacyConversationsJson(25)
+            val bomJsonBytes = byteArrayOf(0xEF.toByte(), 0xBB.toByte(), 0xBF.toByte()) + jsonStr.toByteArray(Charsets.UTF_8)
+
+            // 1. .nuwa file & mangled SAF name ("conversations.json (1)" / ".zip" holding BOM JSON) MUST NOT hit ZipFile!
+            val nuwaFile = File(dir, "backup_yesterday.nuwa").apply { writeBytes(bomJsonBytes) }
+            val mangledFile = File(dir, "import_1734000000.zip").apply { writeBytes(bomJsonBytes) }
+            assertEquals(DetectedArchiveFormat.JSON, DeepSeekArchiveCodec.probeArchiveFile(nuwaFile).format)
+            assertEquals(25, DeepSeekArchiveCodec.importFromAnyLocalFileDetailed(nuwaFile).sessions.size)
+            assertEquals(25, DeepSeekArchiveCodec.importFromAnyLocalFileDetailed(mangledFile).sessions.size)
+            assertEquals(25, DeepSeekArchiveCodec.detectArchiveSessionsCount(nuwaFile).first)
+
+            // 2. GZIP-wrapped JSON backup (.json.gz renamed to .zip) auto-decompresses cleanly!
+            val gzFile = File(dir, "deepseek_export.zip")
+            java.util.zip.GZIPOutputStream(FileOutputStream(gzFile)).use { it.write(bomJsonBytes) }
+            assertEquals(DetectedArchiveFormat.GZIP, DeepSeekArchiveCodec.probeArchiveFile(gzFile).format)
+            assertEquals(25, DeepSeekArchiveCodec.importFromAnyLocalFileDetailed(gzFile).sessions.size)
+
+            // 3. 0-byte empty file, expired HTML error page, API JSON error, RAR & 7z -> friendly localized message + diagnostic!
+            val emptyFile = File(dir, "empty.zip").apply { writeBytes(ByteArray(0)) }
+            val htmlFile = File(dir, "expired_deepseek.zip").apply {
+                writeText("<!DOCTYPE html><html><body>403 Link Expired</body></html>", Charsets.UTF_8)
+            }
+            val apiErrFile = File(dir, "api_err.zip").apply {
+                writeText("""{"code":403,"msg":"download url expired"}""", Charsets.UTF_8)
+            }
+            val rarFile = File(dir, "repacked.zip").apply { writeBytes(byteArrayOf(0x52, 0x61, 0x72, 0x21, 0x1A, 0x07, 0x00)) }
+            val sevenZFile = File(dir, "repacked7z.zip").apply { writeBytes(byteArrayOf(0x37, 0x7A, 0xBC.toByte(), 0xAF.toByte(), 0x27, 0x1C, 0x00)) }
+
+            val emptyErr = runCatching { DeepSeekArchiveCodec.importFromAnyLocalFileDetailed(emptyFile) }.exceptionOrNull()
+            assertTrue(emptyErr is ArchiveImportUserException && emptyErr.userMessage.contains("0 字节") && emptyErr.userMessage.contains("可重复使用"))
+
+            val htmlErr = runCatching { DeepSeekArchiveCodec.importFromAnyLocalFileDetailed(htmlFile) }.exceptionOrNull() as? ArchiveImportUserException
+            assertNotNull(htmlErr)
+            assertTrue(htmlErr!!.userMessage.contains("网页") && htmlErr.userMessage.contains("可重复使用"))
+            assertTrue(htmlErr.technicalDetail!!.contains("type=html_or_xml"))
+
+            val apiErr = runCatching { DeepSeekArchiveCodec.importFromAnyLocalFileDetailed(apiErrFile) }.exceptionOrNull()
+            assertTrue(apiErr is ArchiveImportUserException && apiErr.userMessage.contains("接口报错 JSON"))
+
+            val rarErr = runCatching { DeepSeekArchiveCodec.importFromAnyLocalFileDetailed(rarFile) }.exceptionOrNull()
+            assertTrue(rarErr is ArchiveImportUserException && rarErr.userMessage.contains("RAR"))
+
+            val szErr = runCatching { DeepSeekArchiveCodec.importFromAnyLocalFileDetailed(sevenZFile) }.exceptionOrNull()
+            assertTrue(szErr is ArchiveImportUserException && szErr.userMessage.contains("7z"))
+
+            // 4. Overwritten ZIP with 128KB trailing garbage (> 64KB EOCD window!) -> salvaged cleanly!
+            val baseZip = File(dir, "base_legacy.zip")
+            java.util.zip.ZipOutputStream(FileOutputStream(baseZip)).use { zos ->
+                zos.putNextEntry(java.util.zip.ZipEntry("conversations.json"))
+                zos.write(jsonStr.toByteArray(Charsets.UTF_8))
+                zos.closeEntry()
+            }
+            val validZipBytes = baseZip.readBytes()
+            val trailingJunkZip = File(dir, "overwritten_trailing.zip").apply {
+                writeBytes(validZipBytes + ByteArray(128 * 1024) { 0x41 })
+            }
+            val trailingReport = DeepSeekArchiveCodec.importFromAnyLocalFileDetailed(trailingJunkZip)
+            assertEquals(25, trailingReport.sessions.size)
+            assertTrue(trailingReport.recoveredFromTruncatedZip)
+
+            // 5. ZIP with 512-byte preamble before PK\x03\x04 -> detected & salvaged cleanly!
+            val preambleZip = File(dir, "preamble_wrapped.zip").apply {
+                writeBytes(ByteArray(512) { 0x20 } + validZipBytes)
+            }
+            val preProbe = DeepSeekArchiveCodec.probeArchiveFile(preambleZip)
+            assertEquals(DetectedArchiveFormat.ZIP_WITH_PREAMBLE, preProbe.format)
+            assertEquals(512L, preProbe.zipStartOffset)
+            assertEquals(25, DeepSeekArchiveCodec.importFromAnyLocalFileDetailed(preambleZip).sessions.size)
+
+            // 6. Mid-deflate truncated single-entry conversations.json ZIP (missing EOCD + mid-entry EOF!)
+            //    Previously discarded 100% of inflated bytes and threw "zip END header not found"!
+            val largeJson = makeLegacyConversationsJson(80)
+            val fullLargeZip = File(dir, "full_80.zip")
+            java.util.zip.ZipOutputStream(FileOutputStream(fullLargeZip)).use { zos ->
+                zos.putNextEntry(java.util.zip.ZipEntry("conversations.json"))
+                zos.write(largeJson.toByteArray(Charsets.UTF_8))
+                zos.closeEntry()
+            }
+            val fullLargeBytes = fullLargeZip.readBytes()
+            // Chop off the last 180 bytes (destroying BOTH EOCD AND the tail of the deflated conversations.json!)
+            val midTruncZip = File(dir, "mid_truncated_80.zip").apply {
+                writeBytes(fullLargeBytes.copyOf(fullLargeBytes.size - 180))
+            }
+            val rescuedReport = DeepSeekArchiveCodec.importFromAnyLocalFileDetailed(midTruncZip)
+            assertTrue("Must rescue >= 65 of 80 sessions from mid-stream truncated ZIP (got ${rescuedReport.sessions.size})", rescuedReport.sessions.size >= 65)
+            assertTrue(rescuedReport.recoveredFromTruncatedZip)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }

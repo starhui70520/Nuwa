@@ -26,9 +26,9 @@ import {
 import { NativeReadLink, validNativeReadLinks } from './NativeReadLinks';
 import { NativePrefillBlock } from './NativeReplyPrefill';
 import {
-  backupPath, backupUtf8, backupZipChecksum, MAX_BACKUP_BYTES, MAX_BACKUP_ENTRY_BYTES, memoryBackupInput,
-  NativeBackupZipEntry, NativeBackupZipInput, NativeBackupZipStreamEntry, NativeBackupZipWriter, readBackupZipEntries,
-  readBackupText, readBackupZipEntry, readBackupZipText, writeBackupJson, writeBackupZip,
+  backupPath, backupText, backupUtf8, backupZipChecksum, MAX_BACKUP_BYTES, MAX_BACKUP_ENTRY_BYTES, memoryBackupInput,
+  NativeBackupZipEntry, NativeBackupZipInput, NativeBackupZipStreamEntry, NativeBackupZipWriter, probeBackupHeader,
+  readBackupZipEntries, readBackupText, readBackupZipEntry, readBackupZipText, writeBackupJson, writeBackupZip,
 } from './NativeBackupZip';
 import {
   backupAvifPreviewPath, backupImageIds, backupImagePath, copyBackupFile, removeBackupImage, stageBackupBlob,
@@ -1184,9 +1184,107 @@ function normalizeArchiveEntryPath(rawPath: string): string | null {
   return rawPath;
 }
 
+interface DirectJsonSessionsWrapper {
+  sessions?: ArchiveSession[];
+}
+
+function stripUtf8Bom(text: string): string {
+  return text.length > 0 && text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+}
+
+async function readAllBackupUtf8(input: NativeBackupZipInput): Promise<string> {
+  if (!Number.isSafeInteger(input.size) || input.size <= 0) {
+    return '';
+  }
+  if (input.size > MAX_BACKUP_ENTRY_BYTES) {
+    throw new Error('备份 JSON 文件体积超过 64 MB 的读取上限，请改用标准 ZIP 导出包。');
+  }
+  const chunks: Uint8Array[] = [];
+  let offset = 0;
+  while (offset < input.size) {
+    const len = Math.min(ARCHIVE_TEXT_READ_CHUNK, input.size - offset);
+    const part = await input.read(offset, len);
+    if (part.length <= 0) break;
+    chunks.push(part);
+    offset += part.length;
+  }
+  const merged = new Uint8Array(offset);
+  let cursor = 0;
+  for (let i = 0; i < chunks.length; i++) {
+    merged.set(chunks[i], cursor);
+    cursor += chunks[i].length;
+  }
+  return stripUtf8Bom(backupText(merged));
+}
+
+async function readDirectJsonChatBackup(input: NativeBackupZipInput,
+  onVerified?: () => Promise<void>,
+  onProgress?: (sessions: number, images: number) => void): Promise<NativeConversation[]> {
+  const rawText = (await readAllBackupUtf8(input)).trim();
+  if (!rawText) {
+    throw new Error('未在该 JSON / .nuwa 文件中找到可识别的对话记录。');
+  }
+  const parsedList: ArchiveSession[] = [];
+  try {
+    if (rawText.startsWith('[')) {
+      const arr = JSON.parse(rawText) as ArchiveSession[];
+      if (Array.isArray(arr)) {
+        for (let i = 0; i < arr.length; i++) {
+          if (arr[i] && validId(arr[i].id) && Array.isArray(arr[i].messages)) {
+            parsedList.push(arr[i]);
+          }
+        }
+      }
+    } else {
+      const obj = JSON.parse(rawText) as DirectJsonSessionsWrapper;
+      if (Array.isArray(obj.sessions)) {
+        for (let i = 0; i < obj.sessions.length; i++) {
+          const item = obj.sessions[i];
+          if (item && validId(item.id) && Array.isArray(item.messages)) {
+            parsedList.push(item);
+          }
+        }
+      } else {
+        const single = JSON.parse(rawText) as ArchiveSession;
+        if (single && validId(single.id) && Array.isArray(single.messages)) {
+          parsedList.push(single);
+        }
+      }
+    }
+  } catch {
+    throw new Error('所选 JSON / .nuwa 备份文件格式不完整或无法解析。导出包本身可重复使用，请重新下载完整文件或使用「一键迁移」。');
+  }
+  if (parsedList.length === 0) {
+    throw new Error('未在该 JSON / .nuwa 文件中找到可识别的 DeepSeek 或 Nuwa 对话记录（若为接口报错 JSON，请重新导出或使用「一键迁移」）。');
+  }
+  await onVerified?.();
+  const out: NativeConversation[] = [];
+  const seen = new Set<string>();
+  for (let i = 0; i < parsedList.length; i++) {
+    const item = parsedList[i];
+    if (seen.has(item.id)) continue;
+    try {
+      const prepared = nativeSession(item, rawText.length);
+      seen.add(item.id);
+      out.push(prepared.session);
+      onProgress?.(out.length, 0);
+    } catch {
+      // Skip malformed session without blocking remaining valid sessions.
+    }
+  }
+  if (out.length === 0) {
+    throw new Error('未在该 JSON / .nuwa 文件中找到可识别的 DeepSeek 或 Nuwa 对话记录。');
+  }
+  return out;
+}
+
 async function readChatBackup(input: NativeBackupZipInput, context?: common.UIAbilityContext,
   limit?: number, onVerified?: () => Promise<void>,
   onProgress?: (sessions: number, images: number) => void): Promise<NativeConversation[]> {
+  const headerProbe = await probeBackupHeader(input);
+  if (headerProbe.kind === 'json') {
+    return readDirectJsonChatBackup(input, onVerified, onProgress);
+  }
   const sessions: PreparedSession[] = [];
   const ids = new Set<string>();
   const loadedImagesByPath = new Map<string, ArchiveImage>();
@@ -2112,7 +2210,7 @@ export class NativeChatBackup {
     onProgress?: (sessions: number, images: number) => void): Promise<NativeConversation[] | null> {
     const options = new picker.DocumentSelectOptions();
     options.maxSelectNumber = 1;
-    options.fileSuffixFilters = ['历史备份|.zip'];
+    options.fileSuffixFilters = ['历史备份|.zip,.json,.nuwa'];
     const selected = await new picker.DocumentViewPicker(context).select(options);
     if (!selected[0]) {
       return null;

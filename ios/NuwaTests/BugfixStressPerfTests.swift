@@ -314,4 +314,73 @@ final class BugfixStressPerfTests: XCTestCase {
         )
         XCTAssertEqual(singleHits[sid]?.messageId, targetAssistantId)
     }
+
+    /// Targeted single-feature unit + perf stress test for NW-DQAPX8 archive sniffing,
+    /// direct unzipped DeepSeek JSON import, and truncated JSON array salvage on iOS.
+    func testArchiveMagicSniffDirectJsonAndTruncatedSalvagePerf() throws {
+        // 1. Verify magic-byte probing & friendly localized errors (never raw decode errors!)
+        XCTAssertEqual(DeepSeekZipImporter.probeArchiveData(Data()).kind, .empty)
+        let htmlBytes = Data("<!DOCTYPE html><html><body>403 Link Expired</body></html>".utf8)
+        XCTAssertEqual(DeepSeekZipImporter.probeArchiveData(htmlBytes).kind, .htmlOrXml)
+        XCTAssertThrowsError(try DeepSeekZipImporter.parseZipData(htmlBytes)) { err in
+            XCTAssertTrue(err.localizedDescription.contains("网页"))
+            XCTAssertTrue(err.localizedDescription.contains("可重复使用"))
+        }
+        let rarBytes = Data([0x52, 0x61, 0x72, 0x21, 0x1A, 0x07, 0x00, 0x00])
+        XCTAssertEqual(DeepSeekZipImporter.probeArchiveData(rarBytes).kind, .rar)
+        let sevenZBytes = Data([0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C, 0x00, 0x04])
+        XCTAssertEqual(DeepSeekZipImporter.probeArchiveData(sevenZBytes).kind, .sevenZip)
+
+        // 2. Build a 120-session legacy DeepSeek conversations.json with UTF-8 BOM, then truncate the tail mid-object!
+        var items: [String] = []
+        items.reserveCapacity(120)
+        for i in 1...120 {
+            let item = """
+            {"id":"conv-\(i)","title":"第\(i)卷手稿","inserted_at":"2026-12-12T10:00:00Z","updated_at":"2026-12-12T10:05:00Z","mapping":{"root":{"children":["m1"]},"m1":{"message":{"inserted_at":"2026-12-12T10:00:00Z","fragments":[{"type":"REQUEST","content":"写第\(i)章"}]},"children":["m2"]},"m2":{"message":{"inserted_at":"2026-12-12T10:01:00Z","fragments":[{"type":"RESPONSE","content":"第\(i)章雨夜正文内容。"}]},"children":[]}}}
+            """
+            items.append(item)
+        }
+        let fullJsonStr = "[" + items.joined(separator: ",") + "]"
+        var bomJson = Data([0xEF, 0xBB, 0xBF])
+        bomJson.append(Data(fullJsonStr.utf8))
+        XCTAssertEqual(DeepSeekZipImporter.probeArchiveData(bomJson).kind, .json)
+
+        // Direct intact BOM JSON -> all 120 sessions imported directly!
+        let directFull = DeepSeekZipImporter.parseDirectJsonData(bomJson)
+        XCTAssertEqual(directFull.count, 120)
+
+        // Truncate last 90 bytes (breaking the 120th session mid-JSON!) -> MUST salvage 119 sessions!
+        let truncatedJson = Data(bomJson.prefix(bomJson.count - 90))
+        let salvaged = DeepSeekZipImporter.parseDirectJsonData(truncatedJson)
+        XCTAssertEqual(salvaged.count, 119)
+
+        // 3. Perf stress: 20,000 probes + 30x 120-session truncated JSON salvage
+        let probeSamples = [Data(), htmlBytes, rarBytes, sevenZBytes, bomJson]
+        let tProbe0 = DispatchTime.now().uptimeNanoseconds
+        var probeAcc = 0
+        for idx in 0..<20_000 {
+            let k = DeepSeekZipImporter.probeArchiveData(probeSamples[idx % probeSamples.count]).kind
+            if k == .json { probeAcc += 1 }
+        }
+        let probeMs = Double(DispatchTime.now().uptimeNanoseconds - tProbe0) / 1_000_000.0
+
+        var salvageNanos: [UInt64] = []
+        salvageNanos.reserveCapacity(30)
+        for _ in 0..<30 {
+            let t0 = DispatchTime.now().uptimeNanoseconds
+            let res = DeepSeekZipImporter.parseDirectJsonData(truncatedJson)
+            salvageNanos.append(DispatchTime.now().uptimeNanoseconds - t0)
+            XCTAssertEqual(res.count, 119)
+        }
+        salvageNanos.sort()
+        let p50 = percentileMs(salvageNanos, p: 0.50)
+        let p99 = percentileMs(salvageNanos, p: 0.99)
+        print(String(format: "[PERF][iOS ArchiveSniff+Salvage] probes20k=%.2fms (json=%d) | salvage119Sessions30x p50=%.2fms p99=%.2fms", probeMs, probeAcc, p50, p99))
+        XCTAssertLessThan(probeMs, 500.0)
+        #if DEBUG
+        XCTAssertLessThan(p99, 250.0)
+        #else
+        XCTAssertLessThan(p99, 80.0)
+        #endif
+    }
 }

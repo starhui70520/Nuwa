@@ -2,6 +2,15 @@ import { util } from '@kit.ArkTS';
 import { zlib } from '@kit.BasicServicesKit';
 import { yieldNativeTurn } from './NativeDevicePerf';
 
+export type BackupHeaderKind = 'empty' | 'zip' | 'zip_with_preamble' | 'json' | 'html' | 'rar' | '7z' | 'unknown';
+
+export interface BackupHeaderProbe {
+  kind: BackupHeaderKind;
+  sizeBytes: number;
+  magicHex: string;
+  zipStartOffset: number;
+}
+
 export interface NativeBackupZipEntry {
   name: string;
   data: Uint8Array;
@@ -109,7 +118,168 @@ export function backupZipChecksum(data: Uint8Array): number {
 }
 
 function invalidZip(): never {
-  throw new Error('历史备份 ZIP 格式无效或文件不完整。');
+  throw new Error('该导出压缩包不完整或已损坏（无法读取尾部目录，常见于下载中断或文件截断）。导出包本身可重复使用，请重新下载完整 ZIP 或使用「一键迁移」。');
+}
+
+function toHexByte(b: number): string {
+  const digits = '0123456789abcdef';
+  return digits[(b >>> 4) & 0x0f] + digits[b & 0x0f];
+}
+
+export function formatBackupHeaderDiagnostic(probe: BackupHeaderProbe): string {
+  return 'size=' + probe.sizeBytes.toString() + ' type=' + probe.kind + ' magic=' + probe.magicHex;
+}
+
+export async function probeBackupHeader(input: NativeBackupZipInput): Promise<BackupHeaderProbe> {
+  const size = Number.isSafeInteger(input.size) && input.size > 0 ? input.size : 0;
+  if (size <= 0) {
+    return { kind: 'empty', sizeBytes: 0, magicHex: '', zipStartOffset: 0 };
+  }
+  const headLen = Math.min(size, 512);
+  const head = await input.read(0, headLen);
+  if (head.length <= 0) {
+    return { kind: 'empty', sizeBytes: 0, magicHex: '', zipStartOffset: 0 };
+  }
+  let magicHex = '';
+  const magicCount = Math.min(head.length, 8);
+  for (let i = 0; i < magicCount; i++) {
+    magicHex += toHexByte(head[i]);
+  }
+  if (head.length >= 4 && head[0] === 0x50 && head[1] === 0x4b &&
+    ((head[2] === 0x03 && head[3] === 0x04) || (head[2] === 0x05 && head[3] === 0x06))) {
+    return { kind: 'zip', sizeBytes: size, magicHex: magicHex, zipStartOffset: 0 };
+  }
+  if (head.length >= 4 && head[0] === 0x52 && head[1] === 0x61 && head[2] === 0x72 && head[3] === 0x21) {
+    return { kind: 'rar', sizeBytes: size, magicHex: magicHex, zipStartOffset: 0 };
+  }
+  if (head.length >= 6 && head[0] === 0x37 && head[1] === 0x7a && head[2] === 0xbc &&
+    head[3] === 0xaf && head[4] === 0x27 && head[5] === 0x1c) {
+    return { kind: '7z', sizeBytes: size, magicHex: magicHex, zipStartOffset: 0 };
+  }
+
+  let idx = 0;
+  if (head.length >= 3 && head[0] === 0xef && head[1] === 0xbb && head[2] === 0xbf) {
+    idx = 3;
+  }
+  while (idx < head.length && (head[idx] === 0x20 || head[idx] === 0x09 || head[idx] === 0x0a || head[idx] === 0x0d)) {
+    idx++;
+  }
+  if (idx < head.length) {
+    const ch = head[idx];
+    if (ch === 0x7b || ch === 0x5b) { // '{' or '['
+      return { kind: 'json', sizeBytes: size, magicHex: magicHex, zipStartOffset: 0 };
+    }
+    if (ch === 0x3c) { // '<'
+      const end = Math.min(head.length, idx + 64);
+      let snippet = '';
+      for (let i = idx; i < end; i++) {
+        snippet += String.fromCharCode(head[i]);
+      }
+      const lower = snippet.toLowerCase();
+      if (lower.startsWith('<!doctype') || lower.startsWith('<html') || lower.startsWith('<head') ||
+        lower.startsWith('<body') || lower.startsWith('<?xml') || lower.startsWith('<error') ||
+        lower.startsWith('<script')) {
+        return { kind: 'html', sizeBytes: size, magicHex: magicHex, zipStartOffset: 0 };
+      }
+    }
+  }
+
+  // Scan up to 256 KB for embedded PK\x03\x04 local header (preamble / SFX / wrapper prefix)
+  const scanLimit = Math.min(size, 256 * 1024);
+  if (scanLimit >= 4) {
+    const scanChunk = await input.read(0, scanLimit);
+    for (let i = 0; i <= scanChunk.length - 4; i++) {
+      if (scanChunk[i] === 0x50 && scanChunk[i + 1] === 0x4b &&
+        scanChunk[i + 2] === 0x03 && scanChunk[i + 3] === 0x04) {
+        return {
+          kind: i === 0 ? 'zip' : 'zip_with_preamble',
+          sizeBytes: size,
+          magicHex: magicHex,
+          zipStartOffset: i,
+        };
+      }
+    }
+  }
+  return { kind: 'unknown', sizeBytes: size, magicHex: magicHex, zipStartOffset: 0 };
+}
+
+/**
+ * Sequential local-header (`PK\x03\x04`) fallback scanner used when a ZIP archive's tail / EOCD
+ * is truncated or followed by >64KB trailing garbage bytes.
+ */
+async function scanLocalDirectoryFallback(input: NativeBackupZipInput, startOffset: number,
+  limit?: number): Promise<ZipDirectory> {
+  const entries: DirectoryEntry[] = [];
+  const names = new Set<string>();
+  let cursor = startOffset;
+  let total = 0;
+  let lastYieldAt = Date.now();
+  while (cursor + 30 <= input.size) {
+    if (entries.length > 0 && (entries.length & 0x3f) === 0 && Date.now() - lastYieldAt >= 16) {
+      await yieldNativeTurn();
+      lastYieldAt = Date.now();
+    }
+    const header = await input.read(cursor, 30);
+    if (header.length < 30) break;
+    const view = viewOf(header);
+    if (view.getUint32(0, true) !== LOCAL_HEADER) break;
+    const flags = view.getUint16(6, true);
+    const method = view.getUint16(8, true);
+    const crc = view.getUint32(14, true);
+    const compressedSize = view.getUint32(18, true);
+    const size = view.getUint32(22, true);
+    const nameLen = view.getUint16(26, true);
+    const extraLen = view.getUint16(28, true);
+    const nameStart = cursor + 30;
+    const payloadStart = nameStart + nameLen + extraLen;
+    if (!nameLen || payloadStart > input.size || (method !== STORED && method !== DEFLATE) ||
+      size === ZIP64_SIZE || compressedSize === ZIP64_SIZE) {
+      break;
+    }
+    if ((flags & DESCRIPTOR_FLAG) !== 0 && compressedSize === 0 && size === 0) {
+      break;
+    }
+    const payloadEnd = payloadStart + compressedSize;
+    if (payloadEnd < payloadStart || payloadEnd > input.size) {
+      break;
+    }
+    const nameBytes = await input.read(nameStart, nameLen);
+    if (nameBytes.length < nameLen) break;
+    let name: string;
+    try {
+      name = backupPath(backupText(nameBytes));
+    } catch {
+      break;
+    }
+    const identity = name.endsWith('/') ? name.slice(0, -1) : name;
+    if (!names.has(identity) && !(method === STORED && compressedSize !== size)) {
+      names.add(identity);
+      entries.push({
+        name: name,
+        nameBytes: nameBytes,
+        flags: flags,
+        method: method,
+        crc: crc,
+        compressedSize: compressedSize,
+        size: size,
+        offset: cursor,
+      });
+      total += size;
+      if (limit !== undefined && total > limit) {
+        return tooLarge();
+      }
+    }
+    cursor = payloadEnd;
+    if ((flags & DESCRIPTOR_FLAG) !== 0 && cursor + 12 <= input.size) {
+      const desc = await input.read(cursor, Math.min(16, input.size - cursor));
+      if (desc.length >= 16 && viewOf(desc).getUint32(0, true) === DESCRIPTOR_HEADER) {
+        cursor += 16;
+      } else {
+        cursor += 12;
+      }
+    }
+  }
+  return { entries: entries, offset: cursor };
 }
 
 function tooLarge(): never {
@@ -499,6 +669,16 @@ export async function readBackupZipText(entry: NativeBackupZipStreamEntry,
 }
 export async function readBackupZipEntries(input: NativeBackupZipInput,
   visit: (entry: NativeBackupZipStreamEntry) => Promise<void>, limit?: number): Promise<void> {
+  const probe = await probeBackupHeader(input);
+  if (probe.kind === 'empty') {
+    throw new Error('所选文件为空（0 字节），可能尚未从云盘或微信完整下载到本地。导出包本身可重复使用，请完整下载后再导入。');
+  }
+  if (probe.kind === 'html') {
+    throw new Error('所选文件实际是网页或错误提示页（常见于 DeepSeek 导出链接过期后被浏览器存为 .zip）。导出包本身可重复使用，请重新下载完整 ZIP 或使用「一键迁移」。');
+  }
+  if (probe.kind === 'rar' || probe.kind === '7z') {
+    throw new Error('暂不支持 RAR / 7z 压缩包，请导入原始 .zip 导出包，或解压后直接导入里面的 JSON 备份文件。');
+  }
   if (!Number.isSafeInteger(input.size) || input.size < 22) {
     return invalidZip();
   }
@@ -508,7 +688,28 @@ export async function readBackupZipEntries(input: NativeBackupZipInput,
   if (limit !== undefined && input.size > limit) {
     return tooLarge();
   }
-  const directory = await readDirectory(input, limit);
+  let directory: ZipDirectory;
+  if (probe.kind === 'zip_with_preamble') {
+    directory = await scanLocalDirectoryFallback(input, probe.zipStartOffset, limit);
+    if (directory.entries.length === 0) {
+      return invalidZip();
+    }
+  } else {
+    try {
+      directory = await readDirectory(input, limit);
+    } catch (dirErr) {
+      if (probe.kind === 'zip') {
+        const salvaged = await scanLocalDirectoryFallback(input, 0, limit);
+        if (salvaged.entries.length > 0) {
+          directory = salvaged;
+        } else {
+          throw dirErr as Error;
+        }
+      } else {
+        throw dirErr as Error;
+      }
+    }
+  }
   const sharedInflateOutput = new ArrayBuffer(CHUNK_BYTES);
   for (let i = 0; i < directory.entries.length; i++) {
     const entry = directory.entries[i];

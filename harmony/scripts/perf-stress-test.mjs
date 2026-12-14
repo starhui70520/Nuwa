@@ -95,6 +95,15 @@ async function bundleHarmonyModules(tempDir) {
       clearNativeTokenEstimateCache,
     } from ${JSON.stringify(join(nativeDir, 'NativeContextCompaction.ets'))};
     export { describeNativeReplyFailure } from ${JSON.stringify(join(nativeDir, 'NativeReplyNotice.ets'))};
+    export {
+      probeBackupHeader,
+      formatBackupHeaderDiagnostic,
+      readBackupZip,
+      writeBackupZip,
+      memoryBackupInput,
+      backupUtf8,
+      backupText,
+    } from ${JSON.stringify(join(nativeDir, 'NativeBackupZip.ets'))};
   `)
 
   const outFile = 'harmony-perf-bundle.mjs'
@@ -440,6 +449,96 @@ async function runSuite() {
         `4-file wiring verified + 100,000 mode evaluations in ${evalMs.toFixed(2)}ms (acc=${acc})`,
         true,
         { evaluations: 100000, elapsedMs: Number(evalMs.toFixed(2)) },
+      )
+    }
+
+    // -----------------------------------------------------------------------
+    // 6. Fix #8 (NW-DQAPX8): Magic-Byte Archive Sniffing + Truncated/Trailing-Junk ZIP Salvage
+    // -----------------------------------------------------------------------
+    {
+      const emptyProbe = await mod.probeBackupHeader(mod.memoryBackupInput(new Uint8Array(0)))
+      assert.equal(emptyProbe.kind, 'empty')
+
+      const htmlBytes = mod.backupUtf8('<!DOCTYPE html><html><body>403 Expired Download Link</body></html>')
+      const htmlProbe = await mod.probeBackupHeader(mod.memoryBackupInput(htmlBytes))
+      assert.equal(htmlProbe.kind, 'html')
+      await assert.rejects(
+        () => mod.readBackupZip(htmlBytes),
+        (err) => err && String(err.message).includes('网页') && String(err.message).includes('可重复使用'),
+      )
+
+      const rarProbe = await mod.probeBackupHeader(mod.memoryBackupInput(new Uint8Array([0x52, 0x61, 0x72, 0x21, 0x1a, 0x07])))
+      assert.equal(rarProbe.kind, 'rar')
+
+      const bomJson = new Uint8Array([0xef, 0xbb, 0xbf, ...mod.backupUtf8('[{"id":"s1","messages":[]}]')])
+      const jsonProbe = await mod.probeBackupHeader(mod.memoryBackupInput(bomJson))
+      assert.equal(jsonProbe.kind, 'json')
+
+      // Build a real 40-session Nuwa v3 ZIP, then test BOTH:
+      // (a) Truncated tail (central directory + EOCD completely stripped!)
+      // (b) 128 KB trailing garbage bytes (simulating overwritten file!)
+      const zipEntries = [
+        { name: 'manifest.json', data: mod.backupUtf8('{"export_format_version":3}') },
+      ]
+      for (let i = 1; i <= 40; i++) {
+        zipEntries.push({
+          name: `chat_sessions/session-${i}.json`,
+          data: mod.backupUtf8(JSON.stringify({ id: `session-${i}`, title: `章节 ${i}`, messages: [] })),
+        })
+      }
+      const validZip = mod.writeBackupZip(zipEntries)
+
+      // Locate central directory start (`PK\x01\x02` = 0x02014b50) and chop it off!
+      let cdPos = -1
+      for (let i = 0; i <= validZip.length - 4; i++) {
+        if (validZip[i] === 0x50 && validZip[i + 1] === 0x4b && validZip[i + 2] === 0x01 && validZip[i + 3] === 0x02) {
+          cdPos = i
+          break
+        }
+      }
+      assert.ok(cdPos > 100, 'Must locate central directory offset')
+      const truncatedZip = validZip.slice(0, cdPos)
+      const rescuedTruncated = await mod.readBackupZip(truncatedZip)
+      assert.equal(rescuedTruncated.length, 41, 'Sequential local-header salvage must rescue all 41 entries when EOCD is missing')
+
+      // Append 128 KB trailing garbage (> 64KB EOCD scan window!)
+      const trailingJunkZip = new Uint8Array(validZip.length + 128 * 1024)
+      trailingJunkZip.set(validZip, 0)
+      const rescuedTrailing = await mod.readBackupZip(trailingJunkZip)
+      assert.equal(rescuedTrailing.length, 41, 'Must rescue all 41 entries even with >64KB trailing garbage')
+
+      // Perf stress: 10,000 header probes + 50x truncated 41-entry ZIP salvages
+      const samples = [
+        mod.memoryBackupInput(new Uint8Array(0)),
+        mod.memoryBackupInput(htmlBytes),
+        mod.memoryBackupInput(bomJson),
+        mod.memoryBackupInput(validZip),
+      ]
+      const tProbe0 = performance.now()
+      let jsonHits = 0
+      for (let i = 0; i < 10000; i++) {
+        const p = await mod.probeBackupHeader(samples[i % samples.length])
+        if (p.kind === 'json') jsonHits++
+      }
+      const probeMs = performance.now() - tProbe0
+
+      const salvageTimes = []
+      for (let i = 0; i < 50; i++) {
+        const t0 = performance.now()
+        const out = await mod.readBackupZip(truncatedZip)
+        salvageTimes.push(performance.now() - t0)
+        assert.equal(out.length, 41)
+      }
+      salvageTimes.sort((a, b) => a - b)
+      const salvP50 = percentileMs(salvageTimes, 0.50)
+      const salvP99 = percentileMs(salvageTimes, 0.99)
+      assert.ok(probeMs < 250, `10k header probes must stay <250ms (was ${probeMs.toFixed(2)}ms)`)
+      assert.ok(salvP99 < 25, `41-entry truncated ZIP salvage p99 must stay <25ms (was ${salvP99.toFixed(2)}ms)`)
+      record(
+        'Fix#8 ArchiveSniff+Salvage',
+        `10k probes=${probeMs.toFixed(2)}ms (json=${jsonHits}) | 41-entry truncated+128KB-junk ZIP salvage50x p50=${salvP50.toFixed(2)}ms p99=${salvP99.toFixed(2)}ms`,
+        true,
+        { probe10kMs: Number(probeMs.toFixed(2)), salvageP50Ms: Number(salvP50.toFixed(3)), salvageP99Ms: Number(salvP99.toFixed(3)) },
       )
     }
 

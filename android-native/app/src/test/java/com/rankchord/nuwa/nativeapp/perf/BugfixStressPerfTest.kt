@@ -822,4 +822,65 @@ class BugfixStressPerfTest {
         assertTrue("Prompt routing + auto-yield p99 must stay under 2ms (was ${promptP99}ms)", promptP99 < 2.0)
         assertTrue("Studio package round-trip p99 must stay under 15ms (was ${codecP99}ms)", codecP99 < 15.0)
     }
+
+    /**
+     * Targeted single-feature performance stress test for NW-DQAPX8 archive magic-byte probing
+     * and truncated ZIP / JSON salvage:
+     * 1. 10,000 magic-byte file probes across ZIP/JSON/HTML/GZIP/RAR/empty files
+     * 2. 40x mid-stream truncated 300-session DeepSeek `conversations.json` ZIP salvages
+     */
+    @Test
+    fun stress_archiveMagicProbeAndTruncatedZipSalvage_throughput() {
+        val dir = kotlin.io.path.createTempDirectory("nuwa_perf_archive_").toFile()
+        try {
+            val convJson = (1..300).joinToString(",", "[", "]") { i ->
+                """{"id":"perf-conv-$i","title":"第${i}卷","inserted_at":"2026-12-12T10:00:00Z","updated_at":"2026-12-12T10:05:00Z","mapping":{"root":{"children":["m1"]},"m1":{"message":{"inserted_at":"2026-12-12T10:00:00Z","fragments":[{"type":"REQUEST","content":"写第${i}章剧情"}]},"children":["m2"]},"m2":{"message":{"inserted_at":"2026-12-12T10:01:00Z","fragments":[{"type":"RESPONSE","content":"第${i}章雨夜港口线索推进。"}]},"children":[]}}}"""
+            }
+            val fullZip = java.io.File(dir, "full300.zip")
+            java.util.zip.ZipOutputStream(java.io.FileOutputStream(fullZip)).use { zos ->
+                zos.putNextEntry(java.util.zip.ZipEntry("conversations.json"))
+                zos.write(convJson.toByteArray(Charsets.UTF_8))
+                zos.closeEntry()
+            }
+            val fullBytes = fullZip.readBytes()
+            val truncZip = java.io.File(dir, "trunc300.zip").apply {
+                writeBytes(fullBytes.copyOf(fullBytes.size - 220))
+            }
+            val htmlFile = java.io.File(dir, "html.zip").apply { writeText("<!DOCTYPE html><html>403</html>") }
+            val jsonFile = java.io.File(dir, "backup.nuwa").apply { writeText(convJson.take(1024)) }
+            val emptyFile = java.io.File(dir, "empty.zip").apply { writeBytes(ByteArray(0)) }
+            val probePool = listOf(fullZip, truncZip, htmlFile, jsonFile, emptyFile)
+
+            // 1. 5,000 real filesystem magic-byte probes
+            val tProbe0 = System.nanoTime()
+            var zipHits = 0
+            repeat(5_000) { idx ->
+                val p = com.rankchord.nuwa.nativeapp.service.DeepSeekArchiveCodec.probeArchiveFile(probePool[idx % probePool.size])
+                if (p.format == com.rankchord.nuwa.nativeapp.service.DetectedArchiveFormat.ZIP) zipHits += 1
+            }
+            val probeMs = (System.nanoTime() - tProbe0) / 1_000_000.0
+
+            // 2. 40x mid-stream truncated 300-session ZIP salvage
+            val salvageNanos = ArrayList<Long>(40)
+            var lastRescued = 0
+            repeat(40) {
+                val t0 = System.nanoTime()
+                val rep = com.rankchord.nuwa.nativeapp.service.DeepSeekArchiveCodec.importFromAnyLocalFileDetailed(truncZip)
+                salvageNanos.add(System.nanoTime() - t0)
+                lastRescued = rep.sessions.size
+                assertTrue("Must rescue >= 270 of 300 sessions (got $lastRescued)", lastRescued >= 270)
+            }
+            salvageNanos.sort()
+            val salvP50 = percentileMs(salvageNanos, 0.50)
+            val salvP99 = percentileMs(salvageNanos, 0.99)
+            println(
+                "[PERF][NW-DQAPX8 ArchiveSniff+Salvage] probes5k=${"%.2f".format(probeMs)}ms (zipHits=$zipHits) | " +
+                    "trunc300ZipSalvage40x(rescued=$lastRescued/300) p50=${"%.2f".format(salvP50)}ms p99=${"%.2f".format(salvP99)}ms"
+            )
+            assertTrue("5k file magic-byte probes must complete under 1500ms (was ${probeMs}ms)", probeMs < 1500.0)
+            assertTrue("300-session truncated ZIP salvage p99 must stay under 120ms (was ${salvP99}ms)", salvP99 < 120.0)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }

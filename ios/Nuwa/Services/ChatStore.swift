@@ -3231,20 +3231,37 @@ final class ChatStore: ObservableObject {
             let accessed = url.startAccessingSecurityScopedResource()
             defer { if accessed { url.stopAccessingSecurityScopedResource() } }
             let data = try Data(contentsOf: url, options: .mappedIfSafe)
-            if DeepSeekZipImporter.isZipData(data) {
-                return try DeepSeekZipImporter.parseZipData(data) { sessionsCount, imagesCount in
-                    Task { @MainActor [weak self] in
-                        self?.importProgress = ImportProgress(phase: .reading, sessions: sessionsCount, images: imagesCount)
+            let probe = DeepSeekZipImporter.probeArchiveData(data)
+            let diag = DeepSeekZipImporter.formatDiagnostic(url: url, probe: probe)
+            do {
+                switch probe.kind {
+                case .empty:
+                    throw DeepSeekZipError.emptyFile
+                case .htmlOrXml:
+                    throw DeepSeekZipError.htmlOrErrorPage
+                case .rar:
+                    throw DeepSeekZipError.unsupportedArchiveFormat("RAR")
+                case .sevenZip:
+                    throw DeepSeekZipError.unsupportedArchiveFormat("7z")
+                case .zip, .zipWithPreamble:
+                    return try DeepSeekZipImporter.parseZipData(data) { sessionsCount, imagesCount in
+                        Task { @MainActor [weak self] in
+                            self?.importProgress = ImportProgress(phase: .reading, sessions: sessionsCount, images: imagesCount)
+                        }
                     }
+                case .json:
+                    let direct = DeepSeekZipImporter.parseDirectJsonData(data)
+                    guard !direct.isEmpty else { throw DeepSeekZipError.noSessionsFound }
+                    return direct
+                case .unknown:
+                    throw DeepSeekZipError.invalidArchive
                 }
-            }
-            let decoder = JSONDecoder()
-            decoder.dateDecodingStrategy = .iso8601
-            let archive = try decoder.decode(NuwaBackupArchive.self, from: data)
-            return archive.sessions.map { session in
-                var normalized = session
-                normalized.ensureTreeNormalized()
-                return normalized
+            } catch {
+                let errText = error.localizedDescription
+                Task { @MainActor in
+                    AppLogStore.shared.record(.error, source: "import.file", message: "\(diag) | \(errText)")
+                }
+                throw error
             }
         }.value
         let current = importProgress
