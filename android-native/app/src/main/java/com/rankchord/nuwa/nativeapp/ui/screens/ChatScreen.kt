@@ -1898,6 +1898,7 @@ private fun ChatMainSurface(
                             if (state.settings.isUsingRankAIFree) onOpenSettings(SettingsPage.BALANCE)
                             else onOpenUrl(NuwaDefaults.DEEPSEEK_TOP_UP_URL)
                         },
+                        onOpenCharacterCard = { card -> onOpenCharacterHub(card) },
                     )
                 }
             }
@@ -2627,6 +2628,7 @@ private fun ChatTimelinePane(
     onOpenUrl: (String) -> Unit,
     onOpenApiKeySettings: () -> Unit,
     onOpenTopUp: () -> Unit,
+    onOpenCharacterCard: (CharacterCard) -> Unit = {},
 ) {
     val palette = LocalNuwaPalette.current
     val visualTier = com.rankchord.nuwa.nativeapp.ui.theme.LocalNuwaVisualTier.current
@@ -3767,6 +3769,9 @@ private fun ChatTimelinePane(
                         speakingMessageId = speakingMessageId,
                         showActions = showActions,
                         blinkAlphaProvider = bubbleBlinkProvider,
+                        onTapAvatar = {
+                            activeCharacter?.let(onOpenCharacterCard)
+                        },
                         onTapBubble = {
                             focusManager.clearFocus(force = true)
                             keyboard?.hide()
@@ -3809,6 +3814,7 @@ private fun ChatTimelinePane(
                         character = activeCharacter,
                         showAvatar = row.showAvatar,
                         topPadding = row.topPadding,
+                        onTapAvatar = { activeCharacter?.let(onOpenCharacterCard) },
                     )
                 }
             }
@@ -5506,6 +5512,7 @@ private fun CharacterBubbleRow(
     speakingMessageId: String?,
     showActions: Boolean,
     blinkAlphaProvider: (() -> Float)?,
+    onTapAvatar: () -> Unit = {},
     onTapBubble: () -> Unit,
     onLongPressBubble: () -> Unit,
     onCopyBubble: () -> Unit,
@@ -5584,7 +5591,10 @@ private fun CharacterBubbleRow(
                     preset = charPreset,
                     avatarUri = charAvatarUri,
                     size = avatarSize,
-                    modifier = Modifier.padding(top = 1.dp),
+                    modifier = Modifier
+                        .padding(top = 1.dp)
+                        .clip(CircleShape)
+                        .clickable(enabled = character != null, onClick = onTapAvatar),
                 )
             } else {
                 Spacer(modifier = Modifier.width(avatarSize))
@@ -5743,6 +5753,7 @@ private fun CharacterTypingBubbleRow(
     character: CharacterCard?,
     showAvatar: Boolean,
     topPadding: Dp,
+    onTapAvatar: () -> Unit = {},
 ) {
     val palette = LocalNuwaPalette.current
     val avatarSize = 34.dp
@@ -5784,6 +5795,9 @@ private fun CharacterTypingBubbleRow(
                 preset = charPreset,
                 avatarUri = charAvatarUri,
                 size = avatarSize,
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .clickable(enabled = character != null, onClick = onTapAvatar),
             )
         } else {
             Spacer(modifier = Modifier.width(avatarSize))

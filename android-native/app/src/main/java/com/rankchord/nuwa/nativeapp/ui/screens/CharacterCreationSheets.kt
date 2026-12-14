@@ -63,7 +63,15 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Switch
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -652,6 +660,11 @@ fun NewInCreationGroupChoiceDialog(
 
 // MARK: - 3. Character Card Hub & Editor Sheet (名称 / 头像 / 性格 / 设定 / 角色记忆)
 
+private val BlockSheetSwipeNestedScroll = object : NestedScrollConnection {
+    override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset = available
+    override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity = available
+}
+
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun CharacterStudioSheet(
@@ -706,14 +719,17 @@ fun CharacterStudioSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
+        dragHandle = null,
         containerColor = palette.sheetBg,
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .fillMaxHeight(0.90f)
+                .fillMaxHeight(0.92f)
+                .nestedScroll(BlockSheetSwipeNestedScroll)
+                .pointerInput(Unit) { detectVerticalDragGestures { _, _ -> } }
                 .navigationBarsPadding()
-                .padding(horizontal = 16.dp),
+                .padding(top = 16.dp, start = 16.dp, end = 16.dp),
         ) {
             if (editingCardId == null) {
                 // Character Roster List View
@@ -757,6 +773,16 @@ fun CharacterStudioSheet(
                         ) {
                             Icon(Icons.Rounded.PersonAdd, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
                             Text("新建角色", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
+                        }
+                        Box(
+                            modifier = Modifier
+                                .size(32.dp)
+                                .clip(CircleShape)
+                                .background(if (palette.isDark) Color(0x1EFFFFFF) else Color(0x0D000000))
+                                .clickable(onClick = onDismiss),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(Icons.Rounded.Close, contentDescription = "关闭", tint = palette.labelSecondary, modifier = Modifier.size(17.dp))
                         }
                     }
                 }
@@ -948,13 +974,16 @@ fun CharacterStudioSheet(
                     TextButton(onClick = {
                         if (initialEditingCharacter != null || createNewImmediately) onDismiss() else editingCardId = null
                     }) {
-                        Text("返回列表")
+                        Text(if (initialEditingCharacter != null || createNewImmediately) "关闭" else "返回列表")
                     }
                     Text(
                         text = if (isNew) "创建角色卡" else "编辑角色卡 · ${liveEditingCard.name}",
                         fontSize = 16.5.sp,
                         fontWeight = FontWeight.Bold,
                         color = palette.labelPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f).padding(horizontal = 4.dp),
                     )
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         if (!isNew) {
@@ -1616,14 +1645,17 @@ fun CreationGroupWorldbookSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
+        dragHandle = null,
         containerColor = palette.sheetBg,
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .fillMaxHeight(0.92f)
+                .nestedScroll(BlockSheetSwipeNestedScroll)
+                .pointerInput(Unit) { detectVerticalDragGestures { _, _ -> } }
                 .navigationBarsPadding()
-                .padding(horizontal = 16.dp),
+                .padding(top = 16.dp, start = 16.dp, end = 16.dp),
         ) {
             // Header
             Row(
@@ -1646,8 +1678,8 @@ fun CreationGroupWorldbookSheet(
                         color = palette.labelSecondary,
                     )
                 }
-                if (liveGroup != null) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    if (liveGroup != null) {
                         Icon(
                             imageVector = Icons.Rounded.Delete,
                             contentDescription = "删除项目",
@@ -1668,6 +1700,16 @@ fun CreationGroupWorldbookSheet(
                         ) {
                             Text("开启项目会话", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
                         }
+                    }
+                    Box(
+                        modifier = Modifier
+                            .size(32.dp)
+                            .clip(CircleShape)
+                            .background(if (palette.isDark) Color(0x1EFFFFFF) else Color(0x0D000000))
+                            .clickable(onClick = onDismiss),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(Icons.Rounded.Close, contentDescription = "关闭", tint = palette.labelSecondary, modifier = Modifier.size(17.dp))
                     }
                 }
             }
@@ -2437,7 +2479,15 @@ fun RoleCreationWelcomeOverlay(
             when (binding.mode) {
                 SessionRoleMode.CHARACTER_CHAT -> {
                     val charCard = studioState.characterById(binding.characterId) ?: return@Box
-                    CharacterAvatarBadge(name = charCard.name, preset = charCard.avatarPreset, avatarUri = charCard.avatarUri, size = 64.dp)
+                    CharacterAvatarBadge(
+                        name = charCard.name,
+                        preset = charCard.avatarPreset,
+                        avatarUri = charCard.avatarUri,
+                        size = 64.dp,
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .clickable { onOpenCharacterCard(charCard) },
+                    )
                     Text(charCard.name, fontSize = 20.sp, fontWeight = FontWeight.Bold, color = palette.labelPrimary)
                     Text(
                         text = charCard.combinedPersona,
