@@ -476,7 +476,7 @@ fun Modifier.nuwaTactilePress(
     pressedScale: Float = 0.91f,
     pressedAlpha: Float = 0.84f,
 ): Modifier = composed {
-    if (!enabled || NuwaDevicePerf.isAnimationsDisabled()) {
+    if (!enabled || LocalNuwaVisualTier.current == NuwaVisualTier.SMOOTH || NuwaDevicePerf.isAnimationsDisabled()) {
         return@composed this
     }
     val scope = rememberCoroutineScope()

@@ -31,6 +31,12 @@ data class CharacterDialogueOutcome(
     val elapsedMs: Long,
 )
 
+data class StreamingCharacterBubbles(
+    val committedBubbles: List<String>,
+    val activeBubble: String?,
+    val showTypingIndicator: Boolean,
+)
+
 /**
  * Character Dialogue API, Character Memory Extractor, and Protocol-Agnostic Creation Director Orchestrator.
  *
@@ -50,6 +56,198 @@ object CharacterCreationService {
     private val KNOWLEDGE_TAG_REGEX = Regex("""<knowledge>([\s\S]*?)</knowledge>""", RegexOption.IGNORE_CASE)
     private val PROMPT_TAG_REGEX = Regex("""<prompt>([\s\S]*?)</prompt>""", RegexOption.IGNORE_CASE)
 
+    private val EXPLICIT_STYLE_OVERRIDE_REGEX = Regex(
+        """(字数|字以上|字以内|字左右|动作描写|心理描写|环境描写|神态描写|括号描写|星号|旁白|小说体|小说风格|小说笔法|剧本|细腻描写|回复格式|输出格式|书信体|文言|古风长文|详细展开|写长一点|写一段剧情|演一段)""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val NARRATION_CUE_REGEX = Regex("""(\*[^*\n]{2,60}\*|[（(][^（）()\n]{4,60}[）)])""")
+    private val MARKDOWN_STRUCTURAL_LINE_REGEX = Regex("""^\s*(#{1,6}\s|[-*+]\s|\d+\.\s|>\s|\|.*\||---+|===+|\*\*\*+)""")
+
+    /**
+     * Automatically detects whether the user's character card persona or current message explicitly
+     * requests custom length, action/scene narration, or novel/script formatting so our default
+     * WeChat/LINE short-message rules silently yield with zero prompt conflict.
+     */
+    internal fun hasExplicitStyleOrFormatOverride(
+        persona: String,
+        latestUserMessage: String = "",
+    ): Boolean {
+        if (EXPLICIT_STYLE_OVERRIDE_REGEX.containsMatchIn(persona)) return true
+        val trimmedUser = latestUserMessage.trim()
+        if (trimmedUser.isEmpty()) return false
+        if (EXPLICIT_STYLE_OVERRIDE_REGEX.containsMatchIn(trimmedUser)) return true
+        if (trimmedUser.length >= 120) return true
+        if (NARRATION_CUE_REGEX.containsMatchIn(trimmedUser)) return true
+        return false
+    }
+
+    /**
+     * Splits a character 1v1 chat reply into natural LINE/WeChat-style message bubbles.
+     * Preserves fenced code blocks, Markdown tables, and structured lists intact; splits casual
+     * multi-paragraph or short multi-line conversational utterances into distinct bubbles.
+     */
+    internal fun splitCharacterChatBubbles(text: String): List<String> {
+        val normalized = text.replace("\r\n", "\n").replace('\r', '\n').trim()
+        if (normalized.isEmpty()) return emptyList()
+
+        // First segment into top-level chunks while keeping fenced code blocks intact
+        val rawChunks = mutableListOf<String>()
+        val cur = StringBuilder()
+        var inCodeFence = false
+        val lines = normalized.split('\n')
+        for (line in lines) {
+            val trimmed = line.trim()
+            if (trimmed.startsWith("```")) {
+                if (!inCodeFence) {
+                    if (cur.isNotBlank()) {
+                        rawChunks.add(cur.toString().trim())
+                        cur.clear()
+                    }
+                    inCodeFence = true
+                    cur.append(line).append('\n')
+                } else {
+                    cur.append(line)
+                    rawChunks.add(cur.toString().trim())
+                    cur.clear()
+                    inCodeFence = false
+                }
+                continue
+            }
+            if (inCodeFence) {
+                cur.append(line).append('\n')
+                continue
+            }
+            if (trimmed.isEmpty()) {
+                if (cur.isNotBlank()) {
+                    rawChunks.add(cur.toString().trim())
+                    cur.clear()
+                }
+            } else {
+                if (cur.isNotEmpty()) cur.append('\n')
+                cur.append(line)
+            }
+        }
+        if (cur.isNotBlank()) {
+            rawChunks.add(cur.toString().trim())
+        }
+
+        val bubbles = mutableListOf<String>()
+        for (chunk in rawChunks) {
+            if (chunk.startsWith("```")) {
+                bubbles.add(chunk)
+                continue
+            }
+            val subLines = chunk.split('\n').map { it.trim() }.filter { it.isNotEmpty() }
+            val canSplitShortLines = subLines.size in 2..5 &&
+                subLines.none { MARKDOWN_STRUCTURAL_LINE_REGEX.containsMatchIn(it) } &&
+                subLines.all { it.length <= 80 }
+            if (canSplitShortLines) {
+                bubbles.addAll(subLines)
+            } else {
+                bubbles.add(chunk)
+            }
+        }
+        return bubbles.filter { it.isNotBlank() }
+    }
+
+    /**
+     * Streaming-aware bubble partitioner for LINE/WeChat-style staged bubble delivery:
+     * - While thinking (`text.isBlank()`): shows only the animated `...` typing bubble.
+     * - While typing a short chat bubble (<= 85 chars): holds behind `...` until the line/paragraph
+     *   break arrives, then pops the completed bubble in whole and moves `...` beneath it!
+     * - If an in-progress paragraph exceeds 85 chars (e.g. long custom novel reply) or opens a code
+     *   fence, streams it smoothly live inside the active bubble so the user never stares at `...`.
+     */
+    internal fun splitStreamingCharacterBubbles(
+        text: String,
+        isStreaming: Boolean,
+    ): StreamingCharacterBubbles {
+        val normalized = text.replace("\r\n", "\n").replace('\r', '\n')
+        if (!isStreaming) {
+            return StreamingCharacterBubbles(
+                committedBubbles = splitCharacterChatBubbles(normalized),
+                activeBubble = null,
+                showTypingIndicator = false,
+            )
+        }
+        if (normalized.isBlank()) {
+            return StreamingCharacterBubbles(
+                committedBubbles = emptyList(),
+                activeBubble = null,
+                showTypingIndicator = true,
+            )
+        }
+
+        // Check for unclosed fenced code block -> stream live without holding behind typing dots
+        val fenceCount = Regex("""(?m)^\s*```""").findAll(normalized).count()
+        if (fenceCount % 2 == 1) {
+            val lastFenceIdx = normalized.lastIndexOf("```")
+            val beforeFence = if (lastFenceIdx > 0) normalized.substring(0, lastFenceIdx) else ""
+            val activeCode = normalized.substring(lastFenceIdx).trimStart()
+            return StreamingCharacterBubbles(
+                committedBubbles = splitCharacterChatBubbles(beforeFence),
+                activeBubble = activeCode,
+                showTypingIndicator = false,
+            )
+        }
+
+        // Trailing newline means the previous segment just completed -> commit it and show `...` for the next!
+        if (normalized.endsWith('\n')) {
+            return StreamingCharacterBubbles(
+                committedBubbles = splitCharacterChatBubbles(normalized),
+                activeBubble = null,
+                showTypingIndicator = true,
+            )
+        }
+
+        val lastNl = normalized.lastIndexOf('\n')
+        if (lastNl < 0) {
+            val trimmed = normalized.trimStart()
+            return if (trimmed.length <= 85) {
+                StreamingCharacterBubbles(
+                    committedBubbles = emptyList(),
+                    activeBubble = null,
+                    showTypingIndicator = true,
+                )
+            } else {
+                StreamingCharacterBubbles(
+                    committedBubbles = emptyList(),
+                    activeBubble = trimmed,
+                    showTypingIndicator = false,
+                )
+            }
+        }
+
+        val prefix = normalized.substring(0, lastNl)
+        val tail = normalized.substring(lastNl + 1).trimStart()
+        val hasBlankLineBeforeTail = prefix.endsWith('\n') || prefix.trimEnd().length < prefix.length
+        val tailIsStructural = MARKDOWN_STRUCTURAL_LINE_REGEX.containsMatchIn(tail)
+        val committed = splitCharacterChatBubbles(prefix)
+
+        if (!hasBlankLineBeforeTail && tailIsStructural) {
+            // Structured Markdown list/table/heading spanning multiple lines: keep streaming live cleanly
+            return StreamingCharacterBubbles(
+                committedBubbles = committed,
+                activeBubble = tail.ifBlank { null },
+                showTypingIndicator = tail.isBlank(),
+            )
+        }
+
+        return if (tail.length <= 85) {
+            StreamingCharacterBubbles(
+                committedBubbles = committed,
+                activeBubble = null,
+                showTypingIndicator = true,
+            )
+        } else {
+            StreamingCharacterBubbles(
+                committedBubbles = committed,
+                activeBubble = tail,
+                showTypingIndicator = false,
+            )
+        }
+    }
+
     // MARK: - 1. Direct Character System Prompt & Knowledge Injection
 
     /**
@@ -62,6 +260,8 @@ object CharacterCreationService {
         pinnedLore: List<WorldbookEntry>,
         pinnedMemories: List<CharacterMemoryEntry>,
         isSubAgentInvocation: Boolean,
+        activeStateMemories: List<CharacterMemoryEntry> = emptyList(),
+        latestUserMessage: String = "",
     ): String = buildString {
         append("你将严格扮演角色「${character.name}」")
         if (character.aliases.isNotEmpty()) {
@@ -69,12 +269,8 @@ object CharacterCreationService {
         }
         append("。\n\n")
 
-        append("【角色性格与语言风格】\n")
-        append(character.personality.trim().ifEmpty { "贴合角色身份自然表达。" })
-        append("\n\n")
-
-        append("【角色设定与背景】\n")
-        append(character.persona.trim().ifEmpty { "暂无额外设定。" })
+        append("【角色设定与性格】\n")
+        append(character.combinedPersona.ifEmpty { "贴合角色身份自然表达。" })
         append("\n\n")
 
         if (group != null) {
@@ -94,20 +290,41 @@ object CharacterCreationService {
         }
 
         if (pinnedMemories.isNotEmpty()) {
-            append("【角色核心长期记忆】\n")
+            append("【角色核心长期底色】\n")
             for (mem in pinnedMemories) {
-                append("- ${mem.content.trim()}\n")
+                append("- [${mem.category}] ${mem.content.trim()}\n")
             }
             append("\n")
         }
 
-        append("【演绎铁律】\n")
-        append("1. 始终以「${character.name}」的第一视角、性格底色与口癖作出反应，严禁跳出角色解释设定或自称AI。\n")
-        append("2. 严守认知边界：你只知道上述设定、你自己的记忆以及当前场景明确告知你的信息，绝不开启上帝视角未卜先知。\n")
+        if (activeStateMemories.isNotEmpty()) {
+            append("【角色当前实时状态（最新生效，随剧情动态演进）】\n")
+            for (mem in activeStateMemories) {
+                val slotTag = if (mem.slotKey.isNotBlank()) "「${mem.slotKey}」" else ""
+                append("- [${mem.category}]$slotTag ${mem.content.trim()}\n")
+            }
+            append("\n")
+        }
+
+        append("【互动与演绎规则】\n")
         if (isSubAgentInvocation) {
-            append("3. 当前你正被创作主会话调用「角色对话接口」：请直接给出「${character.name}」在当下情境中的真实动作神态、心理直觉与原声台词（精炼鲜活，120～360字左右），供主会话采纳成文。")
+            append("1. 当前你正被创作主会话调用「角色对话接口」：默认以**小说演绎口吻**直接呈现「${character.name}」在当下情境中的真实动作神态、心理直觉与原声台词（精炼鲜活，120～360字左右），供主会话采纳成文；禁止跳出角色以AI、审校口吻拒绝或讨论设定。\n")
+            append("2. 自然守住角色视角：凡是上方设定、已知背景与记忆中明确写出的内容，均为你亲身知晓的事实，可自然提及与回答；仅对上述未提及的他人隐秘或幕后真相，以「${character.name}」的语气在戏内表示不知情、困惑或反问，切勿跳出角色拒答；公开多人场合切勿脱口说出仅私下知晓的密谋。\n")
+            append("3. 顺承最新剧情：若最新对话或实时状态明确推动了关系转变、据点迁移、暗号更换或造型/状态变化，直接以最新事实为准，不用已作废的旧状态否认现状。")
         } else {
-            append("3. 自然承接用户互动，兼具贴合人设的动作神态细节与鲜活台词。")
+            val userOverridesStyle = hasExplicitStyleOrFormatOverride(character.combinedPersona, latestUserMessage)
+            if (userOverridesStyle) {
+                append("1. 始终以「${character.name}」本人身份自然互动，完全遵从角色设定与用户的文风/篇幅/描写格式要求；如需像聊天一样分多条气泡发送，可直接用空行自然分段。\n")
+                append("2. 严禁凭空编造你们未曾聊过的回忆或细节，严禁跳出角色以AI、旁白审校或客服口吻拒绝或说教。\n")
+            } else {
+                append("1. 默认以**日常活人微信/LINE发消息口吻**互动：始终以「${character.name}」本人第一人称「我」直接和用户对话，像真人随手打字一样自然口语化（默认每次 1～3 句大白话，总共约 15～75 字）。\n")
+                append("2. 自然分气泡发送：如果想连发 2～3 条短消息，直接用空行分段（每段会显示为一条独立聊天气泡），每条尽量简短自然、不要硬挤在一条长段落里；只需回一句时直接发一条即可。\n")
+                append("3. 禁止 AI 小作文病：不要写「共情+分析+建议+安排吃饭」一条龙情绪闭环，留白让对方往下接话；少用破折号「——」和「至于……」「所以……」等书面连接词，不写 *动作描写* 或第三人称旁白（不要出现「他……」「她……」），绝不凭空编造未聊过的回忆细节，严禁跳出角色自称AI或说教。\n")
+                append("4. 最高优先级让路：以上默认短句与免旁白规则仅在无冲突时生效；一旦角色设定或用户消息明确要求长文、动作描写或特定格式，无条件以角色设定和用户要求为准。\n")
+            }
+            val nextIdx = if (userOverridesStyle) 3 else 5
+            append("$nextIdx. 自然守住角色视角：凡是上方设定、已知背景与记忆中明确写出的内容，均为你亲身知晓的事实，可自然提及与回答；仅对上述未提及的他人隐秘或幕后真相，以「${character.name}」的语气在戏内表示不知情、困惑或反问，切勿跳出角色拒答。\n")
+            append("${nextIdx + 1}. 顺承最新关系与近况：若最新对话或实时状态明确推动了关系阶段变化（初识/暧昧/恋人/冷战/和好/立场转变）、称呼更换、居住/出差/据点迁移或近况变化，直接以最新事实为准，不用已作废的旧称呼或旧态度否认现状。")
         }
     }
 
@@ -130,16 +347,18 @@ object CharacterCreationService {
                 append(cleanInjected).append("\n")
             }
             if (dynamicLore.isNotEmpty()) {
-                append("【关联世界书设定（角色知情范围）】\n")
+                append("【你本角色明确知晓的背景事实】\n")
                 for (entry in dynamicLore) {
-                    append("- [").append(entry.category).append("] ").append(entry.title).append("：")
-                        .append(entry.content.trim()).append("\n")
+                    val safeCategory = if (entry.category.contains("机密") || entry.category.contains("秘密")) "已知内情" else entry.category
+                    val safeContent = entry.content.trim().replace(Regex("""^【仅[^】]{1,30}知晓】\s*"""), "")
+                    append("- [").append(safeCategory).append("] ").append(entry.title).append("：")
+                        .append(safeContent).append("\n")
                 }
             }
             if (dynamicMems.isNotEmpty()) {
                 append("【唤醒的角色相关记忆】\n")
                 for (mem in dynamicMems) {
-                    append("- ").append(mem.content.trim()).append("\n")
+                    append("- [${mem.category}] ").append(mem.content.trim()).append("\n")
                 }
             }
             append("</character_context_slice>")
@@ -181,6 +400,7 @@ object CharacterCreationService {
             pinnedLore = retrieval.pinnedLore,
             pinnedMemories = retrieval.pinnedMemories,
             isSubAgentInvocation = true,
+            activeStateMemories = retrieval.activeStateMemories,
         )
         val contextSlice = buildDynamicCharacterKnowledgePrefix(
             retrieval = retrieval,
@@ -269,16 +489,17 @@ object CharacterCreationService {
         }
 
         if (cast.isNotEmpty()) {
-            append("【本创作分组可调用的独立角色对话接口】\n")
+            append("【本项目可调用的独立角色对话接口】\n")
             for (c in cast) {
                 val aliasNote = if (c.aliases.isNotEmpty()) "（别名：${c.aliases.joinToString("/")}）" else ""
-                append("- 角色名：「${c.name}」$aliasNote｜性格摘要：${c.personality.trim().take(90)}｜设定摘要：${c.persona.trim().take(90)}\n")
+                val memNote = if (c.memories.isNotEmpty()) "｜已有记忆 ${c.memories.size} 条" else ""
+                append("- 角色名：「${c.name}」$aliasNote$memNote｜设定摘要：${c.combinedPersona.take(240)}\n")
             }
             append("\n")
             append(
                 """
                 【角色对话接口调用协议（重要）】
-                当剧情推进、场景描写或用户提问涉及到上述某个（或某几个）角色出场发言、做决策或产生心理/动作反应时（尤其是用户点名或 @角色 时），请先调用该角色的对话接口获取其本色反应，不要直接越俎代庖替角色编造台词！
+                当剧情推进、场景描写或用户提问涉及到上述某个（或某几个）角色出场发言、做决策或产生心理/动作反应时（尤其是用户点名或使用 @角色名 时，务必先调用对应角色），请先调用该角色的对话接口获取其本色反应，不要直接越俎代庖替角色编造台词！
                 调用方式：在输出正文前，先严格按以下 XML 格式输出 1～2 个调用块，并在输出完 `</call_character>` 后立即停止本轮输出，等待系统返回 `<character_response>`：
                 <call_character name="角色精确名称">
                 <knowledge>你选择性透露给该角色的当前环境、前情背景与线索（严禁把该角色不知情的「仅导演机密」透传给角色！）</knowledge>
@@ -407,27 +628,41 @@ object CharacterCreationService {
         sourceSessionId: String?,
     ): List<CharacterMemoryEntry> {
         if (dialogueTranscript.isBlank()) return emptyList()
-        val existingList = if (character.memories.isEmpty()) {
+        // Prioritize: (1) slot-keyed live state memories, (2) transcript-matched memories, (3) pinned, (4) recent
+        val transcriptLower = dialogueTranscript.lowercase()
+        val slotMems = character.memories.filter { it.slotKey.isNotBlank() }
+        val matchedMems = character.memories.filter { m ->
+            m.slotKey.isBlank() && m.keywords.any { kw -> kw.length >= 2 && transcriptLower.contains(kw.lowercase()) }
+        }
+        val seenIds = (slotMems.map { it.id } + matchedMems.map { it.id }).toHashSet()
+        val restMems = character.memories.filter { it.id !in seenIds }
+        val existingWindow = (slotMems + matchedMems + restMems).take(45)
+        val existingList = if (existingWindow.isEmpty()) {
             "（暂无既有记忆）"
         } else {
-            character.memories.take(20).joinToString("\n") { "- ${it.content}" }
+            existingWindow.mapIndexed { idx, m ->
+                val slotNote = if (m.slotKey.isNotBlank()) "·槽位=${m.slotKey}" else ""
+                val lockNote = if (!m.isMutableStateCategory) "·只读历史" else ""
+                "[#${idx + 1}] (${m.category}$slotNote$lockNote) ${m.content}"
+            }.joinToString("\n")
         }
 
         val systemPrompt = """
-            你是一位精准的角色记忆档案整理员。请从给定的近期互动记录中，为角色「${character.name}」提炼需要长期记住的**新增关键记忆**（如：新发生的重大事件、与对话者的关系/态度变化、做出的承诺约定、新获知的秘密或重要物品变更）。
-            严格规则：
-            1. 只提取角色「${character.name}」亲身经历或明确知晓的事实，绝不写入角色不知情的场外上帝视角信息。
-            2. 若与【既有记忆】重复或无实质新进展，请返回空数组 `[]`。
-            3. 单条记忆控制在 18～65 字，客观凝练，附带 2～5 个检索关键词。
-            4. 严格只输出合法的 JSON 数组，不要输出 Markdown 代码块或任何额外解释，格式如下：
-            [{"content":"记忆内容","keywords":["关键词1","关键词2"],"pinned":false}]
+            你是一位极度严谨的角色记忆档案整理员。请从近期互动记录中，为角色「${character.name}」整理需要长期记住的**新增事件或可变状态更新**。
+            严格规则（务必遵守，防止记忆磨损或新旧冲突）：
+            1. 【写入门控与必记通道】如果近期互动只是普通赶路、日常寒暄或重复已有设定、没有任何新信息，必须直接返回空数组 `[]`！**严禁**为“背诵第N遍 / 排查第N份 / 吃了第N个 / 连胜次数”这类机械打卡计数建立任何记忆或槽位。但只要出现以下**必记高优信号**之一，**绝不可漏记**：改称呼/外号、关系阶段推进（确立关系/暧昧/冷战/和好/立场转变）、居住/出差/据点迁移、忌口/过敏/宠物/生日/纪念物、情绪雷区/敏感词、密码/编号/暗号或重要约定！
+            2. 【不可变事件防磨损】`事件`、`偏好` 属于历史档案，**严禁对已有「只读历史」条目反复 `update` 改写**（防止细节被越改越糊）！只有出现既有记忆尚未记载的新关键事件、个人偏好或情绪雷区时，才用 `"action":"add"` 精确新增，**完整保留所有数字、编号、密码、颜色、花纹、形状、忌口、敏感词与时间地点，严禁省略修饰词**，`slot_key` 留空 `""`，`pinned` 设为 `false`。
+            3. 【可变状态唯一槽位覆写】对于会随剧情或相处演变覆盖的事实（`状态` / `关系` / `秘密`，例如当前关系阶段、专属称呼、当前居住与见面状态、用户当前生活近况、联络暗号、藏身据点、对某人的立场关系、当前外出伪装造型），必须指定统一的简短 `slot_key`（如 `"当前关系阶段"`、`"专属称呼"`、`"当前居住与见面状态"`、`"用户当前生活近况"`、`"当前联络暗号"`、`"当前藏身据点"`、`"关系:对某人"`、`"当前伪装造型"`），使用 `"action":"update"` 并填 `replace_index`（若已有同槽位旧条）直接覆写，写明最新生效值与已作废旧值，`pinned` 统一设为 `false`（槽位状态会自动注入，切勿锁死常驻）。
+            4. 只提取角色「${character.name}」亲身经历或明确知晓的事实，绝不写入场外上帝视角机密。
+            5. 严格只输出合法的 JSON 数组，不要输出 Markdown 代码块或任何额外解释，格式如下：
+            [{"action":"add","category":"偏好","slot_key":"","content":"完整保留忌口/雷区/编号/颜色花纹的事件或偏好事实","keywords":["关键词1","关键词2"],"pinned":false},{"action":"update","replace_index":1,"category":"关系","slot_key":"当前关系阶段","content":"已结束旧阶段，最新关系变更为XXX","keywords":["关系阶段","XXX"],"pinned":false}]
         """.trimIndent()
 
         val userPrompt = """
             【角色名称】${character.name}
-            【角色设定摘要】${character.persona.take(200)}
+            【角色设定摘要】${character.combinedPersona.take(320)}
             
-            【既有记忆（切勿重复提取）】
+            【既有记忆（只读历史禁止反复重写；可变状态请按同 slot_key 或编号 update 覆写）】
             $existingList
             
             【近期对话/剧情互动片段】
@@ -480,10 +715,10 @@ object CharacterCreationService {
             )
         }
 
-        return parseExtractedMemoriesJson(
+        return parseMemoryMutationsJson(
             raw = rawJson,
             characterId = character.id,
-            existingContents = character.memories.map { it.content.trim() }.toHashSet(),
+            existingMemories = existingWindow,
             sourceSessionId = sourceSessionId,
         )
     }
@@ -500,43 +735,144 @@ object CharacterCreationService {
         return sb.toString().trim()
     }
 
-    internal fun parseExtractedMemoriesJson(
+    internal fun parseMemoryMutationsJson(
         raw: String,
         characterId: String,
-        existingContents: Set<String>,
+        existingMemories: List<CharacterMemoryEntry>,
         sourceSessionId: String?,
     ): List<CharacterMemoryEntry> {
         val start = raw.indexOf('[')
         val end = raw.lastIndexOf(']')
         if (start < 0 || end <= start) return emptyList()
         val jsonSlice = raw.substring(start, end + 1)
+        val existingContents = existingMemories.map { it.content.trim() }.toHashSet()
         return runCatching {
             val arr = JSONArray(jsonSlice)
             val now = System.currentTimeMillis()
             val out = mutableListOf<CharacterMemoryEntry>()
+            val usedIds = HashSet<String>()
             for (i in 0 until minOf(arr.length(), 5)) {
                 val obj = arr.optJSONObject(i) ?: continue
                 val content = obj.optString("content", "").trim()
-                if (content.length < 4 || content in existingContents) continue
+                if (content.length < 4) continue
+                val action = obj.optString("action", "add").trim().lowercase()
+                val replaceIdx = obj.optInt("replace_index", -1)
+                val rawSlot = normalizeSlotKey(obj.optString("slot_key", obj.optString("slotKey", "")))
+                // Drop trivial mechanical loop-counter slots (e.g. "背诵进度", "汉包计数", "连胜数")
+                if (rawSlot.isNotEmpty() && MECHANICAL_COUNTER_SLOT_REGEX.containsMatchIn(rawSlot)) continue
+
+                // Match target by explicit replace_index OR matching canonical slotKey
+                val byIndex = if (action == "update" && replaceIdx in 1..existingMemories.size) {
+                    existingMemories[replaceIdx - 1]
+                } else null
+                val bySlot = if (rawSlot.isNotEmpty()) {
+                    existingMemories.firstOrNull { slotsMatch(it.slotKey, rawSlot) }
+                } else null
+                val targetExisting = byIndex ?: bySlot
+
+                val rawCat = obj.optString("category", "").trim()
+                val category = if (rawCat in CharacterMemoryEntry.CATEGORIES) {
+                    rawCat
+                } else {
+                    targetExisting?.category ?: CharacterMemoryEntry.DEFAULT_CATEGORY
+                }
+
+                // Hard anti-erosion guard: block repeated overwrite of immutable 事件/偏好 entries with no slotKey!
+                if (action == "update" && targetExisting != null && !targetExisting.isMutableStateCategory && rawSlot.isEmpty()) {
+                    continue
+                }
+
+                if (targetExisting == null && content in existingContents) continue
+                if (targetExisting != null && targetExisting.content.trim() == content) continue
+
                 val kwArr = obj.optJSONArray("keywords")
                 val kws = if (kwArr != null) {
                     List(kwArr.length()) { kwArr.optString(it, "").trim() }.filter { it.length in 2..20 }.distinct()
-                } else emptyList()
-                val pinned = obj.optBoolean("pinned", false)
+                } else {
+                    targetExisting?.keywords.orEmpty()
+                }
+
+                val effectiveSlot = rawSlot.ifEmpty { targetExisting?.slotKey.orEmpty() }
+                // Slot-based mutable states are injected via dedicated activeStateMemories lane and NEVER locked as rigid pinned dogma
+                val pinned = if (effectiveSlot.isNotEmpty()) {
+                    false
+                } else if (obj.has("pinned")) {
+                    obj.optBoolean("pinned", false)
+                } else {
+                    targetExisting?.isPinned ?: false
+                }
+
+                val entryId = targetExisting?.id ?: UUID.randomUUID().toString()
+                if (!usedIds.add(entryId)) continue
                 out.add(
                     CharacterMemoryEntry(
-                        id = UUID.randomUUID().toString(),
+                        id = entryId,
                         characterId = characterId,
                         content = content,
                         keywords = kws,
+                        category = category,
+                        slotKey = effectiveSlot,
                         isPinned = pinned,
-                        sourceSessionId = sourceSessionId,
-                        createdAt = now + i,
+                        sourceSessionId = sourceSessionId ?: targetExisting?.sourceSessionId,
+                        createdAt = targetExisting?.createdAt ?: (now + i),
                         updatedAt = now + i,
                     )
                 )
             }
             out
         }.getOrDefault(emptyList())
+    }
+
+    private val TARGET_REL_SLOT_REGEX = Regex("""(?:对|与|和)([\u4e00-\u9fa5A-Za-z0-9]{1,8})(?:的)?(?:立场|关系|态度|阵营)""")
+    private val MECHANICAL_COUNTER_SLOT_REGEX = Regex("""(计数|遍数|连胜数|排查进度|背诵进度|打卡次数)""")
+
+    internal fun normalizeSlotKey(raw: String): String {
+        val clean = raw.trim().replace(Regex("""[\s「」【】\[\]]+"""), "")
+        if (clean.isEmpty()) return ""
+        TARGET_REL_SLOT_REGEX.find(clean)?.let { match ->
+            val target = match.groupValues[1].trim()
+            if (target.isNotEmpty()) return "关系:对$target"
+        }
+        return when {
+            clean.contains("关系阶段") || clean.contains("恋爱阶段") || clean.contains("感情阶段") -> "当前关系阶段"
+            clean.contains("称呼") || clean.contains("昵称") || clean.contains("外号") -> "专属称呼"
+            clean.contains("居住") || clean.contains("同居") || clean.contains("异地") || clean.contains("见面状态") -> "当前居住与见面状态"
+            clean.contains("近况") || clean.contains("工作状态") || clean.contains("生活状态") -> "用户当前生活近况"
+            clean.contains("暗号") -> "当前联络暗号"
+            clean.contains("据点") || clean.contains("藏身") || clean.contains("落脚") -> "当前藏身据点"
+            clean.contains("伪装") || clean.contains("造型") || clean.contains("假发") -> "当前伪装造型"
+            clean.contains("立场") || clean.contains("阵营") -> "当前阵营立场"
+            else -> clean.take(24)
+        }
+    }
+
+    internal fun slotsMatch(existingRaw: String, incomingRaw: String): Boolean {
+        val a = normalizeSlotKey(existingRaw)
+        val b = normalizeSlotKey(incomingRaw)
+        if (a.isEmpty() || b.isEmpty()) return false
+        if (a == b) return true
+        if (a.startsWith("关系:对") && b.startsWith("关系:对")) {
+            val ta = a.removePrefix("关系:对")
+            val tb = b.removePrefix("关系:对")
+            if (ta.length >= 2 && tb.length >= 2 && (ta.contains(tb) || tb.contains(ta))) return true
+        }
+        return false
+    }
+
+    internal fun parseExtractedMemoriesJson(
+        raw: String,
+        characterId: String,
+        existingContents: Set<String>,
+        sourceSessionId: String?,
+    ): List<CharacterMemoryEntry> {
+        val dummyExisting = existingContents.map {
+            CharacterMemoryEntry(characterId = characterId, content = it)
+        }
+        return parseMemoryMutationsJson(
+            raw = raw,
+            characterId = characterId,
+            existingMemories = dummyExisting,
+            sourceSessionId = sourceSessionId,
+        )
     }
 }

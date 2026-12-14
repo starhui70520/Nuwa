@@ -1226,7 +1226,7 @@ enum ContextCompaction {
         for i in rounds.indices where !coveredIndexes.contains(i) {
             tailParts.append(rounds[i].question.content)
             tailParts.append(rounds[i].reply.fullTextContent)
-            if let rec = rounds[i].reply.recalledMemory, !rec.blockText.isEmpty {
+            if let rec = rounds[i].reply.recalledMemory, let bt = rec.blockText, !bt.isEmpty {
                 for num in rec.roundNumbers {
                     alreadyRecalledInTail.insert(num)
                 }

@@ -658,7 +658,16 @@ fun SettingsScreenDialog(
                             SettingsVisualEffectRow(
                                 mode = s.visualEffectMode,
                                 locale = locale,
-                                onSelect = { nextMode -> viewModel.updateSettings { it.copy(visualEffectMode = nextMode) } },
+                                onSelect = { nextMode ->
+                                    if (nextMode != s.visualEffectMode) {
+                                        viewModel.updateSettings { it.copy(visualEffectMode = nextMode) }
+                                        val label = L10n.t(nextMode.displayNameKey(), locale)
+                                        viewModel.showToast(
+                                            if (locale == AppLocale.EN_US) "Motion & Visuals: $label"
+                                            else "动效与视效已切换为：$label"
+                                        )
+                                    }
+                                },
                             )
                             SettingsRowDivider()
                             SettingsDropdownRow(
@@ -2588,13 +2597,15 @@ private fun SettingsVisualEffectRow(
 ) {
     val palette = LocalNuwaPalette.current
     val effectiveTier = LocalNuwaVisualTier.current
-    val activeBadge = if (mode == VisualEffectMode.AUTO) {
-        val tierLabel = L10n.t(
-            if (effectiveTier == NuwaVisualTier.SMOOTH) "visualModeSmooth" else "visualModeVisual",
-            locale,
-        )
-        if (locale == AppLocale.EN_US) "Active: $tierLabel" else "当前：$tierLabel"
-    } else null
+    val tierLabel = L10n.t(
+        if (effectiveTier == NuwaVisualTier.SMOOTH) "visualModeSmooth" else "visualModeVisual",
+        locale,
+    )
+    val activeBadge = when (mode) {
+        VisualEffectMode.AUTO -> if (locale == AppLocale.EN_US) "Auto · $tierLabel" else "当前：$tierLabel"
+        VisualEffectMode.SMOOTH -> if (locale == AppLocale.EN_US) "Smooth active" else "已开启流畅"
+        VisualEffectMode.VISUAL -> if (locale == AppLocale.EN_US) "Visual active" else "已开启视效"
+    }
 
     Row(
         modifier = Modifier
@@ -2623,17 +2634,15 @@ private fun SettingsVisualEffectRow(
                 softWrap = false,
                 overflow = TextOverflow.Ellipsis,
             )
-            if (activeBadge != null) {
-                Text(
-                    text = activeBadge,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium,
-                    color = palette.brandText,
-                    maxLines = 1,
-                    softWrap = false,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
+            Text(
+                text = activeBadge,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                color = palette.brandText,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
 
         Row(
@@ -2646,24 +2655,26 @@ private fun SettingsVisualEffectRow(
             horizontalArrangement = Arrangement.spacedBy(3.dp),
         ) {
             for (item in VisualEffectMode.entries) {
-                val selected = mode == item
-                Box(
-                    modifier = Modifier
-                        .heightIn(min = 30.dp)
-                        .clip(CircleShape)
-                        .background(if (selected) palette.brand else Color.Transparent)
-                        .nuwaTactileClickable(pressedScale = 0.92f) { onSelect(item) }
-                        .padding(horizontal = 10.dp, vertical = 5.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = L10n.t(item.displayNameKey(), locale),
-                        fontSize = 12.5.sp,
-                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                        color = if (selected) Color.White else palette.labelSecondary,
-                        maxLines = 1,
-                        softWrap = false,
-                    )
+                androidx.compose.runtime.key(item) {
+                    val selected = mode == item
+                    Box(
+                        modifier = Modifier
+                            .heightIn(min = 30.dp)
+                            .nuwaTactileClickable(pressedScale = 0.92f) { onSelect(item) }
+                            .clip(CircleShape)
+                            .background(if (selected) palette.brand else Color.Transparent)
+                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = L10n.t(item.displayNameKey(), locale),
+                            fontSize = 12.5.sp,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                            color = if (selected) Color.White else palette.labelSecondary,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
                 }
             }
         }

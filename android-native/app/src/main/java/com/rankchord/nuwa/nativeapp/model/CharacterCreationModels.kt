@@ -31,11 +31,22 @@ data class CharacterMemoryEntry(
     val characterId: String,
     val content: String,
     val keywords: List<String> = emptyList(),
+    val category: String = DEFAULT_CATEGORY,
+    val slotKey: String = "",
     val isPinned: Boolean = false,
     val sourceSessionId: String? = null,
     val createdAt: Long = System.currentTimeMillis(),
     val updatedAt: Long = System.currentTimeMillis(),
-)
+) {
+    val isMutableStateCategory: Boolean
+        get() = category in MUTABLE_CATEGORIES || slotKey.isNotBlank()
+
+    companion object {
+        const val DEFAULT_CATEGORY = "事件"
+        val CATEGORIES = listOf("事件", "关系", "状态", "秘密", "偏好")
+        val MUTABLE_CATEGORIES = setOf("状态", "关系", "秘密")
+    }
+}
 
 @Immutable
 data class CharacterCard(
@@ -44,14 +55,26 @@ data class CharacterCard(
     val aliases: List<String> = emptyList(),
     val avatarPreset: CharacterAvatarPreset = CharacterAvatarPreset.INK_SWORD,
     val avatarUri: String? = null,
-    val personality: String,
+    val personality: String = "",
     val persona: String,
+    val openingGreeting: String = "",
     val memories: List<CharacterMemoryEntry> = emptyList(),
     val createdAt: Long = System.currentTimeMillis(),
     val updatedAt: Long = System.currentTimeMillis(),
 ) {
     val pinnedMemoryCount: Int get() = memories.count { it.isPinned }
+    /** Unified character definition merging legacy `personality` (if still populated) with `persona`. */
+    val combinedPersona: String
+        get() = listOf(personality.trim(), persona.trim()).filter { it.isNotEmpty() }.joinToString("\n\n")
 }
+
+@Immutable
+data class StudioPackagePayload(
+    val group: CreationGroup? = null,
+    val characters: List<CharacterCard> = emptyList(),
+    val worldbook: List<WorldbookEntry> = emptyList(),
+    val sourceFormat: String = "nuwa",
+)
 
 enum class LoreActivationMode(val key: String, val labelZh: String, val descZh: String) {
     ALWAYS("always", "常驻生效", "作为底层法则固定注入（高缓存命中）"),
@@ -164,11 +187,13 @@ data class KnowledgeRetrievalResult(
     val triggeredLore: List<WorldbookEntry> = emptyList(),
     val ftsRecalledLore: List<WorldbookEntry> = emptyList(),
     val pinnedMemories: List<CharacterMemoryEntry> = emptyList(),
+    val activeStateMemories: List<CharacterMemoryEntry> = emptyList(),
     val recalledMemories: List<CharacterMemoryEntry> = emptyList(),
     val blockedSecretTitles: List<String> = emptyList(),
 ) {
     val totalHitCount: Int
-        get() = pinnedLore.size + triggeredLore.size + ftsRecalledLore.size + pinnedMemories.size + recalledMemories.size
+        get() = pinnedLore.size + triggeredLore.size + ftsRecalledLore.size +
+            pinnedMemories.size + activeStateMemories.size + recalledMemories.size
 
     val allMatchedLoreTitles: List<String>
         get() = (pinnedLore + triggeredLore + ftsRecalledLore).map { it.title }.distinct()

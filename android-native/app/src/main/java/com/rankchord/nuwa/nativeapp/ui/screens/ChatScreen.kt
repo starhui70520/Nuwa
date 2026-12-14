@@ -1,5 +1,6 @@
 package com.rankchord.nuwa.nativeapp.ui.screens
 
+import android.content.Intent
 import android.graphics.Bitmap
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
@@ -165,6 +166,7 @@ import com.rankchord.nuwa.nativeapp.model.NuwaDefaults
 import com.rankchord.nuwa.nativeapp.model.NuwaVisualTier
 import com.rankchord.nuwa.nativeapp.model.ReplyPresentation
 import com.rankchord.nuwa.nativeapp.model.AppSettings
+import com.rankchord.nuwa.nativeapp.model.CharacterAvatarPreset
 import com.rankchord.nuwa.nativeapp.model.CharacterCard
 import com.rankchord.nuwa.nativeapp.model.CreationGroup
 import com.rankchord.nuwa.nativeapp.model.CreationStudioUiState
@@ -173,6 +175,7 @@ import com.rankchord.nuwa.nativeapp.model.SessionRoleMode
 import com.rankchord.nuwa.nativeapp.model.SessionSummary
 import com.rankchord.nuwa.nativeapp.model.WebSearchResultItem
 import com.rankchord.nuwa.nativeapp.service.AttachmentStore
+import com.rankchord.nuwa.nativeapp.service.CharacterCreationService
 import com.rankchord.nuwa.nativeapp.service.CompactionProgress
 import com.rankchord.nuwa.nativeapp.service.ReplyBilling
 import com.rankchord.nuwa.nativeapp.service.ReplyBillingEstimate
@@ -226,9 +229,11 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.min
+import kotlin.math.sin
 
 /**
  * Flattened LazyColumn row model so long Markdown replies recycle block-by-block
@@ -327,6 +332,40 @@ private sealed class ChatListRow {
         override val key: String get() = "cp_${span.id}"
         override val contentType: String get() = "compaction"
     }
+
+    /**
+     * LINE / WeChat-style single chat bubble emitted per natural text segment in 1v1 Character Chat.
+     * Hides all LLM thinking/process chrome so the conversation feels like messaging a real person.
+     */
+    @Immutable
+    data class CharacterBubble(
+        val message: ChatMessage,
+        val presentation: ReplyPresentation,
+        val bubbleIndex: Int,
+        val text: String,
+        val isFirstInGroup: Boolean,
+        val isLastInGroup: Boolean,
+        val isLastMessage: Boolean,
+        val topPadding: Dp,
+        val isStreamingTail: Boolean = false,
+        val isLiveAppear: Boolean = false,
+    ) : ChatListRow() {
+        override val key: String get() = "cb_${message.id}_$bubbleIndex"
+        override val contentType: String get() = "char_bubble"
+    }
+
+    /**
+     * LINE-style animated `...` typing bubble shown while the character is thinking or composing the next bubble.
+     */
+    @Immutable
+    data class CharacterTyping(
+        val messageId: String,
+        val showAvatar: Boolean,
+        val topPadding: Dp,
+    ) : ChatListRow() {
+        override val key: String get() = "ct_$messageId"
+        override val contentType: String get() = "char_typing"
+    }
 }
 
 private class CachedStaticMessageRows(
@@ -339,6 +378,7 @@ private class CachedStaticMessageRows(
     val thinkingExpanded: Boolean,
     val classicUi: Boolean,
     val hasCharCalls: Boolean,
+    val isCharacterSession: Boolean,
     val rows: List<ChatListRow>,
 )
 
@@ -354,6 +394,7 @@ private fun buildFlatChatRowsMemoized(
     classicUi: Boolean = false,
     disclosureOverrides: Map<String, ThinkingDisplayMode> = emptyMap(),
     hasCharacterCallMessageIds: Set<String> = emptySet(),
+    isCharacterSession: Boolean = false,
 ): List<ChatListRow> {
     if (messages.isEmpty()) {
         cache.clear()
@@ -393,7 +434,8 @@ private fun buildFlatChatRowsMemoized(
             cached.compactProgress == effectiveCompact &&
             cached.thinkingExpanded == thinkingExpanded &&
             cached.classicUi == classicUi &&
-            cached.hasCharCalls == hasCharCalls
+            cached.hasCharCalls == hasCharCalls &&
+            cached.isCharacterSession == isCharacterSession
         ) {
             rows.addAll(cached.rows)
             return@forEachIndexed
@@ -403,10 +445,41 @@ private fun buildFlatChatRowsMemoized(
         val msgTopPad = when {
             isFirst && classicUi && msg.role == "user" -> 22.dp
             isFirst -> 0.dp
+            isCharacterSession -> 14.dp
             else -> 18.dp
         }
         if (msg.role == "user") {
             msgRows.add(ChatListRow.User(msg, versionInfo, msgTopPad))
+        } else if (isCharacterSession) {
+            // Character 1v1 Messenger Mode: hide all thinking/recall/AI-disclaimer scaffolding,
+            // split reply segments into natural stacked LINE/WeChat-style bubbles!
+            val nonNullPres = pres!!
+            val bubbles = CharacterCreationService.splitCharacterChatBubbles(nonNullPres.answer)
+            bubbles.forEachIndexed { bIdx, seg ->
+                msgRows.add(
+                    ChatListRow.CharacterBubble(
+                        message = msg,
+                        presentation = nonNullPres,
+                        bubbleIndex = bIdx,
+                        text = seg,
+                        isFirstInGroup = bIdx == 0,
+                        isLastInGroup = bIdx == bubbles.lastIndex,
+                        isLastMessage = isLast,
+                        topPadding = if (bIdx == 0) msgTopPad else 5.dp,
+                    )
+                )
+            }
+            if (!msg.errorMessage.isNullOrBlank() || (bubbles.isEmpty() && !msg.isStreaming)) {
+                msgRows.add(
+                    ChatListRow.AssistantFooter(
+                        message = msg,
+                        presentation = nonNullPres,
+                        isLast = isLast,
+                        versionInfo = null,
+                        topPadding = if (bubbles.isNotEmpty()) 8.dp else msgTopPad,
+                    )
+                )
+            }
         } else {
             val nonNullPres = pres!!
             val compactingBefore = isLast && msg.isStreaming && effectiveCompact != null
@@ -502,7 +575,7 @@ private fun buildFlatChatRowsMemoized(
             }
         }
 
-        if (compactionSpan != null && activeSessionId != null) {
+        if (compactionSpan != null && activeSessionId != null && !isCharacterSession) {
             msgRows.add(ChatListRow.Compaction(activeSessionId, compactionSpan))
         }
 
@@ -516,6 +589,7 @@ private fun buildFlatChatRowsMemoized(
             thinkingExpanded = thinkingExpanded,
             classicUi = classicUi,
             hasCharCalls = hasCharCalls,
+            isCharacterSession = isCharacterSession,
             rows = msgRows,
         )
         rows.addAll(msgRows)
@@ -669,6 +743,9 @@ fun ChatScreen(
                 viewModel = viewModel,
                 studioState = studioState,
                 settings = state.settings,
+                onCloseDrawer = {
+                    if (isWide) wideSidebarOpen = false else closeDrawer()
+                },
                 onNewChat = {
                     viewModel.newChat()
                     if (!isWide) closeDrawer()
@@ -720,6 +797,13 @@ fun ChatScreen(
                     keyboard?.hide()
                     editingMessageId = null
                     viewModel.startNewCharacterSession(charId, groupId)
+                    if (!isWide) closeDrawer()
+                },
+                onStartCreationSession = { groupId ->
+                    focusManager.clearFocus(force = true)
+                    keyboard?.hide()
+                    editingMessageId = null
+                    viewModel.startNewCreationSession(groupId)
                     if (!isWide) closeDrawer()
                 },
                 onOpenCreationGroupSheet = { group ->
@@ -1097,6 +1181,7 @@ fun ChatScreen(
     }
 
     if (showCreationGroupSheet) {
+        val hostContext = androidx.compose.ui.platform.LocalContext.current
         CreationGroupWorldbookSheet(
             studioState = studioState,
             initialGroup = editingCreationGroupTarget,
@@ -1130,6 +1215,18 @@ fun ChatScreen(
             onPreviewKnowledge = { gid, query, charId ->
                 viewModel.previewLocalKnowledge(groupId = gid, queryText = query, forCharacterId = charId)
             },
+            onExportPackage = { gid ->
+                viewModel.exportCreationGroupPackage(gid) { file ->
+                    val intent = viewModel.buildShareIntentForFile(file, "application/json")
+                    runCatching { hostContext.startActivity(Intent.createChooser(intent, "导出项目与世界书 JSON")) }
+                }
+            },
+            onImportPackageUri = { uri, gid ->
+                viewModel.importStudioPackageFromUri(uri, targetGroupId = gid)
+            },
+            onLoadSampleProject = {
+                viewModel.seedDemoCreationProject()
+            },
         )
     }
 }
@@ -1152,6 +1249,7 @@ private fun SessionDrawerHost(
     viewModel: ChatViewModel,
     studioState: CreationStudioUiState,
     settings: AppSettings,
+    onCloseDrawer: () -> Unit,
     onNewChat: () -> Unit,
     onSelectSession: (String, String?) -> Unit,
     onBranchSession: (String) -> Unit,
@@ -1164,15 +1262,13 @@ private fun SessionDrawerHost(
     onOpenCharacterHub: (CharacterCard?) -> Unit,
     onCreateCharacter: (String?) -> Unit,
     onStartCharacterChat: (String, String?) -> Unit,
+    onStartCreationSession: (String) -> Unit,
     onOpenCreationGroupSheet: (CreationGroup?) -> Unit,
     onOpenNewInGroupChoice: (CreationGroup) -> Unit,
     onSeedDemoProject: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val drawer by viewModel.drawerState.collectAsState()
-    val allSummaries = remember(drawer.snapshot.version, drawer.snapshot.rows) {
-        drawer.snapshot.rows.mapNotNull { (it as? DrawerRow.Session)?.summary }
-    }
     SessionDrawer(
         snapshot = drawer.snapshot,
         totalSessionCount = drawer.totalSessionCount,
@@ -1181,7 +1277,9 @@ private fun SessionDrawerHost(
         isSearching = drawer.isSearching,
         searchHitsBySessionId = drawer.searchHitsBySessionId,
         settings = settings,
+        studioState = studioState,
         onSearchChange = viewModel::updateSearchQuery,
+        onCloseDrawer = onCloseDrawer,
         onNewChat = onNewChat,
         onSelectSession = onSelectSession,
         onTogglePin = viewModel::togglePin,
@@ -1195,20 +1293,15 @@ private fun SessionDrawerHost(
         onBatchDelete = viewModel::deleteSessions,
         onOpenSettings = onOpenSettings,
         onOpenBalance = onOpenBalance,
-        headerContent = {
-            DrawerCharacterCreationSection(
-                studioState = studioState,
-                allSummaries = allSummaries,
-                activeSessionId = drawer.activeSessionId,
-                onOpenCharacterHub = onOpenCharacterHub,
-                onCreateCharacter = onCreateCharacter,
-                onStartCharacterChat = onStartCharacterChat,
-                onOpenCreationGroupSheet = onOpenCreationGroupSheet,
-                onOpenNewInGroupChoice = onOpenNewInGroupChoice,
-                onSelectSession = { sid -> onSelectSession(sid, null) },
-                onSeedDemoProject = onSeedDemoProject,
-            )
-        },
+        onOpenCharacterHub = onOpenCharacterHub,
+        onCreateCharacter = onCreateCharacter,
+        onStartCharacterChat = onStartCharacterChat,
+        onDeleteCharacter = viewModel::deleteCharacterCard,
+        onOpenCreationGroupSheet = onOpenCreationGroupSheet,
+        onOpenNewInGroupChoice = onOpenNewInGroupChoice,
+        onStartCreationSession = onStartCreationSession,
+        onDeleteCreationGroup = viewModel::deleteCreationGroup,
+        onSeedDemoProject = onSeedDemoProject,
         modifier = modifier,
     )
 }
@@ -1427,6 +1520,13 @@ private fun ChatMainSurface(
     val density = LocalDensity.current
     val locale = state.settings.locale
     val activeRoleBinding = studioState.activeBinding(state.activeSessionId)
+    val isCharacterSession = activeRoleBinding?.mode == SessionRoleMode.CHARACTER_CHAT
+    val isCreationSession = activeRoleBinding?.mode == SessionRoleMode.CREATION_SESSION
+    val activeCharacter = remember(activeRoleBinding, studioState.characters) {
+        if (activeRoleBinding?.mode == SessionRoleMode.CHARACTER_CHAT) {
+            activeRoleBinding.characterId?.let { cid -> studioState.characters.firstOrNull { it.id == cid } }
+        } else null
+    }
     val isAttachmentPanelOpenState = rememberUpdatedState(isAttachmentPanelOpen)
     val isInlineCameraOpenState = rememberUpdatedState(isInlineCameraOpen)
     val listState = rememberLazyListState()
@@ -1763,9 +1863,12 @@ private fun ChatMainSurface(
                         compactProgress = if (isPushingUpNewChat) null else compactProgress,
                         topContentPadding = headerTotalHeightDp + 12.dp,
                         bottomContentPadding = composerTotalHeightDp + 16.dp,
-                        editingMessageId = if (isPushingUpNewChat) null else editingMessageId,
+                        editingMessageId = if (isPushingUpNewChat || isCharacterSession) null else editingMessageId,
+                        isCharacterSession = isCharacterSession,
+                        activeCharacter = activeCharacter,
                         isAtBottom = isAtBottom,
-                        canPullUpNewChat = state.settings.pullUpNewChatEnabled && hasMessages &&
+                        canPullUpNewChat = activeRoleBinding == null &&
+                            state.settings.pullUpNewChatEnabled && hasMessages &&
                             !isPushingUpNewChat && !isActiveSessionGenerating &&
                             !isAttachmentPanelOpen && !isInlineCameraOpen && editingMessageId == null,
                         isDrawerOpenProvider = { !isWide && drawerProgress.value > 0.002f },
@@ -1865,11 +1968,11 @@ private fun ChatMainSurface(
                 when (activeRoleBinding?.mode) {
                     SessionRoleMode.CHARACTER_CHAT -> {
                         val ch = activeRoleBinding.characterId?.let { cid -> studioState.characters.firstOrNull { it.id == cid } }
-                        if (ch != null) "角色 · ${ch.name}" else ""
+                        ch?.name.orEmpty()
                     }
                     SessionRoleMode.CREATION_SESSION -> {
                         val grp = activeRoleBinding.groupId?.let { gid -> studioState.creationGroups.firstOrNull { it.id == gid } }
-                        if (grp != null) "创作 · ${grp.name}" else ""
+                        if (grp != null) "项目 · ${grp.name}" else ""
                     }
                     null -> ""
                 }
@@ -1877,9 +1980,12 @@ private fun ChatMainSurface(
 
             NuwaFloatingHeader(
                 isWide = isWide,
+                isCharacterSession = isCharacterSession,
+                isCharacterTyping = isCharacterSession && isActiveSessionGenerating && !isPushingUpNewChat,
                 hasMessages = hasMessages || isPushingUpNewChat || pendingRoleTitle.isNotBlank(),
                 sessionTitle = when {
                     isPushingUpNewChat -> frozenOutgoingTitle
+                    isCharacterSession && pendingRoleTitle.isNotBlank() -> pendingRoleTitle
                     state.activeSession != null -> state.activeSession.title.ifBlank { L10n.t("untitledChat", locale) }
                     pendingRoleTitle.isNotBlank() -> pendingRoleTitle
                     else -> ""
@@ -1901,7 +2007,13 @@ private fun ChatMainSurface(
                     onOpenContextSheet()
                 },
                 onToggleTtsMute = viewModel::toggleTtsMuted,
-                onNewChat = { triggerPushUpNewChat(0f) },
+                onNewChat = {
+                    if (isCreationSession && !activeRoleBinding?.groupId.isNullOrBlank()) {
+                        viewModel.startNewCreationSession(activeRoleBinding!!.groupId!!)
+                    } else if (!isCharacterSession) {
+                        triggerPushUpNewChat(0f)
+                    }
+                },
             )
         }
 
@@ -2263,6 +2375,8 @@ private class LiveStreamUiState {
     var headerRow by mutableStateOf<ChatListRow.AssistantHeader?>(null)
     var stableBlockRows by mutableStateOf<List<ChatListRow.AssistantBlock>>(emptyList())
     var tailBlockRows by mutableStateOf<List<ChatListRow.AssistantBlock>>(emptyList())
+    var characterBubbleRows by mutableStateOf<List<ChatListRow.CharacterBubble>>(emptyList())
+    var characterTypingRow by mutableStateOf<ChatListRow.CharacterTyping?>(null)
     var footerRow by mutableStateOf<ChatListRow.AssistantFooter?>(null)
 }
 
@@ -2399,19 +2513,28 @@ private fun findBestSearchJumpRowIndex(
     clauses: List<String>,
 ): Int {
     if (clauses.isNotEmpty()) {
-        // 1. Prefer exact all-clauses match inside an answer paragraph block
+        // 1. Prefer exact all-clauses match inside an answer paragraph block or character chat bubble
         val exactAnswer = rows.indexOfFirst { row ->
-            row is ChatListRow.AssistantBlock && row.messageId == targetId &&
-                SearchTokenizer.matchesAllClauses(nuwaMdBlockSearchText(row.block), clauses)
+            (row is ChatListRow.AssistantBlock && row.messageId == targetId &&
+                SearchTokenizer.matchesAllClauses(nuwaMdBlockSearchText(row.block), clauses)) ||
+                (row is ChatListRow.CharacterBubble && row.message.id == targetId &&
+                    SearchTokenizer.matchesAllClauses(row.text, clauses))
         }
         if (exactAnswer >= 0) return exactAnswer
 
-        // 2. Partial clause match inside an answer paragraph block (multi-word query spanning paragraphs)
+        // 2. Partial clause match inside an answer paragraph block or character bubble
         val partialAnswer = rows.indexOfFirst { row ->
-            if (row is ChatListRow.AssistantBlock && row.messageId == targetId) {
-                val norm = SearchTokenizer.normalizeForMatch(nuwaMdBlockSearchText(row.block))
-                clauses.any { norm.contains(it) }
-            } else false
+            when {
+                row is ChatListRow.AssistantBlock && row.messageId == targetId -> {
+                    val norm = SearchTokenizer.normalizeForMatch(nuwaMdBlockSearchText(row.block))
+                    clauses.any { norm.contains(it) }
+                }
+                row is ChatListRow.CharacterBubble && row.message.id == targetId -> {
+                    val norm = SearchTokenizer.normalizeForMatch(row.text)
+                    clauses.any { norm.contains(it) }
+                }
+                else -> false
+            }
         }
         if (partialAnswer >= 0) return partialAnswer
 
@@ -2431,10 +2554,11 @@ private fun findBestSearchJumpRowIndex(
         if (partialThought >= 0) return partialThought
     }
 
-    // 4. Fallback: first visible row of the target message (prefer User or first Answer block over collapsed Header)
+    // 4. Fallback: first visible row of the target message (prefer User or first Answer block/bubble over collapsed Header)
     val firstUserOrAnswer = rows.indexOfFirst { row ->
         (row is ChatListRow.User && row.message.id == targetId) ||
-            (row is ChatListRow.AssistantBlock && row.messageId == targetId)
+            (row is ChatListRow.AssistantBlock && row.messageId == targetId) ||
+            (row is ChatListRow.CharacterBubble && row.message.id == targetId)
     }
     if (firstUserOrAnswer >= 0) return firstUserOrAnswer
 
@@ -2477,6 +2601,8 @@ private fun ChatTimelinePane(
     topContentPadding: Dp,
     bottomContentPadding: Dp,
     editingMessageId: String?,
+    isCharacterSession: Boolean,
+    activeCharacter: CharacterCard?,
     isAtBottom: Boolean,
     canPullUpNewChat: Boolean,
     isDrawerOpenProvider: () -> Boolean,
@@ -2506,6 +2632,7 @@ private fun ChatTimelinePane(
     var disclosureVersion by remember(activeSessionId) { mutableIntStateOf(0) }
     val expandedCompactions = remember { mutableStateMapOf<String, Boolean>() }
     var pendingHistoricalRegenerate by remember(activeSessionId) { mutableStateOf<Pair<String, Int>?>(null) }
+    var activeCharacterActionBubbleKey by remember(activeSessionId) { mutableStateOf<String?>(null) }
 
     val baseMessages = timeline?.messages.orEmpty()
     val lastBaseMsg = baseMessages.lastOrNull()
@@ -2555,6 +2682,7 @@ private fun ChatTimelinePane(
         settings.uiStyle,
         disclosureVersion,
         hasCharCallMsgIds,
+        isCharacterSession,
     ) {
         buildFlatChatRowsMemoized(
             messages = windowedStaticMessages,
@@ -2568,6 +2696,7 @@ private fun ChatTimelinePane(
             classicUi = settings.isClassicUi,
             disclosureOverrides = disclosureOverrides,
             hasCharacterCallMessageIds = hasCharCallMsgIds,
+            isCharacterSession = isCharacterSession,
         )
     }
 
@@ -2703,10 +2832,11 @@ private fun ChatTimelinePane(
     val compactProgressState = rememberUpdatedState(compactProgress)
     val isFirstLiveState = rememberUpdatedState(windowedStaticMessages.isEmpty())
     val visualTierState = rememberUpdatedState(visualTier)
+    val isCharacterSessionState = rememberUpdatedState(isCharacterSession)
 
     // O(1) isolated VSync streaming pipeline: collects `liveReply` WITHOUT recomposing ChatTimelinePane,
     // appends newly completed paragraphs incrementally in O(1), and updates ONLY the tiny active tail slot!
-    LaunchedEffect(liveId) {
+    LaunchedEffect(liveId, isCharacterSession) {
         if (liveId == null) return@LaunchedEffect
 
         var targetMsg: ChatMessage = viewModel.liveReply.value?.takeIf { it.id == liveId } ?: lastBaseMsg!!
@@ -2737,6 +2867,65 @@ private fun ChatTimelinePane(
             val msg = targetMsg
             val pres = buildPacedReplyPresentation(targetPres, displayedAnswerLen, displayedThoughtLen)
             val isFirst = isFirstLiveState.value
+
+            if (isCharacterSessionState.value) {
+                // LINE / WeChat Messenger Streaming: hide thinking completely, show bouncing `...` bubble
+                // while thinking or composing short segments, and pop finished segments in bubble-by-bubble!
+                val msgTopPad = if (isFirst) 0.dp else 14.dp
+                liveStreamState.headerRow = null
+                liveStreamState.stableBlockRows = emptyList()
+                liveStreamState.tailBlockRows = emptyList()
+
+                val staged = CharacterCreationService.splitStreamingCharacterBubbles(
+                    text = pres.answer,
+                    isStreaming = msg.isStreaming,
+                )
+                val allTexts = buildList {
+                    addAll(staged.committedBubbles)
+                    staged.activeBubble?.let { add(it) }
+                }
+                liveStreamState.characterBubbleRows = allTexts.mapIndexed { idx, seg ->
+                    val isTailActive = staged.activeBubble != null && idx == allTexts.lastIndex
+                    ChatListRow.CharacterBubble(
+                        message = msg,
+                        presentation = pres,
+                        bubbleIndex = idx,
+                        text = seg,
+                        isFirstInGroup = idx == 0,
+                        isLastInGroup = idx == allTexts.lastIndex && !staged.showTypingIndicator,
+                        isLastMessage = true,
+                        topPadding = if (idx == 0) msgTopPad else 5.dp,
+                        isStreamingTail = isTailActive,
+                        isLiveAppear = true,
+                    )
+                }
+                liveStreamState.characterTypingRow = if (staged.showTypingIndicator) {
+                    ChatListRow.CharacterTyping(
+                        messageId = msg.id,
+                        showAvatar = allTexts.isEmpty(),
+                        topPadding = if (allTexts.isEmpty()) msgTopPad else 5.dp,
+                    )
+                } else null
+
+                val showErrFooter = !msg.errorMessage.isNullOrBlank()
+                if (showErrFooter != lastFooterShow || msg.errorMessage != lastFooterErr) {
+                    lastFooterShow = showErrFooter
+                    lastFooterErr = msg.errorMessage
+                    liveStreamState.footerRow = if (showErrFooter) {
+                        ChatListRow.AssistantFooter(
+                            message = msg,
+                            presentation = pres,
+                            isLast = true,
+                            versionInfo = null,
+                            topPadding = 8.dp,
+                        )
+                    } else null
+                }
+                return
+            }
+
+            liveStreamState.characterBubbleRows = emptyList()
+            liveStreamState.characterTypingRow = null
             val msgTopPad = if (isFirst) 0.dp else 18.dp
             val compactProg = compactProgressState.value
             val compactingBefore = msg.isStreaming && compactProg != null
@@ -3303,10 +3492,12 @@ private fun ChatTimelinePane(
                     Box(modifier = Modifier.fillMaxWidth().padding(top = row.topPadding)) {
                         UserMessageRow(
                             message = row.message,
-                            versionInfo = row.versionInfo,
+                            versionInfo = if (isCharacterSession) null else row.versionInfo,
                             locale = locale,
-                            isEditing = editingMessageId == row.message.id,
+                            isEditing = !isCharacterSession && editingMessageId == row.message.id,
                             isGenerating = isGenerating,
+                            allowEdit = !isCharacterSession,
+                            isCharacterMessengerMode = isCharacterSession,
                             attachmentStore = viewModel.attachmentStore,
                             blinkAlphaProvider = userBlinkProvider,
                             onStartEdit = { onSetEditingMessageId(row.message.id) },
@@ -3494,7 +3685,8 @@ private fun ChatTimelinePane(
                             message = row.message,
                             presentation = row.presentation,
                             isLast = row.isLast,
-                            versionInfo = row.versionInfo,
+                            versionInfo = if (isCharacterSession) null else row.versionInfo,
+                            allowBranching = !isCharacterSession,
                             settings = settings,
                             locale = locale,
                             isGenerating = isGenerating,
@@ -3509,7 +3701,9 @@ private fun ChatTimelinePane(
                             },
                             onOpenBilling = onOpenBilling,
                             onRegenerate = {
-                                if (anySessionGenerating) {
+                                if (isCharacterSession) {
+                                    if (row.isLast) viewModel.regenerateReply(row.message.id)
+                                } else if (anySessionGenerating) {
                                     viewModel.regenerateReply(row.message.id)
                                 } else {
                                     val followingRounds = if (row.isLast) {
@@ -3538,6 +3732,7 @@ private fun ChatTimelinePane(
                         span = row.span,
                         locale = locale,
                         expanded = expandedCompactions[row.span.id] == true,
+                        allowRestore = !isCharacterSession,
                         onToggleExpanded = {
                             expandedCompactions[row.span.id] = !(expandedCompactions[row.span.id] == true)
                         },
@@ -3547,6 +3742,65 @@ private fun ChatTimelinePane(
                         onRestore = {
                             viewModel.disableCompactionSpan(row.sessionId, row.span.id)
                         },
+                    )
+                }
+
+                is ChatListRow.CharacterBubble -> {
+                    val bubbleBlinkProvider: (() -> Float)? = if (blinkingRowKey == row.key) {
+                        { blinkAlpha.value }
+                    } else null
+                    val showActions = activeCharacterActionBubbleKey == row.key
+                    CharacterBubbleRow(
+                        row = row,
+                        character = activeCharacter,
+                        settings = settings,
+                        locale = locale,
+                        isGenerating = isGenerating,
+                        speakingMessageId = speakingMessageId,
+                        showActions = showActions,
+                        blinkAlphaProvider = bubbleBlinkProvider,
+                        onTapBubble = {
+                            focusManager.clearFocus(force = true)
+                            keyboard?.hide()
+                            if (activeCharacterActionBubbleKey != null) {
+                                activeCharacterActionBubbleKey = null
+                            }
+                        },
+                        onLongPressBubble = {
+                            if (hapticEnabled) {
+                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                            }
+                            activeCharacterActionBubbleKey = if (showActions) null else row.key
+                        },
+                        onCopyBubble = {
+                            activeCharacterActionBubbleKey = null
+                            viewModel.showToast(L10n.t("copied", locale))
+                        },
+                        onToggleSpeak = {
+                            activeCharacterActionBubbleKey = null
+                            val speakText = row.presentation.copyAnswer.ifBlank { row.message.fullTextContent }
+                            viewModel.speechService.toggleSpeak(row.message.id, speakText, viewModel.uiState.value.settings) {
+                                viewModel.showToast(it)
+                            }
+                        },
+                        onOpenBilling = { estimate ->
+                            activeCharacterActionBubbleKey = null
+                            onOpenBilling(estimate)
+                        },
+                        onRegenerate = {
+                            activeCharacterActionBubbleKey = null
+                            if (row.isLastMessage && !isGenerating) {
+                                viewModel.regenerateReply(row.message.id)
+                            }
+                        },
+                    )
+                }
+
+                is ChatListRow.CharacterTyping -> {
+                    CharacterTypingBubbleRow(
+                        character = activeCharacter,
+                        showAvatar = row.showAvatar,
+                        topPadding = row.topPadding,
                     )
                 }
             }
@@ -3921,54 +4175,75 @@ private fun ChatTimelinePane(
                 }
             }
             if (liveId != null && hiddenAfterCount == 0) {
-                // Isolated live header slot: only recomposes while thinking/tool/character-call steps update
-                item(key = "live_hdr_$liveId", contentType = "asst_hdr") {
-                    val hdr = liveStreamState.headerRow
-                    val liveCalls = studioState.invocationsByMessageId[liveId].orEmpty()
-                    if (hdr != null) {
-                        renderRow(hdr)
-                    } else if (liveCalls.isNotEmpty()) {
-                        Column(
-                            modifier = Modifier
-                                .widthIn(max = 748.dp)
-                                .fillMaxWidth()
-                                .padding(top = if (windowedStaticMessages.isEmpty()) 0.dp else 18.dp),
-                        ) {
-                            CharacterInvocationTimelineList(
-                                records = liveCalls,
-                                extractingCharacterId = studioState.extractingMemoryCharacterId,
-                                onExtractMemoryFromRecord = { rec ->
-                                    viewModel.extractCharacterMemoriesFromActiveSession(
-                                        rec.characterId,
-                                        "【情境】${rec.promptToCharacter}\n【${rec.characterName}回应】${rec.characterReply}",
-                                    )
-                                },
-                            )
+                if (isCharacterSession) {
+                    // Character 1v1 Messenger Streaming: popped bubbles + LINE-style bouncing `...` typing bubble!
+                    items(
+                        items = liveStreamState.characterBubbleRows,
+                        key = { it.key },
+                        contentType = { it.contentType },
+                    ) { row ->
+                        renderRow(row)
+                    }
+                    item(key = "live_char_typing_$liveId", contentType = "char_typing") {
+                        val typingRow = liveStreamState.characterTypingRow
+                        if (typingRow != null) {
+                            renderRow(typingRow)
                         }
                     }
-                }
-                // Completed paragraphs of the streaming chapter: only appends once per finished paragraph!
-                items(
-                    items = liveStreamState.stableBlockRows,
-                    key = { it.key },
-                    contentType = { it.contentType },
-                ) { row ->
-                    renderRow(row)
-                }
-                // Isolated active tail slot: 120fps character pacing recomposes ONLY this tiny leaf!
-                item(key = "live_tail_$liveId", contentType = "live_tail") {
-                    val tails = liveStreamState.tailBlockRows
-                    if (tails.isNotEmpty()) {
-                        Column(modifier = Modifier.widthIn(max = 748.dp).fillMaxWidth()) {
-                            for (row in tails) {
-                                renderRow(row)
+                    item(key = "live_ftr_$liveId", contentType = "asst_ftr") {
+                        val ftr = liveStreamState.footerRow
+                        if (ftr != null) renderRow(ftr)
+                    }
+                } else {
+                    // Isolated live header slot: only recomposes while thinking/tool/character-call steps update
+                    item(key = "live_hdr_$liveId", contentType = "asst_hdr") {
+                        val hdr = liveStreamState.headerRow
+                        val liveCalls = studioState.invocationsByMessageId[liveId].orEmpty()
+                        if (hdr != null) {
+                            renderRow(hdr)
+                        } else if (liveCalls.isNotEmpty()) {
+                            Column(
+                                modifier = Modifier
+                                    .widthIn(max = 748.dp)
+                                    .fillMaxWidth()
+                                    .padding(top = if (windowedStaticMessages.isEmpty()) 0.dp else 18.dp),
+                            ) {
+                                CharacterInvocationTimelineList(
+                                    records = liveCalls,
+                                    extractingCharacterId = studioState.extractingMemoryCharacterId,
+                                    onExtractMemoryFromRecord = { rec ->
+                                        viewModel.extractCharacterMemoriesFromActiveSession(
+                                            rec.characterId,
+                                            "【情境】${rec.promptToCharacter}\n【${rec.characterName}回应】${rec.characterReply}",
+                                        )
+                                    },
+                                )
                             }
                         }
                     }
-                }
-                item(key = "live_ftr_$liveId", contentType = "asst_ftr") {
-                    val ftr = liveStreamState.footerRow
-                    if (ftr != null) renderRow(ftr)
+                    // Completed paragraphs of the streaming chapter: only appends once per finished paragraph!
+                    items(
+                        items = liveStreamState.stableBlockRows,
+                        key = { it.key },
+                        contentType = { it.contentType },
+                    ) { row ->
+                        renderRow(row)
+                    }
+                    // Isolated active tail slot: 120fps character pacing recomposes ONLY this tiny leaf!
+                    item(key = "live_tail_$liveId", contentType = "live_tail") {
+                        val tails = liveStreamState.tailBlockRows
+                        if (tails.isNotEmpty()) {
+                            Column(modifier = Modifier.widthIn(max = 748.dp).fillMaxWidth()) {
+                                for (row in tails) {
+                                    renderRow(row)
+                                }
+                            }
+                        }
+                    }
+                    item(key = "live_ftr_$liveId", contentType = "asst_ftr") {
+                        val ftr = liveStreamState.footerRow
+                        if (ftr != null) renderRow(ftr)
+                    }
                 }
             }
             // Bottom sentinel anchor so scrollToItem always aligns the exact bottom of the last message above the composer
@@ -4158,6 +4433,8 @@ private fun PullUpNewChatPill(
 @Composable
 private fun NuwaFloatingHeader(
     isWide: Boolean,
+    isCharacterSession: Boolean = false,
+    isCharacterTyping: Boolean = false,
     hasMessages: Boolean,
     sessionTitle: String,
     titlePushOutProgressProvider: () -> Float = { 0f },
@@ -4176,7 +4453,8 @@ private fun NuwaFloatingHeader(
     val palette = LocalNuwaPalette.current
     val classicUi = LocalNuwaClassicUi.current
     val stats = timeline?.contextStats
-    val showContextRing = !classicUi && (
+    // Character sessions keep context compaction fixed ON with no user toggle/ring shown
+    val showContextRing = !classicUi && !isCharacterSession && (
         (stats != null && (stats.totalRounds >= 1 || stats.activeCompactions.isNotEmpty())) ||
             compactProgress != null || autoCompactEnabled
         )
@@ -4219,16 +4497,7 @@ private fun NuwaFloatingHeader(
 
         // Center: Session Title (Classic v0.1.39 centers 14sp Medium; Modern left-aligns 17sp SemiBold)
         if (hasMessages) {
-            Text(
-                text = sessionTitle.ifBlank { L10n.t("untitledChat", locale) },
-                fontSize = if (classicUi) 14.sp else 17.sp,
-                lineHeight = if (classicUi) 22.sp else 24.sp,
-                fontWeight = if (classicUi) FontWeight.Medium else FontWeight.SemiBold,
-                fontFamily = if (classicUi) NuwaSystemThemeFonts.medium else NuwaSystemThemeFonts.semiBold,
-                color = palette.labelPrimary,
-                textAlign = if (classicUi) TextAlign.Center else TextAlign.Start,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
+            Column(
                 modifier = Modifier
                     .weight(1f)
                     .graphicsLayer {
@@ -4241,7 +4510,34 @@ private fun NuwaFloatingHeader(
                     .pointerInput(Unit) {
                         detectTapGestures(onDoubleTap = { onDoubleTapTitle() })
                     },
-            )
+                horizontalAlignment = if (classicUi) Alignment.CenterHorizontally else Alignment.Start,
+            ) {
+                Text(
+                    text = sessionTitle.ifBlank { L10n.t("untitledChat", locale) },
+                    fontSize = if (classicUi) 14.sp else 17.sp,
+                    lineHeight = if (classicUi) 20.sp else 22.sp,
+                    fontWeight = if (classicUi) FontWeight.Medium else FontWeight.SemiBold,
+                    fontFamily = if (classicUi) NuwaSystemThemeFonts.medium else NuwaSystemThemeFonts.semiBold,
+                    color = palette.labelPrimary,
+                    textAlign = if (classicUi) TextAlign.Center else TextAlign.Start,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                AnimatedVisibility(
+                    visible = isCharacterSession && isCharacterTyping,
+                    enter = fadeIn(tween(180)),
+                    exit = fadeOut(tween(160)),
+                ) {
+                    Text(
+                        text = if (locale == AppLocale.EN_US) "Typing..." else "对方正在输入...",
+                        fontSize = 11.5.sp,
+                        lineHeight = 14.sp,
+                        fontWeight = FontWeight.Normal,
+                        color = palette.labelTertiary,
+                        maxLines = 1,
+                    )
+                }
+            }
         } else {
             Spacer(modifier = Modifier.weight(1f))
         }
@@ -4292,25 +4588,27 @@ private fun NuwaFloatingHeader(
                     modifier = Modifier.size(if (classicUi) 20.dp else 18.dp),
                 )
             }
-            Box(
-                modifier = Modifier
-                    .size(width = capsuleBtnWidth, height = 34.dp)
-                    .clip(CircleShape)
-                    .nuwaTactileClickable(pressedScale = 0.88f, onClick = onNewChat),
-                contentAlignment = Alignment.Center,
-            ) {
-                if (classicUi) {
-                    Icon(
-                        imageVector = ClassicWebViewIcons.NewChatBubble20,
-                        contentDescription = L10n.t("newChat", locale),
-                        tint = palette.labelPrimary,
-                        modifier = Modifier.size(20.dp),
-                    )
-                } else {
-                    NuwaNewChatBubbleIcon(
-                        tint = palette.labelPrimary,
-                        modifier = Modifier.size(18.dp),
-                    )
+            if (!isCharacterSession) {
+                Box(
+                    modifier = Modifier
+                        .size(width = capsuleBtnWidth, height = 34.dp)
+                        .clip(CircleShape)
+                        .nuwaTactileClickable(pressedScale = 0.88f, onClick = onNewChat),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (classicUi) {
+                        Icon(
+                            imageVector = ClassicWebViewIcons.NewChatBubble20,
+                            contentDescription = L10n.t("newChat", locale),
+                            tint = palette.labelPrimary,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    } else {
+                        NuwaNewChatBubbleIcon(
+                            tint = palette.labelPrimary,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
                 }
             }
         }
@@ -4448,6 +4746,8 @@ private fun UserMessageRow(
     locale: AppLocale,
     isEditing: Boolean,
     isGenerating: Boolean,
+    allowEdit: Boolean = true,
+    isCharacterMessengerMode: Boolean = false,
     attachmentStore: AttachmentStore,
     blinkAlphaProvider: (() -> Float)? = null,
     onStartEdit: () -> Unit,
@@ -4523,15 +4823,26 @@ private fun UserMessageRow(
                     Spacer(modifier = Modifier.width(if (classicUi) 68.dp else 64.dp))
                     val bubbleFocusManager = LocalFocusManager.current
                     val bubbleKeyboard = LocalSoftwareKeyboardController.current
-                    val bubbleShape = if (classicUi) {
-                        RoundedCornerShape(22.dp)
-                    } else {
-                        RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp, bottomStart = 22.dp, bottomEnd = 6.dp)
+                    val bubbleShape = when {
+                        isCharacterMessengerMode -> RoundedCornerShape(
+                            topStart = 18.dp,
+                            topEnd = 6.dp,
+                            bottomStart = 18.dp,
+                            bottomEnd = 18.dp,
+                        )
+                        classicUi -> RoundedCornerShape(22.dp)
+                        else -> RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp, bottomStart = 22.dp, bottomEnd = 6.dp)
                     }
+                    val userBubbleBg = if (isCharacterMessengerMode && palette.isDark) {
+                        palette.toggleActiveFill
+                    } else {
+                        palette.bubbleFill
+                    }
+                    val userHaptics = LocalHapticFeedback.current
                     Box(
                         modifier = Modifier
                             .clip(bubbleShape)
-                            .background(palette.bubbleFill)
+                            .background(userBubbleBg)
                             .then(
                                 if (blinkAlphaProvider != null) {
                                     Modifier.drawBehind {
@@ -4546,11 +4857,23 @@ private fun UserMessageRow(
                                     Modifier
                                 }
                             )
-                            .clickable {
-                                bubbleFocusManager.clearFocus(force = true)
-                                bubbleKeyboard?.hide()
-                            }
-                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                            .combinedClickable(
+                                onClick = {
+                                    bubbleFocusManager.clearFocus(force = true)
+                                    bubbleKeyboard?.hide()
+                                },
+                                onLongClick = if (isCharacterMessengerMode) {
+                                    {
+                                        userHaptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        copyToClipboard(context, message.content)
+                                        onCopyToast()
+                                    }
+                                } else null,
+                            )
+                            .padding(
+                                horizontal = if (isCharacterMessengerMode) 14.dp else 16.dp,
+                                vertical = if (isCharacterMessengerMode) 9.5.dp else 10.dp,
+                            ),
                     ) {
                         AdaptiveNuwaText(
                             text = message.content,
@@ -4562,48 +4885,50 @@ private fun UserMessageRow(
                 }
             }
 
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(if (classicUi) 10.dp else 6.dp),
-            ) {
-                if (!classicUi && versionInfo != null && versionInfo.count > 1) {
-                    BranchSwitcherPill(versionInfo = versionInfo, onSelect = onSelectVersion)
-                }
-                Box(
-                    modifier = Modifier
-                        .size(28.dp)
-                        .clip(CircleShape)
-                        .clickable {
-                            copyToClipboard(context, message.content)
-                            onCopyToast()
-                        },
-                    contentAlignment = Alignment.Center,
+            if (!isCharacterMessengerMode) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(if (classicUi) 10.dp else 6.dp),
                 ) {
-                    Icon(
-                        imageVector = if (classicUi) ClassicWebViewIcons.CopyOutline16 else Icons.Rounded.ContentCopy,
-                        contentDescription = "复制",
-                        tint = if (classicUi) palette.labelSecondary else palette.labelTertiary,
-                        modifier = Modifier.size(if (classicUi) 16.dp else 14.dp),
-                    )
-                }
-                if (!isGenerating) {
+                    if (!classicUi && versionInfo != null && versionInfo.count > 1) {
+                        BranchSwitcherPill(versionInfo = versionInfo, onSelect = onSelectVersion)
+                    }
                     Box(
                         modifier = Modifier
                             .size(28.dp)
                             .clip(CircleShape)
-                            .clickable(onClick = onStartEdit),
+                            .clickable {
+                                copyToClipboard(context, message.content)
+                                onCopyToast()
+                            },
                         contentAlignment = Alignment.Center,
                     ) {
                         Icon(
-                            imageVector = if (classicUi) ClassicWebViewIcons.EditOutline16 else Icons.Rounded.Edit,
-                            contentDescription = "编辑",
+                            imageVector = if (classicUi) ClassicWebViewIcons.CopyOutline16 else Icons.Rounded.ContentCopy,
+                            contentDescription = "复制",
                             tint = if (classicUi) palette.labelSecondary else palette.labelTertiary,
-                            modifier = Modifier.size(if (classicUi) 16.dp else 15.dp),
+                            modifier = Modifier.size(if (classicUi) 16.dp else 14.dp),
                         )
                     }
-                }
-                if (classicUi && versionInfo != null && versionInfo.count > 1) {
-                    BranchSwitcherPill(versionInfo = versionInfo, onSelect = onSelectVersion)
+                    if (allowEdit && !isGenerating) {
+                        Box(
+                            modifier = Modifier
+                                .size(28.dp)
+                                .clip(CircleShape)
+                                .clickable(onClick = onStartEdit),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = if (classicUi) ClassicWebViewIcons.EditOutline16 else Icons.Rounded.Edit,
+                                contentDescription = "编辑",
+                                tint = if (classicUi) palette.labelSecondary else palette.labelTertiary,
+                                modifier = Modifier.size(if (classicUi) 16.dp else 15.dp),
+                            )
+                        }
+                    }
+                    if (classicUi && versionInfo != null && versionInfo.count > 1) {
+                        BranchSwitcherPill(versionInfo = versionInfo, onSelect = onSelectVersion)
+                    }
                 }
             }
         }
@@ -4783,6 +5108,7 @@ private fun AssistantFooterRow(
     presentation: ReplyPresentation,
     isLast: Boolean,
     versionInfo: MessageVersionInfo?,
+    allowBranching: Boolean = true,
     settings: AppSettings,
     locale: AppLocale,
     isGenerating: Boolean,
@@ -4878,13 +5204,15 @@ private fun AssistantFooterRow(
                                     modifier = Modifier.clickable(onClick = onContinue),
                                 )
                             }
-                            Text(
-                                text = "重试",
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.Medium,
-                                color = palette.brandText,
-                                modifier = Modifier.clickable(onClick = onRegenerate),
-                            )
+                            if (allowBranching || isLast) {
+                                Text(
+                                    text = "重试",
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = palette.brandText,
+                                    modifier = Modifier.clickable(onClick = onRegenerate),
+                                )
+                            }
                         }
                     }
                 }
@@ -4930,13 +5258,15 @@ private fun AssistantFooterRow(
                                     modifier = Modifier.clickable(onClick = onContinue),
                                 )
                             }
-                            Text(
-                                text = "重试",
-                                fontSize = 12.5.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = palette.brandText,
-                                modifier = Modifier.clickable(onClick = onRegenerate),
-                            )
+                            if (allowBranching || isLast) {
+                                Text(
+                                    text = "重试",
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = palette.brandText,
+                                    modifier = Modifier.clickable(onClick = onRegenerate),
+                                )
+                            }
                         }
                     }
                 }
@@ -5027,7 +5357,7 @@ private fun AssistantFooterRow(
                             )
                         }
                     }
-                    if (!presentation.refused && !isGenerating) {
+                    if (allowBranching && !presentation.refused && !isGenerating) {
                         Box(
                             modifier = Modifier
                                 .size(28.dp)
@@ -5136,7 +5466,7 @@ private fun AssistantFooterRow(
 
                     Spacer(modifier = Modifier.weight(1f))
 
-                    if (!presentation.refused && !isGenerating) {
+                    if (allowBranching && !presentation.refused && !isGenerating) {
                         Box(
                             modifier = Modifier
                                 .size(30.dp)
@@ -5148,6 +5478,341 @@ private fun AssistantFooterRow(
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+// MARK: - Character 1v1 Messenger Bubbles (LINE / WeChat Multi-Bubble + Typing Indicator)
+
+private val CHARACTER_BUBBLE_MD_REGEX = Regex("""(\*\*|__|`|~~|\[.+]\(.+\)|^\s*(#{1,6}\s|[-*+]\s|\d+\.\s|>\s|\|))""", RegexOption.MULTILINE)
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun CharacterBubbleRow(
+    row: ChatListRow.CharacterBubble,
+    character: CharacterCard?,
+    settings: AppSettings,
+    locale: AppLocale,
+    isGenerating: Boolean,
+    speakingMessageId: String?,
+    showActions: Boolean,
+    blinkAlphaProvider: (() -> Float)?,
+    onTapBubble: () -> Unit,
+    onLongPressBubble: () -> Unit,
+    onCopyBubble: () -> Unit,
+    onToggleSpeak: () -> Unit,
+    onOpenBilling: (ReplyBillingEstimate) -> Unit,
+    onRegenerate: () -> Unit,
+) {
+    val palette = LocalNuwaPalette.current
+    val context = LocalContext.current
+    val avatarSize = 34.dp
+    val charName = character?.name?.ifBlank { "角色" } ?: "角色"
+    val charPreset = character?.avatarPreset ?: CharacterAvatarPreset.INK_SWORD
+    val charAvatarUri = character?.avatarUri
+
+    val bubbleShape = remember(row.isFirstInGroup, row.isLastInGroup) {
+        when {
+            row.isFirstInGroup && row.isLastInGroup -> RoundedCornerShape(
+                topStart = 6.dp,
+                topEnd = 18.dp,
+                bottomStart = 18.dp,
+                bottomEnd = 18.dp,
+            )
+            row.isFirstInGroup -> RoundedCornerShape(
+                topStart = 6.dp,
+                topEnd = 18.dp,
+                bottomStart = 12.dp,
+                bottomEnd = 18.dp,
+            )
+            row.isLastInGroup -> RoundedCornerShape(
+                topStart = 12.dp,
+                topEnd = 18.dp,
+                bottomStart = 18.dp,
+                bottomEnd = 18.dp,
+            )
+            else -> RoundedCornerShape(
+                topStart = 12.dp,
+                topEnd = 18.dp,
+                bottomStart = 12.dp,
+                bottomEnd = 18.dp,
+            )
+        }
+    }
+
+    val appearAnim = remember(row.key) { Animatable(if (row.isLiveAppear) 0f else 1f) }
+    LaunchedEffect(row.key, row.isLiveAppear) {
+        if (row.isLiveAppear && appearAnim.value < 1f) {
+            appearAnim.animateTo(
+                targetValue = 1f,
+                animationSpec = spring(
+                    dampingRatio = 0.78f,
+                    stiffness = 520f,
+                ),
+            )
+        }
+    }
+
+    val bubbleBg = if (palette.isDark) palette.drawerCardFill else palette.sheetBg
+    val hasMarkdown = remember(row.text) { CHARACTER_BUBBLE_MD_REGEX.containsMatchIn(row.text) }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = row.topPadding),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(end = 44.dp),
+            verticalAlignment = Alignment.Top,
+            horizontalArrangement = Arrangement.Start,
+        ) {
+            if (row.isFirstInGroup) {
+                CharacterAvatarBadge(
+                    name = charName,
+                    preset = charPreset,
+                    avatarUri = charAvatarUri,
+                    size = avatarSize,
+                    modifier = Modifier.padding(top = 1.dp),
+                )
+            } else {
+                Spacer(modifier = Modifier.width(avatarSize))
+            }
+            Spacer(modifier = Modifier.width(8.dp))
+
+            Box(
+                modifier = Modifier
+                    .graphicsLayer {
+                        val p = appearAnim.value
+                        if (p < 0.999f) {
+                            alpha = p.coerceIn(0f, 1f)
+                            val sc = 0.94f + 0.06f * p
+                            scaleX = sc
+                            scaleY = sc
+                            translationY = (1f - p) * 6.dp.toPx()
+                            transformOrigin = TransformOrigin(0f, 0.5f)
+                        }
+                    }
+                    .clip(bubbleShape)
+                    .background(bubbleBg, bubbleShape)
+                    .border(0.6.dp, palette.controlBorder, bubbleShape)
+                    .then(
+                        if (blinkAlphaProvider != null) {
+                            Modifier.drawBehind {
+                                val a = blinkAlphaProvider()
+                                if (a > 0.004f) {
+                                    drawRect(
+                                        color = palette.brand.copy(alpha = (if (palette.isDark) 0.28f else 0.18f) * a),
+                                    )
+                                }
+                            }
+                        } else {
+                            Modifier
+                        }
+                    )
+                    .combinedClickable(
+                        onClick = onTapBubble,
+                        onLongClick = onLongPressBubble,
+                    )
+                    .padding(horizontal = 13.5.dp, vertical = 9.5.dp),
+            ) {
+                if (hasMarkdown) {
+                    val blocks = remember(row.text) { parseMarkdownBlocksCached(row.text) }
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        blocks.forEachIndexed { idx, block ->
+                            RenderNuwaMdBlock(
+                                block = block,
+                                baseTextSizeSp = 15.5f,
+                                textColor = palette.labelPrimary,
+                                selectable = false,
+                                isStreamingTail = row.isStreamingTail && idx == blocks.lastIndex,
+                                validCitationCount = 0,
+                                onCitationClick = null,
+                            )
+                        }
+                    }
+                } else {
+                    AdaptiveNuwaText(
+                        text = row.text,
+                        baseTextSizeSp = 15.5f,
+                        color = palette.labelPrimary,
+                        selectable = false,
+                    )
+                }
+            }
+        }
+
+        // Sleek compact action bar revealed ONLY on long-press (zero clutter in resting chat view!)
+        AnimatedVisibility(
+            visible = showActions && !row.message.isStreaming,
+            enter = fadeIn(tween(140)) + slideInVertically(tween(140)) { -it / 3 },
+            exit = fadeOut(tween(110)),
+        ) {
+            val billingEstimate = remember(
+                row.message.usage,
+                row.message.model,
+                row.message.billingSource,
+                row.message.createdAt,
+                row.message.thinkingEnabled,
+                settings.authMode,
+                settings.apiProtocol,
+                settings.apiBaseUrl,
+                settings.apiModel,
+            ) {
+                ReplyBilling.estimateForMessage(row.message, settings)
+            }
+            val isSpeakingThis = speakingMessageId == row.message.id
+            Row(
+                modifier = Modifier
+                    .padding(start = avatarSize + 8.dp)
+                    .nuwaGlassSurface(palette, CircleShape, elevation = 4.dp)
+                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(28.dp)
+                        .clip(CircleShape)
+                        .clickable {
+                            copyToClipboard(context, row.text)
+                            onCopyBubble()
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(Icons.Rounded.ContentCopy, contentDescription = "复制气泡", tint = palette.labelSecondary, modifier = Modifier.size(15.dp))
+                }
+                Box(
+                    modifier = Modifier
+                        .size(28.dp)
+                        .clip(CircleShape)
+                        .clickable(onClick = onToggleSpeak),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = if (isSpeakingThis) Icons.Rounded.StopCircle else Icons.AutoMirrored.Rounded.VolumeUp,
+                        contentDescription = "朗读",
+                        tint = if (isSpeakingThis) palette.brandText else palette.labelSecondary,
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
+                if (billingEstimate != null) {
+                    Box(
+                        modifier = Modifier
+                            .size(28.dp)
+                            .clip(CircleShape)
+                            .clickable { onOpenBilling(billingEstimate) },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        CoinsOutlineIcon(tint = palette.labelSecondary, modifier = Modifier.size(15.dp))
+                    }
+                }
+                if (row.isLastMessage && !isGenerating) {
+                    Box(
+                        modifier = Modifier
+                            .size(28.dp)
+                            .clip(CircleShape)
+                            .clickable(onClick = onRegenerate),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(Icons.Rounded.Refresh, contentDescription = "重新生成", tint = palette.labelSecondary, modifier = Modifier.size(16.dp))
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * LINE / iMessage-style animated `...` typing bubble shown while the character is thinking silently
+ * or composing the next message segment. Driven purely via `graphicsLayer` at 120fps.
+ */
+@Composable
+private fun CharacterTypingBubbleRow(
+    character: CharacterCard?,
+    showAvatar: Boolean,
+    topPadding: Dp,
+) {
+    val palette = LocalNuwaPalette.current
+    val avatarSize = 34.dp
+    val charName = character?.name?.ifBlank { "角色" } ?: "角色"
+    val charPreset = character?.avatarPreset ?: CharacterAvatarPreset.INK_SWORD
+    val charAvatarUri = character?.avatarUri
+
+    val bubbleShape = remember(showAvatar) {
+        if (showAvatar) {
+            RoundedCornerShape(topStart = 6.dp, topEnd = 18.dp, bottomStart = 18.dp, bottomEnd = 18.dp)
+        } else {
+            RoundedCornerShape(topStart = 12.dp, topEnd = 18.dp, bottomStart = 18.dp, bottomEnd = 18.dp)
+        }
+    }
+    val bubbleBg = if (palette.isDark) palette.drawerCardFill else palette.sheetBg
+    val dotColor = palette.labelTertiary
+
+    val infiniteTransition = rememberInfiniteTransition(label = "lineTypingBubble")
+    val phase by infiniteTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1050, easing = androidx.compose.animation.core.LinearEasing),
+            repeatMode = RepeatMode.Restart,
+        ),
+        label = "lineTypingPhase",
+    )
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = topPadding),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.Start,
+    ) {
+        if (showAvatar) {
+            CharacterAvatarBadge(
+                name = charName,
+                preset = charPreset,
+                avatarUri = charAvatarUri,
+                size = avatarSize,
+            )
+        } else {
+            Spacer(modifier = Modifier.width(avatarSize))
+        }
+        Spacer(modifier = Modifier.width(8.dp))
+
+        Row(
+            modifier = Modifier
+                .height(38.dp)
+                .clip(bubbleShape)
+                .background(bubbleBg, bubbleShape)
+                .border(0.6.dp, palette.controlBorder, bubbleShape)
+                .padding(horizontal = 15.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.5.dp),
+        ) {
+            for (idx in 0 until 3) {
+                Box(
+                    modifier = Modifier
+                        .size(6.5.dp)
+                        .graphicsLayer {
+                            // Staggered smooth wave like LINE / iMessage typing dots
+                            val local = ((phase - idx * 0.16f) % 1f + 1f) % 1f
+                            val wave = if (local < 0.56f) {
+                                sin((local / 0.56f) * PI).toFloat()
+                            } else {
+                                0f
+                            }
+                            translationY = -wave * 3.8.dp.toPx()
+                            alpha = 0.36f + 0.64f * wave
+                            val sc = 0.90f + 0.14f * wave
+                            scaleX = sc
+                            scaleY = sc
+                        }
+                        .clip(CircleShape)
+                        .background(dotColor, CircleShape),
+                )
             }
         }
     }

@@ -1,7 +1,9 @@
 package com.rankchord.nuwa.nativeapp.service
 
+import com.rankchord.nuwa.nativeapp.data.EnemyOfMankindPreset
 import com.rankchord.nuwa.nativeapp.model.CharacterAvatarPreset
 import com.rankchord.nuwa.nativeapp.model.CharacterCard
+import com.rankchord.nuwa.nativeapp.model.CharacterMemoryEntry
 import com.rankchord.nuwa.nativeapp.model.LoreActivationMode
 import com.rankchord.nuwa.nativeapp.model.LoreVisibilityScope
 import com.rankchord.nuwa.nativeapp.model.WorldbookEntry
@@ -150,5 +152,281 @@ class CharacterCreationServiceTest {
         assertEquals(listOf("怀远坊", "苏晚晴"), parsed[0].keywords)
         assertTrue(parsed[0].isPinned)
         assertEquals("s_123", parsed[0].sourceSessionId)
+    }
+
+    @Test
+    fun parseMemoryMutationsJson_updatesOutdatedMemoryInPlaceAndCategorizesNewOnes() {
+        val existing = listOf(
+            CharacterMemoryEntry(
+                id = "mem_old_1",
+                characterId = "eom_char_hisui",
+                category = "关系",
+                content = "认为母亲朝绯欺骗了自己，对她冷漠抗拒",
+                keywords = listOf("朝绯", "谎言"),
+                isPinned = false,
+                createdAt = 1000L,
+                updatedAt = 1000L,
+            ),
+        )
+        val raw = """
+            [
+              {"action":"update","replace_index":1,"category":"关系","content":"已与养母朝绯解开心结，得知隐瞒收养是为保护自己","keywords":["朝绯","收养","和解"],"pinned":true},
+              {"action":"add","category":"事件","content":"主动交出掌机让高坂忧人击碎以解除使徒权能","keywords":["掌机","神器","忧人"],"pinned":false}
+            ]
+        """.trimIndent()
+
+        val mutations = CharacterCreationService.parseMemoryMutationsJson(
+            raw = raw,
+            characterId = "eom_char_hisui",
+            existingMemories = existing,
+            sourceSessionId = "sess_1",
+        )
+        assertEquals(2, mutations.size)
+        // First item MUST overwrite `mem_old_1` in place while preserving original createdAt
+        assertEquals("mem_old_1", mutations[0].id)
+        assertEquals(1000L, mutations[0].createdAt)
+        assertEquals("关系", mutations[0].category)
+        assertTrue(mutations[0].isPinned)
+        assertTrue(mutations[0].content.contains("解开心结"))
+        // Second item is a fresh categorized entry
+        assertEquals("事件", mutations[1].category)
+        assertFalse(mutations[1].isPinned)
+    }
+
+    @Test
+    fun parseMemoryMutationsJson_blocksImmutableEventErosionAndOverwritesMutableSlotKey() {
+        val existing = listOf(
+            CharacterMemoryEntry(
+                id = "mem_event_immutable",
+                characterId = "eom_char_sakuya",
+                category = "事件",
+                slotKey = "",
+                content = "把圆香托付的黄铜老式钥匙配蓝白格子挂绳缝进了书包夹层",
+                keywords = listOf("黄铜钥匙", "蓝白格子挂绳"),
+                isPinned = false,
+                createdAt = 1000L,
+            ),
+            CharacterMemoryEntry(
+                id = "mem_slot_cipher",
+                characterId = "eom_char_yuto",
+                category = "秘密",
+                slotKey = "当前联络暗号",
+                content = "联络暗号为「霜叶」（旧暗号青鸟已作废）",
+                keywords = listOf("暗号", "霜叶"),
+                isPinned = false,
+                createdAt = 2000L,
+            ),
+        )
+        // Model tries to repeatedly overwrite immutable event #1 (MUST BE REJECTED!) AND updates slotKey #2 by slot name
+        val raw = """
+            [
+              {"action":"update","replace_index":1,"category":"事件","slot_key":"","content":"书包里有黄铜钥匙","keywords":["钥匙"],"pinned":false},
+              {"action":"add","category":"秘密","slot_key":"联络暗号","content":"最新唯一生效联络暗号更换为「残钟」，旧暗号「霜叶」永久作废","keywords":["残钟","暗号"],"pinned":true}
+            ]
+        """.trimIndent()
+
+        val mutations = CharacterCreationService.parseMemoryMutationsJson(
+            raw = raw,
+            characterId = "eom_char_yuto",
+            existingMemories = existing,
+            sourceSessionId = "s2",
+        )
+        // Immutable event overwrite MUST be rejected -> only the slot update survives!
+        assertEquals(1, mutations.size)
+        assertEquals("mem_slot_cipher", mutations[0].id)
+        assertEquals("当前联络暗号", mutations[0].slotKey)
+        // Slot-keyed mutable states MUST NEVER be locked as rigid pinned dogma!
+        assertFalse(mutations[0].isPinned)
+        assertTrue(mutations[0].content.contains("残钟"))
+
+        // Verify eom_lore_08 no longer leaks Yuto's real name to Apostles
+        val preset = EnemyOfMankindPreset.buildPayload()
+        val parkLore = preset.worldbook.first { it.id == "eom_lore_08" }
+        assertFalse(parkLore.content.contains("高坂忧人"))
+
+        // Verify mechanical loop-counter slots are dropped while companion slots normalize cleanly
+        val companionRaw = """
+            [
+              {"action":"add","category":"状态","slot_key":"药理学第四章背诵进度","content":"背到第155遍","keywords":["背诵"],"pinned":false},
+              {"action":"add","category":"状态","slot_key":"昵称","content":"最新称呼改为「意意」，旧称呼作废","keywords":["意意"],"pinned":true},
+              {"action":"add","category":"关系","slot_key":"恋爱阶段","content":"正式进入深度和好信任期","keywords":["和好"],"pinned":true}
+            ]
+        """.trimIndent()
+        val compMuts = CharacterCreationService.parseMemoryMutationsJson(
+            raw = companionRaw,
+            characterId = "char_companion",
+            existingMemories = emptyList(),
+            sourceSessionId = "s3",
+        )
+        assertEquals(2, compMuts.size)
+        assertEquals("专属称呼", compMuts[0].slotKey)
+        assertFalse(compMuts[0].isPinned)
+        assertEquals("当前关系阶段", compMuts[1].slotKey)
+        assertFalse(compMuts[1].isPinned)
+    }
+
+    @Test
+    fun buildCharacterSystemPrompt_defaultsToLiveChatWithAutoYieldAndNovelActingInCreation() {
+        val plainCard = CharacterCard(
+            id = "c_test",
+            name = "陆沉舟",
+            persona = "28岁建筑师，外冷内热、克制沉稳。",
+        )
+        // 1. Plain companion card + casual user message -> WeChat/LINE short live-chat + multi-bubble rules
+        val directPrompt = CharacterCreationService.buildCharacterSystemPrompt(
+            character = plainCard,
+            group = null,
+            pinnedLore = emptyList(),
+            pinnedMemories = emptyList(),
+            isSubAgentInvocation = false,
+            latestUserMessage = "今天又被甲方毙稿了，好烦",
+        )
+        assertTrue(directPrompt.contains("日常活人微信/LINE发消息口吻"))
+        assertTrue(directPrompt.contains("自然分气泡发送"))
+        assertTrue(directPrompt.contains("禁止 AI 小作文病"))
+        assertTrue(directPrompt.contains("最高优先级让路"))
+        assertFalse(directPrompt.contains("小说演绎口吻"))
+
+        // 2. Character card with explicit format/length instructions -> silently yields! Zero prompt conflict!
+        val customFormatCard = CharacterCard(
+            id = "c_custom",
+            name = "顾明渊",
+            persona = "古风剑修。输出格式要求：每次回复200字以上，用*星号*写动作描写和心理描写。",
+        )
+        val yieldedCardPrompt = CharacterCreationService.buildCharacterSystemPrompt(
+            character = customFormatCard,
+            group = null,
+            pinnedLore = emptyList(),
+            pinnedMemories = emptyList(),
+            isSubAgentInvocation = false,
+            latestUserMessage = "你好",
+        )
+        assertTrue(yieldedCardPrompt.contains("完全遵从角色设定与用户的文风/篇幅/描写格式要求"))
+        assertFalse(yieldedCardPrompt.contains("15～75 字"))
+
+        // 3. Plain card + user explicitly requests drama/action in message -> also silently yields!
+        val yieldedMsgPrompt = CharacterCreationService.buildCharacterSystemPrompt(
+            character = plainCard,
+            group = null,
+            pinnedLore = emptyList(),
+            pinnedMemories = emptyList(),
+            isSubAgentInvocation = false,
+            latestUserMessage = "*递给你一杯热美式* 演一段雨夜重逢的细腻描写吧",
+        )
+        assertFalse(yieldedMsgPrompt.contains("15～75 字"))
+
+        // 4. Creation project invocation -> Novel acting style
+        val creationPrompt = CharacterCreationService.buildCharacterSystemPrompt(
+            character = plainCard,
+            group = null,
+            pinnedLore = emptyList(),
+            pinnedMemories = emptyList(),
+            isSubAgentInvocation = true,
+        )
+        assertTrue(creationPrompt.contains("小说演绎口吻"))
+        assertTrue(creationPrompt.contains("动作神态"))
+        assertFalse(creationPrompt.contains("日常活人微信/LINE发消息口吻"))
+    }
+
+    @Test
+    fun splitCharacterChatBubbles_andStreamingStaging_workLikeLineMessenger() {
+        // Thinking / waiting with empty answer -> shows ONLY typing indicator
+        val waiting = CharacterCreationService.splitStreamingCharacterBubbles("", isStreaming = true)
+        assertTrue(waiting.committedBubbles.isEmpty())
+        assertEquals(null, waiting.activeBubble)
+        assertTrue(waiting.showTypingIndicator)
+
+        // Mid-bubble 2 while streaming -> Bubble 1 pops in immediately, Bubble 2 stays behind `...`
+        val midBurst = CharacterCreationService.splitStreamingCharacterBubbles(
+            "闭嘴，不许瞎想。\n甲方那是眼",
+            isStreaming = true,
+        )
+        assertEquals(listOf("闭嘴，不许瞎想。"), midBurst.committedBubbles)
+        assertEquals(null, midBurst.activeBubble)
+        assertTrue(midBurst.showTypingIndicator)
+
+        // Finished 3-line conversational reply -> splits into 3 clean bubbles, no typing indicator
+        val doneBurst = CharacterCreationService.splitStreamingCharacterBubbles(
+            "闭嘴，不许瞎想。\n甲方那是眼瞎，跟你天赋有什么关系？\n先把图发我看看。",
+            isStreaming = false,
+        )
+        assertEquals(
+            listOf("闭嘴，不许瞎想。", "甲方那是眼瞎，跟你天赋有什么关系？", "先把图发我看看。"),
+            doneBurst.committedBubbles,
+        )
+        assertFalse(doneBurst.showTypingIndicator)
+
+        // Long streaming paragraph (>85 chars without newline) -> streams live inside activeBubble (no stall)
+        val longTail = "a".repeat(96)
+        val longStream = CharacterCreationService.splitStreamingCharacterBubbles(longTail, isStreaming = true)
+        assertTrue(longStream.committedBubbles.isEmpty())
+        assertEquals(longTail, longStream.activeBubble)
+        assertFalse(longStream.showTypingIndicator)
+
+        // Fenced code blocks are never split internally across bubbles
+        val withCode = "给你写个示例：\n\n```kotlin\nval a = 1\n\nval b = 2\n```\n\n直接跑就行。"
+        val codeBubbles = CharacterCreationService.splitCharacterChatBubbles(withCode)
+        assertEquals(3, codeBubbles.size)
+        assertEquals("给你写个示例：", codeBubbles[0])
+        assertTrue(codeBubbles[1].startsWith("```kotlin") && codeBubbles[1].contains("val b = 2"))
+        assertEquals("直接跑就行。", codeBubbles[2])
+    }
+
+    @Test
+    fun studioPackageCodec_roundTripsEnemyOfMankindPresetAndImportsSillyTavernLorebook() {
+        val preset = EnemyOfMankindPreset.buildPayload()
+        val group = preset.group!!
+        assertEquals(6, preset.characters.size)
+        assertEquals(14, preset.worldbook.size)
+        assertTrue(preset.characters.all { it.openingGreeting.isNotBlank() })
+
+        // Verify Information Fog rules on Enemy of Mankind Vol 1
+        val cageSecret = preset.worldbook.first { it.id == "eom_lore_10" }
+        assertTrue(cageSecret.isVisibleToCharacter(EnemyOfMankindPreset.CHAR_YUTO))
+        assertTrue(cageSecret.isVisibleToCharacter(EnemyOfMankindPreset.CHAR_LOVE))
+        assertFalse(cageSecret.isVisibleToCharacter(EnemyOfMankindPreset.CHAR_TATSUKI))
+        assertFalse(cageSecret.isVisibleToCharacter(EnemyOfMankindPreset.CHAR_ELEANORA))
+
+        val traitorSecret = preset.worldbook.first { it.id == "eom_lore_12" }
+        assertTrue(traitorSecret.isVisibleToCharacter(EnemyOfMankindPreset.CHAR_ELEANORA))
+        assertTrue(traitorSecret.isVisibleToCharacter(EnemyOfMankindPreset.CHAR_TATSUKI))
+        assertFalse(traitorSecret.isVisibleToCharacter(EnemyOfMankindPreset.CHAR_YUTO))
+
+        val directorSecret = preset.worldbook.first { it.id == "eom_lore_14" }
+        for (c in preset.characters) {
+            assertFalse(directorSecret.isVisibleToCharacter(c.id))
+        }
+
+        // Round-trip Nuwa Studio Package JSON
+        val exported = StudioPackageCodec.exportProjectPackageJson(group, preset.characters, preset.worldbook)
+        val reimported = StudioPackageCodec.importProjectOrWorldbookJson(exported)
+        assertNotNull(reimported)
+        assertEquals("nuwa", reimported!!.sourceFormat)
+        assertEquals(group.name, reimported.group?.name)
+        assertEquals(6, reimported.characters.size)
+        assertEquals(14, reimported.worldbook.size)
+        assertEquals(preset.characters[0].openingGreeting, reimported.characters[0].openingGreeting)
+        assertEquals("状态", reimported.characters[0].memories[1].category)
+
+        // SillyTavern World Info JSON import
+        val stJson = """
+            {
+              "name": "ST 测试世界书",
+              "entries": {
+                "0": {"comment": "圣战法则", "key": ["圣战", "魔王"], "content": "十使徒讨伐魔王。", "constant": true, "order": 95, "disable": false},
+                "1": {"comment": "废弃草案", "key": ["草案"], "content": "暂不启用", "constant": false, "order": 30, "disable": true}
+              }
+            }
+        """.trimIndent()
+        val stImported = StudioPackageCodec.importProjectOrWorldbookJson(stJson, targetGroupId = "g_test")
+        assertNotNull(stImported)
+        assertEquals("sillytavern", stImported!!.sourceFormat)
+        assertEquals(2, stImported.worldbook.size)
+        val first = stImported.worldbook.first { it.title == "圣战法则" }
+        assertEquals(LoreActivationMode.ALWAYS, first.activationMode)
+        assertEquals(95, first.priority)
+        assertTrue(first.enabled)
+        val second = stImported.worldbook.first { it.title == "废弃草案" }
+        assertFalse(second.enabled)
     }
 }

@@ -15,6 +15,7 @@ import com.rankchord.nuwa.nativeapp.model.LoreActivationMode
 import com.rankchord.nuwa.nativeapp.model.LoreVisibilityScope
 import com.rankchord.nuwa.nativeapp.model.SessionCreationBinding
 import com.rankchord.nuwa.nativeapp.model.SessionRoleMode
+import com.rankchord.nuwa.nativeapp.model.StudioPackagePayload
 import com.rankchord.nuwa.nativeapp.model.WorldbookEntry
 import com.rankchord.nuwa.nativeapp.service.ContextCompaction
 import org.json.JSONArray
@@ -54,6 +55,26 @@ class KnowledgeDatabase(
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         createSchema(db)
+        ensureColumn(db, "characters", "opening_greeting", "TEXT NOT NULL DEFAULT ''")
+        ensureColumn(db, "character_memories", "category", "TEXT NOT NULL DEFAULT '事件'")
+        ensureColumn(db, "character_memories", "slot_key", "TEXT NOT NULL DEFAULT ''")
+        runCatching { db.execSQL("CREATE INDEX IF NOT EXISTS idx_char_mem_slot ON character_memories(character_id, slot_key)") }
+    }
+
+    private fun ensureColumn(db: SQLiteDatabase, table: String, column: String, definition: String) {
+        var exists = false
+        db.rawQuery("PRAGMA table_info($table)", null).use { c ->
+            val nameIdx = c.getColumnIndex("name")
+            while (c.moveToNext()) {
+                if (nameIdx >= 0 && c.getString(nameIdx) == column) {
+                    exists = true
+                    break
+                }
+            }
+        }
+        if (!exists) {
+            runCatching { db.execSQL("ALTER TABLE $table ADD COLUMN $column $definition") }
+        }
     }
 
     private fun createSchema(db: SQLiteDatabase) {
@@ -67,6 +88,7 @@ class KnowledgeDatabase(
                 avatar_uri TEXT,
                 personality TEXT NOT NULL,
                 persona TEXT NOT NULL,
+                opening_greeting TEXT NOT NULL DEFAULT '',
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL
             )
@@ -79,6 +101,8 @@ class KnowledgeDatabase(
                 character_id TEXT NOT NULL,
                 content TEXT NOT NULL,
                 keywords_json TEXT NOT NULL DEFAULT '[]',
+                category TEXT NOT NULL DEFAULT '事件',
+                slot_key TEXT NOT NULL DEFAULT '',
                 is_pinned INTEGER NOT NULL DEFAULT 0,
                 source_session_id TEXT,
                 created_at INTEGER NOT NULL,
@@ -87,6 +111,7 @@ class KnowledgeDatabase(
             """.trimIndent()
         )
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_char_mem_cid ON character_memories(character_id, updated_at DESC)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_char_mem_slot ON character_memories(character_id, slot_key)")
 
         db.execSQL(
             """
@@ -227,7 +252,7 @@ class KnowledgeDatabase(
         val db = readableDatabase
         val memoriesByChar = HashMap<String, MutableList<CharacterMemoryEntry>>()
         db.rawQuery(
-            "SELECT id, character_id, content, keywords_json, is_pinned, source_session_id, created_at, updated_at FROM character_memories ORDER BY is_pinned DESC, updated_at DESC",
+            "SELECT id, character_id, content, keywords_json, category, slot_key, is_pinned, source_session_id, created_at, updated_at FROM character_memories ORDER BY is_pinned DESC, updated_at DESC",
             null,
         ).use { c ->
             while (c.moveToNext()) {
@@ -238,10 +263,12 @@ class KnowledgeDatabase(
                         characterId = cid,
                         content = c.getString(2).orEmpty(),
                         keywords = decodeStringList(c.getString(3)),
-                        isPinned = c.getInt(4) != 0,
-                        sourceSessionId = c.getString(5),
-                        createdAt = c.getLong(6),
-                        updatedAt = c.getLong(7),
+                        category = c.getString(4)?.takeIf { it.isNotBlank() } ?: CharacterMemoryEntry.DEFAULT_CATEGORY,
+                        slotKey = c.getString(5).orEmpty().trim(),
+                        isPinned = c.getInt(6) != 0,
+                        sourceSessionId = c.getString(7),
+                        createdAt = c.getLong(8),
+                        updatedAt = c.getLong(9),
                     )
                 )
             }
@@ -249,7 +276,7 @@ class KnowledgeDatabase(
 
         val out = mutableListOf<CharacterCard>()
         db.rawQuery(
-            "SELECT id, name, aliases_json, avatar_preset, avatar_uri, personality, persona, created_at, updated_at FROM characters ORDER BY updated_at DESC",
+            "SELECT id, name, aliases_json, avatar_preset, avatar_uri, personality, persona, opening_greeting, created_at, updated_at FROM characters ORDER BY updated_at DESC",
             null,
         ).use { c ->
             while (c.moveToNext()) {
@@ -263,9 +290,10 @@ class KnowledgeDatabase(
                         avatarUri = c.getString(4)?.takeIf { it.isNotBlank() },
                         personality = c.getString(5).orEmpty(),
                         persona = c.getString(6).orEmpty(),
+                        openingGreeting = c.getString(7).orEmpty(),
                         memories = memoriesByChar[id].orEmpty(),
-                        createdAt = c.getLong(7),
-                        updatedAt = c.getLong(8),
+                        createdAt = c.getLong(8),
+                        updatedAt = c.getLong(9),
                     )
                 )
             }
@@ -285,6 +313,7 @@ class KnowledgeDatabase(
                 put("avatar_uri", card.avatarUri)
                 put("personality", card.personality.trim())
                 put("persona", card.persona.trim())
+                put("opening_greeting", card.openingGreeting.trim())
                 put("created_at", card.createdAt)
                 put("updated_at", card.updatedAt)
             }
@@ -321,11 +350,29 @@ class KnowledgeDatabase(
     }
 
     private fun upsertMemoryInTx(db: SQLiteDatabase, mem: CharacterMemoryEntry) {
+        val cleanCat = mem.category.trim().ifEmpty { CharacterMemoryEntry.DEFAULT_CATEGORY }
+        val cleanSlot = mem.slotKey.trim()
+        // Physical unique slot overwrite: if this mutable state carries a slotKey, purge any stale row sharing the same slot!
+        if (cleanSlot.isNotEmpty()) {
+            val staleIds = mutableListOf<String>()
+            db.rawQuery(
+                "SELECT id FROM character_memories WHERE character_id = ? AND slot_key = ? AND id != ?",
+                arrayOf(mem.characterId, cleanSlot, mem.id),
+            ).use { c ->
+                while (c.moveToNext()) c.getString(0)?.let { staleIds.add(it) }
+            }
+            for (oldId in staleIds) {
+                db.delete("character_memories", "id = ?", arrayOf(oldId))
+                deactivateEntityInTx(db, KIND_MEMORY, oldId)
+            }
+        }
         val cv = ContentValues().apply {
             put("id", mem.id)
             put("character_id", mem.characterId)
             put("content", mem.content.trim())
             put("keywords_json", encodeStringList(mem.keywords))
+            put("category", cleanCat)
+            put("slot_key", cleanSlot)
             put("is_pinned", if (mem.isPinned) 1 else 0)
             put("source_session_id", mem.sourceSessionId)
             put("created_at", mem.createdAt)
@@ -337,7 +384,7 @@ class KnowledgeDatabase(
             docKind = KIND_MEMORY,
             entityId = mem.id,
             ownerId = mem.characterId,
-            rawText = "${mem.keywords.joinToString(" ")}\n${mem.content}",
+            rawText = "$cleanCat $cleanSlot ${mem.keywords.joinToString(" ")}\n${mem.content}",
         )
     }
 
@@ -655,18 +702,27 @@ class KnowledgeDatabase(
         }
 
         val pinnedMemories = mutableListOf<CharacterMemoryEntry>()
+        val activeStateMemories = mutableListOf<CharacterMemoryEntry>()
         if (forCharacter != null) {
-            for (mem in forCharacter.memories.filter { it.isPinned }) {
+            for (mem in forCharacter.memories.filter { it.isPinned && it.slotKey.isBlank() }) {
                 val tok = ContextCompaction.estimateTextTokens(mem.content)
                 if (usedTokens + tok <= maxTokenBudget) {
                     pinnedMemories.add(mem)
                     usedTokens += tok
                 }
             }
+            // Active unique-slot mutable states (latest safehouse, cipher, stance, disguise...) injected cleanly as mutable live state
+            for (mem in forCharacter.memories.filter { it.slotKey.isNotBlank() }.sortedByDescending { it.updatedAt }.take(8)) {
+                val tok = ContextCompaction.estimateTextTokens("${mem.slotKey} ${mem.content}")
+                if (usedTokens + tok <= maxTokenBudget) {
+                    activeStateMemories.add(mem)
+                    usedTokens += tok
+                }
+            }
         }
 
         val usedLoreIds = pinnedLore.map { it.id }.toHashSet()
-        val usedMemIds = pinnedMemories.map { it.id }.toHashSet()
+        val usedMemIds = (pinnedMemories.map { it.id } + activeStateMemories.map { it.id }).toHashSet()
 
         // Tier 2: Deterministic Lorebook Trigger Matcher + 1-hop Associative Expansion
         val triggeredLore = mutableListOf<WorldbookEntry>()
@@ -779,6 +835,7 @@ class KnowledgeDatabase(
             triggeredLore = triggeredLore,
             ftsRecalledLore = ftsRecalledLore,
             pinnedMemories = pinnedMemories,
+            activeStateMemories = activeStateMemories,
             recalledMemories = recalledMemories,
             blockedSecretTitles = blockedSecrets.distinct(),
         )
@@ -881,7 +938,8 @@ class KnowledgeDatabase(
             if (idOf(doc) in ftsBoostIds) {
                 score *= 1.2
             }
-            if (score >= 1.8) {
+            val minScore = if (n <= 6) 1.3 else 1.75
+            if (score >= minScore) {
                 scored.add(doc to score)
             }
         }
@@ -914,6 +972,51 @@ class KnowledgeDatabase(
         return out.toList()
     }
 
+    fun importStudioPackage(payload: StudioPackagePayload, overrideGroupId: String? = null) {
+        val db = writableDatabase
+        db.beginTransactionNonExclusive()
+        try {
+            for (card in payload.characters) {
+                val cv = ContentValues().apply {
+                    put("id", card.id)
+                    put("name", card.name.trim())
+                    put("aliases_json", encodeStringList(card.aliases))
+                    put("avatar_preset", card.avatarPreset.key)
+                    put("avatar_uri", card.avatarUri)
+                    put("personality", card.personality.trim())
+                    put("persona", card.persona.trim())
+                    put("opening_greeting", card.openingGreeting.trim())
+                    put("created_at", card.createdAt)
+                    put("updated_at", card.updatedAt)
+                }
+                db.insertWithOnConflict("characters", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+                for (mem in card.memories) {
+                    upsertMemoryInTx(db, mem.copy(characterId = card.id))
+                }
+            }
+            val targetGid = overrideGroupId ?: payload.group?.id
+            payload.group?.let { grp ->
+                val finalGroup = if (overrideGroupId != null) grp.copy(id = overrideGroupId) else grp
+                val gcv = ContentValues().apply {
+                    put("id", finalGroup.id)
+                    put("name", finalGroup.name.trim())
+                    put("description", finalGroup.description.trim())
+                    put("character_ids_json", encodeStringList(finalGroup.characterIds.distinct()))
+                    put("created_at", finalGroup.createdAt)
+                    put("updated_at", finalGroup.updatedAt)
+                }
+                db.insertWithOnConflict("creation_groups", null, gcv, SQLiteDatabase.CONFLICT_REPLACE)
+            }
+            for (entry in payload.worldbook) {
+                val finalEntry = if (targetGid != null) entry.copy(groupId = targetGid) else entry
+                upsertWorldbookInTx(db, finalEntry)
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
     // MARK: - One-Tap Demo Project Seeder (《长安夜雨 · 诡案录》)
 
     fun seedDemoProject(): CreationGroup {
@@ -927,8 +1030,8 @@ class KnowledgeDatabase(
             name = "沈清河",
             aliases = listOf("沈帅", "沈大人", "不良帅"),
             avatarPreset = CharacterAvatarPreset.INK_SWORD,
-            personality = "冷峻克制、毒舌护短、极度敏锐。说话言简意赅，从不废话客套；思考或起疑时习惯用拇指轻轻摩挲腰间横刀刀柄；对陌生人称「阁下」，对熟人直呼其名，绝不会轻易表露内心柔软的一面。",
-            persona = "长安不良人司执刀统领，表面是铁血无情的朝廷鹰犬，实则在暗中追查十年前太液池血案的真相。武功路数为「惊蛰十三刀」，最忌讳别人拿手下兄弟的性命做筹码。",
+            personality = "",
+            persona = "冷峻克制、毒舌护短、极度敏锐。说话言简意赅，从不废话客套；思考或起疑时习惯用拇指轻轻摩挲腰间横刀刀柄；对陌生人称「阁下」，对熟人直呼其名，绝不会轻易表露内心柔软的一面。\n\n长安不良人司执刀统领，表面是铁血无情的朝廷鹰犬，实则在暗中追查十年前太液池血案的真相。武功路数为「惊蛰十三刀」，最忌讳别人拿手下兄弟的性命做筹码。",
             memories = listOf(
                 CharacterMemoryEntry(
                     id = "demo_mem_shen_1",
@@ -958,8 +1061,8 @@ class KnowledgeDatabase(
             name = "苏晚晴",
             aliases = listOf("苏姑娘", "苏医女", "小医仙"),
             avatarPreset = CharacterAvatarPreset.JADE_HERB,
-            personality = "表面温婉笑眯眯、说话慢条斯理，实则腹黑记仇、算账极精。常自称「小女子」，喜欢用草药与毒理打比方（如「这人心呐，比断肠草还难熬」），越生气笑得越甜。",
-            persona = "长安西市地下「鬼市药庐」当代传人，医毒双绝，认钱也认理。掌握长安三教九流的地下情报网，但对朝堂高层的机密并不全知。",
+            personality = "",
+            persona = "表面温婉笑眯眯、说话慢条斯理，实则腹黑记仇、算账极精。常自称「小女子」，喜欢用草药与毒理打比方（如「这人心呐，比断肠草还难熬」），越生气笑得越甜。\n\n长安西市地下「鬼市药庐」当代传人，医毒双绝，认钱也认理。掌握长安三教九流的地下情报网，但对朝堂高层的机密并不全知。",
             memories = listOf(
                 CharacterMemoryEntry(
                     id = "demo_mem_su_1",
@@ -1058,7 +1161,7 @@ class KnowledgeDatabase(
 
     companion object {
         const val DB_NAME = "nuwa_knowledge.db"
-        private const val DB_VERSION = 1
+        private const val DB_VERSION = 3
         private const val KIND_LORE = "lore"
         private const val KIND_MEMORY = "memory"
 

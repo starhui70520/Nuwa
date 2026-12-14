@@ -1,5 +1,6 @@
 package com.rankchord.nuwa.nativeapp.ui.components
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -29,25 +30,40 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.CallSplit
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.rounded.MenuBook
+import androidx.compose.material.icons.outlined.ChatBubbleOutline
+import androidx.compose.material.icons.outlined.CheckCircle
+import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material.icons.outlined.Download
+import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.material.icons.outlined.Folder
+import androidx.compose.material.icons.outlined.FolderOpen
+import androidx.compose.material.icons.outlined.Forum
+import androidx.compose.material.icons.outlined.Person
+import androidx.compose.material.icons.outlined.PushPin
+import androidx.compose.material.icons.outlined.Share
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Download
-import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.RadioButtonUnchecked
 import androidx.compose.material.icons.rounded.Search
-import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -58,6 +74,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -65,13 +82,19 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.rankchord.nuwa.nativeapp.data.SearchHit
 import com.rankchord.nuwa.nativeapp.i18n.L10n
 import com.rankchord.nuwa.nativeapp.model.AppLocale
 import com.rankchord.nuwa.nativeapp.model.AppSettings
+import com.rankchord.nuwa.nativeapp.model.CharacterCard
+import com.rankchord.nuwa.nativeapp.model.CreationGroup
+import com.rankchord.nuwa.nativeapp.model.CreationStudioUiState
+import com.rankchord.nuwa.nativeapp.model.SessionRoleMode
 import com.rankchord.nuwa.nativeapp.model.SessionSummary
+import com.rankchord.nuwa.nativeapp.ui.screens.CharacterAvatarBadge
 import com.rankchord.nuwa.nativeapp.ui.screens.RankChordAvatarImage
 import com.rankchord.nuwa.nativeapp.ui.theme.LocalNuwaClassicUi
 import com.rankchord.nuwa.nativeapp.ui.theme.LocalNuwaPalette
@@ -231,7 +254,9 @@ fun SessionDrawer(
     isSearching: Boolean,
     searchHitsBySessionId: Map<String, SearchHit> = emptyMap(),
     settings: AppSettings,
+    studioState: CreationStudioUiState = CreationStudioUiState(),
     onSearchChange: (String) -> Unit,
+    onCloseDrawer: () -> Unit = {},
     onNewChat: () -> Unit,
     onSelectSession: (String, String?) -> Unit,
     onTogglePin: (String) -> Unit,
@@ -245,7 +270,15 @@ fun SessionDrawer(
     onBatchDelete: (Set<String>) -> Unit,
     onOpenSettings: () -> Unit,
     onOpenBalance: () -> Unit,
-    headerContent: (@Composable () -> Unit)? = null,
+    onOpenCharacterHub: (CharacterCard?) -> Unit = {},
+    onCreateCharacter: (String?) -> Unit = {},
+    onStartCharacterChat: (String, String?) -> Unit = { _, _ -> },
+    onDeleteCharacter: (String) -> Unit = {},
+    onOpenCreationGroupSheet: (CreationGroup?) -> Unit = {},
+    onOpenNewInGroupChoice: (CreationGroup) -> Unit = {},
+    onStartCreationSession: (String) -> Unit = {},
+    onDeleteCreationGroup: (String) -> Unit = {},
+    onSeedDemoProject: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val palette = LocalNuwaPalette.current
@@ -255,9 +288,77 @@ fun SessionDrawer(
     var multiSelectMode by remember { mutableStateOf(false) }
     var selectedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var menuSessionId by remember { mutableStateOf<String?>(null) }
+    var menuCharacterId by remember { mutableStateOf<String?>(null) }
+    var menuGroupId by remember { mutableStateOf<String?>(null) }
     var deleteConfirmSingle by remember { mutableStateOf<SessionSummary?>(null) }
     var deleteConfirmBatch by remember { mutableStateOf(false) }
+    var deleteConfirmCharacter by remember { mutableStateOf<CharacterCard?>(null) }
+    var deleteConfirmGroup by remember { mutableStateOf<CreationGroup?>(null) }
+    var charactersExpanded by remember { mutableStateOf(false) }
+    var chatsExpanded by remember { mutableStateOf(false) }
+    var expandedGroupIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     val untitledLabel = remember(locale) { L10n.t("untitledChat", locale) }
+
+    LaunchedEffect(studioState.creationGroups.size) {
+        if (expandedGroupIds.isEmpty() && studioState.creationGroups.isNotEmpty()) {
+            expandedGroupIds = setOf(studioState.creationGroups.first().id)
+        }
+    }
+
+    val trimmedQuery = searchQuery.trim()
+    val isSearchMode = trimmedQuery.isNotEmpty()
+
+    val allSummaries = remember(snapshot.version, snapshot.rows) {
+        snapshot.rows.mapNotNull { (it as? DrawerRow.Session)?.summary }
+    }
+    val summaryById = remember(allSummaries) { allSummaries.associateBy { it.id } }
+
+    val activeBinding = remember(activeSessionId, studioState.bindingsBySessionId, studioState.pendingNewSessionBinding) {
+        studioState.activeBinding(activeSessionId)
+    }
+
+    val filteredCharacters = remember(studioState.characters, trimmedQuery) {
+        if (trimmedQuery.isEmpty()) studioState.characters
+        else studioState.characters.filter { c ->
+            c.name.contains(trimmedQuery, ignoreCase = true) ||
+                c.aliases.any { it.contains(trimmedQuery, ignoreCase = true) }
+        }
+    }
+
+    val filteredGroups = remember(studioState.creationGroups, trimmedQuery) {
+        if (trimmedQuery.isEmpty()) studioState.creationGroups
+        else studioState.creationGroups.filter { g ->
+            g.name.contains(trimmedQuery, ignoreCase = true) ||
+                g.description.contains(trimmedQuery, ignoreCase = true)
+        }
+    }
+
+    val allBoundSessionIds = remember(studioState.bindingsBySessionId) {
+        studioState.bindingsBySessionId.keys.toHashSet()
+    }
+
+    val ordinarySummaries = remember(allSummaries, allBoundSessionIds, isSearchMode) {
+        if (isSearchMode) allSummaries
+        else allSummaries.filter { it.id !in allBoundSessionIds }
+    }
+
+    val maxCollapsedChars = 3
+    val visibleCharacters = remember(filteredCharacters, charactersExpanded, isSearchMode) {
+        if (charactersExpanded || isSearchMode || filteredCharacters.size <= maxCollapsedChars) {
+            filteredCharacters
+        } else {
+            filteredCharacters.take(maxCollapsedChars)
+        }
+    }
+
+    val maxCollapsedChats = 5
+    val visibleChats = remember(ordinarySummaries, chatsExpanded, isSearchMode, multiSelectMode) {
+        if (chatsExpanded || isSearchMode || multiSelectMode || ordinarySummaries.size <= maxCollapsedChats) {
+            ordinarySummaries
+        } else {
+            ordinarySummaries.take(maxCollapsedChats)
+        }
+    }
 
     Column(
         modifier = modifier
@@ -266,7 +367,7 @@ fun SessionDrawer(
             .statusBarsPadding()
             .navigationBarsPadding(),
     ) {
-        // Top Search Capsule OR Multi-select header
+        // Top Search Capsule OR Multi-select header (restored to original Nuwa top bar)
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -501,200 +602,347 @@ fun SessionDrawer(
         }
 
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-            val emptyBottomPad = if (classicUi) 12.dp else 68.dp
-            when {
-                isSearching && snapshot.visibleSessionCount == 0 -> {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(bottom = emptyBottomPad),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp, color = palette.brand)
-                    }
+            val listBottomPad = if (classicUi) 12.dp else 82.dp
+            if (isSearching && snapshot.visibleSessionCount == 0 && filteredCharacters.isEmpty() && filteredGroups.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(bottom = listBottomPad),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp, color = palette.brand)
                 }
-                totalSessionCount == 0 -> {
-                    LazyColumn(
-                        modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(
-                            start = 12.dp,
-                            end = 12.dp,
-                            top = 4.dp,
-                            bottom = emptyBottomPad,
-                        ),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                    ) {
-                        if (!multiSelectMode && searchQuery.isBlank() && headerContent != null) {
-                            item(key = "__character_creation_hub_empty__", contentType = "studio_hub") {
-                                Box(modifier = Modifier.fillMaxWidth().padding(bottom = 16.dp)) {
-                                    headerContent()
-                                }
-                            }
-                        }
-                        item(key = "__empty_placeholder__", contentType = "empty_state") {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 12.dp, vertical = 28.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(10.dp),
-                            ) {
-                                Text(L10n.t("emptyTitle", locale), fontSize = 16.sp, fontWeight = FontWeight.Medium, color = palette.labelPrimary)
-                                Text(
-                                    text = L10n.t("emptySubtitle", locale),
-                                    fontSize = 14.sp,
-                                    color = palette.labelTertiary,
-                                    textAlign = TextAlign.Center,
-                                    lineHeight = 20.sp,
-                                )
-                                Spacer(modifier = Modifier.height(6.dp))
-                                Box(
-                                    modifier = Modifier
-                                        .heightIn(min = 40.dp)
-                                        .clip(CircleShape)
-                                        .background(palette.brand)
-                                        .clickable(onClick = onNewChat)
-                                        .padding(horizontal = 20.dp, vertical = 10.dp),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Text(L10n.t("newChat", locale), fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
-                                }
-                            }
-                        }
-                    }
-                }
-                snapshot.visibleSessionCount == 0 -> {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(bottom = emptyBottomPad),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(L10n.t("emptySearch", locale), fontSize = 14.sp, color = palette.labelTertiary)
-                    }
-                }
-                else -> {
-                    LazyColumn(
-                        state = listState,
-                        modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(
-                            start = 12.dp,
-                            end = 12.dp,
-                            top = 4.dp,
-                            bottom = if (classicUi) 10.dp else 82.dp,
-                        ),
-                        verticalArrangement = Arrangement.spacedBy(2.dp),
-                    ) {
-                        if (!multiSelectMode && searchQuery.isBlank() && headerContent != null) {
-                            item(key = "__character_creation_hub__", contentType = "studio_hub") {
-                                headerContent()
-                            }
+            } else {
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(
+                        start = 10.dp,
+                        end = 10.dp,
+                        top = 2.dp,
+                        bottom = listBottomPad,
+                    ),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    // =========================================================
+                    // 1. 角色 (Header + button, flat vertical rows, long-press menu)
+                    // =========================================================
+                    if (!multiSelectMode && (!isSearchMode || filteredCharacters.isNotEmpty())) {
+                        item(key = "__sec_characters__", contentType = "flat_sec_header") {
+                            FlatDrawerSectionHeader(
+                                title = if (locale == AppLocale.EN_US) "Characters" else "角色",
+                                topPadding = 4.dp,
+                                palette = palette,
+                                addContentDescription = if (locale == AppLocale.EN_US) "New character" else "新角色",
+                                onAdd = if (!isSearchMode) {
+                                    { onCreateCharacter(null) }
+                                } else null,
+                            )
                         }
                         items(
-                            items = snapshot.rows,
-                            key = { it.key },
-                            contentType = { it.contentType },
-                        ) { row ->
-                            when (row) {
-                                is DrawerRow.Header -> {
-                                    DrawerHeaderRow(
-                                        label = row.label,
-                                        isFirstGroup = row.isFirstGroup,
-                                        showMultiSelect = row.isFirstGroup && !multiSelectMode,
-                                        palette = palette,
-                                        classicUi = classicUi,
-                                        onEnterMultiSelect = {
-                                            menuSessionId = null
-                                            multiSelectMode = true
-                                            selectedIds = emptySet()
-                                        },
-                                    )
-                                }
-                                is DrawerRow.Session -> {
-                                    val summary = row.summary
-                                    val isActive = summary.id == activeSessionId
-                                    val isChecked = multiSelectMode && (summary.id in selectedIds)
-                                    val showMenu = menuSessionId == summary.id
-                                    val searchHit = if (searchQuery.isNotBlank()) searchHitsBySessionId[summary.id] else null
+                            items = visibleCharacters,
+                            key = { "char_${it.id}" },
+                            contentType = { "flat_char_row" },
+                        ) { card ->
+                            val isActiveChar = activeBinding?.mode == SessionRoleMode.CHARACTER_CHAT &&
+                                activeBinding.characterId == card.id
+                            FlatCharacterDrawerRow(
+                                card = card,
+                                isActive = isActiveChar,
+                                showMenu = menuCharacterId == card.id,
+                                palette = palette,
+                                onClick = { onStartCharacterChat(card.id, null) },
+                                onOpenMenu = { menuCharacterId = card.id },
+                                onDismissMenu = { if (menuCharacterId == card.id) menuCharacterId = null },
+                                onEditCard = {
+                                    menuCharacterId = null
+                                    onOpenCharacterHub(card)
+                                },
+                                onOpenHub = {
+                                    menuCharacterId = null
+                                    onOpenCharacterHub(null)
+                                },
+                                onRequestDelete = {
+                                    menuCharacterId = null
+                                    deleteConfirmCharacter = card
+                                },
+                            )
+                        }
+                        if (!isSearchMode && filteredCharacters.size > maxCollapsedChars) {
+                            item(key = "__char_expand_toggle__", contentType = "flat_expand_btn") {
+                                Text(
+                                    text = if (charactersExpanded) "收起" else "展开",
+                                    fontSize = 14.sp,
+                                    color = palette.labelTertiary,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .clickable { charactersExpanded = !charactersExpanded }
+                                        .padding(start = 48.dp, top = 8.dp, bottom = 8.dp, end = 10.dp),
+                                )
+                            }
+                        }
+                    }
+
+                    // =========================================================
+                    // 2. 项目 (Header + button, expandable projects, long-press menu)
+                    // =========================================================
+                    if (!multiSelectMode && (!isSearchMode || filteredGroups.isNotEmpty())) {
+                        item(key = "__sec_projects__", contentType = "flat_sec_header") {
+                            FlatDrawerSectionHeader(
+                                title = if (locale == AppLocale.EN_US) "Projects" else "项目",
+                                topPadding = 16.dp,
+                                palette = palette,
+                                addContentDescription = if (locale == AppLocale.EN_US) "New project" else "新项目",
+                                onAdd = if (!isSearchMode) {
+                                    { onOpenCreationGroupSheet(null) }
+                                } else null,
+                            )
+                        }
+
+                        for (group in filteredGroups) {
+                            val isOpen = group.id in expandedGroupIds
+                            item(key = "proj_${group.id}", contentType = "flat_proj_row") {
+                                FlatProjectDrawerRow(
+                                    group = group,
+                                    isOpen = isOpen,
+                                    showMenu = menuGroupId == group.id,
+                                    palette = palette,
+                                    onClick = {
+                                        expandedGroupIds = if (isOpen) expandedGroupIds - group.id else expandedGroupIds + group.id
+                                    },
+                                    onOpenMenu = { menuGroupId = group.id },
+                                    onDismissMenu = { if (menuGroupId == group.id) menuGroupId = null },
+                                    onNewCreationSession = {
+                                        menuGroupId = null
+                                        onStartCreationSession(group.id)
+                                    },
+                                    onNewInGroupChoice = {
+                                        menuGroupId = null
+                                        onOpenNewInGroupChoice(group)
+                                    },
+                                    onOpenWorldbook = {
+                                        menuGroupId = null
+                                        onOpenCreationGroupSheet(group)
+                                    },
+                                    onRequestDelete = {
+                                        menuGroupId = null
+                                        deleteConfirmGroup = group
+                                    },
+                                )
+                            }
+
+                            if (isOpen && !isSearchMode) {
+                                val groupSessions = studioState.bindingsBySessionId.values
+                                    .filter { it.groupId == group.id }
+                                    .mapNotNull { b -> summaryById[b.sessionId]?.let { it to b } }
+                                    .sortedByDescending { it.first.updatedAt }
+
+                                items(
+                                    items = groupSessions,
+                                    key = { "proj_${group.id}_s_${it.first.id}" },
+                                    contentType = { "drawer_session" },
+                                ) { (summary, _) ->
                                     DrawerSessionRow(
                                         summary = summary,
                                         untitledLabel = untitledLabel,
-                                        isActive = isActive,
-                                        multiSelectMode = multiSelectMode,
-                                        isChecked = isChecked,
-                                        showMenu = showMenu,
-                                        searchHit = searchHit,
+                                        leadingIcon = Icons.Outlined.ChatBubbleOutline,
+                                        indented = true,
+                                        isActive = summary.id == activeSessionId,
+                                        multiSelectMode = false,
+                                        isChecked = false,
+                                        showMenu = menuSessionId == summary.id,
+                                        searchHit = null,
                                         locale = locale,
                                         palette = palette,
                                         classicUi = classicUi,
-                                        onClick = {
-                                            if (multiSelectMode) {
-                                                selectedIds = if (isChecked) selectedIds - summary.id else selectedIds + summary.id
-                                            } else {
-                                                onSelectSession(
-                                                    summary.id,
-                                                    searchHit?.takeIf { !it.matchedTitle }?.messageId,
-                                                )
-                                            }
-                                        },
-                                        onOpenMenu = {
-                                            if (!multiSelectMode) menuSessionId = summary.id
-                                        },
-                                        onDismissMenu = {
-                                            if (menuSessionId == summary.id) menuSessionId = null
-                                        },
-                                        onTogglePin = {
-                                            menuSessionId = null
-                                            onTogglePin(summary.id)
-                                        },
-                                        onBranchSession = {
-                                            menuSessionId = null
-                                            onBranchSession(summary.id)
-                                        },
-                                        onStartMultiSelect = {
-                                            menuSessionId = null
-                                            multiSelectMode = true
-                                            selectedIds = setOf(summary.id)
-                                        },
-                                        onRequestRename = {
-                                            menuSessionId = null
-                                            onRequestRename(summary)
-                                        },
-                                        onExportSession = {
-                                            menuSessionId = null
-                                            onExportSession(summary)
-                                        },
-                                        onShareSession = {
-                                            menuSessionId = null
-                                            onShareSession(summary)
-                                        },
-                                        onRequestDelete = {
-                                            menuSessionId = null
-                                            deleteConfirmSingle = summary
-                                        },
+                                        onClick = { onSelectSession(summary.id, null) },
+                                        onOpenMenu = { menuSessionId = summary.id },
+                                        onDismissMenu = { if (menuSessionId == summary.id) menuSessionId = null },
+                                        onTogglePin = { menuSessionId = null; onTogglePin(summary.id) },
+                                        onBranchSession = { menuSessionId = null; onBranchSession(summary.id) },
+                                        onStartMultiSelect = null,
+                                        onRequestRename = { menuSessionId = null; onRequestRename(summary) },
+                                        onExportSession = { menuSessionId = null; onExportSession(summary) },
+                                        onShareSession = { menuSessionId = null; onShareSession(summary) },
+                                        onRequestDelete = { menuSessionId = null; deleteConfirmSingle = summary },
+                                    )
+                                }
+
+                                item(key = "proj_${group.id}_actions", contentType = "flat_proj_actions") {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(start = 34.dp, end = 8.dp, top = 2.dp, bottom = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(
+                                            text = "+ 新建会话",
+                                            fontSize = 12.5.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            color = palette.brandText,
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .clickable { onStartCreationSession(group.id) }
+                                                .padding(horizontal = 6.dp, vertical = 4.dp),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        if (!isSearchMode && studioState.characters.isEmpty() && studioState.creationGroups.isEmpty()) {
+                            item(key = "__seed_demo_row__", contentType = "flat_demo_row") {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 42.dp)
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .clickable(onClick = onSeedDemoProject)
+                                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.AutoAwesome,
+                                        contentDescription = null,
+                                        tint = palette.brand,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                    Text(
+                                        text = "载入《与全人类为敌 · 第一卷》企划",
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = palette.brandText,
                                     )
                                 }
                             }
                         }
                     }
 
-                    if (!classicUi) {
-                        // Top soft fade under search header (Modern only)
-                        val topFadeBrush = remember(palette.sidebarFill) {
-                            Brush.verticalGradient(
-                                0.0f to palette.sidebarFill,
-                                0.55f to palette.sidebarFill.copy(alpha = 0.45f),
-                                1.0f to palette.sidebarFill.copy(alpha = 0f),
-                            )
-                        }
-                        Box(
-                            modifier = Modifier
-                                .align(Alignment.TopCenter)
-                                .fillMaxWidth()
-                                .height(14.dp)
-                                .background(topFadeBrush),
+                    // =========================================================
+                    // 3. 聊天 (Header + button, clean flat chat list, long-press menu)
+                    // =========================================================
+                    item(key = "__sec_chats__", contentType = "flat_sec_header") {
+                        FlatDrawerSectionHeader(
+                            title = when {
+                                isSearchMode -> if (locale == AppLocale.EN_US) "Search Results" else "搜索结果"
+                                else -> if (locale == AppLocale.EN_US) "Chats" else "聊天"
+                            },
+                            topPadding = if (multiSelectMode) 6.dp else 16.dp,
+                            palette = palette,
+                            addContentDescription = if (locale == AppLocale.EN_US) "New chat" else "新建聊天",
+                            onAdd = if (!multiSelectMode && !isSearchMode) {
+                                {
+                                    menuSessionId = null
+                                    onNewChat()
+                                }
+                            } else null,
                         )
                     }
+
+                    if (visibleChats.isEmpty()) {
+                        item(key = "__chats_empty__", contentType = "empty_state") {
+                            Text(
+                                text = if (isSearchMode) L10n.t("emptySearch", locale)
+                                else if (locale == AppLocale.EN_US) "No chats yet — tap to start" else "暂无聊天记录，点击开始聊天",
+                                fontSize = 14.sp,
+                                color = palette.labelTertiary,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .then(if (!isSearchMode) Modifier.clickable(onClick = onNewChat) else Modifier)
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                            )
+                        }
+                    } else {
+                        items(
+                            items = visibleChats,
+                            key = { "chat_${it.id}" },
+                            contentType = { "drawer_session" },
+                        ) { summary ->
+                            val isActive = summary.id == activeSessionId
+                            val isChecked = multiSelectMode && (summary.id in selectedIds)
+                            val showMenu = menuSessionId == summary.id
+                            val searchHit = if (isSearchMode) searchHitsBySessionId[summary.id] else null
+                            val charPrefix = remember(summary.id, studioState.bindingsBySessionId, studioState.characters) {
+                                val bind = studioState.bindingsBySessionId[summary.id]
+                                if (bind?.mode == SessionRoleMode.CHARACTER_CHAT) {
+                                    val c = studioState.characterById(bind.characterId)
+                                    if (c != null) "🎭 ${c.name} · " else "🎭 "
+                                } else ""
+                            }
+                            DrawerSessionRow(
+                                summary = summary,
+                                untitledLabel = untitledLabel,
+                                titlePrefix = charPrefix,
+                                indented = false,
+                                isActive = isActive,
+                                multiSelectMode = multiSelectMode,
+                                isChecked = isChecked,
+                                showMenu = showMenu,
+                                searchHit = searchHit,
+                                locale = locale,
+                                palette = palette,
+                                classicUi = classicUi,
+                                onClick = {
+                                    if (multiSelectMode) {
+                                        selectedIds = if (isChecked) selectedIds - summary.id else selectedIds + summary.id
+                                    } else {
+                                        onSelectSession(
+                                            summary.id,
+                                            searchHit?.takeIf { !it.matchedTitle }?.messageId,
+                                        )
+                                    }
+                                },
+                                onOpenMenu = { if (!multiSelectMode) menuSessionId = summary.id },
+                                onDismissMenu = { if (menuSessionId == summary.id) menuSessionId = null },
+                                onTogglePin = { menuSessionId = null; onTogglePin(summary.id) },
+                                onBranchSession = { menuSessionId = null; onBranchSession(summary.id) },
+                                onStartMultiSelect = {
+                                    menuSessionId = null
+                                    multiSelectMode = true
+                                    selectedIds = setOf(summary.id)
+                                },
+                                onRequestRename = { menuSessionId = null; onRequestRename(summary) },
+                                onExportSession = { menuSessionId = null; onExportSession(summary) },
+                                onShareSession = { menuSessionId = null; onShareSession(summary) },
+                                onRequestDelete = { menuSessionId = null; deleteConfirmSingle = summary },
+                            )
+                        }
+
+                        if (!isSearchMode && !multiSelectMode && ordinarySummaries.size > maxCollapsedChats) {
+                            item(key = "__chats_expand_toggle__", contentType = "flat_expand_btn") {
+                                Text(
+                                    text = if (chatsExpanded) "收起" else "展开",
+                                    fontSize = 14.sp,
+                                    color = palette.labelTertiary,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .clickable { chatsExpanded = !chatsExpanded }
+                                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+
+                if (!classicUi) {
+                    val topFadeBrush = remember(palette.sidebarFill) {
+                        Brush.verticalGradient(
+                            0.0f to palette.sidebarFill,
+                            0.55f to palette.sidebarFill.copy(alpha = 0.45f),
+                            1.0f to palette.sidebarFill.copy(alpha = 0f),
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .fillMaxWidth()
+                            .height(10.dp)
+                            .background(topFadeBrush),
+                    )
                 }
             }
 
@@ -770,54 +1018,273 @@ fun SessionDrawer(
             },
         )
     }
+
+    deleteConfirmCharacter?.let { card ->
+        AlertDialog(
+            onDismissRequest = { deleteConfirmCharacter = null },
+            title = { Text("删除角色「${card.name}」") },
+            text = { Text("确定删除该角色卡及其全部角色记忆？此操作不可撤销。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    onDeleteCharacter(card.id)
+                    deleteConfirmCharacter = null
+                }) { Text("删除", color = palette.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleteConfirmCharacter = null }) { Text("取消") }
+            },
+        )
+    }
+
+    deleteConfirmGroup?.let { grp ->
+        AlertDialog(
+            onDismissRequest = { deleteConfirmGroup = null },
+            title = { Text("删除项目「${grp.name}」") },
+            text = { Text("确定删除该项目及其全部世界书词条？已有对话不会被删除。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    onDeleteCreationGroup(grp.id)
+                    deleteConfirmGroup = null
+                }) { Text("删除", color = palette.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleteConfirmGroup = null }) { Text("取消") }
+            },
+        )
+    }
 }
 
 @Composable
-private fun DrawerHeaderRow(
-    label: String,
-    isFirstGroup: Boolean,
-    showMultiSelect: Boolean,
+private fun FlatDrawerSectionHeader(
+    title: String,
+    topPadding: androidx.compose.ui.unit.Dp,
     palette: NuwaPalette,
-    classicUi: Boolean = false,
-    onEnterMultiSelect: () -> Unit,
+    addContentDescription: String? = null,
+    onAdd: (() -> Unit)? = null,
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(
-                start = if (classicUi) 10.dp else 12.dp,
-                end = 8.dp,
-                top = if (isFirstGroup) 4.dp else if (classicUi) 14.dp else 18.dp,
-                bottom = if (classicUi) 3.dp else 6.dp,
-            ),
+            .padding(start = 12.dp, end = 6.dp, top = topPadding, bottom = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
     ) {
         Text(
-            text = label,
+            text = title,
             fontSize = 13.sp,
             fontWeight = FontWeight.Medium,
             color = palette.labelTertiary,
         )
-        if (showMultiSelect) {
-            if (classicUi) {
+        if (onAdd != null) {
+            Box(
+                modifier = Modifier
+                    .size(width = 32.dp, height = 28.dp)
+                    .clip(MultiSelectGlyphShape)
+                    .clickable(onClick = onAdd),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Add,
+                    contentDescription = addContentDescription,
+                    tint = palette.labelTertiary,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun FlatCharacterDrawerRow(
+    card: CharacterCard,
+    isActive: Boolean,
+    showMenu: Boolean,
+    palette: NuwaPalette,
+    onClick: () -> Unit,
+    onOpenMenu: () -> Unit,
+    onDismissMenu: () -> Unit,
+    onEditCard: () -> Unit,
+    onOpenHub: () -> Unit,
+    onRequestDelete: () -> Unit,
+) {
+    val displayTitle = remember(card.name, card.aliases) {
+        val shortAlias = card.aliases.firstOrNull()?.takeIf { it.isNotBlank() && it.length <= 6 }
+        if (shortAlias != null) "${card.name} · $shortAlias" else card.name
+    }
+    Box(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 44.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .background(
+                    when {
+                        showMenu -> palette.cardBg
+                        isActive -> palette.sidebarActive
+                        else -> Color.Transparent
+                    }
+                )
+                .then(
+                    if (showMenu) Modifier.border(0.75.dp, palette.controlBorder, RoundedCornerShape(12.dp))
+                    else Modifier
+                )
+                .combinedClickable(onClick = onClick, onLongClick = onOpenMenu)
+                .padding(start = 10.dp, end = 12.dp, top = 6.dp, bottom = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            CharacterAvatarBadge(
+                name = card.name,
+                preset = card.avatarPreset,
+                avatarUri = card.avatarUri,
+                size = 28.dp,
+            )
+            Text(
+                text = displayTitle,
+                fontSize = 15.sp,
+                fontWeight = if (isActive) FontWeight.Medium else FontWeight.Normal,
+                color = palette.labelPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            if (isActive) {
                 Box(
                     modifier = Modifier
-                        .size(width = 32.dp, height = 28.dp)
-                        .clip(MultiSelectGlyphShape)
-                        .clickable(onClick = onEnterMultiSelect),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        imageVector = ClassicWebViewIcons.MultiSelectOutline16,
-                        contentDescription = "多选",
-                        tint = palette.labelTertiary,
-                        modifier = Modifier.size(16.dp),
-                    )
-                }
-            } else {
-                MultiSelectGlyphButton(onClick = onEnterMultiSelect)
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(palette.brand),
+                )
             }
+        }
+        DropdownMenu(
+            expanded = showMenu,
+            onDismissRequest = onDismissMenu,
+            offset = DpOffset(x = 12.dp, y = 4.dp),
+            shape = RoundedCornerShape(16.dp),
+            containerColor = palette.cardBg,
+            tonalElevation = 0.dp,
+            shadowElevation = 10.dp,
+            border = BorderStroke(0.5.dp, palette.controlBorder.copy(alpha = 0.7f)),
+            modifier = Modifier.width(204.dp),
+        ) {
+            MinimalContextMenuRow(
+                label = "配置角色卡与记忆",
+                trailingIcon = Icons.Outlined.Edit,
+                textColor = palette.labelPrimary,
+                iconTint = palette.labelSecondary,
+                onClick = onEditCard,
+            )
+            MinimalContextMenuRow(
+                label = "打开角色卡中心",
+                trailingIcon = Icons.Outlined.Person,
+                textColor = palette.labelPrimary,
+                iconTint = palette.labelSecondary,
+                onClick = onOpenHub,
+            )
+            HorizontalDivider(
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp),
+                thickness = 0.5.dp,
+                color = palette.rowDivider,
+            )
+            MinimalContextMenuRow(
+                label = "删除角色",
+                trailingIcon = Icons.Outlined.Delete,
+                textColor = palette.error,
+                iconTint = palette.error,
+                fontWeight = FontWeight.Medium,
+                onClick = onRequestDelete,
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun FlatProjectDrawerRow(
+    group: CreationGroup,
+    isOpen: Boolean,
+    showMenu: Boolean,
+    palette: NuwaPalette,
+    onClick: () -> Unit,
+    onOpenMenu: () -> Unit,
+    onDismissMenu: () -> Unit,
+    onNewCreationSession: () -> Unit,
+    onNewInGroupChoice: () -> Unit,
+    onOpenWorldbook: () -> Unit,
+    onRequestDelete: () -> Unit,
+) {
+    Box(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 44.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .background(if (showMenu) palette.cardBg else Color.Transparent)
+                .then(
+                    if (showMenu) Modifier.border(0.75.dp, palette.controlBorder, RoundedCornerShape(12.dp))
+                    else Modifier
+                )
+                .combinedClickable(onClick = onClick, onLongClick = onOpenMenu)
+                .padding(start = 12.dp, end = 12.dp, top = 6.dp, bottom = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Icon(
+                imageVector = if (isOpen) Icons.Outlined.FolderOpen else Icons.Outlined.Folder,
+                contentDescription = null,
+                tint = palette.labelSecondary,
+                modifier = Modifier.size(20.dp),
+            )
+            Text(
+                text = group.name,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Medium,
+                color = palette.labelPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+        }
+        DropdownMenu(
+            expanded = showMenu,
+            onDismissRequest = onDismissMenu,
+            offset = DpOffset(x = 12.dp, y = 4.dp),
+            shape = RoundedCornerShape(16.dp),
+            containerColor = palette.cardBg,
+            tonalElevation = 0.dp,
+            shadowElevation = 10.dp,
+            border = BorderStroke(0.5.dp, palette.controlBorder.copy(alpha = 0.7f)),
+            modifier = Modifier.width(204.dp),
+        ) {
+            MinimalContextMenuRow(
+                label = "新建项目会话",
+                trailingIcon = Icons.Outlined.Forum,
+                textColor = palette.labelPrimary,
+                iconTint = palette.labelSecondary,
+                onClick = onNewCreationSession,
+            )
+            MinimalContextMenuRow(
+                label = "世界书与引用角色卡",
+                trailingIcon = Icons.AutoMirrored.Rounded.MenuBook,
+                textColor = palette.labelPrimary,
+                iconTint = palette.labelSecondary,
+                onClick = onOpenWorldbook,
+            )
+            HorizontalDivider(
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp),
+                thickness = 0.5.dp,
+                color = palette.rowDivider,
+            )
+            MinimalContextMenuRow(
+                label = "删除项目",
+                trailingIcon = Icons.Outlined.Delete,
+                textColor = palette.error,
+                iconTint = palette.error,
+                fontWeight = FontWeight.Medium,
+                onClick = onRequestDelete,
+            )
         }
     }
 }
@@ -827,6 +1294,9 @@ private fun DrawerHeaderRow(
 private fun DrawerSessionRow(
     summary: SessionSummary,
     untitledLabel: String,
+    titlePrefix: String = "",
+    leadingIcon: ImageVector? = null,
+    indented: Boolean = false,
     isActive: Boolean,
     multiSelectMode: Boolean,
     isChecked: Boolean,
@@ -840,222 +1310,305 @@ private fun DrawerSessionRow(
     onDismissMenu: () -> Unit,
     onTogglePin: () -> Unit,
     onBranchSession: () -> Unit,
-    onStartMultiSelect: () -> Unit,
+    onStartMultiSelect: (() -> Unit)?,
     onRequestRename: () -> Unit,
     onExportSession: () -> Unit,
     onShareSession: () -> Unit,
     onRequestDelete: () -> Unit,
 ) {
+    val rowShape = if (indented) RoundedCornerShape(10.dp) else SessionRowShape
     val bgColor = when {
+        showMenu -> palette.cardBg
         multiSelectMode && isChecked -> palette.sidebarActive.copy(alpha = 0.65f)
         !multiSelectMode && isActive -> palette.sidebarActive
         else -> Color.Transparent
     }
     val activeLabelColor = if (classicUi) palette.sidebarActiveText else palette.brandText
-    val showEllipsisBtn = !multiSelectMode && (classicUi || isActive)
-    Box {
+    Box(modifier = Modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(min = if (classicUi) 44.dp else 46.dp)
-                .clip(SessionRowShape)
+                .heightIn(min = if (indented) 40.dp else 44.dp)
+                .clip(rowShape)
                 .background(bgColor)
+                .then(
+                    if (showMenu) Modifier.border(0.75.dp, palette.controlBorder, rowShape)
+                    else Modifier
+                )
                 .combinedClickable(
                     onClick = onClick,
                     onLongClick = onOpenMenu,
                 )
                 .padding(
-                    start = 14.dp,
-                    end = if (showEllipsisBtn) 8.dp else 14.dp,
+                    start = if (indented) 32.dp else 12.dp,
+                    end = 12.dp,
                     top = 6.dp,
                     bottom = 6.dp,
                 ),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            if (multiSelectMode) {
-                if (classicUi) {
-                    Box(
-                        modifier = Modifier
-                            .size(18.dp)
-                            .clip(CircleShape)
-                            .background(if (isChecked) palette.brand else Color.Transparent)
-                            .then(
-                                if (!isChecked) Modifier.border(1.5.dp, palette.labelTertiary, CircleShape)
-                                else Modifier
-                            ),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        if (isChecked) {
-                            Icon(
-                                imageVector = ClassicWebViewIcons.CheckMark12,
-                                contentDescription = null,
-                                tint = Color.White,
-                                modifier = Modifier.size(12.dp),
-                            )
-                        }
+        if (multiSelectMode) {
+            if (classicUi) {
+                Box(
+                    modifier = Modifier
+                        .size(18.dp)
+                        .clip(CircleShape)
+                        .background(if (isChecked) palette.brand else Color.Transparent)
+                        .then(
+                            if (!isChecked) Modifier.border(1.5.dp, palette.labelTertiary, CircleShape)
+                            else Modifier
+                        ),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (isChecked) {
+                        Icon(
+                            imageVector = ClassicWebViewIcons.CheckMark12,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(12.dp),
+                        )
                     }
-                } else {
-                    Icon(
-                        imageVector = if (isChecked) Icons.Rounded.CheckCircle else Icons.Rounded.RadioButtonUnchecked,
-                        contentDescription = null,
-                        tint = if (isChecked) palette.brand else palette.labelTertiary,
-                        modifier = Modifier.size(20.dp),
-                    )
                 }
-            } else if (summary.isPinned) {
+            } else {
                 Icon(
-                    imageVector = if (classicUi) ClassicWebViewIcons.PinOutline16 else Icons.Rounded.PushPin,
+                    imageVector = if (isChecked) Icons.Rounded.CheckCircle else Icons.Rounded.RadioButtonUnchecked,
                     contentDescription = null,
-                    tint = if (isActive && classicUi) activeLabelColor else palette.brandText,
-                    modifier = Modifier.size(13.dp),
+                    tint = if (isChecked) palette.brand else palette.labelTertiary,
+                    modifier = Modifier.size(20.dp),
+                )
+            }
+        } else if (summary.isPinned) {
+            Icon(
+                imageVector = if (classicUi) ClassicWebViewIcons.PinOutline16 else Icons.Rounded.PushPin,
+                contentDescription = null,
+                tint = if (isActive && classicUi) activeLabelColor else palette.brandText,
+                modifier = Modifier.size(13.dp),
+            )
+        } else if (leadingIcon != null) {
+            Icon(
+                imageVector = leadingIcon,
+                contentDescription = null,
+                tint = if (isActive) activeLabelColor else palette.labelTertiary,
+                modifier = Modifier.size(16.dp),
+            )
+        }
+
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            val rawTitle = titlePrefix + summary.title.ifBlank { untitledLabel }
+            val titleColor = if (isActive && !multiSelectMode) activeLabelColor else palette.labelPrimary
+            val titleFontSize = if (indented) 14.sp else 15.sp
+            if (searchHit != null && searchHit.matchedTitle && searchHit.highlightEnd > searchHit.highlightStart) {
+                val annotatedTitle = remember(rawTitle, searchHit, palette.brandText, titleColor) {
+                    val s = searchHit.snippetText
+                    val hs = searchHit.highlightStart.coerceIn(0, s.length)
+                    val he = searchHit.highlightEnd.coerceIn(hs, s.length)
+                    buildAnnotatedString {
+                        append(s.substring(0, hs))
+                        withStyle(SpanStyle(color = palette.brandText, fontWeight = FontWeight.SemiBold)) {
+                            append(s.substring(hs, he))
+                        }
+                        append(s.substring(he))
+                    }
+                }
+                Text(
+                    text = annotatedTitle,
+                    fontSize = titleFontSize,
+                    fontWeight = if (isActive && !multiSelectMode) FontWeight.Medium else FontWeight.Normal,
+                    color = titleColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            } else {
+                Text(
+                    text = rawTitle,
+                    fontSize = titleFontSize,
+                    fontWeight = if (isActive && !multiSelectMode) FontWeight.Medium else FontWeight.Normal,
+                    color = titleColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
 
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(2.dp),
-            ) {
-                val rawTitle = summary.title.ifBlank { untitledLabel }
-                val titleColor = if (isActive && !multiSelectMode) activeLabelColor else palette.labelPrimary
-                if (searchHit != null && searchHit.matchedTitle && searchHit.highlightEnd > searchHit.highlightStart) {
-                    val annotatedTitle = remember(rawTitle, searchHit, palette.brandText, titleColor) {
-                        val s = searchHit.snippetText
-                        val hs = searchHit.highlightStart.coerceIn(0, s.length)
-                        val he = searchHit.highlightEnd.coerceIn(hs, s.length)
-                        buildAnnotatedString {
-                            append(s.substring(0, hs))
+            if (searchHit != null && !searchHit.matchedTitle && searchHit.snippetText.isNotEmpty()) {
+                val annotatedSnippet = remember(searchHit, palette.brandText, palette.labelTertiary) {
+                    val s = searchHit.snippetText
+                    val hs = searchHit.highlightStart.coerceIn(0, s.length)
+                    val he = searchHit.highlightEnd.coerceIn(hs, s.length)
+                    buildAnnotatedString {
+                        append(s.substring(0, hs))
+                        if (he > hs) {
                             withStyle(SpanStyle(color = palette.brandText, fontWeight = FontWeight.SemiBold)) {
                                 append(s.substring(hs, he))
                             }
-                            append(s.substring(he))
                         }
+                        append(s.substring(he))
                     }
-                    Text(
-                        text = annotatedTitle,
-                        fontSize = if (classicUi) 16.sp else 15.5.sp,
-                        fontWeight = if (classicUi) FontWeight.Normal else if (isActive && !multiSelectMode) FontWeight.Medium else FontWeight.Normal,
-                        color = titleColor,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                } else {
-                    Text(
-                        text = rawTitle,
-                        fontSize = if (classicUi) 16.sp else 15.5.sp,
-                        fontWeight = if (classicUi) FontWeight.Normal else if (isActive && !multiSelectMode) FontWeight.Medium else FontWeight.Normal,
-                        color = titleColor,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
                 }
-
-                if (searchHit != null && !searchHit.matchedTitle && searchHit.snippetText.isNotEmpty()) {
-                    val annotatedSnippet = remember(searchHit, palette.brandText, palette.labelTertiary) {
-                        val s = searchHit.snippetText
-                        val hs = searchHit.highlightStart.coerceIn(0, s.length)
-                        val he = searchHit.highlightEnd.coerceIn(hs, s.length)
-                        buildAnnotatedString {
-                            append(s.substring(0, hs))
-                            if (he > hs) {
-                                withStyle(SpanStyle(color = palette.brandText, fontWeight = FontWeight.SemiBold)) {
-                                    append(s.substring(hs, he))
-                                }
-                            }
-                            append(s.substring(he))
-                        }
-                    }
-                    Text(
-                        text = annotatedSnippet,
-                        fontSize = 12.sp,
-                        lineHeight = 16.sp,
-                        color = palette.labelTertiary,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
+                Text(
+                    text = annotatedSnippet,
+                    fontSize = 12.sp,
+                    lineHeight = 16.sp,
+                    color = palette.labelTertiary,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
-
-            if (showEllipsisBtn) {
-                Box(
-                    modifier = Modifier
-                        .size(30.dp)
-                        .clip(CircleShape)
-                        .clickable(onClick = onOpenMenu),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        imageVector = if (classicUi) ClassicWebViewIcons.EllipsisOutline16 else Icons.Rounded.MoreHoriz,
-                        contentDescription = "更多操作",
-                        tint = if (isActive) activeLabelColor.copy(alpha = 0.85f) else palette.labelTertiary,
-                        modifier = Modifier.size(if (classicUi) 16.dp else 18.dp),
-                    )
-                }
-            }
+        }
         }
 
         if (showMenu) {
+            var moreSubmenu by remember { mutableStateOf(false) }
             DropdownMenu(
                 expanded = true,
                 onDismissRequest = onDismissMenu,
+                offset = DpOffset(x = 12.dp, y = 4.dp),
+                shape = RoundedCornerShape(16.dp),
                 containerColor = palette.cardBg,
+                tonalElevation = 0.dp,
+                shadowElevation = 10.dp,
+                border = BorderStroke(0.5.dp, palette.controlBorder.copy(alpha = 0.7f)),
+                modifier = Modifier.width(204.dp),
             ) {
-                DropdownMenuItem(
-                    text = { Text(L10n.t(if (summary.isPinned) "unpin" else "pin", locale), color = palette.labelPrimary) },
-                    leadingIcon = { Icon(if (classicUi) ClassicWebViewIcons.PinOutline16 else Icons.Rounded.PushPin, null, tint = palette.labelSecondary, modifier = Modifier.size(if (classicUi) 16.dp else 18.dp)) },
-                    onClick = onTogglePin,
-                )
-                DropdownMenuItem(
-                    text = { Text(L10n.t("branchSession", locale), color = palette.labelPrimary) },
-                    leadingIcon = { Icon(Icons.AutoMirrored.Rounded.CallSplit, null, tint = palette.labelSecondary, modifier = Modifier.size(18.dp)) },
-                    onClick = onBranchSession,
-                )
-                DropdownMenuItem(
-                    text = { Text(L10n.t("multiSelect", locale), color = palette.labelPrimary) },
-                    leadingIcon = { Icon(if (classicUi) ClassicWebViewIcons.MultiSelectOutline16 else Icons.Rounded.CheckCircle, null, tint = palette.labelSecondary, modifier = Modifier.size(if (classicUi) 16.dp else 18.dp)) },
-                    onClick = onStartMultiSelect,
-                )
-                DropdownMenuItem(
-                    text = { Text(L10n.t("rename", locale), color = palette.labelPrimary) },
-                    leadingIcon = { Icon(if (classicUi) ClassicWebViewIcons.EditOutline16 else Icons.Rounded.Edit, null, tint = palette.labelSecondary, modifier = Modifier.size(if (classicUi) 16.dp else 18.dp)) },
-                    onClick = onRequestRename,
-                )
-                DropdownMenuItem(
-                    text = { Text(L10n.t("exportSession", locale), color = palette.labelPrimary) },
-                    leadingIcon = { Icon(if (classicUi) ClassicWebViewIcons.DownloadOutline16 else Icons.Rounded.Download, null, tint = palette.labelSecondary, modifier = Modifier.size(if (classicUi) 16.dp else 18.dp)) },
-                    onClick = onExportSession,
-                )
-                DropdownMenuItem(
-                    text = { Text("分享对话", color = palette.labelPrimary) },
-                    leadingIcon = { Icon(Icons.Rounded.Share, null, tint = palette.labelSecondary, modifier = Modifier.size(18.dp)) },
-                    onClick = onShareSession,
-                )
-                DropdownMenuItem(
-                    text = { Text(L10n.t("delete", locale), color = palette.error) },
-                    leadingIcon = { Icon(if (classicUi) ClassicWebViewIcons.TrashOutline16 else Icons.Rounded.Delete, null, tint = palette.error, modifier = Modifier.size(if (classicUi) 16.dp else 18.dp)) },
-                    onClick = onRequestDelete,
-                )
+                if (!moreSubmenu) {
+                    MinimalContextMenuRow(
+                        label = L10n.t(if (summary.isPinned) "unpin" else "pin", locale),
+                        trailingIcon = if (classicUi) ClassicWebViewIcons.PinOutline16 else Icons.Outlined.PushPin,
+                        textColor = if (summary.isPinned) palette.brandText else palette.labelPrimary,
+                        iconTint = if (summary.isPinned) palette.brandText else palette.labelSecondary,
+                        onClick = onTogglePin,
+                    )
+                    MinimalContextMenuRow(
+                        label = L10n.t("rename", locale),
+                        trailingIcon = if (classicUi) ClassicWebViewIcons.EditOutline16 else Icons.Outlined.Edit,
+                        textColor = palette.labelPrimary,
+                        iconTint = palette.labelSecondary,
+                        onClick = onRequestRename,
+                    )
+                    MinimalContextMenuRow(
+                        label = if (locale == AppLocale.EN_US) "More" else "更多操作",
+                        trailingIcon = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                        textColor = palette.labelPrimary,
+                        iconTint = palette.labelTertiary,
+                        iconSize = 18.dp,
+                        onClick = { moreSubmenu = true },
+                    )
+                    HorizontalDivider(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp),
+                        thickness = 0.5.dp,
+                        color = palette.rowDivider,
+                    )
+                    MinimalContextMenuRow(
+                        label = L10n.t("delete", locale),
+                        trailingIcon = if (classicUi) ClassicWebViewIcons.TrashOutline16 else Icons.Outlined.Delete,
+                        textColor = palette.error,
+                        iconTint = palette.error,
+                        fontWeight = FontWeight.Medium,
+                        onClick = onRequestDelete,
+                    )
+                } else {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 6.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable { moreSubmenu = false }
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowLeft,
+                            contentDescription = null,
+                            tint = palette.labelTertiary,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Text(
+                            text = if (locale == AppLocale.EN_US) "Back" else "返回",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = palette.labelTertiary,
+                        )
+                    }
+                    HorizontalDivider(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 3.dp),
+                        thickness = 0.5.dp,
+                        color = palette.rowDivider,
+                    )
+                    MinimalContextMenuRow(
+                        label = L10n.t("branchSession", locale),
+                        trailingIcon = Icons.AutoMirrored.Rounded.CallSplit,
+                        textColor = palette.labelPrimary,
+                        iconTint = palette.labelSecondary,
+                        onClick = onBranchSession,
+                    )
+                    MinimalContextMenuRow(
+                        label = if (locale == AppLocale.EN_US) "Share chat" else "分享对话",
+                        trailingIcon = Icons.Outlined.Share,
+                        textColor = palette.labelPrimary,
+                        iconTint = palette.labelSecondary,
+                        onClick = onShareSession,
+                    )
+                    MinimalContextMenuRow(
+                        label = L10n.t("exportSession", locale),
+                        trailingIcon = if (classicUi) ClassicWebViewIcons.DownloadOutline16 else Icons.Outlined.Download,
+                        textColor = palette.labelPrimary,
+                        iconTint = palette.labelSecondary,
+                        onClick = onExportSession,
+                    )
+                    if (onStartMultiSelect != null) {
+                        MinimalContextMenuRow(
+                            label = L10n.t("multiSelect", locale),
+                            trailingIcon = if (classicUi) ClassicWebViewIcons.MultiSelectOutline16 else Icons.Outlined.CheckCircle,
+                            textColor = palette.labelPrimary,
+                            iconTint = palette.labelSecondary,
+                            onClick = onStartMultiSelect,
+                        )
+                    }
+                }
             }
         }
     }
 }
 
 @Composable
-private fun MultiSelectGlyphButton(onClick: () -> Unit) {
-    val palette = LocalNuwaPalette.current
-    Column(
+private fun MinimalContextMenuRow(
+    label: String,
+    trailingIcon: ImageVector,
+    textColor: Color,
+    iconTint: Color,
+    fontWeight: FontWeight = FontWeight.Normal,
+    iconSize: androidx.compose.ui.unit.Dp = 17.dp,
+    onClick: () -> Unit,
+) {
+    Row(
         modifier = Modifier
-            .size(width = 32.dp, height = 28.dp)
-            .clip(MultiSelectGlyphShape)
-            .clickable(onClick = onClick),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterVertically),
+            .fillMaxWidth()
+            .padding(horizontal = 6.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
     ) {
-        repeat(2) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-                Box(modifier = Modifier.size(5.dp).border(1.2.dp, palette.labelTertiary, CircleShape))
-                Box(modifier = Modifier.width(8.dp).height(1.5.dp).clip(CircleShape).background(palette.labelTertiary))
-            }
-        }
+        Text(
+            text = label,
+            fontSize = 14.5.sp,
+            fontWeight = fontWeight,
+            color = textColor,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f, fill = false),
+        )
+        Spacer(Modifier.width(12.dp))
+        Icon(
+            imageVector = trailingIcon,
+            contentDescription = null,
+            tint = iconTint,
+            modifier = Modifier.size(iconSize),
+        )
     }
 }

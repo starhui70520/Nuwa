@@ -38,22 +38,24 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.MenuBook
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Book
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Forum
-import androidx.compose.material.icons.rounded.MenuBook
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.PersonAdd
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Upload
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -61,6 +63,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -74,6 +77,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -85,6 +89,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.rankchord.nuwa.nativeapp.data.EnemyOfMankindPreset
 import com.rankchord.nuwa.nativeapp.model.CharacterAvatarPreset
 import com.rankchord.nuwa.nativeapp.model.CharacterCallStatus
 import com.rankchord.nuwa.nativeapp.model.CharacterCard
@@ -398,7 +403,7 @@ fun DrawerCharacterCreationSection(
                                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 ) {
                                     Icon(
-                                        imageVector = Icons.Rounded.MenuBook,
+                                        imageVector = Icons.AutoMirrored.Rounded.MenuBook,
                                         contentDescription = null,
                                         tint = palette.brand,
                                         modifier = Modifier.size(15.dp),
@@ -630,7 +635,7 @@ fun NewInCreationGroupChoiceDialog(
                                 CharacterAvatarBadge(name = c.name, preset = c.avatarPreset, avatarUri = c.avatarUri, size = 30.dp)
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(c.name, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = palette.labelPrimary)
-                                    Text(c.personality, fontSize = 11.5.sp, color = palette.labelSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text(c.combinedPersona, fontSize = 11.5.sp, color = palette.labelSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }
                                 Text("直聊", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = palette.brandText)
                             }
@@ -706,7 +711,7 @@ fun CharacterStudioSheet(
                 ) {
                     Column {
                         Text("独立角色卡中心", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = palette.labelPrimary)
-                        Text("配置角色性格、头像、设定与长期关键记忆", fontSize = 12.5.sp, color = palette.labelSecondary)
+                        Text("配置角色头像、设定与长期关键记忆", fontSize = 12.5.sp, color = palette.labelSecondary)
                     }
                     Row(
                         modifier = Modifier
@@ -794,20 +799,15 @@ fun CharacterStudioSheet(
                                         Text("对话", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
                                     }
                                 }
-                                Text(
-                                    text = "性格：${card.personality}",
-                                    fontSize = 12.5.sp,
-                                    color = palette.labelSecondary,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                Text(
-                                    text = "设定：${card.persona}",
-                                    fontSize = 12.sp,
-                                    color = palette.labelTertiary,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
+                                if (card.combinedPersona.isNotBlank()) {
+                                    Text(
+                                        text = card.combinedPersona,
+                                        fontSize = 12.5.sp,
+                                        color = palette.labelSecondary,
+                                        maxLines = 3,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
                             }
                         }
                     }
@@ -819,14 +819,15 @@ fun CharacterStudioSheet(
                 var aliasesRaw by remember(cardId) { mutableStateOf(liveEditingCard.aliases.joinToString("、")) }
                 var avatarPreset by remember(cardId) { mutableStateOf(liveEditingCard.avatarPreset) }
                 var avatarUri by remember(cardId) { mutableStateOf(liveEditingCard.avatarUri) }
-                var personality by remember(cardId) { mutableStateOf(liveEditingCard.personality) }
-                var persona by remember(cardId) { mutableStateOf(liveEditingCard.persona) }
+                var persona by remember(cardId) { mutableStateOf(liveEditingCard.combinedPersona) }
+                var openingGreeting by remember(cardId) { mutableStateOf(liveEditingCard.openingGreeting) }
                 var localNewMemories by remember(cardId) { mutableStateOf(liveEditingCard.memories) }
 
                 // Sync live memories when already persisted in DB (e.g. after AI extraction completes!)
                 val displayedMemories = if (isNew) localNewMemories else liveEditingCard.memories
                 var newMemoryDraft by remember { mutableStateOf("") }
                 var newMemoryKeywordsDraft by remember { mutableStateOf("") }
+                var newMemoryCategory by remember { mutableStateOf(CharacterMemoryEntry.DEFAULT_CATEGORY) }
                 var newMemoryPinned by remember { mutableStateOf(false) }
                 var editingMemoryItem by remember { mutableStateOf<CharacterMemoryEntry?>(null) }
 
@@ -880,8 +881,9 @@ fun CharacterStudioSheet(
                                         aliases = aliases,
                                         avatarPreset = avatarPreset,
                                         avatarUri = avatarUri,
-                                        personality = personality.trim(),
+                                        personality = "",
                                         persona = persona.trim(),
+                                        openingGreeting = openingGreeting.trim(),
                                         memories = displayedMemories,
                                         createdAt = liveEditingCard.createdAt,
                                         updatedAt = System.currentTimeMillis(),
@@ -902,83 +904,53 @@ fun CharacterStudioSheet(
                         .verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    // 1. Avatar Section
+                    // 1. Clean centered clickable Avatar (no redundant "角色头像" label)
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(if (palette.isDark) Color(0x14FFFFFF) else Color(0x08000000))
-                            .padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                            .padding(vertical = 4.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        Box(
+                            modifier = Modifier
+                                .size(76.dp)
+                                .clickable { photoPicker.launch("image/*") },
+                            contentAlignment = Alignment.Center,
                         ) {
                             CharacterAvatarBadge(
                                 name = name.ifBlank { "角" },
                                 preset = avatarPreset,
                                 avatarUri = avatarUri,
-                                size = 58.dp,
+                                size = 72.dp,
                             )
-                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Text("角色头像", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = palette.labelPrimary)
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Row(
-                                        modifier = Modifier
-                                            .clip(CircleShape)
-                                            .background(palette.brand.copy(alpha = 0.14f))
-                                            .clickable { photoPicker.launch("image/*") }
-                                            .padding(horizontal = 10.dp, vertical = 5.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                    ) {
-                                        Icon(Icons.Rounded.PhotoLibrary, contentDescription = null, tint = palette.brand, modifier = Modifier.size(14.dp))
-                                        Text("从相册选图", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = palette.brandText)
-                                    }
-                                    if (!avatarUri.isNullOrBlank()) {
-                                        Text(
-                                            text = "恢复预设徽章",
-                                            fontSize = 12.sp,
-                                            color = palette.labelSecondary,
-                                            modifier = Modifier
-                                                .clip(CircleShape)
-                                                .border(0.75.dp, palette.controlBorder, CircleShape)
-                                                .clickable { avatarUri = null }
-                                                .padding(horizontal = 10.dp, vertical = 5.dp),
-                                        )
-                                    }
-                                }
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.BottomEnd)
+                                    .size(24.dp)
+                                    .clip(CircleShape)
+                                    .background(palette.brand)
+                                    .border(1.5.dp, palette.sheetBg, CircleShape),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.PhotoLibrary,
+                                    contentDescription = "选择头像",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(13.dp),
+                                )
                             }
                         }
-
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            for (preset in CharacterAvatarPreset.entries) {
-                                val selected = avatarUri.isNullOrBlank() && avatarPreset == preset
-                                Row(
-                                    modifier = Modifier
-                                        .clip(CircleShape)
-                                        .background(if (selected) palette.brand.copy(alpha = 0.18f) else Color.Transparent)
-                                        .border(
-                                            width = if (selected) 1.dp else 0.75.dp,
-                                            color = if (selected) palette.brand else palette.controlBorder,
-                                            shape = CircleShape,
-                                        )
-                                        .clickable {
-                                            avatarUri = null
-                                            avatarPreset = preset
-                                        }
-                                        .padding(horizontal = 9.dp, vertical = 4.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                ) {
-                                    Text(preset.badgeEmoji, fontSize = 12.sp)
-                                    Text(preset.labelZh, fontSize = 11.5.sp, color = palette.labelPrimary)
-                                }
-                            }
+                        if (!avatarUri.isNullOrBlank()) {
+                            Text(
+                                text = "移除图片",
+                                fontSize = 12.sp,
+                                color = palette.labelTertiary,
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .clickable { avatarUri = null }
+                                    .padding(horizontal = 10.dp, vertical = 3.dp),
+                            )
                         }
                     }
 
@@ -1000,29 +972,29 @@ fun CharacterStudioSheet(
                         modifier = Modifier.fillMaxWidth(),
                     )
 
-                    // 3. Personality
+                    // 3. Unified Persona (性格 + 设定合并)
                     OutlinedTextField(
-                        value = personality,
-                        onValueChange = { personality = it },
-                        label = { Text("角色性格（性格特征、说话语气、口癖习惯）") },
-                        placeholder = { Text("描述角色的性格底色、说话长短节奏、标志性小动作或口头禅…") },
-                        minLines = 3,
+                        value = persona,
+                        onValueChange = { persona = it },
+                        label = { Text("角色设定（性格语气、口癖、身世背景、行为底线）") },
+                        placeholder = { Text("描述角色的性格底色、说话语气口癖、身份来历、人际关系与核心行为动机…") },
+                        minLines = 5,
+                        maxLines = 12,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+
+                    // 4. Opening Greeting (行业标准：锚定角色口吻与首轮入戏感)
+                    OutlinedTextField(
+                        value = openingGreeting,
+                        onValueChange = { openingGreeting = it },
+                        label = { Text("角色开场白（选填 · 新对话首次出现）") },
+                        placeholder = { Text("例如：（抬头望向你）这么晚了，怎么还没歇息？") },
+                        minLines = 2,
                         maxLines = 6,
                         modifier = Modifier.fillMaxWidth(),
                     )
 
-                    // 4. Persona / Backstory
-                    OutlinedTextField(
-                        value = persona,
-                        onValueChange = { persona = it },
-                        label = { Text("角色设定（身世背景、能力定位、行为底线）") },
-                        placeholder = { Text("描述角色的身份来历、人际关系与核心行为动机…") },
-                        minLines = 3,
-                        maxLines = 7,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-
-                    // 5. Character Memories ("角色记忆：用户可改 + 关键记忆整理能力")
+                    // 5. Character Memories ("角色记忆：自动沉淀 + 分类 + 常驻/按需")
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1045,7 +1017,7 @@ fun CharacterStudioSheet(
                                     color = palette.labelPrimary,
                                 )
                                 Text(
-                                    text = "常驻记忆每次必带；普通记忆由本地 FTS4 引擎按需检索唤醒",
+                                    text = "聊满 5 轮或压缩时自动静默沉淀与更新，常驻必带、普通按需唤醒",
                                     fontSize = 11.5.sp,
                                     color = palette.labelSecondary,
                                 )
@@ -1089,11 +1061,20 @@ fun CharacterStudioSheet(
                                 value = newMemoryDraft,
                                 onValueChange = { newMemoryDraft = it },
                                 label = { Text("新增角色关键记忆") },
-                                placeholder = { Text("例如：曾答应在长安雪夜与主角共饮梨花白…") },
+                                placeholder = { Text("例如：答应在危急时刻绝不抛下对方…") },
                                 minLines = 2,
                                 maxLines = 4,
                                 modifier = Modifier.fillMaxWidth(),
                             )
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                for (cat in CharacterMemoryEntry.CATEGORIES) {
+                                    FilterChip(
+                                        selected = newMemoryCategory == cat,
+                                        onClick = { newMemoryCategory = cat },
+                                        label = { Text(cat, fontSize = 11.5.sp) },
+                                    )
+                                }
+                            }
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 verticalAlignment = Alignment.CenterVertically,
@@ -1121,6 +1102,7 @@ fun CharacterStudioSheet(
                                                 characterId = cardId,
                                                 content = newMemoryDraft.trim(),
                                                 keywords = kws,
+                                                category = newMemoryCategory,
                                                 isPinned = newMemoryPinned,
                                             )
                                             if (isNew) {
@@ -1166,6 +1148,16 @@ fun CharacterStudioSheet(
                                             }
                                         },
                                     ) {
+                                        Text(
+                                            text = mem.category,
+                                            fontSize = 10.5.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = palette.brandText,
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(5.dp))
+                                                .background(palette.brand.copy(alpha = 0.13f))
+                                                .padding(horizontal = 5.dp, vertical = 1.5.dp),
+                                        )
                                         Icon(
                                             imageVector = Icons.Rounded.PushPin,
                                             contentDescription = null,
@@ -1173,10 +1165,11 @@ fun CharacterStudioSheet(
                                             modifier = Modifier.size(13.dp),
                                         )
                                         Text(
-                                            text = if (mem.isPinned) "常驻核心记忆" else "FTS4 按需唤醒记忆",
+                                            text = if (mem.slotKey.isNotBlank()) "实时槽位·${mem.slotKey}"
+                                            else if (mem.isPinned) "常驻" else "按需唤醒",
                                             fontSize = 11.sp,
                                             fontWeight = FontWeight.SemiBold,
-                                            color = if (mem.isPinned) palette.brandText else palette.labelTertiary,
+                                            color = if (mem.isPinned || mem.slotKey.isNotBlank()) palette.brandText else palette.labelTertiary,
                                         )
                                     }
                                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -1219,11 +1212,21 @@ fun CharacterStudioSheet(
                 editingMemoryItem?.let { targetMem ->
                     var editContent by remember(targetMem.id) { mutableStateOf(targetMem.content) }
                     var editKws by remember(targetMem.id) { mutableStateOf(targetMem.keywords.joinToString("、")) }
+                    var editCat by remember(targetMem.id) { mutableStateOf(targetMem.category) }
                     AlertDialog(
                         onDismissRequest = { editingMemoryItem = null },
                         title = { Text("修改角色记忆", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
                         text = {
                             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    for (cat in CharacterMemoryEntry.CATEGORIES) {
+                                        FilterChip(
+                                            selected = editCat == cat,
+                                            onClick = { editCat = cat },
+                                            label = { Text(cat, fontSize = 11.5.sp) },
+                                        )
+                                    }
+                                }
                                 OutlinedTextField(
                                     value = editContent,
                                     onValueChange = { editContent = it },
@@ -1245,7 +1248,7 @@ fun CharacterStudioSheet(
                                 enabled = editContent.trim().isNotEmpty(),
                                 onClick = {
                                     val kws = editKws.split(Regex("""[、,，/｜|\s]+""")).map { it.trim() }.filter { it.isNotEmpty() }
-                                    val updated = targetMem.copy(content = editContent.trim(), keywords = kws)
+                                    val updated = targetMem.copy(content = editContent.trim(), keywords = kws, category = editCat)
                                     if (isNew) {
                                         localNewMemories = localNewMemories.map { if (it.id == updated.id) updated else it }
                                     } else {
@@ -1280,6 +1283,9 @@ fun CreationGroupWorldbookSheet(
     onRequestCreateCharacterForGroup: (String) -> Unit,
     onStartCreationSession: (String) -> Unit,
     onPreviewKnowledge: suspend (groupId: String, query: String, characterId: String?) -> KnowledgeRetrievalResult,
+    onExportPackage: (String) -> Unit = {},
+    onImportPackageUri: (Uri, String?) -> Unit = { _, _ -> },
+    onLoadSampleProject: () -> Unit = {},
 ) {
     val palette = LocalNuwaPalette.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -1298,14 +1304,35 @@ fun CreationGroupWorldbookSheet(
     val entries = studioState.worldbookByGroupId[groupId].orEmpty()
     var editingLore by remember { mutableStateOf<WorldbookEntry?>(null) }
     var creatingNewLore by remember { mutableStateOf(false) }
+    var selectedLoreCategory by remember(groupId) { mutableStateOf<String?>(null) }
+    var confirmDeleteGroup by remember { mutableStateOf(false) }
+    var confirmDeleteLore by remember { mutableStateOf<WorldbookEntry?>(null) }
 
-    // Live Knowledge Engine Test Sandbox state
-    var sandboxQuery by remember { mutableStateOf("苏晚晴提起昨夜黑衣哑仆求购寒鸦散解药，沈清河是否收到过密信？太液池真凶是谁？") }
+    val jsonImportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+        if (uri != null) {
+            onImportPackageUri(uri, if (liveGroup != null) groupId else null)
+        }
+    }
+
+    // Dynamic default test query tailored to the current project's worldbook & cast
+    val defaultSandboxQuery = remember(groupId, entries.size) {
+        when {
+            groupId == EnemyOfMankindPreset.GROUP_ID ->
+                "忧人想起洛薇在铁笼里的过往与63亿人真相，艾莲诺拉和龙童辰贵正在追查匿名短信叛徒，神仓翡翠准备召唤天照，神在幕后观剧。"
+            entries.isNotEmpty() -> {
+                val kws = entries.flatMap { it.keywords }.distinct().take(6)
+                if (kws.isNotEmpty()) "当前剧情提到了 ${kws.joinToString("、")}，看看各角色各自能回忆起什么设定？"
+                else "测试「${liveGroup?.name.orEmpty()}」世界书的触发与信息迷雾隔离效果。"
+            }
+            else -> "输入包含世界书关键词或角色记忆的测试句子，实时检验本地召回与机密屏蔽效果。"
+        }
+    }
+    var sandboxQuery by remember(groupId) { mutableStateOf(defaultSandboxQuery) }
     var sandboxPerspectiveCharId by remember { mutableStateOf<String?>(null) } // null = Director Main Session
     var sandboxResult by remember { mutableStateOf<KnowledgeRetrievalResult?>(null) }
 
-    LaunchedEffect(activeTab, sandboxQuery, sandboxPerspectiveCharId, entries) {
-        if (activeTab == 2 && !isCreatingNewGroup) {
+    LaunchedEffect(activeTab, sandboxQuery, sandboxPerspectiveCharId, entries, liveGroup, studioState.characters) {
+        if (activeTab == 2 && liveGroup != null) {
             sandboxResult = onPreviewKnowledge(groupId, sandboxQuery, sandboxPerspectiveCharId)
         }
     }
@@ -1330,7 +1357,7 @@ fun CreationGroupWorldbookSheet(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = if (isCreatingNewGroup && liveGroup == null) "新建「创作」会话分组" else (liveGroup?.name ?: groupName),
+                        text = if (isCreatingNewGroup && liveGroup == null) "新建项目" else (liveGroup?.name ?: groupName),
                         fontSize = 17.5.sp,
                         fontWeight = FontWeight.Bold,
                         color = palette.labelPrimary,
@@ -1347,14 +1374,11 @@ fun CreationGroupWorldbookSheet(
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                         Icon(
                             imageVector = Icons.Rounded.Delete,
-                            contentDescription = "删除创作分组",
+                            contentDescription = "删除项目",
                             tint = palette.error,
                             modifier = Modifier
                                 .size(20.dp)
-                                .clickable {
-                                    onDeleteGroup(groupId)
-                                    onDismiss()
-                                },
+                                .clickable { confirmDeleteGroup = true },
                         )
                         Box(
                             modifier = Modifier
@@ -1366,7 +1390,7 @@ fun CreationGroupWorldbookSheet(
                                 }
                                 .padding(horizontal = 12.dp, vertical = 6.5.dp),
                         ) {
-                            Text("开启创作会话", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
+                            Text("开启项目会话", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
                         }
                     }
                 }
@@ -1383,7 +1407,7 @@ fun CreationGroupWorldbookSheet(
                         .padding(3.dp),
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    val tabs = listOf("创作分组与角色", "世界书 (${entries.size})", "知识库引擎实测")
+                    val tabs = listOf("项目与角色", "世界书 (${entries.size})", "知识库实测")
                     tabs.forEachIndexed { idx, title ->
                         val sel = activeTab == idx
                         Box(
@@ -1412,18 +1436,68 @@ fun CreationGroupWorldbookSheet(
                         modifier = Modifier.weight(1f).verticalScroll(rememberScrollState()),
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
+                        // Quick JSON Import / Export & Preset Row
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(if (palette.isDark) Color(0x1AFFFFFF) else Color(0x0D000000))
+                                    .clickable { jsonImportLauncher.launch(arrayOf("application/json", "text/*", "*/*")) }
+                                    .padding(horizontal = 11.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Icon(Icons.Rounded.Upload, contentDescription = null, tint = palette.labelPrimary, modifier = Modifier.size(14.dp))
+                                Text("导入项目/世界书 JSON", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = palette.labelPrimary)
+                            }
+                            if (liveGroup != null) {
+                                Row(
+                                    modifier = Modifier
+                                        .clip(CircleShape)
+                                        .background(if (palette.isDark) Color(0x1AFFFFFF) else Color(0x0D000000))
+                                        .clickable { onExportPackage(groupId) }
+                                        .padding(horizontal = 11.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    Icon(Icons.Rounded.Download, contentDescription = null, tint = palette.labelPrimary, modifier = Modifier.size(14.dp))
+                                    Text("导出本项目 JSON", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = palette.labelPrimary)
+                                }
+                            }
+                            if (liveGroup == null) {
+                                Row(
+                                    modifier = Modifier
+                                        .clip(CircleShape)
+                                        .background(palette.brand.copy(alpha = 0.14f))
+                                        .clickable {
+                                            onLoadSampleProject()
+                                            onDismiss()
+                                        }
+                                        .padding(horizontal = 11.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = palette.brand, modifier = Modifier.size(14.dp))
+                                    Text("一键载入《与全人类为敌》企划", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = palette.brandText)
+                                }
+                            }
+                        }
+
                         OutlinedTextField(
                             value = groupName,
                             onValueChange = { groupName = it },
-                            label = { Text("创作分组名称（必填）") },
-                            placeholder = { Text("例如：《长安夜雨 · 诡案录》") },
+                            label = { Text("项目名称（必填）") },
+                            placeholder = { Text("例如：《与全人类为敌 · 第一卷》") },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth(),
                         )
                         OutlinedTextField(
                             value = groupDesc,
                             onValueChange = { groupDesc = it },
-                            label = { Text("世界观基调 / 创作企划简介") },
+                            label = { Text("世界观基调 / 企划简介") },
                             placeholder = { Text("简述故事时代背景、核心冲突或文风基调…") },
                             minLines = 2,
                             maxLines = 5,
@@ -1435,7 +1509,7 @@ fun CreationGroupWorldbookSheet(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
-                            Text("挂载至本创作分组的角色接口", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = palette.labelPrimary)
+                            Text("挂载至本项目的角色卡", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = palette.labelPrimary)
                             Text(
                                 text = "+ 新建角色卡",
                                 fontSize = 12.sp,
@@ -1462,7 +1536,7 @@ fun CreationGroupWorldbookSheet(
                         }
 
                         if (studioState.characters.isEmpty()) {
-                            Text("暂无角色卡，保存分组后可随时新建角色并挂载。", fontSize = 12.5.sp, color = palette.labelTertiary)
+                            Text("暂无角色卡，保存项目后可随时新建角色并挂载。", fontSize = 12.5.sp, color = palette.labelTertiary)
                         } else {
                             for (c in studioState.characters) {
                                 val checked = c.id in selectedCharIds
@@ -1486,7 +1560,7 @@ fun CreationGroupWorldbookSheet(
                                     CharacterAvatarBadge(name = c.name, preset = c.avatarPreset, avatarUri = c.avatarUri, size = 36.dp)
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text(c.name, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = palette.labelPrimary)
-                                        Text(c.personality, fontSize = 12.sp, color = palette.labelSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        Text(c.combinedPersona, fontSize = 12.sp, color = palette.labelSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     }
                                     if (checked) {
                                         Icon(Icons.Rounded.Check, contentDescription = "已关联", tint = palette.brand, modifier = Modifier.size(18.dp))
@@ -1516,7 +1590,7 @@ fun CreationGroupWorldbookSheet(
                             contentAlignment = Alignment.Center,
                         ) {
                             Text(
-                                text = if (liveGroup == null) "创建创作分组并进入世界书配置" else "保存分组设置",
+                                text = if (liveGroup == null) "创建项目并进入世界书配置" else "保存项目设置",
                                 fontSize = 14.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 color = Color.White,
@@ -1537,6 +1611,8 @@ fun CreationGroupWorldbookSheet(
                         var activation by remember(base) { mutableStateOf(base?.activationMode ?: LoreActivationMode.KEYWORD) }
                         var visibility by remember(base) { mutableStateOf(base?.visibilityScope ?: LoreVisibilityScope.ALL_CHARACTERS) }
                         var allowedChars by remember(base) { mutableStateOf(base?.allowedCharacterIds?.toSet().orEmpty()) }
+                        var priority by remember(base) { mutableIntStateOf(base?.priority ?: 70) }
+                        var enabled by remember(base) { mutableStateOf(base?.enabled ?: true) }
 
                         Column(
                             modifier = Modifier.weight(1f).verticalScroll(rememberScrollState()),
@@ -1551,7 +1627,7 @@ fun CreationGroupWorldbookSheet(
                                     creatingNewLore = false
                                     editingLore = null
                                 }) { Text("取消") }
-                                Text(if (base == null) "新增世界书设定" else "编辑世界书设定", fontSize = 15.5.sp, fontWeight = FontWeight.Bold)
+                                Text(if (base == null) "新增世界书词条" else "编辑世界书词条", fontSize = 15.5.sp, fontWeight = FontWeight.Bold)
                                 TextButton(
                                     enabled = title.trim().isNotEmpty() && content.trim().isNotEmpty(),
                                     onClick = {
@@ -1567,7 +1643,8 @@ fun CreationGroupWorldbookSheet(
                                                 activationMode = activation,
                                                 visibilityScope = visibility,
                                                 allowedCharacterIds = allowedChars.toList(),
-                                                priority = base?.priority ?: 70,
+                                                priority = priority,
+                                                enabled = enabled,
                                             )
                                         )
                                         creatingNewLore = false
@@ -1593,6 +1670,18 @@ fun CreationGroupWorldbookSheet(
                                 )
                             }
 
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Column {
+                                    Text("启用该词条", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = palette.labelPrimary)
+                                    Text("临时关闭后不参与检索，保留设定正文", fontSize = 11.5.sp, color = palette.labelTertiary)
+                                }
+                                Switch(checked = enabled, onCheckedChange = { enabled = it })
+                            }
+
                             Text("触发与装载策略", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = palette.labelPrimary)
                             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 for (mode in LoreActivationMode.entries) {
@@ -1604,12 +1693,23 @@ fun CreationGroupWorldbookSheet(
                                 }
                             }
 
+                            Text("注入优先级（预算满时优先保留高优先级）", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = palette.labelPrimary)
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                listOf(35 to "低 (35)", 70 to "常规 (70)", 95 to "最高 (95)").forEach { (valP, lbl) ->
+                                    FilterChip(
+                                        selected = (valP == 35 && priority < 55) || (valP == 70 && priority in 55..85) || (valP == 95 && priority > 85),
+                                        onClick = { priority = valP },
+                                        label = { Text(lbl, fontSize = 12.sp) },
+                                    )
+                                }
+                            }
+
                             if (activation != LoreActivationMode.ALWAYS) {
                                 OutlinedTextField(
                                     value = keywordsRaw,
                                     onValueChange = { keywordsRaw = it },
                                     label = { Text("触发关键词 / 别名（顿号分隔）") },
-                                    placeholder = { Text("例如：青鸾、残玉、大明宫地库") },
+                                    placeholder = { Text("例如：魂魄剥离、神器、取舍天秤") },
                                     singleLine = true,
                                     modifier = Modifier.fillMaxWidth(),
                                 )
@@ -1651,23 +1751,63 @@ fun CreationGroupWorldbookSheet(
                             Spacer(modifier = Modifier.height(24.dp))
                         }
                     } else {
+                        val categories = remember(entries) { entries.map { it.category }.distinct() }
+                        val filteredEntries = remember(entries, selectedLoreCategory) {
+                            if (selectedLoreCategory == null) entries else entries.filter { it.category == selectedLoreCategory }
+                        }
+                        val enabledCount = remember(entries) { entries.count { it.enabled } }
+
                         Row(
-                            modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                            modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Text("共 ${entries.size} 条设定（已接入本地 FTS4 倒排索引）", fontSize = 12.5.sp, color = palette.labelSecondary)
+                            Text("已启用 $enabledCount / ${entries.size} 条（FTS4 索引）", fontSize = 12.5.sp, color = palette.labelSecondary)
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(CircleShape)
+                                        .background(if (palette.isDark) Color(0x1AFFFFFF) else Color(0x0D000000))
+                                        .clickable { jsonImportLauncher.launch(arrayOf("application/json", "text/*", "*/*")) }
+                                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                                ) {
+                                    Text("导入", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = palette.labelPrimary)
+                                }
+                                Row(
+                                    modifier = Modifier
+                                        .clip(CircleShape)
+                                        .background(palette.brand)
+                                        .clickable { creatingNewLore = true }
+                                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    Icon(Icons.Rounded.Add, contentDescription = null, tint = Color.White, modifier = Modifier.size(15.dp))
+                                    Text("新增词条", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
+                                }
+                            }
+                        }
+
+                        if (categories.size > 1) {
                             Row(
                                 modifier = Modifier
-                                    .clip(CircleShape)
-                                    .background(palette.brand)
-                                    .clickable { creatingNewLore = true }
-                                    .padding(horizontal = 12.dp, vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    .fillMaxWidth()
+                                    .padding(bottom = 6.dp)
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
-                                Icon(Icons.Rounded.Add, contentDescription = null, tint = Color.White, modifier = Modifier.size(15.dp))
-                                Text("新增词条", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
+                                FilterChip(
+                                    selected = selectedLoreCategory == null,
+                                    onClick = { selectedLoreCategory = null },
+                                    label = { Text("全部 (${entries.size})", fontSize = 11.5.sp) },
+                                )
+                                for (cat in categories) {
+                                    FilterChip(
+                                        selected = selectedLoreCategory == cat,
+                                        onClick = { selectedLoreCategory = if (selectedLoreCategory == cat) null else cat },
+                                        label = { Text(cat, fontSize = 11.5.sp) },
+                                    )
+                                }
                             }
                         }
 
@@ -1676,10 +1816,11 @@ fun CreationGroupWorldbookSheet(
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                             contentPadding = PaddingValues(bottom = 24.dp),
                         ) {
-                            items(entries, key = { it.id }) { entry ->
+                            items(filteredEntries, key = { it.id }) { entry ->
                                 Column(
                                     modifier = Modifier
                                         .fillMaxWidth()
+                                        .alpha(if (entry.enabled) 1f else 0.52f)
                                         .clip(RoundedCornerShape(14.dp))
                                         .background(if (palette.isDark) Color(0x16FFFFFF) else Color(0x08000000))
                                         .border(0.75.dp, palette.controlBorder, RoundedCornerShape(14.dp))
@@ -1705,15 +1846,28 @@ fun CreationGroupWorldbookSheet(
                                             )
                                             Text(entry.title, fontSize = 14.5.sp, fontWeight = FontWeight.Bold, color = palette.labelPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                         }
-                                        Icon(
-                                            imageVector = Icons.Rounded.Delete,
-                                            contentDescription = "删除词条",
-                                            tint = palette.error,
-                                            modifier = Modifier.size(16.dp).clickable { onDeleteWorldbookEntry(entry.id) },
-                                        )
+                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            Text(
+                                                text = if (entry.enabled) "启用" else "停用",
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                color = if (entry.enabled) palette.brandText else palette.labelTertiary,
+                                                modifier = Modifier
+                                                    .clip(CircleShape)
+                                                    .background(if (entry.enabled) palette.brand.copy(alpha = 0.12f) else palette.controlFill)
+                                                    .clickable { onSaveWorldbookEntry(entry.copy(enabled = !entry.enabled)) }
+                                                    .padding(horizontal = 8.dp, vertical = 3.dp),
+                                            )
+                                            Icon(
+                                                imageVector = Icons.Rounded.Delete,
+                                                contentDescription = "删除词条",
+                                                tint = palette.error,
+                                                modifier = Modifier.size(16.dp).clickable { confirmDeleteLore = entry },
+                                            )
+                                        }
                                     }
                                     Text(
-                                        text = "${entry.activationMode.labelZh} · ${entry.visibilityScope.labelZh}" +
+                                        text = "${entry.activationMode.labelZh} · ${entry.visibilityScope.labelZh} · 优先级 ${entry.priority}" +
                                             if (entry.keywords.isNotEmpty()) " · 触发词：${entry.keywords.joinToString("、")}" else "",
                                         fontSize = 11.5.sp,
                                         color = palette.labelTertiary,
@@ -1753,7 +1907,9 @@ fun CreationGroupWorldbookSheet(
                                 onClick = { sandboxPerspectiveCharId = null },
                                 label = { Text("🎬 主会话(导演全局视角)", fontSize = 12.sp) },
                             )
-                            val groupChars = studioState.characters.filter { it.id in selectedCharIds }
+                            val groupChars = studioState.characters
+                                .filter { it.id in selectedCharIds }
+                                .ifEmpty { studioState.characters }
                             for (c in groupChars) {
                                 FilterChip(
                                     selected = sandboxPerspectiveCharId == c.id,
@@ -1766,9 +1922,10 @@ fun CreationGroupWorldbookSheet(
                         val res = sandboxResult
                         if (res != null) {
                             KnowledgeBucketCard(
-                                title = "① 常驻核心层（Prefix Cache 固定命中：${res.pinnedLore.size + res.pinnedMemories.size} 项）",
+                                title = "① 常驻核心层与实时槽位（Prefix Cache：${res.pinnedLore.size + res.pinnedMemories.size + res.activeStateMemories.size} 项）",
                                 items = res.pinnedLore.map { "【世界书】${it.title}：${it.content}" } +
-                                    res.pinnedMemories.map { "【角色常驻记忆】${it.content}" },
+                                    res.pinnedMemories.map { "【角色常驻底色·${it.category}】${it.content}" } +
+                                    res.activeStateMemories.map { "【实时状态·${it.slotKey}】${it.content}" },
                                 accentColor = palette.brand,
                             )
                             KnowledgeBucketCard(
@@ -1779,7 +1936,7 @@ fun CreationGroupWorldbookSheet(
                             KnowledgeBucketCard(
                                 title = "③ SQLite FTS4 + IDF 检索唤醒（${res.ftsRecalledLore.size + res.recalledMemories.size} 项）",
                                 items = res.ftsRecalledLore.map { "【世界书检索】${it.title}：${it.content}" } +
-                                    res.recalledMemories.map { "【角色记忆唤醒】${it.content}" },
+                                    res.recalledMemories.map { "【角色记忆唤醒·${it.category}】${it.content}" },
                                 accentColor = Color(0xFF7C3AED),
                             )
                             if (res.blockedSecretTitles.isNotEmpty()) {
@@ -1795,6 +1952,41 @@ fun CreationGroupWorldbookSheet(
                 }
             }
         }
+    }
+
+    if (confirmDeleteGroup) {
+        AlertDialog(
+            onDismissRequest = { confirmDeleteGroup = false },
+            title = { Text("删除项目「${liveGroup?.name ?: groupName}」") },
+            text = { Text("确定删除该项目及其全部世界书词条？已有角色卡与聊天记录不会被删除。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmDeleteGroup = false
+                    onDeleteGroup(groupId)
+                    onDismiss()
+                }) { Text("删除", color = palette.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmDeleteGroup = false }) { Text("取消") }
+            },
+        )
+    }
+
+    confirmDeleteLore?.let { targetLore ->
+        AlertDialog(
+            onDismissRequest = { confirmDeleteLore = null },
+            title = { Text("删除世界书词条") },
+            text = { Text("确认删除《${targetLore.title}》？如果只是暂时不用，可以先点击「启用/停用」关闭它。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    onDeleteWorldbookEntry(targetLore.id)
+                    confirmDeleteLore = null
+                }) { Text("删除", color = palette.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmDeleteLore = null }) { Text("取消") }
+            },
+        )
     }
 }
 
@@ -1864,8 +2056,8 @@ fun ActiveRoleCreationComposerBar(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     CharacterAvatarBadge(name = charCard.name, preset = charCard.avatarPreset, avatarUri = charCard.avatarUri, size = 22.dp)
-                    Text("角色扮演 · ${charCard.name}", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = palette.labelPrimary)
-                    Text("记忆 ${charCard.memories.size}", fontSize = 11.sp, color = palette.brandText)
+                    Text(charCard.name, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = palette.labelPrimary)
+                    Text("记忆 ${charCard.memories.size} · 知识库", fontSize = 11.sp, color = palette.brandText)
                 }
                 if (hasMessages) {
                     Row(
@@ -1902,7 +2094,9 @@ fun ActiveRoleCreationComposerBar(
             SessionRoleMode.CREATION_SESSION -> {
                 if (group == null) return
                 val loreCount = studioState.worldbookByGroupId[group.id]?.size ?: 0
-                val cast = group.characterIds.mapNotNull { studioState.characterById(it) }
+                val cast = group.characterIds
+                    .mapNotNull { studioState.characterById(it) }
+                    .ifEmpty { studioState.characters }
                 Row(
                     modifier = Modifier
                         .nuwaGlassSurface(palette, CircleShape, elevation = 3.dp)
@@ -1911,8 +2105,8 @@ fun ActiveRoleCreationComposerBar(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(5.dp),
                 ) {
-                    Icon(Icons.Rounded.MenuBook, contentDescription = null, tint = palette.brand, modifier = Modifier.size(13.5.dp))
-                    Text("创作 · ${group.name}", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = palette.labelPrimary)
+                    Icon(Icons.AutoMirrored.Rounded.MenuBook, contentDescription = null, tint = palette.brand, modifier = Modifier.size(13.5.dp))
+                    Text(group.name, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = palette.labelPrimary)
                     Text("世界书 $loreCount", fontSize = 11.sp, color = palette.brandText)
                 }
                 for (c in cast) {
@@ -1970,16 +2164,40 @@ fun RoleCreationWelcomeOverlay(
                     CharacterAvatarBadge(name = charCard.name, preset = charCard.avatarPreset, avatarUri = charCard.avatarUri, size = 64.dp)
                     Text(charCard.name, fontSize = 20.sp, fontWeight = FontWeight.Bold, color = palette.labelPrimary)
                     Text(
-                        text = charCard.personality,
+                        text = charCard.combinedPersona,
                         fontSize = 13.sp,
                         color = palette.labelSecondary,
                         maxLines = 3,
                         overflow = TextOverflow.Ellipsis,
                         lineHeight = 19.sp,
                     )
+                    if (charCard.openingGreeting.isNotBlank()) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(palette.cardBg)
+                                .border(0.75.dp, palette.controlBorder, RoundedCornerShape(14.dp))
+                                .padding(horizontal = 14.dp, vertical = 11.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Text(
+                                text = "${charCard.name} · 开场白",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = palette.brandText,
+                            )
+                            Text(
+                                text = charCard.openingGreeting,
+                                fontSize = 13.5.sp,
+                                color = palette.labelPrimary,
+                                lineHeight = 20.sp,
+                            )
+                        }
+                    }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(
-                            text = "已载入关键记忆 ${charCard.memories.size} 条 · 查看角色卡",
+                            text = "已载入记忆 ${charCard.memories.size} 条 · 查看角色卡",
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Medium,
                             color = palette.brandText,
@@ -1990,21 +2208,26 @@ fun RoleCreationWelcomeOverlay(
                                 .padding(horizontal = 12.dp, vertical = 5.dp),
                         )
                     }
-                    val prompt1 = "（推门走进屋内，目光落在你身上）这么晚了还没歇息，在想什么？"
-                    StarterPromptChip(text = prompt1, onClick = { onFillStarterPrompt(prompt1) })
+                    if (charCard.openingGreeting.isBlank()) {
+                        val prompt1 = "你好，${charCard.name}，现在情况怎么样？"
+                        StarterPromptChip(text = prompt1, onClick = { onFillStarterPrompt(prompt1) })
+                    }
                 }
 
                 SessionRoleMode.CREATION_SESSION -> {
                     if (group == null) return@Box
-                    val cast = group.characterIds.mapNotNull { studioState.characterById(it) }
-                    val loreCount = studioState.worldbookByGroupId[group.id]?.size ?: 0
+                    val cast = group.characterIds
+                        .mapNotNull { studioState.characterById(it) }
+                        .ifEmpty { studioState.characters }
+                    val groupLore = studioState.worldbookByGroupId[group.id].orEmpty()
+                    val loreCount = groupLore.count { it.enabled }
                     Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = palette.brand, modifier = Modifier.size(34.dp))
                     Text(group.name, fontSize = 19.sp, fontWeight = FontWeight.Bold, color = palette.labelPrimary)
                     if (group.description.isNotBlank()) {
                         Text(group.description, fontSize = 12.5.sp, color = palette.labelSecondary, maxLines = 2, lineHeight = 18.sp)
                     }
                     Text(
-                        text = "世界书 $loreCount 条 · 可调度角色接口 ${cast.size} 位（点击配置世界书）",
+                        text = "世界书 $loreCount 条 · 可引用角色 ${cast.size} 位（点击管理世界书）",
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Medium,
                         color = palette.brandText,
@@ -2014,15 +2237,19 @@ fun RoleCreationWelcomeOverlay(
                             .clickable { onOpenWorldbook(group) }
                             .padding(horizontal = 12.dp, vertical = 5.dp),
                     )
-                    if (cast.size >= 2) {
+                    if (group.id == EnemyOfMankindPreset.GROUP_ID && cast.size >= 2) {
+                        val sampleEom = "逃亡夜雨中，写一段 @高坂忧人 带着 @洛薇 躲避通缉时接到异响警报、同时远方 @龙童辰贵 正在追查使徒叛徒线索的对照场景，请先分别调用角色对话接口获取真实反应。"
+                        StarterPromptChip(text = "🎬 一键实测多角色调度：高坂忧人 × 洛薇 × 龙童辰贵", onClick = { onFillStarterPrompt(sampleEom) })
+                    } else if (cast.size >= 2) {
                         val c1 = cast[0].name
                         val c2 = cast[1].name
-                        val sample1 = "夜雨入鬼市，写一段 @$c1 带着残玉登门试探 @$c2 昨夜黑衣人求药之事的对手戏，先调用两人角色接口获取真实反应。"
-                        StarterPromptChip(text = "🎬 一键实测多角色接口调度：@$c1 试探 @$c2", onClick = { onFillStarterPrompt(sample1) })
+                        val focusTopic = groupLore.firstOrNull { it.enabled }?.title ?: group.name
+                        val sample1 = "围绕「$focusTopic」推进一段冲突对手戏，先调用 @$c1 与 @$c2 的角色对话接口分别获取真实反应，再融合成正文。"
+                        StarterPromptChip(text = "🎬 一键实测多角色调度：@$c1 × @$c2", onClick = { onFillStarterPrompt(sample1) })
                     } else if (cast.size == 1) {
                         val c1 = cast[0].name
                         val sample1 = "推进一段危机降临的剧情，调用 @$c1 的角色对话接口看看TA在只知晓局部线索时的第一反应。"
-                        StarterPromptChip(text = "🎬 一键实测调用 @$c1 角色对话接口", onClick = { onFillStarterPrompt(sample1) })
+                        StarterPromptChip(text = "🎬 一键实测调用 @$c1 角色接口", onClick = { onFillStarterPrompt(sample1) })
                     }
                 }
             }

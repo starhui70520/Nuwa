@@ -2073,6 +2073,7 @@ fun CompactionDividerCard(
     span: CompactionSpan,
     locale: AppLocale,
     expanded: Boolean,
+    allowRestore: Boolean = true,
     onToggleExpanded: () -> Unit,
     onSaveSummary: (String) -> Unit,
     onRestore: () -> Unit,
@@ -2186,22 +2187,26 @@ fun CompactionDividerCard(
                         lineHeight = 20.sp,
                         color = palette.labelSecondary,
                     )
-                    Text(
-                        text = L10n.t("compactMemoryRestoreHint", locale),
-                        fontSize = 11.5.sp,
-                        color = palette.labelTertiary,
-                    )
+                    if (allowRestore) {
+                        Text(
+                            text = L10n.t("compactMemoryRestoreHint", locale),
+                            fontSize = 11.5.sp,
+                            color = palette.labelTertiary,
+                        )
+                    }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .nuwaPillSurface(palette, destructive = true)
-                                .clickable(onClick = onRestore)
-                                .padding(horizontal = 12.dp, vertical = 5.dp),
-                        ) {
-                            Text(L10n.t("compactMemoryRestore", locale), fontSize = 12.5.sp, color = palette.error)
+                        if (allowRestore) {
+                            Box(
+                                modifier = Modifier
+                                    .nuwaPillSurface(palette, destructive = true)
+                                    .clickable(onClick = onRestore)
+                                    .padding(horizontal = 12.dp, vertical = 5.dp),
+                            ) {
+                                Text(L10n.t("compactMemoryRestore", locale), fontSize = 12.5.sp, color = palette.error)
+                            }
                         }
                         Box(
                             modifier = Modifier

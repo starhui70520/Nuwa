@@ -56,6 +56,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.rankchord.nuwa.nativeapp.i18n.L10n
 import com.rankchord.nuwa.nativeapp.model.AppLocale
+import com.rankchord.nuwa.nativeapp.model.SessionRoleMode
 import com.rankchord.nuwa.nativeapp.service.ContextCompaction
 import com.rankchord.nuwa.nativeapp.ui.components.copyToClipboard
 import com.rankchord.nuwa.nativeapp.ui.theme.LocalNuwaPalette
@@ -76,10 +77,12 @@ fun ContextMemorySheet(
 ) {
     val state by viewModel.uiState.collectAsState()
     val speechState by viewModel.speechState.collectAsState()
+    val studioState by viewModel.creationStudioState.collectAsState()
     val palette = LocalNuwaPalette.current
     val context = LocalContext.current
     val locale = state.settings.locale
     val session = state.activeSession
+    val isCharacterSession = studioState.activeBinding(state.activeSessionId)?.mode == SessionRoleMode.CHARACTER_CHAT
     val timeline = state.activeTimeline
     val stats = timeline?.contextStats
     val hasSessionContext = session != null && stats != null
@@ -259,35 +262,38 @@ fun ContextMemorySheet(
                     Text(breakdown, fontSize = 13.sp, color = palette.labelSecondary)
                 }
 
-                // Card 2: Per-Session Auto-Compact Switch (w/ cautionary dialog when turning ON)
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(palette.cardBg)
-                        .padding(16.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text(L10n.t("contextStatusAutoCompactLabel", locale), fontSize = 15.5.sp, fontWeight = FontWeight.Medium, color = palette.labelPrimary)
-                        Text(L10n.t("contextStatusAutoCompactDesc", locale), fontSize = 12.5.sp, color = palette.labelTertiary, lineHeight = 18.sp)
+                // Card 2: Per-Session Auto-Compact Switch (hidden in Character sessions where compaction is fixed ON)
+                if (!isCharacterSession) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(palette.cardBg)
+                            .padding(16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(L10n.t("contextStatusAutoCompactLabel", locale), fontSize = 15.5.sp, fontWeight = FontWeight.Medium, color = palette.labelPrimary)
+                            Text(L10n.t("contextStatusAutoCompactDesc", locale), fontSize = 12.5.sp, color = palette.labelTertiary, lineHeight = 18.sp)
+                        }
+                        val autoOn = session.autoCompact == true && state.settings.autoCompactEnabled
+                        Switch(
+                            checked = autoOn,
+                            onCheckedChange = { next ->
+                                if (next) {
+                                    showAutoCompactCaution = true
+                                } else {
+                                    viewModel.setSessionAutoCompact(session.id, false)
+                                }
+                            },
+                            colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = palette.brand),
+                        )
                     }
-                    val autoOn = session.autoCompact == true && state.settings.autoCompactEnabled
-                    Switch(
-                        checked = autoOn,
-                        onCheckedChange = { next ->
-                            if (next) {
-                                showAutoCompactCaution = true
-                            } else {
-                                viewModel.setSessionAutoCompact(session.id, false)
-                            }
-                        },
-                        colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = palette.brand),
-                    )
                 }
 
-                // Card 3: Handoff to New Chat + Selective Rounds Export
+                // Card 3: Handoff to New Chat + Selective Rounds Export (hidden handoff for single-thread character chat)
+                if (!isCharacterSession) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -344,6 +350,7 @@ fun ContextMemorySheet(
                         }
                     }
                 }
+                }
 
                 // Disabled Compactions Undo Banner
                 if (stats.disabledCompactions.isNotEmpty()) {
@@ -393,7 +400,7 @@ fun ContextMemorySheet(
                         fontWeight = FontWeight.Medium,
                         color = palette.labelTertiary,
                     )
-                    if (stats.activeCompactions.isNotEmpty()) {
+                    if (!isCharacterSession && stats.activeCompactions.isNotEmpty()) {
                         Text(
                             text = L10n.t("compactMemoryRestoreAll", locale),
                             fontSize = 13.sp,
@@ -503,11 +510,13 @@ fun ContextMemorySheet(
                                     } else {
                                         Text(span.summary, fontSize = 13.sp, lineHeight = 20.sp, color = palette.labelSecondary)
                                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)) {
-                                            Box(
-                                                modifier = Modifier.nuwaPillSurface(palette, destructive = true).clickable {
-                                                    viewModel.disableCompactionSpan(session.id, span.id)
-                                                }.padding(horizontal = 12.dp, vertical = 5.dp),
-                                            ) { Text(L10n.t("compactMemoryRestore", locale), fontSize = 12.5.sp, color = palette.error) }
+                                            if (!isCharacterSession) {
+                                                Box(
+                                                    modifier = Modifier.nuwaPillSurface(palette, destructive = true).clickable {
+                                                        viewModel.disableCompactionSpan(session.id, span.id)
+                                                    }.padding(horizontal = 12.dp, vertical = 5.dp),
+                                                ) { Text(L10n.t("compactMemoryRestore", locale), fontSize = 12.5.sp, color = palette.error) }
+                                            }
                                             Box(
                                                 modifier = Modifier.nuwaPillSurface(palette).clickable {
                                                     editingSpans[span.id] = true

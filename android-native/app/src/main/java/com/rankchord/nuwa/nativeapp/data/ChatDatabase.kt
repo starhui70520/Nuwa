@@ -457,7 +457,7 @@ class ChatDatabase(
         return matches
     }
 
-    fun disableAllCompactions(disableSpans: Boolean): Int {
+    fun disableAllCompactions(disableSpans: Boolean, excludeSessionIds: Set<String> = emptySet()): Int {
         val db = writableDatabase
         val now = System.currentTimeMillis()
         var changed = 0
@@ -468,6 +468,7 @@ class ChatDatabase(
                 while (c.moveToNext()) c.getString(0)?.let { ids.add(it) }
             }
             for (id in ids) {
+                if (id in excludeSessionIds) continue
                 val session = loadSession(id) ?: continue
                 var dirty = false
                 var nextAuto = session.autoCompact

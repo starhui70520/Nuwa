@@ -634,4 +634,192 @@ class BugfixStressPerfTest {
         )
         assertTrue("Main-thread 60-msg cached switch lookup p99 must be < 5ms (was ${mainP99}ms)", mainP99 < 5.0)
     }
+
+    /**
+     * Targeted single-feature performance stress test for Character Studio Messenger (1v1 multi-bubble):
+     * Verifies `splitCharacterChatBubbles` and `splitStreamingCharacterBubbles` stay far below the
+     * 120Hz VSync frame budget (8.33ms) across 10,000 live streaming token ticks and 5,000 full parses.
+     */
+    @Test
+    fun stress_characterMultiBubbleSplitAndStreaming_10kTicks_120HzSafe() {
+        val samples = listOf(
+            "闭嘴，不许瞎想。\n\n甲方那是眼瞎，跟你天赋有什么关系？\n\n先把图发我看看。",
+            "刚开完会。\n楼下便利店关东煮还开着吗，带两串萝卜。\n别忘了多要辣。",
+            "给你写个示例：\n\n```kotlin\nval a = 1\n\nval b = 2\n```\n\n直接跑就行。",
+            "嗯？\n这么晚还没睡。\n手机放下，先喝口热水。",
+        )
+
+        // Warm up JIT
+        repeat(50) { idx ->
+            com.rankchord.nuwa.nativeapp.service.CharacterCreationService.splitCharacterChatBubbles(samples[idx % samples.size])
+        }
+
+        // 1. 5,000 full multi-bubble splits
+        val fullNanos = ArrayList<Long>(5_000)
+        var totalBubbles = 0
+        repeat(5_000) { idx ->
+            val src = samples[idx % samples.size]
+            val t0 = System.nanoTime()
+            val bubbles = com.rankchord.nuwa.nativeapp.service.CharacterCreationService.splitCharacterChatBubbles(src)
+            fullNanos.add(System.nanoTime() - t0)
+            totalBubbles += bubbles.size
+            assertTrue("Must split into >= 3 bubbles", bubbles.size >= 3)
+        }
+
+        // 2. 10,000 incremental streaming ticks (simulating real token-by-token recomposition at 120Hz)
+        val liveStory = "别慌，我刚下高架。\n\n你先把那版图纸导成 PDF 发我，顺便把甲方标红的三处截图发过来。\n\n十分钟后到你楼下，顺路带杯热拿铁。"
+        val tickNanos = ArrayList<Long>(10_000)
+        var typingFrames = 0
+        var activeFrames = 0
+        repeat(10_000) { idx ->
+            val len = (idx % (liveStory.length + 1))
+            val slice = liveStory.substring(0, len)
+            val isStreaming = len < liveStory.length
+            val t0 = System.nanoTime()
+            val staged = com.rankchord.nuwa.nativeapp.service.CharacterCreationService.splitStreamingCharacterBubbles(slice, isStreaming)
+            tickNanos.add(System.nanoTime() - t0)
+            if (staged.showTypingIndicator) typingFrames += 1
+            if (staged.activeBubble != null) activeFrames += 1
+        }
+
+        fullNanos.sort()
+        tickNanos.sort()
+        val fullP50 = percentileMs(fullNanos, 0.50)
+        val fullP99 = percentileMs(fullNanos, 0.99)
+        val tickP50 = percentileMs(tickNanos, 0.50)
+        val tickP99 = percentileMs(tickNanos, 0.99)
+        println(
+            "[PERF][CharacterMultiBubble] full5k(bubbles=$totalBubbles) p50=${"%.4f".format(fullP50)}ms p99=${"%.4f".format(fullP99)}ms | " +
+                "stream10kTicks(typing=$typingFrames,active=$activeFrames) p50=${"%.4f".format(tickP50)}ms p99=${"%.4f".format(tickP99)}ms"
+        )
+        assertTrue("Multi-bubble full split p99 must stay under 1.0ms (was ${fullP99}ms)", fullP99 < 1.0)
+        assertTrue("120Hz streaming bubble split p99 must stay under 0.5ms (was ${tickP99}ms)", tickP99 < 0.5)
+    }
+
+    /**
+     * Targeted single-feature performance stress test for Dual-Track Memory Write Gate,
+     * 1v1 Live-Chat Auto-Yield prompt routing, and StudioPackageCodec JSON round-trip.
+     */
+    @Test
+    fun stress_characterDualTrackMemoryAndPromptAutoYield_throughput() {
+        val preset = com.rankchord.nuwa.nativeapp.data.EnemyOfMankindPreset.buildPayload()
+        val group = preset.group!!
+        val existingMemories = (1..80).map { i ->
+            com.rankchord.nuwa.nativeapp.model.CharacterMemoryEntry(
+                id = "mem_stress_$i",
+                characterId = "char_stress",
+                category = if (i <= 70) "事件" else "状态",
+                slotKey = if (i > 70) "当前状态槽_$i" else "",
+                content = "第${i}次关键事件记录：保留原始物件细节与情感触发点，禁止压缩覆盖。",
+                keywords = listOf("关键词$i", "线索$i"),
+                isPinned = i <= 5,
+                createdAt = 1_700_000_000_000L + i,
+                updatedAt = 1_700_000_000_000L + i,
+            )
+        }
+        val mutationBatchJson = """
+            [
+              {"action":"update","replace_index":1,"category":"事件","slot_key":"","content":"被磨损的短摘要","keywords":["磨损"],"pinned":false},
+              {"action":"add","category":"状态","slot_key":"背诵进度","content":"背到第99遍","keywords":["背诵"],"pinned":false},
+              {"action":"add","category":"状态","slot_key":"昵称","content":"最新称呼改为「意意」","keywords":["意意"],"pinned":true},
+              {"action":"add","category":"秘密","slot_key":"当前状态槽_75","content":"最新唯一生效联络暗号更换为「残钟」","keywords":["残钟","暗号"],"pinned":true},
+              {"action":"add","category":"关系","slot_key":"恋爱阶段","content":"和好后信任深化","keywords":["信任"],"pinned":true}
+            ]
+        """.trimIndent()
+
+        // 1. Dual-Track Memory Write Gate & Slot Normalization: 2,000 batches against 80 existing memories
+        val memNanos = ArrayList<Long>(2_000)
+        repeat(2_000) {
+            val t0 = System.nanoTime()
+            val muts = com.rankchord.nuwa.nativeapp.service.CharacterCreationService.parseMemoryMutationsJson(
+                raw = mutationBatchJson,
+                characterId = "char_stress",
+                existingMemories = existingMemories,
+                sourceSessionId = "sess_stress",
+            )
+            memNanos.add(System.nanoTime() - t0)
+            assertEquals("Immutable event + mechanical counter must be blocked; 3 valid mutations survive", 3, muts.size)
+            assertTrue("Mutable slot rows must never be pinned", muts.none { it.isPinned })
+        }
+
+        // 2. 1v1 Live-Chat vs Auto-Yield vs Creation Novel Prompt Routing: 5,000 builds
+        val plainCard = preset.characters.first()
+        val customCard = plainCard.copy(
+            persona = plainCard.persona + "\n输出格式要求：每次回复200字以上，用*星号*写动作和心理描写。"
+        )
+        val promptNanos = ArrayList<Long>(5_000)
+        repeat(5_000) { idx ->
+            val t0 = System.nanoTime()
+            val p = when (idx % 4) {
+                0 -> com.rankchord.nuwa.nativeapp.service.CharacterCreationService.buildCharacterSystemPrompt(
+                    character = plainCard,
+                    group = null,
+                    pinnedLore = emptyList(),
+                    pinnedMemories = existingMemories.take(5),
+                    activeStateMemories = existingMemories.takeLast(5),
+                    isSubAgentInvocation = false,
+                    latestUserMessage = "今天又加班了，累死了",
+                )
+                1 -> com.rankchord.nuwa.nativeapp.service.CharacterCreationService.buildCharacterSystemPrompt(
+                    character = customCard,
+                    group = null,
+                    pinnedLore = emptyList(),
+                    pinnedMemories = existingMemories.take(5),
+                    isSubAgentInvocation = false,
+                    latestUserMessage = "你好",
+                )
+                2 -> com.rankchord.nuwa.nativeapp.service.CharacterCreationService.buildCharacterSystemPrompt(
+                    character = plainCard,
+                    group = null,
+                    pinnedLore = emptyList(),
+                    pinnedMemories = existingMemories.take(5),
+                    isSubAgentInvocation = false,
+                    latestUserMessage = "*递给你一杯热茶* 写一段300字的雨夜心理描写",
+                )
+                else -> com.rankchord.nuwa.nativeapp.service.CharacterCreationService.buildCharacterSystemPrompt(
+                    character = plainCard,
+                    group = group,
+                    pinnedLore = preset.worldbook.take(4),
+                    pinnedMemories = existingMemories.take(5),
+                    activeStateMemories = existingMemories.takeLast(5),
+                    isSubAgentInvocation = true,
+                )
+            }
+            promptNanos.add(System.nanoTime() - t0)
+            assertTrue(p.isNotEmpty())
+        }
+
+        // 3. StudioPackageCodec export + import round-trip: 200x full EnemyOfMankindPreset (6 chars + 14 lore entries)
+        val codecNanos = ArrayList<Long>(200)
+        repeat(200) {
+            val t0 = System.nanoTime()
+            val json = com.rankchord.nuwa.nativeapp.service.StudioPackageCodec.exportProjectPackageJson(
+                group = group,
+                characters = preset.characters,
+                worldbook = preset.worldbook,
+            )
+            val parsed = com.rankchord.nuwa.nativeapp.service.StudioPackageCodec.importProjectOrWorldbookJson(json)
+            codecNanos.add(System.nanoTime() - t0)
+            assertEquals(6, parsed?.characters?.size)
+            assertEquals(14, parsed?.worldbook?.size)
+        }
+
+        memNanos.sort()
+        promptNanos.sort()
+        codecNanos.sort()
+        val memP50 = percentileMs(memNanos, 0.50)
+        val memP99 = percentileMs(memNanos, 0.99)
+        val promptP50 = percentileMs(promptNanos, 0.50)
+        val promptP99 = percentileMs(promptNanos, 0.99)
+        val codecP50 = percentileMs(codecNanos, 0.50)
+        val codecP99 = percentileMs(codecNanos, 0.99)
+        println(
+            "[PERF][CharacterDualTrack] memGate2k p50=${"%.3f".format(memP50)}ms p99=${"%.3f".format(memP99)}ms | " +
+                "promptRoute5k p50=${"%.3f".format(promptP50)}ms p99=${"%.3f".format(promptP99)}ms | " +
+                "studioCodec200x p50=${"%.2f".format(codecP50)}ms p99=${"%.2f".format(codecP99)}ms"
+        )
+        assertTrue("Dual-track memory write gate p99 must stay under 5ms (was ${memP99}ms)", memP99 < 5.0)
+        assertTrue("Prompt routing + auto-yield p99 must stay under 2ms (was ${promptP99}ms)", promptP99 < 2.0)
+        assertTrue("Studio package round-trip p99 must stay under 15ms (was ${codecP99}ms)", codecP99 < 15.0)
+    }
 }

@@ -1,0 +1,339 @@
+package com.rankchord.nuwa.nativeapp.service
+
+import com.rankchord.nuwa.nativeapp.model.CharacterAvatarPreset
+import com.rankchord.nuwa.nativeapp.model.CharacterCard
+import com.rankchord.nuwa.nativeapp.model.CharacterMemoryEntry
+import com.rankchord.nuwa.nativeapp.model.CreationGroup
+import com.rankchord.nuwa.nativeapp.model.LoreActivationMode
+import com.rankchord.nuwa.nativeapp.model.LoreVisibilityScope
+import com.rankchord.nuwa.nativeapp.model.StudioPackagePayload
+import com.rankchord.nuwa.nativeapp.model.WorldbookEntry
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.UUID
+
+/**
+ * Bidirectional JSON codec for Nuwa Studio packages (Project + Characters + Memories + Worldbook)
+ * AND industry-standard SillyTavern World Info / Lorebook JSON (`{"entries": {...}}`).
+ */
+object StudioPackageCodec {
+
+    const val FORMAT_NUWA_V1 = "nuwa_studio_package_v1"
+
+    fun exportProjectPackageJson(
+        group: CreationGroup,
+        characters: List<CharacterCard>,
+        worldbook: List<WorldbookEntry>,
+    ): String {
+        val root = JSONObject()
+        root.put("format", FORMAT_NUWA_V1)
+        root.put("exportedAt", System.currentTimeMillis())
+
+        val groupObj = JSONObject().apply {
+            put("id", group.id)
+            put("name", group.name)
+            put("description", group.description)
+            put("characterIds", JSONArray(group.characterIds))
+        }
+        root.put("group", groupObj)
+
+        val charArr = JSONArray()
+        for (c in characters) {
+            val memArr = JSONArray()
+            for (m in c.memories) {
+                memArr.put(
+                    JSONObject().apply {
+                        put("id", m.id)
+                        put("category", m.category)
+                        if (m.slotKey.isNotBlank()) put("slotKey", m.slotKey)
+                        put("content", m.content)
+                        put("keywords", JSONArray(m.keywords))
+                        put("isPinned", m.isPinned)
+                    }
+                )
+            }
+            charArr.put(
+                JSONObject().apply {
+                    put("id", c.id)
+                    put("name", c.name)
+                    put("aliases", JSONArray(c.aliases))
+                    put("avatarPreset", c.avatarPreset.key)
+                    put("persona", c.combinedPersona)
+                    put("openingGreeting", c.openingGreeting)
+                    put("memories", memArr)
+                }
+            )
+        }
+        root.put("characters", charArr)
+
+        val loreArr = JSONArray()
+        for (w in worldbook) {
+            loreArr.put(
+                JSONObject().apply {
+                    put("id", w.id)
+                    put("title", w.title)
+                    put("category", w.category)
+                    put("content", w.content)
+                    put("keywords", JSONArray(w.keywords))
+                    put("activationMode", w.activationMode.key)
+                    put("visibilityScope", w.visibilityScope.key)
+                    put("allowedCharacterIds", JSONArray(w.allowedCharacterIds))
+                    put("priority", w.priority)
+                    put("enabled", w.enabled)
+                }
+            )
+        }
+        root.put("worldbook", loreArr)
+        return root.toString(2)
+    }
+
+    /**
+     * Parses either a Nuwa Studio Package JSON or a SillyTavern World Info / Lorebook JSON.
+     * Returns `null` if the input is not valid JSON or contains neither characters nor worldbook entries.
+     */
+    fun importProjectOrWorldbookJson(
+        rawJson: String,
+        targetGroupId: String? = null,
+    ): StudioPackagePayload? {
+        val cleaned = rawJson.trim().removePrefix("\uFEFF").let { s ->
+            if (s.startsWith("```")) {
+                val firstBrace = s.indexOfFirst { it == '{' || it == '[' }
+                val lastBrace = s.indexOfLast { it == '}' || it == ']' }
+                if (firstBrace >= 0 && lastBrace > firstBrace) s.substring(firstBrace, lastBrace + 1) else s
+            } else s
+        }
+        if (cleaned.isEmpty()) return null
+
+        return runCatching {
+            val now = System.currentTimeMillis()
+            if (cleaned.startsWith("[")) {
+                val arr = JSONArray(cleaned)
+                val gid = targetGroupId ?: UUID.randomUUID().toString()
+                val entries = parseFlexibleLoreArray(arr, gid, now)
+                if (entries.isEmpty()) return null
+                return StudioPackagePayload(
+                    group = null,
+                    characters = emptyList(),
+                    worldbook = entries,
+                    sourceFormat = "lore_array",
+                )
+            }
+
+            val root = JSONObject(cleaned)
+
+            // 1. SillyTavern World Info JSON (`{"entries": { "0": {...} }}` or `{"entries": [...]}`)
+            if (root.has("entries") && !root.has("worldbook") && !root.has("characters")) {
+                val gid = targetGroupId ?: UUID.randomUUID().toString()
+                val entries = parseSillyTavernEntries(root.get("entries"), gid, now)
+                if (entries.isEmpty()) return null
+                val importedGroup = if (targetGroupId == null) {
+                    val gName = root.optString("name", "").trim().ifEmpty { "导入的世界书项目" }
+                    CreationGroup(
+                        id = gid,
+                        name = gName,
+                        description = root.optString("description", "").trim(),
+                        characterIds = emptyList(),
+                        createdAt = now,
+                        updatedAt = now,
+                    )
+                } else null
+                return StudioPackagePayload(
+                    group = importedGroup,
+                    characters = emptyList(),
+                    worldbook = entries,
+                    sourceFormat = "sillytavern",
+                )
+            }
+
+            // 2. Nuwa Studio Package JSON
+            val groupObj = root.optJSONObject("group")
+            val resolvedGroupId = targetGroupId
+                ?: groupObj?.optString("id", "")?.trim()?.takeIf { it.isNotEmpty() }
+                ?: UUID.randomUUID().toString()
+
+            val parsedChars = mutableListOf<CharacterCard>()
+            val charArr = root.optJSONArray("characters")
+            if (charArr != null) {
+                for (i in 0 until charArr.length()) {
+                    val obj = charArr.optJSONObject(i) ?: continue
+                    val name = obj.optString("name", "").trim()
+                    if (name.isEmpty()) continue
+                    val cid = obj.optString("id", "").trim().ifEmpty { UUID.randomUUID().toString() }
+                    val mems = mutableListOf<CharacterMemoryEntry>()
+                    val memArr = obj.optJSONArray("memories")
+                    if (memArr != null) {
+                        for (j in 0 until memArr.length()) {
+                            val mo = memArr.optJSONObject(j) ?: continue
+                            val mContent = mo.optString("content", "").trim()
+                            if (mContent.isEmpty()) continue
+                            mems.add(
+                                CharacterMemoryEntry(
+                                    id = mo.optString("id", "").trim().ifEmpty { UUID.randomUUID().toString() },
+                                    characterId = cid,
+                                    content = mContent,
+                                    keywords = readStringArray(mo.optJSONArray("keywords")),
+                                    category = mo.optString("category", CharacterMemoryEntry.DEFAULT_CATEGORY)
+                                        .trim().ifEmpty { CharacterMemoryEntry.DEFAULT_CATEGORY },
+                                    slotKey = mo.optString("slotKey", mo.optString("slot_key", "")).trim(),
+                                    isPinned = mo.optBoolean("isPinned", mo.optBoolean("pinned", false)),
+                                    createdAt = now + j,
+                                    updatedAt = now + j,
+                                )
+                            )
+                        }
+                    }
+                    parsedChars.add(
+                        CharacterCard(
+                            id = cid,
+                            name = name,
+                            aliases = readStringArray(obj.optJSONArray("aliases")),
+                            avatarPreset = CharacterAvatarPreset.fromKey(obj.optString("avatarPreset", "")),
+                            avatarUri = null,
+                            personality = obj.optString("personality", "").trim(),
+                            persona = obj.optString("persona", "").trim(),
+                            openingGreeting = obj.optString("openingGreeting", "").trim(),
+                            memories = mems,
+                            createdAt = now + i,
+                            updatedAt = now + i,
+                        )
+                    )
+                }
+            }
+
+            val parsedLore = root.optJSONArray("worldbook")?.let {
+                parseFlexibleLoreArray(it, resolvedGroupId, now)
+            }.orEmpty()
+
+            val parsedGroup = if (groupObj != null) {
+                val explicitCharIds = readStringArray(groupObj.optJSONArray("characterIds"))
+                val finalCharIds = (explicitCharIds + parsedChars.map { it.id }).distinct()
+                CreationGroup(
+                    id = resolvedGroupId,
+                    name = groupObj.optString("name", "").trim().ifEmpty { "导入的创作项目" },
+                    description = groupObj.optString("description", "").trim(),
+                    characterIds = finalCharIds,
+                    createdAt = now,
+                    updatedAt = now,
+                )
+            } else if (targetGroupId == null && (parsedChars.isNotEmpty() || parsedLore.isNotEmpty())) {
+                CreationGroup(
+                    id = resolvedGroupId,
+                    name = root.optString("name", "").trim().ifEmpty { "导入的创作项目" },
+                    description = root.optString("description", "").trim(),
+                    characterIds = parsedChars.map { it.id },
+                    createdAt = now,
+                    updatedAt = now,
+                )
+            } else {
+                null
+            }
+
+            if (parsedGroup == null && parsedChars.isEmpty() && parsedLore.isEmpty()) return null
+            StudioPackagePayload(
+                group = parsedGroup,
+                characters = parsedChars,
+                worldbook = parsedLore,
+                sourceFormat = "nuwa",
+            )
+        }.getOrNull()
+    }
+
+    private fun parseFlexibleLoreArray(arr: JSONArray, groupId: String, now: Long): List<WorldbookEntry> {
+        val out = mutableListOf<WorldbookEntry>()
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val content = obj.optString("content", "").trim()
+            if (content.isEmpty()) continue
+            val title = obj.optString("title", obj.optString("comment", "")).trim()
+                .ifEmpty { "设定词条 ${i + 1}" }
+            val kws = (readStringArray(obj.optJSONArray("keywords")) +
+                readStringArray(obj.optJSONArray("key")) +
+                readStringArray(obj.optJSONArray("keys"))).distinct()
+            val activation = when {
+                obj.has("activationMode") -> LoreActivationMode.fromKey(obj.optString("activationMode"))
+                obj.optBoolean("constant", false) -> LoreActivationMode.ALWAYS
+                else -> LoreActivationMode.KEYWORD
+            }
+            val visibility = LoreVisibilityScope.fromKey(obj.optString("visibilityScope", "all"))
+            val enabled = if (obj.has("enabled")) obj.optBoolean("enabled", true)
+            else !obj.optBoolean("disable", false)
+            val priority = obj.optInt("priority", obj.optInt("order", 60)).coerceIn(0, 100)
+            out.add(
+                WorldbookEntry(
+                    id = obj.optString("id", "").trim().ifEmpty { UUID.randomUUID().toString() },
+                    groupId = groupId,
+                    title = title,
+                    category = obj.optString("category", "设定").trim().ifEmpty { "设定" },
+                    content = content,
+                    keywords = kws,
+                    activationMode = activation,
+                    visibilityScope = visibility,
+                    allowedCharacterIds = readStringArray(obj.optJSONArray("allowedCharacterIds")),
+                    priority = priority,
+                    enabled = enabled,
+                    createdAt = now + i,
+                    updatedAt = now + i,
+                )
+            )
+        }
+        return out
+    }
+
+    private fun parseSillyTavernEntries(raw: Any?, groupId: String, now: Long): List<WorldbookEntry> {
+        val items = mutableListOf<JSONObject>()
+        when (raw) {
+            is JSONObject -> {
+                val keys = raw.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    raw.optJSONObject(k)?.let { items.add(it) }
+                }
+            }
+            is JSONArray -> {
+                for (i in 0 until raw.length()) {
+                    raw.optJSONObject(i)?.let { items.add(it) }
+                }
+            }
+        }
+        val out = mutableListOf<WorldbookEntry>()
+        items.forEachIndexed { idx, obj ->
+            val content = obj.optString("content", "").trim()
+            if (content.isEmpty()) return@forEachIndexed
+            val keys = (readStringArray(obj.optJSONArray("key")) +
+                readStringArray(obj.optJSONArray("keysecondary"))).distinct()
+            val title = obj.optString("comment", "").trim()
+                .ifEmpty { obj.optString("title", "").trim() }
+                .ifEmpty { keys.firstOrNull() ?: "词条 ${idx + 1}" }
+            val constant = obj.optBoolean("constant", false)
+            val disabled = obj.optBoolean("disable", false)
+            val order = obj.optInt("order", 60).coerceIn(0, 100)
+            out.add(
+                WorldbookEntry(
+                    id = UUID.randomUUID().toString(),
+                    groupId = groupId,
+                    title = title,
+                    category = if (constant) "常驻法则" else "世界书",
+                    content = content,
+                    keywords = keys,
+                    activationMode = if (constant) LoreActivationMode.ALWAYS else LoreActivationMode.KEYWORD,
+                    visibilityScope = LoreVisibilityScope.ALL_CHARACTERS,
+                    priority = order,
+                    enabled = !disabled,
+                    createdAt = now + idx,
+                    updatedAt = now + idx,
+                )
+            )
+        }
+        return out
+    }
+
+    private fun readStringArray(arr: JSONArray?): List<String> {
+        if (arr == null) return emptyList()
+        val out = mutableListOf<String>()
+        for (i in 0 until arr.length()) {
+            val s = arr.optString(i, "").trim()
+            if (s.isNotEmpty()) out.add(s)
+        }
+        return out.distinct()
+    }
+}
