@@ -14,6 +14,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -23,6 +24,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -34,9 +36,11 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.MenuBook
@@ -65,22 +69,13 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Switch
-import androidx.compose.foundation.gestures.detectVerticalDragGestures
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
-import androidx.compose.ui.input.nestedscroll.NestedScrollSource
-import androidx.compose.ui.input.nestedscroll.nestedScroll
-import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.unit.Velocity
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -91,12 +86,16 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -118,6 +117,7 @@ import com.rankchord.nuwa.nativeapp.model.SessionCreationBinding
 import com.rankchord.nuwa.nativeapp.model.SessionRoleMode
 import com.rankchord.nuwa.nativeapp.model.SessionSummary
 import com.rankchord.nuwa.nativeapp.model.WorldbookEntry
+import com.rankchord.nuwa.nativeapp.ui.components.NuwaPullDownSheetDialog
 import com.rankchord.nuwa.nativeapp.ui.theme.LocalNuwaPalette
 import com.rankchord.nuwa.nativeapp.ui.theme.NuwaProvideFontScale
 import com.rankchord.nuwa.nativeapp.ui.theme.nuwaGlassSurface
@@ -725,11 +725,6 @@ fun NewInCreationGroupChoiceDialog(
 
 // MARK: - 3. Character Card Hub & Editor Sheet (名称 / 头像 / 性格 / 设定 / 角色记忆)
 
-private val BlockSheetSwipeNestedScroll = object : NestedScrollConnection {
-    override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset = available
-    override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity = available
-}
-
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun CharacterStudioSheet(
@@ -753,7 +748,6 @@ fun CharacterStudioSheet(
     onStartChatWithCharacter: (String) -> Unit,
 ) {
     val palette = LocalNuwaPalette.current
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
     var editingCardId by remember(initialEditingCharacter, createNewImmediately) {
         mutableStateOf(
@@ -765,6 +759,12 @@ fun CharacterStudioSheet(
         )
     }
     var pendingAutoImportUri by remember { mutableStateOf<Uri?>(null) }
+    var rosterSearchQuery by remember { mutableStateOf("") }
+    val scrollRef = remember {
+        object {
+            var provider: () -> Int = { 0 }
+        }
+    }
 
     val rosterCardImportPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
         if (uri != null) {
@@ -781,27 +781,38 @@ fun CharacterStudioSheet(
         }
     }
 
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = sheetState,
-        dragHandle = null,
-        containerColor = palette.sheetBg,
-    ) {
-        NuwaProvideFontScale {
+    NuwaPullDownSheetDialog(
+        onDismiss = onDismiss,
+        topMarginDp = 18.dp,
+        scrollPositionPxProvider = { scrollRef.provider() },
+        onBackOverride = {
+            if (editingCardId != null && initialEditingCharacter == null && !createNewImmediately) {
+                editingCardId = null
+                true
+            } else {
+                false
+            }
+        },
+    ) { dismissSmooth, headerDragModifier ->
         Column(
             modifier = Modifier
-                .fillMaxWidth()
-                .fillMaxHeight(0.92f)
-                .nestedScroll(BlockSheetSwipeNestedScroll)
-                .pointerInput(Unit) { detectVerticalDragGestures { _, _ -> } }
-                .navigationBarsPadding()
-                .imePadding()
-                .padding(top = 16.dp, start = 16.dp, end = 16.dp),
+                .fillMaxSize()
+                .padding(top = 4.dp, start = 16.dp, end = 16.dp),
         ) {
             if (editingCardId == null) {
                 // Character Roster List View
+                val rosterListState = rememberLazyListState()
+                SideEffect {
+                    scrollRef.provider = {
+                        if (rosterListState.firstVisibleItemIndex > 0) 10_000
+                        else rosterListState.firstVisibleItemScrollOffset
+                    }
+                }
                 Row(
-                    modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .then(headerDragModifier)
+                        .padding(bottom = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
@@ -846,7 +857,7 @@ fun CharacterStudioSheet(
                             modifier = Modifier
                                 .size(34.dp)
                                 .nuwaGlassSurface(palette, CircleShape, elevation = 3.dp)
-                                .clickable(onClick = onDismiss),
+                                .clickable(onClick = dismissSmooth),
                             contentAlignment = Alignment.Center,
                         ) {
                             Icon(Icons.Rounded.Close, contentDescription = "关闭", tint = palette.labelPrimary, modifier = Modifier.size(17.dp))
@@ -862,12 +873,87 @@ fun CharacterStudioSheet(
                         Text("暂无角色卡，点击右上角「新建」创建第一位角色。", fontSize = 14.sp, color = palette.labelTertiary)
                     }
                 } else {
+                    val searchFocus = remember { FocusRequester() }
+                    val trimmedRosterQuery = rosterSearchQuery.trim()
+                    val filteredRoster = remember(studioState.characters, trimmedRosterQuery) {
+                        if (trimmedRosterQuery.isEmpty()) studioState.characters
+                        else studioState.characters.filter { card ->
+                            card.name.contains(trimmedRosterQuery, ignoreCase = true) ||
+                                card.aliases.any { it.contains(trimmedRosterQuery, ignoreCase = true) } ||
+                                card.combinedPersona.contains(trimmedRosterQuery, ignoreCase = true) ||
+                                card.openingGreeting.contains(trimmedRosterQuery, ignoreCase = true) ||
+                                card.memories.any { m ->
+                                    m.content.contains(trimmedRosterQuery, ignoreCase = true) ||
+                                        m.keywords.any { it.contains(trimmedRosterQuery, ignoreCase = true) }
+                                }
+                        }
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 10.dp)
+                            .heightIn(min = 40.dp)
+                            .clip(CircleShape)
+                            .background(palette.sidebarSearchFill)
+                            .border(0.75.dp, palette.controlBorder, CircleShape)
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                                onClick = { searchFocus.requestFocus() },
+                            )
+                            .padding(horizontal = 13.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Search,
+                            contentDescription = null,
+                            tint = palette.labelTertiary,
+                            modifier = Modifier.size(17.dp),
+                        )
+                        BasicTextField(
+                            value = rosterSearchQuery,
+                            onValueChange = { rosterSearchQuery = it },
+                            singleLine = true,
+                            textStyle = TextStyle(color = palette.labelPrimary, fontSize = 14.sp),
+                            cursorBrush = SolidColor(palette.brand),
+                            modifier = Modifier
+                                .weight(1f)
+                                .focusRequester(searchFocus),
+                            decorationBox = { inner ->
+                                if (rosterSearchQuery.isEmpty()) {
+                                    Text("搜索角色名称、别名、设定或记忆…", fontSize = 14.sp, color = palette.labelTertiary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                                inner()
+                            },
+                        )
+                        if (rosterSearchQuery.isNotEmpty()) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "清空搜索",
+                                tint = palette.labelTertiary,
+                                modifier = Modifier
+                                    .size(16.dp)
+                                    .clickable { rosterSearchQuery = "" },
+                            )
+                        }
+                    }
+
+                    if (filteredRoster.isEmpty()) {
+                        Box(
+                            modifier = Modifier.fillMaxWidth().weight(1f),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text("没有找到匹配「$trimmedRosterQuery」的角色卡", fontSize = 14.sp, color = palette.labelTertiary)
+                        }
+                    } else {
                     LazyColumn(
+                        state = rosterListState,
                         modifier = Modifier.weight(1f),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                         contentPadding = PaddingValues(bottom = 24.dp),
                     ) {
-                        items(studioState.characters, key = { it.id }) { card ->
+                        items(filteredRoster, key = { it.id }) { card ->
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -924,7 +1010,7 @@ fun CharacterStudioSheet(
                                             .clip(CircleShape)
                                             .background(palette.brand)
                                             .clickable {
-                                                onDismiss()
+                                                dismissSmooth()
                                                 onStartChatWithCharacter(card.id)
                                             }
                                             .padding(horizontal = 12.dp, vertical = 6.dp),
@@ -945,6 +1031,7 @@ fun CharacterStudioSheet(
                                 }
                             }
                         }
+                    }
                     }
                 }
             } else if (liveEditingCard != null) {
@@ -1041,9 +1128,15 @@ fun CharacterStudioSheet(
                 }
 
                 val editorScrollState = rememberScrollState()
-                // Editor Top Bar (unified Nuwa glass close button + crisp title + pill save)
+                SideEffect {
+                    scrollRef.provider = { editorScrollState.value }
+                }
+                // Editor Top Bar (draggable header + unified Nuwa glass close button + crisp title + pill save)
                 Row(
-                    modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .then(headerDragModifier)
+                        .padding(bottom = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
@@ -1052,7 +1145,7 @@ fun CharacterStudioSheet(
                             modifier = Modifier
                                 .size(34.dp)
                                 .nuwaGlassSurface(palette, CircleShape, elevation = 3.dp)
-                                .clickable { onDismiss() },
+                                .clickable(onClick = dismissSmooth),
                             contentAlignment = Alignment.Center,
                         ) {
                             Icon(Icons.Rounded.Close, contentDescription = "关闭", tint = palette.labelPrimary, modifier = Modifier.size(17.dp))
@@ -1086,7 +1179,7 @@ fun CharacterStudioSheet(
                                     .nuwaPillSurface(palette, destructive = true)
                                     .clickable {
                                         onDeleteCharacter(cardId)
-                                        if (initialEditingCharacter != null) onDismiss() else editingCardId = null
+                                        if (initialEditingCharacter != null) dismissSmooth() else editingCardId = null
                                     },
                                 contentAlignment = Alignment.Center,
                             ) {
@@ -1120,7 +1213,7 @@ fun CharacterStudioSheet(
                                     )
                                     val loreToSave = if (includeImportedLoreOnSave) importedEmbeddedLore else emptyList()
                                     onSaveCharacter(built, attachToGroupIdOnSave, loreToSave, importedLoreName)
-                                    if (initialEditingCharacter != null || createNewImmediately) onDismiss() else editingCardId = null
+                                    if (initialEditingCharacter != null || createNewImmediately) dismissSmooth() else editingCardId = null
                                 }
                                 .padding(horizontal = 16.dp, vertical = 7.dp),
                             contentAlignment = Alignment.Center,
@@ -1704,7 +1797,6 @@ fun CharacterStudioSheet(
                 }
             }
         }
-        }
     }
 }
 
@@ -1728,7 +1820,11 @@ fun CreationGroupWorldbookSheet(
     onLoadSampleProject: () -> Unit = {},
 ) {
     val palette = LocalNuwaPalette.current
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val scrollRef = remember {
+        object {
+            var provider: () -> Int = { 0 }
+        }
+    }
 
     val isCreatingNewGroup = initialGroup == null
     val groupId = remember(initialGroup) { initialGroup?.id ?: UUID.randomUUID().toString() }
@@ -1777,26 +1873,31 @@ fun CreationGroupWorldbookSheet(
         }
     }
 
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = sheetState,
-        dragHandle = null,
-        containerColor = palette.sheetBg,
-    ) {
-        NuwaProvideFontScale {
+    NuwaPullDownSheetDialog(
+        onDismiss = onDismiss,
+        topMarginDp = 18.dp,
+        scrollPositionPxProvider = { scrollRef.provider() },
+        onBackOverride = {
+            if (creatingNewLore || editingLore != null) {
+                creatingNewLore = false
+                editingLore = null
+                true
+            } else {
+                false
+            }
+        },
+    ) { dismissSmooth, headerDragModifier ->
         Column(
             modifier = Modifier
-                .fillMaxWidth()
-                .fillMaxHeight(0.92f)
-                .nestedScroll(BlockSheetSwipeNestedScroll)
-                .pointerInput(Unit) { detectVerticalDragGestures { _, _ -> } }
-                .navigationBarsPadding()
-                .imePadding()
-                .padding(top = 16.dp, start = 16.dp, end = 16.dp),
+                .fillMaxSize()
+                .padding(top = 4.dp, start = 16.dp, end = 16.dp),
         ) {
-            // Header
+            // Header (always pull-to-dismiss even when body is scrolled)
             Row(
-                modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .then(headerDragModifier)
+                    .padding(bottom = 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
@@ -1839,7 +1940,7 @@ fun CreationGroupWorldbookSheet(
                                 .clip(CircleShape)
                                 .background(palette.brand)
                                 .clickable {
-                                    onDismiss()
+                                    dismissSmooth()
                                     onStartCreationSession(groupId)
                                 }
                                 .padding(horizontal = 12.dp, vertical = 6.dp),
@@ -1852,7 +1953,7 @@ fun CreationGroupWorldbookSheet(
                         modifier = Modifier
                             .size(34.dp)
                             .nuwaGlassSurface(palette, CircleShape, elevation = 3.dp)
-                            .clickable(onClick = onDismiss),
+                            .clickable(onClick = dismissSmooth),
                         contentAlignment = Alignment.Center,
                     ) {
                         Icon(Icons.Rounded.Close, contentDescription = "关闭", tint = palette.labelPrimary, modifier = Modifier.size(17.dp))
@@ -1900,8 +2001,10 @@ fun CreationGroupWorldbookSheet(
 
             when (activeTab) {
                 0 -> {
+                    val infoScrollState = rememberScrollState()
+                    SideEffect { scrollRef.provider = { infoScrollState.value } }
                     Column(
-                        modifier = Modifier.weight(1f).verticalScroll(rememberScrollState()),
+                        modifier = Modifier.weight(1f).verticalScroll(infoScrollState),
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
                         // Quick JSON Import / Export & Preset Row
@@ -2082,8 +2185,10 @@ fun CreationGroupWorldbookSheet(
                         var priority by remember(base) { mutableIntStateOf(base?.priority ?: 70) }
                         var enabled by remember(base) { mutableStateOf(base?.enabled ?: true) }
 
+                        val loreEditorScroll = rememberScrollState()
+                        SideEffect { scrollRef.provider = { loreEditorScroll.value } }
                         Column(
-                            modifier = Modifier.weight(1f).verticalScroll(rememberScrollState()),
+                            modifier = Modifier.weight(1f).verticalScroll(loreEditorScroll),
                             verticalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
                             Row(
@@ -2281,7 +2386,15 @@ fun CreationGroupWorldbookSheet(
                             }
                         }
 
+                        val loreListState = rememberLazyListState()
+                        SideEffect {
+                            scrollRef.provider = {
+                                if (loreListState.firstVisibleItemIndex > 0) 10_000
+                                else loreListState.firstVisibleItemScrollOffset
+                            }
+                        }
                         LazyColumn(
+                            state = loreListState,
                             modifier = Modifier.weight(1f),
                             verticalArrangement = Arrangement.spacedBy(10.dp),
                             contentPadding = PaddingValues(bottom = 24.dp),
@@ -2361,8 +2474,10 @@ fun CreationGroupWorldbookSheet(
 
                 2 -> {
                     // Live Local Knowledge Engine Sandbox
+                    val sandboxScrollState = rememberScrollState()
+                    SideEffect { scrollRef.provider = { sandboxScrollState.value } }
                     Column(
-                        modifier = Modifier.weight(1f).verticalScroll(rememberScrollState()),
+                        modifier = Modifier.weight(1f).verticalScroll(sandboxScrollState),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         Text(
@@ -2437,7 +2552,6 @@ fun CreationGroupWorldbookSheet(
                     }
                 }
             }
-        }
         }
     }
 

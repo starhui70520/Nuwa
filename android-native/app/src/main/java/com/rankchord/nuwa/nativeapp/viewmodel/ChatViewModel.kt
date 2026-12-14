@@ -1460,6 +1460,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                                     isSubAgentInvocation = false,
                                     activeStateMemories = retrieval.activeStateMemories,
                                     latestUserMessage = currentQuestion.content,
+                                    searchEnabled = settings.searchEnabled,
                                 )
                                 roleQuestionPrefix = CharacterCreationService.buildDynamicCharacterKnowledgePrefix(retrieval)
                             }

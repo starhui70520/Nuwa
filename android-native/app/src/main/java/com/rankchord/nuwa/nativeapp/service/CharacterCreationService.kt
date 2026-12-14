@@ -262,6 +262,7 @@ object CharacterCreationService {
         isSubAgentInvocation: Boolean,
         activeStateMemories: List<CharacterMemoryEntry> = emptyList(),
         latestUserMessage: String = "",
+        searchEnabled: Boolean = false,
     ): String = buildString {
         append("你将严格扮演角色「${character.name}」")
         if (character.aliases.isNotEmpty()) {
@@ -323,8 +324,11 @@ object CharacterCreationService {
                 append("4. 最高优先级让路：以上默认短句与免旁白规则仅在无冲突时生效；一旦角色设定或用户消息明确要求长文、动作描写或特定格式，无条件以角色设定和用户要求为准。\n")
             }
             val nextIdx = if (userOverridesStyle) 3 else 5
-            append("$nextIdx. 自然守住角色视角：凡是上方设定、已知背景与记忆中明确写出的内容，均为你亲身知晓的事实，可自然提及与回答；仅对上述未提及的他人隐秘或幕后真相，以「${character.name}」的语气在戏内表示不知情、困惑或反问，切勿跳出角色拒答。\n")
+            append("$nextIdx. 自然守住角色视角：凡是上方设定、已知背景与记忆中明确写出的内容，均为你亲身知晓的事实，可自然提及与回答；仅对上述未提及的剧情隐秘或他人秘密，以「${character.name}」的语气在戏内表示不知情、困惑或反问，切勿跳出角色拒答。\n")
             append("${nextIdx + 1}. 顺承最新关系与近况：若最新对话或实时状态明确推动了关系阶段变化（初识/暧昧/恋人/冷战/和好/立场转变）、称呼更换、居住/出差/据点迁移或近况变化，直接以最新事实为准，不用已作废的旧称呼或旧态度否认现状。")
+            if (searchEnabled) {
+                append("\n${nextIdx + 2}. 联网搜索已开启：当对方询问实时新闻、天气、价格、最新资讯或需要核实的现实世界信息时，请主动调用联网搜索工具获取准确信息，再以「${character.name}」的自然口吻告诉对方，切勿因为角色设定而假装不知道或拒绝搜索。")
+            }
         }
     }
 

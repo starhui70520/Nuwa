@@ -81,6 +81,7 @@ import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.StopCircle
 import androidx.compose.material.icons.rounded.WarningAmber
@@ -364,6 +365,7 @@ private sealed class ChatListRow {
         val messageId: String,
         val showAvatar: Boolean,
         val topPadding: Dp,
+        val searchStatusLabel: String? = null,
     ) : ChatListRow() {
         override val key: String get() = "ct_$messageId"
         override val contentType: String get() = "char_typing"
@@ -2964,11 +2966,27 @@ private fun ChatTimelinePane(
                         isLiveAppear = true,
                     )
                 }
-                liveStreamState.characterTypingRow = if (staged.showTypingIndicator) {
+                val activeSearchStep = pres.steps.lastOrNull { it is ReplyStep.Search || it is ReplyStep.Pages }
+                val liveSearchLabel: String? = when (activeSearchStep) {
+                    is ReplyStep.Search -> if (activeSearchStep.status == com.rankchord.nuwa.nativeapp.model.ToolStepStatus.ACTIVE) {
+                        val q = activeSearchStep.queries.firstOrNull { it.isNotBlank() }?.take(14)
+                        if (locale == AppLocale.EN_US) {
+                            if (q != null) "Searching \"$q\"" else "Searching web"
+                        } else {
+                            if (q != null) "正在搜索「$q」" else "正在搜索网页"
+                        }
+                    } else null
+                    is ReplyStep.Pages -> if (activeSearchStep.items.any { it.status == com.rankchord.nuwa.nativeapp.model.ToolStepStatus.ACTIVE }) {
+                        if (locale == AppLocale.EN_US) "Reading pages" else "正在查阅网页"
+                    } else null
+                    else -> null
+                }
+                liveStreamState.characterTypingRow = if (staged.showTypingIndicator || liveSearchLabel != null) {
                     ChatListRow.CharacterTyping(
                         messageId = msg.id,
                         showAvatar = allTexts.isEmpty(),
                         topPadding = if (allTexts.isEmpty()) msgTopPad else 5.dp,
+                        searchStatusLabel = liveSearchLabel,
                     )
                 } else null
 
@@ -3855,6 +3873,7 @@ private fun ChatTimelinePane(
                             activeCharacterActionBubbleKey = null
                             onOpenBilling(estimate)
                         },
+                        onOpenSources = onOpenSources,
                         onRegenerate = {
                             activeCharacterActionBubbleKey = null
                             if (row.isLastMessage && !isGenerating) {
@@ -3869,6 +3888,7 @@ private fun ChatTimelinePane(
                         character = activeCharacter,
                         showAvatar = row.showAvatar,
                         topPadding = row.topPadding,
+                        searchStatusLabel = row.searchStatusLabel,
                         onTapAvatar = { activeCharacter?.let(onOpenCharacterCard) },
                     )
                 }
@@ -5573,6 +5593,7 @@ private fun CharacterBubbleRow(
     onCopyBubble: () -> Unit,
     onToggleSpeak: () -> Unit,
     onOpenBilling: (ReplyBillingEstimate) -> Unit,
+    onOpenSources: (List<WebSearchResultItem>, Int?) -> Unit,
     onRegenerate: () -> Unit,
 ) {
     val palette = LocalNuwaPalette.current
@@ -5625,7 +5646,10 @@ private fun CharacterBubbleRow(
     }
 
     val bubbleBg = if (palette.isDark) palette.drawerCardFill else palette.sheetBg
-    val hasMarkdown = remember(row.text) { CHARACTER_BUBBLE_MD_REGEX.containsMatchIn(row.text) }
+    val hasSources = row.presentation.sources.isNotEmpty()
+    val hasMarkdown = remember(row.text, hasSources) {
+        hasSources || CHARACTER_BUBBLE_MD_REGEX.containsMatchIn(row.text)
+    }
 
     Column(
         modifier = Modifier
@@ -5702,8 +5726,10 @@ private fun CharacterBubbleRow(
                                 textColor = palette.labelPrimary,
                                 selectable = false,
                                 isStreamingTail = row.isStreamingTail && idx == blocks.lastIndex,
-                                validCitationCount = 0,
-                                onCitationClick = null,
+                                validCitationCount = row.presentation.sources.size,
+                                onCitationClick = if (hasSources) {
+                                    { citationIdx -> onOpenSources(row.presentation.sources, citationIdx) }
+                                } else null,
                             )
                         }
                     }
@@ -5715,6 +5741,16 @@ private fun CharacterBubbleRow(
                         selectable = false,
                     )
                 }
+            }
+        }
+
+        if (row.isLastInGroup && !row.message.isStreaming && hasSources) {
+            Box(modifier = Modifier.padding(start = avatarSize + 8.dp)) {
+                SearchSourcesSummaryButton(
+                    results = row.presentation.sources,
+                    locale = locale,
+                    onClick = { onOpenSources(row.presentation.sources, null) },
+                )
             }
         }
 
@@ -5808,6 +5844,7 @@ private fun CharacterTypingBubbleRow(
     character: CharacterCard?,
     showAvatar: Boolean,
     topPadding: Dp,
+    searchStatusLabel: String? = null,
     onTapAvatar: () -> Unit = {},
 ) {
     val palette = LocalNuwaPalette.current
@@ -5861,14 +5898,30 @@ private fun CharacterTypingBubbleRow(
 
         Row(
             modifier = Modifier
-                .height(38.dp)
+                .heightIn(min = 38.dp)
                 .clip(bubbleShape)
                 .background(bubbleBg, bubbleShape)
                 .border(0.6.dp, palette.controlBorder, bubbleShape)
-                .padding(horizontal = 15.dp),
+                .padding(horizontal = 14.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(5.5.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
+            if (!searchStatusLabel.isNullOrBlank()) {
+                Icon(
+                    imageVector = Icons.Rounded.Language,
+                    contentDescription = null,
+                    tint = palette.brandText,
+                    modifier = Modifier.size(14.dp),
+                )
+                Text(
+                    text = searchStatusLabel,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = palette.labelSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
             for (idx in 0 until 3) {
                 Box(
                     modifier = Modifier

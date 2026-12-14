@@ -6,6 +6,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -74,6 +75,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
@@ -325,7 +328,13 @@ fun SessionDrawer(
         if (trimmedQuery.isEmpty()) studioState.characters
         else studioState.characters.filter { c ->
             c.name.contains(trimmedQuery, ignoreCase = true) ||
-                c.aliases.any { it.contains(trimmedQuery, ignoreCase = true) }
+                c.aliases.any { it.contains(trimmedQuery, ignoreCase = true) } ||
+                c.combinedPersona.contains(trimmedQuery, ignoreCase = true) ||
+                c.openingGreeting.contains(trimmedQuery, ignoreCase = true) ||
+                c.memories.any { m ->
+                    m.content.contains(trimmedQuery, ignoreCase = true) ||
+                        m.keywords.any { it.contains(trimmedQuery, ignoreCase = true) }
+                }
         }
     }
 
@@ -408,6 +417,7 @@ fun SessionDrawer(
                     }
                 }
             } else {
+                val searchFocusRequester = remember { FocusRequester() }
                 val searchBorderColor = if (classicUi) {
                     if (palette.isDark) Color(0x14FFFFFF) else Color(0x0D000000)
                 } else {
@@ -420,6 +430,11 @@ fun SessionDrawer(
                         .clip(CircleShape)
                         .background(palette.sidebarSearchFill)
                         .border(if (classicUi) 1.dp else 0.75.dp, searchBorderColor, CircleShape)
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            onClick = { searchFocusRequester.requestFocus() },
+                        )
                         .padding(horizontal = 14.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -436,7 +451,9 @@ fun SessionDrawer(
                         singleLine = true,
                         textStyle = TextStyle(color = palette.labelPrimary, fontSize = 15.sp),
                         cursorBrush = SolidColor(palette.brand),
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier
+                            .weight(1f)
+                            .focusRequester(searchFocusRequester),
                         decorationBox = { inner ->
                             if (searchQuery.isEmpty()) {
                                 Text(L10n.t("searchPlaceholder", locale), fontSize = 15.sp, color = palette.labelTertiary)
@@ -847,6 +864,8 @@ fun SessionDrawer(
                     // =========================================================
                     // 3. 聊天 (Header + button, clean flat chat list, long-press menu)
                     // =========================================================
+                    val showChatsSection = !isSearchMode || visibleChats.isNotEmpty() || (filteredCharacters.isEmpty() && filteredGroups.isEmpty())
+                    if (showChatsSection) {
                     item(key = "__sec_chats__", contentType = "flat_sec_header") {
                         FlatDrawerSectionHeader(
                             title = when {
@@ -950,6 +969,7 @@ fun SessionDrawer(
                                 )
                             }
                         }
+                    }
                     }
                 }
 
