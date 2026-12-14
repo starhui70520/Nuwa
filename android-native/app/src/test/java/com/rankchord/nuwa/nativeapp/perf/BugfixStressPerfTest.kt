@@ -1007,4 +1007,54 @@ class BugfixStressPerfTest {
             dir.deleteRecursively()
         }
     }
+
+    /**
+     * Targeted regression + perf test for KnowledgeDatabase v1/v2 -> v3 SQLite schema upgrade ordering.
+     * Guarantees no CREATE INDEX statement ever runs before ALTER TABLE adds upgraded columns (`slot_key`, etc.).
+     */
+    @Test
+    fun stress_knowledgeDbUpgradeSchemaOrdering_noPrematureIndexCrash() {
+        val tables = com.rankchord.nuwa.nativeapp.data.KnowledgeDatabase.SCHEMA_TABLE_STATEMENTS
+        val specs = com.rankchord.nuwa.nativeapp.data.KnowledgeDatabase.UPGRADE_COLUMN_SPECS
+        val indexes = com.rankchord.nuwa.nativeapp.data.KnowledgeDatabase.SCHEMA_INDEX_STATEMENTS
+
+        // Phase 1 must contain ONLY table / virtual-table creation — zero indexes
+        assertTrue(
+            "SCHEMA_TABLE_STATEMENTS must not include CREATE INDEX (would crash on v1/v2 upgrade)",
+            tables.none { it.contains("CREATE INDEX", ignoreCase = true) || it.contains("CREATE UNIQUE INDEX", ignoreCase = true) }
+        )
+        assertTrue(indexes.any { it.contains("idx_char_mem_slot") && it.contains("slot_key") })
+        assertTrue(specs.any { it.table == "character_memories" && it.column == "slot_key" })
+        assertTrue(specs.any { it.table == "character_memories" && it.column == "category" })
+        assertTrue(specs.any { it.table == "characters" && it.column == "opening_greeting" })
+
+        // Simulate legacy v1 database lacking opening_greeting, category, and slot_key
+        val legacyV1Cols = mapOf(
+            "characters" to setOf("id", "name", "aliases_json", "avatar_preset", "avatar_uri", "personality", "persona", "created_at", "updated_at"),
+            "character_memories" to setOf("id", "character_id", "content", "keywords_json", "is_pinned", "source_session_id", "created_at", "updated_at"),
+        )
+        val v1Migrations = com.rankchord.nuwa.nativeapp.data.KnowledgeDatabase.planMissingColumnMigrations(legacyV1Cols)
+        assertEquals(3, v1Migrations.size)
+        assertTrue(v1Migrations.any { it.contains("character_memories ADD COLUMN slot_key") })
+
+        // Already-upgraded v3 database must generate 0 redundant ALTER TABLE statements
+        val v3Cols = mapOf(
+            "characters" to (legacyV1Cols["characters"].orEmpty() + "opening_greeting"),
+            "character_memories" to (legacyV1Cols["character_memories"].orEmpty() + setOf("category", "slot_key")),
+        )
+        assertTrue(com.rankchord.nuwa.nativeapp.data.KnowledgeDatabase.planMissingColumnMigrations(v3Cols).isEmpty())
+
+        // Throughput stress check: 50,000 migration plans
+        val t0 = System.nanoTime()
+        var totalOps = 0
+        repeat(50_000) { idx ->
+            totalOps += com.rankchord.nuwa.nativeapp.data.KnowledgeDatabase.planMissingColumnMigrations(
+                if (idx % 2 == 0) legacyV1Cols else v3Cols
+            ).size
+        }
+        val elapsedMs = (System.nanoTime() - t0) / 1_000_000.0
+        println("[PERF][KnowledgeDbUpgradeOrder] plans50k=${"%.2f".format(elapsedMs)}ms (plannedAlters=$totalOps)")
+        assertEquals(75_000, totalOps)
+        assertTrue("50k upgrade schema plans must finish under 200ms (was ${elapsedMs}ms)", elapsedMs < 200.0)
+    }
 }

@@ -3792,20 +3792,28 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     fun seedDemoCreationProject() {
         viewModelScope.launch(Dispatchers.IO) {
-            val group = EnemyOfMankindPreset.seedIntoDatabase(appContext, knowledgeDb)
-            val chars = knowledgeDb.loadAllCharacters()
-            val groups = knowledgeDb.loadAllCreationGroups()
-            val loreMap = knowledgeDb.loadAllWorldbookEntriesByGroup()
+            val result = runCatching {
+                val group = EnemyOfMankindPreset.seedIntoDatabase(appContext, knowledgeDb)
+                val chars = knowledgeDb.loadAllCharacters()
+                val groups = knowledgeDb.loadAllCreationGroups()
+                val loreMap = knowledgeDb.loadAllWorldbookEntriesByGroup()
+                Triple(group, chars, groups to loreMap)
+            }
             withContext(Dispatchers.Main) {
-                _creationStudioState.update { cur ->
-                    cur.copy(
-                        characters = chars,
-                        creationGroups = groups,
-                        worldbookByGroupId = loreMap,
-                    )
+                result.onSuccess { (group, chars, pair) ->
+                    val (groups, loreMap) = pair
+                    _creationStudioState.update { cur ->
+                        cur.copy(
+                            characters = chars,
+                            creationGroups = groups,
+                            worldbookByGroupId = loreMap,
+                        )
+                    }
+                    val loreCount = loreMap[group.id]?.size ?: 0
+                    showToast("已载入${group.name}（6 位原著角色卡 + $loreCount 条分级世界书）")
+                }.onFailure { err ->
+                    showToast("载入示范项目失败：${err.localizedMessage ?: "数据库初始化异常"}")
                 }
-                val loreCount = loreMap[group.id]?.size ?: 0
-                showToast("已载入${group.name}（6 位原著角色卡 + $loreCount 条分级世界书）")
             }
         }
     }
@@ -3842,24 +3850,31 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 return@launch
             }
             val attachGroupId = if (payload.group == null) targetGroupId else null
-            knowledgeDb.importStudioPackage(payload, overrideGroupId = attachGroupId)
-            val chars = knowledgeDb.loadAllCharacters()
-            val groups = knowledgeDb.loadAllCreationGroups()
-            val loreMap = knowledgeDb.loadAllWorldbookEntriesByGroup()
+            val importResult = runCatching {
+                knowledgeDb.importStudioPackage(payload, overrideGroupId = attachGroupId)
+                val chars = knowledgeDb.loadAllCharacters()
+                val groups = knowledgeDb.loadAllCreationGroups()
+                val loreMap = knowledgeDb.loadAllWorldbookEntriesByGroup()
+                Triple(chars, groups, loreMap)
+            }
             withContext(Dispatchers.Main) {
-                _creationStudioState.update { cur ->
-                    cur.copy(
-                        characters = chars,
-                        creationGroups = groups,
-                        worldbookByGroupId = loreMap,
-                    )
+                importResult.onSuccess { (chars, groups, loreMap) ->
+                    _creationStudioState.update { cur ->
+                        cur.copy(
+                            characters = chars,
+                            creationGroups = groups,
+                            worldbookByGroupId = loreMap,
+                        )
+                    }
+                    val formatLabel = if (payload.sourceFormat == "sillytavern") "SillyTavern 世界书" else "项目包"
+                    val parts = buildList {
+                        if (payload.characters.isNotEmpty()) add("${payload.characters.size} 位角色")
+                        if (payload.worldbook.isNotEmpty()) add("${payload.worldbook.size} 条世界书")
+                    }.joinToString("、")
+                    showToast("已导入$formatLabel（${parts.ifEmpty { "完成" }}）")
+                }.onFailure { err ->
+                    showToast("导入项目包失败：${err.localizedMessage ?: "数据库写入异常"}")
                 }
-                val formatLabel = if (payload.sourceFormat == "sillytavern") "SillyTavern 世界书" else "项目包"
-                val parts = buildList {
-                    if (payload.characters.isNotEmpty()) add("${payload.characters.size} 位角色")
-                    if (payload.worldbook.isNotEmpty()) add("${payload.worldbook.size} 条世界书")
-                }.joinToString("、")
-                showToast("已导入$formatLabel（${parts.ifEmpty { "完成" }}）")
             }
         }
     }

@@ -56,158 +56,39 @@ class KnowledgeDatabase(
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        // Strictly ordered: 1) create missing tables -> 2) ALTER TABLE add missing columns -> 3) create indexes.
+        // Running indexes before ensureMigratedColumns crashes v1/v2 upgrades with "no such column: slot_key".
         createSchema(db)
-        ensureColumn(db, "characters", "opening_greeting", "TEXT NOT NULL DEFAULT ''")
-        ensureColumn(db, "character_memories", "category", "TEXT NOT NULL DEFAULT '事件'")
-        ensureColumn(db, "character_memories", "slot_key", "TEXT NOT NULL DEFAULT ''")
-        runCatching { db.execSQL("CREATE INDEX IF NOT EXISTS idx_char_mem_slot ON character_memories(character_id, slot_key)") }
     }
 
-    private fun ensureColumn(db: SQLiteDatabase, table: String, column: String, definition: String) {
-        var exists = false
-        db.rawQuery("PRAGMA table_info($table)", null).use { c ->
-            val nameIdx = c.getColumnIndex("name")
-            while (c.moveToNext()) {
-                if (nameIdx >= 0 && c.getString(nameIdx) == column) {
-                    exists = true
-                    break
+    private fun ensureMigratedColumns(db: SQLiteDatabase) {
+        val tables = UPGRADE_COLUMN_SPECS.map { it.table }.distinct()
+        val existingByTable = HashMap<String, Set<String>>(tables.size)
+        for (table in tables) {
+            val existing = HashSet<String>()
+            db.rawQuery("PRAGMA table_info($table)", null).use { c ->
+                val nameIdx = c.getColumnIndex("name")
+                while (c.moveToNext()) {
+                    if (nameIdx >= 0) {
+                        c.getString(nameIdx)?.let { existing.add(it) }
+                    }
                 }
             }
+            existingByTable[table] = existing
         }
-        if (!exists) {
-            runCatching { db.execSQL("ALTER TABLE $table ADD COLUMN $column $definition") }
+        for (sql in planMissingColumnMigrations(existingByTable)) {
+            db.execSQL(sql)
         }
     }
 
     private fun createSchema(db: SQLiteDatabase) {
-        db.execSQL(
-            """
-            CREATE TABLE IF NOT EXISTS characters (
-                id TEXT PRIMARY KEY,
-                name TEXT NOT NULL,
-                aliases_json TEXT NOT NULL DEFAULT '[]',
-                avatar_preset TEXT NOT NULL DEFAULT 'ink_sword',
-                avatar_uri TEXT,
-                personality TEXT NOT NULL,
-                persona TEXT NOT NULL,
-                opening_greeting TEXT NOT NULL DEFAULT '',
-                created_at INTEGER NOT NULL,
-                updated_at INTEGER NOT NULL
-            )
-            """.trimIndent()
-        )
-        db.execSQL(
-            """
-            CREATE TABLE IF NOT EXISTS character_memories (
-                id TEXT PRIMARY KEY,
-                character_id TEXT NOT NULL,
-                content TEXT NOT NULL,
-                keywords_json TEXT NOT NULL DEFAULT '[]',
-                category TEXT NOT NULL DEFAULT '事件',
-                slot_key TEXT NOT NULL DEFAULT '',
-                is_pinned INTEGER NOT NULL DEFAULT 0,
-                source_session_id TEXT,
-                created_at INTEGER NOT NULL,
-                updated_at INTEGER NOT NULL
-            )
-            """.trimIndent()
-        )
-        db.execSQL("CREATE INDEX IF NOT EXISTS idx_char_mem_cid ON character_memories(character_id, updated_at DESC)")
-        db.execSQL("CREATE INDEX IF NOT EXISTS idx_char_mem_slot ON character_memories(character_id, slot_key)")
-
-        db.execSQL(
-            """
-            CREATE TABLE IF NOT EXISTS creation_groups (
-                id TEXT PRIMARY KEY,
-                name TEXT NOT NULL,
-                description TEXT NOT NULL DEFAULT '',
-                character_ids_json TEXT NOT NULL DEFAULT '[]',
-                created_at INTEGER NOT NULL,
-                updated_at INTEGER NOT NULL
-            )
-            """.trimIndent()
-        )
-
-        db.execSQL(
-            """
-            CREATE TABLE IF NOT EXISTS worldbook_entries (
-                id TEXT PRIMARY KEY,
-                group_id TEXT NOT NULL,
-                title TEXT NOT NULL,
-                category TEXT NOT NULL DEFAULT '设定',
-                content TEXT NOT NULL,
-                keywords_json TEXT NOT NULL DEFAULT '[]',
-                activation_mode TEXT NOT NULL DEFAULT 'keyword',
-                visibility_scope TEXT NOT NULL DEFAULT 'all',
-                allowed_character_ids_json TEXT NOT NULL DEFAULT '[]',
-                priority INTEGER NOT NULL DEFAULT 50,
-                enabled INTEGER NOT NULL DEFAULT 1,
-                created_at INTEGER NOT NULL,
-                updated_at INTEGER NOT NULL
-            )
-            """.trimIndent()
-        )
-        db.execSQL("CREATE INDEX IF NOT EXISTS idx_worldbook_gid ON worldbook_entries(group_id, priority DESC)")
-
-        db.execSQL(
-            """
-            CREATE TABLE IF NOT EXISTS session_creation_bindings (
-                session_id TEXT PRIMARY KEY,
-                mode TEXT NOT NULL,
-                group_id TEXT,
-                character_id TEXT,
-                created_at INTEGER NOT NULL
-            )
-            """.trimIndent()
-        )
-
-        db.execSQL(
-            """
-            CREATE TABLE IF NOT EXISTS message_character_calls (
-                id TEXT PRIMARY KEY,
-                session_id TEXT NOT NULL,
-                assistant_message_id TEXT NOT NULL,
-                character_id TEXT NOT NULL,
-                character_name TEXT NOT NULL,
-                avatar_preset TEXT NOT NULL,
-                avatar_uri TEXT,
-                injected_knowledge TEXT NOT NULL DEFAULT '',
-                prompt_to_character TEXT NOT NULL DEFAULT '',
-                character_reply TEXT NOT NULL DEFAULT '',
-                recalled_memories_used INTEGER NOT NULL DEFAULT 0,
-                triggered_lore_titles_json TEXT NOT NULL DEFAULT '[]',
-                status TEXT NOT NULL DEFAULT 'done',
-                elapsed_ms INTEGER,
-                seq_order INTEGER NOT NULL DEFAULT 0,
-                created_at INTEGER NOT NULL
-            )
-            """.trimIndent()
-        )
-        db.execSQL("CREATE INDEX IF NOT EXISTS idx_char_calls_session ON message_character_calls(session_id, seq_order ASC)")
-
-        // FTS4 inverted index mapping table + contentless FTS4 virtual table
-        db.execSQL(
-            """
-            CREATE TABLE IF NOT EXISTS knowledge_fts_docs (
-                doc_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                doc_kind TEXT NOT NULL,
-                entity_id TEXT NOT NULL,
-                owner_id TEXT NOT NULL,
-                active INTEGER NOT NULL DEFAULT 1
-            )
-            """.trimIndent()
-        )
-        db.execSQL("CREATE INDEX IF NOT EXISTS idx_kfts_entity ON knowledge_fts_docs(doc_kind, entity_id) WHERE active = 1")
-        db.execSQL(
-            """
-            CREATE VIRTUAL TABLE IF NOT EXISTS knowledge_fts USING fts4(
-                tokens,
-                content="",
-                tokenize=simple,
-                order=desc
-            )
-            """.trimIndent()
-        )
+        for (sql in SCHEMA_TABLE_STATEMENTS) {
+            db.execSQL(sql)
+        }
+        ensureMigratedColumns(db)
+        for (sql in SCHEMA_INDEX_STATEMENTS) {
+            db.execSQL(sql)
+        }
     }
 
     // MARK: - FTS4 Indexing Helpers
@@ -1193,11 +1074,148 @@ class KnowledgeDatabase(
         return demoGroup
     }
 
+    internal data class UpgradeColumnSpec(
+        val table: String,
+        val column: String,
+        val definition: String,
+    )
+
     companion object {
         const val DB_NAME = "nuwa_knowledge.db"
         private const val DB_VERSION = 3
         private const val KIND_LORE = "lore"
         private const val KIND_MEMORY = "memory"
+
+        internal val SCHEMA_TABLE_STATEMENTS: List<String> = listOf(
+            """
+            CREATE TABLE IF NOT EXISTS characters (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                aliases_json TEXT NOT NULL DEFAULT '[]',
+                avatar_preset TEXT NOT NULL DEFAULT 'ink_sword',
+                avatar_uri TEXT,
+                personality TEXT NOT NULL,
+                persona TEXT NOT NULL,
+                opening_greeting TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            )
+            """.trimIndent(),
+            """
+            CREATE TABLE IF NOT EXISTS character_memories (
+                id TEXT PRIMARY KEY,
+                character_id TEXT NOT NULL,
+                content TEXT NOT NULL,
+                keywords_json TEXT NOT NULL DEFAULT '[]',
+                category TEXT NOT NULL DEFAULT '事件',
+                slot_key TEXT NOT NULL DEFAULT '',
+                is_pinned INTEGER NOT NULL DEFAULT 0,
+                source_session_id TEXT,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            )
+            """.trimIndent(),
+            """
+            CREATE TABLE IF NOT EXISTS creation_groups (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
+                character_ids_json TEXT NOT NULL DEFAULT '[]',
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            )
+            """.trimIndent(),
+            """
+            CREATE TABLE IF NOT EXISTS worldbook_entries (
+                id TEXT PRIMARY KEY,
+                group_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                category TEXT NOT NULL DEFAULT '设定',
+                content TEXT NOT NULL,
+                keywords_json TEXT NOT NULL DEFAULT '[]',
+                activation_mode TEXT NOT NULL DEFAULT 'keyword',
+                visibility_scope TEXT NOT NULL DEFAULT 'all',
+                allowed_character_ids_json TEXT NOT NULL DEFAULT '[]',
+                priority INTEGER NOT NULL DEFAULT 50,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            )
+            """.trimIndent(),
+            """
+            CREATE TABLE IF NOT EXISTS session_creation_bindings (
+                session_id TEXT PRIMARY KEY,
+                mode TEXT NOT NULL,
+                group_id TEXT,
+                character_id TEXT,
+                created_at INTEGER NOT NULL
+            )
+            """.trimIndent(),
+            """
+            CREATE TABLE IF NOT EXISTS message_character_calls (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                assistant_message_id TEXT NOT NULL,
+                character_id TEXT NOT NULL,
+                character_name TEXT NOT NULL,
+                avatar_preset TEXT NOT NULL,
+                avatar_uri TEXT,
+                injected_knowledge TEXT NOT NULL DEFAULT '',
+                prompt_to_character TEXT NOT NULL DEFAULT '',
+                character_reply TEXT NOT NULL DEFAULT '',
+                recalled_memories_used INTEGER NOT NULL DEFAULT 0,
+                triggered_lore_titles_json TEXT NOT NULL DEFAULT '[]',
+                status TEXT NOT NULL DEFAULT 'done',
+                elapsed_ms INTEGER,
+                seq_order INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL
+            )
+            """.trimIndent(),
+            """
+            CREATE TABLE IF NOT EXISTS knowledge_fts_docs (
+                doc_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                doc_kind TEXT NOT NULL,
+                entity_id TEXT NOT NULL,
+                owner_id TEXT NOT NULL,
+                active INTEGER NOT NULL DEFAULT 1
+            )
+            """.trimIndent(),
+            """
+            CREATE VIRTUAL TABLE IF NOT EXISTS knowledge_fts USING fts4(
+                tokens,
+                content="",
+                tokenize=simple,
+                order=desc
+            )
+            """.trimIndent(),
+        )
+
+        internal val UPGRADE_COLUMN_SPECS: List<UpgradeColumnSpec> = listOf(
+            UpgradeColumnSpec("characters", "opening_greeting", "TEXT NOT NULL DEFAULT ''"),
+            UpgradeColumnSpec("character_memories", "category", "TEXT NOT NULL DEFAULT '事件'"),
+            UpgradeColumnSpec("character_memories", "slot_key", "TEXT NOT NULL DEFAULT ''"),
+        )
+
+        internal val SCHEMA_INDEX_STATEMENTS: List<String> = listOf(
+            "CREATE INDEX IF NOT EXISTS idx_char_mem_cid ON character_memories(character_id, updated_at DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_char_mem_slot ON character_memories(character_id, slot_key)",
+            "CREATE INDEX IF NOT EXISTS idx_worldbook_gid ON worldbook_entries(group_id, priority DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_char_calls_session ON message_character_calls(session_id, seq_order ASC)",
+            "CREATE INDEX IF NOT EXISTS idx_kfts_entity ON knowledge_fts_docs(doc_kind, entity_id) WHERE active = 1",
+        )
+
+        internal fun planMissingColumnMigrations(
+            existingColumnsByTable: Map<String, Set<String>>,
+        ): List<String> {
+            val sqls = ArrayList<String>()
+            for (spec in UPGRADE_COLUMN_SPECS) {
+                val existing = existingColumnsByTable[spec.table].orEmpty()
+                if (existing.none { it.equals(spec.column, ignoreCase = true) }) {
+                    sqls.add("ALTER TABLE ${spec.table} ADD COLUMN ${spec.column} ${spec.definition}")
+                }
+            }
+            return sqls
+        }
 
         private val TITLE_BRACKET_CHARS = charArrayOf('【', '】', '[', ']', '《', '》', '(', ')', '（', '）')
         private val TITLE_STRIP_REGEX = Regex("""[【】\[\]《》()（）]""")
