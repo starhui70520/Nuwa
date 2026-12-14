@@ -46,6 +46,8 @@ class KnowledgeDatabase(
         runCatching {
             db.rawQuery("PRAGMA busy_timeout = 5000", null).close()
             db.rawQuery("PRAGMA synchronous = NORMAL", null).close()
+            db.rawQuery("PRAGMA temp_store = MEMORY", null).close()
+            db.rawQuery("PRAGMA cache_size = -2000", null).close()
         }
     }
 
@@ -731,6 +733,7 @@ class KnowledgeDatabase(
             .sortedByDescending { it.priority }
 
         for (entry in keywordCandidates) {
+            if (usedTokens >= maxTokenBudget - 32) break
             if (matchesLoreTriggers(entry, combinedScanLower)) {
                 val tok = ContextCompaction.estimateTextTokens("${entry.title}\n${entry.content}")
                 if (usedTokens + tok <= maxTokenBudget) {
@@ -741,9 +744,10 @@ class KnowledgeDatabase(
             }
         }
         // 1-hop associative expansion: if triggered entry mentions another entry's keyword/title
-        if (triggeredLore.isNotEmpty()) {
+        if (triggeredLore.isNotEmpty() && usedTokens < maxTokenBudget - 32) {
             val firstHopLower = triggeredLore.joinToString("\n") { it.content }.lowercase()
             for (entry in keywordCandidates) {
+                if (usedTokens >= maxTokenBudget - 32) break
                 if (entry.id in usedLoreIds) continue
                 if (matchesLoreTriggers(entry, firstHopLower)) {
                     val tok = ContextCompaction.estimateTextTokens("${entry.title}\n${entry.content}")
@@ -842,14 +846,23 @@ class KnowledgeDatabase(
     }
 
     private fun matchesLoreTriggers(entry: WorldbookEntry, scanLower: String): Boolean {
-        val titleClean = entry.title.replace(Regex("""[【】\[\]《》()（）]"""), " ").trim().lowercase()
-        if (titleClean.length in 2..16 && ! titleClean.contains(' ') && scanLower.contains(titleClean)) {
+        val rawTitle = entry.title
+        val titleClean = if (rawTitle.indexOfAny(TITLE_BRACKET_CHARS) >= 0) {
+            TITLE_STRIP_REGEX.replace(rawTitle, " ").trim().lowercase()
+        } else {
+            rawTitle.trim().lowercase()
+        }
+        if (titleClean.length in 2..16 && !titleClean.contains(' ') && scanLower.contains(titleClean)) {
             return true
         }
-        return entry.keywords.any { kw ->
-            val clean = kw.trim().lowercase()
-            clean.length >= 2 && scanLower.contains(clean)
+        val kws = entry.keywords
+        for (i in kws.indices) {
+            val clean = kws[i].trim()
+            if (clean.length >= 2 && scanLower.contains(clean, ignoreCase = true)) {
+                return true
+            }
         }
+        return false
     }
 
     /**
@@ -882,7 +895,7 @@ class KnowledgeDatabase(
                 FROM knowledge_fts f
                 JOIN knowledge_fts_docs d ON d.doc_id = f.docid
                 WHERE f.tokens MATCH ? AND d.active = 1
-                LIMIT 64
+                LIMIT 96
                 """.trimIndent(),
                 arrayOf(matchExpr),
             ).use { c ->
@@ -907,40 +920,61 @@ class KnowledgeDatabase(
         idOf: (T) -> String,
     ): List<Pair<T, Double>> {
         if (docs.isEmpty() || terms.isEmpty()) return emptyList()
-        val n = docs.size
-        val lowerTexts = docs.map { textOf(it).lowercase() }
-        val lowerKws = docs.map { keywordsOf(it).map { k -> k.trim().lowercase() }.toHashSet() }
-        val termWeights = mutableListOf<Pair<String, Double>>()
+        val totalN = docs.size
+        // When FTS4 inverted index already narrowed a large corpus (>24 docs), score ONLY FTS candidates
+        // so latency stays O(|candidates|) (~1-3ms) instead of scanning every worldbook/memory linearly!
+        val pool = if (totalN > 24 && ftsBoostIds.isNotEmpty()) {
+            val narrowed = docs.filter { idOf(it) in ftsBoostIds }
+            if (narrowed.isNotEmpty()) narrowed else docs
+        } else {
+            docs
+        }
+        val m = pool.size
+        val lowerTexts = Array(m) { idx -> textOf(pool[idx]).lowercase() }
+        val scores = DoubleArray(m)
+        val hitDocIndices = IntArray(m)
+        var anyHit = false
+
+        // Single-pass DF + TF-IDF accumulation (scans each (doc, term) pair at most ONCE!)
         for (term in terms) {
             var df = 0
-            for (txt in lowerTexts) {
-                if (txt.contains(term)) df += 1
-            }
-            if (df > 0) {
-                val idf = ln((n + 1.5) / (df + 0.5)) + 0.6
-                val lenMul = if (term.length >= 3) 1.6 else 1.0
-                termWeights.add(term to (idf * lenMul))
-            }
-        }
-        if (termWeights.isEmpty()) return emptyList()
-
-        val scored = mutableListOf<Pair<T, Double>>()
-        docs.forEachIndexed { idx, doc ->
-            val txt = lowerTexts[idx]
-            val kws = lowerKws[idx]
-            var score = 0.0
-            for ((term, w) in termWeights) {
-                if (txt.contains(term)) {
-                    val kwBoost = if (kws.any { it.contains(term) }) 1.65 else 1.0
-                    score += w * kwBoost
+            for (idx in 0 until m) {
+                if (lowerTexts[idx].contains(term)) {
+                    hitDocIndices[df++] = idx
                 }
             }
-            if (idOf(doc) in ftsBoostIds) {
-                score *= 1.2
+            if (df > 0) {
+                anyHit = true
+                val idf = ln((totalN + 1.5) / (df + 0.5)) + 0.6
+                val lenMul = if (term.length >= 3) 1.6 else 1.0
+                val weight = idf * lenMul
+                for (h in 0 until df) {
+                    val idx = hitDocIndices[h]
+                    val kws = keywordsOf(pool[idx])
+                    var kwHit = false
+                    for (k in kws.indices) {
+                        if (kws[k].contains(term, ignoreCase = true)) {
+                            kwHit = true
+                            break
+                        }
+                    }
+                    scores[idx] += if (kwHit) weight * 1.65 else weight
+                }
             }
-            val minScore = if (n <= 6) 1.3 else 1.75
-            if (score >= minScore) {
-                scored.add(doc to score)
+        }
+        if (!anyHit) return emptyList()
+
+        val minScore = if (totalN <= 6) 1.3 else 1.75
+        val scored = mutableListOf<Pair<T, Double>>()
+        for (idx in 0 until m) {
+            var s = scores[idx]
+            if (s <= 0.0) continue
+            val doc = pool[idx]
+            if (idOf(doc) in ftsBoostIds) {
+                s *= 1.2
+            }
+            if (s >= minScore) {
+                scored.add(doc to s)
             }
         }
         return scored.sortedByDescending { it.second }
@@ -954,16 +988,16 @@ class KnowledgeDatabase(
             if (inner.length in 2..16 && inner !in STOP_WORDS) out.add(inner)
         }
         for (m in ASCII_REGEX.findAll(sample)) {
-            if (out.size >= 64) break
+            if (out.size >= 36) break
             out.add(m.value.lowercase())
         }
         for (m in CJK_REGEX.findAll(sample)) {
-            if (out.size >= 64) break
+            if (out.size >= 36) break
             val run = m.value
             for (len in 3 downTo 2) {
                 if (run.length < len) continue
                 for (i in 0..(run.length - len)) {
-                    if (out.size >= 64) break
+                    if (out.size >= 36) break
                     val sub = run.substring(i, i + len)
                     if (sub !in STOP_WORDS) out.add(sub)
                 }
@@ -1165,6 +1199,8 @@ class KnowledgeDatabase(
         private const val KIND_LORE = "lore"
         private const val KIND_MEMORY = "memory"
 
+        private val TITLE_BRACKET_CHARS = charArrayOf('【', '】', '[', ']', '《', '》', '(', ')', '（', '）')
+        private val TITLE_STRIP_REGEX = Regex("""[【】\[\]《》()（）]""")
         private val QUOTED_REGEX = Regex("""[「『“"]([^「『“"」』”]{2,16})[」』”"]""")
         private val ASCII_REGEX = Regex("""[A-Za-z0-9][A-Za-z0-9._-]{1,}""")
         private val CJK_REGEX = Regex("""[\u4e00-\u9fff]{2,}""")

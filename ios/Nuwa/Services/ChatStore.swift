@@ -2582,18 +2582,14 @@ final class ChatStore: ObservableObject {
             var openingAnchorBarrier = initialTargets.count > 3 && initialTargets.first?.startRoundNumber == 1
 
             await withTaskGroup(of: (CompactionTarget, ChunkResult).self) { group in
-                func enqueueUpToCapacity() {
+                func enqueueUpToCapacity(liveSpans: [CompactionSpan]?) {
                     let allowedConcurrency = openingAnchorBarrier ? 1 : baseConcurrency
                     while !Task.isCancelled
                             && !circuitBroken
                             && inFlight < allowedConcurrency
                             && !queue.isEmpty {
                         var target = queue.removeFirst()
-                        if !target.strippedPreviousSummaries,
-                           let sIdx = self.sessions.firstIndex(where: { $0.id == sessionId }) {
-                            let liveSpans = pendingPurgeDisabled
-                                ? self.sessions[sIdx].compactions?.filter { $0.disabled != true }
-                                : self.sessions[sIdx].compactions
+                        if !target.strippedPreviousSummaries {
                             target.previousSummaries = ContextCompaction.recentPreviousSummariesForMessages(
                                 visibleMessages: visible,
                                 compactions: liveSpans,
@@ -2692,7 +2688,13 @@ final class ChatStore: ObservableObject {
                     }
                 }
 
-                enqueueUpToCapacity()
+                let initialLiveSpans: [CompactionSpan]? = {
+                    guard let sIdx = self.sessions.firstIndex(where: { $0.id == sessionId }) else { return nil }
+                    return pendingPurgeDisabled
+                        ? self.sessions[sIdx].compactions?.filter { $0.disabled != true }
+                        : self.sessions[sIdx].compactions
+                }()
+                enqueueUpToCapacity(liveSpans: initialLiveSpans)
 
                 for await (target, result) in group {
                     inFlight = max(0, inFlight - 1)
@@ -2769,7 +2771,13 @@ final class ChatStore: ObservableObject {
                     if !Task.isCancelled && !circuitBroken {
                         self.compactingProgress[sessionId] = CompactionProgress(done: completed, total: total)
                     }
-                    enqueueUpToCapacity()
+                    let nextLiveSpans: [CompactionSpan]? = {
+                        guard let sIdx = self.sessions.firstIndex(where: { $0.id == sessionId }) else { return nil }
+                        return pendingPurgeDisabled
+                            ? self.sessions[sIdx].compactions?.filter { $0.disabled != true }
+                            : self.sessions[sIdx].compactions
+                    }()
+                    enqueueUpToCapacity(liveSpans: nextLiveSpans)
                 }
             }
 

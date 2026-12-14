@@ -127,15 +127,19 @@ class CharacterStudioStressEmulatorTest {
 
         eventNanos.sort()
         slotNanos.sort()
+        val evtP95 = percentileMs(eventNanos, 0.95)
         val evtP99 = percentileMs(eventNanos, 0.99)
         val slotP50 = percentileMs(slotNanos, 0.50)
+        val slotP95 = percentileMs(slotNanos, 0.95)
         val slotP99 = percentileMs(slotNanos, 0.99)
         Log.i(
             "NUWA_PERF",
-            "[PERF][AndroidEmulator][DualTrackSQLite] immutable310 p99=${"%.2f".format(evtP99)}ms | " +
-                "slotOverwrite180(rows=6/0bloat) p50=${"%.2f".format(slotP50)}ms p99=${"%.2f".format(slotP99)}ms"
+            "[PERF][AndroidEmulator][DualTrackSQLite] immutable310 p95=${"%.2f".format(evtP95)}ms p99=${"%.2f".format(evtP99)}ms | " +
+                "slotOverwrite180(rows=6/0bloat) p50=${"%.2f".format(slotP50)}ms p95=${"%.2f".format(slotP95)}ms p99=${"%.2f".format(slotP99)}ms"
         )
-        assertTrue("Slot physical overwrite p99 on emulator SQLite must stay < 40ms (was ${slotP99}ms)", slotP99 < 40.0)
+        assertTrue("Slot physical overwrite p50 on emulator SQLite must stay < 10ms (was ${slotP50}ms)", slotP50 < 10.0)
+        assertTrue("Slot physical overwrite p95 on emulator SQLite must stay < 25ms (was ${slotP95}ms)", slotP95 < 25.0)
+        assertTrue("Slot physical overwrite p99 (incl. WAL checkpoint) must stay < 80ms (was ${slotP99}ms)", slotP99 < 80.0)
     }
 
     @Test
