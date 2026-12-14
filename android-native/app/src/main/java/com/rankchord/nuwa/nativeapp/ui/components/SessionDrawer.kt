@@ -1139,9 +1139,6 @@ private fun FlatCharacterDrawerRow(
                 preset = card.avatarPreset,
                 avatarUri = card.avatarUri,
                 size = 28.dp,
-                modifier = Modifier
-                    .clip(CircleShape)
-                    .clickable(onClick = onEditCard),
             )
             Text(
                 text = displayTitle,

@@ -2063,7 +2063,7 @@ private fun ChatMainSurface(
                 .then(if (classicUi) Modifier.background(palette.bgBase) else Modifier)
                 .onSizeChanged { if (it.height > 0) composerTotalHeightPx = it.height },
         ) {
-            if (activeRoleBinding != null && !isPushingUpNewChat) {
+            if (activeRoleBinding != null && activeRoleBinding.mode == SessionRoleMode.CREATION_SESSION && !isPushingUpNewChat) {
                 ActiveRoleCreationComposerBar(
                     binding = activeRoleBinding,
                     studioState = studioState,
