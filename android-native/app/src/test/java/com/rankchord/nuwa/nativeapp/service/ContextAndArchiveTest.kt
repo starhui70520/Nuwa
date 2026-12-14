@@ -529,4 +529,188 @@ class ContextAndArchiveTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun compactionAttachmentRetention_docxExtraction_incrementalAutoTrigger_and1MRelease() {
+        val dir = kotlin.io.path.createTempDirectory("nuwa_compaction_rules_").toFile()
+        try {
+            // 1. Verify .docx streaming XML extraction (paragraphs, tabs, XML entities, zip-bomb cap)
+            val docxFile = File(dir, "写作格式规范.docx")
+            val docXml = """
+                <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+                <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                  <w:body>
+                    <w:p><w:r><w:t>规则一：每轮必须包含环境描写 &amp; 心理细节</w:t></w:r></w:p>
+                    <w:p><w:r><w:t>规则二：单次回复不超过 1200 字</w:t><w:tab/><w:t>禁止使用「突然」&lt;硬性&gt;</w:t></w:r></w:p>
+                  </w:body>
+                </w:document>
+            """.trimIndent()
+            java.util.zip.ZipOutputStream(FileOutputStream(docxFile)).use { zos ->
+                zos.putNextEntry(java.util.zip.ZipEntry("word/document.xml"))
+                zos.write(docXml.toByteArray(Charsets.UTF_8))
+                zos.closeEntry()
+            }
+            val extractedDocx = AttachmentStore.extractDocxPlainText(docxFile)
+            assertNotNull(extractedDocx)
+            assertTrue(extractedDocx!!.contains("规则一：每轮必须包含环境描写 & 心理细节"))
+            assertTrue(extractedDocx.contains("规则二：单次回复不超过 1200 字\t禁止使用「突然」<硬性>"))
+
+            // 2. Build 24-round RP session with rule files (txt, docx, pdf), giant novel txt, rule screenshots, duplicate hashes & casual photos
+            val ruleDocFile = com.rankchord.nuwa.nativeapp.model.FileAttachment(
+                id = "f-rule-docx", name = "写作格式规范.docx", size = 18_000, isImage = false,
+                mimeType = "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                localFileName = "aaaaaaaaaaaaaaaaaaaaaaaa_11111111.docx",
+            )
+            val giantNovelTxt = com.rankchord.nuwa.nativeapp.model.FileAttachment(
+                id = "f-giant-txt", name = "全本小说参考.txt", size = 350_000, isImage = false,
+                mimeType = "text/plain", localFileName = "bbbbbbbbbbbbbbbbbbbbbbbb_11111111.txt",
+            )
+            val rulePdfFile = com.rankchord.nuwa.nativeapp.model.FileAttachment(
+                id = "f-rule-pdf", name = "对话格式手册.pdf", size = 620_000, isImage = false,
+                mimeType = "application/pdf", localFileName = "cccccccccccccccccccccccc_11111111.pdf",
+            )
+            val ruleImgOld = com.rankchord.nuwa.nativeapp.model.FileAttachment(
+                id = "f-img-rule-old", name = "格式截图.png", size = 240_000, isImage = true,
+                mimeType = "image/png", localFileName = "dddddddddddddddddddddddd_11111111.png",
+            )
+            // Same SHA-256 prefix re-uploaded later -> must deduplicate keeping the latest occurrence!
+            val ruleImgResent = com.rankchord.nuwa.nativeapp.model.FileAttachment(
+                id = "f-img-rule-new", name = "格式截图_重发.png", size = 240_000, isImage = true,
+                mimeType = "image/png", localFileName = "dddddddddddddddddddddddd_22222222.png",
+            )
+            val openingImg = com.rankchord.nuwa.nativeapp.model.FileAttachment(
+                id = "f-img-open", name = "人设卡.jpg", size = 180_000, isImage = true,
+                mimeType = "image/jpeg", localFileName = "eeeeeeeeeeeeeeeeeeeeeeee_11111111.jpg",
+            )
+
+            val msgs = mutableListOf<ChatMessage>()
+            // Round 1 (opening): rule docx + opening image + rule screenshot (old)
+            msgs.add(ChatMessage(id = "u1", role = "user", content = "开篇请严格按照附件里的格式和人设写。", files = listOf(ruleDocFile, openingImg, ruleImgOld)))
+            msgs.add(ChatMessage(id = "a1", role = "assistant", content = "明白，我将严格遵守附件中的格式规范与环境描写要求。"))
+            // Round 2: giant novel txt (must NOT be carried forward forever!)
+            msgs.add(ChatMessage(id = "u2", role = "user", content = "这是参考素材。", files = listOf(giantNovelTxt)))
+            msgs.add(ChatMessage(id = "a2", role = "assistant", content = "已阅读参考素材，继续推进剧情。"))
+            // Rounds 3..10: 8 casual photos (exceeding MAX_CARRIED_COMPACTION_IMAGES = 6)
+            for (i in 3..10) {
+                val casual = com.rankchord.nuwa.nativeapp.model.FileAttachment(
+                    id = "f-casual-$i", name = "风景图$i.jpg", size = 120_000, isImage = true,
+                    mimeType = "image/jpeg", localFileName = "f0000000000000000000000${i}_11111111.jpg",
+                )
+                msgs.add(ChatMessage(id = "u$i", role = "user", content = "看看这张随手拍的图。", files = listOf(casual)))
+                msgs.add(ChatMessage(id = "a$i", role = "assistant", content = "画面很美，接下来我们继续赶路。"))
+            }
+            // Round 11: re-sent identical rule screenshot + rule PDF
+            msgs.add(ChatMessage(id = "u11", role = "user", content = "", files = listOf(ruleImgResent, rulePdfFile)))
+            msgs.add(ChatMessage(id = "a11", role = "assistant", content = "收到，严格按照对话格式与规则继续。"))
+            // Rounds 12..24: verbatim uncompacted tail
+            for (i in 12..24) {
+                msgs.add(ChatMessage(id = "u$i", role = "user", content = "继续第 $i 轮剧情。"))
+                msgs.add(ChatMessage(id = "a$i", role = "assistant", content = "他低声说道：「夜雨未歇，第 $i 轮线索浮现。」"))
+            }
+
+            val sp1 = CompactionSpan(
+                id = "sp1", startMessageId = "u1", endMessageId = "a6",
+                title = "第 1–6 轮剧情记忆", summary = "开篇设定", coveredRounds = 6,
+                originalTokensEstimate = 4000, summaryTokensEstimate = 300,
+            )
+            val sp2 = CompactionSpan(
+                id = "sp2", startMessageId = "u7", endMessageId = "a11",
+                title = "第 7–11 轮剧情记忆", summary = "中段推进", coveredRounds = 5,
+                originalTokensEstimate = 4000, summaryTokensEstimate = 300,
+            )
+
+            // 3. Project existing compacted session: rule docx, rule pdf, opening image & resent rule image ALL survive!
+            val projected = ContextCompaction.projectContextItems(msgs, listOf(sp1, sp2))
+            val c1 = projected[0] as ProjectedContextItem.Compaction
+            val c2 = projected[1] as ProjectedContextItem.Compaction
+            val allCarried = c1.carriedFiles + c2.carriedFiles
+            val carriedIds = allCarried.map { it.id }.toSet()
+
+            assertTrue("Rule .docx must survive compaction", "f-rule-docx" in carriedIds)
+            assertTrue("Rule .pdf must survive compaction", "f-rule-pdf" in carriedIds)
+            assertTrue("Giant >80KB plain-text novel must NOT be carried forever", "f-giant-txt" !in carriedIds)
+            assertTrue("Opening image must survive compaction", "f-img-open" in carriedIds)
+            assertTrue("Latest deduped rule image must survive on sp2", c2.carriedFiles.any { it.id == "f-img-rule-new" })
+            assertTrue("Old duplicate hash image must be deduplicated out of sp1", c1.carriedFiles.none { it.id == "f-img-rule-old" })
+            assertTrue("Total carried images capped at 6", allCarried.count { it.isImage } <= ContextCompaction.MAX_CARRIED_COMPACTION_IMAGES)
+            assertTrue("Total carried docs capped at 4", allCarried.count { !it.isImage } <= ContextCompaction.MAX_CARRIED_COMPACTION_DOCS)
+
+            // Prefix Cache immutability: appending new uncompacted tail rounds must NOT alter c1/c2 carriedFiles!
+            val msgsPlusTail = msgs + listOf(
+                ChatMessage(id = "u25", role = "user", content = "再发一次规则图", files = listOf(ruleImgResent)),
+                ChatMessage(id = "a25", role = "assistant", content = "好的。"),
+            )
+            val projectedAfterTail = ContextCompaction.projectContextItems(msgsPlusTail, listOf(sp1, sp2))
+            assertEquals(c1.carriedFiles, (projectedAfterTail[0] as ProjectedContextItem.Compaction).carriedFiles)
+            assertEquals(c2.carriedFiles, (projectedAfterTail[1] as ProjectedContextItem.Compaction).carriedFiles)
+
+            // Compaction message pair explicitly instructs model to obey carried rule files/images
+            val (pairUser, _) = ContextCompaction.toCompactionMessagePair(c2.span, c2.carriedFiles)
+            assertTrue(pairUser.contains("对话格式手册.pdf"))
+            assertTrue(pairUser.contains("严格遵循记忆与附件中的格式规范"))
+
+            // 4. buildCompactionUserPrompt injects extracted document text & ### 0 hard-constraint section
+            val midTarget = CompactionTarget(
+                startRoundIndex = 10, endRoundIndex = 11,
+                rounds = listOf(
+                    ContextRound(
+                        ChatMessage(id = "tx1", role = "user", content = "", files = listOf(ruleDocFile, ruleImgResent)),
+                        ChatMessage(id = "tr1", role = "assistant", content = "明白。"),
+                    )
+                ),
+                scene = CompactionScene.CREATIVE, title = "第 11–12 轮剧情记忆",
+                originalTokensEstimate = 500, previousSummaries = listOf(sp1),
+            )
+            val promptWithDocs = ContextCompaction.buildCompactionUserPrompt(CompactionScene.CREATIVE, midTarget) { f ->
+                if (f.id == "f-rule-docx") extractedDocx else null
+            }
+            assertTrue(promptWithDocs.contains("### 0. 硬性格式、篇幅与写作约束"))
+            assertTrue(promptWithDocs.contains("【附带文档：《写作格式规范.docx》内容】"))
+            assertTrue(promptWithDocs.contains("规则一：每轮必须包含环境描写 & 心理细节"))
+            assertTrue(promptWithDocs.contains("【附带图片：《格式截图_重发.png》"))
+
+            // 5. Incremental auto-compaction stops 6-8 round churn on long sessions!
+            // Existing spans = 12,000 summary tokens; 14 uncompacted rounds (8 tail + 6 compactable) = 18,000 tokens -> total 30,000 >= 28k!
+            // Previously triggered every 6 rounds; NOW must NOT trigger because active spans exist and compactable=6 < 10 & uncompactedTokens=18k < 24k!
+            val longMsgs = mutableListOf<ChatMessage>()
+            val mediumReply = "夜色渐深，雨点敲打窗棂，两人静静推演着眼前的局势。".repeat(30) // ~750 chars -> ~500 tokens
+            for (i in 1..24) {
+                longMsgs.add(ChatMessage(id = "lu$i", role = "user", content = "第 $i 轮继续推进剧情。"))
+                longMsgs.add(
+                    ChatMessage(
+                        id = "la$i", role = "assistant", content = mediumReply,
+                        usage = if (i == 24) com.rankchord.nuwa.nativeapp.model.MessageTokenUsage(inputTokens = 30_500) else null,
+                        createdAt = 1_000_000L + i * 1000L,
+                    )
+                )
+            }
+            val heavySpans = listOf(
+                CompactionSpan(
+                    id = "hsp1", startMessageId = "lu1", endMessageId = "la10",
+                    title = "第 1–10 轮剧情记忆", summary = "摘要", coveredRounds = 10,
+                    originalTokensEstimate = 25_000, summaryTokensEstimate = 12_000, updatedAt = 500_000L,
+                )
+            )
+            val stats6New = ContextCompaction.inspectContextStats(longMsgs, heavySpans, compactionsUpdatedAt = 500_000L)
+            assertEquals(14, stats6New.uncompactedRounds)
+            assertTrue("Total effectiveTokens >= 28k", stats6New.effectiveTokens >= 28_000)
+            assertEquals("Must NOT churn-compact after only 6 compactable rounds", false, stats6New.shouldAutoCompact)
+
+            // Once 20 uncompacted rounds accumulate (12 compactable >= 10), auto-compaction triggers cleanly
+            for (i in 25..30) {
+                longMsgs.add(ChatMessage(id = "lu$i", role = "user", content = "第 $i 轮继续推进剧情。"))
+                longMsgs.add(ChatMessage(id = "la$i", role = "assistant", content = mediumReply, createdAt = 1_000_000L + i * 1000L))
+            }
+            val stats12New = ContextCompaction.inspectContextStats(longMsgs, heavySpans, compactionsUpdatedAt = 500_000L)
+            assertEquals(true, stats12New.shouldAutoCompact)
+
+            // 6. 1M hysteresis release: below 27k with no large rich doc -> release; with large PDF carried -> keep 1M
+            val lightProjected = listOf(ProjectedContextItem.Compaction(sp1, listOf(openingImg)))
+            assertEquals(true, ContextCompaction.shouldRelease1MMode(18_000, 500, lightProjected))
+            assertEquals(false, ContextCompaction.shouldRelease1MMode(26_800, 500, lightProjected))
+            assertEquals(false, ContextCompaction.shouldRelease1MMode(12_000, 500, projected)) // projected carries 620KB rule PDF
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }

@@ -96,6 +96,13 @@ async function bundleHarmonyModules(tempDir) {
       estimateNativeTextTokens,
       inspectNativeContextStats,
       clearNativeTokenEstimateCache,
+      projectNativeContextItems,
+      toNativeCompactionMessagePair,
+      selectAutoNativeCompactionTargets,
+      formatTranscriptForNativeCompaction,
+      shouldReleaseNative1MMode,
+      MAX_CARRIED_COMPACTION_DOCS,
+      MAX_CARRIED_COMPACTION_IMAGES,
     } from ${JSON.stringify(join(nativeDir, 'NativeContextCompaction.ets'))};
     export { describeNativeReplyFailure } from ${JSON.stringify(join(nativeDir, 'NativeReplyNotice.ets'))};
     export {
@@ -106,6 +113,8 @@ async function bundleHarmonyModules(tempDir) {
       memoryBackupInput,
       backupUtf8,
       backupText,
+      extractNativeWordXmlPlainText,
+      extractDocxPlainTextFromZipBytes,
     } from ${JSON.stringify(join(nativeDir, 'NativeBackupZip.ets'))};
   `)
 
@@ -542,6 +551,161 @@ async function runSuite() {
         `10k probes=${probeMs.toFixed(2)}ms (json=${jsonHits}) | 41-entry truncated+128KB-junk ZIP salvage50x p50=${salvP50.toFixed(2)}ms p99=${salvP99.toFixed(2)}ms`,
         true,
         { probe10kMs: Number(probeMs.toFixed(2)), salvageP50Ms: Number(salvP50.toFixed(3)), salvageP99Ms: Number(salvP99.toFixed(3)) },
+      )
+    }
+
+    // -----------------------------------------------------------------------
+    // 7. Fix #9: Compaction Rule File & Image Retention + Single-Pass DOCX Extraction + Incremental Auto-Compact
+    // -----------------------------------------------------------------------
+    {
+      const sampleXml = '<w:document><w:body><w:p><w:r><w:t>规则一：每轮必须包含环境描写 &amp; 心理细节</w:t></w:r></w:p><w:p><w:r><w:t>规则二：不超 1200 字</w:t><w:tab/><w:t>禁止「突然」&lt;硬性&gt;</w:t></w:r></w:p></w:body></w:document>'
+      const docxZip = mod.writeBackupZip([{ name: 'word/document.xml', data: mod.backupUtf8(sampleXml) }])
+      const extractedDocx = await mod.extractDocxPlainTextFromZipBytes(docxZip, 6000)
+      assert.ok(extractedDocx && extractedDocx.includes('规则一：每轮必须包含环境描写 & 心理细节'))
+      assert.ok(extractedDocx.includes('规则二：不超 1200 字\t禁止「突然」<硬性>'))
+
+      const msgs = []
+      const now = 1_700_000_000_000
+      for (let i = 1; i <= 200; i++) {
+        const files = []
+        if (i % 4 === 1) {
+          const isRuleDoc = i % 20 === 1
+          files.push({
+            id: `doc-${i}`,
+            name: isRuleDoc ? `写作格式规范_${(i % 6) + 1}.docx` : `参考全本小说_${i}.txt`,
+            size: isRuleDoc ? 24_000 : 220_000,
+            isImage: false,
+            mimeType: isRuleDoc ? 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' : 'text/plain',
+            purpose: isRuleDoc ? 'rich_layout_recognition' : 'user_data',
+            createdAt: now + i * 2000,
+            serverId: `file-doc-${i}`,
+            local: true,
+          })
+        }
+        if (i % 2 === 0) {
+          const isRuleImg = i % 16 === 0
+          files.push({
+            id: `img-${i}`,
+            name: isRuleImg ? `对话规则截图_${(i % 12) + 1}.png` : `配图_${i}.jpg`,
+            size: 180_000,
+            isImage: true,
+            mimeType: 'image/png',
+            purpose: null,
+            createdAt: now + i * 2000,
+            serverId: `file-img-${i}`,
+            local: true,
+          })
+        }
+        msgs.push({
+          id: `hu-${i}`,
+          role: 'user',
+          content: i % 16 === 0 ? '请严格遵守这张图里的格式与环境描写规则。' : `继续第 ${i} 轮剧情。`,
+          files,
+          createdAt: now + i * 2000,
+        })
+        msgs.push({
+          id: `ha-${i}`,
+          role: 'assistant',
+          content: `明白，第 ${i} 轮夜雨长街风声渐起，人物神态与伏笔自然延续。`,
+          status: 'done',
+          usage: i === 200 ? { inputTokens: 30_500, outputTokens: 400 } : undefined,
+          createdAt: now + i * 2000 + 1000,
+        })
+      }
+      const spans = []
+      for (let s = 0; s < 8; s++) {
+        const start1 = s * 20 + 1
+        const end1 = (s + 1) * 20
+        spans.push({
+          id: `hsp-${s}`,
+          startMessageId: `hu-${start1}`,
+          endMessageId: `ha-${end1}`,
+          title: `第 ${start1}–${end1} 轮剧情记忆`,
+          summary: '### 0. 硬性格式、篇幅与写作约束\n- 保持环境描写',
+          coveredRounds: 20,
+          originalTokensEstimate: 14_000,
+          summaryTokensEstimate: 600,
+          createdAt: now,
+          updatedAt: now,
+          source: 'auto',
+        })
+      }
+      const session = { id: 'perf-s', title: '长篇测试', messages: msgs, compactions: spans, compactionsUpdatedAt: now }
+      const projected = mod.projectNativeContextItems(session, msgs)
+      let carriedDocs = 0
+      let carriedImgs = 0
+      for (const item of projected) {
+        if (item.kind === 'compaction' && item.carriedFiles) {
+          for (const f of item.carriedFiles) {
+            if (f.isImage) carriedImgs++
+            else carriedDocs++
+            assert.ok(!(f.name.endsWith('.txt') && f.size >= 220_000), 'Giant novel .txt must NOT be carried forever')
+          }
+          const pair = mod.toNativeCompactionMessagePair(item.span, item.carriedFiles)
+          assert.ok(pair.userText.includes('严格遵循记忆与附件中的格式规范'))
+        }
+      }
+      assert.ok(carriedDocs >= 1 && carriedDocs <= mod.MAX_CARRIED_COMPACTION_DOCS)
+      assert.ok(carriedImgs >= 1 && carriedImgs <= mod.MAX_CARRIED_COMPACTION_IMAGES)
+
+      // Incremental auto-compaction must NOT churn after 6 compactable rounds when spans exist
+      const tail14 = msgs.slice(0, (160 + 14) * 2)
+      tail14[tail14.length - 1] = { ...tail14[tail14.length - 1], usage: { inputTokens: 30_500 } }
+      const auto6 = mod.selectAutoNativeCompactionTargets({ ...session, messages: tail14 })
+      assert.equal(auto6.length, 0, 'Must NOT churn-compact after only 6 compactable rounds')
+
+      // 1M hysteresis release check
+      assert.equal(mod.shouldReleaseNative1MMode(18_000, 500, [{ kind: 'compaction', span: spans[0] }]), true)
+      assert.equal(mod.shouldReleaseNative1MMode(26_800, 500, [{ kind: 'compaction', span: spans[0] }]), false)
+
+      // Prompt verification (### 0 + extracted docx text)
+      const prompt = mod.formatTranscriptForNativeCompaction(
+        {
+          rounds: [{ roundNumber: 1, question: msgs[0], reply: msgs[1] }],
+          startMessageId: msgs[0].id,
+          endMessageId: msgs[1].id,
+          startRoundNumber: 1,
+          endRoundNumber: 1,
+          scene: 'creative',
+          title: '第 1–1 轮剧情记忆',
+          originalTokensEstimate: 200,
+          previousSummaries: [],
+        },
+        new Map([['doc-1', extractedDocx]]),
+      )
+      assert.ok(prompt.includes('### 0. 硬性格式、篇幅与写作约束'))
+      assert.ok(prompt.includes('规则一：每轮必须包含环境描写 & 心理细节'))
+
+      // Perf stress: 500x 200-round projection + 200x 600KB Word XML early-exit extraction
+      const projTimes = []
+      for (let i = 0; i < 500; i++) {
+        const t0 = performance.now()
+        mod.projectNativeContextItems(session, msgs)
+        projTimes.push(performance.now() - t0)
+      }
+      projTimes.sort((a, b) => a - b)
+      const projP50 = percentileMs(projTimes, 0.50)
+      const projP99 = percentileMs(projTimes, 0.99)
+
+      const paraXml = '<w:p><w:r><w:t>规则条款：必须写环境描写，对话使用直角引号「」，避免重复句式 &amp; 保持人物口癖。</w:t></w:r></w:p>'
+      const bigXml = `<w:document><w:body>${paraXml.repeat(3600)}</w:body></w:document>`
+      const xmlTimes = []
+      for (let i = 0; i < 200; i++) {
+        const t0 = performance.now()
+        const out = mod.extractNativeWordXmlPlainText(bigXml, 6000)
+        xmlTimes.push(performance.now() - t0)
+        assert.ok(out && out.length <= 6020 && out.includes('必须写环境描写'))
+      }
+      xmlTimes.sort((a, b) => a - b)
+      const xmlP50 = percentileMs(xmlTimes, 0.50)
+      const xmlP99 = percentileMs(xmlTimes, 0.99)
+      assert.ok(projP99 < 8, `Harmony 200-round compaction projection p99 must stay <8ms (was ${projP99.toFixed(2)}ms)`)
+      assert.ok(xmlP99 < 15, `Harmony 600KB Word XML extraction p99 must stay <15ms (was ${xmlP99.toFixed(2)}ms)`)
+      record(
+        'Fix#9 CompactionRuleRetention',
+        `proj200Rounds500x(docs=${carriedDocs},imgs=${carriedImgs}) p50=${projP50.toFixed(3)}ms p99=${projP99.toFixed(3)}ms | wordXml600KB200x p50=${xmlP50.toFixed(3)}ms p99=${xmlP99.toFixed(3)}ms`,
+        true,
+        { projP50Ms: Number(projP50.toFixed(3)), projP99Ms: Number(projP99.toFixed(3)), xmlP50Ms: Number(xmlP50.toFixed(3)), xmlP99Ms: Number(xmlP99.toFixed(3)) },
       )
     }
 

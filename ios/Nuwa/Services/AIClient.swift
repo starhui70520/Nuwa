@@ -1103,9 +1103,19 @@ enum AIClient {
         let projected = ContextCompaction.projectContextItems(history: params.history, compactions: params.compactions)
         for item in projected {
             switch item {
-            case .compaction(let span):
-                let pair = ContextCompaction.toCompactionMessagePair(span)
-                payloadMessages.append(["role": "user", "content": pair.userText])
+            case .compaction(let span, let carriedFiles):
+                let pair = ContextCompaction.toCompactionMessagePair(span, carriedFiles: carriedFiles)
+                if !carriedFiles.isEmpty,
+                   let (message, hasFile) = buildAnthropicUserMessage(
+                       ChatMessage(role: .user, content: pair.userText, files: carriedFiles),
+                       rejectedFileIds: params.rejectedFileIds,
+                       currentScope: currentScope
+                   ) {
+                    hasAnyFile = hasAnyFile || hasFile
+                    payloadMessages.append(message)
+                } else {
+                    payloadMessages.append(["role": "user", "content": pair.userText])
+                }
                 payloadMessages.append(["role": "assistant", "content": [["type": "text", "text": pair.assistantText]]])
 
             case .round(let question, let reply):
@@ -1850,27 +1860,48 @@ enum AIClient {
 
         var historyContentByItem: [Int: Any] = [:]
         for idx in stride(from: projected.count - 1, through: 0, by: -1) {
-            guard case .round(let question, let reply) = projected[idx] else { continue }
-            var effectiveQuestion = question
-            if let recalledPrefix = reply.recalledMemory?.blockText, !recalledPrefix.isEmpty {
-                effectiveQuestion.content = effectiveQuestion.content.isEmpty
-                    ? recalledPrefix
-                    : "\(recalledPrefix)\n\n\(effectiveQuestion.content)"
-            }
-            let built = buildOpenAIUserTurn(
-                effectiveQuestion,
-                isHistory: true,
-                currentScope: currentScope,
-                allowFileBlocks: allowFileBlocks,
-                forceInlineImages: params.openAIForceInlineFallback,
-                fileBlockStyle: params.openAIFileBlockStyle,
-                rejectedFileIds: params.rejectedFileIds,
-                totalImageBudget: &totalImageBudget,
-                inlineImageBudget: &inlineImageBudget
-            )
-            usedFileBlocks = usedFileBlocks || built.usedFileBlock
-            if let content = built.content {
-                historyContentByItem[idx] = content
+            switch projected[idx] {
+            case .compaction(let span, let carriedFiles):
+                guard !carriedFiles.isEmpty else { continue }
+                let pair = ContextCompaction.toCompactionMessagePair(span, carriedFiles: carriedFiles)
+                let built = buildOpenAIUserTurn(
+                    ChatMessage(role: .user, content: pair.userText, files: carriedFiles),
+                    isHistory: true,
+                    currentScope: currentScope,
+                    allowFileBlocks: allowFileBlocks,
+                    forceInlineImages: params.openAIForceInlineFallback,
+                    fileBlockStyle: params.openAIFileBlockStyle,
+                    rejectedFileIds: params.rejectedFileIds,
+                    totalImageBudget: &totalImageBudget,
+                    inlineImageBudget: &inlineImageBudget
+                )
+                usedFileBlocks = usedFileBlocks || built.usedFileBlock
+                if let content = built.content {
+                    historyContentByItem[idx] = content
+                }
+
+            case .round(let question, let reply):
+                var effectiveQuestion = question
+                if let recalledPrefix = reply.recalledMemory?.blockText, !recalledPrefix.isEmpty {
+                    effectiveQuestion.content = effectiveQuestion.content.isEmpty
+                        ? recalledPrefix
+                        : "\(recalledPrefix)\n\n\(effectiveQuestion.content)"
+                }
+                let built = buildOpenAIUserTurn(
+                    effectiveQuestion,
+                    isHistory: true,
+                    currentScope: currentScope,
+                    allowFileBlocks: allowFileBlocks,
+                    forceInlineImages: params.openAIForceInlineFallback,
+                    fileBlockStyle: params.openAIFileBlockStyle,
+                    rejectedFileIds: params.rejectedFileIds,
+                    totalImageBudget: &totalImageBudget,
+                    inlineImageBudget: &inlineImageBudget
+                )
+                usedFileBlocks = usedFileBlocks || built.usedFileBlock
+                if let content = built.content {
+                    historyContentByItem[idx] = content
+                }
             }
         }
 
@@ -1884,9 +1915,9 @@ enum AIClient {
         }
         for (idx, item) in projected.enumerated() {
             switch item {
-            case .compaction(let span):
-                let pair = ContextCompaction.toCompactionMessagePair(span)
-                payloadMessages.append(["role": "user", "content": pair.userText])
+            case .compaction(let span, let carriedFiles):
+                let pair = ContextCompaction.toCompactionMessagePair(span, carriedFiles: carriedFiles)
+                payloadMessages.append(["role": "user", "content": historyContentByItem[idx] ?? pair.userText])
                 payloadMessages.append(["role": "assistant", "content": pair.assistantText])
 
             case .round(_, let reply):
@@ -2539,21 +2570,36 @@ enum AIClient {
 
         var historyPartsByItem: [Int: [[String: Any]]] = [:]
         for idx in stride(from: projected.count - 1, through: 0, by: -1) {
-            guard case .round(let question, let reply) = projected[idx] else { continue }
-            var effectiveQuestion = question
-            if let recalledPrefix = reply.recalledMemory?.blockText, !recalledPrefix.isEmpty {
-                effectiveQuestion.content = effectiveQuestion.content.isEmpty
-                    ? recalledPrefix
-                    : "\(recalledPrefix)\n\n\(effectiveQuestion.content)"
-            }
-            let built = buildGeminiUserParts(
-                effectiveQuestion,
-                isHistory: true,
-                remainingImages: &remainingImages,
-                remainingBytes: &remainingBytes
-            )
-            if !built.isEmpty {
-                historyPartsByItem[idx] = built
+            switch projected[idx] {
+            case .compaction(let span, let carriedFiles):
+                guard !carriedFiles.isEmpty else { continue }
+                let pair = ContextCompaction.toCompactionMessagePair(span, carriedFiles: carriedFiles)
+                let built = buildGeminiUserParts(
+                    ChatMessage(role: .user, content: pair.userText, files: carriedFiles),
+                    isHistory: true,
+                    remainingImages: &remainingImages,
+                    remainingBytes: &remainingBytes
+                )
+                if !built.isEmpty {
+                    historyPartsByItem[idx] = built
+                }
+
+            case .round(let question, let reply):
+                var effectiveQuestion = question
+                if let recalledPrefix = reply.recalledMemory?.blockText, !recalledPrefix.isEmpty {
+                    effectiveQuestion.content = effectiveQuestion.content.isEmpty
+                        ? recalledPrefix
+                        : "\(recalledPrefix)\n\n\(effectiveQuestion.content)"
+                }
+                let built = buildGeminiUserParts(
+                    effectiveQuestion,
+                    isHistory: true,
+                    remainingImages: &remainingImages,
+                    remainingBytes: &remainingBytes
+                )
+                if !built.isEmpty {
+                    historyPartsByItem[idx] = built
+                }
             }
         }
 
@@ -2572,9 +2618,9 @@ enum AIClient {
 
         for (idx, item) in projected.enumerated() {
             switch item {
-            case .compaction(let span):
-                let pair = ContextCompaction.toCompactionMessagePair(span)
-                appendTurn(role: "user", parts: [["text": pair.userText]])
+            case .compaction(let span, let carriedFiles):
+                let pair = ContextCompaction.toCompactionMessagePair(span, carriedFiles: carriedFiles)
+                appendTurn(role: "user", parts: historyPartsByItem[idx] ?? [["text": pair.userText]])
                 appendTurn(role: "model", parts: [["text": pair.assistantText]])
             case .round(_, let reply):
                 guard let userParts = historyPartsByItem[idx] else { continue }

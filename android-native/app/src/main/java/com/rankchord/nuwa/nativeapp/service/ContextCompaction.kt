@@ -2,6 +2,7 @@ package com.rankchord.nuwa.nativeapp.service
 
 import com.rankchord.nuwa.nativeapp.model.ChatMessage
 import com.rankchord.nuwa.nativeapp.model.CompactionSpan
+import com.rankchord.nuwa.nativeapp.model.FileAttachment
 import com.rankchord.nuwa.nativeapp.model.ReplyStatus
 import java.util.Locale
 import kotlin.math.ceil
@@ -48,7 +49,10 @@ data class ContextStats(
 )
 
 sealed class ProjectedContextItem {
-    data class Compaction(val span: CompactionSpan) : ProjectedContextItem()
+    data class Compaction(
+        val span: CompactionSpan,
+        val carriedFiles: List<FileAttachment> = emptyList(),
+    ) : ProjectedContextItem()
     data class Round(val round: ContextRound) : ProjectedContextItem()
 }
 
@@ -67,8 +71,12 @@ object ContextCompaction {
     const val PROTECTED_TAIL_ROUNDS = 8
     const val AUTO_COMPACT_UNCOMPACTED_ROUNDS = 20
     const val AUTO_COMPACT_TOKEN_THRESHOLD = 28_000
+    const val AUTO_COMPACT_INCREMENTAL_TOKEN_THRESHOLD = 24_000
+    const val AUTO_COMPACT_EMERGENCY_TOTAL_TOKENS = 64_000
     const val PROACTIVE_1M_TOKEN_THRESHOLD = 31_000
-    const val AUTO_MIN_COMPACTABLE_ROUNDS = 6
+    const val PROACTIVE_1M_RELEASE_TOKEN_THRESHOLD = 27_000
+    const val AUTO_MIN_COMPACTABLE_ROUNDS = 10
+    const val AUTO_EMERGENCY_MIN_COMPACTABLE_ROUNDS = 6
     const val MAX_COMPACT_ROUNDS_PER_SPAN = 25
     const val MAX_COMPACT_TOKENS_PER_SPAN = 26_000
     const val BATCH_MAX_ROUNDS_PER_SPAN = 40
@@ -82,6 +90,27 @@ object ContextCompaction {
     const val HANDOFF_TAIL_ROUNDS_WITH_MEMORY = 4
     const val HANDOFF_TAIL_ROUNDS_NO_MEMORY = 6
     const val STALE_USAGE_RATIO_THRESHOLD = 0.3
+    const val MAX_CARRIED_COMPACTION_DOCS = 4
+    const val MAX_CARRIED_COMPACTION_IMAGES = 6
+    const val MAX_CARRIED_PLAIN_TEXT_DOC_BYTES = 40L * 1024L
+    const val MAX_CARRIED_RULE_TEXT_DOC_BYTES = 80L * 1024L
+    const val MAX_CARRIED_RICH_DOC_BYTES = 5L * 1024L * 1024L
+    const val MAX_COMPACTION_ATTACHMENT_CHARS_PER_FILE = 6_000
+    const val MAX_COMPACTION_ATTACHMENT_CHARS_PER_CHUNK = 16_000
+
+    private val RULE_ATTACHMENT_SIGNAL_REGEX = Regex(
+        """格式|规则|要求|设定|人设|模板|注意事项|禁忌|文风|字数|环境描写|对话|提示词|指令|世界观|角色卡|背景|大纲|禁止|必须|不要|切记|规范|遵守|strict|rule|format|prompt|style|guideline""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val RULE_REPLY_ACK_REGEX = Regex(
+        """明白|收到|好的|严格遵守|严格按照|遵循|按照.{0,8}格式|记住|规则|要求|设定|环境描写|已了解"""
+    )
+    private val HASH_PREFIX_REGEX = Regex("""^([0-9a-fA-F]{24,64})(?:_|\.)""")
+    private val PLAIN_TEXT_DOC_EXTS = setOf(
+        "txt", "md", "markdown", "mkd", "json", "json5", "jsonl", "csv", "tsv",
+        "yaml", "yml", "toml", "ini", "cfg", "conf", "log", "xml", "html", "htm",
+        "srt", "vtt", "rst", "adoc", "org",
+    )
 
     private val CREATIVE_SCENE_REGEX = Regex(
         """角色扮演|扮演|人设|世界观|小说|剧情|伏笔|口癖|第一章|第一卷|章节|主控|设定|修仙|穿越|重生|「[^」]{2,}」|『[^』]{2,}』|(?:他|她)[^。\n]{0,12}(?:说道|低声|轻笑|皱眉|冷声|问道)"""
@@ -285,9 +314,12 @@ object ContextCompaction {
                 }
             }
         }
+        var uncompactedTokens = 0
         for (i in rounds.indices) {
             if (!coveredFlags[i]) {
-                projectedTokens += estimateRoundTokens(rounds[i])
+                val rt = estimateRoundTokens(rounds[i])
+                projectedTokens += rt
+                uncompactedTokens += rt
             }
         }
 
@@ -319,8 +351,18 @@ object ContextCompaction {
         val autoRanges = uncoveredRanges(rounds.size, coveredFlags, PROTECTED_TAIL_ROUNDS)
             .filter { (s, e) -> (e - s + 1) >= MANUAL_MIN_COMPACTABLE_ROUNDS }
         val autoCompactableTotal = autoRanges.sumOf { (s, e) -> e - s + 1 }
-        val shouldAuto = (uncompactedCount >= AUTO_COMPACT_UNCOMPACTED_ROUNDS || effectiveTokens >= AUTO_COMPACT_TOKEN_THRESHOLD) &&
-            autoCompactableTotal >= AUTO_MIN_COMPACTABLE_ROUNDS
+        val autoTokenTriggered = if (active.isEmpty()) {
+            effectiveTokens >= AUTO_COMPACT_TOKEN_THRESHOLD
+        } else {
+            uncompactedTokens >= AUTO_COMPACT_INCREMENTAL_TOKEN_THRESHOLD
+        }
+        val shouldAuto = (
+            (uncompactedCount >= AUTO_COMPACT_UNCOMPACTED_ROUNDS || autoTokenTriggered) &&
+                autoCompactableTotal >= AUTO_MIN_COMPACTABLE_ROUNDS
+            ) || (
+            effectiveTokens >= AUTO_COMPACT_EMERGENCY_TOTAL_TOKENS &&
+                autoCompactableTotal >= AUTO_EMERGENCY_MIN_COMPACTABLE_ROUNDS
+            )
 
         return ContextStats(
             totalRounds = rounds.size,
@@ -357,6 +399,7 @@ object ContextCompaction {
         visibleMessages: List<ChatMessage>,
         compactions: List<CompactionSpan>?,
         isAuto: Boolean,
+        compactionsUpdatedAt: Long? = null,
     ): List<CompactionTarget> {
         val rounds = contextRounds(visibleMessages)
         val active = resolveActiveCompactions(rounds, compactions)
@@ -372,14 +415,13 @@ object ContextCompaction {
         }
         val uncompactedCount = rounds.size - compactedCount
         var remainingUncompacted = uncompactedCount
-        var remainingProjectedTokens = active.sumOf { it.span.summaryTokensEstimate } +
-            rounds.indices.sumOf { idx -> if (!covered[idx]) estimateRoundTokens(rounds[idx]) else 0 }
-        if (isAuto &&
-            remainingUncompacted < AUTO_COMPACT_UNCOMPACTED_ROUNDS &&
-            remainingProjectedTokens < AUTO_COMPACT_TOKEN_THRESHOLD
-        ) {
+        var remainingUncompactedTokens = rounds.indices.sumOf { idx -> if (!covered[idx]) estimateRoundTokens(rounds[idx]) else 0 }
+        var remainingProjectedTokens = active.sumOf { it.span.summaryTokensEstimate } + remainingUncompactedTokens
+        val statsForAuto = if (isAuto) inspectContextStats(visibleMessages, compactions, compactionsUpdatedAt) else null
+        if (isAuto && statsForAuto?.shouldAutoCompact != true) {
             return emptyList()
         }
+        var remainingEffectiveTokens = statsForAuto?.effectiveTokens ?: remainingProjectedTokens
 
         val tailKeep = if (isAuto || uncompactedCount >= 10) PROTECTED_TAIL_ROUNDS else MANUAL_MIN_TAIL_ROUNDS
         val ranges = uncoveredRanges(rounds.size, covered, tailKeep)
@@ -425,10 +467,15 @@ object ContextCompaction {
                     )
                 )
                 remainingUncompacted = (remainingUncompacted - slice.size).coerceAtLeast(0)
+                remainingUncompactedTokens = (remainingUncompactedTokens - tokens).coerceAtLeast(0)
                 remainingProjectedTokens = (remainingProjectedTokens - tokens + 900).coerceAtLeast(0)
+                remainingEffectiveTokens = (remainingEffectiveTokens - tokens + 900).coerceAtLeast(0)
+                val stillNeedsAutoTokens =
+                    remainingUncompactedTokens >= AUTO_COMPACT_INCREMENTAL_TOKEN_THRESHOLD ||
+                        remainingEffectiveTokens >= AUTO_COMPACT_EMERGENCY_TOTAL_TOKENS
                 if (isAuto &&
                     remainingUncompacted < AUTO_COMPACT_UNCOMPACTED_ROUNDS &&
-                    remainingProjectedTokens < AUTO_COMPACT_TOKEN_THRESHOLD
+                    !stillNeedsAutoTokens
                 ) {
                     break@outer
                 }
@@ -479,8 +526,8 @@ object ContextCompaction {
         你必须严格遵守以下规则：
         1. 忠实原文：严禁编造、脑补对话中未发生的事件、台词或心理活动。
         2. 保留专有名词：所有人名、昵称、地名、组织、招式、道具、特定称呼与角色口癖必须原样保留。
-        3. 双轨保真：既要提炼不可丢失的核心设定与人设锚点，也要按时间顺序记录剧情脉络与状态变更。
-        4. 增量不重复：若提供了既有记忆，仅总结本次新增片段，不要重复抄写未变化的内容。
+        3. 硬性规则零损耗：用户提出的任何格式规范、对话排版、环境/心理描写要求、字数或次数限制、人称视角、写作禁忌及附件中的规则，无论出现在开篇还是对话中途，必须逐条原样保留，严禁省略、合并或模糊概括。
+        4. 增量不重复（硬性规则除外）：若提供了既有记忆，剧情与状态仅总结本次新增片段，不要重复抄写未变化剧情；但本段出现或重申的任何格式、篇幅、禁忌等硬性写作约束仍须完整保留。
         5. 直接输出记忆档案正文，不要输出任何开场白或元解释。
         """.trimIndent()
     } else {
@@ -488,24 +535,55 @@ object ContextCompaction {
         你是一位严谨的对话上下文整理助手，擅长为长对话（日常咨询、学习、分析、技术协作等）提炼高保真、低冗余的阶段记忆。
         你必须严格遵守以下规则：
         1. 忠实原文：严禁编造对话中未出现的结论、数字、参数或事实。
-        2. 保留关键信息：人名、项目名、文件路径、代码标识、明确的数字/日期/偏好与约束条件必须原样保留。
-        3. 增量不重复：若提供了既有记忆，仅总结本次新增片段，不要重复抄写未变化的内容。
+        2. 硬性规则零损耗：人名、项目名、文件路径、代码标识、明确的数字/日期、输出格式规范、字数/次数约束及附件里的要求，无论出现在开篇还是中途，必须逐条原样保留。
+        3. 增量不重复（硬性规范除外）：若提供了既有记忆，仅总结本次新增片段，不要重复抄写未变化内容；但本段出现或重申的输出格式与硬性约束必须完整保留。
         4. 高信息密度：删去客套寒暄与重复解释，保留目标、已定结论、关键依据与待办事项。
         5. 直接输出整理后的正文，不要输出任何开场白或元解释。
         """.trimIndent()
     }
 
-    fun buildCompactionUserPrompt(scene: CompactionScene, target: CompactionTarget): String {
+    fun buildCompactionUserPrompt(
+        scene: CompactionScene,
+        target: CompactionTarget,
+        attachmentTextResolver: ((FileAttachment) -> String?)? = null,
+    ): String {
         val sections = mutableListOf<String>()
         if (target.previousSummaries.isNotEmpty()) {
             val prev = target.previousSummaries.joinToString("\n\n") { "[${it.title}]\n${it.summary}" }
-            sections.add("【既有记忆（仅供参考，请勿重复抄写未变化内容）】\n$prev")
+            sections.add("【既有记忆（仅供参考，请勿重复抄写未变化剧情；若本段重申或补充了硬性格式/写作规则仍须完整记录）】\n$prev")
         }
         val start1 = target.startRoundIndex + 1
         val end1 = target.endRoundIndex + 1
         val isOpeningBlock = start1 == 1
+        var remainingAttachmentBudget = MAX_COMPACTION_ATTACHMENT_CHARS_PER_CHUNK
         val transcript = target.rounds.mapIndexed { idx, r ->
-            val userText = r.question.content.trim().ifEmpty { "（附件消息）" }
+            val rawUserText = r.question.content.trim()
+            val attachmentNotes = buildList {
+                for (f in r.question.files) {
+                    if (!f.isImage && attachmentTextResolver != null && remainingAttachmentBudget > 256) {
+                        val extracted = runCatching { attachmentTextResolver(f) }.getOrNull()?.trim().orEmpty()
+                        if (extracted.isNotEmpty()) {
+                            val cap = min(MAX_COMPACTION_ATTACHMENT_CHARS_PER_FILE, remainingAttachmentBudget)
+                            val clamped = if (extracted.length <= cap) extracted else extracted.take(cap) + "\n...[已截断]"
+                            remainingAttachmentBudget = (remainingAttachmentBudget - clamped.length).coerceAtLeast(0)
+                            add("【附带文档：《${f.name}》内容】\n$clamped")
+                            continue
+                        }
+                    }
+                    if (f.isImage) {
+                        add("【附带图片：《${f.name}》（原图已随记忆保留，请结合对话记录其中提及的规则或要点）】")
+                    } else {
+                        add("【附带文档：《${f.name}》（原文件已随记忆保留，请结合对话记录其中提及的规则或要点）】")
+                    }
+                }
+            }
+            val userText = buildString {
+                if (rawUserText.isNotEmpty()) append(rawUserText)
+                if (attachmentNotes.isNotEmpty()) {
+                    if (isNotEmpty()) append("\n\n")
+                    append(attachmentNotes.joinToString("\n\n"))
+                }
+            }.ifEmpty { "（附件消息）" }
             val replyText = r.reply.fullTextContent.trim()
             "--- 第 ${start1 + idx} 轮 ---\n【用户】\n$userText\n\n【助手】\n$replyText"
         }.joinToString("\n\n")
@@ -519,6 +597,8 @@ object ContextCompaction {
             }
             """
             请按以下结构输出整理后的记忆档案（无内容的条目可省略）：
+            ### 0. 硬性格式、篇幅与写作约束（逐条原样保留对话及附件中的对话格式、环境描写、字数/次数限制、视角与禁忌，无论首段或中途补发均禁止省略或改写）
+            - ...
             ### 1. 核心设定与人设锚点$anchorHint
             - ...
             ### 2. 剧情脉络
@@ -541,6 +621,8 @@ object ContextCompaction {
             }
             """
             请按以下结构输出整理后的阶段记忆（无内容的条目可省略）：
+            ### 0. 硬性格式、输出规范与约束（逐条原样保留对话及附件中的格式模板、字数/次数限制与禁止项，无论首段或中途补发均禁止省略或改写）
+            - ...
             ### 1. 核心目标与约束偏好$goalHint
             - ...
             ### 2. 已确认的结论与关键事实
@@ -570,19 +652,139 @@ object ContextCompaction {
         return cleanSummary to keywords
     }
 
+    private data class CarriedAttachmentCandidate(
+        val spanIndex: Int,
+        val roundIndex: Int,
+        val fileOrder: Int,
+        val priority: Int,
+        val file: FileAttachment,
+    )
+
+    private fun attachmentDedupKey(file: FileAttachment): String {
+        val local = file.localFileName?.trim().orEmpty()
+        if (local.isNotEmpty()) {
+            val hashMatch = HASH_PREFIX_REGEX.find(local)
+            if (hashMatch != null) {
+                return "hash:${hashMatch.groupValues[1].lowercase(Locale.ROOT)}"
+            }
+        }
+        return "meta:${file.name.trim().lowercase(Locale.ROOT)}:${file.size}"
+    }
+
+    private fun isEligibleCarriedDoc(file: FileAttachment, priority: Int): Boolean {
+        val ext = file.name.substringAfterLast('.', "").lowercase(Locale.ROOT)
+        if (ext in PLAIN_TEXT_DOC_EXTS) {
+            val limit = if (priority >= 3) MAX_CARRIED_RULE_TEXT_DOC_BYTES else MAX_CARRIED_PLAIN_TEXT_DOC_BYTES
+            return file.size <= 0L || file.size <= limit
+        }
+        return file.size <= 0L || file.size <= MAX_CARRIED_RICH_DOC_BYTES
+    }
+
+    /**
+     * Deterministically selects bounded rule/reference attachments (files + images) from active
+     * compacted spans to carry forward in context. Purely depends on compacted spans (never on
+     * uncompacted tail), preserving 100% DeepSeek Prefix Cache immutability across turns while
+     * immediately rescuing already-compacted sessions with zero schema migration.
+     */
+    fun selectCarriedAttachmentsBySpan(
+        rounds: List<ContextRound>,
+        active: List<ResolvedCompactionSpan>,
+    ): Map<Int, List<FileAttachment>> {
+        if (active.isEmpty() || rounds.isEmpty()) return emptyMap()
+        val dedupedDocs = LinkedHashMap<String, CarriedAttachmentCandidate>()
+        val dedupedImgs = LinkedHashMap<String, CarriedAttachmentCandidate>()
+
+        for (spanIdx in active.indices) {
+            val resolved = active[spanIdx]
+            for (rIdx in resolved.startRoundIndex..resolved.endRoundIndex) {
+                val round = rounds.getOrNull(rIdx) ?: continue
+                val files = round.question.files
+                if (files.isEmpty()) continue
+                val qTrim = round.question.content.trim()
+                val replyHead = round.reply.fullTextContent.trim().take(320)
+                val roundPriority = when {
+                    RULE_ATTACHMENT_SIGNAL_REGEX.containsMatchIn(qTrim) -> 3
+                    rIdx < 3 -> 2
+                    qTrim.length <= 40 && RULE_REPLY_ACK_REGEX.containsMatchIn(replyHead) -> 2
+                    else -> 1
+                }
+                for (fIdx in files.indices) {
+                    val f = files[fIdx]
+                    val filePriority = if (RULE_ATTACHMENT_SIGNAL_REGEX.containsMatchIn(f.name)) 3 else roundPriority
+                    if (!f.isImage && !isEligibleCarriedDoc(f, filePriority)) continue
+                    val key = attachmentDedupKey(f)
+                    val map = if (f.isImage) dedupedImgs else dedupedDocs
+                    val prev = map[key]
+                    val mergedPriority = if (prev != null) max(prev.priority, filePriority) else filePriority
+                    // Keep the LATEST occurrence so updated/resent rules sit closest to the tail
+                    map[key] = CarriedAttachmentCandidate(
+                        spanIndex = spanIdx,
+                        roundIndex = rIdx,
+                        fileOrder = fIdx,
+                        priority = mergedPriority,
+                        file = f,
+                    )
+                }
+            }
+        }
+
+        if (dedupedDocs.isEmpty() && dedupedImgs.isEmpty()) return emptyMap()
+
+        val rankComparator = compareByDescending<CarriedAttachmentCandidate> { it.priority }
+            .thenByDescending { it.roundIndex }
+            .thenByDescending { it.fileOrder }
+        val chosenDocs = dedupedDocs.values.sortedWith(rankComparator).take(MAX_CARRIED_COMPACTION_DOCS)
+        val chosenImgs = dedupedImgs.values.sortedWith(rankComparator).take(MAX_CARRIED_COMPACTION_IMAGES)
+
+        val buckets = HashMap<Int, MutableList<CarriedAttachmentCandidate>>()
+        for (c in chosenDocs) buckets.getOrPut(c.spanIndex) { mutableListOf() }.add(c)
+        for (c in chosenImgs) buckets.getOrPut(c.spanIndex) { mutableListOf() }.add(c)
+
+        val result = HashMap<Int, List<FileAttachment>>(buckets.size)
+        for ((sIdx, list) in buckets) {
+            list.sortWith(compareBy<CarriedAttachmentCandidate> { it.roundIndex }.thenBy { it.fileOrder })
+            result[sIdx] = list.map { it.file }
+        }
+        return result
+    }
+
+    fun shouldRelease1MMode(
+        effectiveTokens: Int,
+        questionTokens: Int,
+        projectedItems: List<ProjectedContextItem>,
+    ): Boolean {
+        if (effectiveTokens + questionTokens >= PROACTIVE_1M_RELEASE_TOKEN_THRESHOLD) return false
+        for (item in projectedItems) {
+            if (item is ProjectedContextItem.Compaction) {
+                if (item.carriedFiles.any { !it.isImage && it.size > MAX_CARRIED_PLAIN_TEXT_DOC_BYTES }) {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+
     fun projectContextItems(
         visibleMessages: List<ChatMessage>,
         compactions: List<CompactionSpan>?,
     ): List<ProjectedContextItem> {
         val rounds = contextRounds(visibleMessages)
         val active = resolveActiveCompactions(rounds, compactions)
-        val byStart = active.associateBy { it.startRoundIndex }
+        if (active.isEmpty()) {
+            return rounds.map { ProjectedContextItem.Round(it) }
+        }
+        val carriedBySpanIdx = selectCarriedAttachmentsBySpan(rounds, active)
+        val byStart = HashMap<Int, Pair<ResolvedCompactionSpan, Int>>(active.size * 2)
+        active.forEachIndexed { sIdx, resolved ->
+            byStart[resolved.startRoundIndex] = resolved to sIdx
+        }
         val items = mutableListOf<ProjectedContextItem>()
         var i = 0
         while (i < rounds.size) {
-            val resolved = byStart[i]
-            if (resolved != null) {
-                items.add(ProjectedContextItem.Compaction(resolved.span))
+            val hit = byStart[i]
+            if (hit != null) {
+                val (resolved, sIdx) = hit
+                items.add(ProjectedContextItem.Compaction(resolved.span, carriedBySpanIdx[sIdx].orEmpty()))
                 i = resolved.endRoundIndex + 1
             } else {
                 items.add(ProjectedContextItem.Round(rounds[i]))
@@ -592,8 +794,17 @@ object ContextCompaction {
         return items
     }
 
-    fun toCompactionMessagePair(span: CompactionSpan): Pair<String, String> {
-        val user = "<context_memory title=\"${span.title}\" rounds=\"${span.coveredRounds}\">\n${span.summary.trim()}\n</context_memory>\n以上是此前已整理的对话记忆，请严格遵循其中的设定、事实、约束与上下文状态，自然承接后续对话。"
+    fun toCompactionMessagePair(
+        span: CompactionSpan,
+        carriedFiles: List<FileAttachment> = emptyList(),
+    ): Pair<String, String> {
+        val footer = if (carriedFiles.isEmpty()) {
+            "以上是此前已整理的对话记忆，请严格遵循其中的设定、事实、约束与上下文状态，自然承接后续对话。"
+        } else {
+            val names = carriedFiles.joinToString("、") { it.name }
+            "以上是此前已整理的对话记忆，并随本段原样保留了此前发送的规则/参考附件（$names）。请严格遵循记忆与附件中的格式规范、字数/篇幅要求、设定、禁忌与上下文状态，自然承接后续对话。"
+        }
+        val user = "<context_memory title=\"${span.title}\" rounds=\"${span.coveredRounds}\">\n${span.summary.trim()}\n</context_memory>\n$footer"
         val assistant = "已载入此前记忆，我将保持上下文与设定连贯继续。"
         return user to assistant
     }

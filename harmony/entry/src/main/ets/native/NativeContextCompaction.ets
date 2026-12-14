@@ -1,6 +1,10 @@
 import { util } from '@kit.ArkTS';
+import { extractNativeWordXmlPlainText } from './NativeBackupZip';
 import { nativeArchivedReplyTemplate } from './NativeChatBackup';
+import { NativeAttachment } from './NativeChatAttachments';
 import { NativeChatClient, NativeChatConfig, NativeChatMessage, NativeModelError } from './NativeChatClient';
+
+export { extractNativeWordXmlPlainText };
 import {
   copyCompactionSpan,
   NativeCompactionSpan,
@@ -27,6 +31,7 @@ export interface NativeResolvedCompaction {
 export interface NativeProjectedContextItem {
   kind: 'compaction' | 'round';
   span?: NativeCompactionSpan;
+  carriedFiles?: NativeAttachment[];
   round?: NativeContextRound;
 }
 
@@ -49,6 +54,7 @@ export interface NativeContextStats {
   disabledCompactions: NativeResolvedCompaction[];
   compactedRounds: number;
   uncompactedCount: number;
+  uncompactedTokens: number;
   effectiveTokens: number;
   estimatedProjectedTokens: number;
   pressure: number;
@@ -121,11 +127,28 @@ export interface NativeCompactionMessagePair {
   assistantText: string;
 }
 
+interface CarriedAttachmentCandidate {
+  spanIndex: number;
+  roundIndex: number;
+  fileOrder: number;
+  priority: number;
+  file: NativeAttachment;
+}
+
+interface ProjectedSpanHit {
+  resolved: NativeResolvedCompaction;
+  spanIndex: number;
+}
+
 export const PROTECTED_TAIL_ROUNDS: number = 8;
 export const AUTO_COMPACT_UNCOMPACTED_ROUNDS: number = 20;
 export const AUTO_COMPACT_TOKEN_THRESHOLD: number = 28_000;
+export const AUTO_COMPACT_INCREMENTAL_TOKEN_THRESHOLD: number = 24_000;
+export const AUTO_COMPACT_EMERGENCY_TOTAL_TOKENS: number = 64_000;
 export const PROACTIVE_1M_TOKEN_THRESHOLD: number = 31_000;
-export const AUTO_MIN_COMPACTABLE_ROUNDS: number = 6;
+export const PROACTIVE_1M_RELEASE_TOKEN_THRESHOLD: number = 27_000;
+export const AUTO_MIN_COMPACTABLE_ROUNDS: number = 10;
+export const AUTO_EMERGENCY_MIN_COMPACTABLE_ROUNDS: number = 6;
 export const MAX_COMPACT_ROUNDS_PER_SPAN: number = 25;
 export const MAX_COMPACT_TOKENS_PER_SPAN: number = 26_000;
 export const BATCH_MAX_ROUNDS_PER_SPAN: number = 40;
@@ -139,6 +162,23 @@ export const MAX_HANDOFF_CHARS: number = 36_000;
 export const HANDOFF_TAIL_ROUNDS_WITH_MEMORY: number = 4;
 export const HANDOFF_TAIL_ROUNDS_NO_MEMORY: number = 6;
 export const STALE_USAGE_RATIO_THRESHOLD: number = 0.3;
+export const MAX_CARRIED_COMPACTION_DOCS: number = 4;
+export const MAX_CARRIED_COMPACTION_IMAGES: number = 6;
+export const MAX_CARRIED_PLAIN_TEXT_DOC_BYTES: number = 40 * 1024;
+export const MAX_CARRIED_RULE_TEXT_DOC_BYTES: number = 80 * 1024;
+export const MAX_CARRIED_RICH_DOC_BYTES: number = 5 * 1024 * 1024;
+export const MAX_COMPACTION_ATTACHMENT_CHARS_PER_FILE: number = 6_000;
+export const MAX_COMPACTION_ATTACHMENT_CHARS_PER_CHUNK: number = 16_000;
+
+const RULE_ATTACHMENT_SIGNAL_REGEX: RegExp =
+  /格式|规则|要求|设定|人设|模板|注意事项|禁忌|文风|字数|环境描写|对话|提示词|指令|世界观|角色卡|背景|大纲|禁止|必须|不要|切记|规范|遵守|strict|rule|format|prompt|style|guideline/i;
+const RULE_REPLY_ACK_REGEX: RegExp =
+  /明白|收到|好的|严格遵守|严格按照|遵循|按照.{0,8}格式|记住|规则|要求|设定|环境描写|已了解/;
+const PLAIN_TEXT_DOC_EXTS: Set<string> = new Set<string>([
+  'txt', 'md', 'markdown', 'mkd', 'json', 'json5', 'jsonl', 'csv', 'tsv',
+  'yaml', 'yml', 'toml', 'ini', 'cfg', 'conf', 'log', 'xml', 'html', 'htm',
+  'srt', 'vtt', 'rst', 'adoc', 'org',
+]);
 
 const MAX_RECALL_QUERY_SAMPLE_CHARS: number = 800;
 const MAX_RECALL_TERMS: number = 96;
@@ -168,16 +208,16 @@ const SYSTEM_PROMPT_CREATIVE: string =
   '你必须严格遵守以下规则：\n' +
   '1. 忠实原文：严禁编造、脑补对话中未发生的事件、台词或心理活动。\n' +
   '2. 保留专有名词：所有人名、昵称、地名、组织、招式、道具、特定称呼与角色口癖必须原样保留。\n' +
-  '3. 双轨保真：既要提炼不可丢失的核心设定与人设锚点，也要按时间顺序记录剧情脉络与状态变更。\n' +
-  '4. 增量不重复：若提供了既有记忆，仅总结本次新增片段，不要重复抄写未变化的内容。\n' +
+  '3. 硬性规则零损耗：用户提出的任何格式规范、对话排版、环境/心理描写要求、字数或次数限制、人称视角、写作禁忌及附件中的规则，无论出现在开篇还是对话中途，必须逐条原样保留，严禁省略、合并或模糊概括。\n' +
+  '4. 增量不重复（硬性规则除外）：若提供了既有记忆，剧情与状态仅总结本次新增片段，不要重复抄写未变化剧情；但本段出现或重申的任何格式、篇幅、禁忌等硬性写作约束仍须完整保留。\n' +
   '5. 直接输出记忆档案正文，不要输出任何开场白或元解释。';
 
 const SYSTEM_PROMPT_GENERAL: string =
   '你是一位严谨的对话上下文整理助手，擅长为长对话（日常咨询、学习、分析、技术协作等）提炼高保真、低冗余的阶段记忆。\n' +
   '你必须严格遵守以下规则：\n' +
   '1. 忠实原文：严禁编造对话中未出现的结论、数字、参数或事实。\n' +
-  '2. 保留关键信息：人名、项目名、文件路径、代码标识、明确的数字/日期/偏好与约束条件必须原样保留。\n' +
-  '3. 增量不重复：若提供了既有记忆，仅总结本次新增片段，不要重复抄写未变化的内容。\n' +
+  '2. 硬性规则零损耗：人名、项目名、文件路径、代码标识、明确的数字/日期、输出格式规范、字数/次数约束及附件里的要求，无论出现在开篇还是中途，必须逐条原样保留。\n' +
+  '3. 增量不重复（硬性规范除外）：若提供了既有记忆，仅总结本次新增片段，不要重复抄写未变化内容；但本段出现或重申的输出格式与硬性约束必须完整保留。\n' +
   '4. 高信息密度：删去客套寒暄与重复解释，保留目标、已定结论、关键依据与待办事项。\n' +
   '5. 直接输出整理后的正文，不要输出任何开场白或元解释。';
 
@@ -188,6 +228,7 @@ export function emptyNativeContextStats(): NativeContextStats {
     disabledCompactions: [],
     compactedRounds: 0,
     uncompactedCount: 0,
+    uncompactedTokens: 0,
     effectiveTokens: 0,
     estimatedProjectedTokens: 0,
     pressure: 0,
@@ -430,6 +471,132 @@ export function resolveDisabledNativeCompactions(rounds: NativeContextRound[],
   return disabled;
 }
 
+function attachmentExtensionLower(name: string): string {
+  const dot = name.lastIndexOf('.');
+  return dot >= 0 && dot < name.length - 1 ? name.slice(dot + 1).toLowerCase() : '';
+}
+
+function attachmentDedupKey(file: NativeAttachment): string {
+  return `meta:${file.name.trim().toLowerCase()}:${file.size}`;
+}
+
+function isEligibleCarriedNativeDoc(file: NativeAttachment, priority: number): boolean {
+  const ext = attachmentExtensionLower(file.name);
+  if (PLAIN_TEXT_DOC_EXTS.has(ext)) {
+    const limit = priority >= 3 ? MAX_CARRIED_RULE_TEXT_DOC_BYTES : MAX_CARRIED_PLAIN_TEXT_DOC_BYTES;
+    return file.size <= 0 || file.size <= limit;
+  }
+  return file.size <= 0 || file.size <= MAX_CARRIED_RICH_DOC_BYTES;
+}
+
+export function selectCarriedNativeAttachmentsBySpan(
+  rounds: NativeContextRound[],
+  active: NativeResolvedCompaction[]
+): Map<number, NativeAttachment[]> {
+  const result = new Map<number, NativeAttachment[]>();
+  if (active.length === 0 || rounds.length === 0) return result;
+  const dedupedDocs = new Map<string, CarriedAttachmentCandidate>();
+  const dedupedImgs = new Map<string, CarriedAttachmentCandidate>();
+
+  for (let spanIdx = 0; spanIdx < active.length; spanIdx++) {
+    const resolved = active[spanIdx];
+    const upper = Math.min(resolved.endRoundIndex, rounds.length - 1);
+    for (let rIdx = resolved.startRoundIndex; rIdx <= upper; rIdx++) {
+      const round = rounds[rIdx];
+      const files = round.question.files;
+      if (!files || files.length === 0) continue;
+      const qTrim = round.question.content.trim();
+      const replyHead = assistantContextText(round.reply).trim().slice(0, 320);
+      let roundPriority = 1;
+      if (RULE_ATTACHMENT_SIGNAL_REGEX.test(qTrim)) {
+        roundPriority = 3;
+      } else if (rIdx < 3) {
+        roundPriority = 2;
+      } else if (qTrim.length <= 40 && RULE_REPLY_ACK_REGEX.test(replyHead)) {
+        roundPriority = 2;
+      }
+      for (let fIdx = 0; fIdx < files.length; fIdx++) {
+        const f = files[fIdx];
+        const filePriority = RULE_ATTACHMENT_SIGNAL_REGEX.test(f.name) ? 3 : roundPriority;
+        if (!f.isImage && !isEligibleCarriedNativeDoc(f, filePriority)) continue;
+        const key = attachmentDedupKey(f);
+        const map = f.isImage ? dedupedImgs : dedupedDocs;
+        const prev = map.get(key);
+        const mergedPriority = prev !== undefined ? Math.max(prev.priority, filePriority) : filePriority;
+        map.set(key, {
+          spanIndex: spanIdx,
+          roundIndex: rIdx,
+          fileOrder: fIdx,
+          priority: mergedPriority,
+          file: f,
+        });
+      }
+    }
+  }
+
+  if (dedupedDocs.size === 0 && dedupedImgs.size === 0) return result;
+
+  const rankCompare = (lhs: CarriedAttachmentCandidate, rhs: CarriedAttachmentCandidate): number => {
+    if (lhs.priority !== rhs.priority) return rhs.priority - lhs.priority;
+    if (lhs.roundIndex !== rhs.roundIndex) return rhs.roundIndex - lhs.roundIndex;
+    return rhs.fileOrder - lhs.fileOrder;
+  };
+
+  const docList: CarriedAttachmentCandidate[] = Array.from(dedupedDocs.values()).sort(rankCompare);
+  const imgList: CarriedAttachmentCandidate[] = Array.from(dedupedImgs.values()).sort(rankCompare);
+  const chosenDocs = docList.slice(0, MAX_CARRIED_COMPACTION_DOCS);
+  const chosenImgs = imgList.slice(0, MAX_CARRIED_COMPACTION_IMAGES);
+
+  const buckets = new Map<number, CarriedAttachmentCandidate[]>();
+  for (const c of chosenDocs) {
+    let arr = buckets.get(c.spanIndex);
+    if (!arr) {
+      arr = [];
+      buckets.set(c.spanIndex, arr);
+    }
+    arr.push(c);
+  }
+  for (const c of chosenImgs) {
+    let arr = buckets.get(c.spanIndex);
+    if (!arr) {
+      arr = [];
+      buckets.set(c.spanIndex, arr);
+    }
+    arr.push(c);
+  }
+
+  buckets.forEach((list: CarriedAttachmentCandidate[], sIdx: number): void => {
+    list.sort((a: CarriedAttachmentCandidate, b: CarriedAttachmentCandidate): number => {
+      if (a.roundIndex !== b.roundIndex) return a.roundIndex - b.roundIndex;
+      return a.fileOrder - b.fileOrder;
+    });
+    const ordered: NativeAttachment[] = [];
+    for (const c of list) {
+      ordered.push(c.file);
+    }
+    result.set(sIdx, ordered);
+  });
+  return result;
+}
+
+export function shouldReleaseNative1MMode(
+  effectiveTokens: number,
+  questionTokens: number,
+  projectedItems: NativeProjectedContextItem[]
+): boolean {
+  if (effectiveTokens + questionTokens >= PROACTIVE_1M_RELEASE_TOKEN_THRESHOLD) return false;
+  for (const item of projectedItems) {
+    if (item.kind === 'compaction' && item.carriedFiles && item.carriedFiles.length > 0) {
+      for (const f of item.carriedFiles) {
+        if (!f.isImage && f.size > MAX_CARRIED_PLAIN_TEXT_DOC_BYTES) {
+          return false;
+        }
+      }
+    }
+  }
+  return true;
+}
+
 export function projectNativeContextItems(session: NativeConversation | undefined,
   pathOverride?: NativeConversationMessage[]): NativeProjectedContextItem[] {
   const rounds = extractNativeContextRounds(session, pathOverride);
@@ -440,17 +607,23 @@ export function projectNativeContextItems(session: NativeConversation | undefine
       round: round,
     }));
   }
-  const byStart = new Map<number, NativeResolvedCompaction>();
-  for (const item of active) {
-    byStart.set(item.startRoundIndex, item);
+  const carriedBySpanIdx = selectCarriedNativeAttachmentsBySpan(rounds, active);
+  const byStart = new Map<number, ProjectedSpanHit>();
+  for (let sIdx = 0; sIdx < active.length; sIdx++) {
+    byStart.set(active[sIdx].startRoundIndex, { resolved: active[sIdx], spanIndex: sIdx });
   }
   const projected: NativeProjectedContextItem[] = [];
   let i = 0;
   while (i < rounds.length) {
     const hit = byStart.get(i);
     if (hit) {
-      projected.push({ kind: 'compaction', span: hit.span });
-      i = hit.endRoundIndex + 1;
+      const carried = carriedBySpanIdx.get(hit.spanIndex);
+      projected.push({
+        kind: 'compaction',
+        span: hit.resolved.span,
+        carriedFiles: carried && carried.length > 0 ? carried : undefined,
+      });
+      i = hit.resolved.endRoundIndex + 1;
     } else {
       projected.push({ kind: 'round', round: rounds[i] });
       i += 1;
@@ -459,13 +632,24 @@ export function projectNativeContextItems(session: NativeConversation | undefine
   return projected;
 }
 
-export function toNativeCompactionMessagePair(span: NativeCompactionSpan): NativeCompactionMessagePair {
+export function toNativeCompactionMessagePair(
+  span: NativeCompactionSpan,
+  carriedFiles?: NativeAttachment[]
+): NativeCompactionMessagePair {
   const trimmed = span.summary.trim();
+  let footer = '以上是此前已整理的对话记忆，请严格遵循其中的设定、事实、约束与上下文状态，自然承接后续对话。';
+  if (carriedFiles && carriedFiles.length > 0) {
+    const names: string[] = [];
+    for (const f of carriedFiles) {
+      names.push(f.name);
+    }
+    footer = `以上是此前已整理的对话记忆，并随本段原样保留了此前发送的规则/参考附件（${names.join('、')}）。请严格遵循记忆与附件中的格式规范、字数/篇幅要求、设定、禁忌与上下文状态，自然承接后续对话。`;
+  }
   const userText =
     `<context_memory title="${span.title}" rounds="${span.coveredRounds}">\n` +
     `${trimmed}\n` +
     `</context_memory>\n` +
-    '以上是此前已整理的对话记忆，请严格遵循其中的设定、事实、约束与上下文状态，自然承接后续对话。';
+    footer;
   const assistantText = '已载入此前记忆，我将保持上下文与设定连贯继续。';
   return { userText: userText, assistantText: assistantText };
 }
@@ -596,9 +780,15 @@ export function inspectNativeContextStats(session: NativeConversation | undefine
   for (const r of autoRanges) {
     autoCompactableCount += (r.end - r.start + 1);
   }
-  const shouldAutoCompact = (uncompactedCount >= AUTO_COMPACT_UNCOMPACTED_ROUNDS ||
-    effectiveTokens >= AUTO_COMPACT_TOKEN_THRESHOLD) &&
-    autoRanges.length > 0 && autoCompactableCount >= AUTO_MIN_COMPACTABLE_ROUNDS;
+  const autoTokenTriggered = active.length === 0
+    ? effectiveTokens >= AUTO_COMPACT_TOKEN_THRESHOLD
+    : uncompactedTokens >= AUTO_COMPACT_INCREMENTAL_TOKEN_THRESHOLD;
+  const shouldAutoCompact = autoRanges.length > 0 && (
+    ((uncompactedCount >= AUTO_COMPACT_UNCOMPACTED_ROUNDS || autoTokenTriggered) &&
+      autoCompactableCount >= AUTO_MIN_COMPACTABLE_ROUNDS) ||
+    (effectiveTokens >= AUTO_COMPACT_EMERGENCY_TOTAL_TOKENS &&
+      autoCompactableCount >= AUTO_EMERGENCY_MIN_COMPACTABLE_ROUNDS)
+  );
 
   return {
     totalRounds: rounds.length,
@@ -606,6 +796,7 @@ export function inspectNativeContextStats(session: NativeConversation | undefine
     disabledCompactions: disabled,
     compactedRounds: compactedRounds,
     uncompactedCount: uncompactedCount,
+    uncompactedTokens: uncompactedTokens,
     effectiveTokens: effectiveTokens,
     estimatedProjectedTokens: estimatedProjectedTokens,
     pressure: pressure,
@@ -673,7 +864,8 @@ export function selectAutoNativeCompactionTargets(session: NativeConversation | 
   if (ranges.length === 0) return [];
 
   let remainingUncompacted = stats.uncompactedCount;
-  let remainingProjectedTokens = stats.estimatedProjectedTokens;
+  let remainingUncompactedTokens = stats.uncompactedTokens;
+  let remainingEffectiveTokens = stats.effectiveTokens;
   const targets: NativeCompactionTarget[] = [];
 
   for (const range of ranges) {
@@ -706,9 +898,11 @@ export function selectAutoNativeCompactionTargets(session: NativeConversation | 
       }
       targets.push(target);
       remainingUncompacted = Math.max(0, remainingUncompacted - target.rounds.length);
-      remainingProjectedTokens = Math.max(0, remainingProjectedTokens - target.originalTokensEstimate + 900);
-      if (remainingUncompacted < AUTO_COMPACT_UNCOMPACTED_ROUNDS &&
-        remainingProjectedTokens < AUTO_COMPACT_TOKEN_THRESHOLD) {
+      remainingUncompactedTokens = Math.max(0, remainingUncompactedTokens - target.originalTokensEstimate);
+      remainingEffectiveTokens = Math.max(0, remainingEffectiveTokens - target.originalTokensEstimate + 900);
+      const stillNeedsTokens = remainingUncompactedTokens >= AUTO_COMPACT_INCREMENTAL_TOKEN_THRESHOLD ||
+        remainingEffectiveTokens >= AUTO_COMPACT_EMERGENCY_TOTAL_TOKENS;
+      if (remainingUncompacted < AUTO_COMPACT_UNCOMPACTED_ROUNDS && !stillNeedsTokens) {
         return targets;
       }
       cursor += target.rounds.length;
@@ -793,22 +987,48 @@ export function systemPromptForCompactionScene(scene: NativeConversationScene): 
   return scene === 'creative' ? SYSTEM_PROMPT_CREATIVE : SYSTEM_PROMPT_GENERAL;
 }
 
-export function formatTranscriptForNativeCompaction(target: NativeCompactionTarget): string {
+export function formatTranscriptForNativeCompaction(
+  target: NativeCompactionTarget,
+  extractedFileTexts?: Map<string, string>
+): string {
   const sections: string[] = [];
   if (target.previousSummaries.length > 0) {
     const prevParts: string[] = [];
     for (const s of target.previousSummaries) {
       prevParts.push(`[${s.title}]\n${s.summary}`);
     }
-    sections.push(`【既有记忆（仅供参考，请勿重复抄写未变化内容）】\n${prevParts.join('\n\n')}`);
+    sections.push(`【既有记忆（仅供参考，请勿重复抄写未变化剧情；若本段重申或补充了硬性格式/写作规则仍须完整记录）】\n${prevParts.join('\n\n')}`);
   }
   const isOpeningBlock = target.startRoundNumber === 1;
+  let remainingAttachmentBudget = MAX_COMPACTION_ATTACHMENT_CHARS_PER_CHUNK;
   const roundParts: string[] = [];
   for (let idx = 0; idx < target.rounds.length; idx++) {
     const round = target.rounds[idx];
     const roundNo = target.startRoundNumber + idx;
     const rawUser = round.question.content.trim();
-    const userText = rawUser ? rawUser : '（附件消息）';
+    const attachmentNotes: string[] = [];
+    const files = round.question.files ?? [];
+    for (const file of files) {
+      if (!file.isImage && extractedFileTexts && remainingAttachmentBudget > 256) {
+        const extracted = extractedFileTexts.get(file.id)?.trim() ?? '';
+        if (extracted) {
+          const cap = Math.min(MAX_COMPACTION_ATTACHMENT_CHARS_PER_FILE, remainingAttachmentBudget);
+          const clamped = extracted.length <= cap ? extracted : `${extracted.slice(0, cap)}\n...[已截断]`;
+          remainingAttachmentBudget = Math.max(0, remainingAttachmentBudget - clamped.length);
+          attachmentNotes.push(`【附带文档：《${file.name}》内容】\n${clamped}`);
+          continue;
+        }
+      }
+      if (file.isImage) {
+        attachmentNotes.push(`【附带图片：《${file.name}》（原图已随记忆保留，请结合对话记录其中提及的规则或要点）】`);
+      } else {
+        attachmentNotes.push(`【附带文档：《${file.name}》（原文件已随记忆保留，请结合对话记录其中提及的规则或要点）】`);
+      }
+    }
+    const userBlocks: string[] = [];
+    if (rawUser) userBlocks.push(rawUser);
+    if (attachmentNotes.length > 0) userBlocks.push(attachmentNotes.join('\n\n'));
+    const userText = userBlocks.length > 0 ? userBlocks.join('\n\n') : '（附件消息）';
     const replyText = assistantContextText(round.reply).trim();
     roundParts.push(`--- 第 ${roundNo} 轮 ---\n【用户】\n${userText}\n\n【助手】\n${replyText}`);
   }
@@ -820,6 +1040,7 @@ export function formatTranscriptForNativeCompaction(target: NativeCompactionTarg
       : '（仅记录本段新增或变更的设定）';
     sections.push(
       '请按以下结构输出整理后的记忆档案（无内容的条目可省略）：\n' +
+      '### 0. 硬性格式、篇幅与写作约束（逐条原样保留对话及附件中的对话格式、环境描写、字数/次数限制、视角与禁忌，无论首段或中途补发均禁止省略或改写）\n- ...\n' +
       `### 1. 核心设定与人设锚点${anchorHint}\n- ...\n` +
       '### 2. 剧情脉络\n- ...\n' +
       '### 3. 人物状态与关系变化\n- 角色名：当前位置 / 状态 / 关系变化 / 秘密\n' +
@@ -834,6 +1055,7 @@ export function formatTranscriptForNativeCompaction(target: NativeCompactionTarg
       : '（仅记录本段新增或变更的要求）';
     sections.push(
       '请按以下结构输出整理后的阶段记忆（无内容的条目可省略）：\n' +
+      '### 0. 硬性格式、输出规范与约束（逐条原样保留对话及附件中的格式模板、字数/次数限制与禁止项，无论首段或中途补发均禁止省略或改写）\n- ...\n' +
       `### 1. 核心目标与约束偏好${goalHint}\n- ...\n` +
       '### 2. 已确认的结论与关键事实\n- ...\n' +
       '### 3. 重要细节（数据 / 专有名词 / 路径 / 决策依据）\n- ...\n' +
@@ -1385,8 +1607,39 @@ export class NativeCompactionRunner {
     });
   }
 
-  private async summarizeTarget(baseConfig: NativeChatConfig, target: NativeCompactionTarget,
-    source: 'auto' | 'manual'): Promise<NativeCompactionSpan> {
+  private async summarizeTarget(
+    baseConfig: NativeChatConfig,
+    target: NativeCompactionTarget,
+    source: 'auto' | 'manual',
+    readAttachmentText?: (file: NativeAttachment) => Promise<string | null>
+  ): Promise<NativeCompactionSpan> {
+    let extractedFileTexts: Map<string, string> | undefined = undefined;
+    if (readAttachmentText) {
+      const textMap = new Map<string, string>();
+      let remainingChars = MAX_COMPACTION_ATTACHMENT_CHARS_PER_CHUNK;
+      for (const round of target.rounds) {
+        if (remainingChars <= 256) break;
+        const files = round.question.files ?? [];
+        for (const file of files) {
+          if (remainingChars <= 256) break;
+          if (file.isImage || textMap.has(file.id)) continue;
+          try {
+            const text = await readAttachmentText(file);
+            if (text && text.trim()) {
+              const trimmed = text.trim();
+              textMap.set(file.id, trimmed);
+              remainingChars = Math.max(0, remainingChars - Math.min(trimmed.length, MAX_COMPACTION_ATTACHMENT_CHARS_PER_FILE));
+            }
+          } catch {
+            // Never let a single unreadable attachment abort compaction.
+          }
+        }
+      }
+      if (textMap.size > 0) {
+        extractedFileTexts = textMap;
+      }
+    }
+    const promptContent = formatTranscriptForNativeCompaction(target, extractedFileTexts);
     let lastErr: Error | undefined = undefined;
     for (let attempt = 0; attempt < 3; attempt++) {
       if (this.aborted) {
@@ -1410,7 +1663,7 @@ export class NativeCompactionRunner {
         };
         const promptMsg: NativeChatMessage = {
           role: 'user',
-          content: formatTranscriptForNativeCompaction(target),
+          content: promptContent,
         };
         let rawText = '';
         await client.send(config, [promptMsg], (content: string, _reasoning: string): void => {
@@ -1466,7 +1719,8 @@ export class NativeCompactionRunner {
     source: 'auto' | 'manual',
     onSpanCompleted: (span: NativeCompactionSpan) => void,
     onProgress?: (progress: NativeCompactionProgress) => void,
-    getLivePreviousSummaries?: (beforeRoundIndex: number) => NativeCompactionSpan[]
+    getLivePreviousSummaries?: (beforeRoundIndex: number) => NativeCompactionSpan[],
+    readAttachmentText?: (file: NativeAttachment) => Promise<string | null>
   ): Promise<NativeCompactionOutcome> {
     if (initialTargets.length === 0) {
       return { status: 'empty', succeeded: 0, failed: 0, total: 0 };
@@ -1499,7 +1753,7 @@ export class NativeCompactionRunner {
         strippedPreviousSummaries: rawTarget.strippedPreviousSummaries,
       };
       try {
-        const span = await this.summarizeTarget(baseConfig, nextTarget, source);
+        const span = await this.summarizeTarget(baseConfig, nextTarget, source, readAttachmentText);
         if (this.aborted) return;
         succeeded += 1;
         doneCount += 1;

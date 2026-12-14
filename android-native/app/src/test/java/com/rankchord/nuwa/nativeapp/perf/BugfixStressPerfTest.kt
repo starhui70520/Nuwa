@@ -883,4 +883,127 @@ class BugfixStressPerfTest {
             dir.deleteRecursively()
         }
     }
+
+    /**
+     * Targeted single-feature performance stress test for Compaction Rule Attachment Retention & DOCX Extraction:
+     * 1. 1,000x `projectContextItems` over a 200-round heavy RP session with 8 spans + 200 mixed files/images
+     *    (dedup hashes, rule-signal scoring, giant novel filtering, cap enforcement)
+     * 2. 200x streaming `.docx` `word/document.xml` extractions including a 600KB oversized XML payload
+     *    capped safely at 512KB / 6,000 chars with zero OOM
+     */
+    @Test
+    fun stress_compactionRuleAttachmentRetentionAndDocxExtraction_throughput() {
+        val dir = kotlin.io.path.createTempDirectory("nuwa_perf_compact_att_").toFile()
+        try {
+            // Build 200-round session with 8 compacted spans (160 compacted rounds) + 40 tail rounds + 200 attachments
+            val msgs = ArrayList<ChatMessage>(400)
+            for (i in 1..200) {
+                val files = buildList {
+                    if (i % 4 == 1) {
+                        add(
+                            com.rankchord.nuwa.nativeapp.model.FileAttachment(
+                                id = "doc-$i",
+                                name = if (i % 20 == 1) "写作格式规范_$i.docx" else "参考小说_$i.txt",
+                                size = if (i % 20 == 1) 24_000L else 220_000L,
+                                isImage = false,
+                                mimeType = if (i % 20 == 1) "application/vnd.openxmlformats-officedocument.wordprocessingml.document" else "text/plain",
+                                localFileName = String.format("%024x_%08x.dat", (i % 6) + 1, i),
+                            )
+                        )
+                    }
+                    if (i % 2 == 0) {
+                        add(
+                            com.rankchord.nuwa.nativeapp.model.FileAttachment(
+                                id = "img-$i",
+                                name = if (i % 16 == 0) "对话规则截图_$i.png" else "配图_$i.jpg",
+                                size = 180_000L,
+                                isImage = true,
+                                mimeType = "image/png",
+                                localFileName = String.format("%024x_%08x.png", (i % 12) + 100, i),
+                            )
+                        )
+                    }
+                }
+                msgs.add(
+                    ChatMessage(
+                        id = "pu-$i",
+                        role = "user",
+                        content = if (i % 16 == 0) "请严格遵守这张图里的格式与环境描写规则。" else "继续第 $i 轮剧情发展。",
+                        files = files,
+                    )
+                )
+                msgs.add(
+                    ChatMessage(
+                        id = "pa-$i",
+                        role = "assistant",
+                        content = "明白，第 $i 轮雨夜长街风声渐起，人物神态与伏笔自然延续。",
+                    )
+                )
+            }
+            val spans = (0 until 8).map { s ->
+                val start1 = s * 20 + 1
+                val end1 = (s + 1) * 20
+                com.rankchord.nuwa.nativeapp.model.CompactionSpan(
+                    id = "perf-sp-$s",
+                    startMessageId = "pu-$start1",
+                    endMessageId = "pa-$end1",
+                    title = "第 $start1–$end1 轮剧情记忆",
+                    summary = "### 0. 硬性格式、篇幅与写作约束\n- 保持环境描写\n### 2. 剧情脉络\n- 第 $start1–$end1 轮剧情推进。",
+                    coveredRounds = 20,
+                    originalTokensEstimate = 14_000,
+                    summaryTokensEstimate = 600,
+                )
+            }
+
+            // 1. 1,000x projectContextItems + selectCarriedAttachmentsBySpan
+            val projNanos = ArrayList<Long>(1_000)
+            var lastDocs = 0
+            var lastImgs = 0
+            repeat(1_000) {
+                val t0 = System.nanoTime()
+                val projected = ContextCompaction.projectContextItems(msgs, spans)
+                projNanos.add(System.nanoTime() - t0)
+                val carried = projected.filterIsInstance<com.rankchord.nuwa.nativeapp.service.ProjectedContextItem.Compaction>().flatMap { it.carriedFiles }
+                lastDocs = carried.count { !it.isImage }
+                lastImgs = carried.count { it.isImage }
+            }
+            assertTrue("Carried docs capped <= 4 (was $lastDocs)", lastDocs in 1..ContextCompaction.MAX_CARRIED_COMPACTION_DOCS)
+            assertTrue("Carried imgs capped <= 6 (was $lastImgs)", lastImgs in 1..ContextCompaction.MAX_CARRIED_COMPACTION_IMAGES)
+
+            // 2. 200x streaming .docx extraction on a heavy 600KB XML document (verifies 512KB byte ceiling & 6k char clamp)
+            val bigDocx = java.io.File(dir, "oversized_rules.docx")
+            val paraBlock = "<w:p><w:r><w:t>规则条款：必须写环境描写，对话使用直角引号「」，避免重复句式 &amp; 保持人物口癖。</w:t></w:r></w:p>"
+            val xmlPayload = "<w:document><w:body>" + paraBlock.repeat(3_600) + "</w:body></w:document>" // ~600KB uncompressed
+            java.util.zip.ZipOutputStream(java.io.FileOutputStream(bigDocx)).use { zos ->
+                zos.putNextEntry(java.util.zip.ZipEntry("word/document.xml"))
+                zos.write(xmlPayload.toByteArray(Charsets.UTF_8))
+                zos.closeEntry()
+            }
+            val docxNanos = ArrayList<Long>(200)
+            repeat(200) {
+                val t0 = System.nanoTime()
+                val extracted = com.rankchord.nuwa.nativeapp.service.AttachmentStore.extractDocxPlainText(bigDocx)
+                docxNanos.add(System.nanoTime() - t0)
+                org.junit.Assert.assertNotNull(extracted)
+                assertTrue("Extracted text must be clamped near 6000 chars (was ${extracted!!.length})", extracted.length <= 6_020)
+                assertTrue(extracted.contains("必须写环境描写"))
+            }
+
+            projNanos.sort()
+            docxNanos.sort()
+            val projP50 = percentileMs(projNanos, 0.50)
+            val projP99 = percentileMs(projNanos, 0.99)
+            val docxP50 = percentileMs(docxNanos, 0.50)
+            val docxP99 = percentileMs(docxNanos, 0.99)
+            println(
+                "[PERF][CompactionRuleRetention] proj200Rounds1k(docs=$lastDocs,imgs=$lastImgs) " +
+                    "p50=${"%.3f".format(projP50)}ms p99=${"%.3f".format(projP99)}ms | " +
+                    "docx600KBExtract200x p50=${"%.2f".format(docxP50)}ms p99=${"%.2f".format(docxP99)}ms"
+            )
+            assertTrue("200-round compaction attachment projection p99 must stay under 4ms (was ${projP99}ms)", projP99 < 4.0)
+            assertTrue("600KB .docx streaming extraction p99 must stay under 35ms (was ${docxP99}ms)", docxP99 < 35.0)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }

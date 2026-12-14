@@ -405,8 +405,14 @@ class AiStreamClient(private val attachmentStore: AttachmentStore? = null) {
         for (item in projected) {
             when (item) {
                 is ProjectedContextItem.Compaction -> {
-                    val (uText, aText) = ContextCompaction.toCompactionMessagePair(item.span)
-                    rawMessages.add(JSONObject().put("role", "user").put("content", uText))
+                    val (uText, aText) = ContextCompaction.toCompactionMessagePair(item.span, item.carriedFiles)
+                    if (item.carriedFiles.isNotEmpty()) {
+                        val (uContent, usedFile) = buildAnthropicUserContent(item.carriedFiles, uText, currentScope, params.rejectedImageIds)
+                        if (usedFile) hasFileBlocks = true
+                        rawMessages.add(JSONObject().put("role", "user").put("content", uContent))
+                    } else {
+                        rawMessages.add(JSONObject().put("role", "user").put("content", uText))
+                    }
                     rawMessages.add(JSONObject().put("role", "assistant").put("content", aText))
                 }
                 is ProjectedContextItem.Round -> {
@@ -762,8 +768,8 @@ class AiStreamClient(private val attachmentStore: AttachmentStore? = null) {
         for (item in projected) {
             when (item) {
                 is ProjectedContextItem.Compaction -> {
-                    val (uText, aText) = ContextCompaction.toCompactionMessagePair(item.span)
-                    rawTurns.add(RawTurn("user", uText, emptyList()))
+                    val (uText, aText) = ContextCompaction.toCompactionMessagePair(item.span, item.carriedFiles)
+                    rawTurns.add(RawTurn("user", uText, item.carriedFiles))
                     rawTurns.add(RawTurn("assistant", aText, emptyList()))
                 }
                 is ProjectedContextItem.Round -> {
@@ -1254,8 +1260,8 @@ class AiStreamClient(private val attachmentStore: AttachmentStore? = null) {
         for (item in projected) {
             when (item) {
                 is ProjectedContextItem.Compaction -> {
-                    val (u, a) = ContextCompaction.toCompactionMessagePair(item.span)
-                    rawTurns.add(GTurn("user", u, emptyList()))
+                    val (u, a) = ContextCompaction.toCompactionMessagePair(item.span, item.carriedFiles)
+                    rawTurns.add(GTurn("user", u, item.carriedFiles))
                     rawTurns.add(GTurn("model", a, emptyList()))
                 }
                 is ProjectedContextItem.Round -> {

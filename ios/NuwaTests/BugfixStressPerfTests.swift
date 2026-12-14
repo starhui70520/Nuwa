@@ -383,4 +383,180 @@ final class BugfixStressPerfTests: XCTestCase {
         XCTAssertLessThan(p99, 80.0)
         #endif
     }
+
+    /// Targeted single-feature unit + perf stress test for Compaction Rule Attachment Retention
+    /// (files + images), streaming DOCX XML extraction, incremental auto-compact trigger, and 1M release.
+    func testCompactionRuleAttachmentRetentionAndDocxExtractionPerf() {
+        // 1. Verify single-pass early-exit Word XML extraction (paragraphs, tabs, XML entities, clamp)
+        let sampleXml = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <w:document><w:body>
+          <w:p><w:r><w:t>规则一：每轮必须包含环境描写 &amp; 心理细节</w:t></w:r></w:p>
+          <w:p><w:r><w:t>规则二：单次回复不超过 1200 字</w:t><w:tab/><w:t>禁止「突然」&lt;硬性&gt;</w:t></w:r></w:p>
+        </w:body></w:document>
+        """
+        let extracted = AttachmentStore.extractPlainTextFromWordXml(sampleXml)
+        XCTAssertNotNil(extracted)
+        XCTAssertTrue(extracted?.contains("规则一：每轮必须包含环境描写 & 心理细节") == true)
+        XCTAssertTrue(extracted?.contains("规则二：单次回复不超过 1200 字\t禁止「突然」<硬性>") == true)
+
+        // 2. Build 200-round heavy RP session with 8 spans + 200 mixed rule/casual files & images
+        var msgs: [ChatMessage] = []
+        msgs.reserveCapacity(400)
+        let now = Date()
+        for i in 1...200 {
+            var files: [FileAttachment] = []
+            if i % 4 == 1 {
+                let isRuleDoc = (i % 20 == 1)
+                files.append(
+                    FileAttachment(
+                        id: "doc-\(i)",
+                        name: isRuleDoc ? "写作格式规范_\(i).docx" : "整本小说_\(i).txt",
+                        size: isRuleDoc ? 24_000 : 220_000,
+                        isImage: false,
+                        mimeType: isRuleDoc ? "application/vnd.openxmlformats-officedocument.wordprocessingml.document" : "text/plain",
+                        localFileName: String(format: "%024x_%08x.dat", (i % 6) + 1, i)
+                    )
+                )
+            }
+            if i % 2 == 0 {
+                let isRuleImg = (i % 16 == 0)
+                files.append(
+                    FileAttachment(
+                        id: "img-\(i)",
+                        name: isRuleImg ? "对话规则截图_\(i).png" : "随手配图_\(i).jpg",
+                        size: 180_000,
+                        isImage: true,
+                        mimeType: "image/png",
+                        localFileName: String(format: "%024x_%08x.png", (i % 12) + 100, i)
+                    )
+                )
+            }
+            let u = ChatMessage(
+                role: .user,
+                content: i % 16 == 0 ? "请严格遵守这张图里的格式与环境描写规则。" : "继续第 \(i) 轮剧情推进。",
+                files: files,
+                createdAt: now.addingTimeInterval(Double(i * 2))
+            )
+            let a = ChatMessage(
+                role: .assistant,
+                content: "明白，第 \(i) 轮夜雨长街风声渐起，人物神态与伏笔自然延续。",
+                usage: i == 200 ? MessageTokenUsage(inputTokens: 30_500, outputTokens: 400) : nil,
+                createdAt: now.addingTimeInterval(Double(i * 2 + 1))
+            )
+            msgs.append(u)
+            msgs.append(a)
+        }
+
+        var spans: [CompactionSpan] = []
+        for s in 0..<8 {
+            let startIdx = s * 40
+            let endIdx = startIdx + 39
+            spans.append(
+                CompactionSpan(
+                    id: UUID(),
+                    startMessageId: msgs[startIdx].id,
+                    endMessageId: msgs[endIdx].id,
+                    title: "第 \(s * 20 + 1)–\((s + 1) * 20) 轮剧情记忆",
+                    summary: "### 0. 硬性格式、篇幅与写作约束\n- 必须写环境描写",
+                    keywords: ["环境描写"],
+                    editedByUser: nil,
+                    disabled: nil,
+                    source: .auto,
+                    coveredRounds: 20,
+                    originalTokensEstimate: 14_000,
+                    summaryTokensEstimate: 600,
+                    model: "deepseek-v4.1-flash",
+                    createdAt: now,
+                    updatedAt: now
+                )
+            )
+        }
+
+        // Verify rule files + screenshots survive compaction with strict caps & Prefix Cache immutability
+        let projected1 = ContextCompaction.projectContextItems(history: msgs, compactions: spans)
+        var docsCount = 0
+        var imgsCount = 0
+        var hasGiantTxt = false
+        for item in projected1 {
+            if case .compaction(let sp, let carried) = item {
+                for f in carried {
+                    if f.isImage { imgsCount += 1 } else { docsCount += 1 }
+                    if f.size >= 220_000 && f.name.hasSuffix(".txt") { hasGiantTxt = true }
+                }
+                if !carried.isEmpty {
+                    let pair = ContextCompaction.toCompactionMessagePair(sp, carriedFiles: carried)
+                    XCTAssertTrue(pair.userText.contains("严格遵循记忆与附件中的格式规范"))
+                }
+            }
+        }
+        XCTAssertTrue(docsCount >= 1 && docsCount <= ContextCompaction.maxCarriedCompactionDocs)
+        XCTAssertTrue(imgsCount >= 1 && imgsCount <= ContextCompaction.maxCarriedCompactionImages)
+        XCTAssertFalse(hasGiantTxt)
+
+        // Verify incremental auto-compact suppresses 6-round churn when active spans exist
+        let tail14Slice = Array(msgs[0..<(160 * 2 + 14 * 2)])
+        let auto6 = ContextCompaction.selectAutoCompactionTargets(
+            visibleMessages: tail14Slice,
+            compactions: spans,
+            compactionsUpdatedAt: now
+        )
+        XCTAssertTrue(auto6.isEmpty)
+
+        // Verify formatTranscriptForCompaction includes ### 0 section & resolved attachment text
+        let sampleTarget = CompactionTarget(
+            rounds: [(question: msgs[0], reply: msgs[1])],
+            startMessageId: msgs[0].id,
+            endMessageId: msgs[1].id,
+            startRoundNumber: 1,
+            endRoundNumber: 1,
+            scene: .creative,
+            title: "第 1–1 轮剧情记忆",
+            originalTokensEstimate: 200,
+            previousSummaries: []
+        )
+        let prompt = ContextCompaction.formatTranscriptForCompaction(sampleTarget) { _ in extracted }
+        XCTAssertTrue(prompt.contains("### 0. 硬性格式、篇幅与写作约束"))
+        XCTAssertTrue(prompt.contains("规则一：每轮必须包含环境描写 & 心理细节"))
+
+        // Verify 1M hysteresis release
+        let imgOnlySpan: [ProjectedContextItem] = [.compaction(spans[0], carriedFiles: [])]
+        XCTAssertTrue(ContextCompaction.shouldRelease1MMode(effectiveTokens: 18_000, questionTokens: 500, projectedItems: imgOnlySpan))
+        XCTAssertFalse(ContextCompaction.shouldRelease1MMode(effectiveTokens: 26_800, questionTokens: 500, projectedItems: imgOnlySpan))
+
+        // 3. Perf stress: 500x 200-round projection + 100x 600KB Word XML single-pass early-exit extraction
+        var projNanos: [UInt64] = []
+        projNanos.reserveCapacity(500)
+        for _ in 0..<500 {
+            let t0 = DispatchTime.now().uptimeNanoseconds
+            _ = ContextCompaction.projectContextItems(history: msgs, compactions: spans)
+            projNanos.append(DispatchTime.now().uptimeNanoseconds - t0)
+        }
+        projNanos.sort()
+
+        let paraXml = "<w:p><w:r><w:t>规则条款：必须写环境描写，对话使用直角引号「」，避免重复句式 &amp; 保持人物口癖。</w:t></w:r></w:p>"
+        let bigXml = "<w:document><w:body>" + String(repeating: paraXml, count: 3_600) + "</w:body></w:document>"
+        var xmlNanos: [UInt64] = []
+        xmlNanos.reserveCapacity(100)
+        for _ in 0..<100 {
+            let t0 = DispatchTime.now().uptimeNanoseconds
+            let text = AttachmentStore.extractPlainTextFromWordXml(bigXml)
+            xmlNanos.append(DispatchTime.now().uptimeNanoseconds - t0)
+            XCTAssertNotNil(text)
+            XCTAssertLessThanOrEqual(text?.count ?? 0, 6_020)
+        }
+        xmlNanos.sort()
+        let projP50 = percentileMs(projNanos, p: 0.50)
+        let projP99 = percentileMs(projNanos, p: 0.99)
+        let xmlP50 = percentileMs(xmlNanos, p: 0.50)
+        let xmlP99 = percentileMs(xmlNanos, p: 0.99)
+        print(String(format: "[PERF][iOS CompactionRuleRetention] proj200Rounds500x(docs=%d,imgs=%d) p50=%.3fms p99=%.3fms | wordXml600KB100x p50=%.2fms p99=%.2fms", docsCount, imgsCount, projP50, projP99, xmlP50, xmlP99))
+        #if DEBUG
+        XCTAssertLessThan(projP99, 60.0)
+        XCTAssertLessThan(xmlP99, 120.0)
+        #else
+        XCTAssertLessThan(projP99, 10.0)
+        XCTAssertLessThan(xmlP99, 20.0)
+        #endif
+    }
 }

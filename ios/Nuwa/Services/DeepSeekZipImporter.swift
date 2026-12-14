@@ -691,6 +691,91 @@ enum DeepSeekZipImporter {
         return decoded
     }
 
+    /// Extracts a single named ZIP entry (e.g. `word/document.xml` from `.docx`) capped strictly
+    /// at `maxBytes` decompressed bytes via streaming `compression_stream_process` so oversized/zip-bomb
+    /// documents can never cause Jetsam OOM on 4GB devices.
+    static func extractBoundedEntry(
+        from data: Data,
+        targetPathLowercased: String,
+        maxBytes: Int = 512 * 1024
+    ) -> Data? {
+        guard maxBytes > 0, data.count >= 30 else { return nil }
+        let entries: [ZipEntry]
+        if let parsed = try? parseEntries(from: data), !parsed.isEmpty {
+            entries = parsed
+        } else {
+            entries = scanLocalFileHeaders(from: data)
+        }
+        guard let entry = entries.first(where: {
+            $0.path
+                .replacingOccurrences(of: "\\", with: "/")
+                .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                .lowercased() == targetPathLowercased
+        }) else {
+            return nil
+        }
+        let base = entry.localHeaderOffset
+        guard base >= 0, base + 30 <= data.count, readUInt32(data, at: base) == 0x04034b50 else {
+            return nil
+        }
+        let nameLen = Int(readUInt16(data, at: base + 26))
+        let extraLen = Int(readUInt16(data, at: base + 28))
+        let payloadStart = base + 30 + nameLen + extraLen
+        let payloadEnd = entry.compressedSize > 0 ? min(data.count, payloadStart + entry.compressedSize) : data.count
+        guard payloadStart >= 0, payloadEnd > payloadStart else { return nil }
+        let compressed = data.subdata(in: payloadStart..<payloadEnd)
+        if entry.compressionMethod == 0 {
+            return compressed.prefix(maxBytes)
+        }
+        guard entry.compressionMethod == 8 else { return nil }
+
+        // Streaming raw-deflate inflate strictly bounded at `maxBytes`
+        return compressed.withUnsafeBytes { srcBuf -> Data? in
+            guard let srcBase = srcBuf.bindMemory(to: UInt8.self).baseAddress else { return nil }
+            let dummy = UnsafeMutablePointer<UInt8>.allocate(capacity: 1)
+            defer { dummy.deallocate() }
+            var stream = compression_stream(
+                dst_ptr: dummy,
+                dst_size: 0,
+                src_ptr: srcBase,
+                src_size: compressed.count,
+                state: nil
+            )
+            guard compression_stream_init(&stream, COMPRESSION_STREAM_DECODE, COMPRESSION_ZLIB) == COMPRESSION_STATUS_OK else {
+                return nil
+            }
+            defer { compression_stream_destroy(&stream) }
+
+            let chunkSize = min(32_768, maxBytes)
+            let chunkBuf = UnsafeMutablePointer<UInt8>.allocate(capacity: chunkSize)
+            defer { chunkBuf.deallocate() }
+
+            var out = Data()
+            out.reserveCapacity(min(maxBytes, max(4096, compressed.count * 4)))
+            while out.count < maxBytes {
+                let remaining = maxBytes - out.count
+                let stepCap = min(chunkSize, remaining)
+                stream.dst_ptr = chunkBuf
+                stream.dst_size = stepCap
+                let status = compression_stream_process(&stream, 0)
+                let produced = stepCap - stream.dst_size
+                if produced > 0 {
+                    out.append(chunkBuf, count: produced)
+                }
+                if status == COMPRESSION_STATUS_END {
+                    break
+                }
+                if status != COMPRESSION_STATUS_OK {
+                    return out.isEmpty ? nil : out
+                }
+                if produced == 0 && stream.src_size == 0 {
+                    break
+                }
+            }
+            return out.isEmpty ? nil : out
+        }
+    }
+
     private static func inflateRawDeflate(_ compressed: Data, expectedSize: Int) throws -> Data {
         let hardLimit = maxSingleEntryUncompressedBytes
         guard expectedSize > 0, expectedSize <= hardLimit, !compressed.isEmpty else {

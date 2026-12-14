@@ -8,7 +8,7 @@ import { http } from '@kit.NetworkKit';
 import { existingNativeAvifPreview, NATIVE_AVIF_PREVIEW_SUFFIX, writeNativeAvifPreview } from './NativeAvifPreview';
 import { ensureBackupSpace, withBackupInput } from './NativeBackupFiles';
 import { NativeChatConfig } from './NativeChatClient';
-import { NativeBackupZipInput } from './NativeBackupZip';
+import { extractDocxPlainTextFromZipBytes, NativeBackupZipInput } from './NativeBackupZip';
 import type { NativeClipboardAttachments } from './NativeAttachmentClipboard';
 import { recordNativeFeedbackLog } from './NativeFeedbackService';
 import { ensureNativeDirectory } from './NativeFileSystem';
@@ -906,6 +906,71 @@ export class NativeChatAttachments {
       }
       const safeName = item.name.replace(/["\r\n<>]/g, '_');
       return `<attached_file name="${safeName}">\n${text}\n</attached_file>`;
+    } catch {
+      return null;
+    }
+  }
+
+  async readTextForCompaction(
+    context: common.UIAbilityContext,
+    item: NativeAttachment,
+    maxChars: number = 6_000
+  ): Promise<string | null> {
+    if (!item.local || item.isImage || maxChars <= 0 || item.size <= 0) {
+      return null;
+    }
+    const dot = item.name.lastIndexOf('.');
+    const ext = dot >= 0 && dot < item.name.length - 1 ? item.name.slice(dot + 1).toLowerCase() : '';
+    try {
+      if (ext === 'docx') {
+        if (item.size > 12 * 1024 * 1024) return null;
+        const zipBytes = await this.readOriginal(context, item);
+        return await extractDocxPlainTextFromZipBytes(zipBytes, maxChars);
+      }
+      const byteCap = Math.min(64 * 1024, Math.max(4_096, maxChars * 4));
+      const file = await fileIo.open(attachmentPath(context, item), fileIo.OpenMode.READ_ONLY);
+      try {
+        const statSize = (await fileIo.stat(file.fd)).size;
+        if (statSize <= 0) return null;
+        const probeLen = Math.min(statSize, 4_096);
+        const probeBuf = new ArrayBuffer(probeLen);
+        const probeRead = await fileIo.read(file.fd, probeBuf, { offset: 0, length: probeLen });
+        if (probeRead <= 0) return null;
+        const probeView = new Uint8Array(probeBuf, 0, probeRead);
+        for (let i = 0; i < probeView.length; i++) {
+          if (probeView[i] === 0) return null;
+        }
+        const isKnownText = canInlineNativeTextFile(item.name, Math.min(statSize, MAX_NATIVE_INLINE_TEXT_BYTES));
+        if (!isKnownText && statSize > byteCap) return null;
+
+        const decoder = util.TextDecoder.create('utf-8', { ignoreBOM: true });
+        let rawText = '';
+        if (statSize <= byteCap) {
+          const fullBuf = new ArrayBuffer(statSize);
+          let off = 0;
+          while (off < statSize) {
+            const n = await fileIo.read(file.fd, fullBuf, { offset: off, length: statSize - off });
+            if (n <= 0) break;
+            off += n;
+          }
+          rawText = decoder.decodeToString(new Uint8Array(fullBuf, 0, off));
+        } else {
+          const headLen = Math.floor((byteCap * 7) / 10);
+          const tailLen = byteCap - headLen;
+          const headBuf = new ArrayBuffer(headLen);
+          const headRead = await fileIo.read(file.fd, headBuf, { offset: 0, length: headLen });
+          const tailBuf = new ArrayBuffer(tailLen);
+          const tailRead = await fileIo.read(file.fd, tailBuf, { offset: Math.max(0, statSize - tailLen), length: tailLen });
+          const headStr = decoder.decodeToString(new Uint8Array(headBuf, 0, Math.max(0, headRead)));
+          const tailStr = decoder.decodeToString(new Uint8Array(tailBuf, 0, Math.max(0, tailRead)));
+          rawText = `${headStr}\n...[中间内容已省略，原文件共 ${Math.round(statSize / 1024)}KB]...\n${tailStr}`;
+        }
+        const trimmed = rawText.trim();
+        if (!trimmed) return null;
+        return trimmed.length <= maxChars ? trimmed : `${trimmed.slice(0, maxChars)}\n...[已截断]`;
+      } finally {
+        await fileIo.close(file.fd).catch(() => {});
+      }
     } catch {
       return null;
     }

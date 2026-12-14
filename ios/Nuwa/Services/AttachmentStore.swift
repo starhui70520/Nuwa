@@ -406,6 +406,206 @@ enum AttachmentStore {
         return String(format: "%.1f MB", kb / 1024.0)
     }
 
+    static let maxCompactionExtractChars = 6_000
+    private static let maxDocxXmlBytes = 512 * 1024
+    private static let compactionPlainTextExts: Set<String> = [
+        "txt", "md", "markdown", "mkd", "csv", "tsv", "json", "json5", "jsonl", "yaml", "yml",
+        "toml", "ini", "cfg", "conf", "env", "log", "xml", "html", "htm", "css", "scss", "less",
+        "js", "jsx", "mjs", "cjs", "ts", "tsx", "py", "java", "kt", "swift", "c", "cpp", "h",
+        "hpp", "cs", "go", "rs", "rb", "php", "sh", "sql", "tex", "rst", "adoc", "org", "srt", "vtt"
+    ]
+
+    /// Reads bounded plain text from a local attachment for context compaction summarization.
+    /// Supports plain-text files (via bounded `FileHandle`, never full multi-MB load) and `.docx`.
+    static func readTextForCompaction(
+        for attachment: FileAttachment,
+        maxChars: Int = maxCompactionExtractChars
+    ) -> String? {
+        guard !attachment.isImage, maxChars > 0, let url = localURL(for: attachment) else { return nil }
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let fileSizeNum = attrs[.size] as? NSNumber else { return nil }
+        let fileSize = fileSizeNum.intValue
+        guard fileSize > 0 else { return nil }
+        let ext = fileExtension(of: attachment.name)
+        if ext == "docx" {
+            // Cap raw .docx load to 12MB to prevent OOM on giant media-heavy Word files
+            guard fileSize <= 12 * 1024 * 1024,
+                  let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { return nil }
+            return extractDocxPlainText(from: data, maxChars: maxChars)
+        }
+        let byteCap = min(64 * 1024, max(4_096, maxChars * 4))
+        let isKnownText = !ext.isEmpty && compactionPlainTextExts.contains(ext)
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        let probeLen = min(fileSize, 4_096)
+        guard let probe = try? handle.read(upToCount: probeLen), !probe.isEmpty else { return nil }
+        if probe.contains(0) { return nil }
+        if !isKnownText && fileSize > byteCap { return nil }
+
+        let rawText: String?
+        if fileSize <= byteCap {
+            var full = probe
+            if fileSize > probe.count, let rest = try? handle.read(upToCount: fileSize - probe.count) {
+                full.append(rest)
+            }
+            rawText = String(data: full, encoding: .utf8)
+        } else {
+            let headLen = (byteCap * 7) / 10
+            let tailLen = byteCap - headLen
+            var headData = probe
+            if headLen > probe.count, let more = try? handle.read(upToCount: headLen - probe.count) {
+                headData.append(more)
+            } else if headLen < probe.count {
+                headData = probe.prefix(headLen)
+            }
+            try? handle.seek(toOffset: UInt64(max(0, fileSize - tailLen)))
+            let tailData = (try? handle.read(upToCount: tailLen)) ?? Data()
+            let headStr = String(decoding: headData, as: UTF8.self)
+            let tailStr = String(decoding: tailData, as: UTF8.self)
+            rawText = "\(headStr)\n...[中间内容已省略，原文件共 \(formatByteSize(fileSize))]...\n\(tailStr)"
+        }
+        guard let trimmed = rawText?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        if trimmed.count <= maxChars { return trimmed }
+        return String(trimmed.prefix(maxChars)) + "\n...[已截断]"
+    }
+
+    static func extractDocxPlainText(from data: Data, maxChars: Int = maxCompactionExtractChars) -> String? {
+        guard maxChars > 0,
+              let xmlData = DeepSeekZipImporter.extractBoundedEntry(
+                  from: data,
+                  targetPathLowercased: "word/document.xml",
+                  maxBytes: maxDocxXmlBytes
+              ),
+              !xmlData.isEmpty else {
+            return nil
+        }
+        return extractPlainTextFromWordXml(String(decoding: xmlData, as: UTF8.self), maxChars: maxChars)
+    }
+
+    /// Single-pass O(N) streaming XML text extractor with strict early-exit at `maxChars`.
+    static func extractPlainTextFromWordXml(_ xml: String, maxChars: Int = maxCompactionExtractChars) -> String? {
+        guard !xml.isEmpty, maxChars > 0 else { return nil }
+        let scalars = Array(xml.unicodeScalars)
+        let n = scalars.count
+        var out = ""
+        out.reserveCapacity(min(maxChars + 16, 4096))
+        var outChars = 0
+        var consecutiveNewlines = 0
+        var truncated = false
+
+        @inline(__always)
+        func appendNewline() {
+            if outChars == 0 || consecutiveNewlines >= 2 { return }
+            out.append("\n")
+            outChars += 1
+            consecutiveNewlines += 1
+        }
+
+        @inline(__always)
+        func appendScalar(_ s: UnicodeScalar) {
+            if s == "\r" { return }
+            if s == "\n" {
+                appendNewline()
+                return
+            }
+            out.unicodeScalars.append(s)
+            outChars += 1
+            consecutiveNewlines = 0
+        }
+
+        func matchesASCII(_ idx: Int, _ pattern: [UInt32]) -> Bool {
+            guard idx + pattern.count <= n else { return false }
+            for k in 0..<pattern.count {
+                var v = scalars[idx + k].value
+                if v >= 65 && v <= 90 { v += 32 } // ASCII lowercase
+                if v != pattern[k] { return false }
+            }
+            return true
+        }
+
+        let patWP: [UInt32] = [119, 58, 112]             // "w:p"
+        let patWTr: [UInt32] = [119, 58, 116, 114]       // "w:tr"
+        let patWBr: [UInt32] = [119, 58, 98, 114]        // "w:br"
+        let patWCr: [UInt32] = [119, 58, 99, 114]        // "w:cr"
+        let patWTab: [UInt32] = [119, 58, 116, 97, 98]   // "w:tab"
+
+        var i = 0
+        while i < n {
+            if outChars >= maxChars {
+                truncated = true
+                break
+            }
+            let sc = scalars[i]
+            if sc == "<" {
+                var closeIdx = i + 1
+                while closeIdx < n && scalars[closeIdx] != ">" { closeIdx += 1 }
+                if closeIdx >= n { break }
+                let tagStart = i + 1
+                let tagLen = closeIdx - tagStart
+                if tagLen >= 3 {
+                    let c0 = scalars[tagStart].value
+                    if c0 == 47 { // '/'
+                        if (tagLen >= 4 && matchesASCII(tagStart + 1, patWP) &&
+                            (tagLen == 4 || scalars[tagStart + 4] == " " || scalars[tagStart + 4] == "\t")) ||
+                           (tagLen >= 5 && matchesASCII(tagStart + 1, patWTr) &&
+                            (tagLen == 5 || scalars[tagStart + 5] == " " || scalars[tagStart + 5] == "\t")) {
+                            appendNewline()
+                        }
+                    } else if c0 == 119 || c0 == 87 { // 'w' / 'W'
+                        if tagLen >= 4 && (matchesASCII(tagStart, patWBr) || matchesASCII(tagStart, patWCr)) &&
+                            (tagLen == 4 || scalars[tagStart + 4] == " " || scalars[tagStart + 4] == "/" || scalars[tagStart + 4] == "\t") {
+                            appendNewline()
+                        } else if tagLen >= 5 && matchesASCII(tagStart, patWTab) &&
+                            (tagLen == 5 || scalars[tagStart + 5] == " " || scalars[tagStart + 5] == "/" || scalars[tagStart + 5] == "\t") {
+                            appendScalar("\t")
+                        }
+                    }
+                }
+                i = closeIdx + 1
+            } else if sc == "&" {
+                var semi = i + 1
+                let limit = min(n, i + 13)
+                while semi < limit && scalars[semi] != ";" { semi += 1 }
+                if semi < limit && semi > i + 1 {
+                    let ent = String(String.UnicodeScalarView(scalars[(i + 1)..<semi]))
+                    switch ent {
+                    case "amp": appendScalar("&")
+                    case "lt": appendScalar("<")
+                    case "gt": appendScalar(">")
+                    case "quot": appendScalar("\"")
+                    case "apos": appendScalar("'")
+                    default:
+                        var cp: UInt32? = nil
+                        if ent.hasPrefix("#x") || ent.hasPrefix("#X") {
+                            cp = UInt32(ent.dropFirst(2), radix: 16)
+                        } else if ent.hasPrefix("#") {
+                            cp = UInt32(ent.dropFirst(1), radix: 10)
+                        }
+                        if let cp, let decoded = UnicodeScalar(cp) {
+                            appendScalar(decoded)
+                        } else {
+                            appendScalar("&")
+                            i += 1
+                            continue
+                        }
+                    }
+                    i = semi + 1
+                } else {
+                    appendScalar(sc)
+                    i += 1
+                }
+            } else {
+                appendScalar(sc)
+                i += 1
+            }
+        }
+        let cleaned = out.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return nil }
+        return truncated ? "\(cleaned)\n...[已截断]" : cleaned
+    }
+
     static func deleteAllLocalFiles() {
         thumbnailCache.removeAllObjects()
         let dir = filesDirectory

@@ -420,7 +420,7 @@ export const getContextRounds = (history: Message[]): [UserMessage, AssistantMes
 }
 
 export type RequestHistoryItem =
-  | { type: 'compaction'; pair: [MessageParam, MessageParam] }
+  | { type: 'compaction'; pair: [MessageParam, MessageParam]; carriedFiles?: FileAttachment[] }
   | { type: 'round'; user: UserMessage; reply: AssistantMessage }
 
 /**
@@ -450,7 +450,19 @@ export const toRequestMessages = (
     getContextRounds(history).map(([user, reply]) => ({ type: 'round', user, reply }))
   for (const item of items) {
     if (item.type === 'compaction') {
-      messages.push(item.pair[0], item.pair[1])
+      const [userMem, assistantAck] = item.pair
+      const carriedBlocks = item.carriedFiles?.length ? toFileBlocks(item.carriedFiles) : []
+      if (carriedBlocks.length > 0 && userMem.role === 'user' && typeof userMem.content === 'string') {
+        messages.push(
+          {
+            role: 'user',
+            content: [...carriedBlocks, { type: 'text', text: userMem.content }],
+          },
+          assistantAck
+        )
+      } else {
+        messages.push(userMem, assistantAck)
+      }
       continue
     }
     const { user, reply } = item

@@ -1,3 +1,4 @@
+import { unzipSync } from 'fflate'
 import { create } from 'zustand'
 import { isLowPerfDevice, onLowMemory } from '../../app/devicePerf.js'
 import { showToast } from '../../components/base/toastState.js'
@@ -96,14 +97,17 @@ import {
   disableCompactionSpan,
   enableDisabledCompactions,
   estimateTextTokens,
+  extractPlainTextFromWordXml,
   generateCompactionSpan,
   inspectContextStats,
+  MAX_COMPACTION_ATTACHMENT_CHARS_PER_FILE,
   projectContextItems,
   recallRelevantHistory,
   resolveRecentPreviousSummaries,
   selectAutoCompactionTargets,
   selectBatchCompactionTargets,
   selectCompactionTarget,
+  shouldRelease1MMode,
   splitCompactionTarget,
   toCompactionMessagePair,
   upsertCompactionSpan,
@@ -1545,7 +1549,21 @@ const buildGeminiRequestMessages = async (
   const historyTurnsByItem = new Map<number, { blocks: InlineDataBlockParam[]; text: string }>()
   for (let i = projected.length - 1; i >= 0; i--) {
     const item = projected[i]
-    if (item.type !== 'round') {
+    if (item.type === 'compaction') {
+      if (!item.carriedFiles?.length) {
+        continue
+      }
+      const [userMem] = toCompactionMessagePair(item.span, item.carriedFiles)
+      const memText = typeof userMem.content === 'string' ? userMem.content : ''
+      const syntheticUser: UserMessage = {
+        id: `compact-${item.span.id}`,
+        role: 'user',
+        content: memText,
+        files: item.carriedFiles,
+        createdAt: item.span.updatedAt,
+      }
+      const built = await buildGeminiUserTurn(sessionId, syntheticUser, memText, signal, budget, true)
+      historyTurnsByItem.set(i, built)
       continue
     }
     const { user, reply } = item
@@ -1559,8 +1577,19 @@ const buildGeminiRequestMessages = async (
   for (let i = 0; i < projected.length; i++) {
     const item = projected[i]
     if (item.type === 'compaction') {
-      const [userMem, assistantAck] = toCompactionMessagePair(item.span)
-      messages.push(userMem, assistantAck)
+      const [userMem, assistantAck] = toCompactionMessagePair(item.span, item.carriedFiles)
+      const built = historyTurnsByItem.get(i)
+      if (built && built.blocks.length > 0) {
+        messages.push(
+          {
+            role: 'user',
+            content: [...built.blocks, ...(built.text ? [{ type: 'text' as const, text: built.text }] : [])],
+          },
+          assistantAck
+        )
+      } else {
+        messages.push(userMem, assistantAck)
+      }
       continue
     }
     const { reply } = item
@@ -1599,6 +1628,54 @@ const loadLocalFileBlob = async (sessionId: string, fileId: string): Promise<Blo
     return inMemory.blob
   }
   return (await db.loadFile(fileId)) ?? null
+}
+
+const readAttachmentTextForCompaction = async (
+  sessionId: string,
+  file: FileAttachment,
+  maxChars = MAX_COMPACTION_ATTACHMENT_CHARS_PER_FILE
+): Promise<string | null> => {
+  if (file.isImage || maxChars <= 0) {return null}
+  const blob = await loadLocalFileBlob(sessionId, file.id)
+  if (!blob || blob.size <= 0) {return null}
+  const dot = file.name.lastIndexOf('.')
+  const ext = dot >= 0 && dot < file.name.length - 1 ? file.name.slice(dot + 1).toLowerCase() : ''
+  try {
+    if (ext === 'docx') {
+      if (blob.size > 12 * 1024 * 1024) {return null}
+      const bytes = new Uint8Array(await blob.arrayBuffer())
+      const unzipped = unzipSync(bytes, {
+        filter: (entry) => entry.name.replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase() === 'word/document.xml',
+      })
+      const xmlBytes = Object.values(unzipped)[0]
+      if (!xmlBytes || xmlBytes.length === 0) {return null}
+      const capped = xmlBytes.length > 512 * 1024 ? xmlBytes.subarray(0, 512 * 1024) : xmlBytes
+      const xml = new TextDecoder('utf-8', { fatal: false }).decode(capped)
+      return extractPlainTextFromWordXml(xml, maxChars)
+    }
+    const byteCap = Math.min(64 * 1024, Math.max(4_096, maxChars * 4))
+    const probeBytes = new Uint8Array(await blob.slice(0, Math.min(blob.size, 4_096)).arrayBuffer())
+    if (probeBytes.length === 0) {return null}
+    for (let i = 0; i < probeBytes.length; i++) {
+      if (probeBytes[i] === 0) {return null}
+    }
+    if (!canInlineTextFile(file.name, Math.min(blob.size, byteCap)) && blob.size > byteCap) {return null}
+    let rawText: string
+    if (blob.size <= byteCap) {
+      rawText = await blob.text()
+    } else {
+      const headLen = Math.floor((byteCap * 7) / 10)
+      const tailLen = byteCap - headLen
+      const headStr = await blob.slice(0, headLen).text()
+      const tailStr = await blob.slice(Math.max(0, blob.size - tailLen)).text()
+      rawText = `${headStr}\n...[中间内容已省略，原文件共 ${Math.round(blob.size / 1024)}KB]...\n${tailStr}`
+    }
+    const trimmed = rawText.trim()
+    if (!trimmed) {return null}
+    return trimmed.length <= maxChars ? trimmed : `${trimmed.slice(0, maxChars)}\n...[已截断]`
+  } catch {
+    return null
+  }
 }
 
 const buildOpenAIImageBlock = async (
@@ -1733,7 +1810,26 @@ const buildOpenAIRequestMessages = async (
   const historyTurnsByItem = new Map<number, { blocks: OpenAIUserBlock[]; text: string }>()
   for (let i = projected.length - 1; i >= 0; i--) {
     const item = projected[i]
-    if (item.type !== 'round') {
+    if (item.type === 'compaction') {
+      if (!item.carriedFiles?.length) {
+        continue
+      }
+      const [userMem] = toCompactionMessagePair(item.span, item.carriedFiles)
+      const memText = typeof userMem.content === 'string' ? userMem.content : ''
+      const syntheticUser: UserMessage = {
+        id: `compact-${item.span.id}`,
+        role: 'user',
+        content: memText,
+        files: item.carriedFiles,
+        createdAt: item.span.updatedAt,
+      }
+      const built = await buildOpenAIUserTurn(sessionId, syntheticUser, memText, signal, imageBudget, {
+        allowFileBlocks,
+        forceInlineImages,
+        isHistory: true,
+      })
+      usedFileBlocks ||= built.usedFileBlock
+      historyTurnsByItem.set(i, { blocks: built.blocks, text: built.text })
       continue
     }
     const { user, reply } = item
@@ -1752,8 +1848,22 @@ const buildOpenAIRequestMessages = async (
   for (let i = 0; i < projected.length; i++) {
     const item = projected[i]
     if (item.type === 'compaction') {
-      const [userMem, assistantAck] = toCompactionMessagePair(item.span)
-      messages.push(userMem, assistantAck)
+      const [userMem, assistantAck] = toCompactionMessagePair(item.span, item.carriedFiles)
+      const built = historyTurnsByItem.get(i)
+      if (built && (built.blocks.length > 0 || built.text !== userMem.content)) {
+        messages.push(
+          {
+            role: 'user',
+            content:
+              built.blocks.length > 0
+                ? [...built.blocks, ...(built.text ? [{ type: 'text' as const, text: built.text }] : [])]
+                : built.text,
+          },
+          assistantAck
+        )
+      } else {
+        messages.push(userMem, assistantAck)
+      }
       continue
     }
     const { reply } = item
@@ -2210,12 +2320,14 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
         const requestForSend: Request = recalled
           ? { ...prepared, question: requestQuestion }
           : prepared
-        const projectedHistory: RequestHistoryItem[] = projectContextItems(
-          prepared.history,
-          sessionCompactions
-        ).map((item) =>
+        const projectedContext = projectContextItems(prepared.history, sessionCompactions)
+        const projectedHistory: RequestHistoryItem[] = projectedContext.map((item) =>
           item.type === 'compaction'
-            ? { type: 'compaction', pair: toCompactionMessagePair(item.span) }
+            ? {
+                type: 'compaction',
+                pair: toCompactionMessagePair(item.span, item.carriedFiles),
+                carriedFiles: item.carriedFiles,
+              }
             : item
         )
         const geminiMode = isGeminiProtocolActive()
@@ -2276,17 +2388,26 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
         // 服务端只要收到 tools 或 title.enabled 就会把用户输入上限降到 32,768 tokens；
         // 有文档附件或上下文已接近 32K 且未开搜索、未带网址时直接走 1M 通道，其他场景命中 32K 上限再降级。
         const hasUrlInQuestion = /https?:\/\//i.test(prepared.question.content)
+        const statsFor1M = inspectContextStats(
+          prepared.history,
+          sessionCompactions,
+          latestSession?.compactionsUpdatedAt
+        )
+        const questionTokensFor1M = estimateTextTokens(requestQuestion.content)
+        if (
+          dropExtendedFor1M &&
+          !initial.search &&
+          !hasUrlInQuestion &&
+          shouldRelease1MMode(statsFor1M.effectiveTokens, questionTokensFor1M, projectedContext)
+        ) {
+          dropExtendedFor1M = false
+          sessionsRequiring1M.delete(sessionId)
+        }
         const exceeds32kProactively =
           !dropExtendedFor1M &&
           !initial.search &&
           !hasUrlInQuestion &&
-          inspectContextStats(
-            prepared.history,
-            sessionCompactions,
-            latestSession?.compactionsUpdatedAt
-          ).effectiveTokens +
-            estimateTextTokens(requestQuestion.content) >=
-            PROACTIVE_1M_CONTEXT_TOKENS
+          statsFor1M.effectiveTokens + questionTokensFor1M >= PROACTIVE_1M_CONTEXT_TOKENS
         if (exceeds32kProactively) {
           dropExtendedFor1M = true
           sessionsRequiring1M.add(sessionId)
@@ -2740,7 +2861,9 @@ export const compactSession = async (
           }
         }
         try {
-          const span = await generateCompactionSpan(target, source, controller.signal)
+          const span = await generateCompactionSpan(target, source, controller.signal, (file) =>
+            readAttachmentTextForCompaction(sessionId, file)
+          )
           if (
             controller.signal.aborted ||
             !get().sessionCache[sessionId] ||
@@ -2862,9 +2985,9 @@ export const compactSession = async (
       // 超长历史批量导入（> 3 块）：若首块包含第 1 轮，先完成首段开篇人设/世界观锚点，再 3 路并发追赶
       while (!controller.signal.aborted && queue[0]?.startRoundNumber === 1) {
         const opening = queue.shift()
-        if (!opening) break
+        if (!opening) {break}
         await processNextTarget(opening)
-        if (succeeded > 0) break
+        if (succeeded > 0) {break}
       }
       const workerCount = Math.min(BATCH_COMPACT_CONCURRENCY, Math.max(1, queue.length))
       await Promise.all(Array.from({ length: workerCount }, () => runWorker()))

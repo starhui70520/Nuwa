@@ -7,6 +7,7 @@ import type {
   AssistantMessage,
   CompactionSource,
   CompactionSpan,
+  FileAttachment,
   Message,
   Session,
   UserMessage,
@@ -16,10 +17,35 @@ import type {
 export const PROTECTED_TAIL_ROUNDS = 8
 /** 未压缩轮数达到该值时自动触发一次区块级 Compaction（兼顾 Prefix Cache 命中率） */
 export const AUTO_COMPACT_UNCOMPACTED_ROUNDS = 20
-/** 上下文输入 Token 达到该阈值时自动触发区块级 Compaction */
+/** 上下文输入 Token 达到该阈值时自动触发首次区块级 Compaction */
 export const AUTO_COMPACT_TOKEN_THRESHOLD = 28_000
+/** 已有阶段记忆后，按未压缩新增区间的增量 Token 触发，避免长会话每 6–8 轮高频反复压缩 */
+export const AUTO_COMPACT_INCREMENTAL_TOKEN_THRESHOLD = 24_000
+/** 极端超长上下文安全兜底阈值 */
+export const AUTO_COMPACT_EMERGENCY_TOTAL_TOKENS = 64_000
+/** 1M 通道回落退出迟滞阈值（低于 27k 自动恢复正常扩展模式） */
+export const PROACTIVE_1M_RELEASE_TOKEN_THRESHOLD = 27_000
 /** 自动压缩单次至少需要折叠的轮数，避免频繁碎块打碎缓存 */
-const AUTO_MIN_COMPACTABLE_ROUNDS = 6
+const AUTO_MIN_COMPACTABLE_ROUNDS = 10
+const AUTO_EMERGENCY_MIN_COMPACTABLE_ROUNDS = 6
+/** 压缩块保活规则/参考附件上限与体积边界 */
+export const MAX_CARRIED_COMPACTION_DOCS = 4
+export const MAX_CARRIED_COMPACTION_IMAGES = 6
+export const MAX_CARRIED_PLAIN_TEXT_DOC_BYTES = 40 * 1024
+export const MAX_CARRIED_RULE_TEXT_DOC_BYTES = 80 * 1024
+export const MAX_CARRIED_RICH_DOC_BYTES = 5 * 1024 * 1024
+export const MAX_COMPACTION_ATTACHMENT_CHARS_PER_FILE = 6_000
+export const MAX_COMPACTION_ATTACHMENT_CHARS_PER_CHUNK = 16_000
+
+const RULE_ATTACHMENT_SIGNAL_RE =
+  /格式|规则|要求|设定|人设|模板|注意事项|禁忌|文风|字数|环境描写|对话|提示词|指令|世界观|角色卡|背景|大纲|禁止|必须|不要|切记|规范|遵守|strict|rule|format|prompt|style|guideline/i
+const RULE_REPLY_ACK_RE =
+  /明白|收到|好的|严格遵守|严格按照|遵循|按照.{0,8}格式|记住|规则|要求|设定|环境描写|已了解/
+const PLAIN_TEXT_DOC_EXTS = new Set([
+  'txt', 'md', 'markdown', 'mkd', 'json', 'json5', 'jsonl', 'csv', 'tsv',
+  'yaml', 'yml', 'toml', 'ini', 'cfg', 'conf', 'log', 'xml', 'html', 'htm',
+  'srt', 'vtt', 'rst', 'adoc', 'org',
+])
 /** 单次压缩区块的最大轮数上限，保持高信息密度，避免单块压入过多章节丢失细节 */
 const MAX_COMPACT_ROUNDS_PER_SPAN = 25
 /** 单次压缩区块的最大估算 Token 上限（按 0.65 校准后对应约 4 万汉字） */
@@ -79,7 +105,7 @@ const detectConversationScene = (
       )
       if (matches) {
         score += matches.length
-        if (score >= 3) return score
+        if (score >= 3) {return score}
       }
     }
     if (sample.length > headCount) {
@@ -91,7 +117,7 @@ const detectConversationScene = (
         )
         if (matches) {
           score += matches.length
-          if (score >= 3) return score
+          if (score >= 3) {return score}
         }
       }
     }
@@ -114,15 +140,15 @@ const COMPACTION_SYSTEM_PROMPT_CREATIVE = `你是一位专业的小说编辑与�
 你必须严格遵守以下规则：
 1. 忠实原文：严禁编造、脑补对话中未发生的事件、台词或心理活动。
 2. 保留专有名词：所有人名、昵称、地名、组织、招式、道具、特定称呼与角色口癖必须原样保留。
-3. 双轨保真：既要提炼不可丢失的核心设定与人设锚点，也要按时间顺序记录剧情脉络与状态变更。
-4. 增量不重复：若提供了既有记忆，仅总结本次新增片段，不要重复抄写未变化的内容。
+3. 硬性规则零损耗：用户提出的任何格式规范、对话排版、环境/心理描写要求、字数或次数限制、人称视角、写作禁忌及附件中的规则，无论出现在开篇还是对话中途，必须逐条原样保留，严禁省略、合并或模糊概括。
+4. 增量不重复（硬性规则除外）：若提供了既有记忆，剧情与状态仅总结本次新增片段，不要重复抄写未变化剧情；但本段出现或重申的任何格式、篇幅、禁忌等硬性写作约束仍须完整保留。
 5. 直接输出记忆档案正文，不要输出任何开场白或元解释。`
 
 const COMPACTION_SYSTEM_PROMPT_GENERAL = `你是一位严谨的对话上下文整理助手，擅长为长对话（日常咨询、学习、分析、技术协作等）提炼高保真、低冗余的阶段记忆。
 你必须严格遵守以下规则：
 1. 忠实原文：严禁编造对话中未出现的结论、数字、参数或事实。
-2. 保留关键信息：人名、项目名、文件路径、代码标识、明确的数字/日期/偏好与约束条件必须原样保留。
-3. 增量不重复：若提供了既有记忆，仅总结本次新增片段，不要重复抄写未变化的内容。
+2. 硬性规则零损耗：人名、项目名、文件路径、代码标识、明确的数字/日期、输出格式规范、字数/次数约束及附件里的要求，无论出现在开篇还是中途，必须逐条原样保留。
+3. 增量不重复（硬性规范除外）：若提供了既有记忆，仅总结本次新增片段，不要重复抄写未变化内容；但本段出现或重申的输出格式与硬性约束必须完整保留。
 4. 高信息密度：删去客套寒暄与重复解释，保留目标、已定结论、关键依据与待办事项。
 5. 直接输出整理后的正文，不要输出任何开场白或元解释。`
 
@@ -257,8 +283,238 @@ export const resolveDisabledCompactions = (
 }
 
 export type ProjectedContextItem =
-  | { type: 'compaction'; span: CompactionSpan }
+  | { type: 'compaction'; span: CompactionSpan; carriedFiles?: FileAttachment[] }
   | { type: 'round'; user: UserMessage; reply: AssistantMessage }
+
+type CarriedAttachmentCandidate = {
+  spanIndex: number
+  roundIndex: number
+  fileOrder: number
+  priority: number
+  file: FileAttachment
+}
+
+const attachmentExtLower = (name: string): string => {
+  const dot = name.lastIndexOf('.')
+  return dot >= 0 && dot < name.length - 1 ? name.slice(dot + 1).toLowerCase() : ''
+}
+
+const attachmentDedupKey = (file: FileAttachment): string =>
+  `meta:${file.name.trim().toLowerCase()}:${file.size}`
+
+const isEligibleCarriedDoc = (file: FileAttachment, priority: number): boolean => {
+  const ext = attachmentExtLower(file.name)
+  if (PLAIN_TEXT_DOC_EXTS.has(ext)) {
+    const limit = priority >= 3 ? MAX_CARRIED_RULE_TEXT_DOC_BYTES : MAX_CARRIED_PLAIN_TEXT_DOC_BYTES
+    return file.size <= 0 || file.size <= limit
+  }
+  return file.size <= 0 || file.size <= MAX_CARRIED_RICH_DOC_BYTES
+}
+
+export const selectCarriedAttachmentsBySpan = (
+  rounds: [UserMessage, AssistantMessage][],
+  active: ResolvedCompaction[]
+): Map<number, FileAttachment[]> => {
+  const result = new Map<number, FileAttachment[]>()
+  if (active.length === 0 || rounds.length === 0) {return result}
+  const dedupedDocs = new Map<string, CarriedAttachmentCandidate>()
+  const dedupedImgs = new Map<string, CarriedAttachmentCandidate>()
+
+  for (let spanIndex = 0; spanIndex < active.length; spanIndex++) {
+    const resolved = active[spanIndex]
+    const upper = Math.min(resolved.endRoundIndex, rounds.length - 1)
+    for (let rIdx = resolved.startRoundIndex; rIdx <= upper; rIdx++) {
+      const [user, reply] = rounds[rIdx]
+      const files = user.files
+      if (!files || files.length === 0) {continue}
+      const qTrim = user.content.trim()
+      const replyHead = getReplyText(reply).trim().slice(0, 320)
+      let roundPriority = 1
+      if (RULE_ATTACHMENT_SIGNAL_RE.test(qTrim)) {
+        roundPriority = 3
+      } else if (rIdx < 3) {
+        roundPriority = 2
+      } else if (qTrim.length <= 40 && RULE_REPLY_ACK_RE.test(replyHead)) {
+        roundPriority = 2
+      }
+      for (let fIdx = 0; fIdx < files.length; fIdx++) {
+        const file = files[fIdx]
+        const filePriority = RULE_ATTACHMENT_SIGNAL_RE.test(file.name) ? 3 : roundPriority
+        if (!file.isImage && !isEligibleCarriedDoc(file, filePriority)) {continue}
+        const key = attachmentDedupKey(file)
+        const map = file.isImage ? dedupedImgs : dedupedDocs
+        const prev = map.get(key)
+        const priority = prev ? Math.max(prev.priority, filePriority) : filePriority
+        map.set(key, { spanIndex, roundIndex: rIdx, fileOrder: fIdx, priority, file })
+      }
+    }
+  }
+
+  if (dedupedDocs.size === 0 && dedupedImgs.size === 0) {return result}
+
+  const rankCompare = (a: CarriedAttachmentCandidate, b: CarriedAttachmentCandidate) =>
+    b.priority - a.priority || b.roundIndex - a.roundIndex || b.fileOrder - a.fileOrder
+
+  const chosenDocs = Array.from(dedupedDocs.values()).sort(rankCompare).slice(0, MAX_CARRIED_COMPACTION_DOCS)
+  const chosenImgs = Array.from(dedupedImgs.values()).sort(rankCompare).slice(0, MAX_CARRIED_COMPACTION_IMAGES)
+
+  const buckets = new Map<number, CarriedAttachmentCandidate[]>()
+  for (const c of [...chosenDocs, ...chosenImgs]) {
+    const list = buckets.get(c.spanIndex) ?? []
+    list.push(c)
+    buckets.set(c.spanIndex, list)
+  }
+  for (const [sIdx, list] of buckets.entries()) {
+    list.sort((a, b) => a.roundIndex - b.roundIndex || a.fileOrder - b.fileOrder)
+    result.set(sIdx, list.map((c) => c.file))
+  }
+  return result
+}
+
+export const shouldRelease1MMode = (
+  effectiveTokens: number,
+  questionTokens: number,
+  projectedItems: ProjectedContextItem[]
+): boolean => {
+  if (effectiveTokens + questionTokens >= PROACTIVE_1M_RELEASE_TOKEN_THRESHOLD) {
+    return false
+  }
+  for (const item of projectedItems) {
+    if (item.type === 'compaction' && item.carriedFiles?.some((f) => !f.isImage && f.size > MAX_CARRIED_PLAIN_TEXT_DOC_BYTES)) {
+      return false
+    }
+  }
+  return true
+}
+
+export const extractPlainTextFromWordXml = (
+  xml: string,
+  maxChars = MAX_COMPACTION_ATTACHMENT_CHARS_PER_FILE
+): string | null => {
+  if (!xml || maxChars <= 0) {return null}
+  const parts: string[] = []
+  let outLen = 0
+  let consecutiveNewlines = 0
+  let truncated = false
+  const len = xml.length
+  let i = 0
+  const matchesAscii = (idx: number, pat: string): boolean => {
+    if (idx + pat.length > len) {return false}
+    for (let k = 0; k < pat.length; k++) {
+      let c = xml.charCodeAt(idx + k)
+      if (c >= 65 && c <= 90) {c += 32}
+      if (c !== pat.charCodeAt(k)) {return false}
+    }
+    return true
+  }
+  const pushNewline = () => {
+    if (outLen === 0 || consecutiveNewlines >= 2) {return}
+    parts.push('\n')
+    outLen += 1
+    consecutiveNewlines += 1
+  }
+  const pushText = (chunk: string) => {
+    if (!chunk) {return}
+    parts.push(chunk)
+    outLen += chunk.length
+    consecutiveNewlines = 0
+  }
+  while (i < len) {
+    if (outLen >= maxChars) {
+      truncated = true
+      break
+    }
+    const code = xml.charCodeAt(i)
+    if (code === 60) {
+      const closeIdx = xml.indexOf('>', i + 1)
+      if (closeIdx < 0) {break}
+      const tagStart = i + 1
+      const tagLen = closeIdx - tagStart
+      if (tagLen >= 3) {
+        const c0 = xml.charCodeAt(tagStart)
+        if (c0 === 47) {
+          const a4 = tagStart + 4 < len ? xml.charCodeAt(tagStart + 4) : 0
+          const a5 = tagStart + 5 < len ? xml.charCodeAt(tagStart + 5) : 0
+          if (
+            (tagLen >= 4 && matchesAscii(tagStart + 1, 'w:p') && (tagLen === 4 || a4 === 32 || a4 === 9)) ||
+            (tagLen >= 5 && matchesAscii(tagStart + 1, 'w:tr') && (tagLen === 5 || a5 === 32 || a5 === 9))
+          ) {
+            pushNewline()
+          }
+        } else if (c0 === 119 || c0 === 87) {
+          const a4 = tagStart + 4 < len ? xml.charCodeAt(tagStart + 4) : 0
+          const a5 = tagStart + 5 < len ? xml.charCodeAt(tagStart + 5) : 0
+          if (
+            tagLen >= 4 &&
+            (matchesAscii(tagStart, 'w:br') || matchesAscii(tagStart, 'w:cr')) &&
+            (tagLen === 4 || a4 === 32 || a4 === 47 || a4 === 9)
+          ) {
+            pushNewline()
+          } else if (tagLen >= 5 && matchesAscii(tagStart, 'w:tab') && (tagLen === 5 || a5 === 32 || a5 === 47 || a5 === 9)) {
+            pushText('\t')
+          }
+        }
+      }
+      i = closeIdx + 1
+    } else if (code === 38) {
+      const semi = xml.indexOf(';', i + 1)
+      if (semi > i + 1 && semi - i <= 12) {
+        const ent = xml.slice(i + 1, semi)
+        if (ent === 'amp') {
+          pushText('&')
+          i = semi + 1
+        } else if (ent === 'lt') {
+          pushText('<')
+          i = semi + 1
+        } else if (ent === 'gt') {
+          pushText('>')
+          i = semi + 1
+        } else if (ent === 'quot') {
+          pushText('"')
+          i = semi + 1
+        } else if (ent === 'apos') {
+          pushText("'")
+          i = semi + 1
+        } else {
+          const cp =
+            ent.startsWith('#x') || ent.startsWith('#X')
+              ? parseInt(ent.slice(2), 16)
+              : ent.startsWith('#')
+                ? parseInt(ent.slice(1), 10)
+                : NaN
+          if (!Number.isNaN(cp) && cp > 0 && cp <= 0x10ffff) {
+            pushText(String.fromCodePoint(cp))
+            i = semi + 1
+          } else {
+            pushText('&')
+            i += 1
+          }
+        }
+      } else {
+        pushText('&')
+        i += 1
+      }
+    } else if (code === 13) {
+      i += 1
+    } else if (code === 10) {
+      pushNewline()
+      i += 1
+    } else {
+      let end = i + 1
+      const maxEnd = Math.min(len, i + (maxChars - outLen))
+      while (end < maxEnd) {
+        const nc = xml.charCodeAt(end)
+        if (nc === 60 || nc === 38 || nc === 13 || nc === 10) {break}
+        end += 1
+      }
+      pushText(xml.slice(i, end))
+      i = end
+    }
+  }
+  const cleaned = parts.join('').trim()
+  if (!cleaned) {return null}
+  return truncated ? `${cleaned}\n...[已截断]` : cleaned
+}
 
 /**
  * 将当前活跃分支的成对历史轮次投影为「冻结摘要块 + 未压缩原文轮次」序列。
@@ -274,17 +530,23 @@ export const projectContextItems = (
     return rounds.map(([user, reply]) => ({ type: 'round', user, reply }))
   }
 
-  const byStart = new Map<number, ResolvedCompaction>()
-  for (const item of active) {
-    byStart.set(item.startRoundIndex, item)
+  const carriedBySpanIdx = selectCarriedAttachmentsBySpan(rounds, active)
+  const byStart = new Map<number, { resolved: ResolvedCompaction; spanIndex: number }>()
+  for (let sIdx = 0; sIdx < active.length; sIdx++) {
+    byStart.set(active[sIdx].startRoundIndex, { resolved: active[sIdx], spanIndex: sIdx })
   }
 
   const projected: ProjectedContextItem[] = []
   for (let i = 0; i < rounds.length; i++) {
     const hit = byStart.get(i)
     if (hit) {
-      projected.push({ type: 'compaction', span: hit.span })
-      i = hit.endRoundIndex
+      const carried = carriedBySpanIdx.get(hit.spanIndex)
+      projected.push({
+        type: 'compaction',
+        span: hit.resolved.span,
+        ...(carried && carried.length > 0 ? { carriedFiles: carried } : {}),
+      })
+      i = hit.resolved.endRoundIndex
       continue
     }
     const [user, reply] = rounds[i]
@@ -295,17 +557,24 @@ export const projectContextItems = (
 
 /** 将压缩摘要块格式化为协议安全的 user/assistant 交替对，确保兼容所有 OpenAI/Anthropic 严格校验 */
 export const toCompactionMessagePair = (
-  span: CompactionSpan
-): [MessageParam, MessageParam] => [
-  {
-    role: 'user',
-    content: `<context_memory title="${span.title}" rounds="${span.coveredRounds}">\n${span.summary.trim()}\n</context_memory>\n以上是此前已整理的对话记忆，请严格遵循其中的设定、事实、约束与上下文状态，自然承接后续对话。`,
-  },
-  {
-    role: 'assistant',
-    content: [{ type: 'text', text: '已载入此前记忆，我将保持上下文与设定连贯继续。' }],
-  },
-]
+  span: CompactionSpan,
+  carriedFiles?: FileAttachment[]
+): [MessageParam, MessageParam] => {
+  const footer =
+    carriedFiles && carriedFiles.length > 0
+      ? `以上是此前已整理的对话记忆，并随本段原样保留了此前发送的规则/参考附件（${carriedFiles.map((f) => f.name).join('、')}）。请严格遵循记忆与附件中的格式规范、字数/篇幅要求、设定、禁忌与上下文状态，自然承接后续对话。`
+      : '以上是此前已整理的对话记忆，请严格遵循其中的设定、事实、约束与上下文状态，自然承接后续对话。'
+  return [
+    {
+      role: 'user',
+      content: `<context_memory title="${span.title}" rounds="${span.coveredRounds}">\n${span.summary.trim()}\n</context_memory>\n${footer}`,
+    },
+    {
+      role: 'assistant',
+      content: [{ type: 'text', text: '已载入此前记忆，我将保持上下文与设定连贯继续。' }],
+    },
+  ]
+}
 
 export type CompactionTarget = {
   rounds: [UserMessage, AssistantMessage][]
@@ -462,15 +731,36 @@ export const inspectContextStats = (
     activeCompactions: active,
     disabledCompactions: disabled,
     uncompactedCount,
+    uncompactedTokens,
     effectiveTokens,
     estimatedProjectedTokens,
     canManualCompact,
   }
 }
 
+const meetsAutoCompactionTrigger = (
+  stats: ReturnType<typeof inspectContextStats>,
+  compactableCount: number
+): boolean => {
+  const autoTokenTriggered =
+    stats.activeCompactions.length === 0
+      ? stats.effectiveTokens >= AUTO_COMPACT_TOKEN_THRESHOLD
+      : stats.uncompactedTokens >= AUTO_COMPACT_INCREMENTAL_TOKEN_THRESHOLD
+  if (
+    (stats.uncompactedCount >= AUTO_COMPACT_UNCOMPACTED_ROUNDS || autoTokenTriggered) &&
+    compactableCount >= AUTO_MIN_COMPACTABLE_ROUNDS
+  ) {
+    return true
+  }
+  return (
+    stats.effectiveTokens >= AUTO_COMPACT_EMERGENCY_TOTAL_TOKENS &&
+    compactableCount >= AUTO_EMERGENCY_MIN_COMPACTABLE_ROUNDS
+  )
+}
+
 /**
  * 选取下一个待压缩的连续对话区块：
- * - 自动模式：严格保护最近 PROTECTED_TAIL_ROUNDS 轮原文，扫描所有未覆盖空洞区间，仅在达到轮数或 Token 阈值时折叠一块；
+ * - 自动模式：严格保护最近 PROTECTED_TAIL_ROUNDS 轮原文，扫描所有未覆盖空洞区间，仅在达到增量轮数或增量 Token 阈值时折叠一块；
  * - 手动模式：对话较长时保留 PROTECTED_TAIL_ROUNDS 轮，对话较短时至少保留 MANUAL_MIN_TAIL_ROUNDS 轮，优先补齐最早的未覆盖区间。
  */
 export const selectCompactionTarget = (
@@ -484,17 +774,12 @@ export const selectCompactionTarget = (
   const stats = inspectContextStats(visibleMessages, compactions, compactionsUpdatedAt)
 
   if (source === 'auto') {
-    const hitRoundThreshold = stats.uncompactedCount >= AUTO_COMPACT_UNCOMPACTED_ROUNDS
-    const hitTokenThreshold = stats.effectiveTokens >= AUTO_COMPACT_TOKEN_THRESHOLD
-    if (!hitRoundThreshold && !hitTokenThreshold) {
-      return null
-    }
     const protectedStart = Math.max(0, rounds.length - PROTECTED_TAIL_ROUNDS)
     const ranges = collectUncoveredRanges(rounds.length, active, protectedStart).filter(
       (range) => range.end - range.start + 1 >= MANUAL_MIN_COMPACTABLE_ROUNDS
     )
     const compactableCount = ranges.reduce((sum, r) => sum + (r.end - r.start + 1), 0)
-    if (ranges.length === 0 || compactableCount < AUTO_MIN_COMPACTABLE_ROUNDS) {
+    if (ranges.length === 0 || !meetsAutoCompactionTrigger(stats, compactableCount)) {
       return null
     }
     const first = ranges[0]
@@ -590,12 +875,6 @@ export const selectAutoCompactionTargets = (
   compactionsUpdatedAt?: number
 ): CompactionTarget[] => {
   const stats = inspectContextStats(visibleMessages, compactions, compactionsUpdatedAt)
-  if (
-    stats.uncompactedCount < AUTO_COMPACT_UNCOMPACTED_ROUNDS &&
-    stats.effectiveTokens < AUTO_COMPACT_TOKEN_THRESHOLD
-  ) {
-    return []
-  }
   const rounds = getContextRounds(visibleMessages)
   const active = stats.activeCompactions
   const protectedStart = Math.max(0, rounds.length - PROTECTED_TAIL_ROUNDS)
@@ -603,12 +882,13 @@ export const selectAutoCompactionTargets = (
     (range) => range.end - range.start + 1 >= MANUAL_MIN_COMPACTABLE_ROUNDS
   )
   const compactableCount = ranges.reduce((sum, r) => sum + (r.end - r.start + 1), 0)
-  if (ranges.length === 0 || compactableCount < AUTO_MIN_COMPACTABLE_ROUNDS) {
+  if (ranges.length === 0 || !meetsAutoCompactionTrigger(stats, compactableCount)) {
     return []
   }
 
   let remainingUncompacted = stats.uncompactedCount
-  let remainingProjectedTokens = stats.estimatedProjectedTokens
+  let remainingUncompactedTokens = stats.uncompactedTokens
+  let remainingEffectiveTokens = stats.effectiveTokens
   const targets: CompactionTarget[] = []
 
   for (const range of ranges) {
@@ -642,14 +922,12 @@ export const selectAutoCompactionTargets = (
       }
       targets.push(target)
       remainingUncompacted = Math.max(0, remainingUncompacted - target.rounds.length)
-      remainingProjectedTokens = Math.max(
-        0,
-        remainingProjectedTokens - target.originalTokensEstimate + 900
-      )
-      if (
-        remainingUncompacted < AUTO_COMPACT_UNCOMPACTED_ROUNDS &&
-        remainingProjectedTokens < AUTO_COMPACT_TOKEN_THRESHOLD
-      ) {
+      remainingUncompactedTokens = Math.max(0, remainingUncompactedTokens - target.originalTokensEstimate)
+      remainingEffectiveTokens = Math.max(0, remainingEffectiveTokens - target.originalTokensEstimate + 900)
+      const stillNeedsTokens =
+        remainingUncompactedTokens >= AUTO_COMPACT_INCREMENTAL_TOKEN_THRESHOLD ||
+        remainingEffectiveTokens >= AUTO_COMPACT_EMERGENCY_TOTAL_TOKENS
+      if (remainingUncompacted < AUTO_COMPACT_UNCOMPACTED_ROUNDS && !stillNeedsTokens) {
         return targets
       }
       cursor += target.rounds.length
@@ -854,21 +1132,47 @@ export const buildSessionHandoffText = (
   return sections.join('\n\n')
 }
 
-const formatTranscriptForCompaction = (target: CompactionTarget): string => {
+const formatTranscriptForCompaction = (
+  target: CompactionTarget,
+  extractedFileTexts?: Map<string, string>
+): string => {
   const sections: string[] = []
 
   if (target.previousSummaries.length > 0) {
     const prevText = target.previousSummaries
       .map((item) => `[${item.title}]\n${item.summary}`)
       .join('\n\n')
-    sections.push(`【既有记忆（仅供参考，请勿重复抄写未变化内容）】\n${prevText}`)
+    sections.push(`【既有记忆（仅供参考，请勿重复抄写未变化剧情；若本段重申或补充了硬性格式/写作规则仍须完整记录）】\n${prevText}`)
   }
 
   const isOpeningBlock = target.startRoundNumber === 1
+  let remainingAttachmentBudget = MAX_COMPACTION_ATTACHMENT_CHARS_PER_CHUNK
   const transcript = target.rounds
     .map(([user, reply], idx) => {
       const roundNo = target.startRoundNumber + idx
-      const userText = user.content.trim() || '（附件消息）'
+      const rawUser = user.content.trim()
+      const attachmentNotes: string[] = []
+      for (const file of user.files ?? []) {
+        if (!file.isImage && extractedFileTexts && remainingAttachmentBudget > 256) {
+          const extracted = extractedFileTexts.get(file.id)?.trim() ?? ''
+          if (extracted) {
+            const cap = Math.min(MAX_COMPACTION_ATTACHMENT_CHARS_PER_FILE, remainingAttachmentBudget)
+            const clamped = extracted.length <= cap ? extracted : `${extracted.slice(0, cap)}\n...[已截断]`
+            remainingAttachmentBudget = Math.max(0, remainingAttachmentBudget - clamped.length)
+            attachmentNotes.push(`【附带文档：《${file.name}》内容】\n${clamped}`)
+            continue
+          }
+        }
+        if (file.isImage) {
+          attachmentNotes.push(`【附带图片：《${file.name}》（原图已随记忆保留，请结合对话记录其中提及的规则或要点）】`)
+        } else {
+          attachmentNotes.push(`【附带文档：《${file.name}》（原文件已随记忆保留，请结合对话记录其中提及的规则或要点）】`)
+        }
+      }
+      const userParts: string[] = []
+      if (rawUser) {userParts.push(rawUser)}
+      if (attachmentNotes.length > 0) {userParts.push(attachmentNotes.join('\n\n'))}
+      const userText = userParts.length > 0 ? userParts.join('\n\n') : '（附件消息）'
       const replyText = getReplyText(reply).trim()
       return `--- 第 ${roundNo} 轮 ---\n【用户】\n${userText}\n\n【助手】\n${replyText}`
     })
@@ -881,6 +1185,8 @@ const formatTranscriptForCompaction = (target: CompactionTarget): string => {
   if (target.scene === 'creative') {
     sections.push(
       `请按以下结构输出整理后的记忆档案（无内容的条目可省略）：
+### 0. 硬性格式、篇幅与写作约束（逐条原样保留对话及附件中的对话格式、环境描写、字数/次数限制、视角与禁忌，无论首段或中途补发均禁止省略或改写）
+- ...
 ### 1. 核心设定与人设锚点${isOpeningBlock ? '（完整提炼角色性格、称呼、口癖、文风要求与世界观规则）' : '（仅记录本段新增或变更的设定）'}
 - ...
 ### 2. 剧情脉络
@@ -898,6 +1204,8 @@ const formatTranscriptForCompaction = (target: CompactionTarget): string => {
   } else {
     sections.push(
       `请按以下结构输出整理后的阶段记忆（无内容的条目可省略）：
+### 0. 硬性格式、输出规范与约束（逐条原样保留对话及附件中的格式模板、字数/次数限制与禁止项，无论首段或中途补发均禁止省略或改写）
+- ...
 ### 1. 核心目标与约束偏好${isOpeningBlock ? '（提炼用户背景、核心需求、格式或风格要求）' : '（仅记录本段新增或变更的要求）'}
 - ...
 ### 2. 已确认的结论与关键事实
@@ -935,10 +1243,34 @@ const parseSummaryAndKeywords = (raw: string): { summary: string; keywords: stri
 export const generateCompactionSpan = async (
   target: CompactionTarget,
   source: CompactionSource,
-  signal: AbortSignal
+  signal: AbortSignal,
+  readAttachmentText?: (file: FileAttachment) => Promise<string | null>
 ): Promise<CompactionSpan> => {
   const model = RANKAI_MODEL
-  const promptText = formatTranscriptForCompaction(target)
+  let extractedFileTexts: Map<string, string> | undefined
+  if (readAttachmentText) {
+    const map = new Map<string, string>()
+    let remaining = MAX_COMPACTION_ATTACHMENT_CHARS_PER_CHUNK
+    for (const [user] of target.rounds) {
+      if (remaining <= 256) {break}
+      for (const file of user.files ?? []) {
+        if (remaining <= 256) {break}
+        if (file.isImage || map.has(file.id)) {continue}
+        try {
+          const text = await readAttachmentText(file)
+          if (text?.trim()) {
+            const trimmed = text.trim()
+            map.set(file.id, trimmed)
+            remaining = Math.max(0, remaining - Math.min(trimmed.length, MAX_COMPACTION_ATTACHMENT_CHARS_PER_FILE))
+          }
+        } catch {
+          // 单个附件解析失败不阻断整体记忆整理
+        }
+      }
+    }
+    if (map.size > 0) {extractedFileTexts = map}
+  }
+  const promptText = formatTranscriptForCompaction(target, extractedFileTexts)
   const events = streamRankAICompaction(
     {
       model,

@@ -109,7 +109,8 @@ import {
   NativeCompactionOutcome, NativeCompactionProgress, NativeCompactionRunner, NativeCompactionTarget,
   NativeContextStats, nativeContextStatusColor, PROACTIVE_1M_TOKEN_THRESHOLD, projectNativeContextItems,
   recallNativeRelevantHistory, resolveActiveNativeCompactions, resolveNativeRecentPreviousSummaries,
-  selectAutoNativeCompactionTargets, selectBatchNativeCompactionTargets, toNativeCompactionMessagePair,
+  selectAutoNativeCompactionTargets, selectBatchNativeCompactionTargets, shouldReleaseNative1MMode,
+  toNativeCompactionMessagePair,
   updateNativeCompactionSummary, upsertNativeCompactionSpan,
 } from '../native/NativeContextCompaction';
 import {
@@ -3936,23 +3937,16 @@ struct NativeChat {
       }
     };
     const prompt = path[path.length - 2];
-    const compactedUserIds = this.compactedUserMessageIds(session, path);
+    const historyFiles = this.collectActiveHistoryFiles(session, path);
     for (const item of prompt?.files ?? []) {
       if (reply.stopped) break;
       await encodeOne(item, true);
     }
-    for (let index = path.length - 3; index >= 0 && !reply.stopped; index--) {
+    for (let fileIndex = historyFiles.length - 1; fileIndex >= 0 && !reply.stopped; fileIndex--) {
       if (imageBudget <= 0 && inlineTextByteBudget <= 0 && (!allowGeminiBinary || binaryInlineByteBudget <= 0)) {
         break;
       }
-      const message = path[index];
-      if (message.role === 'user' && !compactedUserIds.has(message.id) &&
-        this.usableContextReply(session, path[index + 1])) {
-        const items = message.files ?? [];
-        for (let fileIndex = items.length - 1; fileIndex >= 0 && !reply.stopped; fileIndex--) {
-          await encodeOne(items[fileIndex], false);
-        }
-      }
+      await encodeOne(historyFiles[fileIndex], false);
     }
   }
 
@@ -4031,51 +4025,48 @@ struct NativeChat {
       return;
     }
     const promptImages = (prompt?.files ?? []).filter((file: NativeAttachment): boolean => file.isImage).length;
-    const compactedUserIds = this.compactedUserMessageIds(session, path);
+    const historyFiles = this.collectActiveHistoryFiles(session, path);
     let imageBudget = Math.max(0, MAX_NATIVE_REQUEST_IMAGES - promptImages);
-    for (let index = path.length - 3; index >= 0 && !reply.stopped; index--) {
-      const message = path[index];
-      if (message.role === 'user' && !compactedUserIds.has(message.id) &&
-        this.usableContextReply(session, path[index + 1])) {
-        const items = message.files ?? [];
-        for (let fileIndex = items.length - 1; fileIndex >= 0 && !reply.stopped; fileIndex--) {
-          if (getNativeOpenAIFileCapability(config.baseUrl) === 'unsupported') {
-            return;
-          }
-          const item = items[fileIndex];
-          if (item.isImage) {
-            if (imageBudget <= 0) continue;
-            imageBudget -= 1;
-          }
-          if (item.serverId && item.serverBinding === reply.attachmentBinding) {
-            prepared.set(item.id, { serverId: item.serverId, isImage: item.isImage, name: item.name });
-            continue;
-          }
-          const result = await this.prepareReplyFile(context, session, config, reply, item);
-          if (result.file) {
-            prepared.set(item.id, result.file);
-          } else if (result.failure && (result.failure.status === 401 || result.failure.status === 402)) {
-            reply.message.failure = {
-              kind: 'upload', detail: result.failure.detail, status: result.failure.status, uploadFiles: [result.failure],
-            };
-            throw new Error(result.failure.detail);
-          }
-        }
+    for (let fileIndex = historyFiles.length - 1; fileIndex >= 0 && !reply.stopped; fileIndex--) {
+      if (getNativeOpenAIFileCapability(config.baseUrl) === 'unsupported') {
+        return;
+      }
+      const item = historyFiles[fileIndex];
+      if (item.isImage) {
+        if (imageBudget <= 0) continue;
+        imageBudget -= 1;
+      }
+      if (item.serverId && item.serverBinding === reply.attachmentBinding) {
+        prepared.set(item.id, { serverId: item.serverId, isImage: item.isImage, name: item.name });
+        continue;
+      }
+      const result = await this.prepareReplyFile(context, session, config, reply, item);
+      if (result.file) {
+        prepared.set(item.id, result.file);
+      } else if (result.failure && (result.failure.status === 401 || result.failure.status === 402)) {
+        reply.message.failure = {
+          kind: 'upload', detail: result.failure.detail, status: result.failure.status, uploadFiles: [result.failure],
+        };
+        throw new Error(result.failure.detail);
       }
     }
   }
 
-  private compactedUserMessageIds(session: NativeConversation, path: NativeConversationMessage[]): Set<string> {
-    const ids = new Set<string>();
-    if (!session.compactions || session.compactions.length === 0) return ids;
-    const rounds = extractNativeContextRounds(session, path);
-    const active = resolveActiveNativeCompactions(rounds, session.compactions);
-    for (const item of active) {
-      for (let i = item.startRoundIndex; i <= item.endRoundIndex && i < rounds.length; i++) {
-        ids.add(rounds[i].question.id);
+  private collectActiveHistoryFiles(session: NativeConversation, path: NativeConversationMessage[]): NativeAttachment[] {
+    const historySlice = path.length >= 2 ? path.slice(0, path.length - 2) : [];
+    const projected = projectNativeContextItems(session, historySlice);
+    const out: NativeAttachment[] = [];
+    const seen = new Set<string>();
+    for (const item of projected) {
+      const files = item.kind === 'compaction' ? (item.carriedFiles ?? []) : (item.round?.question.files ?? []);
+      for (const f of files) {
+        if (!seen.has(f.id)) {
+          seen.add(f.id);
+          out.push(f);
+        }
       }
     }
-    return ids;
+    return out;
   }
 
   private buildPreparedMessages(session: NativeConversation, config: NativeChatConfig,
@@ -4137,8 +4128,16 @@ struct NativeChat {
     const projected = projectNativeContextItems(current, historySlice);
     for (const item of projected) {
       if (item.kind === 'compaction' && item.span) {
-        const pair = toNativeCompactionMessagePair(item.span);
-        messages.push({ role: 'user', content: pair.userText });
+        const carried = item.carriedFiles ?? [];
+        const pair = toNativeCompactionMessagePair(item.span, carried);
+        const compFiles: NativeChatFileRef[] = [];
+        for (const att of carried) {
+          const ref = prepared.get(att.id);
+          if (!ref) continue;
+          if (ref.isImage && ref.serverId && rejectedImages.has(ref.serverId)) continue;
+          compFiles.push(ref);
+        }
+        messages.push({ role: 'user', content: pair.userText, files: compFiles.length > 0 ? compFiles : undefined });
         messages.push({ role: 'assistant', content: pair.assistantText });
       } else if (item.kind === 'round' && item.round) {
         appendTurnMessage(item.round.question, item.round.reply, false);
@@ -4185,30 +4184,22 @@ struct NativeChat {
     }
     // Older rounds use available attachments up to the 600-image request budget, walking backwards from newest turns.
     const promptImages = (prompt?.files ?? []).filter((file: NativeAttachment): boolean => file.isImage).length;
-    const compactedUserIds = this.compactedUserMessageIds(session, path);
+    const historyFiles = this.collectActiveHistoryFiles(session, path);
     let imageBudget = Math.max(0, MAX_NATIVE_REQUEST_IMAGES - promptImages);
-    for (let index = path.length - 3; index >= 0 && !reply.stopped; index--) {
-      const message = path[index];
-      if (message.role === 'user' && !compactedUserIds.has(message.id) &&
-        this.usableContextReply(session, path[index + 1])) {
-        const items = message.files ?? [];
-        for (let fileIndex = items.length - 1; fileIndex >= 0; fileIndex--) {
-          if (reply.stopped) return;
-          const item = items[fileIndex];
-          if (item.isImage) {
-            if (imageBudget <= 0) {
-              continue;
-            }
-            imageBudget -= 1;
-          }
-          const histResult = await prepare(item);
-          if (histResult.failure && (histResult.failure.status === 401 || histResult.failure.status === 402)) {
-            reply.message.failure = {
-              kind: 'upload', detail: histResult.failure.detail, status: histResult.failure.status, uploadFiles: [histResult.failure],
-            };
-            throw new Error(histResult.failure.detail);
-          }
+    for (let fileIndex = historyFiles.length - 1; fileIndex >= 0 && !reply.stopped; fileIndex--) {
+      const item = historyFiles[fileIndex];
+      if (item.isImage) {
+        if (imageBudget <= 0) {
+          continue;
         }
+        imageBudget -= 1;
+      }
+      const histResult = await prepare(item);
+      if (histResult.failure && (histResult.failure.status === 401 || histResult.failure.status === 402)) {
+        reply.message.failure = {
+          kind: 'upload', detail: histResult.failure.detail, status: histResult.failure.status, uploadFiles: [histResult.failure],
+        };
+        throw new Error(histResult.failure.detail);
       }
     }
   }
@@ -4439,21 +4430,25 @@ struct NativeChat {
     }
     let openAIIncludeThinking = openAIMode && shouldIncludeNativeOpenAIThinking(config.baseUrl, config.model);
     if (!config.omitExtended && config.search !== true) {
+      const latestForStats = this.session(session.id) ?? session;
+      const fullPath = visibleMessages(latestForStats);
+      const promptMsg = fullPath.length >= 2 ? fullPath[fullPath.length - 2] : undefined;
+      const histSlice = fullPath.length >= 2 ? fullPath.slice(0, fullPath.length - 2) : [];
+      const promptContent = promptMsg?.role === 'user' ? promptMsg.content : '';
+      const hasUrl = /https?:\/\//i.test(promptContent);
+      const stats = inspectNativeContextStats(latestForStats, histSlice);
+      const promptTok = estimateNativeTextTokens(promptContent);
       if (this.sessionsRequiring1M.has(session.id)) {
-        config.omitExtended = true;
-      } else {
-        const latestForStats = this.session(session.id) ?? session;
-        const fullPath = visibleMessages(latestForStats);
-        const promptMsg = fullPath.length >= 2 ? fullPath[fullPath.length - 2] : undefined;
-        const histSlice = fullPath.length >= 2 ? fullPath.slice(0, fullPath.length - 2) : [];
-        const promptContent = promptMsg?.role === 'user' ? promptMsg.content : '';
-        if (!/https?:\/\//i.test(promptContent)) {
-          const stats = inspectNativeContextStats(latestForStats, histSlice);
-          if (stats.effectiveTokens + estimateNativeTextTokens(promptContent) >= PROACTIVE_1M_TOKEN_THRESHOLD) {
-            config.omitExtended = true;
-            this.sessionsRequiring1M.add(session.id);
-          }
+        const projectedFor1M = projectNativeContextItems(latestForStats, histSlice);
+        if (!hasUrl && shouldReleaseNative1MMode(stats.effectiveTokens, promptTok, projectedFor1M)) {
+          this.sessionsRequiring1M.delete(session.id);
+        } else {
+          config.omitExtended = true;
         }
+      }
+      if (!config.omitExtended && !hasUrl && stats.effectiveTokens + promptTok >= PROACTIVE_1M_TOKEN_THRESHOLD) {
+        config.omitExtended = true;
+        this.sessionsRequiring1M.add(session.id);
       }
     }
     while (!reply.stopped) {
@@ -5136,7 +5131,9 @@ struct NativeChat {
           }
         },
         (beforeRoundIndex: number): NativeCompactionSpan[] =>
-          resolveNativeRecentPreviousSummaries(this.session(sessionId), beforeRoundIndex, false)
+          resolveNativeRecentPreviousSummaries(this.session(sessionId), beforeRoundIndex, false),
+        (file: NativeAttachment): Promise<string | null> =>
+          this.attachments.readTextForCompaction(context, file)
       );
     } catch {
       // Auto-compaction failure never blocks sending the user's message.
@@ -5204,7 +5201,9 @@ struct NativeChat {
           }
         },
         (beforeRoundIndex: number): NativeCompactionSpan[] =>
-          resolveNativeRecentPreviousSummaries(this.session(sessionId), beforeRoundIndex, purgeDisabled && firstSpan)
+          resolveNativeRecentPreviousSummaries(this.session(sessionId), beforeRoundIndex, purgeDisabled && firstSpan),
+        (file: NativeAttachment): Promise<string | null> =>
+          this.attachments.readTextForCompaction(this.host(), file)
       );
       if (outcome.status === 'success') {
         this.toast(this.label(`已整理 ${outcome.succeeded} 段阶段记忆`, `Compacted ${outcome.succeeded} memory blocks`));

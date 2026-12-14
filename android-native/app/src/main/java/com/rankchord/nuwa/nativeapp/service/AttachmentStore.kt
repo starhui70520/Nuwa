@@ -233,6 +233,69 @@ class AttachmentStore(private val appContext: Context) {
         return "<attached_file name=\"$safeName\" truncated=\"true\" total_bytes=\"$fileLen\">\n$excerpt\n</attached_file>"
     }
 
+    /**
+     * Reads bounded plain text from a local attachment for context compaction summarization.
+     * Supports plain-text files (.txt/.md/.json/etc.) and Word .docx (streaming word/document.xml
+     * with strict decompressed byte ceiling to prevent zip-bomb OOM).
+     */
+    fun readTextForCompaction(
+        attachment: FileAttachment,
+        maxChars: Int = MAX_COMPACTION_EXTRACT_CHARS,
+    ): String? {
+        if (attachment.isImage || maxChars <= 0) return null
+        val file = localFile(attachment) ?: return null
+        val fileLen = file.length()
+        if (fileLen <= 0L) return null
+        val ext = attachment.name.substringAfterLast('.', "").lowercase()
+        if (ext == "docx") {
+            return extractDocxPlainText(file, maxChars)
+        }
+        val isKnownTextExt = ext.isNotEmpty() && ext in INLINE_TEXT_EXTS
+        val byteCap = (maxChars.toLong() * 4L).coerceIn(4_096L, 64L * 1024L).toInt()
+        val probeLen = minOf(fileLen, 4_096L).toInt()
+        val probeBytes = ByteArray(probeLen)
+        val probeRead = runCatching {
+            FileInputStream(file).use { it.read(probeBytes) }
+        }.getOrDefault(-1)
+        if (probeRead <= 0) return null
+        for (i in 0 until probeRead) {
+            if (probeBytes[i] == 0.toByte()) return null
+        }
+        if (!isKnownTextExt && fileLen > byteCap) return null
+
+        val rawText = if (fileLen <= byteCap) {
+            runCatching {
+                FileInputStream(file).use { fis ->
+                    val buf = ByteArray(fileLen.toInt())
+                    var off = 0
+                    while (off < buf.size) {
+                        val n = fis.read(buf, off, buf.size - off)
+                        if (n <= 0) break
+                        off += n
+                    }
+                    String(buf, 0, off, Charsets.UTF_8)
+                }
+            }.getOrNull()
+        } else {
+            val headBytes = (byteCap * 7) / 10
+            val tailBytes = byteCap - headBytes
+            runCatching {
+                java.io.RandomAccessFile(file, "r").use { raf ->
+                    val headBuf = ByteArray(headBytes)
+                    val headN = raf.read(headBuf).coerceAtLeast(0)
+                    val tailBuf = ByteArray(tailBytes)
+                    raf.seek((fileLen - tailBytes).coerceAtLeast(0L))
+                    val tailN = raf.read(tailBuf).coerceAtLeast(0)
+                    val headStr = String(headBuf, 0, headN, Charsets.UTF_8)
+                    val tailStr = String(tailBuf, 0, tailN, Charsets.UTF_8)
+                    "$headStr\n...[中间内容已省略，原文件共 ${formatFileSize(fileLen)}]...\n$tailStr"
+                }
+            }.getOrNull()
+        }?.trim() ?: return null
+        if (rawText.isEmpty()) return null
+        return if (rawText.length <= maxChars) rawText else rawText.take(maxChars) + "\n...[已截断]"
+    }
+
     fun readImageAsDataUrl(attachment: FileAttachment, maxBytes: Int = MAX_OPENAI_INLINE_IMAGE_BYTES): String? {
         val file = localFile(attachment) ?: return null
         val bytes = runCatching { file.readBytes() }.getOrNull() ?: return null
@@ -459,6 +522,145 @@ class AttachmentStore(private val appContext: Context) {
         const val MAX_OPENAI_INLINE_IMAGE_BYTES = 20 * 1024 * 1024
         const val MAX_GEMINI_INLINE_FILE_BYTES = 18 * 1024 * 1024
         const val MAX_INLINE_TEXT_FILE_BYTES = 200 * 1024L
+        const val MAX_COMPACTION_EXTRACT_CHARS = 6_000
+        private const val MAX_DOCX_XML_BYTES = 512 * 1024
+
+        /**
+         * Single-pass O(N) streaming DOCX text extractor with strict early-exit once `maxChars`
+         * decoded characters are collected (zero chained full-document regex passes, zero OOM).
+         */
+        fun extractDocxPlainText(file: File, maxChars: Int = MAX_COMPACTION_EXTRACT_CHARS): String? {
+            if (!file.exists() || !file.isFile || file.length() <= 0L || maxChars <= 0) return null
+            val xmlBytes = runCatching {
+                ZipInputStream(FileInputStream(file).buffered()).use { zis ->
+                    var found: ByteArray? = null
+                    var entryCount = 0
+                    while (entryCount < 512) {
+                        val entry = zis.nextEntry ?: break
+                        entryCount += 1
+                        val entryName = entry.name.replace('\\', '/').trimStart('/')
+                        if (entryName.equals("word/document.xml", ignoreCase = true)) {
+                            val out = ByteArrayOutputStream(minOf(32_768, MAX_DOCX_XML_BYTES))
+                            val buf = ByteArray(8_192)
+                            var total = 0
+                            while (total < MAX_DOCX_XML_BYTES) {
+                                val toRead = minOf(buf.size, MAX_DOCX_XML_BYTES - total)
+                                val n = zis.read(buf, 0, toRead)
+                                if (n <= 0) break
+                                out.write(buf, 0, n)
+                                total += n
+                            }
+                            found = out.toByteArray()
+                            break
+                        }
+                        zis.closeEntry()
+                    }
+                    found
+                }
+            }.getOrNull() ?: return null
+            if (xmlBytes.isEmpty()) return null
+            return extractPlainTextFromWordXml(String(xmlBytes, Charsets.UTF_8), maxChars)
+        }
+
+        internal fun extractPlainTextFromWordXml(xml: String, maxChars: Int = MAX_COMPACTION_EXTRACT_CHARS): String? {
+            if (xml.isEmpty() || maxChars <= 0) return null
+            val sb = StringBuilder(minOf(maxChars + 16, 4096))
+            val len = xml.length
+            var i = 0
+            var consecutiveNewlines = 0
+            var truncated = false
+
+            fun appendNewline() {
+                if (sb.isEmpty() || consecutiveNewlines >= 2) return
+                sb.append('\n')
+                consecutiveNewlines += 1
+            }
+
+            fun appendChar(ch: Char) {
+                if (ch == '\r') return
+                if (ch == '\n') {
+                    appendNewline()
+                    return
+                }
+                sb.append(ch)
+                consecutiveNewlines = 0
+            }
+
+            while (i < len) {
+                if (sb.length >= maxChars) {
+                    truncated = true
+                    break
+                }
+                val ch = xml[i]
+                if (ch == '<') {
+                    val closeIdx = xml.indexOf('>', i + 1)
+                    if (closeIdx < 0) break
+                    val tagStart = i + 1
+                    val tagLen = closeIdx - tagStart
+                    if (tagLen >= 3) {
+                        val c0 = xml[tagStart]
+                        if (c0 == '/') {
+                            // </w:p> or </w:tr>
+                            if ((tagLen >= 4 && xml.regionMatches(tagStart + 1, "w:p", 0, 3, ignoreCase = true) &&
+                                    (tagLen == 4 || xml[tagStart + 4] == ' ' || xml[tagStart + 4] == '\t')) ||
+                                (tagLen >= 5 && xml.regionMatches(tagStart + 1, "w:tr", 0, 4, ignoreCase = true) &&
+                                    (tagLen == 5 || xml[tagStart + 5] == ' ' || xml[tagStart + 5] == '\t'))
+                            ) {
+                                appendNewline()
+                            }
+                        } else if (c0 == 'w' || c0 == 'W') {
+                            if (tagLen >= 4 && (xml.regionMatches(tagStart, "w:br", 0, 4, ignoreCase = true) ||
+                                    xml.regionMatches(tagStart, "w:cr", 0, 4, ignoreCase = true)) &&
+                                (tagLen == 4 || xml[tagStart + 4] == ' ' || xml[tagStart + 4] == '/' || xml[tagStart + 4] == '\t')
+                            ) {
+                                appendNewline()
+                            } else if (tagLen >= 5 && xml.regionMatches(tagStart, "w:tab", 0, 5, ignoreCase = true) &&
+                                (tagLen == 5 || xml[tagStart + 5] == ' ' || xml[tagStart + 5] == '/' || xml[tagStart + 5] == '\t')
+                            ) {
+                                appendChar('\t')
+                            }
+                        }
+                    }
+                    i = closeIdx + 1
+                } else if (ch == '&') {
+                    val semi = xml.indexOf(';', i + 1)
+                    if (semi > i + 1 && semi - i <= 12) {
+                        val ent = xml.substring(i + 1, semi)
+                        when (ent) {
+                            "amp" -> appendChar('&')
+                            "lt" -> appendChar('<')
+                            "gt" -> appendChar('>')
+                            "quot" -> appendChar('"')
+                            "apos" -> appendChar('\'')
+                            else -> {
+                                val cp = if (ent.startsWith("#x", ignoreCase = true)) {
+                                    ent.substring(2).toIntOrNull(16)
+                                } else if (ent.startsWith("#")) {
+                                    ent.substring(1).toIntOrNull(10)
+                                } else null
+                                if (cp != null && Character.isValidCodePoint(cp)) {
+                                    for (c in Character.toChars(cp)) appendChar(c)
+                                } else {
+                                    appendChar('&')
+                                    i += 1
+                                    continue
+                                }
+                            }
+                        }
+                        i = semi + 1
+                    } else {
+                        appendChar(ch)
+                        i += 1
+                    }
+                } else {
+                    appendChar(ch)
+                    i += 1
+                }
+            }
+            val cleaned = sb.toString().trim()
+            if (cleaned.isEmpty()) return null
+            return if (truncated) "$cleaned\n...[已截断]" else cleaned
+        }
 
         private val IMAGE_EXTS = setOf("jpg", "jpeg", "png", "gif", "webp", "heic", "heif", "bmp", "tif", "tiff", "avif")
         private val LAYOUT_DOC_EXTS = setOf("pdf", "doc", "docx", "ppt", "pptx")

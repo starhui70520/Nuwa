@@ -1544,8 +1544,14 @@ final class ChatStore: ObservableObject {
             let projectedHistory = ContextCompaction.projectContextItems(history: liveHistory, compactions: activeCompactions)
             var imageBudget = max(0, AIClient.maxRequestImages - liveQuestion.files.filter(\.isImage).count)
             for item in projectedHistory.reversed() {
-                guard case .round(let msg, _) = item else { continue }
-                for file in msg.files.reversed() {
+                let itemFiles: [FileAttachment]
+                switch item {
+                case .round(let msg, _):
+                    itemFiles = msg.files
+                case .compaction(_, let carriedFiles):
+                    itemFiles = carriedFiles
+                }
+                for file in itemFiles.reversed() {
                     if isOpenAIMode && AIClient.openAIFileCapability(for: baseUrl) == .unsupported {
                         break
                     }
@@ -1777,21 +1783,38 @@ final class ChatStore: ObservableObject {
                             : "\(recalled.blockText)\n\n\(requestQuestion.content)"
                     }
 
-                    if !omitExtendedFor1M && !searchEnabled {
+                    if !searchEnabled {
                         let hasUrlInQuestion = prepared.question.content.range(of: "https?://", options: [.regularExpression, .caseInsensitive]) != nil
                         if !hasUrlInQuestion {
                             let historySnapshot = prepared.history
                             let questionText = requestQuestion.content
                             let compactionsUpdatedAt = latestSessionForStats?.compactionsUpdatedAt
-                            let estimatedTokens = await Task.detached(priority: .userInitiated) {
-                                ContextCompaction.inspectContextStats(
+                            let isCurrently1M = sessionsRequiring1M.contains(sessionId)
+                            let check1M = await Task.detached(priority: .userInitiated) { () -> (estimatedTokens: Int, shouldRelease: Bool) in
+                                let stats = ContextCompaction.inspectContextStats(
                                     visibleMessages: historySnapshot,
                                     compactions: sessionCompactions,
                                     compactionsUpdatedAt: compactionsUpdatedAt
-                                ).effectiveTokens + ContextCompaction.estimateTextTokens(questionText)
+                                )
+                                let qTok = ContextCompaction.estimateTextTokens(questionText)
+                                let release: Bool
+                                if isCurrently1M {
+                                    let projected = ContextCompaction.projectContextItems(history: historySnapshot, compactions: sessionCompactions)
+                                    release = ContextCompaction.shouldRelease1MMode(
+                                        effectiveTokens: stats.effectiveTokens,
+                                        questionTokens: qTok,
+                                        projectedItems: projected
+                                    )
+                                } else {
+                                    release = false
+                                }
+                                return (stats.effectiveTokens + qTok, release)
                             }.value
                             guard generationID == generation else { return }
-                            if estimatedTokens >= ContextCompaction.proactive1MTokenThreshold {
+                            if isCurrently1M && check1M.shouldRelease {
+                                sessionsRequiring1M.remove(sessionId)
+                                omitExtendedFor1M = false
+                            } else if !omitExtendedFor1M && check1M.estimatedTokens >= ContextCompaction.proactive1MTokenThreshold {
                                 omitExtendedFor1M = true
                                 sessionsRequiring1M.insert(sessionId)
                             }
@@ -2598,11 +2621,13 @@ final class ChatStore: ObservableObject {
                         }
                         inFlight += 1
                         let frozenTarget = target
-                        let promptText = ContextCompaction.formatTranscriptForCompaction(frozenTarget)
                         let systemPrompt = ContextCompaction.systemPrompt(for: frozenTarget.scene)
                         let initialDelaySec = max(0.0, cooldownUntilTs - Date().timeIntervalSinceReferenceDate)
 
                         group.addTask {
+                            let promptText = ContextCompaction.formatTranscriptForCompaction(frozenTarget) { file in
+                                AttachmentStore.readTextForCompaction(for: file, maxChars: ContextCompaction.maxCompactionAttachmentCharsPerFile)
+                            }
                             if initialDelaySec > 0 {
                                 try? await Task.sleep(nanoseconds: UInt64(initialDelaySec * 1_000_000_000))
                                 if Task.isCancelled { return (frozenTarget, .cancelled) }

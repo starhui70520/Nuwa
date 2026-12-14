@@ -935,3 +935,158 @@ export function writeBackupZip(entries: NativeBackupZipEntry[]): Uint8Array {
   view.setUint32(central + 16, localSize, true);
   return output;
 }
+
+function matchesAsciiWordTag(xml: string, idx: number, pattern: string): boolean {
+  const pLen = pattern.length;
+  if (idx + pLen > xml.length) return false;
+  for (let k = 0; k < pLen; k++) {
+    let code = xml.charCodeAt(idx + k);
+    if (code >= 65 && code <= 90) code += 32;
+    if (code !== pattern.charCodeAt(k)) return false;
+  }
+  return true;
+}
+
+/**
+ * Single-pass O(N) early-exit Word XML plain-text extractor (strict ArkTS, zero bracket string indexing).
+ */
+export function extractNativeWordXmlPlainText(xml: string, maxChars: number = 6_000): string | null {
+  if (!xml || maxChars <= 0) return null;
+  const parts: string[] = [];
+  let outLen = 0;
+  let consecutiveNewlines = 0;
+  let truncated = false;
+  const len = xml.length;
+  let i = 0;
+
+  const pushNewline = (): void => {
+    if (outLen === 0 || consecutiveNewlines >= 2) return;
+    parts.push('\n');
+    outLen += 1;
+    consecutiveNewlines += 1;
+  };
+
+  const pushText = (chunk: string): void => {
+    if (!chunk) return;
+    parts.push(chunk);
+    outLen += chunk.length;
+    consecutiveNewlines = 0;
+  };
+
+  while (i < len) {
+    if (outLen >= maxChars) {
+      truncated = true;
+      break;
+    }
+    const code = xml.charCodeAt(i);
+    if (code === 60) {
+      const closeIdx = xml.indexOf('>', i + 1);
+      if (closeIdx < 0) break;
+      const tagStart = i + 1;
+      const tagLen = closeIdx - tagStart;
+      if (tagLen >= 3) {
+        const c0 = xml.charCodeAt(tagStart);
+        if (c0 === 47) {
+          const afterWp = tagStart + 4 < len ? xml.charCodeAt(tagStart + 4) : 0;
+          const afterWtr = tagStart + 5 < len ? xml.charCodeAt(tagStart + 5) : 0;
+          if ((tagLen >= 4 && matchesAsciiWordTag(xml, tagStart + 1, 'w:p') &&
+            (tagLen === 4 || afterWp === 32 || afterWp === 9)) ||
+            (tagLen >= 5 && matchesAsciiWordTag(xml, tagStart + 1, 'w:tr') &&
+              (tagLen === 5 || afterWtr === 32 || afterWtr === 9))) {
+            pushNewline();
+          }
+        } else if (c0 === 119 || c0 === 87) {
+          const after4 = tagStart + 4 < len ? xml.charCodeAt(tagStart + 4) : 0;
+          const after5 = tagStart + 5 < len ? xml.charCodeAt(tagStart + 5) : 0;
+          if (tagLen >= 4 &&
+            (matchesAsciiWordTag(xml, tagStart, 'w:br') || matchesAsciiWordTag(xml, tagStart, 'w:cr')) &&
+            (tagLen === 4 || after4 === 32 || after4 === 47 || after4 === 9)) {
+            pushNewline();
+          } else if (tagLen >= 5 && matchesAsciiWordTag(xml, tagStart, 'w:tab') &&
+            (tagLen === 5 || after5 === 32 || after5 === 47 || after5 === 9)) {
+            pushText('\t');
+          }
+        }
+      }
+      i = closeIdx + 1;
+    } else if (code === 38) {
+      const semi = xml.indexOf(';', i + 1);
+      if (semi > i + 1 && semi - i <= 12) {
+        const ent = xml.slice(i + 1, semi);
+        if (ent === 'amp') {
+          pushText('&');
+          i = semi + 1;
+        } else if (ent === 'lt') {
+          pushText('<');
+          i = semi + 1;
+        } else if (ent === 'gt') {
+          pushText('>');
+          i = semi + 1;
+        } else if (ent === 'quot') {
+          pushText('"');
+          i = semi + 1;
+        } else if (ent === 'apos') {
+          pushText("'");
+          i = semi + 1;
+        } else {
+          let cp = -1;
+          if (ent.startsWith('#x') || ent.startsWith('#X')) {
+            cp = parseInt(ent.slice(2), 16);
+          } else if (ent.startsWith('#')) {
+            cp = parseInt(ent.slice(1), 10);
+          }
+          if (!Number.isNaN(cp) && cp > 0 && cp <= 0x10FFFF) {
+            pushText(String.fromCodePoint(cp));
+            i = semi + 1;
+          } else {
+            pushText('&');
+            i += 1;
+          }
+        }
+      } else {
+        pushText('&');
+        i += 1;
+      }
+    } else if (code === 13) {
+      i += 1;
+    } else if (code === 10) {
+      pushNewline();
+      i += 1;
+    } else {
+      let end = i + 1;
+      const maxEnd = Math.min(len, i + (maxChars - outLen));
+      while (end < maxEnd) {
+        const nextCode = xml.charCodeAt(end);
+        if (nextCode === 60 || nextCode === 38 || nextCode === 13 || nextCode === 10) break;
+        end += 1;
+      }
+      pushText(xml.slice(i, end));
+      i = end;
+    }
+  }
+
+  const cleaned = parts.join('').trim();
+  if (!cleaned) return null;
+  return truncated ? `${cleaned}\n...[已截断]` : cleaned;
+}
+
+export async function extractDocxPlainTextFromZipBytes(
+  zipBytes: Uint8Array,
+  maxChars: number = 6_000
+): Promise<string | null> {
+  if (!zipBytes || zipBytes.length < 30 || maxChars <= 0) return null;
+  try {
+    const entries = await readBackupZip(zipBytes);
+    for (const entry of entries) {
+      const normalized = entry.name.replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase();
+      if (normalized === 'word/document.xml') {
+        const capped = entry.data.length > 512 * 1024 ? entry.data.subarray(0, 512 * 1024) : entry.data;
+        const xml = util.TextDecoder.create('utf-8', { ignoreBOM: true }).decodeToString(capped);
+        return extractNativeWordXmlPlainText(xml, maxChars);
+      }
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}

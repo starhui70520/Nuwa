@@ -1507,11 +1507,19 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 }
 
                 // Proactive 1M context switch (ONLY near the true 32,768 limit when search is disabled & no URLs)
+                // Also release sessionsRequiring1M once compaction shrinks effective context safely below 27K.
                 val refreshedSession = loadedSessionById(sessionId)
+                val statsFor1M = ContextCompaction.inspectContextStats(currentHistory, refreshedSession?.compactions, refreshedSession?.compactionsUpdatedAt)
+                val questionTokensFor1M = ContextCompaction.estimateTextTokens(currentQuestion.content)
+                if (sessionId in sessionsRequiring1M) {
+                    val projectedFor1M = ContextCompaction.projectContextItems(currentHistory, refreshedSession?.compactions)
+                    if (ContextCompaction.shouldRelease1MMode(statsFor1M.effectiveTokens, questionTokensFor1M, projectedFor1M)) {
+                        sessionsRequiring1M.remove(sessionId)
+                    }
+                }
                 var omitExtendedFor1M = !settings.searchEnabled && (sessionId in sessionsRequiring1M)
                 if (!omitExtendedFor1M && !settings.searchEnabled && !Regex("https?://", RegexOption.IGNORE_CASE).containsMatchIn(currentQuestion.content)) {
-                    val stats = ContextCompaction.inspectContextStats(currentHistory, refreshedSession?.compactions, refreshedSession?.compactionsUpdatedAt)
-                    val totalWithQuestion = stats.effectiveTokens + ContextCompaction.estimateTextTokens(currentQuestion.content)
+                    val totalWithQuestion = statsFor1M.effectiveTokens + questionTokensFor1M
                     if (totalWithQuestion >= ContextCompaction.PROACTIVE_1M_TOKEN_THRESHOLD) {
                         omitExtendedFor1M = true
                         sessionsRequiring1M.add(sessionId)
@@ -2009,26 +2017,31 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             return history to question
         }
 
-        // Only inspect uncompacted active context turns + current question (never upload archived compacted rounds!)
-        val activeUserTurns = ArrayList<ChatMessage>()
+        // Inspect uncompacted active context turns + carried rule attachments in compacted spans + current question
+        val activeFileGroups = ArrayList<List<FileAttachment>>()
         val projected = ContextCompaction.projectContextItems(history, compactions)
         for (item in projected) {
-            if (item is ProjectedContextItem.Round && item.round.question.files.isNotEmpty()) {
-                activeUserTurns.add(item.round.question)
+            when (item) {
+                is ProjectedContextItem.Compaction -> if (item.carriedFiles.isNotEmpty()) {
+                    activeFileGroups.add(item.carriedFiles)
+                }
+                is ProjectedContextItem.Round -> if (item.round.question.files.isNotEmpty()) {
+                    activeFileGroups.add(item.round.question.files)
+                }
             }
         }
         if (question.role == "user" && question.files.isNotEmpty()) {
-            activeUserTurns.add(question)
+            activeFileGroups.add(question.files)
         }
-        if (activeUserTurns.isEmpty()) return history to question
+        if (activeFileGroups.isEmpty()) return history to question
 
         // Collect pending files newest-first and cap images at MAX_REQUEST_IMAGES
         val pending = ArrayList<Pair<FileAttachment, File>>()
         val seenIds = HashSet<String>()
         var imageCount = 0
-        for (idx in activeUserTurns.indices.reversed()) {
-            val m = activeUserTurns[idx]
-            for (f in m.files.asReversed()) {
+        for (idx in activeFileGroups.indices.reversed()) {
+            val files = activeFileGroups[idx]
+            for (f in files.asReversed()) {
                 if (!seenIds.add(f.id)) continue
                 if (f.isImage) {
                     if (imageCount >= AiStreamClient.MAX_REQUEST_IMAGES) continue
@@ -2181,7 +2194,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         val session = loadedSessionById(sessionId) ?: return
         val visible = session.visibleMessages()
         val existingCompactions = if (purgeDisabled) session.compactions?.filterNot { it.disabled == true } else session.compactions
-        val targets = ContextCompaction.selectBatchCompactionTargets(visible, existingCompactions, isAuto)
+        val targets = ContextCompaction.selectBatchCompactionTargets(visible, existingCompactions, isAuto, session.compactionsUpdatedAt)
         val locale = _uiState.value.settings.locale
         if (targets.isEmpty()) {
             if (!isAuto) showToast(L10n.t("compactMemoryEmpty", locale))
@@ -2339,7 +2352,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         target: CompactionTarget,
         circuitBroken: AtomicBoolean,
     ): String {
-        val userPrompt = ContextCompaction.buildCompactionUserPrompt(scene, target)
+        val userPrompt = ContextCompaction.buildCompactionUserPrompt(scene, target) { f ->
+            attachmentStore.readTextForCompaction(f, ContextCompaction.MAX_COMPACTION_ATTACHMENT_CHARS_PER_FILE)
+        }
         val q = ChatMessage(role = "user", content = userPrompt)
         var lastEx: Exception? = null
         val compactionSecret = _uiState.value.settings.rcRankaiApiKey.trim().ifEmpty { NuwaDefaults.RANKAI_FALLBACK_KEY }
@@ -4273,10 +4288,18 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             qBase.copy(content = if (qBase.content.isBlank()) directorKnowledgePrefix else "$directorKnowledgePrefix\n\n${qBase.content}")
         } else qBase
 
+        val refreshedFor1M = loadedSessionById(sessionId)
+        val statsDirector1M = ContextCompaction.inspectContextStats(currentHistory, refreshedFor1M?.compactions, refreshedFor1M?.compactionsUpdatedAt)
+        val qPass1Tokens = ContextCompaction.estimateTextTokens(qPass1.content)
+        if (sessionId in sessionsRequiring1M) {
+            val projectedDirector = ContextCompaction.projectContextItems(currentHistory, refreshedFor1M?.compactions)
+            if (ContextCompaction.shouldRelease1MMode(statsDirector1M.effectiveTokens, qPass1Tokens, projectedDirector)) {
+                sessionsRequiring1M.remove(sessionId)
+            }
+        }
         var omitExtendedFor1M = !settings.searchEnabled && (sessionId in sessionsRequiring1M)
         if (!omitExtendedFor1M && !settings.searchEnabled && !Regex("https?://", RegexOption.IGNORE_CASE).containsMatchIn(qPass1.content)) {
-            val stats = ContextCompaction.inspectContextStats(currentHistory, loadedSessionById(sessionId)?.compactions, loadedSessionById(sessionId)?.compactionsUpdatedAt)
-            if (stats.effectiveTokens + ContextCompaction.estimateTextTokens(qPass1.content) >= ContextCompaction.PROACTIVE_1M_TOKEN_THRESHOLD) {
+            if (statsDirector1M.effectiveTokens + qPass1Tokens >= ContextCompaction.PROACTIVE_1M_TOKEN_THRESHOLD) {
                 omitExtendedFor1M = true
                 sessionsRequiring1M.add(sessionId)
             }
