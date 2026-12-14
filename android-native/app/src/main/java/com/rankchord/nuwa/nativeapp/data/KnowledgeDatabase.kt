@@ -766,17 +766,22 @@ class KnowledgeDatabase(
         val queryTerms = extractKnowledgeTerms(queryText)
 
         if (queryTerms.isNotEmpty() && usedTokens < maxTokenBudget) {
-            val ftsCandidateIds = queryFtsCandidates(
-                terms = queryTerms,
-                groupId = groupEntries.firstOrNull()?.groupId,
-                characterId = forCharacter?.id,
-            )
-
-            // Rank remaining lore entries via IDF + FTS4 boost
             val remainingLore = allowedLore.filter {
                 it.id !in usedLoreIds &&
                     (it.activationMode == LoreActivationMode.KEYWORD || (forCharacter == null && it.activationMode == LoreActivationMode.MANUAL_ONLY))
             }
+            val unpinnedMems = forCharacter?.memories?.filter { it.id !in usedMemIds }.orEmpty()
+            val ftsCandidateIds = if (remainingLore.isNotEmpty() || unpinnedMems.isNotEmpty()) {
+                queryFtsCandidates(
+                    rawQueryText = queryText,
+                    groupId = if (remainingLore.isNotEmpty()) groupEntries.firstOrNull()?.groupId else null,
+                    characterId = if (unpinnedMems.isNotEmpty()) forCharacter?.id else null,
+                )
+            } else {
+                emptySet<String>() to emptySet()
+            }
+
+            // Rank remaining lore entries via IDF + FTS4 boost
             if (remainingLore.isNotEmpty()) {
                 val rankedLore = scoreDocumentsByIdf(
                     docs = remainingLore,
@@ -797,37 +802,34 @@ class KnowledgeDatabase(
             }
 
             // Rank character's non-pinned memories via keyword match + FTS4 + IDF
-            if (forCharacter != null) {
-                val unpinnedMems = forCharacter.memories.filter { it.id !in usedMemIds }
-                if (unpinnedMems.isNotEmpty()) {
-                    // Direct keyword trigger first
-                    for (mem in unpinnedMems) {
-                        if (mem.keywords.any { kw -> kw.length >= 2 && combinedScanLower.contains(kw.lowercase()) }) {
-                            val tok = ContextCompaction.estimateTextTokens(mem.content)
-                            if (usedTokens + tok <= maxTokenBudget) {
-                                recalledMemories.add(mem)
-                                usedMemIds.add(mem.id)
-                                usedTokens += tok
-                            }
+            if (forCharacter != null && unpinnedMems.isNotEmpty()) {
+                // Direct keyword trigger first
+                for (mem in unpinnedMems) {
+                    if (mem.keywords.any { kw -> val c = kw.trim().lowercase(); c.length >= 2 && combinedScanLower.contains(c) }) {
+                        val tok = ContextCompaction.estimateTextTokens(mem.content)
+                        if (usedTokens + tok <= maxTokenBudget) {
+                            recalledMemories.add(mem)
+                            usedMemIds.add(mem.id)
+                            usedTokens += tok
                         }
                     }
-                    val leftForIdf = unpinnedMems.filter { it.id !in usedMemIds }
-                    if (leftForIdf.isNotEmpty()) {
-                        val rankedMems = scoreDocumentsByIdf(
-                            docs = leftForIdf,
-                            terms = queryTerms,
-                            ftsBoostIds = ftsCandidateIds.second,
-                            textOf = { "${it.keywords.joinToString(" ")}\n${it.content}" },
-                            keywordsOf = { it.keywords },
-                            idOf = { it.id },
-                        )
-                        for ((mem, _) in rankedMems.take(4)) {
-                            val tok = ContextCompaction.estimateTextTokens(mem.content)
-                            if (usedTokens + tok <= maxTokenBudget) {
-                                recalledMemories.add(mem)
-                                usedMemIds.add(mem.id)
-                                usedTokens += tok
-                            }
+                }
+                val leftForIdf = unpinnedMems.filter { it.id !in usedMemIds }
+                if (leftForIdf.isNotEmpty()) {
+                    val rankedMems = scoreDocumentsByIdf(
+                        docs = leftForIdf,
+                        terms = queryTerms,
+                        ftsBoostIds = ftsCandidateIds.second,
+                        textOf = { "${it.keywords.joinToString(" ")}\n${it.content}" },
+                        keywordsOf = { it.keywords },
+                        idOf = { it.id },
+                    )
+                    for ((mem, _) in rankedMems.take(4)) {
+                        val tok = ContextCompaction.estimateTextTokens(mem.content)
+                        if (usedTokens + tok <= maxTokenBudget) {
+                            recalledMemories.add(mem)
+                            usedMemIds.add(mem.id)
+                            usedTokens += tok
                         }
                     }
                 }
@@ -857,8 +859,8 @@ class KnowledgeDatabase(
         }
         val kws = entry.keywords
         for (i in kws.indices) {
-            val clean = kws[i].trim()
-            if (clean.length >= 2 && scanLower.contains(clean, ignoreCase = true)) {
+            val clean = kws[i].trim().lowercase()
+            if (clean.length >= 2 && scanLower.contains(clean)) {
                 return true
             }
         }
@@ -870,18 +872,16 @@ class KnowledgeDatabase(
      * Returns `(loreIds, memoryIds)`.
      */
     private fun queryFtsCandidates(
-        terms: List<String>,
+        rawQueryText: String,
         groupId: String?,
         characterId: String?,
     ): Pair<Set<String>, Set<String>> {
         if (groupId == null && characterId == null) return emptySet<String>() to emptySet()
         val ftsTokens = LinkedHashSet<String>()
-        for (t in terms) {
-            val tokStr = SearchTokenizer.tokenizeForIndex(t)
-            for (piece in tokStr.split(' ')) {
-                if (piece.length >= 2 && ftsTokens.size < 20) {
-                    ftsTokens.add(piece)
-                }
+        val tokStr = SearchTokenizer.tokenizeForIndex(if (rawQueryText.length > 300) rawQueryText.take(300) else rawQueryText)
+        for (piece in tokStr.split(' ')) {
+            if (piece.length >= 2 && piece !in STOP_WORDS && ftsTokens.size < 12) {
+                ftsTokens.add(piece)
             }
         }
         if (ftsTokens.isEmpty()) return emptySet<String>() to emptySet()
@@ -953,7 +953,7 @@ class KnowledgeDatabase(
                     val kws = keywordsOf(pool[idx])
                     var kwHit = false
                     for (k in kws.indices) {
-                        if (kws[k].contains(term, ignoreCase = true)) {
+                        if (kws[k].lowercase().contains(term)) {
                             kwHit = true
                             break
                         }
