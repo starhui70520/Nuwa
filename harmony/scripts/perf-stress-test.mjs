@@ -34,7 +34,10 @@ async function bundleHarmonyModules(tempDir) {
       },
     };
     export const util = {
-      TextEncoder: globalThis.TextEncoder,
+      TextEncoder: class {
+        constructor() { this._enc = new globalThis.TextEncoder(); }
+        encodeInto(str) { return this._enc.encode(str); }
+      },
       TextDecoder: {
         create(encoding = 'utf-8') {
           const dec = new globalThis.TextDecoder(encoding);

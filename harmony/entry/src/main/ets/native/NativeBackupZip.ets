@@ -123,7 +123,7 @@ function invalidZip(): never {
 
 function toHexByte(b: number): string {
   const digits = '0123456789abcdef';
-  return digits[(b >>> 4) & 0x0f] + digits[b & 0x0f];
+  return digits.charAt((b >>> 4) & 0x0f) + digits.charAt(b & 0x0f);
 }
 
 export function formatBackupHeaderDiagnostic(probe: BackupHeaderProbe): string {
