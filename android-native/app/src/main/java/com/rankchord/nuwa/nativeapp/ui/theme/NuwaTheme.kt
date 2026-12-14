@@ -631,18 +631,73 @@ fun NuwaProvideFontScale(content: @Composable () -> Unit) {
 }
 
 /**
+ * Shared gesture settle physics for drawers and bottom sheets.
+ * Pure, deterministic helpers so real-device feel stays snappy, inertial, and unit-testable.
+ */
+object NuwaGesturePhysics {
+    /**
+     * Decides whether the horizontal sidebar drawer should settle OPEN (true) or CLOSED (false).
+     * Supports brisk inertial flicks in both directions (including mid-drag reversals) and
+     * asymmetric slow-drag thresholds so closing never requires dragging all the way to the edge.
+     */
+    fun shouldDrawerSettleOpen(
+        startedOpen: Boolean,
+        currentProgress: Float,
+        totalDxPx: Float,
+        velocityXPxPerSec: Float,
+        density: Float,
+    ): Boolean {
+        val openFlingPxPerSec = 240f * density
+        val closeFlingPxPerSec = 200f * density
+        val minOpenTravelPx = 10f * density
+        val minCloseTravelPx = 8f * density
+        return when {
+            // Brisk rightward flick -> open (or cancel an in-progress close)
+            velocityXPxPerSec > openFlingPxPerSec && (startedOpen || totalDxPx > minOpenTravelPx) -> true
+            // Brisk leftward flick -> close (or cancel an in-progress open)
+            velocityXPxPerSec < -closeFlingPxPerSec && (!startedOpen || totalDxPx < -minCloseTravelPx) -> false
+            // Asymmetric slow-drag settle: closing from open only needs 22% pull, opening needs 28%
+            startedOpen -> currentProgress > 0.78f
+            else -> currentProgress > 0.28f
+        }
+    }
+
+    /**
+     * Decides whether a pull-down bottom sheet should DISMISS (true) or SNAP BACK (false).
+     */
+    fun shouldSheetDismiss(
+        currentProgress: Float,
+        velocityYPxPerSec: Float,
+        density: Float,
+    ): Boolean {
+        val dismissFlingPxPerSec = 260f * density
+        val cancelUpFlingPxPerSec = -320f * density
+        return when {
+            // Deliberate upward flick always cancels dismiss
+            velocityYPxPerSec < cancelUpFlingPxPerSec -> false
+            // Brisk downward flick dismisses immediately even on a short swipe
+            velocityYPxPerSec > dismissFlingPxPerSec && currentProgress > 0.01f -> true
+            // Comfortable slow drag: pulling 16% down (~130dp) cleanly dismisses on a single slow swipe
+            else -> currentProgress > 0.16f
+        }
+    }
+}
+
+/**
  * Two-stage (iOS-style) top detent for scrollable content inside any bottom sheet:
- * - Dragging or flinging from scrolled content back up to the top catches cleanly at the top
+ * - Dragging or flinging from scrolled content (>16dp) back up to the top catches cleanly at the top
  *   without pulling down or dismissing the sheet.
- * - Starting a fresh downward swipe while already at the top hands off smoothly to dismiss.
+ * - Starting a fresh downward swipe while already at/near the top hands off smoothly to dismiss.
  */
 fun Modifier.nuwaSheetTopDetent(): Modifier = composed {
+    val latchPx = with(LocalDensity.current) { 16.dp.toPx() }
     val state = remember {
         object {
+            var innerConsumedPx = 0f
             var innerScrolledThisGesture = false
         }
     }
-    val connection = remember {
+    val connection = remember(latchPx) {
         object : NestedScrollConnection {
             override fun onPostScroll(
                 consumed: Offset,
@@ -650,7 +705,10 @@ fun Modifier.nuwaSheetTopDetent(): Modifier = composed {
                 source: NestedScrollSource,
             ): Offset {
                 if (kotlin.math.abs(consumed.y) > 0.5f) {
-                    state.innerScrolledThisGesture = true
+                    state.innerConsumedPx += kotlin.math.abs(consumed.y)
+                    if (state.innerConsumedPx >= latchPx) {
+                        state.innerScrolledThisGesture = true
+                    }
                 }
                 if (available.y > 0f && (source != NestedScrollSource.UserInput || state.innerScrolledThisGesture)) {
                     return Offset(0f, available.y)
@@ -659,7 +717,7 @@ fun Modifier.nuwaSheetTopDetent(): Modifier = composed {
             }
 
             override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
-                if (available.y > 0f && (state.innerScrolledThisGesture || kotlin.math.abs(consumed.y) > 1f)) {
+                if (available.y > 0f && state.innerScrolledThisGesture) {
                     return Velocity(0f, available.y)
                 }
                 return Velocity.Zero
@@ -670,6 +728,7 @@ fun Modifier.nuwaSheetTopDetent(): Modifier = composed {
         .pointerInput(Unit) {
             awaitEachGesture {
                 awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                state.innerConsumedPx = 0f
                 state.innerScrolledThisGesture = false
             }
         }

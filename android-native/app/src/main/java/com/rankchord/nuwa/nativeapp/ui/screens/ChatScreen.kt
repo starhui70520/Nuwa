@@ -133,6 +133,7 @@ import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.input.pointer.util.VelocityTracker
+import androidx.compose.ui.input.pointer.util.addPointerInputChange
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
@@ -217,6 +218,7 @@ import com.rankchord.nuwa.nativeapp.ui.theme.LocalNuwaFontScale
 import com.rankchord.nuwa.nativeapp.ui.theme.LocalNuwaPalette
 import com.rankchord.nuwa.nativeapp.ui.theme.NuwaBrandLogoImage
 import com.rankchord.nuwa.nativeapp.ui.theme.NuwaEdgeFade
+import com.rankchord.nuwa.nativeapp.ui.theme.NuwaGesturePhysics
 import com.rankchord.nuwa.nativeapp.ui.theme.NuwaSystemThemeFonts
 import com.rankchord.nuwa.nativeapp.ui.theme.nuwaGlassSurface
 import com.rankchord.nuwa.nativeapp.ui.theme.nuwaPillSurface
@@ -710,7 +712,7 @@ fun ChatScreen(
                 targetValue = target,
                 animationSpec = spring(
                     dampingRatio = Spring.DampingRatioNoBouncy,
-                    stiffness = Spring.StiffnessMedium,
+                    stiffness = 460f,
                 ),
                 initialVelocity = initialVelocity,
             )
@@ -879,41 +881,48 @@ fun ChatScreen(
                     .pointerInput(drawerWidthPx, swipeEnabled) {
                         if (!swipeEnabled) return@pointerInput
                         val touchSlop = viewConfiguration.touchSlop
-                        val flingThresholdPxPerSec = 480f * this.density
-                        val minFlingTravelPx = 24f * this.density
                         val rightEdgeExclusionPx = 36f * this.density
                         val velocityTracker = VelocityTracker()
                         awaitEachGesture {
                             val down = awaitFirstDown(requireUnconsumed = false)
                             velocityTracker.resetTracking()
-                            velocityTracker.addPosition(down.uptimeMillis, down.position)
+                            velocityTracker.addPointerInputChange(down)
 
                             val pointerId = down.id
                             val startedNearRightEdge = down.position.x >= (size.width - rightEdgeExclusionPx)
+                            val startProgress = drawerProgress.value
+                            val startedOpen = startProgress > 0.5f
                             var locked = false
                             var totalDx = 0f
                             var totalDy = 0f
-                            var currentProgress = drawerProgress.value
+                            var currentProgress = startProgress
 
                             while (true) {
-                                val event = awaitPointerEvent(PointerEventPass.Main)
+                                // Before locking: child-first Main pass so LazyColumn & horizontal code blocks win cleanly.
+                                // Once locked: parent-first Initial pass so every move & release is consumed before children
+                                // (prevents accidental clicks on sidebar rows / scrim and preserves clean 120Hz velocity!).
+                                val pass = if (locked) PointerEventPass.Initial else PointerEventPass.Main
+                                val event = awaitPointerEvent(pass)
                                 val change = event.changes.firstOrNull { it.id == pointerId }
                                 if (change == null || !change.pressed) {
                                     if (locked) {
                                         change?.consume()
                                         val vx = velocityTracker.calculateVelocity().x
-                                        val vNorm = (vx / drawerWidthPx).coerceIn(-12f, 12f)
-                                        val shouldOpen = when {
-                                            vx > flingThresholdPxPerSec && totalDx > minFlingTravelPx -> true
-                                            vx < -flingThresholdPxPerSec && totalDx < -minFlingTravelPx -> false
-                                            else -> currentProgress > 0.42f
-                                        }
+                                        val vNorm = (vx / drawerWidthPx).coerceIn(-16f, 16f)
+                                        val shouldOpen = NuwaGesturePhysics.shouldDrawerSettleOpen(
+                                            startedOpen = startedOpen,
+                                            currentProgress = currentProgress,
+                                            totalDxPx = totalDx,
+                                            velocityXPxPerSec = vx,
+                                            density = this.density,
+                                        )
                                         if (shouldOpen) openDrawer(vNorm) else closeDrawer(vNorm)
                                     }
                                     break
                                 }
 
                                 val delta = change.positionChange()
+                                velocityTracker.addPointerInputChange(change)
                                 if (!locked) {
                                     // Child already consumed (e.g. horizontalScroll code/table or vertical LazyColumn)
                                     if (change.isConsumed) break
@@ -929,8 +938,8 @@ fun ChatScreen(
                                     val isCurrentlyClosed = currentProgress <= 0.01f
                                     // Avoid hijacking Android predictive-back swipes starting from the far right edge while closed
                                     if (isCurrentlyClosed && startedNearRightEdge) break
-                                    val requiredSlop = if (isCurrentlyClosed) touchSlop * 1.35f else touchSlop
-                                    val requiredAxisRatio = if (isCurrentlyClosed) 1.75f else 1.25f
+                                    val requiredSlop = if (isCurrentlyClosed) touchSlop * 1.15f else touchSlop * 0.85f
+                                    val requiredAxisRatio = if (isCurrentlyClosed) 1.55f else 1.15f
                                     if (absX >= requiredSlop && absX > absY * requiredAxisRatio) {
                                         val canEngage = !isCurrentlyClosed || (totalDx > 0f)
                                         if (!canEngage) break
@@ -944,16 +953,16 @@ fun ChatScreen(
                                         val snapVal = currentProgress
                                         scope.launch(start = CoroutineStart.UNDISPATCHED) { drawerProgress.snapTo(snapVal) }
                                         change.consume()
-                                        velocityTracker.addPosition(change.uptimeMillis, change.position)
                                     }
                                 } else {
+                                    totalDx += delta.x
+                                    totalDy += delta.y
                                     if (delta.x != 0f) {
                                         currentProgress = (currentProgress + delta.x / drawerWidthPx).coerceIn(0f, 1f)
                                         val snapVal = currentProgress
                                         scope.launch(start = CoroutineStart.UNDISPATCHED) { drawerProgress.snapTo(snapVal) }
                                     }
                                     change.consume()
-                                    velocityTracker.addPosition(change.uptimeMillis, change.position)
                                 }
                             }
                         }

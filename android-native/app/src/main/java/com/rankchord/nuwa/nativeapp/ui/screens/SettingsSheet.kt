@@ -23,7 +23,6 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -123,6 +122,7 @@ import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.util.VelocityTracker
+import androidx.compose.ui.input.pointer.util.addPointerInputChange
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.unit.IntOffset
@@ -170,12 +170,14 @@ import com.rankchord.nuwa.nativeapp.ui.theme.DeepSeekLogoImage
 import com.rankchord.nuwa.nativeapp.ui.theme.LocalNuwaClassicUi
 import com.rankchord.nuwa.nativeapp.ui.theme.LocalNuwaPalette
 import com.rankchord.nuwa.nativeapp.ui.theme.LocalNuwaVisualTier
+import com.rankchord.nuwa.nativeapp.ui.theme.NuwaGesturePhysics
 import com.rankchord.nuwa.nativeapp.ui.theme.NuwaProvideFontScale
 import com.rankchord.nuwa.nativeapp.ui.theme.nuwaGlassSurface
 import com.rankchord.nuwa.nativeapp.ui.theme.nuwaPillSurface
 import com.rankchord.nuwa.nativeapp.ui.theme.nuwaTactileClickable
 import com.rankchord.nuwa.nativeapp.viewmodel.ChatViewModel
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -242,13 +244,14 @@ fun SettingsScreenDialog(
     // Authentic iOS-style bottom sheet drawer progress (0f = fully open, 1f = dismissed off-bottom)
     val sheetDismissProgress = remember { Animatable(1f) }
     var closing by remember { mutableStateOf(false) }
+    var sheetAnimJob by remember { mutableStateOf<Job?>(null) }
 
     LaunchedEffect(Unit) {
         sheetDismissProgress.animateTo(
             targetValue = 0f,
             animationSpec = spring(
                 dampingRatio = Spring.DampingRatioNoBouncy,
-                stiffness = Spring.StiffnessMedium,
+                stiffness = 460f,
             ),
         )
     }
@@ -257,16 +260,32 @@ fun SettingsScreenDialog(
         if (closing) return
         dropdownHost.close()
         closing = true
-        scope.launch {
+        sheetAnimJob?.cancel()
+        sheetAnimJob = scope.launch {
             sheetDismissProgress.animateTo(
                 targetValue = 1f,
                 animationSpec = spring(
                     dampingRatio = Spring.DampingRatioNoBouncy,
-                    stiffness = Spring.StiffnessMedium,
+                    stiffness = 460f,
                 ),
                 initialVelocity = initialVelocity,
             )
             onDismiss()
+        }
+    }
+
+    fun snapBackSmoothly(initialVelocity: Float = 0f) {
+        if (closing) return
+        sheetAnimJob?.cancel()
+        sheetAnimJob = scope.launch {
+            sheetDismissProgress.animateTo(
+                targetValue = 0f,
+                animationSpec = spring(
+                    dampingRatio = Spring.DampingRatioNoBouncy,
+                    stiffness = 460f,
+                ),
+                initialVelocity = initialVelocity,
+            )
         }
     }
 
@@ -280,128 +299,156 @@ fun SettingsScreenDialog(
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val fullHeightPx = with(density) { maxHeight.toPx().coerceAtLeast(1f) }
-        val flingThresholdPxPerSec = with(density) { 620.dp.toPx() }
-        val pullDeadzonePx = with(density) { 18.dp.toPx() }
+        val detentLatchPx = with(density) { 16.dp.toPx() }
         val sheetShape = remember(classicUi) { RoundedCornerShape(topStart = if (classicUi) 24.dp else 28.dp, topEnd = if (classicUi) 24.dp else 28.dp) }
 
-        // Two-stage iOS .sheet pull-down-to-dismiss NestedScrollConnection:
-        // 1) Scrolling/flinging from bottom back up to top catches & stops cleanly at the top detent.
-        // 2) A subsequent downward swipe past an 18dp anti-mistap deadzone drags and dismisses the drawer.
-        val detentState = remember {
+        // Stationary screen-space gesture controller (OUTSIDE `graphicsLayer { translationY }`!):
+        // Eliminates Compose's inverse-transform oscillation where translating a scrollable container
+        // halves drag travel and collapses nested-scroll VelocityTracker velocity.
+        val screenTrack = remember {
             object {
-                var innerScrolledThisGesture = false
-                var sheetDraggedThisGesture = false
-                var deadzoneAccumPx = 0f
+                val velocityTracker = VelocityTracker()
+                var startedInHeader = false
+                var activeScrollPxProvider: () -> Int = { 0 }
             }
         }
-        val sheetNestedScroll = remember(fullHeightPx, flingThresholdPxPerSec, pullDeadzonePx) {
-            object : NestedScrollConnection {
-                override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
-                    if (closing || source != NestedScrollSource.UserInput) return Offset.Zero
-                    val cur = sheetDismissProgress.value
-                    // If sheet is currently pulled down and user drags back up, retract sheet first
-                    if (cur > 0f && available.y < 0f) {
-                        val curPx = cur * fullHeightPx
-                        val nextPx = (curPx + available.y).coerceIn(0f, fullHeightPx)
-                        val next = (nextPx / fullHeightPx).coerceIn(0f, 1f)
-                        val consumedY = nextPx - curPx
-                        scope.launch(start = CoroutineStart.UNDISPATCHED) {
-                            sheetDismissProgress.snapTo(next)
-                        }
-                        if (next <= 0.0001f) {
-                            detentState.sheetDraggedThisGesture = false
-                            detentState.deadzoneAccumPx = 0f
-                        }
-                        return Offset(0f, consumedY)
-                    }
-                    return Offset.Zero
-                }
 
+        // Top detent state: genuine inner scrolling (>16dp) catches cleanly at scroll top without
+        // accidentally closing; pulling down from at/near top transfers seamlessly to stationary 1:1 drag!
+        val detentState = remember {
+            object {
+                var innerConsumedPx = 0f
+                var innerScrolledThisGesture = false
+            }
+        }
+        val sheetNestedScroll = remember(detentLatchPx) {
+            object : NestedScrollConnection {
                 override fun onPostScroll(
                     consumed: Offset,
                     available: Offset,
                     source: NestedScrollSource,
                 ): Offset {
-                    if (closing) return Offset.Zero
                     if (kotlin.math.abs(consumed.y) > 0.5f) {
-                        // Inner scroll moved during this gesture -> latch top detent so hitting top stops instead of dismissing
-                        detentState.innerScrolledThisGesture = true
-                        detentState.sheetDraggedThisGesture = false
-                        detentState.deadzoneAccumPx = 0f
+                        detentState.innerConsumedPx += kotlin.math.abs(consumed.y)
+                        if (detentState.innerConsumedPx >= detentLatchPx) {
+                            detentState.innerScrolledThisGesture = true
+                        }
                     }
-                    // Ignore fling inertia (SideEffect): flinging to top always stops at top!
-                    if (source != NestedScrollSource.UserInput) return Offset.Zero
-                    // Only drag the drawer down when the gesture started while already at the top AND crossed deadzone
-                    if (available.y > 0f && !detentState.innerScrolledThisGesture) {
-                        var effectiveDy = available.y
-                        if (!detentState.sheetDraggedThisGesture) {
-                            detentState.deadzoneAccumPx += available.y
-                            if (detentState.deadzoneAccumPx < pullDeadzonePx) {
-                                return Offset(0f, available.y)
-                            }
-                            effectiveDy = detentState.deadzoneAccumPx - pullDeadzonePx
-                            detentState.sheetDraggedThisGesture = true
-                        }
-                        val next = ((sheetDismissProgress.value * fullHeightPx + effectiveDy) / fullHeightPx).coerceIn(0f, 1f)
-                        scope.launch(start = CoroutineStart.UNDISPATCHED) {
-                            sheetDismissProgress.snapTo(next)
-                        }
+                    // Swallow fling inertia at top so fast upward scrolls stop crisply at scroll = 0
+                    if (available.y > 0f && source != NestedScrollSource.UserInput) {
                         return Offset(0f, available.y)
                     }
                     return Offset.Zero
                 }
-
-                override suspend fun onPreFling(available: Velocity): Velocity {
-                    if (closing) return Velocity.Zero
-                    val cur = sheetDismissProgress.value
-                    detentState.deadzoneAccumPx = 0f
-                    if (detentState.sheetDraggedThisGesture && cur > 0f) {
-                        detentState.sheetDraggedThisGesture = false
-                        val vy = available.y
-                        val vNorm = (vy / fullHeightPx).coerceIn(-12f, 12f)
-                        if ((vy > flingThresholdPxPerSec && cur > 0.06f) || cur > 0.34f) {
-                            dismissSmoothly(vNorm)
-                        } else {
-                            scope.launch {
-                                sheetDismissProgress.animateTo(
-                                    0f,
-                                    spring(Spring.DampingRatioNoBouncy, Spring.StiffnessMedium),
-                                    initialVelocity = vNorm,
-                                )
-                            }
-                        }
-                        return available
-                    }
-                    return Velocity.Zero
-                }
-
-                override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
-                    if (closing) return Velocity.Zero
-                    val cur = sheetDismissProgress.value
-                    detentState.deadzoneAccumPx = 0f
-                    // Only settle/dismiss if the sheet was actually pulled down from top in this gesture;
-                    // leftover fling momentum from scrolling back to top is cleanly absorbed at the top detent.
-                    if (detentState.sheetDraggedThisGesture && cur > 0f) {
-                        detentState.sheetDraggedThisGesture = false
-                        val vy = available.y
-                        val vNorm = (vy / fullHeightPx).coerceIn(-12f, 12f)
-                        if ((vy > flingThresholdPxPerSec && cur > 0.06f) || cur > 0.34f) {
-                            dismissSmoothly(vNorm)
-                        } else {
-                            scope.launch {
-                                sheetDismissProgress.animateTo(
-                                    0f,
-                                    spring(Spring.DampingRatioNoBouncy, Spring.StiffnessMedium),
-                                    initialVelocity = vNorm,
-                                )
-                            }
-                        }
-                        return available
-                    }
-                    return Velocity.Zero
-                }
             }
         }
+
+        // Outer stationary gesture wrapper: owns pull-to-dismiss in pure screen coordinates with 120Hz velocity!
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .pointerInput(fullHeightPx, detentLatchPx) {
+                    val touchSlop = viewConfiguration.touchSlop
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                        screenTrack.startedInHeader = false
+                        screenTrack.velocityTracker.resetTracking()
+                        screenTrack.velocityTracker.addPointerInputChange(down)
+                        detentState.innerConsumedPx = 0f
+                        detentState.innerScrolledThisGesture = false
+
+                        val pointerId = down.id
+                        val downPos = down.position
+                        val scrollAtDownPx = screenTrack.activeScrollPxProvider()
+                        var dragCaptured = false
+                        var anchorY = downPos.y
+                        var anchorProgress = sheetDismissProgress.value
+
+                        // Re-grabbing the sheet mid-rebound catches immediately with zero jump
+                        if (!closing && sheetDismissProgress.value > 0.01f && !showMigrationChooser && dropdownHost.active == null) {
+                            sheetAnimJob?.cancel()
+                            dragCaptured = true
+                            anchorY = downPos.y
+                            anchorProgress = sheetDismissProgress.value
+                        }
+
+                        var lastChange: androidx.compose.ui.input.pointer.PointerInputChange? = null
+                        while (true) {
+                            val ev = awaitPointerEvent(PointerEventPass.Initial)
+                            val ch = ev.changes.firstOrNull { it.id == pointerId }
+                            lastChange = ch
+                            if (ch == null || !ch.pressed) break
+
+                            screenTrack.velocityTracker.addPointerInputChange(ch)
+                            val canDrag = !closing && !showMigrationChooser && dropdownHost.active == null
+                            if (!canDrag) continue
+
+                            if (dragCaptured) {
+                                val rawProgress = anchorProgress + (ch.position.y - anchorY) / fullHeightPx
+                                if (rawProgress <= 0f && !screenTrack.startedInHeader) {
+                                    // Pushed back all the way up: hand back cleanly to inner verticalScroll
+                                    dragCaptured = false
+                                    scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                                        sheetDismissProgress.snapTo(0f)
+                                    }
+                                } else {
+                                    val clamped = rawProgress.coerceIn(0f, 1f)
+                                    scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                                        sheetDismissProgress.snapTo(clamped)
+                                    }
+                                    ch.consume()
+                                }
+                            } else {
+                                val totalDx = ch.position.x - downPos.x
+                                val totalDy = ch.position.y - downPos.y
+                                val absDx = kotlin.math.abs(totalDx)
+                                val absDy = kotlin.math.abs(totalDy)
+                                val headerEngage = screenTrack.startedInHeader &&
+                                    totalDy > touchSlop * 0.65f &&
+                                    absDy > absDx * 1.15f
+                                val bodyEngage = !screenTrack.startedInHeader &&
+                                    scrollAtDownPx <= detentLatchPx &&
+                                    !detentState.innerScrolledThisGesture &&
+                                    screenTrack.activeScrollPxProvider() <= 2 &&
+                                    totalDy > touchSlop * 0.70f &&
+                                    absDy > absDx * 1.25f
+
+                                if (headerEngage || bodyEngage) {
+                                    sheetAnimJob?.cancel()
+                                    dragCaptured = true
+                                    anchorProgress = sheetDismissProgress.value
+                                    // When already at top (or in header), anchor at downPos.y so frame-1 moves 1:1
+                                    // with zero lost travel (ensures even single-frame fast flicks dismiss cleanly!)
+                                    anchorY = if (screenTrack.startedInHeader || scrollAtDownPx <= 2) {
+                                        downPos.y
+                                    } else {
+                                        ch.position.y
+                                    }
+                                    val initialProgress = (anchorProgress + (ch.position.y - anchorY) / fullHeightPx)
+                                        .coerceIn(0f, 1f)
+                                    scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                                        sheetDismissProgress.snapTo(initialProgress)
+                                    }
+                                    ch.consume()
+                                }
+                            }
+                        }
+
+                        // Always settle on release or gesture cancel so the sheet can never stall halfway
+                        val cur = sheetDismissProgress.value
+                        if ((dragCaptured || cur > 0.001f) && !closing) {
+                            lastChange?.consume()
+                            val vy = screenTrack.velocityTracker.calculateVelocity().y
+                            val vNorm = (vy / fullHeightPx).coerceIn(-16f, 16f)
+                            if (NuwaGesturePhysics.shouldSheetDismiss(cur, vy, this.density)) {
+                                dismissSmoothly(vNorm)
+                            } else {
+                                snapBackSmoothly(vNorm)
+                            }
+                        }
+                    }
+                },
+        ) {
 
         // Dimmed backdrop (tapping top strip smoothly dismisses the sheet drawer, matching iOS .sheet)
         Box(
@@ -435,13 +482,6 @@ fun SettingsScreenDialog(
                 .clip(sheetShape)
                 .background(palette.sheetBg)
                 .border(0.75.dp, palette.glassBorder, sheetShape)
-                .pointerInput(Unit) {
-                    awaitEachGesture {
-                        awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
-                        detentState.innerScrolledThisGesture = false
-                        detentState.sheetDraggedThisGesture = false
-                    }
-                }
                 .nestedScroll(sheetNestedScroll)
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
@@ -460,52 +500,15 @@ fun SettingsScreenDialog(
                 val sheetContainerHeight = maxHeight
                 CompositionLocalProvider(LocalSettingsDropdownHost provides dropdownHost) {
             Column(modifier = Modifier.fillMaxSize()) {
-                // Draggable Top Handle + Sheet Navigation Header (swipe down to dismiss with inertia!)
+                // Draggable Top Handle + Sheet Navigation Header (passive tag tells stationary outer Box this touch started in header)
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .pointerInput(fullHeightPx) {
-                            val tracker = VelocityTracker()
-                            var curProgress = 0f
-                            var cumY = 0f
-                            detectVerticalDragGestures(
-                                onDragStart = {
-                                    tracker.resetTracking()
-                                    curProgress = sheetDismissProgress.value
-                                    cumY = curProgress * fullHeightPx
-                                },
-                                onDragEnd = {
-                                    val vy = tracker.calculateVelocity().y
-                                    val vNorm = (vy / fullHeightPx).coerceIn(-12f, 12f)
-                                    if (vy > flingThresholdPxPerSec || curProgress > 0.26f) {
-                                        dismissSmoothly(vNorm)
-                                    } else {
-                                        scope.launch {
-                                            sheetDismissProgress.animateTo(
-                                                0f,
-                                                spring(Spring.DampingRatioNoBouncy, Spring.StiffnessMedium),
-                                                initialVelocity = vNorm,
-                                            )
-                                        }
-                                    }
-                                },
-                                onDragCancel = {
-                                    scope.launch {
-                                        sheetDismissProgress.animateTo(0f, spring(Spring.DampingRatioNoBouncy, Spring.StiffnessMedium))
-                                    }
-                                },
-                                onVerticalDrag = { change, dragAmount ->
-                                    if (closing) return@detectVerticalDragGestures
-                                    cumY = (cumY + dragAmount).coerceIn(0f, fullHeightPx)
-                                    curProgress = (cumY / fullHeightPx).coerceIn(0f, 1f)
-                                    val snap = curProgress
-                                    scope.launch(start = CoroutineStart.UNDISPATCHED) {
-                                        sheetDismissProgress.snapTo(snap)
-                                    }
-                                    tracker.addPosition(change.uptimeMillis, Offset(0f, cumY))
-                                    change.consume()
-                                },
-                            )
+                        .pointerInput(Unit) {
+                            awaitEachGesture {
+                                awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                                screenTrack.startedInHeader = true
+                            }
                         },
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
@@ -589,6 +592,11 @@ fun SettingsScreenDialog(
                     label = "settingsPageTransition",
                 ) { activePage ->
                     val pageScrollState = rememberScrollState()
+                    SideEffect {
+                        if (activePage == page) {
+                            screenTrack.activeScrollPxProvider = { pageScrollState.value }
+                        }
+                    }
                     val sheetBottomFade = remember(palette.sheetBg) {
                         Brush.verticalGradient(
                             0.0f to Color.Transparent,
@@ -1155,6 +1163,7 @@ fun SettingsScreenDialog(
             )
                 }
             }
+        }
         }
     }
 
