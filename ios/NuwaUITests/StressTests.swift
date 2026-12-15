@@ -641,16 +641,21 @@ final class StressTests: XCTestCase {
         }
     }
 
-    private func isOnScreenAndHittable(_ element: XCUIElement) -> Bool {
+    private func isOnScreenFrame(_ element: XCUIElement) -> Bool {
         guard element.exists else { return false }
         let frame = element.frame
         let bounds = app.frame
-        guard !frame.isEmpty,
-              frame.minX >= 0,
-              frame.maxX <= bounds.width + 2,
-              frame.minY >= 0,
-              frame.maxY <= bounds.height + 2
-        else { return false }
+        return !frame.isEmpty
+            && frame.width >= 16
+            && frame.height >= 16
+            && frame.minX >= 4
+            && frame.maxX <= bounds.width - 2
+            && frame.minY >= 0
+            && frame.maxY <= bounds.height + 2
+    }
+
+    private func isOnScreenAndHittable(_ element: XCUIElement) -> Bool {
+        guard isOnScreenFrame(element) else { return false }
         return element.isHittable
     }
 
@@ -662,19 +667,22 @@ final class StressTests: XCTestCase {
         XCTAssertTrue(drawerButton.waitForExistence(timeout: 8), "Drawer button missing (\(context))")
         drawerButton.tap()
         _ = settingsBtn.waitForExistence(timeout: 6)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.3))
     }
 
     private func closeDrawerIfOpen(drawerButton: XCUIElement) {
         let settingsBtn = app.buttons["nuwa.drawer.settingsButton"]
-        guard settingsBtn.waitForExistence(timeout: 2) && isOnScreenAndHittable(settingsBtn) else { return }
+        guard settingsBtn.waitForExistence(timeout: 2) && isOnScreenFrame(settingsBtn) else { return }
         if isOnScreenAndHittable(drawerButton) {
             drawerButton.tap()
         } else {
             let rightEdge = app.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.5))
             rightEdge.tap()
         }
+        // Poll pure frame geometry while sliding out so iOS 26 XCTest never throws
+        // "Activation point invalid" on a mid-animation partially clipped button.
         let deadline = Date().addingTimeInterval(4)
-        while isOnScreenAndHittable(settingsBtn) && Date() < deadline {
+        while isOnScreenFrame(settingsBtn) && Date() < deadline {
             RunLoop.current.run(until: Date().addingTimeInterval(0.15))
         }
         RunLoop.current.run(until: Date().addingTimeInterval(0.45))

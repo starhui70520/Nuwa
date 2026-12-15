@@ -648,7 +648,7 @@ struct SessionDrawerView: View {
                                     .foregroundStyle(Color.nuwaLabelTertiary)
                                     .fixedSize()
                             }
-                            .frame(maxWidth: .infinity, minHeight: 50)
+                            .frame(minWidth: 36, maxWidth: .infinity, minHeight: 50)
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.98))
