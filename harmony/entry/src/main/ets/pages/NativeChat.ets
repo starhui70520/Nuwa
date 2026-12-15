@@ -174,6 +174,26 @@ import { HarmonyTextToSpeech } from '../speech/HarmonyTextToSpeech';
 import {
   HarmonySpeechEngine, HarmonySpeechOptions, HarmonySpeechVoice, isCloudAsrAvailable, isCloudTtsAvailable,
 } from '../speech/HarmonySpeechOptions';
+import {
+  buildCharacterSystemPrompt, buildCreationDirectorSystemPrompt, buildDirectorTurnKnowledgePrefix,
+  buildDynamicCharacterKnowledgePrefix, buildMemoryExtractionPrompts, buildVisionExtractionPrompts,
+  CharacterCard, CharacterInvocationRecord, CharacterMemoryEntry, CharacterStudioSnapshot,
+  combinedCharacterPersona, createEmptyStudioSnapshot, CreationGroup, deleteCharacterInSnapshot,
+  deleteGroupInSnapshot, deleteMemoryInSnapshot, deleteWorldbookInSnapshot, exportAllStudioDataJson,
+  exportProjectPackageJson, extractCharacterCalls, generateStudioId, ImportedCharacterDraft,
+  importProjectOrWorldbookJson, importStudioPayloadIntoSnapshot, isPngBytes, isZipBytes,
+  matchCharacterInCast, parseAiVisionCardJson, parseCharacterCardJson, parseCharxBytes,
+  parseMemoryMutationsJson, parsePngCardBytes, retrieveLocalKnowledge, retrievalMatchedLoreTitles,
+  SessionCreationBinding, shouldCutoverToCharacterExecution, splitCharacterChatBubbles,
+  splitStreamingCharacterBubbles, StreamingCharacterBubbles, upsertCharacterInSnapshot,
+  upsertGroupInSnapshot, upsertMemoryInSnapshot, upsertWorldbookInSnapshot,
+  visibleDirectorStreamPrefix, WorldbookEntry,
+} from '../native/NativeCharacterStudio';
+import { NativeCharacterStudioStorage } from '../native/NativeCharacterStudioStorage';
+import {
+  NativeCharacterAvatar, NativeCharacterInvocationCards, NativeCharacterStudioSheet,
+  NativeCharacterTypingBubble, NativeCreationProjectSheet,
+} from '../native/NativeCharacterStudioSheets';
 
 interface NativeReply {
   sessionId: string;
@@ -603,6 +623,15 @@ struct NativeChat {
   @State private followLatest: boolean = true;
   private anchorTimer: number = -1;
   private readonly drafts: Map<string, NativeDraft> = new Map();
+  private readonly studioStorage = new NativeCharacterStudioStorage();
+  @State private studioSnapshot: CharacterStudioSnapshot = createEmptyStudioSnapshot();
+  @State private characterStudioSheetVisible: boolean = false;
+  @State private characterStudioInitialId: string = '';
+  @State private characterStudioOpenNew: boolean = false;
+  @State private projectStudioSheetVisible: boolean = false;
+  @State private projectStudioGroupId: string = '';
+  @State private expandedProjectIds: string[] = [];
+  private studioActiveTurnPrefix: Map<string, string> = new Map();
   @State private visible: boolean = false;
   private latestScrollGeneration: number = 0;
   private latestScrollQueued: boolean = false;
@@ -935,6 +964,8 @@ struct NativeChat {
       const context = this.host();
       // Start a fresh chat on cold launch. Drafts are restored by session when opened.
       this.history = selectConversation(await this.storage.loadConversations(context, true), null);
+      this.studioSnapshot = await this.studioStorage.load(context);
+      this.refreshSidebarHistory();
       this.conversationCache.confirm(this.history.sessions);
       let legacyFreeUpgrade = false;
       try {
@@ -1118,6 +1149,7 @@ struct NativeChat {
     if (this.draftDirty && this.draftStorageReady) {
       tasks.push(this.persistDrafts());
     }
+    tasks.push(this.studioStorage.flush());
     tasks.push(flushNativeChatStorage());
     await Promise.allSettled(tasks);
   }
@@ -2620,6 +2652,7 @@ struct NativeChat {
   }
 
   private canPullUpNewChat(): boolean {
+    if (this.activeBinding()?.mode === 'character_chat') return false;
     return this.settings.pullUpNewChat &&
       this.history.activeId !== null &&
       this.messages().length > 0 &&
@@ -2630,6 +2663,8 @@ struct NativeChat {
       !this.editId &&
       !this.settingsVisible &&
       !this.contextSheetVisible &&
+      !this.characterStudioSheetVisible &&
+      !this.projectStudioSheetVisible &&
       this.laterCount === 0;
   }
 
@@ -2960,9 +2995,14 @@ struct NativeChat {
   }
 
   private refreshSidebarHistory(): void {
-    this.sidebarSessions = this.history.sessions;
+    const boundIds = new Set<string>();
+    for (let i = 0; i < this.studioSnapshot.bindings.length; i++) {
+      boundIds.add(this.studioSnapshot.bindings[i].sessionId);
+    }
+    const plainSessions = this.history.sessions.filter((s: NativeConversation): boolean => !boundIds.has(s.id));
+    this.sidebarSessions = plainSessions;
     if (!this.sidebarSessions.length) this.sidebarDrawerPosition = undefined;
-    this.sidebarGroups = groupConversations(this.history.sessions);
+    this.sidebarGroups = groupConversations(plainSessions);
     this.refreshSidebarResults();
     this.scheduleSidebarSearch();
   }
@@ -2974,7 +3014,7 @@ struct NativeChat {
     this.sidebarDateTimer = setTimeout(() => {
       this.sidebarDateTimer = -1;
       if (!this.visible) return;
-      this.sidebarGroups = groupConversations(this.history.sessions);
+      this.sidebarGroups = groupConversations(this.sidebarSessions);
       this.refreshSidebarResults();
       this.scheduleSidebarDateRefresh();
     }, midnight - now);
@@ -3285,6 +3325,18 @@ struct NativeChat {
       } else {
         void this.searchIndex.markSessionsDeleted(context, ids);
       }
+      if (this.studioSnapshot.bindings.some((b: SessionCreationBinding): boolean => deleted.has(b.sessionId)) ||
+        this.studioSnapshot.invocations.some((inv: CharacterInvocationRecord): boolean => deleted.has(inv.sessionId))) {
+        const cleanedSnapshot: CharacterStudioSnapshot = {
+          version: this.studioSnapshot.version,
+          characters: this.studioSnapshot.characters,
+          creationGroups: this.studioSnapshot.creationGroups,
+          worldbookEntries: this.studioSnapshot.worldbookEntries,
+          bindings: this.studioSnapshot.bindings.filter((b: SessionCreationBinding): boolean => !deleted.has(b.sessionId)),
+          invocations: this.studioSnapshot.invocations.filter((inv: CharacterInvocationRecord): boolean => !deleted.has(inv.sessionId)),
+        };
+        this.saveStudioSnapshot(cleanedSnapshot);
+      }
     } finally {
       this.deletingSessions = false;
       this.deletingSessionIds.clear();
@@ -3508,6 +3560,796 @@ struct NativeChat {
       this.drafts.set(id, { text: this.drafts.get(id)?.text ?? '', files: items });
     }
     this.scheduleDraftSave(true);
+  }
+
+  private saveStudioSnapshot(next: CharacterStudioSnapshot): void {
+    this.studioSnapshot = next;
+    this.refreshSidebarHistory();
+    if (this.loaded) {
+      void this.studioStorage.save(this.host(), next);
+    }
+  }
+
+  private bindingForSession(sessionId: string | null): SessionCreationBinding | undefined {
+    if (!sessionId) return undefined;
+    for (let i = 0; i < this.studioSnapshot.bindings.length; i++) {
+      if (this.studioSnapshot.bindings[i].sessionId === sessionId) {
+        return this.studioSnapshot.bindings[i];
+      }
+    }
+    return undefined;
+  }
+
+  private activeBinding(): SessionCreationBinding | undefined {
+    return this.bindingForSession(this.history.activeId);
+  }
+
+  private characterById(id?: string): CharacterCard | undefined {
+    if (!id) return undefined;
+    for (let i = 0; i < this.studioSnapshot.characters.length; i++) {
+      if (this.studioSnapshot.characters[i].id === id) return this.studioSnapshot.characters[i];
+    }
+    return undefined;
+  }
+
+  private projectById(id?: string): CreationGroup | undefined {
+    if (!id) return undefined;
+    for (let i = 0; i < this.studioSnapshot.creationGroups.length; i++) {
+      if (this.studioSnapshot.creationGroups[i].id === id) return this.studioSnapshot.creationGroups[i];
+    }
+    return undefined;
+  }
+
+  private activeCharacter(): CharacterCard | undefined {
+    const b = this.activeBinding();
+    if (!b || b.mode !== 'character_chat') return undefined;
+    return this.characterById(b.characterId);
+  }
+
+  private activeCreationGroup(): CreationGroup | undefined {
+    const b = this.activeBinding();
+    if (!b || b.mode !== 'creation_session') return undefined;
+    return this.projectById(b.groupId);
+  }
+
+  private projectCast(group: CreationGroup): CharacterCard[] {
+    const out: CharacterCard[] = [];
+    for (let i = 0; i < group.characterIds.length; i++) {
+      const c = this.characterById(group.characterIds[i]);
+      if (c) out.push(c);
+    }
+    return out;
+  }
+
+  private projectSessions(groupId: string): NativeConversation[] {
+    const ids = new Set<string>();
+    for (let i = 0; i < this.studioSnapshot.bindings.length; i++) {
+      const b = this.studioSnapshot.bindings[i];
+      if (b.mode === 'creation_session' && b.groupId === groupId) {
+        ids.add(b.sessionId);
+      }
+    }
+    return this.history.sessions.filter((s: NativeConversation): boolean => ids.has(s.id));
+  }
+
+  private filteredSidebarCharacters(): CharacterCard[] {
+    const q = this.sidebarQuery.trim().toLowerCase();
+    if (!q) return this.studioSnapshot.characters;
+    return this.studioSnapshot.characters.filter((c: CharacterCard): boolean => {
+      if (c.name.toLowerCase().indexOf(q) >= 0) return true;
+      for (let i = 0; i < c.aliases.length; i++) {
+        if (c.aliases[i].toLowerCase().indexOf(q) >= 0) return true;
+      }
+      return combinedCharacterPersona(c).toLowerCase().indexOf(q) >= 0;
+    });
+  }
+
+  private filteredSidebarProjects(): CreationGroup[] {
+    const q = this.sidebarQuery.trim().toLowerCase();
+    if (!q) return this.studioSnapshot.creationGroups;
+    return this.studioSnapshot.creationGroups.filter((g: CreationGroup): boolean => {
+      if (g.name.toLowerCase().indexOf(q) >= 0 || g.description.toLowerCase().indexOf(q) >= 0) return true;
+      const sessions = this.projectSessions(g.id);
+      for (let i = 0; i < sessions.length; i++) {
+        if (sessions[i].title.toLowerCase().indexOf(q) >= 0 || this.sidebarMatches.has(sessions[i].id)) return true;
+      }
+      return false;
+    });
+  }
+
+  private isProjectExpanded(groupId: string): boolean {
+    if (this.sidebarQuery.trim().length > 0) return true;
+    return this.expandedProjectIds.indexOf(groupId) >= 0;
+  }
+
+  private toggleProjectExpanded(groupId: string): void {
+    if (this.expandedProjectIds.indexOf(groupId) >= 0) {
+      this.expandedProjectIds = this.expandedProjectIds.filter((id: string): boolean => id !== groupId);
+    } else {
+      this.expandedProjectIds = [...this.expandedProjectIds, groupId];
+    }
+  }
+
+  private invocationsForMessage(messageId: string): CharacterInvocationRecord[] {
+    const out: CharacterInvocationRecord[] = [];
+    for (let i = 0; i < this.studioSnapshot.invocations.length; i++) {
+      if (this.studioSnapshot.invocations[i].assistantMessageId === messageId) {
+        out.push(this.studioSnapshot.invocations[i]);
+      }
+    }
+    out.sort((a: CharacterInvocationRecord, b: CharacterInvocationRecord): number => a.seqOrder - b.seqOrder);
+    return out;
+  }
+
+  private upsertInvocationRecord(rec: CharacterInvocationRecord): void {
+    const nextList: CharacterInvocationRecord[] = [];
+    let replaced = false;
+    for (let i = 0; i < this.studioSnapshot.invocations.length; i++) {
+      const existing = this.studioSnapshot.invocations[i];
+      if (existing.id === rec.id) {
+        nextList.push(rec);
+        replaced = true;
+      } else {
+        nextList.push(existing);
+      }
+    }
+    if (!replaced) nextList.push(rec);
+    const nextSnap: CharacterStudioSnapshot = {
+      version: this.studioSnapshot.version,
+      characters: this.studioSnapshot.characters,
+      creationGroups: this.studioSnapshot.creationGroups,
+      worldbookEntries: this.studioSnapshot.worldbookEntries,
+      bindings: this.studioSnapshot.bindings,
+      invocations: nextList,
+    };
+    this.saveStudioSnapshot(nextSnap);
+  }
+
+  private openCharacterStudio(characterId: string = '', openNew: boolean = false): void {
+    this.getUIContext().getFocusController().clearFocus();
+    this.characterStudioInitialId = characterId;
+    this.characterStudioOpenNew = openNew;
+    this.characterStudioSheetVisible = true;
+  }
+
+  private openProjectStudio(groupId: string = ''): void {
+    this.getUIContext().getFocusController().clearFocus();
+    this.projectStudioGroupId = groupId;
+    this.projectStudioSheetVisible = true;
+  }
+
+  private openCharacterSession(card: CharacterCard): void {
+    let existingSessionId: string | undefined = undefined;
+    for (let i = 0; i < this.studioSnapshot.bindings.length; i++) {
+      const b = this.studioSnapshot.bindings[i];
+      if (b.mode === 'character_chat' && b.characterId === card.id && this.session(b.sessionId)) {
+        existingSessionId = b.sessionId;
+        break;
+      }
+    }
+    if (existingSessionId) {
+      this.activate(existingSessionId);
+      if (!this.wide()) this.setDrawer(false);
+      return;
+    }
+    let session = createConversation();
+    session.title = card.name;
+    session = setConversationAutoCompact(session, true);
+    const greeting = card.openingGreeting.trim();
+    if (greeting.length > 0) {
+      const greetMsg = createConversationMessage('assistant', greeting, '', Date.now(), 'done', '');
+      session = appendBranch(session, null, [greetMsg], Date.now(), false);
+    }
+    const newBinding: SessionCreationBinding = {
+      sessionId: session.id,
+      mode: 'character_chat',
+      characterId: card.id,
+      createdAt: Date.now(),
+    };
+    const filteredBindings = this.studioSnapshot.bindings.filter(
+      (b: SessionCreationBinding): boolean => !(b.mode === 'character_chat' && b.characterId === card.id)
+    );
+    const nextSnap: CharacterStudioSnapshot = {
+      version: this.studioSnapshot.version,
+      characters: this.studioSnapshot.characters,
+      creationGroups: this.studioSnapshot.creationGroups,
+      worldbookEntries: this.studioSnapshot.worldbookEntries,
+      bindings: [...filteredBindings, newBinding],
+      invocations: this.studioSnapshot.invocations,
+    };
+    this.history = upsertConversation(this.history, session, true);
+    this.saveStudioSnapshot(nextSnap);
+    void this.save(this.host());
+    if (!this.wide()) this.setDrawer(false);
+    this.jumpToNewestMessages();
+  }
+
+  private async clearCharacterChatHistory(card: CharacterCard): Promise<void> {
+    const existingIds: string[] = [];
+    for (let i = 0; i < this.studioSnapshot.bindings.length; i++) {
+      const b = this.studioSnapshot.bindings[i];
+      if (b.mode === 'character_chat' && b.characterId === card.id) {
+        existingIds.push(b.sessionId);
+      }
+    }
+    if (existingIds.length > 0) {
+      await this.removeConversations(existingIds, false);
+    }
+    this.openCharacterSession(card);
+    this.toast(this.label(`已重置与「${card.name}」的单聊记录`, `Reset chat with ${card.name}`));
+  }
+
+  private startNewCreationSession(group: CreationGroup): void {
+    let session = createConversation();
+    session.title = `${group.name} · 新章节`;
+    if (this.settings.autoCompactEnabled) {
+      session = setConversationAutoCompact(session, true);
+    }
+    const newBinding: SessionCreationBinding = {
+      sessionId: session.id,
+      mode: 'creation_session',
+      groupId: group.id,
+      createdAt: Date.now(),
+    };
+    const nextSnap: CharacterStudioSnapshot = {
+      version: this.studioSnapshot.version,
+      characters: this.studioSnapshot.characters,
+      creationGroups: this.studioSnapshot.creationGroups,
+      worldbookEntries: this.studioSnapshot.worldbookEntries,
+      bindings: [...this.studioSnapshot.bindings, newBinding],
+      invocations: this.studioSnapshot.invocations,
+    };
+    if (this.expandedProjectIds.indexOf(group.id) < 0) {
+      this.expandedProjectIds = [...this.expandedProjectIds, group.id];
+    }
+    this.history = upsertConversation(this.history, session, true);
+    this.saveStudioSnapshot(nextSnap);
+    void this.save(this.host());
+    if (!this.wide()) this.setDrawer(false);
+    this.jumpToNewestMessages();
+  }
+
+  private insertCharacterMention(card: CharacterCard): void {
+    const mention = `@${card.name} `;
+    const cur = this.draft;
+    if (cur.length === 0 || cur.endsWith(' ') || cur.endsWith('\n')) {
+      this.draft = cur + mention;
+    } else {
+      this.draft = cur + ' ' + mention;
+    }
+    this.scheduleDraftSave(false);
+  }
+
+  private async exportStudioBackup(): Promise<void> {
+    if (this.backupBusy) return;
+    this.backupBusy = true;
+    try {
+      const json = exportAllStudioDataJson(this.studioSnapshot);
+      const stamp = new Date().toISOString().slice(0, 10);
+      const saved = await this.studioStorage.exportJsonToPicker(
+        this.host(),
+        json,
+        `nuwa-studio-backup-${stamp}.json`,
+      );
+      if (saved) {
+        this.toast(this.label(
+          `已导出 ${this.studioSnapshot.characters.length} 个角色、${this.studioSnapshot.creationGroups.length} 个项目`,
+          'Character & project backup exported',
+        ));
+      }
+    } catch (err) {
+      this.toast((err as Error).message || this.label('导出角色与项目备份失败', 'Studio backup export failed'));
+    } finally {
+      this.backupBusy = false;
+    }
+  }
+
+  private async exportProjectPackage(group: CreationGroup): Promise<void> {
+    try {
+      const cast = this.projectCast(group);
+      const lore = this.studioSnapshot.worldbookEntries.filter((w: WorldbookEntry): boolean => w.groupId === group.id);
+      const json = exportProjectPackageJson(group, cast, lore);
+      const safeName = group.name.replace(/[^\u4e00-\u9fa5A-Za-z0-9_-]/g, '_').slice(0, 32) || 'project';
+      const saved = await this.studioStorage.exportJsonToPicker(this.host(), json, `nuwa-project-${safeName}.json`);
+      if (saved) {
+        this.toast(this.label(`已导出创作项目「${group.name}」`, `Exported project ${group.name}`));
+      }
+    } catch (err) {
+      this.toast((err as Error).message || this.label('导出项目包失败', 'Project export failed'));
+    }
+  }
+
+  private async importProjectOrWorldbookPicker(targetGroupId?: string): Promise<void> {
+    try {
+      const context = this.host();
+      const docPicker = new picker.DocumentViewPicker(context);
+      const opts = new picker.DocumentSelectOptions();
+      opts.maxSelectNumber = 1;
+      opts.fileSuffixFilters = ['.json'];
+      const uris = await docPicker.select(opts);
+      if (!uris || uris.length === 0) return;
+      const bytes = await this.studioStorage.readFileBytesFromUri(uris[0], 16 * 1024 * 1024);
+      if (!bytes) {
+        this.toast(this.label('无法读取所选 JSON 文件', 'Unable to read JSON file'));
+        return;
+      }
+      const decoder = util.TextDecoder.create('utf-8', { ignoreBOM: true });
+      const text = decoder.decodeToString(bytes);
+      const payload = importProjectOrWorldbookJson(text, targetGroupId);
+      if (!payload) {
+        this.toast(this.label('未能识别为有效的世界书或创作项目 JSON', 'Unrecognized worldbook/project JSON'));
+        return;
+      }
+      const next = importStudioPayloadIntoSnapshot(this.studioSnapshot, payload, targetGroupId);
+      this.saveStudioSnapshot(next);
+      this.toast(this.label(
+        `导入成功：${payload.characters.length} 个角色，${payload.worldbook.length} 条世界书`,
+        `Imported ${payload.characters.length} characters and ${payload.worldbook.length} lore entries`,
+      ));
+    } catch (err) {
+      this.toast((err as Error).message || this.label('导入失败', 'Import failed'));
+    }
+  }
+
+  private saveCharacterAvatarBytes(bytes: Uint8Array, ext: string): string | undefined {
+    return this.studioStorage.saveAvatarBytes(this.host(), bytes, ext);
+  }
+
+  private async saveCharacterAvatarFromUri(uri: string): Promise<string | undefined> {
+    const bytes = await this.studioStorage.readFileBytesFromUri(uri, 8 * 1024 * 1024);
+    if (!bytes) return undefined;
+    const lower = uri.toLowerCase();
+    const ext = lower.endsWith('.jpg') || lower.endsWith('.jpeg') ? 'jpg' : (lower.endsWith('.webp') ? 'webp' : 'png');
+    return this.studioStorage.saveAvatarBytes(this.host(), bytes, ext);
+  }
+
+  private async importCharacterCardFromUri(uri: string, fileName: string): Promise<ImportedCharacterDraft | undefined> {
+    const bytes = await this.studioStorage.readFileBytesFromUri(uri, 24 * 1024 * 1024);
+    if (!bytes || bytes.length === 0) {
+      throw new Error(this.label('无法读取所选文件', 'Unable to read file'));
+    }
+    // Tier 1: Lossless binary/JSON card metadata parser (PNG tEXt/iTXt/zTXt, CHARX ZIP V3, SillyTavern JSON)
+    if (isPngBytes(bytes)) {
+      const pngDraft = await parsePngCardBytes(bytes);
+      if (pngDraft) return pngDraft;
+    } else if (isZipBytes(bytes) || fileName.toLowerCase().endsWith('.charx')) {
+      const charxDraft = await parseCharxBytes(bytes);
+      if (charxDraft) return charxDraft;
+    } else if (fileName.toLowerCase().endsWith('.json') || bytes[0] === 0x7b || bytes[0] === 0x5b || bytes[0] === 0xef) {
+      const decoder = util.TextDecoder.create('utf-8', { ignoreBOM: true });
+      const text = decoder.decodeToString(bytes);
+      const jsonDraft = parseCharacterCardJson(text);
+      if (jsonDraft) return jsonDraft;
+    }
+
+    // Tier 2: AI Vision OCR/Understanding fallback for regular character sheet images
+    const lower = fileName.toLowerCase();
+    const isLikelyImage = isPngBytes(bytes) ||
+      (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) ||
+      lower.endsWith('.jpg') || lower.endsWith('.jpeg') || lower.endsWith('.webp') || lower.endsWith('.png');
+    if (!isLikelyImage) {
+      throw new Error(this.label('未检测到有效的角色卡数据', 'No valid character card metadata found'));
+    }
+    const baseCfg = this.requestConfig();
+    if (!baseCfg.accountToken && (!baseCfg.baseUrl || !baseCfg.model ||
+      (!baseCfg.apiKey && !allowsKeylessNativeApi(baseCfg.baseUrl, baseCfg.protocol)))) {
+      throw new Error(this.label('该图片不含内置角色卡元数据，需先配置模型 API 才能启用 AI 识图提取',
+        'Image has no embedded card metadata; configure an API model for AI Vision extraction'));
+    }
+    const mime = isPngBytes(bytes) ? 'image/png' : (lower.endsWith('.webp') ? 'image/webp' : 'image/jpeg');
+    const b64Helper = new util.Base64Helper();
+    const b64 = b64Helper.encodeToStringSync(bytes);
+    const dataUrl = `data:${mime};base64,${b64}`;
+    const prompts = buildVisionExtractionPrompts();
+    const visionCfg: NativeChatConfig = {
+      baseUrl: baseCfg.baseUrl,
+      apiKey: baseCfg.apiKey,
+      model: baseCfg.model,
+      protocol: baseCfg.protocol,
+      accountToken: baseCfg.accountToken,
+      system: prompts.system,
+      thinking: false,
+      search: false,
+      omitExtended: true,
+    };
+    const fileRef: NativeChatFileRef = {
+      serverId: '',
+      isImage: true,
+      dataUrl,
+      name: fileName,
+    };
+    const msg: NativeChatMessage = {
+      role: 'user',
+      content: prompts.user,
+      files: [fileRef],
+    };
+    const client = new NativeChatClient();
+    let collected = '';
+    await client.send(visionCfg, [msg], (delta: string, _reasoning: string): void => {
+      collected += delta;
+    });
+    const aiDraft = parseAiVisionCardJson(collected);
+    if (!aiDraft) {
+      throw new Error(this.label('AI 识图未能提取到结构化角色设定', 'AI Vision could not extract structured character fields'));
+    }
+    return {
+      name: aiDraft.name,
+      aliases: aiDraft.aliases,
+      persona: aiDraft.persona,
+      openingGreeting: aiDraft.openingGreeting,
+      alternateGreetings: aiDraft.alternateGreetings,
+      embeddedWorldbook: aiDraft.embeddedWorldbook,
+      worldbookName: aiDraft.worldbookName,
+      creatorNotes: aiDraft.creatorNotes,
+      avatarImageBytes: bytes,
+      avatarExt: mime === 'image/png' ? 'png' : (mime === 'image/webp' ? 'webp' : 'jpg'),
+      sourceKind: 'AI 识图提取',
+    };
+  }
+
+  private async tryImportStudioFileFromUri(uri: string): Promise<boolean> {
+    const lower = uri.toLowerCase();
+    const looksJson = lower.endsWith('.json');
+    const looksCard = lower.endsWith('.png') || lower.endsWith('.charx');
+    if (!looksJson && !looksCard) return false;
+    const bytes = await this.studioStorage.readFileBytesFromUri(uri, 24 * 1024 * 1024);
+    if (!bytes || bytes.length === 0) return false;
+    if (looksJson) {
+      const decoder = util.TextDecoder.create('utf-8', { ignoreBOM: true });
+      const text = decoder.decodeToString(bytes);
+      const payload = importProjectOrWorldbookJson(text);
+      if (!payload) return false;
+      const next = importStudioPayloadIntoSnapshot(this.studioSnapshot, payload);
+      this.saveStudioSnapshot(next);
+      this.toast(this.label(
+        `已恢复角色与项目备份：${payload.characters.length} 个角色，${payload.groups.length + (payload.group ? 1 : 0)} 个项目，${payload.worldbook.length} 条世界书`,
+        `Restored Studio backup (${payload.characters.length} characters, ${payload.worldbook.length} lore)`,
+      ));
+      return true;
+    }
+    const draft = isPngBytes(bytes)
+      ? await parsePngCardBytes(bytes)
+      : (isZipBytes(bytes) ? await parseCharxBytes(bytes) : undefined);
+    if (!draft) return false;
+    const now = Date.now();
+    const cid = generateStudioId();
+    const avatarPath = draft.avatarImageBytes && draft.avatarImageBytes.length > 0
+      ? this.saveCharacterAvatarBytes(draft.avatarImageBytes, draft.avatarExt)
+      : undefined;
+    const card: CharacterCard = {
+      id: cid,
+      name: draft.name,
+      aliases: draft.aliases,
+      avatarPreset: 'ink_sword',
+      avatarUri: avatarPath,
+      personality: '',
+      persona: draft.persona,
+      openingGreeting: draft.openingGreeting,
+      memories: [],
+      createdAt: now,
+      updatedAt: now,
+    };
+    let next = upsertCharacterInSnapshot(this.studioSnapshot, card);
+    if (draft.embeddedWorldbook.length > 0) {
+      const gid = generateStudioId();
+      const grp: CreationGroup = {
+        id: gid,
+        name: draft.worldbookName || `${draft.name} · 角色世界书`,
+        description: draft.creatorNotes.slice(0, 240),
+        characterIds: [cid],
+        createdAt: now,
+        updatedAt: now,
+      };
+      next = upsertGroupInSnapshot(next, grp);
+      for (let i = 0; i < draft.embeddedWorldbook.length; i++) {
+        const w = draft.embeddedWorldbook[i];
+        next = upsertWorldbookInSnapshot(next, {
+          id: w.id,
+          groupId: gid,
+          title: w.title,
+          category: w.category,
+          content: w.content,
+          keywords: w.keywords,
+          activationMode: w.activationMode,
+          visibilityScope: w.visibilityScope,
+          allowedCharacterIds: w.allowedCharacterIds,
+          priority: w.priority,
+          enabled: w.enabled,
+          createdAt: w.createdAt,
+          updatedAt: w.updatedAt,
+        });
+      }
+    }
+    this.saveStudioSnapshot(next);
+    this.toast(this.label(`已导入角色卡「${card.name}」`, `Imported character card ${card.name}`));
+    return true;
+  }
+
+  private async extractCharacterMemoriesFromSession(card: CharacterCard, sessionId?: string): Promise<number> {
+    const sid = sessionId ?? this.history.activeId;
+    if (!sid) return 0;
+    const session = this.session(sid);
+    if (!session) return 0;
+    const path = visibleMessages(session);
+    const tail = path.length > 10 ? path.slice(path.length - 10) : path;
+    const lines: string[] = [];
+    for (let i = 0; i < tail.length; i++) {
+      const m = tail[i];
+      if (!m.content.trim()) continue;
+      lines.push(`${m.role === 'user' ? '用户' : card.name}：${m.content.trim().slice(0, 1200)}`);
+    }
+    if (lines.length < 2) return 0;
+    const latestCard = this.characterById(card.id) ?? card;
+    const existingWindow = latestCard.memories.slice(0, 24);
+    const prompts = buildMemoryExtractionPrompts(latestCard, existingWindow, lines.join('\n\n'));
+
+    const configs: NativeChatConfig[] = [];
+    const freeSecret = this.activeRankAISecret();
+    if (freeSecret.length > 0) {
+      configs.push({
+        baseUrl: RANKAI_BASE_URL,
+        model: RANKAI_MODEL,
+        apiKey: freeSecret,
+        protocol: 'openai',
+        thinking: false,
+        openAIIncludeThinking: false,
+        search: false,
+        accountToken: '',
+        system: prompts.system,
+        omitExtended: true,
+      });
+    }
+    const activeCfg = this.requestConfig();
+    if (activeCfg.accountToken || (activeCfg.baseUrl && activeCfg.model &&
+      (activeCfg.apiKey || allowsKeylessNativeApi(activeCfg.baseUrl, activeCfg.protocol)))) {
+      configs.push({
+        baseUrl: activeCfg.baseUrl,
+        apiKey: activeCfg.apiKey,
+        model: activeCfg.model,
+        protocol: activeCfg.protocol,
+        accountToken: activeCfg.accountToken,
+        thinking: false,
+        search: false,
+        system: prompts.system,
+        omitExtended: true,
+      });
+    }
+    let rawOutput = '';
+    for (let cIdx = 0; cIdx < configs.length; cIdx++) {
+      try {
+        const client = new NativeChatClient();
+        let buf = '';
+        await client.send(configs[cIdx], [{ role: 'user', content: prompts.user }], (delta: string): void => {
+          buf += delta;
+        });
+        if (buf.trim().length > 0) {
+          rawOutput = buf;
+          break;
+        }
+      } catch {
+        // Fallback to next available config
+      }
+    }
+    if (!rawOutput) return 0;
+    const mutations = parseMemoryMutationsJson(rawOutput, latestCard.id, existingWindow, sid);
+    if (mutations.length === 0) return 0;
+    let next = this.studioSnapshot;
+    for (let i = 0; i < mutations.length; i++) {
+      next = upsertMemoryInSnapshot(next, mutations[i]);
+    }
+    this.saveStudioSnapshot(next);
+    return mutations.length;
+  }
+
+  private characterLiveSearchStatus(message: NativeConversationMessage): string {
+    const timeline = message.toolTimeline;
+    if (!timeline || timeline.steps.length === 0) return '';
+    for (let i = timeline.steps.length - 1; i >= 0; i--) {
+      const step = timeline.steps[i];
+      if (step.status !== 'wip') continue;
+      if (step.kind === 'search') {
+        const q = step.queries && step.queries.length > 0 ? step.queries[0].trim() : '';
+        return q.length > 0 ? `正在搜索「${q.slice(0, 18)}」` : '正在联网搜索…';
+      }
+      if (step.kind === 'read_link') {
+        return '正在查阅网页…';
+      }
+    }
+    return '';
+  }
+
+  private async runCreationDirectorTurn(
+    context: common.UIAbilityContext,
+    baseConfig: NativeChatConfig,
+    session: NativeConversation,
+    reply: NativeReply,
+    group: CreationGroup,
+  ): Promise<void> {
+    const current = this.session(session.id) ?? session;
+    const path = visibleMessages(current);
+    const promptMsg = path.length >= 2 ? path[path.length - 2] : undefined;
+    const promptText = promptMsg?.content ?? '';
+    const recentLines: string[] = [];
+    const startIdx = Math.max(0, path.length - 8);
+    for (let i = startIdx; i < path.length - 1; i++) {
+      if (path[i].content.trim().length > 0) {
+        recentLines.push(path[i].content.trim().slice(0, 400));
+      }
+    }
+    const recentText = recentLines.join('\n');
+    const cast = this.projectCast(group);
+    const groupLore = this.studioSnapshot.worldbookEntries.filter((w: WorldbookEntry): boolean => w.groupId === group.id);
+    const directorRetrieval = retrieveLocalKnowledge(promptText, recentText, groupLore, undefined, 3200);
+    const directorSystem = buildCreationDirectorSystemPrompt(baseConfig.system ?? '', group, cast, directorRetrieval.pinnedLore);
+    const directorPrefix = buildDirectorTurnKnowledgePrefix(directorRetrieval);
+
+    const pass1Config: NativeChatConfig = {
+      baseUrl: baseConfig.baseUrl,
+      apiKey: baseConfig.apiKey,
+      model: baseConfig.model,
+      protocol: baseConfig.protocol,
+      accountToken: baseConfig.accountToken,
+      system: directorSystem,
+      thinking: baseConfig.thinking,
+      search: baseConfig.search,
+      omitExtended: baseConfig.omitExtended,
+      requestTitle: baseConfig.requestTitle,
+    };
+
+    if (directorPrefix.length > 0) {
+      this.studioActiveTurnPrefix.set(reply.message.id, directorPrefix);
+    }
+
+    // Pass 1: Stream Director response, cutting over cleanly if <call_character> tags complete
+    const pass1Messages = this.buildPreparedMessages(
+      current,
+      pass1Config,
+      reply,
+      new Map<string, NativeChatFileRef>(),
+      new Set<string>(),
+    );
+    const pass1Client = new NativeChatClient();
+    let rawPass1 = '';
+    let cutoverTriggered = false;
+    try {
+      await pass1Client.send(pass1Config, pass1Messages, (delta: string, reasoning: string): void => {
+        if (reply.stopped || cutoverTriggered) return;
+        rawPass1 += delta;
+        reply.message.reasoning += reasoning;
+        reply.message.content = visibleDirectorStreamPrefix(rawPass1);
+        this.paintLiveReplies();
+        if (shouldCutoverToCharacterExecution(rawPass1)) {
+          cutoverTriggered = true;
+          pass1Client.cancel();
+        }
+      });
+    } catch (err) {
+      if (!cutoverTriggered) throw err as Error;
+    }
+
+    if (reply.stopped) return;
+    const parsedCalls = extractCharacterCalls(rawPass1);
+    if (parsedCalls.calls.length === 0) {
+      reply.message.content = rawPass1.trim() || reply.message.content;
+      this.paintLiveReplies();
+      return;
+    }
+
+    // Stage 2: Execute each isolated Character Dialogue API call with strict Information Fog
+    const responseBlocks: string[] = [];
+    for (let idx = 0; idx < parsedCalls.calls.length && !reply.stopped; idx++) {
+      const call = parsedCalls.calls[idx];
+      const targetChar = matchCharacterInCast(call.characterName, cast);
+      if (!targetChar) continue;
+      const charRetrieval = retrieveLocalKnowledge(
+        `${call.promptToCharacter}\n${call.injectedKnowledge}`,
+        recentText,
+        groupLore,
+        targetChar,
+        2400,
+      );
+      const charSystem = buildCharacterSystemPrompt(
+        targetChar,
+        group,
+        charRetrieval.pinnedLore,
+        charRetrieval.pinnedMemories,
+        true,
+        charRetrieval.activeStateMemories,
+        call.promptToCharacter,
+        false,
+      );
+      const charUserPrefix = buildDynamicCharacterKnowledgePrefix(charRetrieval, call.injectedKnowledge);
+      const charUserPrompt = charUserPrefix.length > 0
+        ? `${charUserPrefix}\n\n${call.promptToCharacter}`
+        : call.promptToCharacter;
+
+      const invId = generateStudioId();
+      const startedAt = Date.now();
+      const matchedLoreTitles = retrievalMatchedLoreTitles(charRetrieval);
+      const recalledMemCount = charRetrieval.pinnedMemories.length + charRetrieval.activeStateMemories.length + charRetrieval.recalledMemories.length;
+      const streamingRec: CharacterInvocationRecord = {
+        id: invId,
+        sessionId: session.id,
+        assistantMessageId: reply.message.id,
+        characterId: targetChar.id,
+        characterName: targetChar.name,
+        avatarPreset: targetChar.avatarPreset,
+        avatarUri: targetChar.avatarUri,
+        injectedKnowledge: call.injectedKnowledge,
+        promptToCharacter: call.promptToCharacter,
+        characterReply: '',
+        recalledMemoriesUsed: recalledMemCount,
+        triggeredLoreTitles: matchedLoreTitles,
+        status: 'streaming',
+        seqOrder: idx,
+        createdAt: startedAt,
+      };
+      this.upsertInvocationRecord(streamingRec);
+
+      const charCfg: NativeChatConfig = {
+        baseUrl: baseConfig.baseUrl,
+        apiKey: baseConfig.apiKey,
+        model: baseConfig.model,
+        protocol: baseConfig.protocol,
+        accountToken: baseConfig.accountToken,
+        system: charSystem,
+        thinking: false,
+        search: false,
+        omitExtended: true,
+      };
+      let charOut = '';
+      let charFailed = false;
+      try {
+        const charClient = new NativeChatClient();
+        await charClient.send(charCfg, [{ role: 'user', content: charUserPrompt }], (delta: string): void => {
+          charOut += delta;
+        });
+      } catch (e) {
+        charFailed = true;
+        charOut = `[角色调用失败：${(e as Error).message || '网络异常'}]`;
+      }
+      const doneRec: CharacterInvocationRecord = {
+        id: invId,
+        sessionId: session.id,
+        assistantMessageId: reply.message.id,
+        characterId: targetChar.id,
+        characterName: targetChar.name,
+        avatarPreset: targetChar.avatarPreset,
+        avatarUri: targetChar.avatarUri,
+        injectedKnowledge: call.injectedKnowledge,
+        promptToCharacter: call.promptToCharacter,
+        characterReply: charOut.trim(),
+        recalledMemoriesUsed: recalledMemCount,
+        triggeredLoreTitles: matchedLoreTitles,
+        status: charFailed ? 'error' : 'done',
+        elapsedMs: Date.now() - startedAt,
+        seqOrder: idx,
+        createdAt: startedAt,
+      };
+      this.upsertInvocationRecord(doneRec);
+      responseBlocks.push(`<character_response name="${targetChar.name}">\n${charOut.trim()}\n</character_response>`);
+    }
+
+    if (reply.stopped || responseBlocks.length === 0) return;
+
+    // Stage 3: Final Narrative Synthesis Pass using character_response blocks
+    reply.message.content = parsedCalls.preText ? `${parsedCalls.preText}\n\n` : '';
+    this.paintLiveReplies();
+    const synthesisMessages: NativeChatMessage[] = [
+      ...pass1Messages,
+      { role: 'assistant', content: rawPass1 },
+      {
+        role: 'user',
+        content: `系统已收到上述角色的独立反馈：\n\n${responseBlocks.join('\n\n')}\n\n请立刻基于这些真实角色表现，融合场景与叙事节奏，直接输出最终正文（严禁再次输出 <call_character> 标签）。`,
+      },
+    ];
+    await reply.client.send(pass1Config, synthesisMessages, (delta: string, reasoning: string): void => {
+      if (reply.stopped) return;
+      reply.message.content += delta;
+      reply.message.reasoning += reasoning;
+      this.paintLiveReplies();
+      this.scheduleStreamCheckpoint(context);
+    });
   }
 
   private requestConfig(): NativeChatConfig {
@@ -4104,6 +4946,12 @@ struct NativeChat {
           content = content
             ? `${recalledBlock}\n\n${content}`
             : recalledBlock;
+        }
+        if (isCurrentPrompt) {
+          const studioPrefix = this.studioActiveTurnPrefix.get(reply.message.id);
+          if (studioPrefix) {
+            content = content ? `${studioPrefix}\n\n${content}` : studioPrefix;
+          }
         }
       }
       if (content || files.length) {
@@ -4848,10 +5696,19 @@ struct NativeChat {
     session: NativeConversation, reply: NativeReply): Promise<void> {
     void this.save(context);
     let error = false;
+    const binding = this.bindingForSession(session.id);
+    const boundCharacter = binding?.mode === 'character_chat' ? this.characterById(binding.characterId) : undefined;
+    const boundGroup = binding?.mode === 'creation_session' ? this.projectById(binding.groupId) : undefined;
     try {
       if (!config.prefill) {
-        const beforeSend = this.session(session.id) ?? session;
-        if (this.settings.autoCompactEnabled && beforeSend.autoCompact === true && !this.compactionRunners.has(session.id)) {
+        let beforeSend = this.session(session.id) ?? session;
+        if (boundCharacter && beforeSend.autoCompact !== true) {
+          beforeSend = setConversationAutoCompact(beforeSend, true);
+          this.history = upsertConversation(this.history, beforeSend);
+        }
+        const shouldAutoCompact = boundCharacter !== undefined ||
+          (this.settings.autoCompactEnabled && beforeSend.autoCompact === true);
+        if (shouldAutoCompact && !this.compactionRunners.has(session.id)) {
           await this.runAutoCompactionBeforeSend(context, session.id);
         }
         if (!reply.stopped) {
@@ -4871,13 +5728,47 @@ struct NativeChat {
               this.paintLiveReplies();
             }
           }
+          if (boundCharacter && promptMsg && promptMsg.role === 'user') {
+            const recentLines: string[] = [];
+            const startIdx = Math.max(0, historySlice.length - 6);
+            for (let i = startIdx; i < historySlice.length; i++) {
+              if (historySlice[i].content.trim().length > 0) {
+                recentLines.push(historySlice[i].content.trim().slice(0, 320));
+              }
+            }
+            const retrieval = retrieveLocalKnowledge(
+              promptMsg.content,
+              recentLines.join('\n'),
+              [],
+              boundCharacter,
+              2400,
+            );
+            config.system = buildCharacterSystemPrompt(
+              boundCharacter,
+              undefined,
+              retrieval.pinnedLore,
+              retrieval.pinnedMemories,
+              false,
+              retrieval.activeStateMemories,
+              promptMsg.content,
+              config.search === true,
+            );
+            const dynPrefix = buildDynamicCharacterKnowledgePrefix(retrieval);
+            if (dynPrefix.length > 0) {
+              this.studioActiveTurnPrefix.set(reply.message.id, dynPrefix);
+            }
+          }
         }
       }
       if (!config.prefill && (config.accountToken || config.protocol === 'anthropic')) {
         reply.message.latestReminder = createNativeLatestReminder(this.settings.locale, this.settings.location);
         void this.save(context);
       }
-      await this.requestReply(context, config, this.session(session.id) ?? session, reply);
+      if (boundGroup && !config.prefill) {
+        await this.runCreationDirectorTurn(context, config, this.session(session.id) ?? session, reply, boundGroup);
+      } else {
+        await this.requestReply(context, config, this.session(session.id) ?? session, reply);
+      }
     } catch (cause) {
       error = !reply.stopped;
       if (error && !reply.message.failure) {
@@ -4889,6 +5780,7 @@ struct NativeChat {
         };
       }
     } finally {
+      this.studioActiveTurnPrefix.delete(reply.message.id);
       const failure = reply.message.failure;
       if (error && failure) {
         void recordNativeFeedbackLog(context, 'error', 'chat', 'Model request failed',
@@ -4908,6 +5800,9 @@ struct NativeChat {
       if (!this.replies.length) this.cancelStreamCheckpoint();
       this.syncReplyKeepAlive();
       this.queueBalanceRefresh(reply.attachmentBinding);
+      if (!error && !reply.stopped && boundCharacter && settledMessage && settledMessage.content.trim().length > 0) {
+        void this.extractCharacterMemoriesFromSession(boundCharacter, session.id);
+      }
       if (!error && !reply.stopped && settledMessage && !this.settings.ttsMuted &&
         this.visible && this.history.activeId === session.id) {
         this.readMessage(settledMessage);
@@ -6182,6 +7077,7 @@ struct NativeChat {
   }
 
   private shouldShowContextRing(): boolean {
+    if (this.activeBinding()?.mode === 'character_chat') return false;
     const stats = this.activeContextStats();
     const isCompacting = this.activeCompactSessionId === (this.history.activeId ?? '') &&
       this.activeCompactProgress !== null;
@@ -6240,7 +7136,42 @@ struct NativeChat {
         .attributeModifier(this.headerCapsuleModifier)
       }
 
-      if (this.history.activeId !== null && (this.messages().length > 0 || this.isPushingUpNewChat)) {
+      if (this.activeCharacter() && !this.isPushingUpNewChat) {
+        Row({ space: 10 }) {
+          NativeCharacterAvatar({
+            avatarPreset: this.activeCharacter()!.avatarPreset,
+            avatarUri: this.activeCharacter()!.avatarUri ?? '',
+            characterName: this.activeCharacter()!.name,
+            avatarSize: 30,
+            onAvatarClick: (): void => {
+              const ch = this.activeCharacter();
+              if (ch) this.openCharacterStudio(ch.id, false);
+            },
+          })
+          Column({ space: 1 }) {
+            Text(this.activeCharacter()!.name)
+              .fontSize(this.appFontSize(15.5))
+              .fontWeight(FontWeight.Medium)
+              .fontColor($r('app.color.native_chat_primary'))
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+            if (this.reply()) {
+              Text(this.label('对方正在输入…', 'Typing…'))
+                .fontSize(this.appFontSize(11.5))
+                .fontColor($r('app.color.native_chat_blue_text'))
+                .maxLines(1)
+            }
+          }
+          .alignItems(HorizontalAlign.Start)
+          .layoutWeight(1)
+          .onClick(() => {
+            const ch = this.activeCharacter();
+            if (ch) this.openCharacterStudio(ch.id, false);
+          })
+        }
+        .layoutWeight(1)
+        .alignItems(VerticalAlign.Center)
+      } else if (this.history.activeId !== null && (this.messages().length > 0 || this.isPushingUpNewChat)) {
         Text(this.isPushingUpNewChat ? this.frozenOutgoingTitle : (this.session()?.title || this.label('新对话', 'New chat')))
           .fontSize(this.appFontSize(16))
           .fontWeight(FontWeight.Medium)
@@ -6251,7 +7182,14 @@ struct NativeChat {
           .padding({ left: 4, right: 10, top: 8, bottom: 8 })
           .translate({ y: this.isPushingUpNewChat ? -20 * this.pushUpProgress : 0 })
           .opacity(this.isPushingUpNewChat ? Math.max(0, Math.min(1, 1 - this.pushUpProgress * 2.2)) : 1)
-          .onClick(() => { this.titlePressed(); })
+          .onClick(() => {
+            const grp = this.activeCreationGroup();
+            if (grp) {
+              this.openProjectStudio(grp.id);
+            } else {
+              this.titlePressed();
+            }
+          })
           .bindContextMenu(this.activeChatTitleMenu(), ResponseType.LongPress)
       } else {
         Blank().layoutWeight(1)
@@ -6280,11 +7218,13 @@ struct NativeChat {
           }
           .transition(nativeActionButtonTransition())
         }
-        this.iconButton($r('app.media.native_new_chat'), this.label('开启新对话', 'New chat'),
-          () => {
-            triggerNativeHaptic('light');
-            this.triggerPushUpNewChat(0);
-          }, 36)
+        if (!this.activeCharacter()) {
+          this.iconButton($r('app.media.native_new_chat'), this.label('开启新对话', 'New chat'),
+            () => {
+              triggerNativeHaptic('light');
+              this.triggerPushUpNewChat(0);
+            }, 36)
+        }
       }
       .height(42)
       .padding({ left: 4, right: 4 })
@@ -6310,7 +7250,42 @@ struct NativeChat {
       .borderRadius(999)
       .attributeModifier(this.headerCapsuleModifier)
 
-      if (this.history.activeId !== null && (this.messages().length > 0 || this.isPushingUpNewChat)) {
+      if (this.activeCharacter() && !this.isPushingUpNewChat) {
+        Row({ space: 8 }) {
+          NativeCharacterAvatar({
+            avatarPreset: this.activeCharacter()!.avatarPreset,
+            avatarUri: this.activeCharacter()!.avatarUri ?? '',
+            characterName: this.activeCharacter()!.name,
+            avatarSize: this.compact() ? 24 : 30,
+            onAvatarClick: (): void => {
+              const ch = this.activeCharacter();
+              if (ch) this.openCharacterStudio(ch.id, false);
+            },
+          })
+          Column({ space: 1 }) {
+            Text(this.activeCharacter()!.name)
+              .fontSize(this.appFontSize(this.compact() ? 14 : 16))
+              .fontWeight(FontWeight.Medium)
+              .fontColor($r('app.color.native_chat_primary'))
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+            if (this.reply()) {
+              Text(this.label('对方正在输入…', 'Typing…'))
+                .fontSize(this.appFontSize(11))
+                .fontColor($r('app.color.native_chat_blue_text'))
+                .maxLines(1)
+            }
+          }
+          .alignItems(HorizontalAlign.Start)
+          .layoutWeight(1)
+          .onClick(() => {
+            const ch = this.activeCharacter();
+            if (ch) this.openCharacterStudio(ch.id, false);
+          })
+        }
+        .layoutWeight(1)
+        .alignItems(VerticalAlign.Center)
+      } else if (this.history.activeId !== null && (this.messages().length > 0 || this.isPushingUpNewChat)) {
         Text(this.isPushingUpNewChat ? this.frozenOutgoingTitle : (this.session()?.title || this.label('新对话', 'New chat')))
           .fontSize(this.appFontSize(this.compact() ? 14 : 16.5))
           .fontWeight(FontWeight.Medium)
@@ -6321,7 +7296,14 @@ struct NativeChat {
           .padding({ top: 6, bottom: 6 })
           .translate({ y: this.isPushingUpNewChat ? -20 * this.pushUpProgress : 0 })
           .opacity(this.isPushingUpNewChat ? Math.max(0, Math.min(1, 1 - this.pushUpProgress * 2.2)) : 1)
-          .onClick(() => { this.titlePressed(); })
+          .onClick(() => {
+            const grp = this.activeCreationGroup();
+            if (grp) {
+              this.openProjectStudio(grp.id);
+            } else {
+              this.titlePressed();
+            }
+          })
           .bindContextMenu(this.activeChatTitleMenu(), ResponseType.LongPress)
       } else {
         Blank().layoutWeight(1)
@@ -6343,11 +7325,13 @@ struct NativeChat {
           },
           this.compact() ? 26 : 36
         )
-        this.iconButton($r('app.media.native_new_chat'), this.label('开启新对话', 'New chat'),
-          () => {
-            triggerNativeHaptic('light');
-            this.triggerPushUpNewChat(0);
-          }, this.compact() ? 26 : 36)
+        if (!this.activeCharacter()) {
+          this.iconButton($r('app.media.native_new_chat'), this.label('开启新对话', 'New chat'),
+            () => {
+              triggerNativeHaptic('light');
+              this.triggerPushUpNewChat(0);
+            }, this.compact() ? 26 : 36)
+        }
       }
       .height(this.compact() ? 30 : 42)
       .padding({ left: 4, right: 4 })
@@ -7388,49 +8372,198 @@ struct NativeChat {
   }
 
   @Builder
-  private assistantMessage(message: () => NativeConversationMessage, index: number) {
-    Column({ space: 7 }) {
-      if ((this.activeReplyMessage(message().id)?.recalledMemory ?? message().recalledMemory)?.roundNumbers.length) {
-        NativeRecalledMemoryPill({
-          recalled: this.activeReplyMessage(message().id)?.recalledMemory ?? message().recalledMemory ??
-            { roundNumbers: [], spanTitles: [] },
-          locale: this.settings.locale,
-          fontScale: this.appFontScale(),
-          onTap: (): void => { this.openContextSheet(); },
-        })
+  private characterImAssistantMessage(char: CharacterCard, liveMsg: NativeConversationMessage, settledMsg: NativeConversationMessage, index: number) {
+    Row({ space: 10 }) {
+      NativeCharacterAvatar({
+        avatarPreset: char.avatarPreset,
+        avatarUri: char.avatarUri ?? '',
+        characterName: char.name,
+        avatarSize: 34,
+        onAvatarClick: (): void => {
+          this.openCharacterStudio(char.id, false);
+        },
+      })
+      Column({ space: 6 }) {
+        if (this.activeReplyMessage(settledMsg.id)) {
+          if (liveMsg.content.trim().length > 0) {
+            ForEach(
+              splitStreamingCharacterBubbles(liveMsg.content.slice(liveMsg.toolTimeline?.answerOffset ?? 0), true).committedBubbles,
+              (bubble: string, bIdx: number) => {
+                Column() {
+                  NativeMarkdown({
+                    content: bubble,
+                    fontScale: this.appFontScale(),
+                    viewportWidth: Math.max(200, this.viewportWidth - 96),
+                    hasCitations: true,
+                    citationSources: liveMsg.sources ?? [],
+                    citationHoverEnabled: this.wide(),
+                    locale: this.settings.locale,
+                    theme: this.settings.theme,
+                    loading: false,
+                    onCitation: (citIdx: number): void => { this.openCitation(liveMsg.sources ?? [], citIdx); },
+                    onOpenLink: (target: string): void => { this.openChatLink(target); },
+                  })
+                }
+                .padding({ left: 14, right: 14, top: 9, bottom: 9 })
+                .borderRadius({ topLeft: bIdx === 0 ? 6 : 18, topRight: 18, bottomLeft: 18, bottomRight: 18 })
+                .backgroundColor($r('app.color.native_chat_surface'))
+                .border({ width: 0.75, color: $r('app.color.native_chat_stroke') })
+                .constraintSize({ maxWidth: '88%' })
+              },
+              (bubble: string, bIdx: number): string => `${settledMsg.id}_cb_${bIdx}_${bubble.length}`,
+            )
+          }
+          if ((splitStreamingCharacterBubbles(liveMsg.content.slice(liveMsg.toolTimeline?.answerOffset ?? 0), true).activeBubble ?? '').length > 0) {
+            Column() {
+              NativeMarkdown({
+                content: splitStreamingCharacterBubbles(liveMsg.content.slice(liveMsg.toolTimeline?.answerOffset ?? 0), true).activeBubble ?? '',
+                fontScale: this.appFontScale(),
+                viewportWidth: Math.max(200, this.viewportWidth - 96),
+                hasCitations: true,
+                citationSources: liveMsg.sources ?? [],
+                citationHoverEnabled: this.wide(),
+                locale: this.settings.locale,
+                theme: this.settings.theme,
+                loading: true,
+                onCitation: (citIdx: number): void => { this.openCitation(liveMsg.sources ?? [], citIdx); },
+                onOpenLink: (target: string): void => { this.openChatLink(target); },
+                onStreamTick: (): void => {
+                  if (this.followLatest && this.laterCount === 0) this.scrollToLatest();
+                },
+              })
+            }
+            .padding({ left: 14, right: 14, top: 9, bottom: 9 })
+            .borderRadius({ topLeft: 18, topRight: 18, bottomLeft: 18, bottomRight: 18 })
+            .backgroundColor($r('app.color.native_chat_surface'))
+            .border({ width: 0.75, color: $r('app.color.native_chat_stroke') })
+            .constraintSize({ maxWidth: '88%' })
+          }
+          if (splitStreamingCharacterBubbles(liveMsg.content.slice(liveMsg.toolTimeline?.answerOffset ?? 0), true).showTypingIndicator ||
+            this.characterLiveSearchStatus(liveMsg).length > 0) {
+            NativeCharacterTypingBubble({
+              statusText: this.characterLiveSearchStatus(liveMsg),
+              fontScale: this.appFontScale(),
+            })
+          }
+        } else if (settledMsg.stopReason === 'refusal') {
+          Column() {
+            NativeMarkdown({
+              content: this.copyableReply(settledMsg),
+              fontScale: this.appFontScale(),
+              locale: this.settings.locale,
+              theme: this.settings.theme,
+              onOpenLink: (target: string): void => { this.openChatLink(target); },
+            })
+          }
+          .padding({ left: 14, right: 14, top: 9, bottom: 9 })
+          .borderRadius({ topLeft: 6, topRight: 18, bottomLeft: 18, bottomRight: 18 })
+          .backgroundColor($r('app.color.native_chat_surface'))
+          .border({ width: 0.75, color: $r('app.color.native_chat_stroke') })
+          .constraintSize({ maxWidth: '88%' })
+        } else {
+          ForEach(
+            splitCharacterChatBubbles(
+              this.withCitationMarkers(settledMsg.content, settledMsg.citations ?? [], settledMsg.toolTimeline?.answerOffset ?? 0)
+            ),
+            (bubble: string, bIdx: number) => {
+              Column() {
+                NativeMarkdown({
+                  content: bubble,
+                  fontScale: this.appFontScale(),
+                  viewportWidth: Math.max(200, this.viewportWidth - 96),
+                  hasCitations: true,
+                  citationSources: settledMsg.sources ?? [],
+                  citationHoverEnabled: this.wide(),
+                  locale: this.settings.locale,
+                  theme: this.settings.theme,
+                  loading: false,
+                  onCitation: (citIdx: number): void => { this.openCitation(settledMsg.sources ?? [], citIdx); },
+                  onOpenLink: (target: string): void => { this.openChatLink(target); },
+                })
+              }
+              .padding({ left: 14, right: 14, top: 9, bottom: 9 })
+              .borderRadius({ topLeft: bIdx === 0 ? 6 : 18, topRight: 18, bottomLeft: 18, bottomRight: 18 })
+              .backgroundColor($r('app.color.native_chat_surface'))
+              .border({ width: 0.75, color: $r('app.color.native_chat_stroke') })
+              .constraintSize({ maxWidth: '88%' })
+            },
+            (bubble: string, bIdx: number): string => `${settledMsg.id}_sb_${bIdx}_${bubble.length}`,
+          )
+        }
+        if (!this.activeReplyMessage(settledMsg.id)) {
+          this.settledReplyControls(settledMsg, index)
+        }
       }
-      if (!this.replyContentReady(message().id)) {
-        Row({ space: 6 }) {
-          NativeThinkingSparkles({
-            animating: true,
-            iconSize: 20,
-            dark: this.settings.theme === 'dark',
-          })
-          NativeActivityShimmerText({
-            text: this.label('正在思考', 'Thinking'),
-            shimmering: true,
-            fontSize: this.appFontSize(15),
+      .layoutWeight(1)
+      .alignItems(HorizontalAlign.Start)
+    }
+    .width('100%')
+    .alignItems(VerticalAlign.Top)
+    .padding({ bottom: 8 })
+    .onHover((hovered: boolean) => { this.hoverMessage(settledMsg.id, hovered); })
+    .parallelGesture(TapGesture().onAction(() => { this.messageActionsId = settledMsg.id; }))
+  }
+
+  @Builder
+  private assistantMessage(message: () => NativeConversationMessage, index: number) {
+    if (this.activeCharacter()) {
+      this.characterImAssistantMessage(
+        this.activeCharacter()!,
+        this.activeReplyMessage(message().id) ?? message(),
+        message(),
+        index,
+      )
+    } else {
+      Column({ space: 7 }) {
+        if ((this.activeReplyMessage(message().id)?.recalledMemory ?? message().recalledMemory)?.roundNumbers.length) {
+          NativeRecalledMemoryPill({
+            recalled: this.activeReplyMessage(message().id)?.recalledMemory ?? message().recalledMemory ??
+              { roundNumbers: [], spanTitles: [] },
+            locale: this.settings.locale,
+            fontScale: this.appFontScale(),
+            onTap: (): void => { this.openContextSheet(); },
           })
         }
-        .height(34).padding({ left: 2, right: 2 })
-        .accessibilityText(this.label('正在思考', 'Thinking'))
-      } else if (!this.activeReplyMessage(message().id) && message().stopReason === 'refusal') {
-        NativeMarkdown({ content: this.copyableReply(message()), fontScale: this.appFontScale(),
-          locale: this.settings.locale, theme: this.settings.theme,
-          onOpenLink: (target: string): void => { this.openChatLink(target); } })
-      } else {
-        this.replyContent(() => this.activeReplyMessage(message().id) ?? message(), () => {
-          const active = this.activeReplyMessage(message().id);
-          return !!active && !active.content;
-        })
+        if (this.invocationsForMessage(message().id).length > 0) {
+          NativeCharacterInvocationCards({
+            records: this.invocationsForMessage(message().id),
+            fontScale: this.appFontScale(),
+            locale: this.settings.locale,
+          })
+        }
+        if (!this.replyContentReady(message().id)) {
+          Row({ space: 6 }) {
+            NativeThinkingSparkles({
+              animating: true,
+              iconSize: 20,
+              dark: this.settings.theme === 'dark',
+            })
+            NativeActivityShimmerText({
+              text: this.label('正在思考', 'Thinking'),
+              shimmering: true,
+              fontSize: this.appFontSize(15),
+            })
+          }
+          .height(34).padding({ left: 2, right: 2 })
+          .accessibilityText(this.label('正在思考', 'Thinking'))
+        } else if (!this.activeReplyMessage(message().id) && message().stopReason === 'refusal') {
+          NativeMarkdown({ content: this.copyableReply(message()), fontScale: this.appFontScale(),
+            locale: this.settings.locale, theme: this.settings.theme,
+            onOpenLink: (target: string): void => { this.openChatLink(target); } })
+        } else {
+          this.replyContent(() => this.activeReplyMessage(message().id) ?? message(), () => {
+            const active = this.activeReplyMessage(message().id);
+            return !!active && !active.content;
+          })
+        }
+        if (!this.activeReplyMessage(message().id)) {
+          this.settledReplyControls(message(), index)
+        }
       }
-      if (!this.activeReplyMessage(message().id)) {
-        this.settledReplyControls(message(), index)
-      }
+      .width('100%').alignItems(HorizontalAlign.Start).padding({ bottom: 8 })
+      .onHover((hovered: boolean) => { this.hoverMessage(message().id, hovered); })
+      .parallelGesture(TapGesture().onAction(() => { this.messageActionsId = message().id; }))
     }
-    .width('100%').alignItems(HorizontalAlign.Start).padding({ bottom: 8 })
-    .onHover((hovered: boolean) => { this.hoverMessage(message().id, hovered); })
-    .parallelGesture(TapGesture().onAction(() => { this.messageActionsId = message().id; }))
   }
 
   private resetImagePreviewTransform(): void {
@@ -7759,9 +8892,24 @@ struct NativeChat {
         await Promise.all(active.map((reply: NativeReply): Promise<void> => reply.completion ?? Promise.resolve()));
         await this.loadHistoryBodies();
       };
-      const sessions = importedUri ?
-        await this.backup.importFromUri(importedUri, context, onVerified) :
-        await this.backup.importFromPicker(context, onSelected, onVerified, settingsFile ? onProgress : undefined);
+      let resolvedUri = importedUri;
+      if (!resolvedUri) {
+        const pickOpts = new picker.DocumentSelectOptions();
+        pickOpts.maxSelectNumber = 1;
+        pickOpts.fileSuffixFilters = ['备份与角色卡|.zip,.json,.nuwa,.png,.charx'];
+        const picked = await new picker.DocumentViewPicker(context).select(pickOpts);
+        if (!picked || !picked[0]) return false;
+        resolvedUri = picked[0];
+      }
+      if (await this.tryImportStudioFileFromUri(resolvedUri)) {
+        return true;
+      }
+      if (!importedUri && !await onSelected()) {
+        return false;
+      }
+      const sessions = await this.backup.importFromUri(
+        resolvedUri, context, onVerified, settingsFile ? onProgress : undefined
+      );
       if (!sessions) return false;
       if (settingsFile) {
         this.historyImportProgress = this.label(`正在写入本地数据库（共 ${sessions.length} 个会话）…`,
@@ -9500,6 +10648,7 @@ struct NativeChat {
               onShareImport: () => { this.openShareImport(); },
               onImport: () => { void this.importChatHistory(); },
               onExport: () => { void this.exportChatHistory(); },
+              onExportStudio: () => { void this.exportStudioBackup(); },
               onDeleteAll: () => { this.deleteSessions([], 'all'); },
               onToggleAutoCompact: (enabled: boolean): void => {
                 this.settings.autoCompactEnabled = enabled;
@@ -9920,9 +11069,6 @@ struct NativeChat {
             this.activate(session.id, targetMsg);
           })
           .bindContextMenu(this.sessionMenu(session), ResponseType.LongPress)
-          if (session.id === this.history.activeId || this.wide()) {
-            this.sidebarMenuTrigger(session, this.sidebarMenuAnchorInset())
-          }
         }
         .constraintSize({ minHeight: this.wide() ? 40 : 44 }).width('100%')
         .padding({ left: this.wide() ? 10 : 12, right: SIDEBAR_ROW_END_PADDING, top: 6, bottom: 6 })
@@ -9981,18 +11127,182 @@ struct NativeChat {
       Text(this.historyGroupLabel(key, label)).fontSize(this.appFontSize(12))
         .lineHeight(18).fontWeight(FontWeight.Medium).layoutWeight(1)
         .fontColor($r('app.color.native_chat_action'))
-      if (!this.selecting && this.sidebarSections.length > 0 && this.sidebarSections[0].key === key) {
-        this.iconButton($r('app.media.native_select'), this.label('批量选择', 'Select chats'), () => {
-          triggerNativeHaptic('selection');
-          this.finishSidebarRename(this.renamingId, this.renameText);
-          this.selectedIds = [];
-          this.selecting = true;
-        }, 24, 14, $r('app.color.native_chat_action'))
-      }
     }
     .width('100%')
     .backgroundColor(Color.Transparent)
     .padding({ top: 6, right: 6, bottom: 2, left: 10 })
+  }
+
+  @Builder
+  private sidebarSectionBanner(title: string, addLabel: string, onAdd: () => void) {
+    Row({ space: 6 }) {
+      Text(title)
+        .fontSize(this.appFontSize(12.5))
+        .lineHeight(18)
+        .fontWeight(FontWeight.Medium)
+        .fontColor($r('app.color.native_chat_secondary'))
+        .layoutWeight(1)
+      if (!this.selecting) {
+        Button({ type: ButtonType.Circle, buttonStyle: ButtonStyleMode.TEXTUAL }) {
+          Text('+').fontSize(17).fontWeight(FontWeight.Medium).fontColor($r('app.color.native_chat_action'))
+        }
+        .width(26).height(26).padding(0)
+        .clickEffect(NATIVE_ICON_CLICK_EFFECT)
+        .accessibilityText(addLabel)
+        .onClick(() => {
+          triggerNativeHaptic('selection');
+          onAdd();
+        })
+      }
+    }
+    .width('100%')
+    .padding({ top: 8, bottom: 4, left: 10, right: 4 })
+  }
+
+  @Builder
+  private characterRowMenu(card: CharacterCard) {
+    Menu() {
+      MenuItem(this.sidebarMenuLabel($r('app.media.native_edit'), this.label('编辑角色卡', 'Edit character')))
+        .onClick(() => { this.openCharacterStudio(card.id, false); })
+      MenuItem(this.sidebarMenuLabel($r('app.media.native_copy'), this.label('清空单聊记录', 'Reset chat')))
+        .onClick(() => { void this.clearCharacterChatHistory(card); })
+      MenuItem(this.sidebarMenuLabel($r('app.media.native_trash'), this.label('删除角色', 'Delete character'),
+        $r('app.color.native_chat_error')))
+        .onClick(() => {
+          this.saveStudioSnapshot(deleteCharacterInSnapshot(this.studioSnapshot, card.id));
+          this.toast(this.label(`已删除角色「${card.name}」`, `Deleted ${card.name}`));
+        })
+    }
+    .constraintSize({ minWidth: SIDEBAR_MENU_WIDTH })
+  }
+
+  @Builder
+  private projectRowMenu(group: CreationGroup) {
+    Menu() {
+      MenuItem(this.sidebarMenuLabel($r('app.media.native_new_chat'), this.label('新建创作会话', 'New session')))
+        .onClick(() => { this.startNewCreationSession(group); })
+      MenuItem(this.sidebarMenuLabel($r('app.media.native_edit'), this.label('世界书与项目设置', 'Worldbook & Settings')))
+        .onClick(() => { this.openProjectStudio(group.id); })
+      MenuItem(this.sidebarMenuSymbolLabel($r('sys.symbol.share'), this.label('导出项目包', 'Export project')))
+        .onClick(() => { void this.exportProjectPackage(group); })
+      MenuItem(this.sidebarMenuLabel($r('app.media.native_trash'), this.label('删除项目', 'Delete project'),
+        $r('app.color.native_chat_error')))
+        .onClick(() => {
+          this.saveStudioSnapshot(deleteGroupInSnapshot(this.studioSnapshot, group.id));
+          this.toast(this.label(`已删除项目「${group.name}」`, `Deleted ${group.name}`));
+        })
+    }
+    .constraintSize({ minWidth: SIDEBAR_MENU_WIDTH })
+  }
+
+  @Builder
+  private sidebarCharacterRow(card: CharacterCard) {
+    Row({ space: 10 }) {
+      NativeCharacterAvatar({
+        avatarPreset: card.avatarPreset,
+        avatarUri: card.avatarUri ?? '',
+        characterName: card.name,
+        avatarSize: 28,
+      })
+      Column({ space: 1 }) {
+        Text(card.name)
+          .fontSize(this.appFontSize(this.wide() ? 14 : 15.5))
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.activeCharacter()?.id === card.id
+            ? $r('app.color.native_chat_blue_text') : $r('app.color.native_chat_primary'))
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+      }
+      .layoutWeight(1)
+      .alignItems(HorizontalAlign.Start)
+    }
+    .width('100%')
+    .constraintSize({ minHeight: this.wide() ? 40 : 44 })
+    .padding({ left: 10, right: 10, top: 6, bottom: 6 })
+    .borderRadius(this.wide() ? 12 : 16)
+    .backgroundColor(this.activeCharacter()?.id === card.id
+      ? $r('app.color.native_chat_active_session') : Color.Transparent)
+    .onClick(() => {
+      triggerNativeHaptic('selection');
+      this.openCharacterSession(card);
+    })
+    .bindContextMenu(this.characterRowMenu(card), ResponseType.LongPress)
+  }
+
+  @Builder
+  private sidebarProjectItem(group: CreationGroup) {
+    Column({ space: 2 }) {
+      Row({ space: 8 }) {
+        SymbolGlyph($r('sys.symbol.folder'))
+          .fontSize(16)
+          .fontColor([this.activeCreationGroup()?.id === group.id
+            ? $r('app.color.native_chat_blue_text') : $r('app.color.native_chat_secondary')])
+        Text(group.name)
+          .fontSize(this.appFontSize(this.wide() ? 14 : 15.5))
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.activeCreationGroup()?.id === group.id
+            ? $r('app.color.native_chat_blue_text') : $r('app.color.native_chat_primary'))
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .layoutWeight(1)
+        Button({ type: ButtonType.Circle, buttonStyle: ButtonStyleMode.TEXTUAL }) {
+          Text('+').fontSize(16).fontColor($r('app.color.native_chat_action'))
+        }
+        .width(26).height(26).padding(0)
+        .accessibilityText(this.label('新建创作会话', 'New creation session'))
+        .onClick(() => {
+          triggerNativeHaptic('selection');
+          this.startNewCreationSession(group);
+        })
+      }
+      .width('100%')
+      .constraintSize({ minHeight: this.wide() ? 38 : 42 })
+      .padding({ left: 10, right: 6, top: 5, bottom: 5 })
+      .borderRadius(this.wide() ? 12 : 14)
+      .backgroundColor(this.activeCreationGroup()?.id === group.id
+        ? $r('app.color.native_chat_selected') : Color.Transparent)
+      .onClick(() => {
+        triggerNativeHaptic('selection');
+        if (this.projectSessions(group.id).length > 0) {
+          this.toggleProjectExpanded(group.id);
+        } else {
+          this.openProjectStudio(group.id);
+        }
+      })
+      .bindContextMenu(this.projectRowMenu(group), ResponseType.LongPress)
+
+      if (this.isProjectExpanded(group.id)) {
+        ForEach(this.projectSessions(group.id), (sess: NativeConversation) => {
+          Row({ space: 8 }) {
+            Circle({ width: 5, height: 5 })
+              .fill(sess.id === this.history.activeId ? $r('app.color.native_chat_blue') : $r('app.color.native_chat_action'))
+            Text(this.sidebarSessionTitle(sess.title))
+              .fontSize(this.appFontSize(this.wide() ? 13.5 : 14.5))
+              .fontColor(sess.id === this.history.activeId
+                ? $r('app.color.native_chat_blue_text') : $r('app.color.native_chat_secondary'))
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .layoutWeight(1)
+          }
+          .width('100%')
+          .height(36)
+          .padding({ left: 26, right: 10 })
+          .borderRadius(12)
+          .backgroundColor(sess.id === this.history.activeId
+            ? $r('app.color.native_chat_active_session') : Color.Transparent)
+          .onClick(() => {
+            triggerNativeHaptic('selection');
+            this.activate(sess.id);
+          })
+          .bindContextMenu(this.sessionMenu({
+            id: sess.id,
+            title: sess.title,
+            pinnedAt: sess.pinnedAt,
+          }), ResponseType.LongPress)
+        }, (sess: NativeConversation): string => `${sess.id}_${sess.updatedAt}`)
+      }
+    }
+    .width('100%')
   }
 
   private openSidebarSettings(): void {
@@ -10092,22 +11402,59 @@ struct NativeChat {
           this.activate(null);
         })
       }
+      // Strictly clipped upper scroll area + 20vp bottom fade lip sitting strictly ABOVE the opaque footer.
       Stack({ alignContent: Alignment.Bottom }) {
         Navigation(this.drawerNavStack) {
           List({ space: 2, scroller: this.sidebarScroller }) {
-            if (this.history.sessions.length === 0) {
+            // Section 1: Characters (角色)
+            if (!this.selecting) {
               ListItem() {
-                Column({ space: 8 }) {
-                  Text(this.label('暂无对话', "No chats yet")).fontSize(this.appFontSize(15)).fontWeight(FontWeight.Medium).fontColor($r('app.color.native_chat_primary'))
-                  Text(this.label('你与 Nuwa 的对话\n将展示在这里', 'Your chats with Nuwa will appear here'))
-                    .textAlign(TextAlign.Center).fontSize(this.appFontSize(13))
-                    .fontColor($r('app.color.native_chat_secondary'))
-                  Button(this.label('开启新对话', "New chat"), { buttonStyle: ButtonStyleMode.TEXTUAL })
-                    .fontSize(this.appFontSize(14)).onClick(() => { this.activate(null); })
-                }
-                .width('100%').padding({ top: 28 })
+                this.sidebarSectionBanner(this.label('角色', 'Characters'), this.label('新建角色', 'New character'), () => {
+                  this.openCharacterStudio('', true);
+                })
               }
-            } else if (!this.sidebarRows.length) {
+              ForEach(this.filteredSidebarCharacters(), (card: CharacterCard) => {
+                ListItem() {
+                  this.sidebarCharacterRow(card)
+                }
+              }, (card: CharacterCard): string => `char_${card.id}_${card.updatedAt}`)
+
+              // Section 2: Creation Projects (项目)
+              ListItem() {
+                this.sidebarSectionBanner(this.label('项目', 'Projects'), this.label('新建创作项目', 'New project'), () => {
+                  this.openProjectStudio('');
+                })
+              }
+              ForEach(this.filteredSidebarProjects(), (group: CreationGroup) => {
+                ListItem() {
+                  this.sidebarProjectItem(group)
+                }
+              }, (group: CreationGroup): string => `proj_${group.id}_${group.updatedAt}_${this.projectSessions(group.id).length}`)
+
+              // Section 3: Plain Chats (聊天)
+              ListItem() {
+                this.sidebarSectionBanner(this.label('聊天', 'Chats'), this.label('开启新对话', 'New chat'), () => {
+                  this.activate(null);
+                  if (!this.wide()) this.setDrawer(false);
+                })
+              }
+            }
+
+            if (this.sidebarSessions.length === 0) {
+              if (!this.sidebarQuery && this.studioSnapshot.characters.length === 0 && this.studioSnapshot.creationGroups.length === 0) {
+                ListItem() {
+                  Column({ space: 8 }) {
+                    Text(this.label('暂无对话', "No chats yet")).fontSize(this.appFontSize(15)).fontWeight(FontWeight.Medium).fontColor($r('app.color.native_chat_primary'))
+                    Text(this.label('你与 Nuwa 的对话\n将展示在这里', 'Your chats with Nuwa will appear here'))
+                      .textAlign(TextAlign.Center).fontSize(this.appFontSize(13))
+                      .fontColor($r('app.color.native_chat_secondary'))
+                    Button(this.label('开启新对话', "New chat"), { buttonStyle: ButtonStyleMode.TEXTUAL })
+                      .fontSize(this.appFontSize(14)).onClick(() => { this.activate(null); })
+                  }
+                  .width('100%').padding({ top: 20 })
+                }
+              }
+            } else if (!this.sidebarRows.length && this.filteredSidebarCharacters().length === 0 && this.filteredSidebarProjects().length === 0) {
               ListItem() {
                 Text(this.label('未找到匹配的对话', "No matching chats")).fontSize(this.appFontSize(14)).fontColor($r('app.color.native_chat_secondary')).padding(14)
               }
@@ -10125,7 +11472,7 @@ struct NativeChat {
             }, (section: NativeSidebarSection): string => section.key)
           }
           .width('100%').height('100%').scrollBar(BarState.Off)
-          .contentStartOffset(56).contentEndOffset(82)
+          .contentStartOffset(56).contentEndOffset(24)
           .onAreaChange((_old: Area, area: Area) => {
             if (!desktop && !this.sidebarDrawerReady && Number(area.height) > 0) {
               this.sidebarDrawerReady = true;
@@ -10162,109 +11509,118 @@ struct NativeChat {
         })
         .width('100%').height('100%').backgroundColor(Color.Transparent)
 
-        Column() {
-          if (this.selecting) {
-            Row() {
-              this.sidebarSelectionAction($r('app.media.native_pin'),
-                () => this.allPinned() ? this.label('取消置顶', 'Unpin') : this.label('置顶', 'Pin'),
-                $r('app.color.native_chat_primary'), () => this.canPinSidebarSelection(),
-                () => { void this.pinSidebarSelection(); })
-              Divider().vertical(true).height(18).strokeWidth(0.75).color($r('app.color.native_chat_stroke'))
-              Button({ type: ButtonType.Normal }) {
-                Row({ space: 6 }) {
-                  SymbolGlyph($r('sys.symbol.share'))
-                    .fontSize(15).fontWeight(FontWeight.Medium)
-                    .fontColor([$r('app.color.native_chat_primary')])
-                    .renderingStrategy(SymbolRenderingStrategy.SINGLE)
-                  Text(this.label('导出', 'Export'))
-                    .fontSize(this.appFontSize(15)).fontWeight(FontWeight.Medium)
-                    .fontColor($r('app.color.native_chat_primary'))
-                }
+        Column()
+          .width('100%')
+          .height(20)
+          .hitTestBehavior(HitTestMode.None)
+          .linearGradient({
+            direction: GradientDirection.Top,
+            colors: [
+              [$r('app.color.native_chat_sidebar'), 0.0],
+              [$r('app.color.native_chat_sidebar_clear'), 1.0],
+            ],
+          })
+      }
+      .layoutWeight(1).width('100%').clip(true)
+
+      // 100% solid opaque bottom footer bar — eliminates any scrolled-row bleed behind or below user profile info.
+      Column() {
+        Divider().strokeWidth(0.5).color($r('app.color.native_chat_stroke')).opacity(0.65)
+        if (this.selecting) {
+          Row() {
+            this.sidebarSelectionAction($r('app.media.native_pin'),
+              () => this.allPinned() ? this.label('取消置顶', 'Unpin') : this.label('置顶', 'Pin'),
+              $r('app.color.native_chat_primary'), () => this.canPinSidebarSelection(),
+              () => { void this.pinSidebarSelection(); })
+            Divider().vertical(true).height(18).strokeWidth(0.75).color($r('app.color.native_chat_stroke'))
+            Button({ type: ButtonType.Normal }) {
+              Row({ space: 6 }) {
+                SymbolGlyph($r('sys.symbol.share'))
+                  .fontSize(15).fontWeight(FontWeight.Medium)
+                  .fontColor([$r('app.color.native_chat_primary')])
+                  .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+                Text(this.label('导出', 'Export'))
+                  .fontSize(this.appFontSize(15)).fontWeight(FontWeight.Medium)
+                  .fontColor($r('app.color.native_chat_primary'))
               }
-              .height(44).layoutWeight(1).margin(2).padding({ left: 10, right: 10 }).borderRadius(10)
-              .backgroundColor(Color.Transparent).opacity(this.selectedIds.length > 0 && !this.backupBusy ? 1 : 0.38)
-              .clickEffect(NATIVE_PILL_CLICK_EFFECT)
-              .enabled(this.selectedIds.length > 0 && !this.backupBusy)
-              .onClick(() => {
-                triggerNativeHaptic('light');
-                void this.exportSidebarSelection();
-              })
-              Divider().vertical(true).height(18).strokeWidth(0.75).color($r('app.color.native_chat_stroke'))
-              this.sidebarSelectionAction($r('app.media.native_trash'), () => this.label('删除', 'Delete'),
-                $r('app.color.native_chat_error'), () => this.selectedIds.length > 0,
-                () => { this.deleteSessions(this.selectedIds, 'batch'); })
             }
-            .height(44).width('100%')
-          } else {
-            Row({ space: 10 }) {
-              Row({ space: 10 }) {
-                Image(this.isUsingRankAIFree()
-                  ? this.rankChordAvatarSource()
-                  : (this.accountToken() ? $r('app.media.native_deepseek_logo') : $r('app.media.native_welcome_logo')))
-                  .alt(this.accountToken() ? $r('app.media.native_deepseek_logo') : $r('app.media.native_welcome_logo'))
-                  .width(34).height(34).borderRadius(17).objectFit(ImageFit.Cover)
-                  .border({ width: !this.isUsingRankAIFree() && !!this.accountToken() ? 0.75 : 0, color: $r('app.color.native_chat_stroke') })
-                  .draggable(false).accessibilityLevel('no')
-                Text(this.sidebarProfileName()).fontSize(this.appFontSize(15.5)).fontWeight(FontWeight.Medium)
-                  .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).fontColor($r('app.color.native_chat_primary'))
-                  .flexShrink(1)
-              }
-              .flexShrink(1).alignItems(VerticalAlign.Center)
-
-              if (this.visibleBalanceFormatted().length > 0) {
-                Button({ type: ButtonType.Capsule }) {
-                  Text(this.visibleBalanceFormatted()).fontSize(this.appFontSize(12)).fontWeight(FontWeight.Medium)
-                    .maxLines(1).lineHeight(this.appFontSize(18))
-                    .fontColor(this.lowBalance() ? $r('app.color.native_settings_balance_low') :
-                      $r('app.color.native_settings_balance'))
-                }
-                .height(24).padding({ left: 8, right: 8 })
-                .backgroundColor(this.lowBalance() ? $r('app.color.native_settings_balance_low_bg') :
-                  $r('app.color.native_settings_balance_bg'))
-                .clickEffect(NATIVE_PILL_CLICK_EFFECT)
-                .accessibilityText(this.label(`账户余额：${this.visibleBalanceFormatted()}（点击充值）`,
-                  `Account balance: ${this.visibleBalanceFormatted()} (tap to top up)`))
-                .onClick(() => {
-                  triggerNativeHaptic('light');
-                  if (this.isUsingRankAIFree()) {
-                    this.openSettings('balance');
-                    return;
-                  }
-                  void this.openLink('https://platform.deepseek.com/top_up');
-                })
-              }
-
-              Blank()
-
-              Text('⋯').fontSize(18).fontColor($r('app.color.native_chat_action'))
-                .padding({ left: 4 }).accessibilityLevel('no')
-            }
-            .height(50).width('100%').padding({ left: 4, right: 4 }).borderRadius(14)
-            .clickEffect(NATIVE_CARD_CLICK_EFFECT)
-            .focusable(true)
-            .accessibilityText(this.sidebarProfileName())
-            .accessibilityDescription(this.label('打开设置', 'Open settings'))
+            .height(44).layoutWeight(1).margin(2).padding({ left: 10, right: 10 }).borderRadius(10)
+            .backgroundColor(Color.Transparent).opacity(this.selectedIds.length > 0 && !this.backupBusy ? 1 : 0.38)
+            .clickEffect(NATIVE_PILL_CLICK_EFFECT)
+            .enabled(this.selectedIds.length > 0 && !this.backupBusy)
             .onClick(() => {
               triggerNativeHaptic('light');
-              this.openSidebarSettings();
+              void this.exportSidebarSelection();
             })
+            Divider().vertical(true).height(18).strokeWidth(0.75).color($r('app.color.native_chat_stroke'))
+            this.sidebarSelectionAction($r('app.media.native_trash'), () => this.label('删除', 'Delete'),
+              $r('app.color.native_chat_error'), () => this.selectedIds.length > 0,
+              () => { this.deleteSessions(this.selectedIds, 'batch'); })
           }
+          .height(44).width('100%')
+        } else {
+          Row({ space: 10 }) {
+            Row({ space: 10 }) {
+              Image(this.isUsingRankAIFree()
+                ? this.rankChordAvatarSource()
+                : (this.accountToken() ? $r('app.media.native_deepseek_logo') : $r('app.media.native_welcome_logo')))
+                .alt(this.accountToken() ? $r('app.media.native_deepseek_logo') : $r('app.media.native_welcome_logo'))
+                .width(34).height(34).borderRadius(17).objectFit(ImageFit.Cover)
+                .border({ width: !this.isUsingRankAIFree() && !!this.accountToken() ? 0.75 : 0, color: $r('app.color.native_chat_stroke') })
+                .draggable(false).accessibilityLevel('no')
+              Text(this.sidebarProfileName()).fontSize(this.appFontSize(15.5)).fontWeight(FontWeight.Medium)
+                .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).fontColor($r('app.color.native_chat_primary'))
+                .flexShrink(1)
+            }
+            .flexShrink(1).alignItems(VerticalAlign.Center)
+
+            if (this.visibleBalanceFormatted().length > 0) {
+              Button({ type: ButtonType.Capsule }) {
+                Text(this.visibleBalanceFormatted()).fontSize(this.appFontSize(12)).fontWeight(FontWeight.Medium)
+                  .maxLines(1).lineHeight(this.appFontSize(18))
+                  .fontColor(this.lowBalance() ? $r('app.color.native_settings_balance_low') :
+                    $r('app.color.native_settings_balance'))
+              }
+              .height(24).padding({ left: 8, right: 8 })
+              .backgroundColor(this.lowBalance() ? $r('app.color.native_settings_balance_low_bg') :
+                $r('app.color.native_settings_balance_bg'))
+              .clickEffect(NATIVE_PILL_CLICK_EFFECT)
+              .accessibilityText(this.label(`账户余额：${this.visibleBalanceFormatted()}（点击充值）`,
+                `Account balance: ${this.visibleBalanceFormatted()} (tap to top up)`))
+              .onClick(() => {
+                triggerNativeHaptic('light');
+                if (this.isUsingRankAIFree()) {
+                  this.openSettings('balance');
+                  return;
+                }
+                void this.openLink('https://platform.deepseek.com/top_up');
+              })
+            }
+
+            Blank()
+
+            Text('⋯').fontSize(18).fontColor($r('app.color.native_chat_action'))
+              .padding({ left: 4 }).accessibilityLevel('no')
+          }
+          .height(50).width('100%').padding({ left: 4, right: 4 }).borderRadius(14)
+          .clickEffect(NATIVE_CARD_CLICK_EFFECT)
+          .focusable(true)
+          .accessibilityText(this.sidebarProfileName())
+          .accessibilityDescription(this.label('打开设置', 'Open settings'))
+          .onClick(() => {
+            triggerNativeHaptic('light');
+            this.openSidebarSettings();
+          })
         }
-        .width('100%')
-        .padding({ top: 26, bottom: 4 })
-        .linearGradient({
-          direction: GradientDirection.Top,
-          colors: [
-            [$r('app.color.native_chat_sidebar'), 0.0],
-            [$r('app.color.native_chat_sidebar'), 0.56],
-            [$r('app.color.native_chat_sidebar_clear'), 1.0],
-          ],
-        })
       }
-      .layoutWeight(1).width('100%')
+      .width('100%')
+      .padding({ top: 4, bottom: 10 })
+      .backgroundColor($r('app.color.native_chat_sidebar'))
+      .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
     }
     .width(desktop ? this.desktopSidebarWidth() : this.drawerWidth()).height('100%')
-    .padding({ left: 16, right: SIDEBAR_END_PADDING, top: 10, bottom: 8 })
+    .padding({ left: 16, right: SIDEBAR_END_PADDING, top: 10, bottom: 0 })
+    .backgroundColor($r('app.color.native_chat_sidebar'))
   }
 
   @Builder
@@ -10286,8 +11642,44 @@ struct NativeChat {
   }
 
   @Builder
+  private creationComposerStrip(group: CreationGroup) {
+    Scroll() {
+      Row({ space: 6 }) {
+        Button(this.label('世界书', 'Worldbook'), { type: ButtonType.Capsule })
+          .height(28)
+          .fontSize(this.appFontSize(12))
+          .backgroundColor($r('app.color.native_chat_selected'))
+          .fontColor($r('app.color.native_chat_blue_text'))
+          .onClick(() => {
+            triggerNativeHaptic('selection');
+            this.openProjectStudio(group.id);
+          })
+        ForEach(this.projectCast(group), (card: CharacterCard) => {
+          Button(`@${card.name}`, { type: ButtonType.Capsule })
+            .height(28)
+            .fontSize(this.appFontSize(12))
+            .backgroundColor($r('app.color.native_chat_surface'))
+            .fontColor($r('app.color.native_chat_primary'))
+            .border({ width: 0.75, color: $r('app.color.native_chat_stroke') })
+            .onClick(() => {
+              triggerNativeHaptic('selection');
+              this.insertCharacterMention(card);
+            })
+        }, (card: CharacterCard): string => card.id)
+      }
+      .padding({ left: 4, right: 4 })
+    }
+    .scrollable(ScrollDirection.Horizontal)
+    .scrollBar(BarState.Off)
+    .width('100%')
+  }
+
+  @Builder
   private composerContainer() {
     Column({ space: 8 }) {
+      if (this.activeCreationGroup()) {
+        this.creationComposerStrip(this.activeCreationGroup()!)
+      }
       this.composer()
       if (this.inlineCameraOpen && !this.compact()) {
         NativeInlineCameraCard({
@@ -10780,11 +12172,123 @@ struct NativeChat {
         Column()
           .width(0).height(0)
           .bindSheet($$this.billingSheetVisible, this.billingSheetPage(), this.billingSheetOptions())
+        Column()
+          .width(0).height(0)
+          .bindSheet($$this.characterStudioSheetVisible, this.characterStudioSheetPage(), this.auxiliarySheetOptions(0.92))
+        Column()
+          .width(0).height(0)
+          .bindSheet($$this.projectStudioSheetVisible, this.projectStudioSheetPage(), this.auxiliarySheetOptions(0.92))
       }
       .width('100%').height('100%')
       .bindSheet($$this.contextSheetVisible, this.contextMemorySheetPage(), this.auxiliarySheetOptions(0.86))
     }
     .width('100%').height('100%')
+  }
+
+  @Builder
+  private characterStudioSheetPage() {
+    NativeCharacterStudioSheet({
+      snapshot: this.studioSnapshot,
+      initialCharacterId: this.characterStudioInitialId,
+      openNewEditor: this.characterStudioOpenNew,
+      canExtractFromActiveSession: this.history.activeId !== null && this.messages().length >= 2,
+      fontScale: this.appFontScale(),
+      locale: this.settings.locale,
+      onSaveCharacter: (card: CharacterCard): void => {
+        this.saveStudioSnapshot(upsertCharacterInSnapshot(this.studioSnapshot, card));
+      },
+      onDeleteCharacter: (characterId: string): void => {
+        this.saveStudioSnapshot(deleteCharacterInSnapshot(this.studioSnapshot, characterId));
+      },
+      onStartCharacterChat: (card: CharacterCard): void => {
+        this.openCharacterSession(card);
+      },
+      onSaveMemory: (memory: CharacterMemoryEntry): void => {
+        this.saveStudioSnapshot(upsertMemoryInSnapshot(this.studioSnapshot, memory));
+      },
+      onDeleteMemory: (characterId: string, memoryId: string): void => {
+        this.saveStudioSnapshot(deleteMemoryInSnapshot(this.studioSnapshot, characterId, memoryId));
+      },
+      onExtractMemories: (card: CharacterCard): Promise<number> => {
+        return this.extractCharacterMemoriesFromSession(card);
+      },
+      onImportCharacterCardUri: (uri: string, fileName: string): Promise<ImportedCharacterDraft | undefined> => {
+        return this.importCharacterCardFromUri(uri, fileName);
+      },
+      onSaveAvatarFromUri: (uri: string): Promise<string | undefined> => {
+        return this.saveCharacterAvatarFromUri(uri);
+      },
+      onSaveAvatarBytes: (bytes: Uint8Array, ext: string): string | undefined => {
+        return this.saveCharacterAvatarBytes(bytes, ext);
+      },
+      onImportEmbeddedWorldbook: (groupName: string, characterId: string, entries: WorldbookEntry[]): void => {
+        const now = Date.now();
+        const gid = generateStudioId();
+        const grp: CreationGroup = {
+          id: gid,
+          name: groupName,
+          description: '',
+          characterIds: [characterId],
+          createdAt: now,
+          updatedAt: now,
+        };
+        let next = upsertGroupInSnapshot(this.studioSnapshot, grp);
+        for (let i = 0; i < entries.length; i++) {
+          const e = entries[i];
+          next = upsertWorldbookInSnapshot(next, {
+            id: e.id,
+            groupId: gid,
+            title: e.title,
+            category: e.category,
+            content: e.content,
+            keywords: e.keywords,
+            activationMode: e.activationMode,
+            visibilityScope: e.visibilityScope,
+            allowedCharacterIds: e.allowedCharacterIds,
+            priority: e.priority,
+            enabled: e.enabled,
+            createdAt: e.createdAt,
+            updatedAt: e.updatedAt,
+          });
+        }
+        this.saveStudioSnapshot(next);
+      },
+      onToast: (msg: string): void => { this.toast(msg); },
+      onClose: (): void => { this.characterStudioSheetVisible = false; },
+    })
+  }
+
+  @Builder
+  private projectStudioSheetPage() {
+    NativeCreationProjectSheet({
+      snapshot: this.studioSnapshot,
+      groupId: this.projectStudioGroupId,
+      fontScale: this.appFontScale(),
+      locale: this.settings.locale,
+      onSaveGroup: (group: CreationGroup): void => {
+        this.saveStudioSnapshot(upsertGroupInSnapshot(this.studioSnapshot, group));
+      },
+      onDeleteGroup: (groupId: string): void => {
+        this.saveStudioSnapshot(deleteGroupInSnapshot(this.studioSnapshot, groupId));
+      },
+      onStartCreationSession: (group: CreationGroup): void => {
+        this.startNewCreationSession(group);
+      },
+      onSaveWorldbook: (entry: WorldbookEntry): void => {
+        this.saveStudioSnapshot(upsertWorldbookInSnapshot(this.studioSnapshot, entry));
+      },
+      onDeleteWorldbook: (entryId: string): void => {
+        this.saveStudioSnapshot(deleteWorldbookInSnapshot(this.studioSnapshot, entryId));
+      },
+      onExportProject: (group: CreationGroup): void => {
+        void this.exportProjectPackage(group);
+      },
+      onImportProject: (groupId: string): void => {
+        void this.importProjectOrWorldbookPicker(groupId);
+      },
+      onToast: (msg: string): void => { this.toast(msg); },
+      onClose: (): void => { this.projectStudioSheetVisible = false; },
+    })
   }
 
   @Builder

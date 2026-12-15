@@ -16,6 +16,7 @@ export struct NativeDataSettings {
 
   onImport: () => void = () => {};
   onExport: () => void = () => {};
+  onExportStudio: () => void = () => {};
   onDeleteAll: () => void = () => {};
   onShareImport: () => void = () => {};
   onMigration: () => void = () => {};
@@ -115,7 +116,7 @@ export struct NativeDataSettings {
           () => this.historyImportProgress || this.historyImportResult ||
             this.text('按会话 ID 增量合并导入，保留已有本地对话与附件，支持 DeepSeek 导出的 ZIP 文件。',
             'Merge chats by session ID while keeping existing local chats and attachments. Supports DeepSeek ZIP exports.'),
-          () => this.historyImportProgress ? this.text('导入中…', 'Importing…') : this.text('↑ 上传', '↑ Upload'),
+          () => this.historyImportProgress ? this.text('导入中…', 'Importing…') : this.text('导入', 'Import'),
           'outlined',
           () => !this.busy,
           this.onImport,
@@ -125,10 +126,19 @@ export struct NativeDataSettings {
           () => this.text('导出所有历史对话', 'Export all chat history'),
           () => this.text('包含所有历史对话及本地图片原件；其他附件仅保留文件信息，不包含 API Key。',
             'Includes all chats and locally stored images. Other attachments keep file details only. API keys are excluded.'),
-          () => this.busy ? this.text('处理中…', 'Working…') : this.text('↓ 下载', '↓ Export'),
+          () => this.busy ? this.text('处理中…', 'Working…') : this.text('导出', 'Export'),
           'outlined',
           () => !this.busy && this.sessionCount > 0,
           this.onExport,
+        )
+        this.settingRow(
+          () => this.text('导出全部角色与项目备份', 'Export Studio backup'),
+          () => this.text('一键备份全部角色卡、双轨记忆、创作项目与世界书为 JSON，随时可通过上方「导入」无损恢复。',
+            'Back up all character cards, memories, projects and worldbooks as JSON (restorable via Import).'),
+          () => this.busy ? this.text('处理中…', 'Working…') : this.text('备份', 'Backup'),
+          'outlined',
+          () => !this.busy,
+          this.onExportStudio,
         )
       }
       .width('100%')

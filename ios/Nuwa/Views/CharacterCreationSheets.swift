@@ -1,0 +1,1917 @@
+import Combine
+import SwiftUI
+import UIKit
+import UniformTypeIdentifiers
+
+// MARK: - Cached Character Avatar Image Loader
+
+private enum CharacterAvatarCache {
+    static let cache: NSCache<NSString, UIImage> = {
+        let c = NSCache<NSString, UIImage>()
+        c.countLimit = 48
+        return c
+    }()
+
+    static func load(path: String?) -> UIImage? {
+        guard let path, !path.isEmpty else { return nil }
+        let key = path as NSString
+        if let hit = cache.object(forKey: key) { return hit }
+        guard FileManager.default.fileExists(atPath: path),
+              let img = UIImage(contentsOfFile: path)
+        else { return nil }
+        cache.setObject(img, forKey: key)
+        return img
+    }
+}
+
+struct CharacterAvatarBadgeView: View {
+    let name: String
+    let preset: CharacterAvatarPreset
+    let avatarUri: String?
+    var size: CGFloat = 38
+
+    var body: some View {
+        ZStack {
+            Circle()
+                .fill(
+                    LinearGradient(
+                        colors: preset.gradientColors,
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                )
+            if let img = CharacterAvatarCache.load(path: avatarUri) {
+                Image(uiImage: img)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: size, height: size)
+                    .clipShape(Circle())
+            } else {
+                let firstChar = name.trimmingCharacters(in: .whitespacesAndNewlines).first.map(String.init) ?? preset.badgeGlyph
+                Text(firstChar)
+                    .font(.system(size: max(11, size * 0.42), weight: .bold))
+                    .foregroundStyle(.white)
+            }
+        }
+        .frame(width: size, height: size)
+        .clipShape(Circle())
+        .overlay(Circle().strokeBorder(Color.white.opacity(0.24), lineWidth: 0.8))
+    }
+}
+
+// MARK: - 1v1 Character IM Chat Bubble & Typing Indicator
+
+struct CharacterTypingDotsBubbleView: View {
+    let searchStatusLabel: String?
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.nuwaFontScale) private var fontScale
+    @State private var phase: Int = 0
+
+    private let timer = Timer.publish(every: 0.34, on: .main, in: .common).autoconnect()
+
+    var body: some View {
+        HStack(spacing: 8) {
+            if let label = searchStatusLabel, !label.isEmpty {
+                Image(systemName: "globe")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(Color.nuwaBrandText)
+                Text(label)
+                    .font(NuwaFont.captionMedium(fontScale))
+                    .foregroundStyle(Color.nuwaLabelSecondary)
+                    .lineLimit(1)
+            }
+            HStack(spacing: 4.5) {
+                ForEach(0..<3, id: \.self) { idx in
+                    Circle()
+                        .fill(Color.nuwaLabelSecondary.opacity(phase == idx ? 0.92 : 0.34))
+                        .frame(width: 6.5, height: 6.5)
+                        .offset(y: phase == idx ? -2.2 : 0)
+                        .animation(.easeInOut(duration: 0.28), value: phase)
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
+        .background(
+            colorScheme == .dark ? Color(white: 1.0, opacity: 0.09) : Color(red: 0.95, green: 0.96, blue: 0.98),
+            in: NuwaUnevenRoundedRectangle(
+                topLeadingRadius: 6,
+                bottomLeadingRadius: 18,
+                bottomTrailingRadius: 18,
+                topTrailingRadius: 18
+            )
+        )
+        .onReceive(timer) { _ in
+            phase = (phase + 1) % 3
+        }
+        .accessibilityIdentifier("nuwa.character.typingBubble")
+    }
+}
+
+struct CharacterIMMessageRowView: View {
+    let message: ChatMessage
+    let reply: ReplyPresentation
+    let character: CharacterCard?
+    let fontSize: Double
+    let locale: AppLocale
+    let isLast: Bool
+    let isGenerating: Bool
+    let searchBlinkQuery: String?
+    let searchBlinkToken: Int
+    let onTapAvatar: () -> Void
+    let onCopyText: (String) -> Void
+    let onRetry: () -> Void
+    let onOpenSources: ([WebSearchResultItem], Int?) -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.nuwaFontScale) private var fontScale
+
+    private var liveSearchLabel: String? {
+        guard message.isStreaming else { return nil }
+        for step in reply.steps.reversed() {
+            switch step.body {
+            case .search(let s) where s.status == .active:
+                let q = s.queries.first(where: { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
+                    .map { String($0.prefix(14)) }
+                if locale == .enUS {
+                    return q.map { "Searching \"\($0)\"" } ?? "Searching web"
+                } else {
+                    return q.map { "正在搜索「\($0)」" } ?? "正在搜索网页"
+                }
+            case .pages(_, let items) where items.contains(where: { $0.status == .active }):
+                return locale == .enUS ? "Reading pages" : "正在查阅网页"
+            default:
+                continue
+            }
+        }
+        return nil
+    }
+
+    private var bubbleFill: Color {
+        colorScheme == .dark
+            ? Color(white: 1.0, opacity: 0.085)
+            : Color(red: 0.955, green: 0.962, blue: 0.978)
+    }
+
+    var body: some View {
+        let staged = CharacterCreationService.splitStreamingCharacterBubbles(reply.answer, isStreaming: message.isStreaming)
+        let bubbles: [String] = {
+            var arr = staged.committedBubbles
+            if let active = staged.activeBubble, !active.isEmpty { arr.append(active) }
+            return arr
+        }()
+        let searchLabel = liveSearchLabel
+        let showTyping = message.isStreaming && (staged.showTypingIndicator || searchLabel != nil || bubbles.isEmpty)
+
+        HStack(alignment: .top, spacing: 10) {
+            Button(action: onTapAvatar) {
+                CharacterAvatarBadgeView(
+                    name: character?.name ?? "角",
+                    preset: character?.avatarPreset ?? .inkSword,
+                    avatarUri: character?.avatarUri,
+                    size: 34
+                )
+            }
+            .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.92))
+            .accessibilityIdentifier("nuwa.character.chatAvatarButton")
+            .accessibilityLabel(character?.name ?? "角色卡")
+
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(Array(bubbles.enumerated()), id: \.offset) { idx, segment in
+                    let isStreamingTail = message.isStreaming && staged.activeBubble != nil && idx == bubbles.count - 1
+                    MarkdownMessageView(
+                        text: segment,
+                        citations: reply.citations,
+                        searchSources: reply.sources,
+                        fontSize: fontSize,
+                        isStreaming: isStreamingTail,
+                        searchBlinkQuery: searchBlinkQuery,
+                        searchBlinkToken: searchBlinkToken,
+                        onCopyCode: { onCopyText($0) },
+                        onTapCitation: { num in
+                            let panelList = reply.sources.isEmpty ? reply.results : reply.sources
+                            guard !panelList.isEmpty else { return }
+                            onOpenSources(panelList, num)
+                        }
+                    )
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .background(
+                        bubbleFill,
+                        in: NuwaUnevenRoundedRectangle(
+                            topLeadingRadius: idx == 0 ? 6 : 16,
+                            bottomLeadingRadius: 18,
+                            bottomTrailingRadius: 18,
+                            topTrailingRadius: 18
+                        )
+                    )
+                    .contextMenu {
+                        Button {
+                            onCopyText(segment)
+                        } label: {
+                            Label(L10n.t("copy", locale: locale), systemImage: "doc.on.doc")
+                        }
+                        if !isGenerating {
+                            Button {
+                                onRetry()
+                            } label: {
+                                Label(locale == .enUS ? "Regenerate" : "重新生成", systemImage: "arrow.clockwise")
+                            }
+                        }
+                    }
+                    .accessibilityIdentifier("nuwa.character.imBubble")
+                }
+
+                if showTyping {
+                    CharacterTypingDotsBubbleView(searchStatusLabel: searchLabel)
+                }
+
+                if !message.isStreaming && !reply.results.isEmpty {
+                    SearchSourcesButton(items: reply.results, locale: locale) {
+                        onOpenSources(reply.results, nil)
+                    }
+                    .padding(.top, 2)
+                }
+
+                if let err = message.errorMessage, !err.isEmpty {
+                    HStack(spacing: 8) {
+                        Label(err, systemImage: "exclamationmark.triangle.fill")
+                            .font(NuwaFont.caption(fontScale))
+                            .foregroundStyle(.red)
+                        if !isGenerating {
+                            Button(locale == .enUS ? "Retry" : "重试", action: onRetry)
+                                .font(NuwaFont.captionMedium(fontScale))
+                                .foregroundStyle(Color.nuwaBrandText)
+                        }
+                    }
+                    .padding(.top, 2)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            Spacer(minLength: 26)
+        }
+    }
+}
+
+// MARK: - Creation Session Composer Strip (Shown ONLY in Creation Project Mode)
+
+struct ActiveCreationComposerStripView: View {
+    let group: CreationGroup
+    let cast: [CharacterCard]
+    let onMentionCharacter: (String) -> Void
+    let onOpenWorldbook: () -> Void
+
+    @Environment(\.nuwaFontScale) private var fontScale
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 7) {
+                Button(action: onOpenWorldbook) {
+                    HStack(spacing: 5) {
+                        Image(systemName: "book.closed")
+                            .font(.system(size: 12, weight: .semibold))
+                        Text(group.name)
+                            .font(NuwaFont.badge(fontScale))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(Color.nuwaBrandText)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(Color.nuwaBrand.opacity(0.12), in: Capsule())
+                }
+                .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.94))
+
+                ForEach(cast) { card in
+                    Button {
+                        onMentionCharacter(card.name)
+                    } label: {
+                        HStack(spacing: 5) {
+                            CharacterAvatarBadgeView(
+                                name: card.name,
+                                preset: card.avatarPreset,
+                                avatarUri: card.avatarUri,
+                                size: 18
+                            )
+                            Text("@\(card.name)")
+                                .font(NuwaFont.badge(fontScale))
+                                .foregroundStyle(Color.nuwaLabelPrimary)
+                                .lineLimit(1)
+                        }
+                        .padding(.leading, 5)
+                        .padding(.trailing, 10)
+                        .padding(.vertical, 5)
+                        .background(Color.nuwaControlFill, in: Capsule())
+                        .overlay(Capsule().strokeBorder(Color.nuwaControlBorder, lineWidth: 0.7))
+                    }
+                    .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.94))
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 4)
+        }
+        .accessibilityIdentifier("nuwa.creation.composerStrip")
+    }
+}
+
+// MARK: - Creation Director `<call_character>` Invocation Cards
+
+struct CharacterInvocationTimelineView: View {
+    let records: [CharacterInvocationRecord]
+    let extractingCharacterId: String?
+    let onExtractMemory: (CharacterInvocationRecord) -> Void
+
+    @State private var expandedIds: Set<String> = []
+    @Environment(\.nuwaFontScale) private var fontScale
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ForEach(records) { rec in
+                let isExpanded = expandedIds.contains(rec.id) || rec.status == .streaming
+                VStack(alignment: .leading, spacing: 6) {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            if expandedIds.contains(rec.id) {
+                                expandedIds.remove(rec.id)
+                            } else {
+                                expandedIds.insert(rec.id)
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 8) {
+                            CharacterAvatarBadgeView(
+                                name: rec.characterName,
+                                preset: rec.avatarPreset,
+                                avatarUri: rec.avatarUri,
+                                size: 24
+                            )
+                            VStack(alignment: .leading, spacing: 1) {
+                                HStack(spacing: 6) {
+                                    Text("角色接口 · \(rec.characterName)")
+                                        .font(NuwaFont.captionMedium(fontScale))
+                                        .foregroundStyle(Color.nuwaLabelPrimary)
+                                        .lineLimit(1)
+                                    if rec.status == .streaming {
+                                        ProgressView().controlSize(.mini)
+                                    } else if let ms = rec.elapsedMs {
+                                        Text(String(format: "%.1fs", Double(ms) / 1000.0))
+                                            .font(NuwaFont.badge(fontScale).monospacedDigit())
+                                            .foregroundStyle(Color.nuwaLabelTertiary)
+                                    }
+                                }
+                                if rec.recalledMemoriesUsed > 0 || !rec.triggeredLoreTitles.isEmpty {
+                                    Text("记忆 \(rec.recalledMemoriesUsed) 条 · 词条 \(rec.triggeredLoreTitles.count) 条")
+                                        .font(NuwaFont.badge(fontScale))
+                                        .foregroundStyle(Color.nuwaLabelTertiary)
+                                }
+                            }
+                            Spacer(minLength: 4)
+                            Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(Color.nuwaLabelTertiary)
+                        }
+                    }
+                    .buttonStyle(.plain)
+
+                    if isExpanded && !rec.characterReply.isEmpty {
+                        Text(rec.characterReply)
+                            .font(NuwaFont.sublabel(fontScale))
+                            .foregroundStyle(Color.nuwaLabelSecondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.top, 2)
+
+                        if rec.status == .done {
+                            HStack {
+                                Spacer()
+                                let busy = extractingCharacterId == rec.characterId
+                                Button {
+                                    onExtractMemory(rec)
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        if busy {
+                                            ProgressView().controlSize(.mini)
+                                        } else {
+                                            Image(systemName: "sparkles")
+                                                .font(.system(size: 11, weight: .semibold))
+                                        }
+                                        Text(busy ? "提炼中…" : "提炼至角色记忆")
+                                            .font(NuwaFont.badge(fontScale))
+                                    }
+                                    .foregroundStyle(Color.nuwaBrandText)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 4)
+                                    .background(Color.nuwaBrand.opacity(0.11), in: Capsule())
+                                }
+                                .disabled(busy)
+                            }
+                        }
+                    }
+                }
+                .padding(11)
+                .background(Color.nuwaDrawerCardFill, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Color.nuwaControlBorder, lineWidth: 0.7))
+            }
+        }
+    }
+}
+
+// MARK: - Reusable iOS 15+ Multi-line Input Box
+
+private struct StudioMultilineInput: View {
+    let placeholder: String
+    @Binding var text: String
+    var minLines: Int = 3
+    var maxLines: Int = 8
+    @Environment(\.nuwaFontScale) private var fontScale
+
+    var body: some View {
+        Group {
+            if #available(iOS 16.0, *) {
+                TextField(placeholder, text: $text, axis: .vertical)
+                    .lineLimit(minLines...maxLines)
+                    .font(NuwaFont.control(fontScale))
+                    .foregroundStyle(Color.nuwaLabelPrimary)
+            } else {
+                NuwaLegacyMultilineTextField(
+                    placeholder: placeholder,
+                    text: $text,
+                    uiFont: UIFont.systemFont(ofSize: 15 * fontScale),
+                    minLines: minLines,
+                    maxLines: maxLines
+                )
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(Color.nuwaDrawerCardFill, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.nuwaControlBorder, lineWidth: 0.75))
+    }
+}
+
+private struct StudioSingleLineInput: View {
+    let placeholder: String
+    @Binding var text: String
+    var accessibilityId: String? = nil
+    @Environment(\.nuwaFontScale) private var fontScale
+
+    var body: some View {
+        let field = TextField(placeholder, text: $text)
+            .font(NuwaFont.control(fontScale))
+            .foregroundStyle(Color.nuwaLabelPrimary)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(Color.nuwaDrawerCardFill, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.nuwaControlBorder, lineWidth: 0.75))
+        if let accessibilityId {
+            field.accessibilityIdentifier(accessibilityId)
+        } else {
+            field
+        }
+    }
+}
+
+// MARK: - Character Studio Sheet (Roster + Editor + Dual-Track Memories + 2-Tier Card Import)
+
+struct CharacterStudioSheet: View {
+    @ObservedObject var studioStore: CharacterStudioStore
+    @ObservedObject var settings: SettingsStore
+    let initialEditingCharacter: CharacterCard?
+    let createNewImmediately: Bool
+    let attachToGroupIdOnSave: String?
+    let hasActiveSessionMessages: Bool
+    let onStartCharacterChat: (String) -> Void
+    let onExtractMemories: (String) -> Void
+    let onDeleteCharacter: (String) -> Void
+    let onToast: (String) -> Void
+    let onDismiss: () -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.nuwaFontScale) private var fontScale
+
+    @State private var editingCardId: String?
+    @State private var isCreatingNew: Bool = false
+    @State private var rosterSearch: String = ""
+
+    // Editor Form State
+    @State private var draftId: String = UUID().uuidString
+    @State private var draftName: String = ""
+    @State private var draftAliases: String = ""
+    @State private var draftPersona: String = ""
+    @State private var draftGreeting: String = ""
+    @State private var draftAvatarPreset: CharacterAvatarPreset = .inkSword
+    @State private var draftAvatarUri: String? = nil
+    @State private var localNewMemories: [CharacterMemoryEntry] = []
+
+    // Quick Add Memory State
+    @State private var newMemContent: String = ""
+    @State private var newMemKeywords: String = ""
+    @State private var newMemCategory: String = CharacterMemoryEntry.defaultCategory
+    @State private var newMemPinned: Bool = false
+
+    // Two-Tier Card Import State
+    @State private var showAvatarPicker: Bool = false
+    @State private var showCardImporter: Bool = false
+    @State private var cardImportRunning: Bool = false
+    @State private var cardImportProgress: String = ""
+    @State private var cardImportNotice: String? = nil
+    @State private var cardImportError: String? = nil
+    @State private var candidateScreenshotAvatarPath: String? = nil
+    @State private var importedAltGreetings: [String] = []
+    @State private var importedEmbeddedLore: [WorldbookEntry] = []
+    @State private var importedLoreName: String = ""
+    @State private var includeImportedLoreOnSave: Bool = true
+    @State private var confirmDeleteCharacter: CharacterCard? = nil
+
+    private var sheetBg: Color {
+        colorScheme == .dark ? Color(red: 21 / 255, green: 21 / 255, blue: 23 / 255) : Color(red: 245 / 255, green: 246 / 255, blue: 249 / 255)
+    }
+
+    private var inEditorMode: Bool {
+        isCreatingNew || editingCardId != nil
+    }
+
+    private var liveEditingCard: CharacterCard? {
+        guard let id = editingCardId else { return nil }
+        return studioStore.characterById(id)
+    }
+
+    private var displayedMemories: [CharacterMemoryEntry] {
+        if isCreatingNew { return localNewMemories }
+        return liveEditingCard?.memories ?? []
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if inEditorMode {
+                editorHeader
+                Divider().opacity(0.35)
+                ScrollView {
+                    editorContent
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 14)
+                }
+                .clipped()
+                .nuwaScrollDismissesKeyboardInteractively()
+            } else {
+                rosterHeader
+                Divider().opacity(0.35)
+                ScrollView {
+                    rosterContent
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 14)
+                }
+                .clipped()
+                .nuwaScrollDismissesKeyboardInteractively()
+            }
+        }
+        .background(sheetBg.ignoresSafeArea())
+        .onAppear {
+            if let initial = initialEditingCharacter {
+                loadCardIntoDraft(initial)
+                editingCardId = initial.id
+                isCreatingNew = false
+            } else if createNewImmediately {
+                resetDraftForNew()
+                isCreatingNew = true
+            }
+        }
+        .sheet(isPresented: $showAvatarPicker) {
+            NuwaLegacyPhotoPicker(selectionLimit: 1) { picked in
+                guard let first = picked.first else { return }
+                if let savedPath = CharacterStudioStore.saveAvatarImageData(first.data) {
+                    draftAvatarUri = savedPath
+                }
+            }
+        }
+        .background {
+            Color.clear
+                .frame(width: 0, height: 0)
+                .fileImporter(
+                    isPresented: $showCardImporter,
+                    allowedContentTypes: [.png, .jpeg, .image, .json, .zip, .data],
+                    allowsMultipleSelection: false
+                ) { result in
+                    switch result {
+                    case .success(let urls):
+                        guard let url = urls.first else { return }
+                        triggerCardImport(url)
+                    case .failure(let err):
+                        cardImportError = "选择文件失败：\(err.localizedDescription)"
+                    }
+                }
+        }
+        .alert("删除角色卡", isPresented: Binding(
+            get: { confirmDeleteCharacter != nil },
+            set: { if !$0 { confirmDeleteCharacter = nil } }
+        )) {
+            Button("取消", role: .cancel) { confirmDeleteCharacter = nil }
+            Button("删除", role: .destructive) {
+                if let target = confirmDeleteCharacter {
+                    onDeleteCharacter(target.id)
+                    if editingCardId == target.id {
+                        if initialEditingCharacter != nil {
+                            onDismiss()
+                        } else {
+                            editingCardId = nil
+                        }
+                    }
+                }
+                confirmDeleteCharacter = nil
+            }
+        } message: {
+            Text("删除后将一并清除该角色的记忆与专属单聊记录，且不可恢复。")
+        }
+    }
+
+    // MARK: Roster Views
+
+    private var rosterHeader: some View {
+        HStack(spacing: 10) {
+            Button(action: onDismiss) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(Color.nuwaLabelPrimary)
+                    .frame(width: 34, height: 34)
+                    .nuwaGlass(in: Circle(), interactive: true)
+            }
+            .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.88))
+            .accessibilityIdentifier("nuwa.characterStudio.closeButton")
+
+            Text("角色卡")
+                .font(NuwaFont.navTitle(fontScale))
+                .foregroundStyle(Color.nuwaLabelPrimary)
+            Spacer()
+
+            Button {
+                resetDraftForNew()
+                isCreatingNew = true
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "plus")
+                        .font(.system(size: 13, weight: .bold))
+                    Text("新建角色")
+                        .font(NuwaFont.captionMedium(fontScale))
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 13)
+                .padding(.vertical, 7)
+                .background(Color.nuwaBrand, in: Capsule())
+            }
+            .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.94))
+            .accessibilityIdentifier("nuwa.characterStudio.createButton")
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+    }
+
+    private var rosterContent: some View {
+        let q = rosterSearch.trimmingCharacters(in: .whitespacesAndNewlines)
+        let filtered = q.isEmpty ? studioStore.characters : studioStore.characters.filter { c in
+            c.name.localizedCaseInsensitiveContains(q)
+                || c.aliases.contains { $0.localizedCaseInsensitiveContains(q) }
+                || c.combinedPersona.localizedCaseInsensitiveContains(q)
+                || c.openingGreeting.localizedCaseInsensitiveContains(q)
+                || c.memories.contains { $0.content.localizedCaseInsensitiveContains(q) }
+        }
+
+        return VStack(spacing: 12) {
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 14))
+                    .foregroundStyle(Color.nuwaLabelTertiary)
+                TextField("搜索角色名、别名、人设或记忆", text: $rosterSearch)
+                    .font(NuwaFont.control(fontScale))
+                    .foregroundStyle(Color.nuwaLabelPrimary)
+                    .accessibilityIdentifier("nuwa.characterStudio.searchField")
+                if !rosterSearch.isEmpty {
+                    Button { rosterSearch = "" } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 14))
+                            .foregroundStyle(Color.nuwaLabelTertiary)
+                    }
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .background(Color.nuwaDrawerCardFill, in: Capsule())
+            .overlay(Capsule().strokeBorder(Color.nuwaControlBorder, lineWidth: 0.75))
+
+            if filtered.isEmpty {
+                VStack(spacing: 10) {
+                    Image(systemName: "person.crop.circle.badge.plus")
+                        .font(.system(size: 32, weight: .light))
+                        .foregroundStyle(Color.nuwaLabelTertiary)
+                    Text(q.isEmpty ? "还没有角色卡" : "未找到匹配角色")
+                        .font(NuwaFont.bodyMedium(fontScale))
+                        .foregroundStyle(Color.nuwaLabelSecondary)
+                    if q.isEmpty {
+                        Text("点击右上角「新建角色」，支持手动填写或从 PNG / JSON / 截图快速导入。")
+                            .font(NuwaFont.caption(fontScale))
+                            .foregroundStyle(Color.nuwaLabelTertiary)
+                            .multilineTextAlignment(.center)
+                    }
+                }
+                .padding(.vertical, 48)
+                .frame(maxWidth: .infinity)
+            } else {
+                ForEach(filtered) { card in
+                    HStack(spacing: 12) {
+                        Button {
+                            onDismiss()
+                            onStartCharacterChat(card.id)
+                        } label: {
+                            HStack(spacing: 12) {
+                                CharacterAvatarBadgeView(
+                                    name: card.name,
+                                    preset: card.avatarPreset,
+                                    avatarUri: card.avatarUri,
+                                    size: 44
+                                )
+                                VStack(alignment: .leading, spacing: 3) {
+                                    HStack(spacing: 6) {
+                                        Text(card.name)
+                                            .font(NuwaFont.bodyMedium(fontScale))
+                                            .foregroundStyle(Color.nuwaLabelPrimary)
+                                            .lineLimit(1)
+                                        if !card.memories.isEmpty {
+                                            Text("\(card.memories.count) 记忆")
+                                                .font(NuwaFont.badge(fontScale))
+                                                .foregroundStyle(Color.nuwaBrandText)
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 2)
+                                                .background(Color.nuwaBrand.opacity(0.11), in: Capsule())
+                                        }
+                                    }
+                                    Text(card.combinedPersona.isEmpty ? "点击开始角色专属对话" : card.combinedPersona)
+                                        .font(NuwaFont.caption(fontScale))
+                                        .foregroundStyle(Color.nuwaLabelSecondary)
+                                        .lineLimit(2)
+                                }
+                                Spacer(minLength: 4)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            loadCardIntoDraft(card)
+                            editingCardId = card.id
+                            isCreatingNew = false
+                        } label: {
+                            Image(systemName: "pencil")
+                                .font(.system(size: 14, weight: .medium))
+                                .foregroundStyle(Color.nuwaLabelSecondary)
+                                .frame(width: 34, height: 34)
+                                .background(Color.nuwaControlFill, in: Circle())
+                        }
+                        .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.90))
+                    }
+                    .padding(12)
+                    .background(Color.nuwaDrawerCardFill, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Color.nuwaControlBorder, lineWidth: 0.7))
+                }
+            }
+        }
+    }
+
+    // MARK: Editor Views
+
+    private var editorHeader: some View {
+        HStack(spacing: 10) {
+            if initialEditingCharacter != nil || createNewImmediately {
+                Button(action: onDismiss) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(Color.nuwaLabelPrimary)
+                        .frame(width: 34, height: 34)
+                        .nuwaGlass(in: Circle(), interactive: true)
+                }
+                .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.88))
+                .accessibilityIdentifier("nuwa.characterStudio.closeButton")
+            } else {
+                Button {
+                    isCreatingNew = false
+                    editingCardId = nil
+                } label: {
+                    Text("返回")
+                        .font(NuwaFont.captionMedium(fontScale))
+                        .foregroundStyle(Color.nuwaLabelPrimary)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(Color.nuwaControlFill, in: Capsule())
+                }
+                .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.92))
+            }
+
+            Text(isCreatingNew ? "创建角色卡" : "编辑 · \(liveEditingCard?.name ?? draftName)")
+                .font(NuwaFont.navTitle(fontScale))
+                .foregroundStyle(Color.nuwaLabelPrimary)
+                .lineLimit(1)
+            Spacer()
+
+            if !isCreatingNew, let live = liveEditingCard {
+                Button {
+                    confirmDeleteCharacter = live
+                } label: {
+                    Image(systemName: "trash")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(.red)
+                        .frame(width: 34, height: 34)
+                        .background(Color.red.opacity(0.11), in: Circle())
+                }
+                .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.90))
+            }
+
+            let canSave = !draftName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !cardImportRunning
+            Button(action: saveDraft) {
+                Text("保存")
+                    .font(NuwaFont.captionMedium(fontScale))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 7)
+                    .background(canSave ? Color.nuwaBrand : Color.nuwaControlBorder, in: Capsule())
+            }
+            .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.94))
+            .disabled(!canSave)
+            .accessibilityIdentifier("nuwa.characterEditor.saveButton")
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+    }
+
+    private var editorContent: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            // 1. Clean centered clickable Avatar (zero redundant label, zero preset spam)
+            VStack(spacing: 8) {
+                Button {
+                    showAvatarPicker = true
+                } label: {
+                    ZStack(alignment: .bottomTrailing) {
+                        CharacterAvatarBadgeView(
+                            name: draftName.isEmpty ? "角" : draftName,
+                            preset: draftAvatarPreset,
+                            avatarUri: draftAvatarUri,
+                            size: 74
+                        )
+                        Image(systemName: "photo.fill")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 24, height: 24)
+                            .background(Color.nuwaBrand, in: Circle())
+                            .overlay(Circle().strokeBorder(sheetBg, lineWidth: 2))
+                    }
+                }
+                .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.94))
+
+                if let uri = draftAvatarUri, !uri.isEmpty {
+                    Button("移除图片") {
+                        draftAvatarUri = nil
+                    }
+                    .font(NuwaFont.badge(fontScale))
+                    .foregroundStyle(Color.nuwaLabelTertiary)
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 4)
+
+            // 2. Two-Tier Character Card Import Banner
+            VStack(alignment: .leading, spacing: 9) {
+                HStack(alignment: .center, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("从图片 / 角色卡快速填入")
+                            .font(NuwaFont.controlMedium(fontScale))
+                            .foregroundStyle(Color.nuwaLabelPrimary)
+                        Text("支持 PNG / JSON / CHARX 角色卡或人设截图 AI 识图")
+                            .font(NuwaFont.badge(fontScale))
+                            .foregroundStyle(Color.nuwaLabelSecondary)
+                    }
+                    Spacer(minLength: 4)
+                    Button {
+                        showCardImporter = true
+                    } label: {
+                        HStack(spacing: 5) {
+                            if cardImportRunning {
+                                ProgressView().controlSize(.mini)
+                                Text("识别中…")
+                            } else {
+                                Image(systemName: "sparkles")
+                                    .font(.system(size: 12, weight: .semibold))
+                                Text("选择图片/卡")
+                            }
+                        }
+                        .font(NuwaFont.badge(fontScale))
+                        .foregroundStyle(Color.nuwaBrandText)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 7)
+                        .background(Color.nuwaBrand.opacity(0.13), in: Capsule())
+                    }
+                    .disabled(cardImportRunning)
+                }
+
+                if cardImportRunning && !cardImportProgress.isEmpty {
+                    Text(cardImportProgress)
+                        .font(NuwaFont.badge(fontScale))
+                        .foregroundStyle(Color.nuwaBrandText)
+                }
+
+                if let notice = cardImportNotice {
+                    HStack(spacing: 6) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 13))
+                            .foregroundStyle(Color.nuwaBrand)
+                        Text(notice)
+                            .font(NuwaFont.badge(fontScale))
+                            .foregroundStyle(Color.nuwaBrandText)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.nuwaBrand.opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+
+                if let candidatePath = candidateScreenshotAvatarPath, (draftAvatarUri ?? "").isEmpty {
+                    Button {
+                        draftAvatarUri = candidatePath
+                        candidateScreenshotAvatarPath = nil
+                    } label: {
+                        Label("将刚选的截图也设为头像", systemImage: "photo")
+                            .font(NuwaFont.badge(fontScale))
+                            .foregroundStyle(Color.nuwaLabelSecondary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .overlay(Capsule().strokeBorder(Color.nuwaControlBorder, lineWidth: 0.75))
+                    }
+                }
+
+                if !importedEmbeddedLore.isEmpty {
+                    Toggle(isOn: $includeImportedLoreOnSave) {
+                        Text("保存时同时将内嵌的 \(importedEmbeddedLore.count) 条世界书建为创作项目")
+                            .font(NuwaFont.badge(fontScale))
+                            .foregroundStyle(Color.nuwaLabelPrimary)
+                    }
+                    .tint(Color.nuwaBrand)
+                }
+
+                if importedAltGreetings.count > 1 {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            Text("切换开场白：")
+                                .font(NuwaFont.badge(fontScale))
+                                .foregroundStyle(Color.nuwaLabelTertiary)
+                            ForEach(Array(importedAltGreetings.enumerated()), id: \.offset) { idx, greet in
+                                let selected = draftGreeting == greet
+                                Button(idx == 0 ? "默认" : "备选 \(idx + 1)") {
+                                    draftGreeting = greet
+                                }
+                                .font(NuwaFont.badge(fontScale))
+                                .foregroundStyle(selected ? Color.nuwaBrandText : Color.nuwaLabelSecondary)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4)
+                                .background(selected ? Color.nuwaBrand.opacity(0.14) : Color.clear, in: Capsule())
+                                .overlay(Capsule().strokeBorder(selected ? Color.nuwaBrand : Color.nuwaControlBorder, lineWidth: 0.75))
+                            }
+                        }
+                    }
+                }
+
+                if let err = cardImportError {
+                    Text(err)
+                        .font(NuwaFont.badge(fontScale))
+                        .foregroundStyle(.red)
+                }
+            }
+            .padding(13)
+            .background(Color.nuwaDrawerCardFill, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Color.nuwaControlBorder, lineWidth: 0.7))
+
+            // 3. Name, Aliases, Unified Persona, Opening Greeting
+            fieldGroup(label: "角色名称（必填）") {
+                StudioSingleLineInput(placeholder: "例如：林澈", text: $draftName, accessibilityId: "nuwa.characterEditor.nameField")
+            }
+
+            fieldGroup(label: "别名 / 触发称呼（选填，顿号分隔）") {
+                StudioSingleLineInput(placeholder: "例如：小澈、阿澈", text: $draftAliases)
+            }
+
+            fieldGroup(label: "角色设定（性格语气、口癖、身世背景、行为底线）") {
+                StudioMultilineInput(
+                    placeholder: "描述角色的性格底色、说话语气口癖、身份来历、人际关系与核心行为动机…",
+                    text: $draftPersona,
+                    minLines: 4,
+                    maxLines: 10
+                )
+            }
+
+            fieldGroup(label: "角色开场白（选填 · 新对话首次出现）") {
+                StudioMultilineInput(
+                    placeholder: "例如：这么晚了，怎么还没歇息？",
+                    text: $draftGreeting,
+                    minLines: 2,
+                    maxLines: 5
+                )
+            }
+
+            // 4. Dual-Track Character Memories
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .center) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("角色记忆（\(displayedMemories.count) 条）")
+                            .font(NuwaFont.controlMedium(fontScale))
+                            .foregroundStyle(Color.nuwaLabelPrimary)
+                        Text("对话中自动沉淀，常驻必带、普通按需唤醒")
+                            .font(NuwaFont.badge(fontScale))
+                            .foregroundStyle(Color.nuwaLabelSecondary)
+                    }
+                    Spacer()
+                    if !isCreatingNew && hasActiveSessionMessages {
+                        let busy = studioStore.extractingMemoryCharacterId == draftId
+                        Button {
+                            onExtractMemories(draftId)
+                        } label: {
+                            HStack(spacing: 4) {
+                                if busy {
+                                    ProgressView().controlSize(.mini).tint(.white)
+                                } else {
+                                    Image(systemName: "sparkles").font(.system(size: 11, weight: .semibold))
+                                }
+                                Text(busy ? "提炼中…" : "从会话提炼")
+                                    .font(NuwaFont.badge(fontScale))
+                            }
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(Color.nuwaBrand, in: Capsule())
+                        }
+                        .disabled(busy)
+                    }
+                }
+
+                // Quick add memory box
+                VStack(alignment: .leading, spacing: 8) {
+                    StudioMultilineInput(placeholder: "新增角色关键记忆（如忌口、约定、称呼或重要经历）", text: $newMemContent, minLines: 2, maxLines: 4)
+
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(CharacterMemoryEntry.categories, id: \.self) { cat in
+                                let selected = newMemCategory == cat
+                                Button(cat) { newMemCategory = cat }
+                                    .font(NuwaFont.badge(fontScale))
+                                    .foregroundStyle(selected ? Color.nuwaBrandText : Color.nuwaLabelSecondary)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(selected ? Color.nuwaBrand.opacity(0.14) : Color.nuwaControlFill, in: Capsule())
+                                    .overlay(Capsule().strokeBorder(selected ? Color.nuwaBrand : Color.nuwaControlBorder, lineWidth: 0.7))
+                            }
+                        }
+                    }
+
+                    HStack(spacing: 8) {
+                        StudioSingleLineInput(placeholder: "检索关键词（选填）", text: $newMemKeywords)
+                        Button {
+                            newMemPinned.toggle()
+                        } label: {
+                            Text(newMemPinned ? "常驻" : "按需")
+                                .font(NuwaFont.badge(fontScale))
+                                .foregroundStyle(newMemPinned ? Color.nuwaBrandText : Color.nuwaLabelSecondary)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 8)
+                                .background(newMemPinned ? Color.nuwaBrand.opacity(0.14) : Color.nuwaControlFill, in: Capsule())
+                        }
+                        let canAdd = !newMemContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        Button {
+                            addMemoryEntry()
+                        } label: {
+                            Text("添加")
+                                .font(NuwaFont.badge(fontScale))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 8)
+                                .background(canAdd ? Color.nuwaBrand : Color.nuwaControlBorder, in: Capsule())
+                        }
+                        .disabled(!canAdd)
+                    }
+                }
+                .padding(10)
+                .background(sheetBg, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                ForEach(displayedMemories) { mem in
+                    VStack(alignment: .leading, spacing: 5) {
+                        HStack(spacing: 6) {
+                            Text(mem.category)
+                                .font(NuwaFont.badge(fontScale))
+                                .foregroundStyle(Color.nuwaBrandText)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(Color.nuwaBrand.opacity(0.12), in: Capsule())
+                            if !mem.slotKey.isEmpty {
+                                Text("槽位·\(mem.slotKey)")
+                                    .font(NuwaFont.badge(fontScale))
+                                    .foregroundStyle(Color.nuwaLabelSecondary)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2)
+                                    .background(Color.nuwaControlFill, in: Capsule())
+                            }
+                            Spacer()
+                            if mem.slotKey.isEmpty {
+                                Button {
+                                    toggleMemoryPinned(mem)
+                                } label: {
+                                    Image(systemName: mem.isPinned ? "pin.fill" : "pin")
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(mem.isPinned ? Color.nuwaBrand : Color.nuwaLabelTertiary)
+                                }
+                            }
+                            Button {
+                                removeMemoryEntry(mem)
+                            } label: {
+                                Image(systemName: "trash")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(Color.nuwaLabelTertiary)
+                            }
+                        }
+                        Text(mem.content)
+                            .font(NuwaFont.caption(fontScale))
+                            .foregroundStyle(Color.nuwaLabelPrimary)
+                        if !mem.keywords.isEmpty {
+                            Text("关键词：\(mem.keywords.joined(separator: "、"))")
+                                .font(NuwaFont.badge(fontScale))
+                                .foregroundStyle(Color.nuwaLabelTertiary)
+                        }
+                    }
+                    .padding(10)
+                    .background(sheetBg, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.nuwaControlBorder, lineWidth: 0.6))
+                }
+            }
+            .padding(13)
+            .background(Color.nuwaDrawerCardFill, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Color.nuwaControlBorder, lineWidth: 0.7))
+
+            Spacer(minLength: 24)
+        }
+    }
+
+    private func fieldGroup<Content: View>(label: String, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(label)
+                .font(NuwaFont.captionMedium(fontScale))
+                .foregroundStyle(Color.nuwaLabelSecondary)
+            content()
+        }
+    }
+
+    private func resetDraftForNew() {
+        draftId = UUID().uuidString
+        draftName = ""
+        draftAliases = ""
+        draftPersona = ""
+        draftGreeting = ""
+        draftAvatarPreset = .inkSword
+        draftAvatarUri = nil
+        localNewMemories = []
+        clearImportNotices()
+    }
+
+    private func loadCardIntoDraft(_ card: CharacterCard) {
+        draftId = card.id
+        draftName = card.name
+        draftAliases = card.aliases.joined(separator: "、")
+        draftPersona = card.combinedPersona
+        draftGreeting = card.openingGreeting
+        draftAvatarPreset = card.avatarPreset
+        draftAvatarUri = card.avatarUri
+        localNewMemories = []
+        clearImportNotices()
+    }
+
+    private func clearImportNotices() {
+        cardImportNotice = nil
+        cardImportError = nil
+        candidateScreenshotAvatarPath = nil
+        importedAltGreetings = []
+        importedEmbeddedLore = []
+        importedLoreName = ""
+        includeImportedLoreOnSave = true
+    }
+
+    private func triggerCardImport(_ url: URL) {
+        cardImportRunning = true
+        cardImportProgress = "正在读取并解析角色卡…"
+        clearImportNotices()
+        studioStore.importCharacterCard(
+            from: url,
+            settings: settings,
+            onProgress: { cardImportProgress = $0 },
+            onComplete: { outcome in
+                cardImportRunning = false
+                cardImportProgress = ""
+                switch outcome {
+                case .success(let d, let savedAvatar, let candidateAvatar):
+                    if !d.name.isEmpty { draftName = d.name }
+                    if !d.aliases.isEmpty { draftAliases = d.aliases.joined(separator: "、") }
+                    if !d.persona.isEmpty { draftPersona = d.persona }
+                    if !d.openingGreeting.isEmpty { draftGreeting = d.openingGreeting }
+                    if let savedAvatar, !savedAvatar.isEmpty {
+                        draftAvatarUri = savedAvatar
+                    } else if let candidateAvatar, !candidateAvatar.isEmpty {
+                        candidateScreenshotAvatarPath = candidateAvatar
+                    }
+                    var alts: [String] = []
+                    if !d.openingGreeting.isEmpty { alts.append(d.openingGreeting) }
+                    for g in d.alternateGreetings where !alts.contains(g) { alts.append(g) }
+                    importedAltGreetings = alts
+                    importedEmbeddedLore = d.embeddedWorldbook
+                    importedLoreName = d.worldbookName
+                    includeImportedLoreOnSave = !d.embeddedWorldbook.isEmpty
+                    let loreSuffix = d.embeddedWorldbook.isEmpty ? "" : " · 含 \(d.embeddedWorldbook.count) 条内嵌世界书"
+                    cardImportNotice = "已导入：\(d.sourceKind.label)\(loreSuffix)，核对后点右上角保存"
+                case .failure(let msg):
+                    cardImportError = msg
+                }
+            }
+        )
+    }
+
+    private func addMemoryEntry() {
+        let content = newMemContent.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !content.isEmpty else { return }
+        let kws = newMemKeywords.components(separatedBy: CharacterSet(charactersIn: "、,，/｜| \n\t"))
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let entry = CharacterMemoryEntry(
+            characterId: draftId,
+            content: content,
+            keywords: kws,
+            category: newMemCategory,
+            isPinned: newMemPinned
+        )
+        if isCreatingNew {
+            localNewMemories.insert(entry, at: 0)
+        } else {
+            studioStore.saveCharacterMemory(entry)
+        }
+        newMemContent = ""
+        newMemKeywords = ""
+    }
+
+    private func toggleMemoryPinned(_ mem: CharacterMemoryEntry) {
+        var copy = mem
+        copy.isPinned.toggle()
+        if isCreatingNew {
+            if let idx = localNewMemories.firstIndex(where: { $0.id == mem.id }) {
+                localNewMemories[idx] = copy
+            }
+        } else {
+            studioStore.saveCharacterMemory(copy)
+        }
+    }
+
+    private func removeMemoryEntry(_ mem: CharacterMemoryEntry) {
+        if isCreatingNew {
+            localNewMemories.removeAll { $0.id == mem.id }
+        } else {
+            studioStore.deleteCharacterMemory(characterId: draftId, memoryId: mem.id)
+        }
+    }
+
+    private func saveDraft() {
+        let cleanName = draftName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanName.isEmpty else { return }
+        let aliases = draftAliases.components(separatedBy: CharacterSet(charactersIn: "、,，/｜| \n\t"))
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let card = CharacterCard(
+            id: draftId,
+            name: cleanName,
+            aliases: aliases,
+            avatarPreset: draftAvatarPreset,
+            avatarUri: draftAvatarUri,
+            personality: "",
+            persona: draftPersona.trimmingCharacters(in: .whitespacesAndNewlines),
+            openingGreeting: draftGreeting.trimmingCharacters(in: .whitespacesAndNewlines),
+            memories: displayedMemories,
+            createdAt: liveEditingCard?.createdAt ?? Int64(Date().timeIntervalSince1970 * 1000),
+            updatedAt: Int64(Date().timeIntervalSince1970 * 1000)
+        )
+        let loreToSave = includeImportedLoreOnSave ? importedEmbeddedLore : []
+        studioStore.saveCharacter(
+            card,
+            attachToGroupId: attachToGroupIdOnSave,
+            embeddedWorldbook: loreToSave,
+            embeddedWorldbookName: importedLoreName,
+            onToast: onToast
+        )
+        if initialEditingCharacter != nil || createNewImmediately {
+            onDismiss()
+        } else {
+            isCreatingNew = false
+            editingCardId = nil
+        }
+    }
+}
+
+// MARK: - Creation Project & Worldbook Sheet (Project Info / Worldbook / Retrieval Sandbox)
+
+struct CreationGroupWorldbookSheet: View {
+    @ObservedObject var studioStore: CharacterStudioStore
+    let initialGroup: CreationGroup?
+    let onRequestCreateCharacterForGroup: (String) -> Void
+    let onStartCreationSession: (String) -> Void
+    let onExportProjectPackage: (String) -> Void
+    let onToast: (String) -> Void
+    let onDismiss: () -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.nuwaFontScale) private var fontScale
+
+    @State private var activeTab: Int = 0
+    @State private var groupId: String = UUID().uuidString
+    @State private var groupName: String = ""
+    @State private var groupDesc: String = ""
+    @State private var selectedCharIds: Set<String> = []
+
+    // Worldbook editor
+    @State private var selectedCategory: String? = nil
+    @State private var editingLore: WorldbookEntry? = nil
+    @State private var creatingNewLore: Bool = false
+    @State private var loreTitle: String = ""
+    @State private var loreCategory: String = "设定"
+    @State private var loreKeywords: String = ""
+    @State private var loreContent: String = ""
+    @State private var loreActivation: LoreActivationMode = .keyword
+    @State private var loreVisibility: LoreVisibilityScope = .allCharacters
+    @State private var loreAllowedChars: Set<String> = []
+    @State private var lorePriority: Int = 70
+    @State private var loreEnabled: Bool = true
+
+    // Retrieval Sandbox
+    @State private var sandboxQuery: String = ""
+    @State private var sandboxPerspectiveCharId: String? = nil
+    @State private var sandboxResult: KnowledgeRetrievalResult? = nil
+    @State private var showJsonImporter: Bool = false
+
+    private var sheetBg: Color {
+        colorScheme == .dark ? Color(red: 21 / 255, green: 21 / 255, blue: 23 / 255) : Color(red: 245 / 255, green: 246 / 255, blue: 249 / 255)
+    }
+
+    private var liveGroup: CreationGroup? {
+        studioStore.groupById(groupId)
+    }
+
+    private var entries: [WorldbookEntry] {
+        studioStore.worldbookByGroupId[groupId] ?? []
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            headerBar
+            if liveGroup != nil {
+                Picker("", selection: $activeTab) {
+                    Text("项目与角色").tag(0)
+                    Text("世界书 (\(entries.count))").tag(1)
+                    Text("检索沙盒").tag(2)
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal, 16)
+                .padding(.bottom, 10)
+            }
+            Divider().opacity(0.35)
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    switch activeTab {
+                    case 0: projectInfoTab
+                    case 1: worldbookTab
+                    default: sandboxTab
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 14)
+            }
+            .clipped()
+            .nuwaScrollDismissesKeyboardInteractively()
+        }
+        .background(sheetBg.ignoresSafeArea())
+        .onAppear {
+            if let initialGroup {
+                groupId = initialGroup.id
+                groupName = initialGroup.name
+                groupDesc = initialGroup.description
+                selectedCharIds = Set(initialGroup.characterIds)
+            }
+        }
+        .background {
+            Color.clear
+                .frame(width: 0, height: 0)
+                .fileImporter(
+                    isPresented: $showJsonImporter,
+                    allowedContentTypes: [.json, .plainText, .data],
+                    allowsMultipleSelection: false
+                ) { result in
+                    if case .success(let urls) = result, let url = urls.first {
+                        importJsonFile(url)
+                    }
+                }
+        }
+    }
+
+    private var headerBar: some View {
+        HStack(spacing: 10) {
+            Button(action: onDismiss) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(Color.nuwaLabelPrimary)
+                    .frame(width: 34, height: 34)
+                    .nuwaGlass(in: Circle(), interactive: true)
+            }
+            .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.88))
+            .accessibilityIdentifier("nuwa.projectSheet.closeButton")
+
+            Text(liveGroup == nil ? "新建创作项目" : liveGroup!.name)
+                .font(NuwaFont.navTitle(fontScale))
+                .foregroundStyle(Color.nuwaLabelPrimary)
+                .lineLimit(1)
+            Spacer()
+
+            if liveGroup != nil {
+                Button {
+                    onDismiss()
+                    onStartCreationSession(groupId)
+                } label: {
+                    Text("新建会话")
+                        .font(NuwaFont.captionMedium(fontScale))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 13)
+                        .padding(.vertical, 7)
+                        .background(Color.nuwaBrand, in: Capsule())
+                }
+                .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.94))
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+    }
+
+    private var projectInfoTab: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 8) {
+                Button {
+                    showJsonImporter = true
+                } label: {
+                    Label("导入项目/世界书 JSON", systemImage: "square.and.arrow.up")
+                        .font(NuwaFont.badge(fontScale))
+                        .foregroundStyle(Color.nuwaLabelPrimary)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 7)
+                        .background(Color.nuwaControlFill, in: Capsule())
+                }
+                if liveGroup != nil {
+                    Button {
+                        onExportProjectPackage(groupId)
+                    } label: {
+                        Label("导出本项目 JSON", systemImage: "square.and.arrow.down")
+                            .font(NuwaFont.badge(fontScale))
+                            .foregroundStyle(Color.nuwaLabelPrimary)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 7)
+                            .background(Color.nuwaControlFill, in: Capsule())
+                    }
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("项目名称（必填）")
+                    .font(NuwaFont.captionMedium(fontScale))
+                    .foregroundStyle(Color.nuwaLabelSecondary)
+                StudioSingleLineInput(placeholder: "例如：我的长篇创作项目", text: $groupName, accessibilityId: "nuwa.projectEditor.nameField")
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("世界观基调 / 企划简介")
+                    .font(NuwaFont.captionMedium(fontScale))
+                    .foregroundStyle(Color.nuwaLabelSecondary)
+                StudioMultilineInput(placeholder: "简述故事时代背景、核心冲突或文风基调…", text: $groupDesc, minLines: 2, maxLines: 5)
+            }
+
+            HStack {
+                Text("挂载至本项目的角色卡")
+                    .font(NuwaFont.controlMedium(fontScale))
+                    .foregroundStyle(Color.nuwaLabelPrimary)
+                Spacer()
+                Button("+ 新建角色卡") {
+                    if !groupName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && liveGroup == nil {
+                        saveProject(switchToWorldbook: false)
+                    }
+                    onRequestCreateCharacterForGroup(groupId)
+                }
+                .font(NuwaFont.badge(fontScale))
+                .foregroundStyle(Color.nuwaBrandText)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(Color.nuwaBrand.opacity(0.13), in: Capsule())
+            }
+
+            if studioStore.characters.isEmpty {
+                Text("暂无角色卡，保存项目后可随时新建角色并挂载。")
+                    .font(NuwaFont.caption(fontScale))
+                    .foregroundStyle(Color.nuwaLabelTertiary)
+            } else {
+                ForEach(studioStore.characters) { c in
+                    let checked = selectedCharIds.contains(c.id)
+                    Button {
+                        if checked { selectedCharIds.remove(c.id) } else { selectedCharIds.insert(c.id) }
+                    } label: {
+                        HStack(spacing: 10) {
+                            CharacterAvatarBadgeView(name: c.name, preset: c.avatarPreset, avatarUri: c.avatarUri, size: 36)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(c.name)
+                                    .font(NuwaFont.controlMedium(fontScale))
+                                    .foregroundStyle(Color.nuwaLabelPrimary)
+                                Text(c.combinedPersona)
+                                    .font(NuwaFont.badge(fontScale))
+                                    .foregroundStyle(Color.nuwaLabelSecondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer()
+                            if checked {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .font(.system(size: 18))
+                                    .foregroundStyle(Color.nuwaBrand)
+                            }
+                        }
+                        .padding(11)
+                        .background(checked ? Color.nuwaToggleActiveFill : Color.nuwaDrawerCardFill, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .strokeBorder(checked ? Color.nuwaBrand : Color.nuwaControlBorder, lineWidth: checked ? 1.0 : 0.7)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            let canSave = !groupName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            Button {
+                saveProject(switchToWorldbook: liveGroup == nil)
+            } label: {
+                Text(liveGroup == nil ? "创建项目并进入世界书配置" : "保存项目设置")
+                    .font(NuwaFont.controlMedium(fontScale))
+                    .foregroundStyle(.white)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 12)
+                    .background(canSave ? Color.nuwaBrand : Color.nuwaControlBorder, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
+            .disabled(!canSave)
+            .accessibilityIdentifier("nuwa.projectEditor.saveButton")
+        }
+    }
+
+    @ViewBuilder
+    private var worldbookTab: some View {
+        if creatingNewLore || editingLore != nil {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Button("取消") {
+                        creatingNewLore = false
+                        editingLore = nil
+                    }
+                    .foregroundStyle(Color.nuwaLabelSecondary)
+                    Spacer()
+                    Text(editingLore == nil ? "新增世界书词条" : "编辑世界书词条")
+                        .font(NuwaFont.controlMedium(fontScale))
+                        .foregroundStyle(Color.nuwaLabelPrimary)
+                    Spacer()
+                    let ok = !loreTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        && !loreContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    Button("保存词条") {
+                        saveWorldbookEntry()
+                    }
+                    .font(NuwaFont.controlMedium(fontScale))
+                    .foregroundStyle(ok ? Color.nuwaBrandText : Color.nuwaLabelTertiary)
+                    .disabled(!ok)
+                    .accessibilityIdentifier("nuwa.worldbook.saveEntryButton")
+                }
+
+                HStack(spacing: 8) {
+                    StudioSingleLineInput(placeholder: "词条标题", text: $loreTitle, accessibilityId: "nuwa.worldbook.titleField")
+                    StudioSingleLineInput(placeholder: "分类", text: $loreCategory)
+                        .frame(width: 100)
+                }
+
+                Toggle("启用该词条", isOn: $loreEnabled)
+                    .font(NuwaFont.control(fontScale))
+                    .tint(Color.nuwaBrand)
+
+                Text("触发与装载策略")
+                    .font(NuwaFont.captionMedium(fontScale))
+                    .foregroundStyle(Color.nuwaLabelSecondary)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(LoreActivationMode.allCases) { mode in
+                            let sel = loreActivation == mode
+                            Button(mode.labelZh) { loreActivation = mode }
+                                .font(NuwaFont.badge(fontScale))
+                                .foregroundStyle(sel ? Color.nuwaBrandText : Color.nuwaLabelSecondary)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(sel ? Color.nuwaBrand.opacity(0.14) : Color.nuwaControlFill, in: Capsule())
+                        }
+                    }
+                }
+
+                if loreActivation != .always {
+                    StudioSingleLineInput(placeholder: "触发关键词 / 别名（顿号分隔）", text: $loreKeywords)
+                }
+
+                Text("角色知情权限（信息迷雾隔离）")
+                    .font(NuwaFont.captionMedium(fontScale))
+                    .foregroundStyle(Color.nuwaLabelSecondary)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(LoreVisibilityScope.allCases) { scope in
+                            let sel = loreVisibility == scope
+                            Button(scope.labelZh) { loreVisibility = scope }
+                                .font(NuwaFont.badge(fontScale))
+                                .foregroundStyle(sel ? Color.nuwaBrandText : Color.nuwaLabelSecondary)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(sel ? Color.nuwaBrand.opacity(0.14) : Color.nuwaControlFill, in: Capsule())
+                        }
+                    }
+                }
+
+                if loreVisibility == .specificCharacters {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(studioStore.characters) { c in
+                                let sel = loreAllowedChars.contains(c.id)
+                                Button(c.name) {
+                                    if sel { loreAllowedChars.remove(c.id) } else { loreAllowedChars.insert(c.id) }
+                                }
+                                .font(NuwaFont.badge(fontScale))
+                                .foregroundStyle(sel ? Color.nuwaBrandText : Color.nuwaLabelSecondary)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(sel ? Color.nuwaBrand.opacity(0.14) : Color.nuwaControlFill, in: Capsule())
+                            }
+                        }
+                    }
+                }
+
+                StudioMultilineInput(placeholder: "输入该设定的具体规则、背景渊源或隐藏伏笔…", text: $loreContent, minLines: 4, maxLines: 10)
+                    .accessibilityIdentifier("nuwa.worldbook.contentField")
+            }
+        } else {
+            var seenCats = Set<String>()
+            let categories = entries.map(\.category).filter { seenCats.insert($0).inserted }
+            let filtered = selectedCategory == nil ? entries : entries.filter { $0.category == selectedCategory }
+            let enabledCount = entries.filter(\.enabled).count
+
+            HStack {
+                Text("已启用 \(enabledCount) / \(entries.count) 条")
+                    .font(NuwaFont.caption(fontScale))
+                    .foregroundStyle(Color.nuwaLabelSecondary)
+                Spacer()
+                Button("导入") { showJsonImporter = true }
+                    .font(NuwaFont.badge(fontScale))
+                    .foregroundStyle(Color.nuwaLabelPrimary)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 6)
+                    .background(Color.nuwaControlFill, in: Capsule())
+                Button {
+                    prepareLoreEditor(nil)
+                    creatingNewLore = true
+                } label: {
+                    Label("新增词条", systemImage: "plus")
+                        .font(NuwaFont.badge(fontScale))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(Color.nuwaBrand, in: Capsule())
+                }
+                .accessibilityIdentifier("nuwa.worldbook.addButton")
+            }
+
+            if categories.count > 1 {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        Button("全部 (\(entries.count))") { selectedCategory = nil }
+                            .font(NuwaFont.badge(fontScale))
+                            .foregroundStyle(selectedCategory == nil ? Color.nuwaBrandText : Color.nuwaLabelSecondary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(selectedCategory == nil ? Color.nuwaBrand.opacity(0.14) : Color.nuwaControlFill, in: Capsule())
+                        ForEach(categories, id: \.self) { cat in
+                            Button(cat) { selectedCategory = cat }
+                                .font(NuwaFont.badge(fontScale))
+                                .foregroundStyle(selectedCategory == cat ? Color.nuwaBrandText : Color.nuwaLabelSecondary)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(selectedCategory == cat ? Color.nuwaBrand.opacity(0.14) : Color.nuwaControlFill, in: Capsule())
+                        }
+                    }
+                }
+            }
+
+            if filtered.isEmpty {
+                Text("暂无世界书词条，点击「新增词条」或「导入」快速创建。")
+                    .font(NuwaFont.caption(fontScale))
+                    .foregroundStyle(Color.nuwaLabelTertiary)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.vertical, 36)
+            } else {
+                ForEach(filtered) { item in
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 6) {
+                            Text(item.title)
+                                .font(NuwaFont.controlMedium(fontScale))
+                                .foregroundStyle(item.enabled ? Color.nuwaLabelPrimary : Color.nuwaLabelTertiary)
+                                .lineLimit(1)
+                            Text(item.activationMode.labelZh)
+                                .font(NuwaFont.badge(fontScale))
+                                .foregroundStyle(Color.nuwaBrandText)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.nuwaBrand.opacity(0.11), in: Capsule())
+                            if item.visibilityScope == .directorOnly {
+                                Image(systemName: "lock.fill")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.orange)
+                            }
+                            Spacer()
+                            Button {
+                                var toggled = item
+                                toggled.enabled.toggle()
+                                studioStore.saveWorldbookEntry(toggled)
+                            } label: {
+                                Image(systemName: item.enabled ? "checkmark.circle.fill" : "circle")
+                                    .font(.system(size: 16))
+                                    .foregroundStyle(item.enabled ? Color.nuwaBrand : Color.nuwaLabelTertiary)
+                            }
+                            Button {
+                                prepareLoreEditor(item)
+                                editingLore = item
+                            } label: {
+                                Image(systemName: "pencil")
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(Color.nuwaLabelSecondary)
+                            }
+                            Button {
+                                studioStore.deleteWorldbookEntry(groupId: groupId, entryId: item.id)
+                            } label: {
+                                Image(systemName: "trash")
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(Color.nuwaLabelTertiary)
+                            }
+                        }
+                        Text(item.content)
+                            .font(NuwaFont.caption(fontScale))
+                            .foregroundStyle(Color.nuwaLabelSecondary)
+                            .lineLimit(3)
+                    }
+                    .padding(12)
+                    .background(Color.nuwaDrawerCardFill, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Color.nuwaControlBorder, lineWidth: 0.7))
+                }
+            }
+        }
+    }
+
+    private var sandboxTab: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("选择视角（验证信息迷雾隔离效果）")
+                .font(NuwaFont.captionMedium(fontScale))
+                .foregroundStyle(Color.nuwaLabelSecondary)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    Button("导演主会话") { sandboxPerspectiveCharId = nil }
+                        .font(NuwaFont.badge(fontScale))
+                        .foregroundStyle(sandboxPerspectiveCharId == nil ? Color.nuwaBrandText : Color.nuwaLabelSecondary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(sandboxPerspectiveCharId == nil ? Color.nuwaBrand.opacity(0.14) : Color.nuwaControlFill, in: Capsule())
+
+                    ForEach(studioStore.characters) { c in
+                        let sel = sandboxPerspectiveCharId == c.id
+                        Button(c.name) { sandboxPerspectiveCharId = c.id }
+                            .font(NuwaFont.badge(fontScale))
+                            .foregroundStyle(sel ? Color.nuwaBrandText : Color.nuwaLabelSecondary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(sel ? Color.nuwaBrand.opacity(0.14) : Color.nuwaControlFill, in: Capsule())
+                    }
+                }
+            }
+
+            HStack(spacing: 8) {
+                StudioSingleLineInput(placeholder: "输入测试句或触发关键词…", text: $sandboxQuery)
+                Button("检索") {
+                    let q = sandboxQuery
+                    let cid = sandboxPerspectiveCharId
+                    Task {
+                        sandboxResult = await studioStore.previewLocalKnowledge(groupId: groupId, queryText: q, forCharacterId: cid)
+                    }
+                }
+                .font(NuwaFont.captionMedium(fontScale))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .background(Color.nuwaBrand, in: Capsule())
+            }
+
+            if let res = sandboxResult {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("共命中 \(res.totalHitCount) 条知识")
+                        .font(NuwaFont.controlMedium(fontScale))
+                        .foregroundStyle(Color.nuwaLabelPrimary)
+                    if !res.blockedSecretTitles.isEmpty {
+                        Label("已屏蔽机密（防串戏）：\(res.blockedSecretTitles.joined(separator: "、"))", systemImage: "lock.shield")
+                            .font(NuwaFont.badge(fontScale))
+                            .foregroundStyle(.orange)
+                    }
+                    ForEach(res.pinnedLore + res.triggeredLore + res.ftsRecalledLore) { lore in
+                        Text("· [世界书] 《\(lore.title)》：\(lore.content)")
+                            .font(NuwaFont.caption(fontScale))
+                            .foregroundStyle(Color.nuwaLabelSecondary)
+                    }
+                    ForEach(res.pinnedMemories + res.activeStateMemories + res.recalledMemories) { mem in
+                        Text("· [记忆·\(mem.category)] \(mem.content)")
+                            .font(NuwaFont.caption(fontScale))
+                            .foregroundStyle(Color.nuwaLabelSecondary)
+                    }
+                }
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.nuwaDrawerCardFill, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            }
+        }
+    }
+
+    private func saveProject(switchToWorldbook: Bool) {
+        let cleanName = groupName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanName.isEmpty else { return }
+        let grp = CreationGroup(
+            id: groupId,
+            name: cleanName,
+            description: groupDesc.trimmingCharacters(in: .whitespacesAndNewlines),
+            characterIds: Array(selectedCharIds),
+            createdAt: liveGroup?.createdAt ?? Int64(Date().timeIntervalSince1970 * 1000)
+        )
+        studioStore.saveCreationGroup(grp, onToast: onToast)
+        if switchToWorldbook { activeTab = 1 }
+    }
+
+    private func prepareLoreEditor(_ base: WorldbookEntry?) {
+        loreTitle = base?.title ?? ""
+        loreCategory = base?.category ?? "设定"
+        loreKeywords = base?.keywords.joined(separator: "、") ?? ""
+        loreContent = base?.content ?? ""
+        loreActivation = base?.activationMode ?? .keyword
+        loreVisibility = base?.visibilityScope ?? .allCharacters
+        loreAllowedChars = Set(base?.allowedCharacterIds ?? [])
+        lorePriority = base?.priority ?? 70
+        loreEnabled = base?.enabled ?? true
+    }
+
+    private func saveWorldbookEntry() {
+        let kws = loreKeywords.components(separatedBy: CharacterSet(charactersIn: "、,，/｜| \n\t"))
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let entry = WorldbookEntry(
+            id: editingLore?.id ?? UUID().uuidString,
+            groupId: groupId,
+            title: loreTitle.trimmingCharacters(in: .whitespacesAndNewlines),
+            category: loreCategory.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "设定" : loreCategory.trimmingCharacters(in: .whitespacesAndNewlines),
+            content: loreContent.trimmingCharacters(in: .whitespacesAndNewlines),
+            keywords: kws,
+            activationMode: loreActivation,
+            visibilityScope: loreVisibility,
+            allowedCharacterIds: Array(loreAllowedChars),
+            priority: lorePriority,
+            enabled: loreEnabled
+        )
+        studioStore.saveWorldbookEntry(entry)
+        creatingNewLore = false
+        editingLore = nil
+    }
+
+    private func importJsonFile(_ url: URL) {
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+        guard let data = try? Data(contentsOf: url),
+              let raw = String(data: data, encoding: .utf8),
+              let payload = studioStore.importStudioPackageJson(raw, targetGroupId: liveGroup?.id)
+        else {
+            onToast("未识别到有效的项目或世界书 JSON")
+            return
+        }
+        if let g = payload.group, liveGroup == nil {
+            groupId = g.id
+            groupName = g.name
+            groupDesc = g.description
+            selectedCharIds = Set(g.characterIds)
+        }
+        onToast("已导入 \(payload.worldbook.count) 条世界书、\(payload.characters.count) 个角色")
+    }
+}

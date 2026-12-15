@@ -473,6 +473,7 @@ struct SessionImportOutcome: Equatable {
     let branchedCount: Int
     let skippedCount: Int
     let focusSessionId: UUID?
+    var studioSummary: String? = nil
 
     var importedCount: Int { addedCount + updatedCount + branchedCount }
 }
@@ -485,6 +486,9 @@ final class ChatStore: ObservableObject {
             guard oldValue != activeSessionId else { return }
             cachedActiveIndex = nil
             loadActiveSessionIfNeeded()
+            if let sid = activeSessionId {
+                studioStore.loadInvocations(for: sid)
+            }
         }
     }
     @Published private(set) var activeSessionLoadFailed = false
@@ -513,6 +517,7 @@ final class ChatStore: ObservableObject {
     let draftStore = DraftStore()
     let listStore = SessionListStore()
     let liveReply = LiveReplyStore()
+    let studioStore = CharacterStudioStore()
 
     private var activeTask: Task<Void, Never>?
     private var generationID: UUID?
@@ -1002,9 +1007,11 @@ final class ChatStore: ObservableObject {
     func createNewSession(silentIfAlreadyNew: Bool = false) -> ChatSession? {
         guard !committingImport else { return nil }
         pendingJumpMessageId = nil
+        let hadPendingRole = studioStore.pendingNewSessionBinding != nil
+        studioStore.clearPendingBinding()
         // Keep any actively streaming session alive in background instead of aborting it when opening a new chat.
         if activeSessionId == nil || (activeSession?.hasLoadedMessages == true && activeSession?.messages.isEmpty == true) {
-            if !silentIfAlreadyNew {
+            if !silentIfAlreadyNew && !hadPendingRole {
                 showToast("已在最新对话中")
             }
             activeSessionId = nil
@@ -1016,6 +1023,7 @@ final class ChatStore: ObservableObject {
 
     func selectSession(_ id: UUID, targetMessageId: UUID? = nil, targetQuery: String? = nil) {
         guard !committingImport else { return }
+        studioStore.clearPendingBinding()
         pendingJumpMessageId = targetMessageId
         pendingJumpQuery = targetMessageId != nil ? targetQuery?.trimmingCharacters(in: .whitespacesAndNewlines) : nil
         if targetMessageId != nil {
@@ -1128,6 +1136,7 @@ final class ChatStore: ObservableObject {
         persistedRevisions.removeValue(forKey: id)
         draftStore.removeDraft(for: id)
         listStore.sync(from: sessions)
+        studioStore.handleSessionDeleted(id)
         searchIndex.markSessionsDeletedAsync([id])
         scheduleSave()
     }
@@ -1149,6 +1158,7 @@ final class ChatStore: ObservableObject {
             sessionRevisions.removeValue(forKey: id)
             persistedRevisions.removeValue(forKey: id)
             draftStore.removeDraft(for: id)
+            studioStore.handleSessionDeleted(id)
         }
         listStore.sync(from: sessions)
         searchIndex.markSessionsDeletedAsync(Array(ids))
@@ -1239,10 +1249,21 @@ final class ChatStore: ObservableObject {
         let files = d.attachments.map(\.file)
 
         if activeSessionId == nil || (activeSessionId.flatMap { sessionIndex(for: $0) } == nil) {
-            let fresh = ChatSession(title: "")
+            let pendingBinding = studioStore.pendingNewSessionBinding
+            let isCharChat = pendingBinding?.mode == .characterChat
+            let defaultTitle: String = isCharChat
+                ? (studioStore.characterById(pendingBinding?.characterId)?.name ?? "")
+                : ""
+            var fresh = ChatSession(title: defaultTitle)
+            if isCharChat {
+                fresh.autoCompact = true
+            }
             sessions.insert(fresh, at: 0)
             loadedSessionIds.insert(fresh.id)
             rebuildSessionIndexMap()
+            if let pendingBinding {
+                studioStore.bindNewSession(fresh.id, from: pendingBinding)
+            }
             activeSessionId = fresh.id
         }
         guard let sessionId = activeSessionId,
@@ -1250,6 +1271,22 @@ final class ChatStore: ObservableObject {
         else { return }
 
         let visible = currentVisibleMessages(for: sIdx)
+        let originalParentId = visible.last?.id
+        var newMessages: [ChatMessage] = []
+        if visible.isEmpty,
+           let activeBind = studioStore.bindingsBySessionId[sessionId.uuidString],
+           activeBind.mode == .characterChat,
+           let greeting = studioStore.characterById(activeBind.characterId)?
+            .openingGreeting.trimmingCharacters(in: .whitespacesAndNewlines),
+           !greeting.isEmpty {
+            let greetMsg = ChatMessage(
+                role: .assistant,
+                content: greeting,
+                blocks: [.text(id: UUID(), text: greeting, citations: [], isTemplate: false)],
+                status: .done
+            )
+            newMessages.append(greetMsg)
+        }
         let userMsg = ChatMessage(role: .user, content: trimmed, files: files)
         let assistantMsg = ChatMessage(
             role: .assistant,
@@ -1261,18 +1298,21 @@ final class ChatStore: ObservableObject {
             model: settings.effectiveModel,
             billingSource: ReplyBilling.resolveBillingSource(settings)
         )
+        newMessages.append(userMsg)
+        newMessages.append(assistantMsg)
 
-        sessions[sIdx].appendBranch(parentId: visible.last?.id, newMessages: [userMsg, assistantMsg])
+        sessions[sIdx].appendBranch(parentId: originalParentId, newMessages: newMessages)
         sessions[sIdx].updatedAt = Date()
         bumpSessionRevision(sessionId)
         listStore.sync(from: sessions)
         scheduleSave()
         ShareSuggestionDonor.donateUsage(mode: .chat)
 
+        let historyForTurn = currentVisibleMessages(for: sIdx).dropLast(2)
         streamReply(
             sessionId: sessionId,
             assistantId: assistantMsg.id,
-            history: visible,
+            history: Array(historyForTurn),
             question: userMsg,
             prefixReply: nil,
             latestReminder: assistantMsg.latestReminder,
@@ -1715,7 +1755,8 @@ final class ChatStore: ObservableObject {
                         if prefixReply == nil {
                             let currentSession = sessions.first(where: { $0.id == sessionId })
                             let initialCompactions = currentSession?.compactions
-                            let autoCompactEnabled = settings.autoCompactEnabled && currentSession?.autoCompact == true
+                            let isCharBound = studioStore.bindingsBySessionId[sessionId.uuidString]?.mode == .characterChat
+                            let autoCompactEnabled = isCharBound || (settings.autoCompactEnabled && currentSession?.autoCompact == true)
                             if autoCompactEnabled,
                                ContextCompaction.selectCompactionTarget(
                                    visibleMessages: prepared.history,
@@ -1723,6 +1764,15 @@ final class ChatStore: ObservableObject {
                                    source: .auto,
                                    compactionsUpdatedAt: currentSession?.compactionsUpdatedAt
                                ) != nil {
+                                if isCharBound {
+                                    studioStore.maybeAutoExtractCharacterMemories(
+                                        sessionId: sessionId,
+                                        messages: prepared.history,
+                                        settings: settings,
+                                        force: true,
+                                        onToast: { [weak self] in self?.showToast($0) }
+                                    )
+                                }
                                 let outcome = await compactSession(
                                     sessionId,
                                     source: .auto,
@@ -1783,6 +1833,107 @@ final class ChatStore: ObservableObject {
                             : "\(recalled.blockText)\n\n\(requestQuestion.content)"
                     }
 
+                    // Character Studio & Creation Project Knowledge Orchestration
+                    var effectiveSystemPrompt = customSystemPrompt
+                    if let roleBinding = studioStore.bindingsBySessionId[sessionId.uuidString] {
+                        let boundGroup = studioStore.groupById(roleBinding.groupId)
+                        let groupLore = boundGroup.flatMap { studioStore.worldbookByGroupId[$0.id] } ?? []
+                        let recentTailText = prepared.history.suffix(4).map {
+                            let ft = $0.fullTextContent
+                            return ft.isEmpty ? $0.content : ft
+                        }.joined(separator: "\n")
+
+                        switch roleBinding.mode {
+                        case .characterChat:
+                            if let charCard = studioStore.characterById(roleBinding.characterId) {
+                                let charLore: [WorldbookEntry]
+                                if boundGroup != nil {
+                                    charLore = groupLore
+                                } else {
+                                    charLore = studioStore.creationGroups
+                                        .filter { $0.characterIds.contains(charCard.id) }
+                                        .flatMap { studioStore.worldbookByGroupId[$0.id] ?? [] }
+                                }
+                                let db = studioStore.knowledgeDb
+                                let qStr = prepared.question.content
+                                let retrieval = await Task.detached(priority: .userInitiated) {
+                                    db.retrieveKnowledge(
+                                        queryText: qStr,
+                                        recentContextText: recentTailText,
+                                        groupEntries: charLore,
+                                        forCharacter: charCard
+                                    )
+                                }.value
+                                guard generationID == generation else { return }
+                                effectiveSystemPrompt = CharacterCreationService.buildCharacterSystemPrompt(
+                                    character: charCard,
+                                    group: boundGroup,
+                                    pinnedLore: retrieval.pinnedLore,
+                                    pinnedMemories: retrieval.pinnedMemories,
+                                    isSubAgentInvocation: false,
+                                    activeStateMemories: retrieval.activeStateMemories,
+                                    latestUserMessage: qStr,
+                                    searchEnabled: searchEnabled
+                                )
+                                let dynPrefix = CharacterCreationService.buildDynamicCharacterKnowledgePrefix(retrieval: retrieval)
+                                if !dynPrefix.isEmpty {
+                                    requestQuestion.content = requestQuestion.content.isEmpty
+                                        ? dynPrefix
+                                        : "\(dynPrefix)\n\n\(requestQuestion.content)"
+                                }
+                            }
+                        case .creationSession:
+                            if let boundGroup {
+                                let explicitCast = boundGroup.characterIds.compactMap { studioStore.characterById($0) }
+                                let cast = explicitCast.isEmpty ? studioStore.characters : explicitCast
+                                if prefixReply == nil && !cast.isEmpty {
+                                    let wantsTitleNow = initialWantsTitle && !manuallyRenamedSessions.contains(sessionId)
+                                    await executeCreationDirectorTurn(
+                                        generation: generation,
+                                        sessionId: sessionId,
+                                        assistantId: assistantId,
+                                        currentHistory: prepared.history,
+                                        currentQuestion: requestQuestion,
+                                        rawQuestionText: prepared.question.content,
+                                        latestReminder: latestReminder,
+                                        wantsTitle: wantsTitleNow,
+                                        settings: settings,
+                                        group: boundGroup,
+                                        cast: cast,
+                                        groupLore: groupLore,
+                                        omitExtendedFor1M: omitExtendedFor1M,
+                                        imageCap: imageCap
+                                    )
+                                    return
+                                } else {
+                                    let db = studioStore.knowledgeDb
+                                    let qStr = prepared.question.content
+                                    let retrieval = await Task.detached(priority: .userInitiated) {
+                                        db.retrieveKnowledge(
+                                            queryText: qStr,
+                                            recentContextText: recentTailText,
+                                            groupEntries: groupLore,
+                                            forCharacter: nil
+                                        )
+                                    }.value
+                                    guard generationID == generation else { return }
+                                    effectiveSystemPrompt = CharacterCreationService.buildCreationDirectorSystemPrompt(
+                                        baseSystemPrompt: customSystemPrompt,
+                                        group: boundGroup,
+                                        cast: cast,
+                                        pinnedDirectorLore: retrieval.pinnedLore
+                                    )
+                                    let dirPrefix = CharacterCreationService.buildDirectorTurnKnowledgePrefix(retrieval)
+                                    if !dirPrefix.isEmpty {
+                                        requestQuestion.content = requestQuestion.content.isEmpty
+                                            ? dirPrefix
+                                            : "\(dirPrefix)\n\n\(requestQuestion.content)"
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     if !searchEnabled {
                         let hasUrlInQuestion = prepared.question.content.range(of: "https?://", options: [.regularExpression, .caseInsensitive]) != nil
                         if !hasUrlInQuestion {
@@ -1832,7 +1983,7 @@ final class ChatStore: ObservableObject {
                         baseUrl: baseUrl,
                         secret: secret,
                         model: model,
-                        customSystemPrompt: customSystemPrompt,
+                        customSystemPrompt: effectiveSystemPrompt,
                         thinkingEnabled: thinkingEnabled,
                         searchEnabled: searchEnabled,
                         wantsTitle: wantsTitle,
@@ -2222,6 +2373,15 @@ final class ChatStore: ObservableObject {
                     draft.status = .done
                     let fallbackTitle = question.content.trimmingCharacters(in: .whitespacesAndNewlines)
                     commitReply(draft, sessionId: sessionId, title: pendingTitle ?? (fallbackTitle.isEmpty ? "新对话" : String(fallbackTitle.prefix(24))))
+                    if let sIdxNow = sessionIndex(for: sessionId) {
+                        studioStore.maybeAutoExtractCharacterMemories(
+                            sessionId: sessionId,
+                            messages: currentVisibleMessages(for: sIdxNow),
+                            settings: settings,
+                            force: false,
+                            onToast: { [weak self] in self?.showToast($0) }
+                        )
+                    }
                     if !settings.ttsMuted && activeSessionId == sessionId && draft.stopReason != "refusal" && UIApplication.shared.applicationState == .active {
                         let spokenAnswer = draft.fullTextContent.trimmingCharacters(in: .whitespacesAndNewlines)
                         if !spokenAnswer.isEmpty {
@@ -2404,7 +2564,11 @@ final class ChatStore: ObservableObject {
             }
 
             var answerText = ""
-            for chunk in NuwaUITestMode.simulatedAnswerChunks(for: question.content) {
+            let isCharChat = self.studioStore.isCharacterSession(sessionId)
+            let answerChunks: [String] = isCharChat
+                ? ["先别急，我刚把咖啡端过来。\n\n", "你刚才说的那件事我记下了，今晚一起核对。"]
+                : NuwaUITestMode.simulatedAnswerChunks(for: question.content)
+            for chunk in answerChunks {
                 guard self.generationID == generation, !Task.isCancelled else { return }
                 answerText += chunk
                 draft.content = answerText
@@ -3252,6 +3416,73 @@ final class ChatStore: ObservableObject {
             importingHistory = false
             importProgress = nil
         }
+        // Auto-detect Nuwa Studio full backup / project / worldbook / SillyTavern PNG/CHARX/JSON cards first!
+        let studioPayloadOrCard: (StudioPackagePayload?, ImportedCharacterDraft?) = await Task.detached(priority: .userInitiated) {
+            let accessed = url.startAccessingSecurityScopedResource()
+            defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+            guard let data = try? Data(contentsOf: url, options: .mappedIfSafe), !data.isEmpty else {
+                return (nil, nil)
+            }
+            if CharacterCardImageCodec.isPngBytes(data),
+               let cardDraft = CharacterCardImageCodec.parsePngCardBytes(data) {
+                return (nil, cardDraft)
+            }
+            if CharacterCardImageCodec.isZipBytes(data),
+               let charxDraft = CharacterCardImageCodec.parseCharxBytes(data) {
+                return (nil, charxDraft)
+            }
+            let probe = DeepSeekZipImporter.probeArchiveData(data)
+            if probe.kind == .json,
+               let rawStr = String(data: data, encoding: .utf8),
+               let studioPayload = StudioPackageCodec.importProjectOrWorldbookJson(rawStr) {
+                return (studioPayload, nil)
+            }
+            return (nil, nil)
+        }.value
+
+        if let cardDraft = studioPayloadOrCard.1 {
+            let avatarPath = cardDraft.avatarImageBytes.flatMap { CharacterStudioStore.saveAvatarImageData($0) }
+            let card = CharacterCard(
+                name: cardDraft.name,
+                aliases: cardDraft.aliases,
+                avatarPreset: .inkSword,
+                avatarUri: avatarPath,
+                persona: cardDraft.persona,
+                openingGreeting: cardDraft.openingGreeting
+            )
+            studioStore.saveCharacter(
+                card,
+                embeddedWorldbook: cardDraft.embeddedWorldbook,
+                embeddedWorldbookName: cardDraft.worldbookName
+            )
+            let loreNote = cardDraft.embeddedWorldbook.isEmpty ? "" : "（含 \(cardDraft.embeddedWorldbook.count) 条世界书）"
+            return SessionImportOutcome(
+                addedCount: 0,
+                updatedCount: 0,
+                branchedCount: 0,
+                skippedCount: 0,
+                focusSessionId: nil,
+                studioSummary: "已导入角色卡「\(card.name)」\(loreNote)"
+            )
+        }
+        if let studioPayload = studioPayloadOrCard.0 {
+            studioStore.applyImportedStudioPayload(studioPayload)
+            let groupCount = studioPayload.groups.isEmpty ? (studioPayload.group == nil ? 0 : 1) : studioPayload.groups.count
+            let parts = [
+                groupCount > 0 ? "\(groupCount) 个项目" : nil,
+                studioPayload.characters.isEmpty ? nil : "\(studioPayload.characters.count) 个角色",
+                studioPayload.worldbook.isEmpty ? nil : "\(studioPayload.worldbook.count) 条世界书",
+            ].compactMap { $0 }
+            return SessionImportOutcome(
+                addedCount: 0,
+                updatedCount: 0,
+                branchedCount: 0,
+                skippedCount: 0,
+                focusSessionId: nil,
+                studioSummary: "已导入创作数据：\(parts.joined(separator: "、"))"
+            )
+        }
+
         let parsed: [ChatSession] = try await Task.detached(priority: .userInitiated) { [weak self] in
             let accessed = url.startAccessingSecurityScopedResource()
             defer { if accessed { url.stopAccessingSecurityScopedResource() } }
@@ -3820,6 +4051,9 @@ final class ChatStore: ObservableObject {
     }
 
     static func importSummaryToast(for outcome: SessionImportOutcome, singleShare: Bool) -> String {
+        if let studioMsg = outcome.studioSummary, !studioMsg.isEmpty {
+            return studioMsg
+        }
         if outcome.importedCount == 0 {
             return "本地已是最新记录，未覆盖任何对话"
         }
@@ -3865,7 +4099,74 @@ final class ChatStore: ObservableObject {
             case .archiveFile(let archiveURL, _):
                 defer { try? FileManager.default.removeItem(at: archiveURL) }
                 importProgress = ImportProgress(phase: .reading, sessions: 0, images: 0)
-                let parsed: [ChatSession] = try await Task.detached(priority: .userInitiated) { [weak self] in
+                // Auto-detect Nuwa Studio full backup / project / worldbook / SillyTavern PNG/CHARX/JSON cards first!
+        let studioPayloadOrCard: (StudioPackagePayload?, ImportedCharacterDraft?) = await Task.detached(priority: .userInitiated) {
+            let accessed = url.startAccessingSecurityScopedResource()
+            defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+            guard let data = try? Data(contentsOf: url, options: .mappedIfSafe), !data.isEmpty else {
+                return (nil, nil)
+            }
+            if CharacterCardImageCodec.isPngBytes(data),
+               let cardDraft = CharacterCardImageCodec.parsePngCardBytes(data) {
+                return (nil, cardDraft)
+            }
+            if CharacterCardImageCodec.isZipBytes(data),
+               let charxDraft = CharacterCardImageCodec.parseCharxBytes(data) {
+                return (nil, charxDraft)
+            }
+            let probe = DeepSeekZipImporter.probeArchiveData(data)
+            if probe.kind == .json,
+               let rawStr = String(data: data, encoding: .utf8),
+               let studioPayload = StudioPackageCodec.importProjectOrWorldbookJson(rawStr) {
+                return (studioPayload, nil)
+            }
+            return (nil, nil)
+        }.value
+
+        if let cardDraft = studioPayloadOrCard.1 {
+            let avatarPath = cardDraft.avatarImageBytes.flatMap { CharacterStudioStore.saveAvatarImageData($0) }
+            let card = CharacterCard(
+                name: cardDraft.name,
+                aliases: cardDraft.aliases,
+                avatarPreset: .inkSword,
+                avatarUri: avatarPath,
+                persona: cardDraft.persona,
+                openingGreeting: cardDraft.openingGreeting
+            )
+            studioStore.saveCharacter(
+                card,
+                embeddedWorldbook: cardDraft.embeddedWorldbook,
+                embeddedWorldbookName: cardDraft.worldbookName
+            )
+            let loreNote = cardDraft.embeddedWorldbook.isEmpty ? "" : "（含 \(cardDraft.embeddedWorldbook.count) 条世界书）"
+            return SessionImportOutcome(
+                addedCount: 0,
+                updatedCount: 0,
+                branchedCount: 0,
+                skippedCount: 0,
+                focusSessionId: nil,
+                studioSummary: "已导入角色卡「\(card.name)」\(loreNote)"
+            )
+        }
+        if let studioPayload = studioPayloadOrCard.0 {
+            studioStore.applyImportedStudioPayload(studioPayload)
+            let groupCount = studioPayload.groups.isEmpty ? (studioPayload.group == nil ? 0 : 1) : studioPayload.groups.count
+            let parts = [
+                groupCount > 0 ? "\(groupCount) 个项目" : nil,
+                studioPayload.characters.isEmpty ? nil : "\(studioPayload.characters.count) 个角色",
+                studioPayload.worldbook.isEmpty ? nil : "\(studioPayload.worldbook.count) 条世界书",
+            ].compactMap { $0 }
+            return SessionImportOutcome(
+                addedCount: 0,
+                updatedCount: 0,
+                branchedCount: 0,
+                skippedCount: 0,
+                focusSessionId: nil,
+                studioSummary: "已导入创作数据：\(parts.joined(separator: "、"))"
+            )
+        }
+
+        let parsed: [ChatSession] = try await Task.detached(priority: .userInitiated) { [weak self] in
                     let mappedData = try Data(contentsOf: archiveURL, options: [.mappedIfSafe])
                     return try DeepSeekZipImporter.parseZipData(mappedData) { sessionsCount, imagesCount in
                         Task { @MainActor [weak self] in
@@ -4224,6 +4525,7 @@ final class ChatStore: ObservableObject {
 
     func flushPendingSave() {
         scheduleSave(immediate: true, checkpoint: true)
+        studioStore.flushWal()
     }
 
     private func scheduleSave(
@@ -4532,6 +4834,429 @@ final class ChatStore: ObservableObject {
                     self.historyLoadFailed = true
                 }
             }
+        }
+    }
+    // MARK: - Character Studio & Creation Director Actions
+
+    func openCharacterSession(_ characterId: String) {
+        guard studioStore.characterById(characterId) != nil else { return }
+        if let existingId = studioStore.existingCharacterSessionId(for: characterId, catalog: listStore.summaries) {
+            selectSession(existingId)
+            return
+        }
+        if activeSessionId == nil,
+           let pending = studioStore.pendingNewSessionBinding,
+           pending.mode == .characterChat,
+           pending.characterId == characterId,
+           (pending.groupId ?? "").isEmpty {
+            return
+        }
+        createNewSession(silentIfAlreadyNew: true)
+        studioStore.setPendingCharacterChat(characterId: characterId)
+    }
+
+    func startNewCreationSession(groupId: String) {
+        guard let group = studioStore.groupById(groupId) else { return }
+        createNewSession(silentIfAlreadyNew: true)
+        studioStore.setPendingCreationSession(groupId: groupId)
+        showToast("已新建「\(group.name)」创作主会话")
+    }
+
+    func insertCharacterMentionToDraft(_ characterName: String) {
+        let cur = draftStore.draft(for: activeSessionId).text
+        let mention = "@\(characterName) "
+        if cur.contains("@\(characterName)") { return }
+        let next = (cur.isEmpty || cur.hasSuffix(" ") || cur.hasSuffix("\n")) ? "\(cur)\(mention)" : "\(cur) \(mention)"
+        draftStore.setText(next, for: activeSessionId)
+    }
+
+    func extractCharacterMemoriesFromActiveSession(
+        characterId: String,
+        transcriptOverride: String? = nil,
+        settings: SettingsStore
+    ) {
+        let card = studioStore.characterById(characterId)
+        let transcript: String
+        if let override = transcriptOverride, !override.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            transcript = override
+        } else if let sIdx = activeSessionId.flatMap({ sessionIndex(for: $0) }) {
+            let msgs = currentVisibleMessages(for: sIdx).filter {
+                $0.status == .done && !$0.fullTextContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            }
+            let charName = card?.name ?? "角色"
+            transcript = msgs.suffix(16).map { m in
+                let speaker = m.role == .user ? "【用户】" : "【\(charName)】"
+                return "\(speaker)\n\(m.fullTextContent.trimmingCharacters(in: .whitespacesAndNewlines))"
+            }.joined(separator: "\n\n")
+        } else {
+            transcript = ""
+        }
+        studioStore.extractCharacterMemories(
+            characterId: characterId,
+            transcript: transcript,
+            sourceSessionId: activeSessionId?.uuidString,
+            settings: settings,
+            onToast: { [weak self] in self?.showToast($0) }
+        )
+    }
+
+    /// Two-stage Creation Director -> Isolated Character Dialogue API -> Narrative Synthesis engine.
+    private func executeCreationDirectorTurn(
+        generation: UUID,
+        sessionId: UUID,
+        assistantId: UUID,
+        currentHistory: [ChatMessage],
+        currentQuestion: ChatMessage,
+        rawQuestionText: String,
+        latestReminder: String?,
+        wantsTitle: Bool,
+        settings: SettingsStore,
+        group: CreationGroup,
+        cast: [CharacterCard],
+        groupLore: [WorldbookEntry],
+        omitExtendedFor1M: Bool,
+        imageCap: Int
+    ) async {
+        defer {
+            if generationID == generation {
+                generationID = nil
+                streamingSessionId = nil
+                streamingAssistantId = nil
+                liveReply.message = nil
+                isGenerating = false
+                activeTask = nil
+                listStore.sync(from: sessions)
+                scheduleSave(immediate: true)
+                settings.schedulePostReplyBalanceRefresh()
+            }
+        }
+
+        guard let initSIdx = sessionIndex(for: sessionId),
+              let initMIdx = sessions[initSIdx].messages.firstIndex(where: { $0.id == assistantId })
+        else { return }
+        let initialDraft = sessions[initSIdx].messages[initMIdx]
+
+        let useAccount = settings.isUsingDeepSeekAccount
+        let apiProtocol = settings.effectiveProtocol
+        let baseUrl = settings.effectiveBaseUrl
+        let secret = settings.activeSecret
+        let model = settings.effectiveModel
+        let thinkingEnabled = settings.thinkingEnabled
+        let searchEnabled = settings.searchEnabled
+
+        let recentTailText = currentHistory.suffix(4).map {
+            let ft = $0.fullTextContent
+            return ft.isEmpty ? $0.content : ft
+        }.joined(separator: "\n")
+
+        let db = studioStore.knowledgeDb
+        let directorRetrieval = await Task.detached(priority: .userInitiated) {
+            db.retrieveKnowledge(
+                queryText: rawQuestionText,
+                recentContextText: recentTailText,
+                groupEntries: groupLore,
+                forCharacter: nil
+            )
+        }.value
+        guard generationID == generation else { return }
+
+        let directorSysPrompt = CharacterCreationService.buildCreationDirectorSystemPrompt(
+            baseSystemPrompt: settings.systemPrompt,
+            group: group,
+            cast: cast,
+            pinnedDirectorLore: directorRetrieval.pinnedLore
+        )
+        let directorPrefix = CharacterCreationService.buildDirectorTurnKnowledgePrefix(directorRetrieval)
+        var qPass1 = currentQuestion
+        if !directorPrefix.isEmpty {
+            qPass1.content = qPass1.content.isEmpty ? directorPrefix : "\(directorPrefix)\n\n\(qPass1.content)"
+        }
+
+        let sessionCompactions = sessions.first(where: { $0.id == sessionId })?.compactions
+        var pass1RawText = ""
+        var pass1Thinking = ""
+        var thinkingStartDate: Date?
+        var thinkingElapsed: Double?
+        var pendingTitle: String?
+        var lastUsage: MessageTokenUsage? = initialDraft.usage
+        var lastStopReason: String?
+        var lastPublishAt: TimeInterval = 0
+        let thinkBlockId = UUID()
+        let textBlockId = UUID()
+
+        func makeLiveSnapshot(visibleText: String, status: ReplyStatus = .streaming) -> ChatMessage {
+            var blocks: [ReplyBlock] = []
+            if !pass1Thinking.isEmpty {
+                blocks.append(
+                    .thinking(
+                        id: thinkBlockId,
+                        text: pass1Thinking,
+                        signature: nil,
+                        startedAt: thinkingStartDate,
+                        endedAt: (!visibleText.isEmpty || status != .streaming) ? Date() : nil,
+                        elapsedSeconds: thinkingElapsed
+                    )
+                )
+            }
+            if !visibleText.isEmpty {
+                blocks.append(.text(id: textBlockId, text: visibleText, citations: [], isTemplate: false))
+            }
+            var snap = initialDraft
+            snap.content = visibleText
+            snap.reasoning = pass1Thinking
+            snap.thinkingSeconds = thinkingElapsed
+            snap.blocks = blocks
+            snap.usage = lastUsage
+            snap.stopReason = lastStopReason
+            snap.status = status
+            return snap
+        }
+
+        let pass1Params = AIClient.StreamParams(
+            history: currentHistory,
+            compactions: sessionCompactions,
+            question: qPass1,
+            prefixReply: nil,
+            useAccount: useAccount,
+            apiProtocol: apiProtocol,
+            baseUrl: baseUrl,
+            secret: secret,
+            model: model,
+            customSystemPrompt: directorSysPrompt,
+            thinkingEnabled: thinkingEnabled,
+            searchEnabled: searchEnabled,
+            wantsTitle: wantsTitle,
+            latestReminder: latestReminder,
+            omitExtendedFor1M: omitExtendedFor1M,
+            rejectedFileIds: rejectedHistoryImageIds,
+            imageCap: imageCap
+        )
+
+        do {
+            for try await ev in AIClient.streamChat(pass1Params) {
+                guard generationID == generation, !Task.isCancelled else { return }
+                switch ev {
+                case .blockStart(_, let block):
+                    if case .thinking(_, let t, _, _, _, _) = block {
+                        if thinkingStartDate == nil { thinkingStartDate = Date() }
+                        if !t.isEmpty { pass1Thinking += t }
+                    } else if case .text(_, let t, _, _) = block, !t.isEmpty {
+                        pass1RawText += t
+                    }
+                case .thinkingDelta(_, let t):
+                    if thinkingStartDate == nil { thinkingStartDate = Date() }
+                    pass1Thinking += t
+                case .blockStop:
+                    if let start = thinkingStartDate, thinkingElapsed == nil, !pass1Thinking.isEmpty {
+                        thinkingElapsed = max(0.1, Date().timeIntervalSince(start))
+                    }
+                case .textDelta(_, let t):
+                    pass1RawText += t
+                case .messageDelta(let stop, let title):
+                    if let stop, !stop.isEmpty { lastStopReason = stop }
+                    if let title, !title.isEmpty { pendingTitle = title }
+                case .usage(let iTok, let oTok, let cTok):
+                    lastUsage = MessageTokenUsage(
+                        inputTokens: iTok ?? lastUsage?.inputTokens,
+                        outputTokens: oTok ?? lastUsage?.outputTokens,
+                        cachedInputTokens: cTok ?? lastUsage?.cachedInputTokens
+                    )
+                default:
+                    break
+                }
+
+                if CharacterCreationService.shouldCutoverToCharacterExecution(pass1RawText) {
+                    break
+                }
+                let now = CACurrentMediaTime()
+                if now - lastPublishAt >= 0.032 {
+                    lastPublishAt = now
+                    let safeVisible = CharacterCreationService.visibleDirectorStreamPrefix(pass1RawText)
+                    liveReply.revision &+= 1
+                    liveReply.message = makeLiveSnapshot(visibleText: safeVisible)
+                }
+            }
+        } catch is CancellationError {
+            return
+        } catch {
+            let friendlyMsg = Self.friendlyStreamErrorMessage(error, locale: settings.locale, receivedContent: !pass1RawText.isEmpty)
+            setStreamError(sessionId: sessionId, assistantId: assistantId, message: friendlyMsg)
+            return
+        }
+
+        guard generationID == generation, !Task.isCancelled else { return }
+        let (preNarrative, parsedCalls) = CharacterCreationService.extractCharacterCalls(pass1RawText)
+
+        if parsedCalls.isEmpty {
+            let cleanDirect = CharacterCreationService.visibleDirectorStreamPrefix(pass1RawText).trimmingCharacters(in: .whitespacesAndNewlines)
+            let fallbackTitle = rawQuestionText.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression).trimmingCharacters(in: .whitespacesAndNewlines)
+            let finalTitle = pendingTitle ?? (wantsTitle ? (fallbackTitle.isEmpty ? group.name : String(fallbackTitle.prefix(24))) : nil)
+            let doneDraft = makeLiveSnapshot(visibleText: cleanDirect, status: .done)
+            liveReply.message = nil
+            commitReply(doneDraft, sessionId: sessionId, title: finalTitle)
+            if !settings.ttsMuted && activeSessionId == sessionId && !cleanDirect.isEmpty {
+                onAutoReadAloudReply?(doneDraft.id, cleanDirect)
+            }
+            return
+        }
+
+        liveReply.revision &+= 1
+        liveReply.message = makeLiveSnapshot(visibleText: preNarrative)
+
+        // Stage 2: Execute Isolated Character Dialogue API calls
+        var completedResponses: [(CharacterCard, String)] = []
+        var liveRecords: [CharacterInvocationRecord] = []
+        let llmConfig = CharacterLLMConfig.from(settings)
+        let msgIdStr = assistantId.uuidString
+        let sidStr = sessionId.uuidString
+
+        for (seqIdx, call) in parsedCalls.enumerated() {
+            guard generationID == generation, !Task.isCancelled else { return }
+            let latestCast = group.characterIds.compactMap { studioStore.characterById($0) }
+            let effectiveCast = latestCast.isEmpty ? cast : latestCast
+            guard let matchedChar = CharacterCreationService.matchCharacterInCast(call.characterName, cast: effectiveCast) ?? effectiveCast.first else {
+                continue
+            }
+
+            var record = CharacterInvocationRecord(
+                sessionId: sidStr,
+                assistantMessageId: msgIdStr,
+                characterId: matchedChar.id,
+                characterName: matchedChar.name,
+                avatarPreset: matchedChar.avatarPreset,
+                avatarUri: matchedChar.avatarUri,
+                injectedKnowledge: call.injectedKnowledge,
+                promptToCharacter: call.promptToCharacter,
+                characterReply: "",
+                status: .streaming,
+                seqOrder: seqIdx
+            )
+            liveRecords.append(record)
+            let recPos = liveRecords.count - 1
+            studioStore.publishInvocations(messageId: msgIdStr, records: liveRecords)
+
+            do {
+                let outcome = try await CharacterCreationService.invokeCharacterDialogue(
+                    knowledgeDb: db,
+                    config: llmConfig,
+                    character: matchedChar,
+                    group: group,
+                    groupWorldbook: groupLore,
+                    injectedKnowledge: call.injectedKnowledge,
+                    promptToCharacter: call.promptToCharacter
+                ) { [weak self] partial in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.generationID == generation else { return }
+                        var curList = self.studioStore.invocationsByMessageId[msgIdStr] ?? []
+                        guard recPos < curList.count else { return }
+                        curList[recPos].characterReply = partial
+                        self.studioStore.publishInvocations(messageId: msgIdStr, records: curList)
+                    }
+                }
+                record.characterReply = outcome.replyText
+                record.recalledMemoriesUsed = outcome.retrieval.pinnedMemories.count + outcome.retrieval.recalledMemories.count
+                record.triggeredLoreTitles = outcome.retrieval.allMatchedLoreTitles
+                record.status = .done
+                record.elapsedMs = outcome.elapsedMs
+                liveRecords[recPos] = record
+                studioStore.publishInvocations(messageId: msgIdStr, records: liveRecords, persist: record)
+                completedResponses.append((matchedChar, outcome.replyText))
+            } catch is CancellationError {
+                return
+            } catch {
+                record.characterReply = "（角色对话接口调用异常：\(error.localizedDescription)）"
+                record.status = .error
+                liveRecords[recPos] = record
+                studioStore.publishInvocations(messageId: msgIdStr, records: liveRecords, persist: record)
+            }
+        }
+
+        guard generationID == generation, !Task.isCancelled else { return }
+
+        // Pass 2: Director Final Narrative Synthesis
+        let feedbackBlock = completedResponses.map { c, r in
+            "<character_response name=\"\(c.name)\">\n\(r)\n</character_response>"
+        }.joined(separator: "\n\n")
+        var synthesisPrompt = qPass1.content + "\n\n"
+        if !preNarrative.isEmpty {
+            synthesisPrompt += "【你已写出的开场铺垫（请自然续接其后，不要重复抄写这段开场）】\n\(preNarrative)\n\n"
+        }
+        synthesisPrompt += "【角色对话接口真实返回结果】\n\(feedbackBlock)\n\n"
+        synthesisPrompt += "请综合以上角色真实回应中的语气、口癖、神态动作与态度立场，直接输出完整连贯的最终正文内容（严禁再输出任何 `<call_character>` 或 `<character_response>` XML 标签）。"
+
+        var pass2Buf = preNarrative.isEmpty ? "" : "\(preNarrative)\n\n"
+        let pass2BaseCount = pass2Buf.count
+        var qPass2 = currentQuestion
+        qPass2.content = synthesisPrompt
+
+        let pass2Params = AIClient.StreamParams(
+            history: currentHistory,
+            compactions: sessionCompactions,
+            question: qPass2,
+            prefixReply: nil,
+            useAccount: useAccount,
+            apiProtocol: apiProtocol,
+            baseUrl: baseUrl,
+            secret: secret,
+            model: model,
+            customSystemPrompt: directorSysPrompt,
+            thinkingEnabled: false,
+            searchEnabled: false,
+            wantsTitle: wantsTitle && (pendingTitle ?? "").isEmpty,
+            latestReminder: latestReminder,
+            omitExtendedFor1M: omitExtendedFor1M,
+            rejectedFileIds: rejectedHistoryImageIds,
+            imageCap: imageCap
+        )
+
+        do {
+            for try await ev in AIClient.streamChat(pass2Params) {
+                guard generationID == generation, !Task.isCancelled else { return }
+                switch ev {
+                case .blockStart(_, let block):
+                    if case .text(_, let t, _, _) = block, !t.isEmpty { pass2Buf += t }
+                case .textDelta(_, let t):
+                    pass2Buf += t
+                case .messageDelta(let stop, let title):
+                    if let stop, !stop.isEmpty { lastStopReason = stop }
+                    if let title, !title.isEmpty { pendingTitle = title }
+                case .usage(let iTok, let oTok, let cTok):
+                    lastUsage = MessageTokenUsage(
+                        inputTokens: (lastUsage?.inputTokens ?? 0) + (iTok ?? 0),
+                        outputTokens: (lastUsage?.outputTokens ?? 0) + (oTok ?? 0),
+                        cachedInputTokens: (lastUsage?.cachedInputTokens ?? 0) + (cTok ?? 0)
+                    )
+                default:
+                    break
+                }
+                let now = CACurrentMediaTime()
+                if now - lastPublishAt >= 0.032 {
+                    lastPublishAt = now
+                    let clean = CharacterCreationService.visibleDirectorStreamPrefix(pass2Buf)
+                    liveReply.revision &+= 1
+                    liveReply.message = makeLiveSnapshot(visibleText: clean)
+                }
+            }
+        } catch is CancellationError {
+            return
+        } catch {
+            // Fall through and salvage whatever was already generated
+        }
+
+        guard generationID == generation, !Task.isCancelled else { return }
+        let finalAnswer: String
+        if pass2Buf.count > pass2BaseCount {
+            finalAnswer = CharacterCreationService.visibleDirectorStreamPrefix(pass2Buf).trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            finalAnswer = completedResponses.map { "**\($0.0.name)**：\($0.1)" }.joined(separator: "\n\n")
+        }
+        let fallbackTitle = rawQuestionText.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression).trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalTitle = pendingTitle ?? (wantsTitle ? (fallbackTitle.isEmpty ? group.name : String(fallbackTitle.prefix(24))) : nil)
+        let doneDraft = makeLiveSnapshot(visibleText: finalAnswer, status: .done)
+        liveReply.message = nil
+        commitReply(doneDraft, sessionId: sessionId, title: finalTitle)
+        if !settings.ttsMuted && activeSessionId == sessionId && !finalAnswer.isEmpty {
+            onAutoReadAloudReply?(doneDraft.id, finalAnswer)
         }
     }
 }

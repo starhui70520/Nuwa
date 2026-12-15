@@ -440,8 +440,10 @@ interface AnthropicTool {
 }
 
 interface AnthropicFileSource {
-  type: 'file';
-  file_id: string;
+  type: 'file' | 'base64';
+  file_id?: string;
+  media_type?: string;
+  data?: string;
 }
 
 interface AnthropicContentBlock {
@@ -1896,14 +1898,29 @@ function anthropicMessage(message: NativeChatMessage): AnthropicChatMessage {
   if (!message.files?.length || message.role !== 'user') {
     return { role: message.role, content: message.content };
   }
-  const blocks: AnthropicContentBlock[] = message.files.map<AnthropicContentBlock>(
-    (file: NativeChatFileRef): AnthropicContentBlock => ({
-      type: file.isImage ? 'image' : 'document', source: { type: 'file', file_id: file.serverId },
-    }));
+  const blocks: AnthropicContentBlock[] = [];
+  for (const file of message.files) {
+    if (file.isImage && !file.serverId && file.dataUrl) {
+      const inlineData = parseDataUrlInlineData(file.dataUrl);
+      if (inlineData) {
+        blocks.push({
+          type: 'image',
+          source: { type: 'base64', media_type: inlineData.mimeType, data: inlineData.data },
+        });
+        continue;
+      }
+    }
+    if (file.serverId) {
+      blocks.push({
+        type: file.isImage ? 'image' : 'document',
+        source: { type: 'file', file_id: file.serverId },
+      });
+    }
+  }
   if (message.content) {
     blocks.push({ type: 'text', text: message.content });
   }
-  return { role: message.role, content: blocks };
+  return { role: message.role, content: blocks.length > 0 ? blocks : message.content };
 }
 
 export class NativeChatClient {

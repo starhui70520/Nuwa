@@ -382,6 +382,155 @@ final class StressTests: XCTestCase {
         closeSettingsAndDrawer(drawerButton: drawerBtn)
     }
 
+    // MARK: - 8. Character Studio, Creation Project, 1v1 IM Multi-Bubble & Bottom-Left Sidebar Bleed Verification
+
+    func test08_CharacterStudioProjectAndSidebarBleedVerification() {
+        let drawerBtn = app.buttons["nuwa.header.drawerButton"]
+
+        // 1. Open 50k-session drawer, aggressively scroll it, and verify ZERO bleed under bottom-left user info!
+        openDrawerIfNeeded(drawerButton: drawerBtn, context: "sidebar bleed verification")
+        let profileBtn = app.buttons["nuwa.drawer.profileButton"]
+        let settingsBtn = app.buttons["nuwa.drawer.settingsButton"]
+        XCTAssertTrue(profileBtn.waitForExistence(timeout: 8), "Bottom-left profileButton missing")
+        XCTAssertTrue(settingsBtn.waitForExistence(timeout: 5), "Bottom-left settingsButton missing")
+
+        let drawerStart = app.coordinate(withNormalizedOffset: CGVector(dx: 0.35, dy: 0.70))
+        let drawerUp = app.coordinate(withNormalizedOffset: CGVector(dx: 0.35, dy: 0.25))
+        for _ in 0..<3 {
+            drawerStart.press(forDuration: 0.02, thenDragTo: drawerUp)
+        }
+        RunLoop.current.run(until: Date().addingTimeInterval(0.35))
+
+        let profileFrame = profileBtn.frame
+        let screenHeight = app.frame.height
+        XCTAssertGreaterThan(profileFrame.height, 28, "Profile button collapsed")
+        XCTAssertLessThanOrEqual(profileFrame.maxY, screenHeight + 2, "Profile button clipped off-screen")
+
+        // Verify NO hittable session row overlaps into or beneath the bottom-left user info bar.
+        let sessionRows = app.buttons.matching(identifier: "nuwa.drawer.sessionRow")
+        let inspectCount = min(sessionRows.count, 16)
+        for i in 0..<inspectCount {
+            let row = sessionRows.element(boundBy: i)
+            if row.exists && row.isHittable {
+                XCTAssertLessThanOrEqual(
+                    row.frame.maxY,
+                    profileFrame.minY + 4,
+                    "Sidebar sessionRow[\(i)] (maxY=\(row.frame.maxY)) bled into/under bottom-left user info (minY=\(profileFrame.minY))!"
+                )
+            }
+        }
+
+        // Capture visual screenshot artifact of scrolled drawer bottom-left for Firebase Test Lab review.
+        let drawerShot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        drawerShot.name = "08_ScrolledDrawer_ZeroBottomLeftBleed"
+        drawerShot.lifetime = .keepAlways
+        add(drawerShot)
+
+        // Scroll back to top so `+` buttons in 角色 / 项目 headers are visible.
+        for _ in 0..<4 {
+            drawerUp.press(forDuration: 0.02, thenDragTo: drawerStart)
+        }
+        RunLoop.current.run(until: Date().addingTimeInterval(0.3))
+
+        // 2. Create a Character Card via sidebar `+`, enter 1v1 IM chat, verify multi-bubble streaming & avatar tap!
+        let addCharBtn = app.buttons["nuwa.drawer.addCharacterButton"]
+        XCTAssertTrue(addCharBtn.waitForExistence(timeout: 6), "Add Character (+) button missing in drawer")
+        addCharBtn.tap()
+
+        let nameField = app.textFields["nuwa.characterEditor.nameField"]
+        XCTAssertTrue(nameField.waitForExistence(timeout: 6), "Character editor nameField missing")
+        nameField.tap()
+        nameField.typeText("沈听澜")
+
+        let saveCharBtn = app.buttons["nuwa.characterEditor.saveButton"]
+        XCTAssertTrue(saveCharBtn.waitForExistence(timeout: 5), "Character editor saveButton missing")
+        saveCharBtn.tap()
+        assertAppAlive("Saved new character card")
+
+        let closeCharStudio = app.buttons["nuwa.characterStudio.closeButton"]
+        if closeCharStudio.waitForExistence(timeout: 3) && closeCharStudio.isHittable {
+            closeCharStudio.tap()
+        }
+
+        openDrawerIfNeeded(drawerButton: drawerBtn, context: "open created character")
+        let charRow = app.buttons.matching(identifier: "nuwa.drawer.characterRow").element(boundBy: 0)
+        XCTAssertTrue(charRow.waitForExistence(timeout: 6), "Created character row not shown in sidebar")
+        charRow.tap()
+
+        // Verify 1v1 Character IM mode header & hidden context ring / new-chat button.
+        let headerTitle = app.staticTexts["nuwa.header.title"]
+        XCTAssertTrue(headerTitle.waitForExistence(timeout: 6), "Character chat header title missing")
+        XCTAssertEqual(headerTitle.label, "沈听澜")
+        XCTAssertFalse(app.buttons["nuwa.header.contextButton"].exists, "Context ring must stay hidden in 1v1 character chat")
+        XCTAssertFalse(app.buttons["nuwa.header.newChatButton"].exists, "New chat button must stay hidden in 1v1 character chat")
+
+        // Send a message -> offline stress simulator streams LINE-style multi-bubbles!
+        let input = composerInputElement()
+        XCTAssertTrue(input.waitForExistence(timeout: 6))
+        input.tap()
+        input.typeText("今晚下雨了，一起去喝茶吗？")
+        let sendBtn = app.buttons["nuwa.composer.sendButton"]
+        XCTAssertTrue(sendBtn.waitForExistence(timeout: 5))
+        sendBtn.tap()
+
+        let imBubbles = app.otherElements.matching(identifier: "nuwa.character.imBubble")
+        XCTAssertTrue(
+            imBubbles.element(boundBy: 0).waitForExistence(timeout: 12),
+            "1v1 Character IM multi-bubble reply failed to render"
+        )
+        let charShot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        charShot.name = "08_CharacterIM_MultiBubbleChat"
+        charShot.lifetime = .keepAlways
+        add(charShot)
+
+        // Tap character avatar in chat timeline -> opens Character Card editor!
+        let chatAvatar = app.buttons.matching(identifier: "nuwa.character.chatAvatarButton").element(boundBy: 0)
+        if chatAvatar.waitForExistence(timeout: 4) && chatAvatar.isHittable {
+            chatAvatar.tap()
+            XCTAssertTrue(
+                app.buttons["nuwa.characterEditor.saveButton"].waitForExistence(timeout: 6) ||
+                app.buttons["nuwa.characterStudio.closeButton"].waitForExistence(timeout: 3),
+                "Tapping character chat avatar failed to open Character Card editor"
+            )
+            if app.buttons["nuwa.characterStudio.closeButton"].exists {
+                app.buttons["nuwa.characterStudio.closeButton"].tap()
+            }
+        }
+
+        // 3. Create a Creation Project & Worldbook entry, then verify cross-section drawer search.
+        openDrawerIfNeeded(drawerButton: drawerBtn, context: "create project")
+        let addProjBtn = app.buttons["nuwa.drawer.addProjectButton"]
+        XCTAssertTrue(addProjBtn.waitForExistence(timeout: 6), "Add Project (+) button missing in drawer")
+        addProjBtn.tap()
+
+        let projName = app.textFields["nuwa.projectEditor.nameField"]
+        XCTAssertTrue(projName.waitForExistence(timeout: 6), "Project nameField missing")
+        projName.tap()
+        projName.typeText("长安诡事录")
+
+        let saveProj = app.buttons["nuwa.projectEditor.saveButton"]
+        XCTAssertTrue(saveProj.waitForExistence(timeout: 5))
+        saveProj.tap()
+
+        let closeProj = app.buttons["nuwa.projectSheet.closeButton"]
+        if closeProj.waitForExistence(timeout: 4) && closeProj.isHittable {
+            closeProj.tap()
+        }
+
+        openDrawerIfNeeded(drawerButton: drawerBtn, context: "verify project & search")
+        let searchField = app.textFields["nuwa.drawer.searchField"]
+        if searchField.waitForExistence(timeout: 5) && searchField.isHittable {
+            searchField.tap()
+            searchField.typeText("沈听澜")
+            RunLoop.current.run(until: Date().addingTimeInterval(0.4))
+            XCTAssertTrue(
+                app.buttons.matching(identifier: "nuwa.drawer.characterRow").element(boundBy: 0).waitForExistence(timeout: 4),
+                "Cross-section drawer search failed to match character card"
+            )
+        }
+        assertAppAlive("Completed Character Studio, Project & Bottom-Left Bleed E2E verification")
+    }
+
     private func runPerformanceBenchmark(forceVisualLiquidGlass: Bool) {
         let drawerBtn = app.buttons["nuwa.header.drawerButton"]
         let timeline = app.collectionViews["nuwa.timeline.collectionView"]

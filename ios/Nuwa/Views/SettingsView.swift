@@ -114,6 +114,8 @@ struct SettingsView: View {
 
     @State private var showExportSheet = false
     @State private var exportBusyMode: ExportDestination?
+    @State private var showStudioExportSheet = false
+    @State private var studioExportBusyMode: ExportDestination?
     @State private var isImporting = false
     @State private var showDeleteAllConfirm = false
     @State private var showClearCompactionsConfirm = false
@@ -237,6 +239,7 @@ struct SettingsView: View {
                             .padding(.top, 4)
                             .padding(.bottom, 32)
                         }
+                        .clipped()
                         .nuwaNoScrollEdgeEffect()
                     }
                     .frame(width: rootGeo.size.width, height: rootGeo.size.height)
@@ -340,9 +343,49 @@ struct SettingsView: View {
             )
             .environment(\.nuwaFontScale, fontScale)
         }
+        .sheet(isPresented: $showStudioExportSheet) {
+            let charCount = chatStore.studioStore.characters.count
+            let projCount = chatStore.studioStore.creationGroups.count
+            ExportActionSheetView(
+                title: settings.locale == .enUS ? "Export Characters & Projects" : "导出全部角色与项目备份",
+                subtitle: settings.locale == .enUS
+                    ? "Nuwa Studio JSON backup (\(charCount) characters, \(projCount) projects)"
+                    : "包含全部角色卡、双轨记忆、创作项目与世界书（\(charCount) 角色 · \(projCount) 项目）",
+                locale: settings.locale,
+                busyMode: studioExportBusyMode,
+                onSelect: { destination in
+                    guard studioExportBusyMode == nil else { return }
+                    studioExportBusyMode = destination
+                    Task {
+                        do {
+                            let fileURL = try chatStore.studioStore.exportFullStudioBackupURL()
+                            studioExportBusyMode = nil
+                            showStudioExportSheet = false
+                            ExportPresenter.presentAfterSheetDismissal(fileURL: fileURL, destination: destination) { completed in
+                                if completed {
+                                    chatStore.showToast(
+                                        settings.locale == .enUS ? "Exported Studio backup JSON" : "已导出全部角色与项目备份"
+                                    )
+                                }
+                            }
+                        } catch {
+                            studioExportBusyMode = nil
+                            showStudioExportSheet = false
+                            chatStore.showToast("导出失败：\(error.localizedDescription)")
+                        }
+                    }
+                },
+                onCancel: {
+                    if studioExportBusyMode == nil {
+                        showStudioExportSheet = false
+                    }
+                }
+            )
+            .environment(\.nuwaFontScale, fontScale)
+        }
         .fileImporter(
             isPresented: $isImporting,
-            allowedContentTypes: [.zip, .json, NuwaShareTypes.sessionUTType],
+            allowedContentTypes: [.zip, .json, .png, NuwaShareTypes.sessionUTType, .data],
             allowsMultipleSelection: false
         ) { result in
             switch result {
@@ -1269,6 +1312,17 @@ struct SettingsView: View {
                 disabled: historyBusy
             ) {
                 showExportSheet = true
+            }
+            rowDivider
+            actionCell(
+                title: loc == .enUS ? "Export Studio Backup" : "导出全部角色与项目备份",
+                subtitle: loc == .enUS
+                    ? "Export all character cards, memories, projects & worldbooks as JSON (restorable via Import)"
+                    : "一键备份全部角色卡、记忆、创作项目与世界书为 JSON，随时可通过上方「导入」无损恢复",
+                buttonTitle: loc == .enUS ? "Export" : "备份",
+                disabled: historyBusy
+            ) {
+                showStudioExportSheet = true
             }
             rowDivider
             HStack(spacing: 12) {

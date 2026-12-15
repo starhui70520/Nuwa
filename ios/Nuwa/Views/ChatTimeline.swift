@@ -19,6 +19,8 @@ struct ChatTimelineAppearance: Equatable {
     let compactingProgress: CompactionProgress?
     let searchBlinkMessageID: UUID?
     let searchBlinkToken: Int
+    var characterModeKey: String? = nil
+    var invocationsRevision: Int = 0
 }
 
 struct ChatTimeline<Row: View>: View {
@@ -567,7 +569,9 @@ private struct TimelineCollection<Row: View>: UIViewRepresentable {
                 compactionExpanded: compactionSpan.map { appearance.compactionExpandedIDs.contains($0.id) } ?? false,
                 compactingProgress: (isLast && appearance.isGenerating) ? appearance.compactingProgress : nil,
                 searchBlinkToken: appearance.searchBlinkMessageID == id ? appearance.searchBlinkToken : 0,
-                colorScheme: input.colorScheme
+                colorScheme: input.colorScheme,
+                characterModeKey: appearance.characterModeKey,
+                invocationsRevision: appearance.invocationsRevision
             )
             guard cell.key != key else { return false }
             cell.update(key: key, row: input.row(message))
@@ -748,6 +752,8 @@ private struct TimelineCellKey: Equatable {
     let compactingProgress: CompactionProgress?
     let searchBlinkToken: Int
     let colorScheme: ColorScheme
+    let characterModeKey: String?
+    let invocationsRevision: Int
 }
 
 @MainActor

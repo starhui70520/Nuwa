@@ -24,6 +24,7 @@ struct NuwaApp: App {
                         chatStore: chatStore,
                         draftStore: chatStore.draftStore,
                         listStore: chatStore.listStore,
+                        studioStore: chatStore.studioStore,
                         settings: settings,
                         speech: speech
                     )

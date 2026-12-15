@@ -7,6 +7,7 @@ struct ChatView: View {
     @ObservedObject var chatStore: ChatStore
     let draftStore: DraftStore
     let listStore: SessionListStore
+    @ObservedObject var studioStore: CharacterStudioStore
     @ObservedObject var settings: SettingsStore
     let speech: SpeechService
 
@@ -32,6 +33,14 @@ struct ChatView: View {
     @State private var exportingSessionTarget: SessionSummaryItem?
     @State private var exportingBatchIds: Set<UUID>?
     @State private var sessionExportBusyMode: ExportDestination?
+    @State private var showCharacterStudio = false
+    @State private var characterStudioEditingCard: CharacterCard?
+    @State private var characterStudioCreateNew = false
+    @State private var characterStudioAttachGroupId: String?
+    @State private var showProjectWorldbookSheet = false
+    @State private var projectSheetEditingGroup: CreationGroup?
+    @State private var exportingProjectGroupId: String?
+    @State private var projectExportBusyMode: ExportDestination?
 
     private struct HistoricalRegeneratePrompt: Identifiable {
         let id: UUID
@@ -84,7 +93,7 @@ struct ChatView: View {
         let sid = chatStore.activeSessionId?.uuidString ?? ""
         let count = session?.messages.count ?? 0
         let title = session?.title ?? ""
-        return "\(sid)|\(count)|\(title)|\(chatStore.isGenerating)|\(chatStore.importingHistory)|\(drawerOpen)|\(showSettings)|\(showContextMemory)|\(exportingSessionTarget != nil)|\(settings.showMigrationPrompt)|\(previewImage != nil)|\(chatStore.pendingIncomingFile != nil)"
+        return "\(sid)|\(count)|\(title)|\(chatStore.isGenerating)|\(chatStore.importingHistory)|\(drawerOpen)|\(showSettings)|\(showContextMemory)|\(showCharacterStudio)|\(showProjectWorldbookSheet)|\(exportingSessionTarget != nil)|\(settings.showMigrationPrompt)|\(previewImage != nil)|\(chatStore.pendingIncomingFile != nil)"
     }
 
     private var rootStage: some View {
@@ -114,17 +123,21 @@ struct ChatView: View {
                             wideOpen: sidebarVisible,
                             compactOpen: $drawerOpen,
                             gestureEnabled: !settings.showMigrationPrompt && !showSettings &&
-                                !showContextMemory && exportingSessionTarget == nil && exportingBatchIds == nil &&
+                                !showContextMemory && !showCharacterStudio && !showProjectWorldbookSheet &&
+                                exportingSessionTarget == nil && exportingBatchIds == nil &&
+                                exportingProjectGroupId == nil &&
                                 billingSheetTarget == nil && editingMessageId == nil && previewImage == nil,
                             hapticEnabled: UIDevice.current.userInterfaceIdiom == .phone && settings.hapticFeedbackEnabled,
                             dismissKeyboard: dismissKeyboardAndPanels
                         ) {
                             SessionDrawerView(
                                 listStore: listStore,
+                                studioStore: studioStore,
                                 settings: settings,
                                 activeSessionId: chatStore.activeSessionId,
+                                bottomSafeInset: bottomSafe,
                                 isOpen: showSidebar,
-                                suppressSearchFocus: !showSidebar || showSettings || settings.showMigrationPrompt || previewImage != nil,
+                                suppressSearchFocus: !showSidebar || showSettings || showCharacterStudio || showProjectWorldbookSheet || settings.showMigrationPrompt || previewImage != nil,
                                 onSearchFocusChanged: { focused in
                                     sidebarSearchFocus.isFocused = focused
                                     if !focused {
@@ -183,10 +196,45 @@ struct ChatView: View {
                                 onSearch: { await chatStore.searchSessions(query: $0) },
                                 onClose: { if !wide { closeDrawer() } },
                                 onOpenSettings: { openSettingsFromDrawer(initialPage: .root) },
-                                onOpenBalance: { openSettingsFromDrawer(initialPage: .balance) }
+                                onOpenBalance: { openSettingsFromDrawer(initialPage: .balance) },
+                                onOpenCharacterHub: { card in
+                                    if !wide { closeDrawer() }
+                                    dismissKeyboardAndPanels()
+                                    characterStudioEditingCard = card
+                                    characterStudioCreateNew = false
+                                    characterStudioAttachGroupId = nil
+                                    showCharacterStudio = true
+                                },
+                                onCreateCharacter: {
+                                    if !wide { closeDrawer() }
+                                    dismissKeyboardAndPanels()
+                                    characterStudioEditingCard = nil
+                                    characterStudioCreateNew = true
+                                    characterStudioAttachGroupId = nil
+                                    showCharacterStudio = true
+                                },
+                                onStartCharacterChat: { charId in
+                                    chatStore.openCharacterSession(charId)
+                                },
+                                onDeleteCharacter: { charId in
+                                    studioStore.deleteCharacter(charId) { sid in
+                                        chatStore.deleteSession(sid)
+                                    }
+                                },
+                                onOpenCreationGroupSheet: { grp in
+                                    if !wide { closeDrawer() }
+                                    dismissKeyboardAndPanels()
+                                    projectSheetEditingGroup = grp
+                                    showProjectWorldbookSheet = true
+                                },
+                                onStartCreationSession: { gid in
+                                    chatStore.startNewCreationSession(groupId: gid)
+                                },
+                                onDeleteCreationGroup: { gid in
+                                    studioStore.deleteCreationGroup(gid)
+                                }
                             )
                             .padding(.top, topSafe)
-                            .padding(.bottom, bottomSafe)
                             .padding(.leading, leadingSafe)
                             .task {
                                 if wide { await settings.refreshBalance() }
@@ -336,7 +384,7 @@ struct ChatView: View {
 
     private func attachSheetsAndImporters<V: View>(to content: V) -> some View {
         let incomingBinding = Binding<IncomingFileRequest?>(
-            get: { (showSettings || showMigrationWeb || showContextMemory || exportingSessionTarget != nil || billingSheetTarget != nil || searchPanelResults != nil) ? nil : chatStore.pendingIncomingFile },
+            get: { (showSettings || showMigrationWeb || showContextMemory || showCharacterStudio || showProjectWorldbookSheet || exportingSessionTarget != nil || exportingProjectGroupId != nil || billingSheetTarget != nil || searchPanelResults != nil) ? nil : chatStore.pendingIncomingFile },
             set: { if $0 == nil { chatStore.dismissPendingIncomingFile() } }
         )
         let searchResultsBinding = Binding<Bool>(
@@ -408,6 +456,102 @@ struct ChatView: View {
                 )
                 .environment(\.nuwaFontScale, fontScale)
                 .environment(\.nuwaVisualTier, visualTierValue)
+            }
+            .sheet(isPresented: $showCharacterStudio) {
+                CharacterStudioSheet(
+                    studioStore: studioStore,
+                    settings: settings,
+                    initialEditingCharacter: characterStudioEditingCard,
+                    createNewImmediately: characterStudioCreateNew,
+                    attachToGroupIdOnSave: characterStudioAttachGroupId,
+                    hasActiveSessionMessages: chatStore.activeTimeline?.messages.isEmpty == false,
+                    onStartCharacterChat: { charId in
+                        chatStore.openCharacterSession(charId)
+                    },
+                    onExtractMemories: { charId in
+                        chatStore.extractCharacterMemoriesFromActiveSession(characterId: charId, settings: settings)
+                    },
+                    onDeleteCharacter: { charId in
+                        studioStore.deleteCharacter(charId) { sid in
+                            chatStore.deleteSession(sid)
+                        }
+                    },
+                    onToast: { chatStore.showToast($0) },
+                    onDismiss: {
+                        showCharacterStudio = false
+                        characterStudioEditingCard = nil
+                        characterStudioCreateNew = false
+                        characterStudioAttachGroupId = nil
+                    }
+                )
+                .environment(\.nuwaFontScale, fontScale)
+                .environment(\.nuwaVisualTier, visualTierValue)
+            }
+            .sheet(isPresented: $showProjectWorldbookSheet) {
+                CreationGroupWorldbookSheet(
+                    studioStore: studioStore,
+                    initialGroup: projectSheetEditingGroup,
+                    onRequestCreateCharacterForGroup: { gid in
+                        showProjectWorldbookSheet = false
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                            characterStudioEditingCard = nil
+                            characterStudioCreateNew = true
+                            characterStudioAttachGroupId = gid
+                            showCharacterStudio = true
+                        }
+                    },
+                    onStartCreationSession: { gid in
+                        chatStore.startNewCreationSession(groupId: gid)
+                    },
+                    onExportProjectPackage: { gid in
+                        showProjectWorldbookSheet = false
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                            exportingProjectGroupId = gid
+                        }
+                    },
+                    onToast: { chatStore.showToast($0) },
+                    onDismiss: {
+                        showProjectWorldbookSheet = false
+                        projectSheetEditingGroup = nil
+                    }
+                )
+                .environment(\.nuwaFontScale, fontScale)
+                .environment(\.nuwaVisualTier, visualTierValue)
+            }
+            .sheet(isPresented: Binding(
+                get: { exportingProjectGroupId != nil },
+                set: { if !$0 { exportingProjectGroupId = nil } }
+            )) {
+                if let gid = exportingProjectGroupId {
+                    let grpName = studioStore.groupById(gid)?.name ?? "创作项目"
+                    ExportActionSheetView(
+                        title: "导出项目包",
+                        subtitle: "「\(grpName)」项目设定、角色卡与世界书 JSON",
+                        locale: settings.locale,
+                        busyMode: projectExportBusyMode,
+                        onSelect: { destination in
+                            guard projectExportBusyMode == nil else { return }
+                            projectExportBusyMode = destination
+                            do {
+                                let url = try studioStore.exportProjectPackageURL(groupId: gid)
+                                projectExportBusyMode = nil
+                                exportingProjectGroupId = nil
+                                ExportPresenter.presentAfterSheetDismissal(fileURL: url, destination: destination) { done in
+                                    if done { chatStore.showToast("已导出项目「\(grpName)」JSON") }
+                                }
+                            } catch {
+                                projectExportBusyMode = nil
+                                exportingProjectGroupId = nil
+                                chatStore.showToast("导出失败：\(error.localizedDescription)")
+                            }
+                        },
+                        onCancel: {
+                            if projectExportBusyMode == nil { exportingProjectGroupId = nil }
+                        }
+                    )
+                    .environment(\.nuwaFontScale, fontScale)
+                    .environment(\.nuwaVisualTier, visualTierValue)
+                }
             }
             .sheet(item: $billingSheetTarget) { estimate in
                 ReplyBillingSheetView(estimate: estimate, locale: settings.locale)
@@ -530,7 +674,7 @@ struct ChatView: View {
                         .frame(width: 0, height: 0)
                         .fileImporter(
                             isPresented: $showZipImporter,
-                            allowedContentTypes: [.zip, .json, NuwaShareTypes.sessionUTType],
+                            allowedContentTypes: [.zip, .json, .png, NuwaShareTypes.sessionUTType, .data],
                             allowsMultipleSelection: false,
                             onCompletion: handleZipImportResult
                         )
@@ -553,7 +697,10 @@ struct ChatView: View {
         if drawerOpen { drawerOpen = false }
         if showSettings { showSettings = false }
         if showContextMemory { showContextMemory = false }
+        if showCharacterStudio { showCharacterStudio = false }
+        if showProjectWorldbookSheet { showProjectWorldbookSheet = false }
         if exportingSessionTarget != nil { exportingSessionTarget = nil }
+        if exportingProjectGroupId != nil { exportingProjectGroupId = nil }
         if billingSheetTarget != nil { billingSheetTarget = nil }
         if searchPanelResults != nil { searchPanelResults = nil }
         if previewImage != nil { previewImage = nil }
@@ -644,7 +791,7 @@ struct ChatView: View {
         let session = chatStore.activeSession
         let timeline = chatStore.activeTimeline
         let hasMessages = timeline?.messages.isEmpty == false
-        let allowComposerPress = !drawerModal && !settings.showMigrationPrompt && previewImage == nil && !showSettings
+        let allowComposerPress = !drawerModal && !settings.showMigrationPrompt && previewImage == nil && !showSettings && !showCharacterStudio && !showProjectWorldbookSheet
 
         #if compiler(>=6.2)
         if #available(iOS 26.0, *) {
@@ -829,12 +976,35 @@ struct ChatView: View {
             let contextStats: ContextStats? = chatStore.activeTimeline?.contextStats
             let compactProgress = chatStore.activeSessionId.flatMap { chatStore.compactingProgress[$0] }
             let autoCompactEnabled = chatStore.activeSession?.autoCompact == true
+            let activeBinding = studioStore.activeBinding(for: chatStore.activeSessionId)
+            let isCharacterSession = activeBinding?.mode == .characterChat
+            let isCreationSession = activeBinding?.mode == .creationSession
+            let roleTitle: String = {
+                switch activeBinding?.mode {
+                case .characterChat:
+                    return studioStore.characterById(activeBinding?.characterId)?.name ?? ""
+                case .creationSession:
+                    if let g = studioStore.groupById(activeBinding?.groupId) {
+                        return "项目 · \(g.name)"
+                    }
+                    return ""
+                case nil:
+                    return ""
+                }
+            }()
+            let resolvedTitle: String = {
+                if isCharacterSession && !roleTitle.isEmpty { return roleTitle }
+                if !sessionTitle.isEmpty { return sessionTitle }
+                return roleTitle
+            }()
 
             ChatHeaderView(
                 speech: speech,
                 settings: settings,
-                hasMessages: hasMessages,
-                sessionTitle: sessionTitle,
+                hasMessages: hasMessages || !roleTitle.isEmpty,
+                sessionTitle: resolvedTitle,
+                isCharacterSession: isCharacterSession,
+                isCharacterTyping: isCharacterSession && chatStore.isActiveSessionGenerating,
                 contextStats: contextStats,
                 compactProgress: compactProgress,
                 autoCompactEnabled: autoCompactEnabled,
@@ -846,7 +1016,13 @@ struct ChatView: View {
                     showContextMemory = true
                 },
                 onScrollToTop: { scrollToTopToken += 1 },
-                onCreateNewSession: { triggerNewChatWithPushAnimation(hasMessages: hasMessages) },
+                onCreateNewSession: {
+                    if isCreationSession, let gid = activeBinding?.groupId {
+                        chatStore.startNewCreationSession(groupId: gid)
+                    } else if !isCharacterSession {
+                        triggerNewChatWithPushAnimation(hasMessages: hasMessages)
+                    }
+                },
                 onToast: { chatStore.showToast($0) }
             )
         }
@@ -857,26 +1033,52 @@ struct ChatView: View {
         allowComposerPress: Bool,
         onToggleSidebar: @escaping () -> Void
     ) -> some View {
-        ChatComposerContainer(
-            draftStore: draftStore,
-            settings: settings,
-            speech: speech,
-            sessionId: chatStore.activeSessionId,
-            isAttachmentPanelOpen: $isAttachmentPanelOpen,
-            isInlineCameraOpen: $isInlineCameraOpen,
-            isGenerating: chatStore.isActiveSessionGenerating,
-            isImporting: chatStore.importingHistory || !chatStore.historyLoaded
-                || chatStore.activeSessionIsLoading || chatStore.activeSessionLoadFailed,
-            allowPressEffect: allowComposerPress,
-            onSend: sendMessage,
-            onStop: {
-                speech.stopSpeaking()
-                chatStore.stopGenerating()
-            },
-            onPickFiles: { showAttachmentFilePicker = true },
-            onRequireCredential: { showSettings = true },
-            onToast: { chatStore.showToast($0) }
-        )
+        let activeBinding = studioStore.activeBinding(for: chatStore.activeSessionId)
+        let creationGroup: CreationGroup? = activeBinding?.mode == .creationSession
+            ? studioStore.groupById(activeBinding?.groupId)
+            : nil
+        let creationCast: [CharacterCard] = {
+            guard let grp = creationGroup else { return [] }
+            let pinned = grp.characterIds.compactMap { studioStore.characterById($0) }
+            return pinned.isEmpty ? studioStore.characters : pinned
+        }()
+
+        return VStack(spacing: 4) {
+            if let creationGroup {
+                ActiveCreationComposerStripView(
+                    group: creationGroup,
+                    cast: creationCast,
+                    onMentionCharacter: { name in
+                        chatStore.insertCharacterMentionToDraft(name)
+                    },
+                    onOpenWorldbook: {
+                        dismissKeyboardAndPanels()
+                        projectSheetEditingGroup = creationGroup
+                        showProjectWorldbookSheet = true
+                    }
+                )
+            }
+            ChatComposerContainer(
+                draftStore: draftStore,
+                settings: settings,
+                speech: speech,
+                sessionId: chatStore.activeSessionId,
+                isAttachmentPanelOpen: $isAttachmentPanelOpen,
+                isInlineCameraOpen: $isInlineCameraOpen,
+                isGenerating: chatStore.isActiveSessionGenerating,
+                isImporting: chatStore.importingHistory || !chatStore.historyLoaded
+                    || chatStore.activeSessionIsLoading || chatStore.activeSessionLoadFailed,
+                allowPressEffect: allowComposerPress,
+                onSend: sendMessage,
+                onStop: {
+                    speech.stopSpeaking()
+                    chatStore.stopGenerating()
+                },
+                onPickFiles: { showAttachmentFilePicker = true },
+                onRequireCredential: { showSettings = true },
+                onToast: { chatStore.showToast($0) }
+            )
+        }
         .frame(maxWidth: 680)
         .frame(maxWidth: .infinity)
         .allowsHitTesting(!drawerModal)
@@ -1016,19 +1218,79 @@ struct ChatView: View {
     }
 
     private func welcomeView(topSafe: CGFloat, bottomSafe: CGFloat) -> some View {
-        VStack(spacing: 14) {
-            Spacer()
-            Image("NuwaLogo")
-                .resizable()
-                .scaledToFill()
-                .frame(width: 46, height: 46)
-                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .shadow(color: Color.black.opacity(0.08), radius: 10, x: 0, y: 3)
+        let activeBinding = studioStore.activeBinding(for: chatStore.activeSessionId)
+        let activeChar = activeBinding?.mode == .characterChat ? studioStore.characterById(activeBinding?.characterId) : nil
+        let activeGroup = activeBinding?.mode == .creationSession ? studioStore.groupById(activeBinding?.groupId) : nil
 
-            Text(L10n.t("welcome", locale: settings.locale))
-                .font(NuwaFont.sized(19, weight: .semibold, scale: fontScale))
-                .foregroundStyle(Color.nuwaLabelPrimary)
-                .multilineTextAlignment(.center)
+        return VStack(spacing: 14) {
+            Spacer()
+            if let activeChar {
+                Button {
+                    dismissKeyboardAndPanels()
+                    characterStudioEditingCard = activeChar
+                    characterStudioCreateNew = false
+                    characterStudioAttachGroupId = nil
+                    showCharacterStudio = true
+                } label: {
+                    CharacterAvatarBadgeView(
+                        name: activeChar.name,
+                        preset: activeChar.avatarPreset,
+                        avatarUri: activeChar.avatarUri,
+                        size: 64
+                    )
+                }
+                .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.94))
+                .accessibilityIdentifier("nuwa.character.welcomeAvatarButton")
+
+                Text(activeChar.name)
+                    .font(NuwaFont.sized(20, weight: .semibold, scale: fontScale))
+                    .foregroundStyle(Color.nuwaLabelPrimary)
+
+                if !activeChar.openingGreeting.isEmpty {
+                    Text(activeChar.openingGreeting)
+                        .font(NuwaFont.sublabel(fontScale))
+                        .foregroundStyle(Color.nuwaLabelSecondary)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 12)
+                        .background(Color.nuwaControlFill, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        .frame(maxWidth: 420)
+                } else if !activeChar.combinedPersona.isEmpty {
+                    Text(activeChar.combinedPersona)
+                        .font(NuwaFont.caption(fontScale))
+                        .foregroundStyle(Color.nuwaLabelTertiary)
+                        .lineLimit(3)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 420)
+                }
+            } else if let activeGroup {
+                Image(systemName: "folder.fill")
+                    .font(.system(size: 38, weight: .medium))
+                    .foregroundStyle(Color.nuwaBrand)
+                Text(activeGroup.name)
+                    .font(NuwaFont.sized(20, weight: .semibold, scale: fontScale))
+                    .foregroundStyle(Color.nuwaLabelPrimary)
+                if !activeGroup.description.isEmpty {
+                    Text(activeGroup.description)
+                        .font(NuwaFont.caption(fontScale))
+                        .foregroundStyle(Color.nuwaLabelSecondary)
+                        .lineLimit(3)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 420)
+                }
+            } else {
+                Image("NuwaLogo")
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: 46, height: 46)
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .shadow(color: Color.black.opacity(0.08), radius: 10, x: 0, y: 3)
+
+                Text(L10n.t("welcome", locale: settings.locale))
+                    .font(NuwaFont.sized(19, weight: .semibold, scale: fontScale))
+                    .foregroundStyle(Color.nuwaLabelPrimary)
+                    .multilineTextAlignment(.center)
+            }
             Spacer()
         }
         .padding(.horizontal, 24)
@@ -1048,6 +1310,13 @@ struct ChatView: View {
         let session = chatStore.activeSession
         let compactionAfterMessage = timeline.compactionAfterMessage
         let compactingProgress = session.flatMap { chatStore.compactingProgress[$0.id] }
+        let activeBinding = studioStore.activeBinding(for: sessionId)
+        let isCharacterSession = activeBinding?.mode == .characterChat
+        let activeChar = isCharacterSession ? studioStore.characterById(activeBinding?.characterId) : nil
+        let charModeKey: String? = isCharacterSession
+            ? "\(activeChar?.id ?? "char")_\(activeChar?.updatedAt ?? 0)"
+            : nil
+        let invocationsRevision = studioStore.invocationsByMessageId.values.reduce(0) { $0 + $1.count + ($1.last?.characterReply.count ?? 0) }
         return ChatTimeline(
             sessionId: sessionId,
             isAtBottom: $isAtBottom,
@@ -1065,7 +1334,9 @@ struct ChatView: View {
                 compactionExpandedIDs: compactionExpandedIDs,
                 compactingProgress: compactingProgress,
                 searchBlinkMessageID: searchBlinkMessageId,
-                searchBlinkToken: searchBlinkToken
+                searchBlinkToken: searchBlinkToken,
+                characterModeKey: charModeKey,
+                invocationsRevision: invocationsRevision
             ),
             topInset: headerHeight,
             bottomInset: composerHeight,
@@ -1089,7 +1360,7 @@ struct ChatView: View {
             latestLabel: settings.locale == .enUS ? "Scroll to latest" : "跳到最新消息",
             pullUpHintLabel: L10n.t("pullUpNewChatHint", locale: settings.locale),
             pullUpReleaseLabel: L10n.t("pullUpNewChatRelease", locale: settings.locale),
-            pullUpNewChatEnabled: settings.pullUpNewChatEnabled,
+            pullUpNewChatEnabled: settings.pullUpNewChatEnabled && !isCharacterSession,
             hapticEnabled: UIDevice.current.userInterfaceIdiom == .phone && settings.hapticFeedbackEnabled,
             onBackgroundTap: dismissKeyboardAndPanels,
             onBeginDragging: {
@@ -1141,9 +1412,12 @@ struct ChatView: View {
         compactingProgress: CompactionProgress?
     ) -> some View {
         let versionInfo = versionInfo ?? MessageVersionInfo(ids: [message.id], index: 0)
+        let activeBinding = studioStore.activeBinding(for: chatStore.activeSessionId)
+        let isCharacterSession = activeBinding?.mode == .characterChat
+        let activeCharacter = isCharacterSession ? studioStore.characterById(activeBinding?.characterId) : nil
 
         if message.role == .user {
-            let isEditing = editingMessageId == message.id
+            let isEditing = !isCharacterSession && editingMessageId == message.id
             VStack(alignment: .trailing, spacing: 6) {
                 if !message.files.isEmpty {
                     userFilesStrip(message.files)
@@ -1207,6 +1481,7 @@ struct ChatView: View {
                         }
                     }
 
+                    if !isCharacterSession {
                     HStack(spacing: 8) {
                         BranchSwitcherView(versionInfo: versionInfo) { targetId in
                             chatStore.selectVersion(messageId: targetId)
@@ -1239,15 +1514,62 @@ struct ChatView: View {
                             .buttonStyle(NuwaTactileButtonStyle())
                         }
                     }
+                    }
                 }
             }
+        } else if isCharacterSession {
+            let reply = ReplyPresentation(message)
+            CharacterIMMessageRowView(
+                message: message,
+                reply: reply,
+                character: activeCharacter,
+                fontSize: settings.effectiveChatFontSize,
+                locale: settings.locale,
+                isLast: isLast,
+                isGenerating: chatStore.isActiveSessionGenerating,
+                searchBlinkQuery: searchBlinkMessageId == message.id ? searchBlinkQuery : nil,
+                searchBlinkToken: searchBlinkMessageId == message.id ? searchBlinkToken : 0,
+                onTapAvatar: {
+                    if let activeCharacter {
+                        dismissKeyboardAndPanels()
+                        characterStudioEditingCard = activeCharacter
+                        characterStudioCreateNew = false
+                        characterStudioAttachGroupId = nil
+                        showCharacterStudio = true
+                    }
+                },
+                onCopyText: { copied in
+                    UIPasteboard.general.string = copied
+                    chatStore.showToast(L10n.t("copied", locale: settings.locale))
+                },
+                onRetry: {
+                    requestRegenerate(messageId: message.id, isLast: isLast)
+                },
+                onOpenSources: { items, hiIdx in
+                    searchPanelHighlightIndex = hiIdx
+                    searchPanelResults = items
+                }
+            )
         } else {
             let refused = message.stopReason == "refusal"
             let reply = ReplyPresentation(message)
             let displayText = reply.answer
             let compactingBeforeReply = isLast && message.isStreaming && compactingProgress != nil && displayText.isEmpty && reply.steps.isEmpty
+            let charCalls = studioStore.invocationsByMessageId[message.id.uuidString] ?? []
 
             VStack(alignment: .leading, spacing: 10) {
+                if !charCalls.isEmpty {
+                    CharacterInvocationTimelineView(
+                        records: charCalls,
+                        extractingCharacterId: studioStore.extractingMemoryCharacterId
+                    ) { rec in
+                        chatStore.extractCharacterMemoriesFromActiveSession(
+                            characterId: rec.characterId,
+                            transcriptOverride: "【情境】\(rec.promptToCharacter)\n【\(rec.characterName)回应】\(rec.characterReply)",
+                            settings: settings
+                        )
+                    }
+                }
                 if let recalled = message.recalledMemory, !recalled.roundNumbers.isEmpty {
                     HStack(spacing: 5) {
                         Image(systemName: "clock.arrow.circlepath")
@@ -1627,7 +1949,10 @@ struct ChatView: View {
         let eligible = !drawerOpen
             && !showSettings
             && !showContextMemory
+            && !showCharacterStudio
+            && !showProjectWorldbookSheet
             && exportingSessionTarget == nil
+            && exportingProjectGroupId == nil
             && !settings.showMigrationPrompt
             && previewImage == nil
             && chatStore.pendingIncomingFile == nil
@@ -1820,6 +2145,7 @@ private struct ChatDrawerLayout<Sidebar: View, Surface: View>: View {
             if shouldRenderSidebar {
                 sidebar
                     .frame(width: drawerWidth, height: size.height)
+                    .clipped()
                     .offset(x: wide ? 0 : (progress - 1) * parallax)
                     .opacity(wide ? 1 : (isSmooth ? 1 : (0.35 + 0.65 * Double(progress))))
                     .allowsHitTesting(open)
@@ -2138,7 +2464,8 @@ private final class LegacyDrawerPanHostProbeView: UIView, UIGestureRecognizerDel
             }
             if let scroll = current as? UIScrollView, scroll.isScrollEnabled {
                 let horizontalInsets = scroll.adjustedContentInset.left + scroll.adjustedContentInset.right
-                if scroll.contentSize.width + horizontalInsets > scroll.bounds.width + 1 {
+                if scroll.alwaysBounceHorizontal ||
+                    scroll.contentSize.width + horizontalInsets > scroll.bounds.width + 1 {
                     return false
                 }
             }
@@ -2195,12 +2522,17 @@ private struct ChatDrawerPan: UIGestureRecognizerRepresentable {
     func handleUIGestureRecognizerAction(_ pan: UIPanGestureRecognizer, context: Context) {
         let dx = context.converter.localTranslation?.x ?? 0
         switch pan.state {
-        case .began, .changed:
+        case .began:
+            context.coordinator.cancelSimultaneousScrollPans()
+            onChange(dx)
+        case .changed:
             onChange(dx)
         case .ended:
+            context.coordinator.clearSimultaneousScrollPans()
             let velocity = context.converter.localVelocity?.x ?? 0
             onEnd(dx, dx + velocity * 0.2)
         case .cancelled, .failed:
+            context.coordinator.clearSimultaneousScrollPans()
             onCancel()
         default:
             break
@@ -2208,12 +2540,30 @@ private struct ChatDrawerPan: UIGestureRecognizerRepresentable {
     }
 
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        private struct WeakScrollPan {
+            weak var recognizer: UIPanGestureRecognizer?
+        }
+
         let converter: CoordinateSpaceConverter
         var canBegin: (CGPoint, CGPoint) -> Bool
+        private var simultaneousScrollPans: [WeakScrollPan] = []
 
         init(converter: CoordinateSpaceConverter, canBegin: @escaping (CGPoint, CGPoint) -> Bool) {
             self.converter = converter
             self.canBegin = canBegin
+        }
+
+        func cancelSimultaneousScrollPans() {
+            for box in simultaneousScrollPans {
+                guard let pan = box.recognizer, pan.isEnabled else { continue }
+                pan.isEnabled = false
+                pan.isEnabled = true
+            }
+            simultaneousScrollPans.removeAll()
+        }
+
+        func clearSimultaneousScrollPans() {
+            simultaneousScrollPans.removeAll()
         }
 
         func gestureRecognizerShouldBegin(_ gesture: UIGestureRecognizer) -> Bool {
@@ -2223,6 +2573,7 @@ private struct ChatDrawerPan: UIGestureRecognizerRepresentable {
         }
 
         func gestureRecognizer(_ gesture: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            simultaneousScrollPans.removeAll()
             var view = touch.view
             while let current = view {
                 if current is UIControl || current is UITextField || (current as? UITextView)?.isEditable == true {
@@ -2245,7 +2596,13 @@ private struct ChatDrawerPan: UIGestureRecognizerRepresentable {
             _ gesture: UIGestureRecognizer,
             shouldRecognizeSimultaneouslyWith otherGesture: UIGestureRecognizer
         ) -> Bool {
-            otherGesture is UIPanGestureRecognizer && otherGesture.view is UIScrollView
+            if let scrollPan = otherGesture as? UIPanGestureRecognizer, scrollPan.view is UIScrollView {
+                if !simultaneousScrollPans.contains(where: { $0.recognizer === scrollPan }) {
+                    simultaneousScrollPans.append(WeakScrollPan(recognizer: scrollPan))
+                }
+                return true
+            }
+            return false
         }
     }
 }
@@ -2271,6 +2628,8 @@ private struct ChatHeaderView: View {
     @ObservedObject var settings: SettingsStore
     let hasMessages: Bool
     let sessionTitle: String
+    var isCharacterSession: Bool = false
+    var isCharacterTyping: Bool = false
     let contextStats: ContextStats?
     let compactProgress: CompactionProgress?
     let autoCompactEnabled: Bool
@@ -2304,23 +2663,32 @@ private struct ChatHeaderView: View {
 
             if hasMessages {
                 let displayTitle = sessionTitle.isEmpty ? L10n.t("untitledChat", locale: settings.locale) : sessionTitle
-                Text(displayTitle)
-                    .font(NuwaFont.navTitle(fontScale))
-                    .foregroundStyle(Color.nuwaLabelPrimary)
-                    .lineLimit(1)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .contentShape(Rectangle())
-                    .onTapGesture(count: 2, perform: onScrollToTop)
-                    .accessibilityIdentifier("nuwa.header.title")
-                    .accessibilityAction(named: Text(settings.locale == .enUS ? "Scroll to top" : "回到顶部"), onScrollToTop)
-                    .allowsHitTesting(!drawerModal)
-                    .accessibilityHidden(drawerModal)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(displayTitle)
+                        .font(NuwaFont.navTitle(fontScale))
+                        .foregroundStyle(Color.nuwaLabelPrimary)
+                        .lineLimit(1)
+                        .accessibilityIdentifier("nuwa.header.title")
+                    if isCharacterSession && isCharacterTyping {
+                        Text(settings.locale == .enUS ? "Typing..." : "对方正在输入...")
+                            .font(NuwaFont.badge(fontScale))
+                            .foregroundStyle(Color.nuwaLabelTertiary)
+                            .lineLimit(1)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+                .onTapGesture(count: 2, perform: onScrollToTop)
+                .accessibilityAction(named: Text(settings.locale == .enUS ? "Scroll to top" : "回到顶部"), onScrollToTop)
+                .allowsHitTesting(!drawerModal)
+                .accessibilityHidden(drawerModal)
             } else {
                 Spacer(minLength: 0)
             }
 
             HStack(spacing: 2) {
-                if let stats = contextStats,
+                if !isCharacterSession,
+                   let stats = contextStats,
                    stats.totalRounds >= 1 || !stats.activeCompactions.isEmpty || compactProgress != nil || autoCompactEnabled {
                     ContextStatusTriggerButton(
                         stats: stats,
@@ -2349,17 +2717,19 @@ private struct ChatHeaderView: View {
                 .accessibilityIdentifier("nuwa.header.ttsButton")
                 .accessibilityLabel("朗读开关")
 
-                Button(action: onCreateNewSession) {
-                    Image(systemName: "plus.bubble")
-                        .font(.system(size: 16, weight: .medium))
-                        .foregroundStyle(Color.nuwaLabelPrimary)
-                        .frame(width: 36, height: 36)
-                        .contentShape(Rectangle())
+                if !isCharacterSession {
+                    Button(action: onCreateNewSession) {
+                        Image(systemName: "plus.bubble")
+                            .font(.system(size: 16, weight: .medium))
+                            .foregroundStyle(Color.nuwaLabelPrimary)
+                            .frame(width: 36, height: 36)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.88))
+                    .keyboardShortcut("n", modifiers: .command)
+                    .accessibilityIdentifier("nuwa.header.newChatButton")
+                    .accessibilityLabel(L10n.t("newChat", locale: settings.locale))
                 }
-                .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.88))
-                .keyboardShortcut("n", modifiers: .command)
-                .accessibilityIdentifier("nuwa.header.newChatButton")
-                .accessibilityLabel(L10n.t("newChat", locale: settings.locale))
             }
             .padding(.horizontal, 4)
             .frame(height: 42)

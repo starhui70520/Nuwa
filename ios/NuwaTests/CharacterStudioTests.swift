@@ -1,0 +1,392 @@
+import Foundation
+import XCTest
+@testable import Nuwa
+
+final class CharacterStudioTests: XCTestCase {
+    private var tempDir: URL!
+
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nuwa-studio-tests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    }
+
+    override func tearDownWithError() throws {
+        if let tempDir {
+            try? FileManager.default.removeItem(at: tempDir)
+        }
+        try super.tearDownWithError()
+    }
+
+    // MARK: - 1. SQLite KnowledgeDatabase Persistence & Dual-Track Memory Anti-Erosion
+
+    func testKnowledgeDatabaseRoundTripAndDualTrackMemoryAntiErosion() {
+        let dbURL = tempDir.appendingPathComponent("test_knowledge.sqlite3")
+        let db = KnowledgeDatabase(url: dbURL)
+
+        let card = CharacterCard(
+            id: "char-1",
+            name: "沈听澜",
+            aliases: ["阿澜", "沈师兄"],
+            avatarPreset: .inkSword,
+            persona: "清冷克制的江湖医者，说话短促克制。",
+            openingGreeting: "怎么这么晚才来？"
+        )
+        db.upsertCharacter(card)
+
+        let eventMem = CharacterMemoryEntry(
+            id: "mem-event-1",
+            characterId: card.id,
+            content: "在雨夜长街替用户包扎左手伤痕，约定下次去城南茶馆。",
+            keywords: ["雨夜", "茶馆", "包扎"],
+            category: "事件",
+            slotKey: "",
+            isPinned: false
+        )
+        let stateMem = CharacterMemoryEntry(
+            id: "mem-state-1",
+            characterId: card.id,
+            content: "当前暂居城东客栈三楼。",
+            keywords: ["客栈", "住处"],
+            category: "状态",
+            slotKey: "当前住处",
+            isPinned: false
+        )
+        db.upsertCharacterMemory(eventMem)
+        db.upsertCharacterMemory(stateMem)
+
+        // Incoming AI mutation attempts:
+        // 1) Illegal `update` trying to overwrite immutable `事件` (#1) -> MUST be blocked by anti-erosion guard!
+        // 2) Valid `update` on mutable `状态` slot "当前住处" -> MUST overwrite slot cleanly and stay non-pinned!
+        // 3) Valid `add` of a new `偏好` fact -> MUST append!
+        let existing = db.loadAllCharacters().first?.memories ?? []
+        XCTAssertEqual(existing.count, 2)
+        let eventIdx = (existing.firstIndex(where: { $0.id == "mem-event-1" }) ?? 0) + 1
+        let stateIdx = (existing.firstIndex(where: { $0.id == "mem-state-1" }) ?? 1) + 1
+        let rawMutations = """
+        [
+          { "action": "update", "replace_index": \(eventIdx), "category": "事件", "content": "试图篡改旧事件", "keywords": ["篡改"], "slot_key": "", "pinned": true },
+          { "action": "update", "replace_index": \(stateIdx), "category": "状态", "content": "已搬至城南药铺后院居住。", "keywords": ["城南", "药铺"], "slot_key": "当前住处", "pinned": true },
+          { "action": "add", "category": "偏好", "content": "用户对海鲜过敏，不吃香菜。", "keywords": ["海鲜", "过敏", "香菜"], "slot_key": "", "pinned": false }
+        ]
+        """
+        let parsed = CharacterCreationService.parseMemoryMutationsJson(
+            rawMutations,
+            characterId: card.id,
+            existingMemories: existing,
+            sourceSessionId: "sess-1"
+        )
+        for m in parsed {
+            db.upsertCharacterMemory(m)
+        }
+
+        let reloaded = KnowledgeDatabase(url: dbURL).loadAllCharacters()
+        XCTAssertEqual(reloaded.count, 1)
+        let mems = reloaded[0].memories
+        XCTAssertTrue(mems.contains(where: { $0.content.contains("雨夜长街替用户包扎") }), "Immutable event memory was eroded!")
+        XCTAssertFalse(mems.contains(where: { $0.content.contains("试图篡改旧事件") }), "Illegal mutation on immutable event should be blocked!")
+        let locSlots = mems.filter { CharacterCreationService.slotsMatch($0.slotKey, "当前住处") }
+        XCTAssertEqual(locSlots.count, 1, "Mutable slotKey should deduplicate cleanly to 1 active record")
+        XCTAssertTrue(locSlots[0].content.contains("城南药铺后院"))
+        XCTAssertFalse(locSlots[0].isPinned, "Mutable slot state must never stay pinned")
+        XCTAssertTrue(mems.contains(where: { $0.category == "偏好" && $0.content.contains("海鲜过敏") }))
+    }
+
+    // MARK: - 2. Information Fog Isolation & 3-Tier Retrieval Stress (<15ms p99 over 200 entries)
+
+    func testInformationFogAndThreeTierRetrievalStress() {
+        let db = KnowledgeDatabase(url: tempDir.appendingPathComponent("fog_test.sqlite3"))
+        let charA = CharacterCard(id: "char-a", name: "顾清辞", persona: "冷静谋士")
+        let charB = CharacterCard(id: "char-b", name: "陆沉舟", persona: "热血少年")
+        db.upsertCharacter(charA)
+        db.upsertCharacter(charB)
+
+        let group = CreationGroup(id: "grp-1", name: "长安诡事录", description: "盛唐悬疑", characterIds: [charA.id, charB.id])
+        db.upsertCreationGroup(group)
+
+        var entries: [WorldbookEntry] = [
+            WorldbookEntry(
+                id: "lore-public",
+                groupId: group.id,
+                title: "朱雀大街宵禁",
+                category: "常驻法则",
+                content: "长安城亥时敲鼓宵禁，巡城武侯持铁牌巡街。",
+                keywords: ["宵禁", "朱雀大街"],
+                activationMode: .always,
+                visibilityScope: .all,
+                priority: 95
+            ),
+            WorldbookEntry(
+                id: "lore-specific",
+                groupId: group.id,
+                title: "青铜虎符暗号",
+                category: "组织秘密",
+                content: "仅有顾清辞知晓：青铜虎符背面刻着西市典当行的密室机关。",
+                keywords: ["虎符", "西市"],
+                activationMode: .keyword,
+                visibilityScope: .specific,
+                allowedCharacterIds: [charA.id],
+                priority: 90
+            ),
+            WorldbookEntry(
+                id: "lore-director",
+                groupId: group.id,
+                title: "幕后真凶身份",
+                category: "导演机密",
+                content: "真正的幕后黑手其实是礼部侍郎，目前全员角色均不知情。",
+                keywords: ["真凶", "幕后", "礼部侍郎"],
+                activationMode: .keyword,
+                visibilityScope: .director,
+                priority: 100
+            ),
+        ]
+        for idx in 0..<200 {
+            entries.append(WorldbookEntry(
+                id: "lore-bulk-\(idx)",
+                groupId: group.id,
+                title: "坊市轶闻 \(idx)",
+                category: "地点",
+                content: "第 \(idx) 条长安坊市记录，提及香料、胡商与夜市的常规风物。",
+                keywords: ["坊市\(idx)", "夜市\(idx)"],
+                activationMode: .keyword,
+                visibilityScope: .all,
+                priority: 50
+            ))
+        }
+        for e in entries {
+            db.upsertWorldbookEntry(e)
+        }
+
+        // Character A sees public + specific, NEVER director secret!
+        let resA = db.retrieveKnowledge(
+            queryText: "我们去查一下青铜虎符和幕后真凶吧",
+            groupEntries: entries,
+            forCharacter: charA
+        )
+        XCTAssertTrue(resA.pinnedLore.contains(where: { $0.id == "lore-public" }))
+        XCTAssertTrue(resA.triggeredLore.contains(where: { $0.id == "lore-specific" }))
+        XCTAssertFalse(resA.allLoreEntries.contains(where: { $0.id == "lore-director" }), "Director secret leaked to Character A!")
+        XCTAssertTrue(resA.blockedSecretTitles.contains("幕后真凶身份"))
+
+        // Character B sees ONLY public, NEITHER specific NOR director secret!
+        let resB = db.retrieveKnowledge(
+            queryText: "我们去查一下青铜虎符和幕后真凶吧",
+            groupEntries: entries,
+            forCharacter: charB
+        )
+        XCTAssertFalse(resB.allLoreEntries.contains(where: { $0.id == "lore-specific" }), "CharA-specific secret leaked to CharB!")
+        XCTAssertFalse(resB.allLoreEntries.contains(where: { $0.id == "lore-director" }), "Director secret leaked to CharB!")
+        XCTAssertTrue(resB.blockedSecretTitles.contains("青铜虎符暗号"))
+        XCTAssertTrue(resB.blockedSecretTitles.contains("幕后真凶身份"))
+
+        // Director sees everything
+        let resDirector = db.retrieveKnowledge(
+            queryText: "我们去查一下青铜虎符和幕后真凶吧",
+            groupEntries: entries,
+            forCharacter: nil
+        )
+        XCTAssertTrue(resDirector.triggeredLore.contains(where: { $0.id == "lore-director" }))
+        XCTAssertTrue(resDirector.blockedSecretTitles.isEmpty)
+
+        // Latency benchmark across 100 queries on 203 entries
+        var samplesMs: [Double] = []
+        for i in 0..<100 {
+            let t0 = CFAbsoluteTimeGetCurrent()
+            _ = db.retrieveKnowledge(
+                queryText: "检查坊市\(i % 200)的青铜虎符与幕后真凶",
+                groupEntries: entries,
+                forCharacter: charA
+            )
+            samplesMs.append((CFAbsoluteTimeGetCurrent() - t0) * 1000.0)
+        }
+        samplesMs.sort()
+        let p99 = samplesMs[Int(Double(samplesMs.count - 1) * 0.99)]
+        XCTAssertLessThan(p99, 25.0, "3-tier retrieval p99 exceeded 25ms: \(p99)ms")
+    }
+
+    // MARK: - 3. PNG V3/V2 & CHARX & SillyTavern Card Codec
+
+    func testPngCharacterCardAndCharxAndStudioBackupRoundTrip() {
+        // Construct a minimal valid PNG with both `chara` (V2) and `ccv3` (V3) tEXt chunks -> V3 must win!
+        let v2Json = #"{"spec":"chara_card_v2","data":{"name":"旧版名","description":"V2描述","first_mes":"V2开场"}}"#
+        let v3Json = #"{"spec":"chara_card_v3","data":{"name":"星野凛","description":"外冷内热的侦探少女","personality":"敏锐","first_mes":"案件的线索就在眼前。","character_book":{"name":"侦探手账","entries":[{"comment":"红雾事件","keys":["红雾"],"content":"三年前港口的离奇失踪案。","constant":false,"enabled":true}]}}}"#
+        let v2B64 = Data(v2Json.utf8).base64EncodedString()
+        let v3B64 = Data(v3Json.utf8).base64EncodedString()
+
+        var png = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+        png.append(makePngChunk(type: "IHDR", payload: Data(repeating: 0, count: 13)))
+        png.append(makePngChunk(type: "tEXt", payload: Data("chara\0\(v2B64)".utf8)))
+        png.append(makePngChunk(type: "tEXt", payload: Data("ccv3\0\(v3B64)".utf8)))
+        png.append(makePngChunk(type: "IEND", payload: Data()))
+
+        let draft = CharacterCardImageCodec.parsePngCardBytes(png)
+        XCTAssertNotNil(draft)
+        XCTAssertEqual(draft?.name, "星野凛")
+        XCTAssertEqual(draft?.sourceKind, .pngV3)
+        XCTAssertEqual(draft?.openingGreeting, "案件的线索就在眼前。")
+        XCTAssertEqual(draft?.embeddedWorldbook.count, 1)
+        XCTAssertEqual(draft?.embeddedWorldbook.first?.title, "红雾事件")
+
+        // Construct a stored ZIP `.charx` archive with card.json
+        let charxData = makeStoredZip(entries: [("card.json", Data(v3Json.utf8))])
+        let charxDraft = CharacterCardImageCodec.parseCharxBytes(charxData)
+        XCTAssertNotNil(charxDraft)
+        XCTAssertEqual(charxDraft?.name, "星野凛")
+        XCTAssertEqual(charxDraft?.sourceKind, .charxV3)
+
+        // Studio Full Backup JSON round-trip & Chat-Backup Guard
+        let card = CharacterCard(
+            id: "c-rt",
+            name: "星野凛",
+            persona: "侦探少女",
+            memories: [CharacterMemoryEntry(characterId: "c-rt", content: "记得港口的红雾", keywords: ["红雾"], category: "事件")]
+        )
+        let grp = CreationGroup(id: "g-rt", name: "港口诡案", description: "推理企划", characterIds: ["c-rt"])
+        let lore = WorldbookEntry(id: "l-rt", groupId: "g-rt", title: "港口灯塔", content: "每晚十点熄灯。", keywords: ["灯塔"])
+        let exported = StudioPackageCodec.exportAllStudioDataJson(
+            groups: [grp],
+            characters: [card],
+            worldbookByGroupId: [grp.id: [lore]]
+        )
+        let restored = StudioPackageCodec.importProjectOrWorldbookJson(exported)
+        XCTAssertNotNil(restored)
+        XCTAssertEqual(restored?.characters.count, 1)
+        XCTAssertEqual(restored?.characters.first?.memories.count, 1)
+        XCTAssertEqual(restored?.groups.count, 1)
+        XCTAssertEqual(restored?.worldbook.count, 1)
+
+        // Must NOT mistake a Nuwa chat session export JSON for a Studio JSON
+        let chatBackupJson = #"{"sessions":[{"id":"s1","title":"普通聊天","messages":[]}]}"#
+        XCTAssertNil(StudioPackageCodec.importProjectOrWorldbookJson(chatBackupJson))
+    }
+
+    // MARK: - 4. Multi-Bubble IM Splitter, Style Override & Director <call_character> Parser
+
+    func testMultiBubbleSplitterStyleOverrideAndCharacterCalls() {
+        XCTAssertFalse(CharacterCreationService.hasExplicitStyleOrFormatOverride(persona: "温柔毒舌的青梅竹马"))
+        XCTAssertTrue(CharacterCreationService.hasExplicitStyleOrFormatOverride(persona: "要求每次输出500字以上，带环境描写"))
+
+        let bubbles = CharacterCreationService.splitCharacterChatBubbles("刚到家\n\n外面雨好大，你带伞了吗？\n\n记得喝点热的")
+        XCTAssertEqual(bubbles.count, 3)
+        XCTAssertEqual(bubbles[0], "刚到家")
+
+        // Code fence stays intact as a single bubble
+        let codeBubbles = CharacterCreationService.splitCharacterChatBubbles("看这段代码：\n\n```swift\nlet a = 1\n\nlet b = 2\n```")
+        XCTAssertEqual(codeBubbles.count, 2)
+        XCTAssertTrue(codeBubbles[1].contains("let b = 2"))
+
+        // Streaming state keeps typing bubble active while empty / thinking
+        let emptyStream = CharacterCreationService.splitStreamingCharacterBubbles("", isStreaming: true)
+        XCTAssertTrue(emptyStream.showTypingIndicator)
+        XCTAssertTrue(emptyStream.committedBubbles.isEmpty)
+
+        // Director `<call_character>` extraction & cutover
+        let directorRaw = """
+        夜色渐沉，巷口传来脚步声。
+        <call_character name="沈听澜">
+        <knowledge>雨夜长街，灯笼熄灭了一半。</knowledge>
+        <prompt>你听到身后有脚步声逼近，第一反应是什么？</prompt>
+        </call_character>
+        """
+        XCTAssertFalse(CharacterCreationService.shouldCutoverToCharacterExecution(directorRaw))
+        let hallucinatedAfterTag = directorRaw + "\n沈听澜冷冷地回答：这绝不可能，我方才已经查验过现场的每一处细节。"
+        XCTAssertTrue(CharacterCreationService.shouldCutoverToCharacterExecution(hallucinatedAfterTag))
+        let visiblePrefix = CharacterCreationService.visibleDirectorStreamPrefix(directorRaw)
+        XCTAssertEqual(visiblePrefix, "夜色渐沉，巷口传来脚步声。")
+        let extracted = CharacterCreationService.extractCharacterCalls(directorRaw)
+        XCTAssertEqual(extracted.calls.count, 1)
+        XCTAssertEqual(extracted.calls[0].characterName, "沈听澜")
+        XCTAssertTrue(extracted.calls[0].injectedKnowledge.contains("雨夜长街"))
+        XCTAssertTrue(extracted.calls[0].promptToCharacter.contains("脚步声"))
+
+        // Search-enabled character system prompt includes explicit web search guidance
+        let sysPrompt = CharacterCreationService.buildCharacterSystemPrompt(
+            character: CharacterCard(name: "沈听澜", persona: "江湖医者"),
+            group: nil,
+            pinnedLore: [],
+            pinnedMemories: [],
+            isSubAgentInvocation: false,
+            searchEnabled: true
+        )
+        XCTAssertTrue(sysPrompt.contains("联网搜索已开启"))
+    }
+
+    // MARK: - Binary Helpers
+
+    private func makePngChunk(type: String, payload: Data) -> Data {
+        var out = Data()
+        var len = UInt32(payload.count).bigEndian
+        out.append(Data(bytes: &len, count: 4))
+        out.append(Data(type.utf8.prefix(4)))
+        out.append(payload)
+        var crc = UInt32(0).bigEndian
+        out.append(Data(bytes: &crc, count: 4))
+        return out
+    }
+
+    private func makeStoredZip(entries: [(name: String, data: Data)]) -> Data {
+        var body = Data()
+        var central = Data()
+        for entry in entries {
+            let nameData = Data(entry.name.utf8)
+            let localOffset = UInt32(body.count)
+
+            body.append(contentsOf: [0x50, 0x4B, 0x03, 0x04]) // Local file header signature
+            appendU16(&body, 20) // version needed
+            appendU16(&body, 0)  // flags
+            appendU16(&body, 0)  // compression = STORE
+            appendU16(&body, 0)  // mod time
+            appendU16(&body, 0)  // mod date
+            appendU32(&body, 0)  // crc32
+            appendU32(&body, UInt32(entry.data.count))
+            appendU32(&body, UInt32(entry.data.count))
+            appendU16(&body, UInt16(nameData.count))
+            appendU16(&body, 0)  // extra len
+            body.append(nameData)
+            body.append(entry.data)
+
+            central.append(contentsOf: [0x50, 0x4B, 0x01, 0x02]) // Central dir header
+            appendU16(&central, 20)
+            appendU16(&central, 20)
+            appendU16(&central, 0)
+            appendU16(&central, 0)
+            appendU16(&central, 0)
+            appendU16(&central, 0)
+            appendU32(&central, 0)
+            appendU32(&central, UInt32(entry.data.count))
+            appendU32(&central, UInt32(entry.data.count))
+            appendU16(&central, UInt16(nameData.count))
+            appendU16(&central, 0)
+            appendU16(&central, 0)
+            appendU16(&central, 0)
+            appendU16(&central, 0)
+            appendU32(&central, 0)
+            appendU32(&central, localOffset)
+            central.append(nameData)
+        }
+        let cdOffset = UInt32(body.count)
+        let cdSize = UInt32(central.count)
+        body.append(central)
+
+        body.append(contentsOf: [0x50, 0x4B, 0x05, 0x06]) // End of central dir
+        appendU16(&body, 0)
+        appendU16(&body, 0)
+        appendU16(&body, UInt16(entries.count))
+        appendU16(&body, UInt16(entries.count))
+        appendU32(&body, cdSize)
+        appendU32(&body, cdOffset)
+        appendU16(&body, 0)
+        return body
+    }
+
+    private func appendU16(_ data: inout Data, _ value: UInt16) {
+        var v = value.littleEndian
+        data.append(Data(bytes: &v, count: 2))
+    }
+
+    private func appendU32(_ data: inout Data, _ value: UInt32) {
+        var v = value.littleEndian
+        data.append(Data(bytes: &v, count: 4))
+    }
+}

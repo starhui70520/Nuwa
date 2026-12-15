@@ -4,6 +4,7 @@ import { createRequire } from 'node:module'
 import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { randomUUID } from 'node:crypto'
+import { deflateSync, deflateRawSync } from 'node:zlib'
 
 const harmonyDir = fileURLToPath(new URL('../', import.meta.url))
 const repoRoot = fileURLToPath(new URL('../../', import.meta.url))
@@ -26,6 +27,7 @@ async function bundleHarmonyModules(tempDir) {
   await mkdir(shimDir, { recursive: true })
 
   await writeFile(join(shimDir, 'kit-arkts.js'), `
+    import { randomUUID as nodeRandomUUID } from 'node:crypto';
     export const url = {
       URL: {
         parseURL(raw) {
@@ -44,7 +46,7 @@ async function bundleHarmonyModules(tempDir) {
           return { decodeToString: (buf) => dec.decode(buf) };
         },
       },
-      generateRandomUUID: () => '${randomUUID()}',
+      generateRandomUUID: () => nodeRandomUUID(),
       Base64Helper: class Base64Helper {
         encodeToStringSync(bytes) { return Buffer.from(bytes).toString('base64'); }
         decodeSync(str) { return new Uint8Array(Buffer.from(str, 'base64')); }
@@ -53,6 +55,7 @@ async function bundleHarmonyModules(tempDir) {
   `)
 
   const noopKit = `
+    import { inflateSync as nodeInflateSync, inflateRawSync as nodeInflateRawSync } from 'node:zlib';
     const handler = { get: (_, prop) => (typeof prop === 'symbol' ? undefined : new Proxy(() => ({}), handler)) };
     const proxy = new Proxy({}, handler);
     export const http = proxy;
@@ -64,7 +67,51 @@ async function bundleHarmonyModules(tempDir) {
     export const preferences = proxy;
     export const uniformTypeDescriptor = proxy;
     export const image = proxy;
-    export const zlib = proxy;
+    export const zlib = {
+      ReturnStatus: { OK: 0, STREAM_END: 1, DATA_ERROR: -3 },
+      CompressFlushMode: { NO_FLUSH: 0, SYNC_FLUSH: 2, FINISH: 4 },
+      async createZip() {
+        let winBits = 15;
+        let outData = null;
+        let outOffset = 0;
+        let lastStream = { availableIn: 0, availableOut: 0 };
+        return {
+          async inflateInit2(stream, windowBits) {
+            winBits = windowBits;
+            outData = null;
+            outOffset = 0;
+            lastStream = stream || { availableIn: 0, availableOut: 0 };
+            return 0;
+          },
+          async inflate(stream) {
+            if (outData === null) {
+              const inputBuf = Buffer.from(stream.nextIn || new ArrayBuffer(0), 0, stream.availableIn || 0);
+              outData = winBits < 0 ? nodeInflateRawSync(inputBuf) : nodeInflateSync(inputBuf);
+              outOffset = 0;
+              stream.availableIn = 0;
+            }
+            const dst = new Uint8Array(stream.nextOut);
+            const cap = stream.availableOut || dst.length;
+            const remaining = outData.length - outOffset;
+            const take = Math.min(cap, remaining);
+            if (take > 0) {
+              dst.set(outData.subarray(outOffset, outOffset + take), 0);
+              outOffset += take;
+            }
+            stream.availableOut = cap - take;
+            lastStream = stream;
+            return outOffset >= outData.length ? 1 : 0;
+          },
+          async getZStream() {
+            return lastStream;
+          },
+          async inflateEnd() {
+            outData = null;
+            return 0;
+          },
+        };
+      },
+    };
     export const statfs = proxy;
     export const deviceInfo = { sdkApiVersion: 26, deviceType: 'phone' };
     export const BusinessError = Error;
@@ -116,6 +163,29 @@ async function bundleHarmonyModules(tempDir) {
       extractNativeWordXmlPlainText,
       extractDocxPlainTextFromZipBytes,
     } from ${JSON.stringify(join(nativeDir, 'NativeBackupZip.ets'))};
+    export {
+      createEmptyStudioSnapshot,
+      upsertCharacterInSnapshot,
+      upsertMemoryInSnapshot,
+      upsertGroupInSnapshot,
+      upsertWorldbookInSnapshot,
+      parseMemoryMutationsJson,
+      memorySlotsMatch,
+      retrieveLocalKnowledge,
+      hasExplicitStyleOrFormatOverride,
+      splitCharacterChatBubbles,
+      splitStreamingCharacterBubbles,
+      buildCharacterSystemPrompt,
+      extractCharacterCalls,
+      visibleDirectorStreamPrefix,
+      shouldCutoverToCharacterExecution,
+      parsePngCardBytes,
+      parseCharxBytes,
+      exportAllStudioDataJson,
+      exportProjectPackageJson,
+      importProjectOrWorldbookJson,
+      importStudioPayloadIntoSnapshot,
+    } from ${JSON.stringify(join(nativeDir, 'NativeCharacterStudio.ets'))};
   `)
 
   const outFile = 'harmony-perf-bundle.mjs'
@@ -706,6 +776,160 @@ async function runSuite() {
         `proj200Rounds500x(docs=${carriedDocs},imgs=${carriedImgs}) p50=${projP50.toFixed(3)}ms p99=${projP99.toFixed(3)}ms | wordXml600KB200x p50=${xmlP50.toFixed(3)}ms p99=${xmlP99.toFixed(3)}ms`,
         true,
         { projP50Ms: Number(projP50.toFixed(3)), projP99Ms: Number(projP99.toFixed(3)), xmlP50Ms: Number(xmlP50.toFixed(3)), xmlP99Ms: Number(xmlP99.toFixed(3)) },
+      )
+    }
+
+    // -------------------------------------------------------------------------
+    // Benchmark 10: HarmonyOS Character Studio, Dual-Track Memory, Information Fog,
+    //               PNG/CHARX Lossless Card Codec & Multi-Bubble Stress (v0.4.2)
+    // -------------------------------------------------------------------------
+    {
+      let snap = mod.createEmptyStudioSnapshot()
+      const charA = {
+        id: 'char-a', name: '沈听澜', aliases: ['阿澜'], avatarPreset: 'ink_sword',
+        personality: '', persona: '清冷克制的江湖医者', openingGreeting: '怎么这么晚才来？',
+        memories: [], createdAt: 1, updatedAt: 1,
+      }
+      const charB = {
+        id: 'char-b', name: '陆沉舟', aliases: [], avatarPreset: 'crimson_crown',
+        personality: '', persona: '热血少年', openingGreeting: '',
+        memories: [], createdAt: 1, updatedAt: 1,
+      }
+      snap = mod.upsertCharacterInSnapshot(snap, charA)
+      snap = mod.upsertCharacterInSnapshot(snap, charB)
+
+      // 1. Dual-Track Memory Anti-Erosion & Canonical SlotKey Deduplication
+      snap = mod.upsertMemoryInSnapshot(snap, {
+        id: 'mem-e1', characterId: 'char-a', content: '雨夜在城南替用户包扎左手。',
+        keywords: ['雨夜', '包扎'], category: '事件', slotKey: '', isPinned: false, createdAt: 1, updatedAt: 1,
+      })
+      snap = mod.upsertMemoryInSnapshot(snap, {
+        id: 'mem-s1', characterId: 'char-a', content: '暂居城东客栈。',
+        keywords: ['客栈'], category: '状态', slotKey: '当前住处', isPinned: false, createdAt: 2, updatedAt: 2,
+      })
+      const existingA = snap.characters.find((c) => c.id === 'char-a').memories
+      const eventIdx = existingA.findIndex((m) => m.id === 'mem-e1') + 1
+      const muts = mod.parseMemoryMutationsJson(JSON.stringify([
+        { action: 'update', replace_index: eventIdx, category: '事件', content: '试图篡改旧事件', keywords: ['篡改'], slot_key: '', pinned: true },
+        // Even with off-by-one replace_index pointing at immutable event, slot_key must route strictly to mutable slot!
+        { action: 'update', replace_index: eventIdx, category: '状态', content: '已搬至城南药铺后院。', keywords: ['药铺'], slot_key: '当前住处', pinned: true },
+        { action: 'add', category: '偏好', content: '用户对海鲜过敏。', keywords: ['海鲜'], slot_key: '', pinned: false },
+      ]), 'char-a', existingA, 's1')
+      for (const m of muts) snap = mod.upsertMemoryInSnapshot(snap, m)
+      const memsA = snap.characters.find((c) => c.id === 'char-a').memories
+      assert.ok(memsA.some((m) => m.content.includes('雨夜在城南替用户包扎')), 'Immutable event memory eroded!')
+      assert.ok(!memsA.some((m) => m.content.includes('试图篡改旧事件')), 'Anti-erosion guard failed!')
+      const locSlots = memsA.filter((m) => mod.memorySlotsMatch(m.slotKey, '当前住处'))
+      assert.equal(locSlots.length, 1, 'Mutable slotKey failed to deduplicate')
+      assert.ok(locSlots[0].content.includes('城南药铺后院'))
+      assert.equal(locSlots[0].isPinned, false, 'Mutable slot must not be pinned')
+
+      // 2. Information Fog + 3-Tier Retrieval Stress over 200 worldbook entries
+      const grp = { id: 'grp-1', name: '长安诡事录', description: '悬疑', characterIds: ['char-a', 'char-b'], createdAt: 1, updatedAt: 1 }
+      snap = mod.upsertGroupInSnapshot(snap, grp)
+      const loreEntries = [
+        { id: 'l-pub', groupId: 'grp-1', title: '朱雀宵禁', category: '法则', content: '亥时宵禁。', keywords: ['宵禁'], activationMode: 'always', visibilityScope: 'all', allowedCharacterIds: [], priority: 95, enabled: true, createdAt: 1, updatedAt: 1 },
+        { id: 'l-spec', groupId: 'grp-1', title: '青铜虎符暗号', category: '秘密', content: '仅沈听澜知晓西市密室。', keywords: ['虎符', '西市'], activationMode: 'keyword', visibilityScope: 'specific', allowedCharacterIds: ['char-a'], priority: 90, enabled: true, createdAt: 2, updatedAt: 2 },
+        { id: 'l-dir', groupId: 'grp-1', title: '幕后真凶', category: '机密', content: '礼部侍郎是幕后真凶。', keywords: ['真凶', '礼部侍郎'], activationMode: 'keyword', visibilityScope: 'director', allowedCharacterIds: [], priority: 100, enabled: true, createdAt: 3, updatedAt: 3 },
+      ]
+      for (let i = 0; i < 200; i++) {
+        loreEntries.push({
+          id: `l-bulk-${i}`, groupId: 'grp-1', title: `坊市轶闻${i}`, category: '地点',
+          content: `第${i}条长安坊市记录，涵盖夜市香料胡商风俗。`,
+          keywords: [`坊市${i}`, `夜市${i}`], activationMode: 'keyword', visibilityScope: 'all',
+          allowedCharacterIds: [], priority: 50, enabled: true, createdAt: 10 + i, updatedAt: 10 + i,
+        })
+      }
+      for (const e of loreEntries) snap = mod.upsertWorldbookInSnapshot(snap, e)
+
+      const cardA = snap.characters.find((c) => c.id === 'char-a')
+      const cardB = snap.characters.find((c) => c.id === 'char-b')
+      const rA = mod.retrieveLocalKnowledge('查青铜虎符与幕后真凶', '', loreEntries, cardA, 2800)
+      assert.ok(rA.triggeredLore.some((e) => e.id === 'l-spec'))
+      assert.ok(!rA.triggeredLore.some((e) => e.id === 'l-dir'), 'Director secret leaked to charA!')
+      assert.ok(rA.blockedSecretTitles.includes('幕后真凶'))
+      const rB = mod.retrieveLocalKnowledge('查青铜虎符与幕后真凶', '', loreEntries, cardB, 2800)
+      assert.ok(!rB.triggeredLore.some((e) => e.id === 'l-spec'), 'Specific secret leaked to charB!')
+      assert.ok(rB.blockedSecretTitles.includes('青铜虎符暗号'))
+
+      const retTimes = []
+      for (let i = 0; i < 200; i++) {
+        const t0 = performance.now()
+        mod.retrieveLocalKnowledge(`前往坊市${i}探查青铜虎符与幕后真凶`, '', loreEntries, cardA, 2800)
+        retTimes.push(performance.now() - t0)
+      }
+      retTimes.sort((a, b) => a - b)
+      const retP50 = percentileMs(retTimes, 0.50)
+      const retP99 = percentileMs(retTimes, 0.99)
+      assert.ok(retP99 < 10, `Harmony 3-tier knowledge retrieval p99 must stay <10ms (was ${retP99.toFixed(2)}ms)`)
+
+      // 3. PNG zTXt + tEXt V3/V2 & CHARX Deflate ZIP Card Codec
+      const makeChunk = (type, payloadBuf) => {
+        const out = Buffer.alloc(12 + payloadBuf.length)
+        out.writeUInt32BE(payloadBuf.length, 0)
+        out.write(type, 4, 4, 'ascii')
+        payloadBuf.copy(out, 8)
+        return out
+      }
+      const v3CardJson = JSON.stringify({
+        spec: 'chara_card_v3',
+        data: {
+          name: '星野凛', description: '侦探少女', first_mes: '线索已经齐全。',
+          character_book: { name: '侦探手账', entries: [{ comment: '红雾事件', keys: ['红雾'], content: '港口失踪案。', enabled: true }] },
+        },
+      })
+      const ztxtPayload = Buffer.concat([Buffer.from('ccv3\0\0', 'latin1'), deflateSync(Buffer.from(Buffer.from(v3CardJson, 'utf8').toString('base64'), 'utf8'))])
+      const pngBytes = new Uint8Array(Buffer.concat([
+        Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+        makeChunk('IHDR', Buffer.alloc(13)),
+        makeChunk('zTXt', ztxtPayload),
+        makeChunk('IEND', Buffer.alloc(0)),
+      ]))
+      const pngDraft = await mod.parsePngCardBytes(pngBytes)
+      assert.ok(pngDraft && pngDraft.name === '星野凛' && pngDraft.embeddedWorldbook.length === 1, 'PNG zTXt V3 parse failed')
+
+      // CHARX deflated zip test
+      const rawDeflated = deflateRawSync(Buffer.from(v3CardJson, 'utf8'))
+      const nameBuf = Buffer.from('card.json', 'utf8')
+      const lfh = Buffer.alloc(30 + nameBuf.length)
+      lfh.writeUInt32LE(0x04034b50, 0); lfh.writeUInt16LE(20, 4); lfh.writeUInt16LE(8, 8)
+      lfh.writeUInt32LE(rawDeflated.length, 18); lfh.writeUInt32LE(Buffer.byteLength(v3CardJson), 22)
+      lfh.writeUInt16LE(nameBuf.length, 26); nameBuf.copy(lfh, 30)
+      const cdOffset = lfh.length + rawDeflated.length
+      const cd = Buffer.alloc(46 + nameBuf.length)
+      cd.writeUInt32LE(0x02014b50, 0); cd.writeUInt16LE(20, 4); cd.writeUInt16LE(20, 6); cd.writeUInt16LE(8, 10)
+      cd.writeUInt32LE(rawDeflated.length, 20); cd.writeUInt32LE(Buffer.byteLength(v3CardJson), 24)
+      cd.writeUInt16LE(nameBuf.length, 28); cd.writeUInt32LE(0, 42); nameBuf.copy(cd, 46)
+      const eocd = Buffer.alloc(22)
+      eocd.writeUInt32LE(0x06054b50, 0); eocd.writeUInt16LE(1, 8); eocd.writeUInt16LE(1, 10)
+      eocd.writeUInt32LE(cd.length, 12); eocd.writeUInt32LE(cdOffset, 16)
+      const charxBytes = new Uint8Array(Buffer.concat([lfh, rawDeflated, cd, eocd]))
+      const charxDraft = await mod.parseCharxBytes(charxBytes)
+      assert.ok(charxDraft && charxDraft.name === '星野凛', 'CHARX deflate ZIP parse failed')
+
+      // 4. Studio Full Backup Round-Trip + Multi-Bubble + Director <call_character>
+      const fullBackupJson = mod.exportAllStudioDataJson(snap)
+      const importedPayload = mod.importProjectOrWorldbookJson(fullBackupJson)
+      assert.ok(importedPayload && importedPayload.characters.length === 2 && importedPayload.groups.length === 1 && importedPayload.worldbook.length === 203)
+      assert.equal(mod.importProjectOrWorldbookJson(JSON.stringify({ sessions: [{ id: 's1', messages: [] }] })), undefined)
+
+      const bubbles = mod.splitCharacterChatBubbles('刚到家\n\n外面下雨了\n\n记得带伞')
+      assert.equal(bubbles.length, 3)
+      assert.equal(mod.hasExplicitStyleOrFormatOverride('温柔克制'), false)
+      assert.equal(mod.hasExplicitStyleOrFormatOverride('要求500字以上动作描写'), true)
+      const callXml = '夜雨滂沱。\n<call_character name="沈听澜"><knowledge>巷口灯灭</knowledge><prompt>听到脚步声怎么反应？</prompt></call_character>'
+      assert.equal(mod.shouldCutoverToCharacterExecution(callXml), false)
+      assert.equal(mod.shouldCutoverToCharacterExecution(callXml + '\n沈听澜冷冷开口：这绝不可能，我亲自检查过现场的每一寸角落。'), true)
+      assert.equal(mod.visibleDirectorStreamPrefix(callXml), '夜雨滂沱。')
+      const callsRes = mod.extractCharacterCalls(callXml)
+      assert.equal(callsRes.calls.length, 1)
+      assert.equal(callsRes.calls[0].characterName, '沈听澜')
+
+      record(
+        'Fix#10 CharacterStudioParity',
+        `203LoreRetrieval200x p50=${retP50.toFixed(3)}ms p99=${retP99.toFixed(3)}ms | DualTrack+Fog+PNG(zTXt)+CHARX(Deflate)+Backup+MultiBubble OK`,
+        true,
+        { retP50Ms: Number(retP50.toFixed(3)), retP99Ms: Number(retP99.toFixed(3)) },
       )
     }
 
