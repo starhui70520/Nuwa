@@ -114,7 +114,7 @@ final class CharacterStudioTests: XCTestCase {
                 content: "长安城亥时敲鼓宵禁，巡城武侯持铁牌巡街。",
                 keywords: ["宵禁", "朱雀大街"],
                 activationMode: .always,
-                visibilityScope: .all,
+                visibilityScope: .allCharacters,
                 priority: 95
             ),
             WorldbookEntry(
@@ -125,7 +125,7 @@ final class CharacterStudioTests: XCTestCase {
                 content: "仅有顾清辞知晓：青铜虎符背面刻着西市典当行的密室机关。",
                 keywords: ["虎符", "西市"],
                 activationMode: .keyword,
-                visibilityScope: .specific,
+                visibilityScope: .specificCharacters,
                 allowedCharacterIds: [charA.id],
                 priority: 90
             ),
@@ -137,7 +137,7 @@ final class CharacterStudioTests: XCTestCase {
                 content: "真正的幕后黑手其实是礼部侍郎，目前全员角色均不知情。",
                 keywords: ["真凶", "幕后", "礼部侍郎"],
                 activationMode: .keyword,
-                visibilityScope: .director,
+                visibilityScope: .directorOnly,
                 priority: 100
             ),
         ]
@@ -150,7 +150,7 @@ final class CharacterStudioTests: XCTestCase {
                 content: "第 \(idx) 条长安坊市记录，提及香料、胡商与夜市的常规风物。",
                 keywords: ["坊市\(idx)", "夜市\(idx)"],
                 activationMode: .keyword,
-                visibilityScope: .all,
+                visibilityScope: .allCharacters,
                 priority: 50
             ))
         }
