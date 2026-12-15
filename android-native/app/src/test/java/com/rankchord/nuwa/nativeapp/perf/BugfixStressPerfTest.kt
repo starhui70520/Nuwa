@@ -703,8 +703,59 @@ class BugfixStressPerfTest {
      */
     @Test
     fun stress_characterDualTrackMemoryAndPromptAutoYield_throughput() {
-        val preset = com.rankchord.nuwa.nativeapp.data.EnemyOfMankindPreset.buildPayload()
-        val group = preset.group!!
+        val groupId = "grp_stress_synth"
+        val synthChars = (1..6).map { i ->
+            com.rankchord.nuwa.nativeapp.model.CharacterCard(
+                id = "char_synth_$i",
+                name = "测试角色$i",
+                aliases = listOf("角色$i", "代号$i"),
+                persona = "角色$i 的完整设定与说话语气，冷静沉着，重视承诺。",
+                openingGreeting = "你好，我是测试角色$i。",
+                memories = listOf(
+                    com.rankchord.nuwa.nativeapp.model.CharacterMemoryEntry(
+                        id = "m_synth_${i}_1",
+                        characterId = "char_synth_$i",
+                        category = "事件",
+                        content = "核心过往事件记录$i。",
+                        keywords = listOf("事件$i", "过往"),
+                        isPinned = true,
+                    ),
+                    com.rankchord.nuwa.nativeapp.model.CharacterMemoryEntry(
+                        id = "m_synth_${i}_2",
+                        characterId = "char_synth_$i",
+                        category = "状态",
+                        slotKey = "当前状态",
+                        content = "角色$i 当前正在旧城区巡查。",
+                        keywords = listOf("旧城区", "巡查"),
+                        isPinned = false,
+                    ),
+                ),
+            )
+        }
+        val synthLore = (1..14).map { i ->
+            com.rankchord.nuwa.nativeapp.model.WorldbookEntry(
+                id = "lore_synth_$i",
+                groupId = groupId,
+                title = "世界设定词条$i",
+                category = if (i > 12) "幕后真相" else "世界法则",
+                content = "测试世界书条目 $i：包含核心法则、道具机制与剧情线索。",
+                keywords = listOf("线索$i", "词条$i"),
+                activationMode = if (i <= 4) com.rankchord.nuwa.nativeapp.model.LoreActivationMode.ALWAYS else com.rankchord.nuwa.nativeapp.model.LoreActivationMode.KEYWORD,
+                visibilityScope = when {
+                    i == 14 -> com.rankchord.nuwa.nativeapp.model.LoreVisibilityScope.DIRECTOR_ONLY
+                    i >= 10 -> com.rankchord.nuwa.nativeapp.model.LoreVisibilityScope.SPECIFIC_CHARACTERS
+                    else -> com.rankchord.nuwa.nativeapp.model.LoreVisibilityScope.ALL_CHARACTERS
+                },
+                allowedCharacterIds = if (i >= 10 && i < 14) listOf("char_synth_1", "char_synth_2") else emptyList(),
+                priority = 90 - i,
+            )
+        }
+        val group = com.rankchord.nuwa.nativeapp.model.CreationGroup(
+            id = groupId,
+            name = "合成压测项目",
+            description = "用于性能压测的纯合成项目数据",
+            characterIds = synthChars.map { it.id },
+        )
         val existingMemories = (1..80).map { i ->
             com.rankchord.nuwa.nativeapp.model.CharacterMemoryEntry(
                 id = "mem_stress_$i",
@@ -744,7 +795,7 @@ class BugfixStressPerfTest {
         }
 
         // 2. 1v1 Live-Chat vs Auto-Yield vs Creation Novel Prompt Routing: 5,000 builds
-        val plainCard = preset.characters.first()
+        val plainCard = synthChars.first()
         val customCard = plainCard.copy(
             persona = plainCard.persona + "\n输出格式要求：每次回复200字以上，用*星号*写动作和心理描写。"
         )
@@ -780,7 +831,7 @@ class BugfixStressPerfTest {
                 else -> com.rankchord.nuwa.nativeapp.service.CharacterCreationService.buildCharacterSystemPrompt(
                     character = plainCard,
                     group = group,
-                    pinnedLore = preset.worldbook.take(4),
+                    pinnedLore = synthLore.take(4),
                     pinnedMemories = existingMemories.take(5),
                     activeStateMemories = existingMemories.takeLast(5),
                     isSubAgentInvocation = true,
@@ -790,9 +841,9 @@ class BugfixStressPerfTest {
             assertTrue(p.isNotEmpty())
         }
 
-        // 3. StudioPackageCodec export + import round-trip: warmup + 200x full EnemyOfMankindPreset (6 chars + 14 lore entries)
+        // 3. StudioPackageCodec export + import round-trip: warmup + 200x full 6-char + 14-lore package
         repeat(10) {
-            val j = com.rankchord.nuwa.nativeapp.service.StudioPackageCodec.exportProjectPackageJson(group, preset.characters, preset.worldbook)
+            val j = com.rankchord.nuwa.nativeapp.service.StudioPackageCodec.exportProjectPackageJson(group, synthChars, synthLore)
             com.rankchord.nuwa.nativeapp.service.StudioPackageCodec.importProjectOrWorldbookJson(j)
         }
         val codecNanos = ArrayList<Long>(200)
@@ -800,8 +851,8 @@ class BugfixStressPerfTest {
             val t0 = System.nanoTime()
             val json = com.rankchord.nuwa.nativeapp.service.StudioPackageCodec.exportProjectPackageJson(
                 group = group,
-                characters = preset.characters,
-                worldbook = preset.worldbook,
+                characters = synthChars,
+                worldbook = synthLore,
             )
             val parsed = com.rankchord.nuwa.nativeapp.service.StudioPackageCodec.importProjectOrWorldbookJson(json)
             codecNanos.add(System.nanoTime() - t0)

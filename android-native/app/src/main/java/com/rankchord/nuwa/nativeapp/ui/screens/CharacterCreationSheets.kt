@@ -102,7 +102,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.rankchord.nuwa.nativeapp.data.EnemyOfMankindPreset
 import com.rankchord.nuwa.nativeapp.model.CharacterAvatarPreset
 import com.rankchord.nuwa.nativeapp.model.CharacterCallStatus
 import com.rankchord.nuwa.nativeapp.model.CharacterCard
@@ -255,7 +254,6 @@ fun DrawerCharacterCreationSection(
     onOpenCreationGroupSheet: (CreationGroup?) -> Unit,
     onOpenNewInGroupChoice: (CreationGroup) -> Unit,
     onSelectSession: (String) -> Unit,
-    onSeedDemoProject: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val palette = LocalNuwaPalette.current
@@ -355,26 +353,23 @@ fun DrawerCharacterCreationSection(
                             lineHeight = 16.sp,
                         )
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Row(
+                            Box(
                                 modifier = Modifier
                                     .clip(CircleShape)
                                     .background(palette.brand)
-                                    .clickable(onClick = onSeedDemoProject)
+                                    .clickable { onCreateCharacter(null) }
                                     .padding(horizontal = 12.dp, vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(5.dp),
                             ) {
-                                Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = Color.White, modifier = Modifier.size(13.dp))
-                                Text("一键载入示例企划", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
+                                Text("+ 新建角色", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
                             }
                             Box(
                                 modifier = Modifier
                                     .clip(CircleShape)
                                     .border(0.75.dp, palette.controlBorder, CircleShape)
-                                    .clickable { onCreateCharacter(null) }
+                                    .clickable { onOpenCreationGroupSheet(null) }
                                     .padding(horizontal = 11.dp, vertical = 6.dp),
                             ) {
-                                Text("+ 新建角色", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = palette.labelPrimary)
+                                Text("+ 新建项目", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = palette.labelPrimary)
                             }
                         }
                     }
@@ -1466,7 +1461,7 @@ fun CharacterStudioSheet(
                         value = name,
                         onValueChange = { name = it },
                         label = { Text("角色名称（必填）") },
-                        placeholder = { Text("例如：沈清河") },
+                        placeholder = { Text("例如：林澈") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
@@ -1474,7 +1469,7 @@ fun CharacterStudioSheet(
                         value = aliasesRaw,
                         onValueChange = { aliasesRaw = it },
                         label = { Text("别名 / 触发称呼（选填，顿号分隔）") },
-                        placeholder = { Text("例如：沈帅、沈大人、不良帅") },
+                        placeholder = { Text("例如：小澈、阿澈") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
@@ -1817,7 +1812,6 @@ fun CreationGroupWorldbookSheet(
     onPreviewKnowledge: suspend (groupId: String, query: String, characterId: String?) -> KnowledgeRetrievalResult,
     onExportPackage: (String) -> Unit = {},
     onImportPackageUri: (Uri, String?) -> Unit = { _, _ -> },
-    onLoadSampleProject: () -> Unit = {},
 ) {
     val palette = LocalNuwaPalette.current
     val scrollRef = remember {
@@ -1853,8 +1847,6 @@ fun CreationGroupWorldbookSheet(
     // Dynamic default test query tailored to the current project's worldbook & cast
     val defaultSandboxQuery = remember(groupId, entries.size) {
         when {
-            groupId == EnemyOfMankindPreset.GROUP_ID ->
-                "忧人想起洛薇在铁笼里的过往与63亿人真相，艾莲诺拉和龙童辰贵正在追查匿名短信叛徒，神仓翡翠准备召唤天照，神在幕后观剧。"
             entries.isNotEmpty() -> {
                 val kws = entries.flatMap { it.keywords }.distinct().take(6)
                 if (kws.isNotEmpty()) "当前剧情提到了 ${kws.joinToString("、")}，看看各角色各自能回忆起什么设定？"
@@ -2007,7 +1999,7 @@ fun CreationGroupWorldbookSheet(
                         modifier = Modifier.weight(1f).verticalScroll(infoScrollState),
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        // Quick JSON Import / Export & Preset Row
+                        // Quick JSON Import / Export Row
                         FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -2038,30 +2030,13 @@ fun CreationGroupWorldbookSheet(
                                     Text("导出本项目 JSON", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = palette.labelPrimary)
                                 }
                             }
-                            if (liveGroup == null) {
-                                Row(
-                                    modifier = Modifier
-                                        .clip(CircleShape)
-                                        .background(palette.brand.copy(alpha = 0.14f))
-                                        .clickable {
-                                            onLoadSampleProject()
-                                            onDismiss()
-                                        }
-                                        .padding(horizontal = 11.dp, vertical = 6.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                ) {
-                                    Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = palette.brand, modifier = Modifier.size(14.dp))
-                                    Text("一键载入《与全人类为敌》企划", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = palette.brandText)
-                                }
-                            }
                         }
 
                         OutlinedTextField(
                             value = groupName,
                             onValueChange = { groupName = it },
                             label = { Text("项目名称（必填）") },
-                            placeholder = { Text("例如：《与全人类为敌 · 第一卷》") },
+                            placeholder = { Text("例如：我的长篇创作项目") },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth(),
                         )
@@ -2282,7 +2257,7 @@ fun CreationGroupWorldbookSheet(
                                     value = keywordsRaw,
                                     onValueChange = { keywordsRaw = it },
                                     label = { Text("触发关键词 / 别名（顿号分隔）") },
-                                    placeholder = { Text("例如：魂魄剥离、神器、取舍天秤") },
+                                    placeholder = { Text("例如：核心道具、组织名称、关键地点") },
                                     singleLine = true,
                                     modifier = Modifier.fillMaxWidth(),
                                 )
@@ -2863,10 +2838,7 @@ fun RoleCreationWelcomeOverlay(
                             .clickable { onOpenWorldbook(group) }
                             .padding(horizontal = 13.dp, vertical = 6.dp),
                     )
-                    if (group.id == EnemyOfMankindPreset.GROUP_ID && cast.size >= 2) {
-                        val sampleEom = "逃亡夜雨中，写一段 @高坂忧人 带着 @洛薇 躲避通缉时接到异响警报、同时远方 @龙童辰贵 正在追查使徒叛徒线索的对照场景，请先分别调用角色对话接口获取真实反应。"
-                        StarterPromptChip(text = "一键实测多角色调度：高坂忧人 × 洛薇 × 龙童辰贵", leadingIcon = Icons.Rounded.PlayArrow, onClick = { onFillStarterPrompt(sampleEom) })
-                    } else if (cast.size >= 2) {
+                    if (cast.size >= 2) {
                         val c1 = cast[0].name
                         val c2 = cast[1].name
                         val focusTopic = groupLore.firstOrNull { it.enabled }?.title ?: group.name

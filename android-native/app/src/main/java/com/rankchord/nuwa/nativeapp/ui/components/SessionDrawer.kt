@@ -285,7 +285,6 @@ fun SessionDrawer(
     onOpenNewInGroupChoice: (CreationGroup) -> Unit = {},
     onStartCreationSession: (String) -> Unit = {},
     onDeleteCreationGroup: (String) -> Unit = {},
-    onSeedDemoProject: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val palette = LocalNuwaPalette.current
@@ -828,34 +827,6 @@ fun SessionDrawer(
                                                 .padding(horizontal = 6.dp, vertical = 4.dp),
                                         )
                                     }
-                                }
-                            }
-                        }
-
-                        if (!isSearchMode && studioState.characters.isEmpty() && studioState.creationGroups.isEmpty()) {
-                            item(key = "__seed_demo_row__", contentType = "flat_demo_row") {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .heightIn(min = 42.dp)
-                                        .clip(RoundedCornerShape(12.dp))
-                                        .clickable(onClick = onSeedDemoProject)
-                                        .padding(horizontal = 12.dp, vertical = 8.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.AutoAwesome,
-                                        contentDescription = null,
-                                        tint = palette.brand,
-                                        modifier = Modifier.size(18.dp),
-                                    )
-                                    Text(
-                                        text = "载入《与全人类为敌 · 第一卷》企划",
-                                        fontSize = 14.sp,
-                                        fontWeight = FontWeight.Medium,
-                                        color = palette.brandText,
-                                    )
                                 }
                             }
                         }

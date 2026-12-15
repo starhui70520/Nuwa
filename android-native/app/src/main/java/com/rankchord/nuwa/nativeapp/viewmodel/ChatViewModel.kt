@@ -13,7 +13,6 @@ import androidx.lifecycle.viewModelScope
 import com.rankchord.nuwa.nativeapp.data.AppLogLevel
 import com.rankchord.nuwa.nativeapp.data.AppLogStore
 import com.rankchord.nuwa.nativeapp.data.ChatDatabase
-import com.rankchord.nuwa.nativeapp.data.EnemyOfMankindPreset
 import com.rankchord.nuwa.nativeapp.data.KnowledgeDatabase
 import com.rankchord.nuwa.nativeapp.data.LocationCatalog
 import com.rankchord.nuwa.nativeapp.data.SearchHit
@@ -3868,34 +3867,6 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
         viewModelScope.launch(Dispatchers.IO) {
             runCatching { knowledgeDb.deleteSessionBindings(ids) }
-        }
-    }
-
-    fun seedDemoCreationProject() {
-        viewModelScope.launch(Dispatchers.IO) {
-            val result = runCatching {
-                val group = EnemyOfMankindPreset.seedIntoDatabase(appContext, knowledgeDb)
-                val chars = knowledgeDb.loadAllCharacters()
-                val groups = knowledgeDb.loadAllCreationGroups()
-                val loreMap = knowledgeDb.loadAllWorldbookEntriesByGroup()
-                Triple(group, chars, groups to loreMap)
-            }
-            withContext(Dispatchers.Main) {
-                result.onSuccess { (group, chars, pair) ->
-                    val (groups, loreMap) = pair
-                    _creationStudioState.update { cur ->
-                        cur.copy(
-                            characters = chars,
-                            creationGroups = groups,
-                            worldbookByGroupId = loreMap,
-                        )
-                    }
-                    val loreCount = loreMap[group.id]?.size ?: 0
-                    showToast("已载入${group.name}（6 位原著角色卡 + $loreCount 条分级世界书）")
-                }.onFailure { err ->
-                    showToast("载入示范项目失败：${err.localizedMessage ?: "数据库初始化异常"}")
-                }
-            }
         }
     }
 

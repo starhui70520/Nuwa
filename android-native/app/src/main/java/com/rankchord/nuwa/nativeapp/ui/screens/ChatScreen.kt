@@ -816,9 +816,6 @@ fun ChatScreen(
                 onOpenNewInGroupChoice = { group ->
                     newInGroupChoiceTarget = group
                 },
-                onSeedDemoProject = {
-                    viewModel.seedDemoCreationProject()
-                },
                 modifier = Modifier.width(drawerWidthDp),
             )
         }
@@ -1251,9 +1248,6 @@ fun ChatScreen(
             onImportPackageUri = { uri, gid ->
                 viewModel.importStudioPackageFromUri(uri, targetGroupId = gid)
             },
-            onLoadSampleProject = {
-                viewModel.seedDemoCreationProject()
-            },
         )
     }
 }
@@ -1292,7 +1286,6 @@ private fun SessionDrawerHost(
     onStartCreationSession: (String) -> Unit,
     onOpenCreationGroupSheet: (CreationGroup?) -> Unit,
     onOpenNewInGroupChoice: (CreationGroup) -> Unit,
-    onSeedDemoProject: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val drawer by viewModel.drawerState.collectAsState()
@@ -1328,7 +1321,6 @@ private fun SessionDrawerHost(
         onOpenNewInGroupChoice = onOpenNewInGroupChoice,
         onStartCreationSession = onStartCreationSession,
         onDeleteCreationGroup = viewModel::deleteCreationGroup,
-        onSeedDemoProject = onSeedDemoProject,
         modifier = modifier,
     )
 }

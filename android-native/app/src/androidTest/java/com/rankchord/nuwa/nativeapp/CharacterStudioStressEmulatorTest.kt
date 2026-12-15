@@ -3,7 +3,6 @@ package com.rankchord.nuwa.nativeapp
 import android.util.Log
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
-import com.rankchord.nuwa.nativeapp.data.EnemyOfMankindPreset
 import com.rankchord.nuwa.nativeapp.data.KnowledgeDatabase
 import com.rankchord.nuwa.nativeapp.model.CharacterAvatarPreset
 import com.rankchord.nuwa.nativeapp.model.CharacterCard
@@ -144,18 +143,48 @@ class CharacterStudioStressEmulatorTest {
 
     @Test
     fun stress_hybridFts4RetrievalAndInformationFog_120LoreAnd300Queries() {
-        val preset = EnemyOfMankindPreset.buildPayload()
-        val group = preset.group!!
+        val groupId = "grp_stress_fts"
+        val charAlphaId = "char_stress_alpha"
+        val charBetaId = "char_stress_beta"
+        val group = CreationGroup(
+            id = groupId,
+            name = "FTS4 压测项目",
+            description = "用于信息迷雾与 FTS4 混合检索压测的纯合成项目",
+            characterIds = listOf(charAlphaId, charBetaId),
+        )
         kb.upsertCreationGroup(group)
-        for (c in preset.characters) {
-            kb.upsertCharacter(c)
-        }
-        for (w in preset.worldbook) {
-            kb.upsertWorldbookEntry(w)
-        }
+        kb.upsertCharacter(CharacterCard(id = charAlphaId, name = "甲号角色", persona = "冷静沉着。"))
+        kb.upsertCharacter(CharacterCard(id = charBetaId, name = "乙号角色", persona = "谨慎机敏。"))
+        kb.upsertWorldbookEntry(
+            WorldbookEntry(
+                id = "synth_secret_beta",
+                groupId = groupId,
+                title = "乙号专属机密",
+                category = "角色机密",
+                content = "旧港通道与背叛者调查记录，仅乙号知晓。",
+                keywords = listOf("旧港通道", "背叛者"),
+                activationMode = LoreActivationMode.KEYWORD,
+                visibilityScope = LoreVisibilityScope.SPECIFIC_CHARACTERS,
+                allowedCharacterIds = listOf(charBetaId),
+                priority = 90,
+            )
+        )
+        kb.upsertWorldbookEntry(
+            WorldbookEntry(
+                id = "synth_secret_director",
+                groupId = groupId,
+                title = "导演全局真相",
+                category = "剧透底牌",
+                content = "幕后真相与导演底牌测试记录，任何角色均不可知晓。",
+                keywords = listOf("幕后真相", "导演底牌"),
+                activationMode = LoreActivationMode.ALWAYS,
+                visibilityScope = LoreVisibilityScope.DIRECTOR_ONLY,
+                priority = 95,
+            )
+        )
 
-        // Add 106 extra synthetic worldbook entries (total = 120 entries) mixing ALL / SPECIFIC / DIRECTOR_ONLY
-        for (i in 1..106) {
+        // Add 118 extra synthetic worldbook entries (total = 120 entries) mixing ALL / SPECIFIC / DIRECTOR_ONLY
+        for (i in 1..118) {
             val scope = when {
                 i % 5 == 0 -> LoreVisibilityScope.DIRECTOR_ONLY
                 i % 3 == 0 -> LoreVisibilityScope.SPECIFIC_CHARACTERS
@@ -167,11 +196,11 @@ class CharacterStudioStressEmulatorTest {
                     groupId = group.id,
                     title = "世界线档案_$i",
                     category = if (scope == LoreVisibilityScope.DIRECTOR_ONLY) "剧透底牌" else "地点",
-                    content = "编号$i：旧港分区$i、使徒权能校验码、星历记录与角色行动约束说明（条目$i）。",
+                    content = "编号$i：旧港分区$i、校验码、星历记录与角色行动约束说明（条目$i）。",
                     keywords = if (i <= 12) listOf("档案$i", "旧港通道", "星历$i") else listOf("档案$i", "分区$i", "星历$i"),
                     activationMode = if (i <= 4) LoreActivationMode.ALWAYS else LoreActivationMode.KEYWORD,
                     visibilityScope = scope,
-                    allowedCharacterIds = if (scope == LoreVisibilityScope.SPECIFIC_CHARACTERS) listOf(EnemyOfMankindPreset.CHAR_ELEANORA) else emptyList(),
+                    allowedCharacterIds = if (scope == LoreVisibilityScope.SPECIFIC_CHARACTERS) listOf(charBetaId) else emptyList(),
                     priority = 40 + (i % 50),
                     enabled = true,
                 )
@@ -180,19 +209,19 @@ class CharacterStudioStressEmulatorTest {
 
         val allEntries = kb.loadAllWorldbookEntriesByGroup()[group.id].orEmpty()
         assertEquals(120, allEntries.size)
-        val yuto = kb.loadAllCharacters().first { it.id == EnemyOfMankindPreset.CHAR_YUTO }
-        val eleanora = kb.loadAllCharacters().first { it.id == EnemyOfMankindPreset.CHAR_ELEANORA }
+        val alpha = kb.loadAllCharacters().first { it.id == charAlphaId }
+        val beta = kb.loadAllCharacters().first { it.id == charBetaId }
 
         val queries = listOf(
-            "高坂忧人在公园遇到背叛者与旧港通道，想知道幕后真相和档案5",
-            "艾蕾诺拉与树在圣战委员会商讨使徒讨伐魔王计划，提及档案10",
-            "翠的掌机神器、朝绯的秘密与世界线档案15",
-            "纱久耶把黄铜钥匙和蓝白格子挂绳藏进书包，同时触发旧港通道",
-            "拉布的囚笼秘闻、档案20与导演底牌测试",
+            "甲号角色在公园遇到背叛者与旧港通道，想知道幕后真相和档案5",
+            "乙号角色在委员会商讨调查计划，提及档案10与旧港通道",
+            "星历记录、分区线索与世界线档案15",
+            "把黄铜钥匙和蓝白格子挂绳藏进书包，同时触发旧港通道",
+            "档案20与导演底牌测试",
         )
 
         // Warm up FTS4 page cache
-        kb.retrieveKnowledge(queries[0], groupEntries = allEntries, forCharacter = yuto)
+        kb.retrieveKnowledge(queries[0], groupEntries = allEntries, forCharacter = alpha)
 
         val queryNanos = ArrayList<Long>(300)
         var blockedHits = 0
@@ -200,14 +229,14 @@ class CharacterStudioStressEmulatorTest {
         for (i in 0 until 300) {
             val q = queries[i % queries.size]
             val targetChar = when (i % 3) {
-                0 -> yuto
-                1 -> eleanora
+                0 -> alpha
+                1 -> beta
                 else -> null // Director perspective
             }
             val t0 = System.nanoTime()
             val res = kb.retrieveKnowledge(
                 queryText = q,
-                recentContextText = "上一轮提到旧港通道与圣战法则。",
+                recentContextText = "上一轮提到旧港通道与校验码。",
                 groupEntries = allEntries,
                 forCharacter = targetChar,
                 maxTokenBudget = 2_800,
@@ -223,9 +252,9 @@ class CharacterStudioStressEmulatorTest {
                         entry.isVisibleToCharacter(targetChar.id),
                     )
                 }
-                assertFalse("DIRECTOR_ONLY eom_lore_14 must NEVER reach character ${targetChar.name}", allVisibleLore.any { it.id == "eom_lore_14" })
-                if (targetChar.id == EnemyOfMankindPreset.CHAR_YUTO) {
-                    assertFalse("Eleanora's secret eom_lore_12 must NEVER leak to Yuto", allVisibleLore.any { it.id == "eom_lore_12" })
+                assertFalse("DIRECTOR_ONLY secret must NEVER reach character ${targetChar.name}", allVisibleLore.any { it.id == "synth_secret_director" })
+                if (targetChar.id == charAlphaId) {
+                    assertFalse("Beta's secret must NEVER leak to Alpha", allVisibleLore.any { it.id == "synth_secret_beta" })
                 }
                 blockedHits += res.blockedSecretTitles.size
             }

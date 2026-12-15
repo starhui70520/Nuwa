@@ -1,9 +1,9 @@
 package com.rankchord.nuwa.nativeapp.service
 
-import com.rankchord.nuwa.nativeapp.data.EnemyOfMankindPreset
 import com.rankchord.nuwa.nativeapp.model.CharacterAvatarPreset
 import com.rankchord.nuwa.nativeapp.model.CharacterCard
 import com.rankchord.nuwa.nativeapp.model.CharacterMemoryEntry
+import com.rankchord.nuwa.nativeapp.model.CreationGroup
 import com.rankchord.nuwa.nativeapp.model.LoreActivationMode
 import com.rankchord.nuwa.nativeapp.model.LoreVisibilityScope
 import com.rankchord.nuwa.nativeapp.model.WorldbookEntry
@@ -239,11 +239,6 @@ class CharacterCreationServiceTest {
         assertFalse(mutations[0].isPinned)
         assertTrue(mutations[0].content.contains("残钟"))
 
-        // Verify eom_lore_08 no longer leaks Yuto's real name to Apostles
-        val preset = EnemyOfMankindPreset.buildPayload()
-        val parkLore = preset.worldbook.first { it.id == "eom_lore_08" }
-        assertFalse(parkLore.content.contains("高坂忧人"))
-
         // Verify mechanical loop-counter slots are dropped while companion slots normalize cleanly
         val companionRaw = """
             [
@@ -373,39 +368,71 @@ class CharacterCreationServiceTest {
     }
 
     @Test
-    fun studioPackageCodec_roundTripsEnemyOfMankindPresetAndImportsSillyTavernLorebook() {
-        val preset = EnemyOfMankindPreset.buildPayload()
-        val group = preset.group!!
-        assertEquals(6, preset.characters.size)
-        assertEquals(14, preset.worldbook.size)
-        assertTrue(preset.characters.all { it.openingGreeting.isNotBlank() })
+    fun studioPackageCodec_roundTripsSyntheticProjectPackageAndImportsSillyTavernLorebook() {
+        val groupId = "grp_codec_test"
+        val charA = CharacterCard(
+            id = "char_a",
+            name = "角色甲",
+            persona = "冷静敏锐的调查员。",
+            openingGreeting = "你好，线索已经整理好了。",
+            memories = listOf(
+                CharacterMemoryEntry(id = "m1", characterId = "char_a", category = "事件", content = "核心事件", isPinned = true),
+                CharacterMemoryEntry(id = "m2", characterId = "char_a", category = "状态", slotKey = "当前位置", content = "在旧城区", isPinned = false),
+            ),
+        )
+        val charB = CharacterCard(id = "char_b", name = "角色乙", persona = "机敏的同伴。", openingGreeting = "走吧。")
+        val charC = CharacterCard(id = "char_c", name = "角色丙", persona = "情报官。", openingGreeting = "情报到了。")
+        val charD = CharacterCard(id = "char_d", name = "角色丁", persona = "幕后观察者。", openingGreeting = "继续观察。")
+        val characters = listOf(charA, charB, charC, charD)
+        val group = CreationGroup(id = groupId, name = "合成企划测试", description = "测试导出导入与信息迷雾", characterIds = characters.map { it.id })
+        val sharedSecret = WorldbookEntry(
+            id = "lore_ab",
+            groupId = groupId,
+            title = "甲乙共享机密",
+            content = "只有甲和乙知道的秘密。",
+            visibilityScope = LoreVisibilityScope.SPECIFIC_CHARACTERS,
+            allowedCharacterIds = listOf(charA.id, charB.id),
+        )
+        val cSecret = WorldbookEntry(
+            id = "lore_cd",
+            groupId = groupId,
+            title = "丙丁共享机密",
+            content = "只有丙和丁知道的秘密。",
+            visibilityScope = LoreVisibilityScope.SPECIFIC_CHARACTERS,
+            allowedCharacterIds = listOf(charC.id, charD.id),
+        )
+        val directorSecret = WorldbookEntry(
+            id = "lore_dir",
+            groupId = groupId,
+            title = "导演底牌",
+            content = "全局隐藏真相。",
+            visibilityScope = LoreVisibilityScope.DIRECTOR_ONLY,
+        )
+        val worldbook = listOf(sharedSecret, cSecret, directorSecret)
 
-        // Verify Information Fog rules on Enemy of Mankind Vol 1
-        val cageSecret = preset.worldbook.first { it.id == "eom_lore_10" }
-        assertTrue(cageSecret.isVisibleToCharacter(EnemyOfMankindPreset.CHAR_YUTO))
-        assertTrue(cageSecret.isVisibleToCharacter(EnemyOfMankindPreset.CHAR_LOVE))
-        assertFalse(cageSecret.isVisibleToCharacter(EnemyOfMankindPreset.CHAR_TATSUKI))
-        assertFalse(cageSecret.isVisibleToCharacter(EnemyOfMankindPreset.CHAR_ELEANORA))
+        // Verify Information Fog rules
+        assertTrue(sharedSecret.isVisibleToCharacter(charA.id))
+        assertTrue(sharedSecret.isVisibleToCharacter(charB.id))
+        assertFalse(sharedSecret.isVisibleToCharacter(charC.id))
+        assertFalse(sharedSecret.isVisibleToCharacter(charD.id))
 
-        val traitorSecret = preset.worldbook.first { it.id == "eom_lore_12" }
-        assertTrue(traitorSecret.isVisibleToCharacter(EnemyOfMankindPreset.CHAR_ELEANORA))
-        assertTrue(traitorSecret.isVisibleToCharacter(EnemyOfMankindPreset.CHAR_TATSUKI))
-        assertFalse(traitorSecret.isVisibleToCharacter(EnemyOfMankindPreset.CHAR_YUTO))
+        assertTrue(cSecret.isVisibleToCharacter(charC.id))
+        assertTrue(cSecret.isVisibleToCharacter(charD.id))
+        assertFalse(cSecret.isVisibleToCharacter(charA.id))
 
-        val directorSecret = preset.worldbook.first { it.id == "eom_lore_14" }
-        for (c in preset.characters) {
+        for (c in characters) {
             assertFalse(directorSecret.isVisibleToCharacter(c.id))
         }
 
         // Round-trip Nuwa Studio Package JSON
-        val exported = StudioPackageCodec.exportProjectPackageJson(group, preset.characters, preset.worldbook)
+        val exported = StudioPackageCodec.exportProjectPackageJson(group, characters, worldbook)
         val reimported = StudioPackageCodec.importProjectOrWorldbookJson(exported)
         assertNotNull(reimported)
         assertEquals("nuwa", reimported!!.sourceFormat)
         assertEquals(group.name, reimported.group?.name)
-        assertEquals(6, reimported.characters.size)
-        assertEquals(14, reimported.worldbook.size)
-        assertEquals(preset.characters[0].openingGreeting, reimported.characters[0].openingGreeting)
+        assertEquals(4, reimported.characters.size)
+        assertEquals(3, reimported.worldbook.size)
+        assertEquals(charA.openingGreeting, reimported.characters[0].openingGreeting)
         assertEquals("状态", reimported.characters[0].memories[1].category)
 
         // SillyTavern World Info JSON import
