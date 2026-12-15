@@ -507,6 +507,18 @@ final class KnowledgeDatabase: @unchecked Sendable {
         upsertWorldbookLocked(entry)
     }
 
+    func upsertWorldbookEntries(_ entries: [WorldbookEntry]) {
+        guard !entries.isEmpty else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        openLocked()
+        beginTxLocked()
+        defer { commitTxLocked() }
+        for entry in entries {
+            upsertWorldbookLocked(entry)
+        }
+    }
+
     private func upsertWorldbookLocked(_ entry: WorldbookEntry) {
         guard let db else { return }
         var stmt: OpaquePointer?
@@ -774,7 +786,7 @@ final class KnowledgeDatabase: @unchecked Sendable {
         forCharacter: CharacterCard? = nil,
         maxTokenBudget: Int = 2800
     ) -> KnowledgeRetrievalResult {
-        let combinedScanLower = "\(queryText)\n\(recentContextText)".lowercased()
+        let combinedScanLower = "\(queryText)\n\(recentContextText)".lowercased() as NSString
         let enabledEntries = groupEntries.filter(\.enabled)
 
         var blockedSecrets: [String] = []
@@ -846,7 +858,7 @@ final class KnowledgeDatabase: @unchecked Sendable {
             }
         }
         if !triggeredLore.isEmpty && usedTokens < maxTokenBudget - 32 {
-            let firstHopLower = triggeredLore.map(\.content).joined(separator: "\n").lowercased()
+            let firstHopLower = triggeredLore.map(\.content).joined(separator: "\n").lowercased() as NSString
             for entry in keywordCandidates where !usedLoreIds.contains(entry.id) {
                 if usedTokens >= maxTokenBudget - 32 { break }
                 if Self.matchesLoreTriggers(entry, scanLower: firstHopLower) {
@@ -905,7 +917,7 @@ final class KnowledgeDatabase: @unchecked Sendable {
                 for mem in unpinnedMems {
                     let matchedKw = mem.keywords.contains { kw in
                         let c = kw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                        return c.count >= 2 && combinedScanLower.contains(c)
+                        return c.count >= 2 && Self.fastContains(combinedScanLower, c)
                     }
                     if matchedKw {
                         let tok = ContextCompaction.estimateTextTokens(mem.content)
@@ -1048,18 +1060,33 @@ final class KnowledgeDatabase: @unchecked Sendable {
         "一点", "这样", "那样", "这里", "那里", "其实", "应该", "需要", "可能", "一定", "非常", "然后", "继续",
     ]
 
-    private static func matchesLoreTriggers(_ entry: WorldbookEntry, scanLower: String) -> Bool {
-        let titleClean = entry.title
-            .components(separatedBy: titleStripCharset)
-            .joined(separator: " ")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-        if titleClean.count >= 2 && titleClean.count <= 16 && !titleClean.contains(" ") && scanLower.contains(titleClean) {
+    @inline(__always)
+    private static func fastContains(_ haystack: NSString, _ needle: String) -> Bool {
+        haystack.range(of: needle, options: .literal).location != NSNotFound
+    }
+
+    private static func cleanLoreTitle(_ raw: String) -> String {
+        var scalars = String.UnicodeScalarView()
+        scalars.reserveCapacity(raw.unicodeScalars.count)
+        for s in raw.unicodeScalars {
+            switch s {
+            case "【", "】", "[", "]", "《", "》", "(", ")", "（", "）":
+                scalars.append(" ")
+            default:
+                scalars.append(s)
+            }
+        }
+        return String(scalars).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    private static func matchesLoreTriggers(_ entry: WorldbookEntry, scanLower: NSString) -> Bool {
+        let titleClean = cleanLoreTitle(entry.title)
+        if titleClean.count >= 2 && titleClean.count <= 16 && !titleClean.contains(" ") && fastContains(scanLower, titleClean) {
             return true
         }
         for kw in entry.keywords {
             let c = kw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            if c.count >= 2 && scanLower.contains(c) {
+            if c.count >= 2 && fastContains(scanLower, c) {
                 return true
             }
         }
@@ -1084,14 +1111,14 @@ final class KnowledgeDatabase: @unchecked Sendable {
             pool = docs
         }
         let m = pool.count
-        let lowerTexts = pool.map { textOf($0).lowercased() }
+        let lowerTexts: [NSString] = pool.map { textOf($0).lowercased() as NSString }
         var scores = [Double](repeating: 0.0, count: m)
         var hitIndices = [Int](repeating: 0, count: m)
         var anyHit = false
 
         for term in terms {
             var df = 0
-            for idx in 0..<m where lowerTexts[idx].contains(term) {
+            for idx in 0..<m where fastContains(lowerTexts[idx], term) {
                 hitIndices[df] = idx
                 df += 1
             }
@@ -1103,7 +1130,7 @@ final class KnowledgeDatabase: @unchecked Sendable {
                 for h in 0..<df {
                     let idx = hitIndices[h]
                     let kws = keywordsOf(pool[idx])
-                    let kwHit = kws.contains { $0.lowercased().contains(term) }
+                    let kwHit = kws.contains { fastContains($0.lowercased() as NSString, term) }
                     scores[idx] += kwHit ? weight * 1.65 : weight
                 }
             }

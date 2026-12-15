@@ -154,9 +154,7 @@ final class CharacterStudioTests: XCTestCase {
                 priority: 50
             ))
         }
-        for e in entries {
-            db.upsertWorldbookEntry(e)
-        }
+        db.upsertWorldbookEntries(entries)
 
         // Character A sees public + specific, NEVER director secret!
         let resA = db.retrieveKnowledge(

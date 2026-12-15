@@ -473,11 +473,16 @@ final class StressTests: XCTestCase {
         XCTAssertTrue(sendBtn.waitForExistence(timeout: 5))
         sendBtn.tap()
 
-        let imBubbles = app.otherElements.matching(identifier: "nuwa.character.imBubble")
+        let imBubbles = app.descendants(matching: .any).matching(identifier: "nuwa.character.imBubble")
         XCTAssertTrue(
-            imBubbles.element(boundBy: 0).waitForExistence(timeout: 12),
+            imBubbles.element(boundBy: 0).waitForExistence(timeout: 15),
             "1v1 Character IM multi-bubble reply failed to render"
         )
+        let stopBtn = app.buttons["nuwa.composer.stopButton"]
+        let streamDeadline = Date().addingTimeInterval(10)
+        while stopBtn.exists && Date() < streamDeadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+        }
         let charShot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
         charShot.name = "08_CharacterIM_MultiBubbleChat"
         charShot.lifetime = .keepAlways

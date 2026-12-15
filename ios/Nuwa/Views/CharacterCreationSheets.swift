@@ -219,6 +219,7 @@ struct CharacterIMMessageRowView: View {
                             }
                         }
                     }
+                    .accessibilityElement(children: .contain)
                     .accessibilityIdentifier("nuwa.character.imBubble")
                 }
 
