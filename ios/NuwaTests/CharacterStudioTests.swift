@@ -164,9 +164,10 @@ final class CharacterStudioTests: XCTestCase {
             groupEntries: entries,
             forCharacter: charA
         )
+        let resALore = resA.pinnedLore + resA.triggeredLore + resA.ftsRecalledLore
         XCTAssertTrue(resA.pinnedLore.contains(where: { $0.id == "lore-public" }))
         XCTAssertTrue(resA.triggeredLore.contains(where: { $0.id == "lore-specific" }))
-        XCTAssertFalse(resA.allLoreEntries.contains(where: { $0.id == "lore-director" }), "Director secret leaked to Character A!")
+        XCTAssertFalse(resALore.contains(where: { $0.id == "lore-director" }), "Director secret leaked to Character A!")
         XCTAssertTrue(resA.blockedSecretTitles.contains("幕后真凶身份"))
 
         // Character B sees ONLY public, NEITHER specific NOR director secret!
@@ -175,8 +176,9 @@ final class CharacterStudioTests: XCTestCase {
             groupEntries: entries,
             forCharacter: charB
         )
-        XCTAssertFalse(resB.allLoreEntries.contains(where: { $0.id == "lore-specific" }), "CharA-specific secret leaked to CharB!")
-        XCTAssertFalse(resB.allLoreEntries.contains(where: { $0.id == "lore-director" }), "Director secret leaked to CharB!")
+        let resBLore = resB.pinnedLore + resB.triggeredLore + resB.ftsRecalledLore
+        XCTAssertFalse(resBLore.contains(where: { $0.id == "lore-specific" }), "CharA-specific secret leaked to CharB!")
+        XCTAssertFalse(resBLore.contains(where: { $0.id == "lore-director" }), "Director secret leaked to CharB!")
         XCTAssertTrue(resB.blockedSecretTitles.contains("青铜虎符暗号"))
         XCTAssertTrue(resB.blockedSecretTitles.contains("幕后真凶身份"))
 
@@ -223,7 +225,7 @@ final class CharacterStudioTests: XCTestCase {
         let draft = CharacterCardImageCodec.parsePngCardBytes(png)
         XCTAssertNotNil(draft)
         XCTAssertEqual(draft?.name, "星野凛")
-        XCTAssertEqual(draft?.sourceKind, .pngV3)
+        XCTAssertEqual(draft?.sourceKind, .pngCCV3)
         XCTAssertEqual(draft?.openingGreeting, "案件的线索就在眼前。")
         XCTAssertEqual(draft?.embeddedWorldbook.count, 1)
         XCTAssertEqual(draft?.embeddedWorldbook.first?.title, "红雾事件")

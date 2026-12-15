@@ -198,10 +198,10 @@ export struct NativeCharacterInvocationCards {
                 .fontColor($r('app.color.native_chat_primary'))
                 .maxLines(1)
               Text(rec.status === 'streaming'
-                ? (this.locale === 'en' ? 'Speaking…' : '正在独立演绎…')
+                ? (this.locale === 'en-US' ? 'Speaking…' : '正在独立演绎…')
                 : rec.status === 'error'
-                  ? (this.locale === 'en' ? 'Failed' : '调用失败')
-                  : (this.locale === 'en' ? 'Independent reply' : '角色独立演绎'))
+                  ? (this.locale === 'en-US' ? 'Failed' : '调用失败')
+                  : (this.locale === 'en-US' ? 'Independent reply' : '角色独立演绎'))
                 .fontSize(Math.round(11.5 * this.fontScale))
                 .fontColor(rec.status === 'error' ? $r('app.color.native_chat_error') : $r('app.color.native_chat_blue_text'))
                 .maxLines(1)
@@ -309,7 +309,7 @@ export struct NativeCharacterStudioSheet {
   }
 
   private label(zh: string, en: string): string {
-    return this.locale === 'en' ? en : zh;
+    return this.locale === 'en-US' ? en : zh;
   }
 
   private fs(base: number): number {
@@ -1051,7 +1051,7 @@ export struct NativeCreationProjectSheet {
   }
 
   private label(zh: string, en: string): string {
-    return this.locale === 'en' ? en : zh;
+    return this.locale === 'en-US' ? en : zh;
   }
 
   private fs(base: number): number {

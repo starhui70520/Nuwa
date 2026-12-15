@@ -20,7 +20,7 @@ final class CharacterStudioStore: ObservableObject {
     private let ioQueue = DispatchQueue(label: "com.rankchord.nuwa.studio.io", qos: .userInitiated)
     private var lastAutoExtractMsgCount: [String: Int] = [:]
 
-    static var avatarsDirectory: URL {
+    nonisolated static var avatarsDirectory: URL {
         let fm = FileManager.default
         let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first ?? fm.temporaryDirectory
         let dir = appSupport.appendingPathComponent("Nuwa/character_avatars", isDirectory: true)

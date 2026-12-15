@@ -3014,7 +3014,7 @@ struct NativeChat {
     this.sidebarDateTimer = setTimeout(() => {
       this.sidebarDateTimer = -1;
       if (!this.visible) return;
-      this.sidebarGroups = groupConversations(this.sidebarSessions);
+      this.sidebarGroups = groupConversations(this.sidebarSessions ?? []);
       this.refreshSidebarResults();
       this.scheduleSidebarDateRefresh();
     }, midnight - now);
@@ -3932,7 +3932,7 @@ struct NativeChat {
     }
     const baseCfg = this.requestConfig();
     if (!baseCfg.accountToken && (!baseCfg.baseUrl || !baseCfg.model ||
-      (!baseCfg.apiKey && !allowsKeylessNativeApi(baseCfg.baseUrl, baseCfg.protocol)))) {
+      (!baseCfg.apiKey && !allowsKeylessNativeApi(baseCfg.baseUrl, baseCfg.protocol ?? 'openai')))) {
       throw new Error(this.label('该图片不含内置角色卡元数据，需先配置模型 API 才能启用 AI 识图提取',
         'Image has no embedded card metadata; configure an API model for AI Vision extraction'));
     }
@@ -4101,7 +4101,7 @@ struct NativeChat {
     }
     const activeCfg = this.requestConfig();
     if (activeCfg.accountToken || (activeCfg.baseUrl && activeCfg.model &&
-      (activeCfg.apiKey || allowsKeylessNativeApi(activeCfg.baseUrl, activeCfg.protocol)))) {
+      (activeCfg.apiKey || allowsKeylessNativeApi(activeCfg.baseUrl, activeCfg.protocol ?? 'openai')))) {
       configs.push({
         baseUrl: activeCfg.baseUrl,
         apiKey: activeCfg.apiKey,
@@ -11440,7 +11440,7 @@ struct NativeChat {
               }
             }
 
-            if (this.sidebarSessions.length === 0) {
+            if ((this.sidebarSessions ?? []).length === 0) {
               if (!this.sidebarQuery && this.studioSnapshot.characters.length === 0 && this.studioSnapshot.creationGroups.length === 0) {
                 ListItem() {
                   Column({ space: 8 }) {

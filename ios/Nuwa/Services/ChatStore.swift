@@ -4099,74 +4099,7 @@ final class ChatStore: ObservableObject {
             case .archiveFile(let archiveURL, _):
                 defer { try? FileManager.default.removeItem(at: archiveURL) }
                 importProgress = ImportProgress(phase: .reading, sessions: 0, images: 0)
-                // Auto-detect Nuwa Studio full backup / project / worldbook / SillyTavern PNG/CHARX/JSON cards first!
-        let studioPayloadOrCard: (StudioPackagePayload?, ImportedCharacterDraft?) = await Task.detached(priority: .userInitiated) {
-            let accessed = url.startAccessingSecurityScopedResource()
-            defer { if accessed { url.stopAccessingSecurityScopedResource() } }
-            guard let data = try? Data(contentsOf: url, options: .mappedIfSafe), !data.isEmpty else {
-                return (nil, nil)
-            }
-            if CharacterCardImageCodec.isPngBytes(data),
-               let cardDraft = CharacterCardImageCodec.parsePngCardBytes(data) {
-                return (nil, cardDraft)
-            }
-            if CharacterCardImageCodec.isZipBytes(data),
-               let charxDraft = CharacterCardImageCodec.parseCharxBytes(data) {
-                return (nil, charxDraft)
-            }
-            let probe = DeepSeekZipImporter.probeArchiveData(data)
-            if probe.kind == .json,
-               let rawStr = String(data: data, encoding: .utf8),
-               let studioPayload = StudioPackageCodec.importProjectOrWorldbookJson(rawStr) {
-                return (studioPayload, nil)
-            }
-            return (nil, nil)
-        }.value
-
-        if let cardDraft = studioPayloadOrCard.1 {
-            let avatarPath = cardDraft.avatarImageBytes.flatMap { CharacterStudioStore.saveAvatarImageData($0) }
-            let card = CharacterCard(
-                name: cardDraft.name,
-                aliases: cardDraft.aliases,
-                avatarPreset: .inkSword,
-                avatarUri: avatarPath,
-                persona: cardDraft.persona,
-                openingGreeting: cardDraft.openingGreeting
-            )
-            studioStore.saveCharacter(
-                card,
-                embeddedWorldbook: cardDraft.embeddedWorldbook,
-                embeddedWorldbookName: cardDraft.worldbookName
-            )
-            let loreNote = cardDraft.embeddedWorldbook.isEmpty ? "" : "（含 \(cardDraft.embeddedWorldbook.count) 条世界书）"
-            return SessionImportOutcome(
-                addedCount: 0,
-                updatedCount: 0,
-                branchedCount: 0,
-                skippedCount: 0,
-                focusSessionId: nil,
-                studioSummary: "已导入角色卡「\(card.name)」\(loreNote)"
-            )
-        }
-        if let studioPayload = studioPayloadOrCard.0 {
-            studioStore.applyImportedStudioPayload(studioPayload)
-            let groupCount = studioPayload.groups.isEmpty ? (studioPayload.group == nil ? 0 : 1) : studioPayload.groups.count
-            let parts = [
-                groupCount > 0 ? "\(groupCount) 个项目" : nil,
-                studioPayload.characters.isEmpty ? nil : "\(studioPayload.characters.count) 个角色",
-                studioPayload.worldbook.isEmpty ? nil : "\(studioPayload.worldbook.count) 条世界书",
-            ].compactMap { $0 }
-            return SessionImportOutcome(
-                addedCount: 0,
-                updatedCount: 0,
-                branchedCount: 0,
-                skippedCount: 0,
-                focusSessionId: nil,
-                studioSummary: "已导入创作数据：\(parts.joined(separator: "、"))"
-            )
-        }
-
-        let parsed: [ChatSession] = try await Task.detached(priority: .userInitiated) { [weak self] in
+                let parsed: [ChatSession] = try await Task.detached(priority: .userInitiated) { [weak self] in
                     let mappedData = try Data(contentsOf: archiveURL, options: [.mappedIfSafe])
                     return try DeepSeekZipImporter.parseZipData(mappedData) { sessionsCount, imagesCount in
                         Task { @MainActor [weak self] in
