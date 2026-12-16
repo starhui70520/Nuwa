@@ -1,22 +1,42 @@
 import Foundation
 import zlib
 
-/// The detached reader owns this file until it hands the batch to the serial
-/// persistence queue. The main actor only inspects the metadata and recovery note.
-struct ArchiveImportBatch {
+/// Only immutable metadata and a sealed spool cross from the detached parser
+/// to the main actor and then to the serial persistence queue.
+struct ArchiveImportBatch: Sendable {
     let records: [ChatSession]
-    var staging: ArchiveImportStaging? = nil
+    var staging: ArchiveImportStaging.Prepared? = nil
 }
 
 final class ArchiveImportStaging {
-    private struct Slice {
+    fileprivate struct Slice: Sendable {
         let offset: UInt64
         let size: Int
         let checksum: UInt32
     }
 
-    private let root: URL
-    let images: URL
+    fileprivate final class Directory: Sendable {
+        let root: URL
+        var records: URL { root.appendingPathComponent("records") }
+
+        init(parent: URL) throws {
+            root = parent.appendingPathComponent("NuwaImport-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        }
+
+        deinit { try? FileManager.default.removeItem(at: root) }
+    }
+
+    struct Prepared: Sendable {
+        fileprivate let directory: Directory
+        fileprivate let positions: [UUID: Slice]
+        let recoveryNote: String?
+
+        func open() throws -> ArchiveImportStaging { try ArchiveImportStaging(prepared: self) }
+    }
+
+    private let directory: Directory
+    var images: URL { directory.root.appendingPathComponent("images", isDirectory: true) }
     private let writer: FileHandle
     private let reader: FileHandle
     private var positions: [UUID: Slice] = [:]
@@ -26,29 +46,30 @@ final class ArchiveImportStaging {
     private let decoder = JSONDecoder()
     var recoveryNote: String?
 
-    init(parent: URL = FileManager.default.temporaryDirectory) throws {
-        root = parent.appendingPathComponent("NuwaImport-\(UUID().uuidString)", isDirectory: true)
-        images = root.appendingPathComponent("images", isDirectory: true)
-        let url = root.appendingPathComponent("records")
-        let fm = FileManager.default
-        try fm.createDirectory(at: root, withIntermediateDirectories: true)
-        do {
-            guard fm.createFile(atPath: url.path, contents: nil) else { throw CocoaError(.fileWriteUnknown) }
-            writer = try FileHandle(forWritingTo: url)
-            reader = try FileHandle(forReadingFrom: url)
-        } catch {
-            try? fm.removeItem(at: root)
-            throw error
-        }
+    convenience init(parent: URL = FileManager.default.temporaryDirectory) throws {
+        let directory = try Directory(parent: parent)
+        guard FileManager.default.createFile(atPath: directory.records.path, contents: nil)
+        else { throw CocoaError(.fileWriteUnknown) }
+        try self.init(prepared: Prepared(directory: directory, positions: [:], recoveryNote: nil))
+    }
+
+    private init(prepared: Prepared) throws {
+        directory = prepared.directory
+        positions = prepared.positions
+        recoveryNote = prepared.recoveryNote
+        writer = try FileHandle(forWritingTo: directory.records)
+        reader = try FileHandle(forReadingFrom: directory.records)
+        end = try writer.seekToEnd()
         // Match ChatHistoryPersistence.write: unchanged blobs go to SQLite directly.
         encoder.dateEncodingStrategy = .iso8601
         decoder.dateDecodingStrategy = .iso8601
     }
 
-    deinit {
-        try? writer.close()
-        try? reader.close()
-        try? FileManager.default.removeItem(at: root)
+    func seal() throws -> Prepared {
+        try flush()
+        try writer.close()
+        try reader.close()
+        return Prepared(directory: directory, positions: positions, recoveryNote: recoveryNote)
     }
 
     private static func checksum(_ data: Data) -> UInt32 {

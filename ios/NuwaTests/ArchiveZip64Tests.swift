@@ -61,6 +61,44 @@ final class ArchiveZip64Tests: XCTestCase {
         return (bytes, offset..<end, firstSession)
     }
 
+    func testExternalIDsUseStableCrossClientUUIDsWithoutLegacyCollisions() throws {
+        let vectors = [
+            ("scale-10", "abfdb13f-a4bf-8f17-aedf-4029d2d85177"),
+            ("scale-108", "b163440f-7345-84a9-88fe-febc3bd2ddd7"),
+            (" hello 中文 ", "4b72ca24-93eb-8768-ae7a-ccbf2b0df627")
+        ]
+        for (raw, expected) in vectors {
+            XCTAssertEqual(DeepSeekZipImporter.archiveSessionID(raw).uuidString.lowercased(), expected)
+            XCTAssertEqual(DeepSeekZipImporter.archiveSessionID("\n\t\(raw) "), UUID(uuidString: expected))
+        }
+        let uuid = UUID()
+        XCTAssertEqual(DeepSeekZipImporter.archiveSessionID(uuid.uuidString), uuid)
+        XCTAssertEqual(DeepSeekZipImporter.archiveSessionID(" \(uuid.uuidString.lowercased()) "), uuid)
+        XCTAssertNotEqual(DeepSeekZipImporter.archiveSessionID(nil), DeepSeekZipImporter.archiveSessionID(nil))
+        XCTAssertNotEqual(DeepSeekZipImporter.archiveSessionID("  "), DeepSeekZipImporter.archiveSessionID(""))
+    }
+
+    func testExternalIDsPreserveUnverifiableLegacyRecordAndSkipRepeats() throws {
+        // Both Android keys previously folded to this same identifier.
+        let oldID = try XCTUnwrap(UUID(uuidString: "7364636f-6932-4737-8000-000000000000"))
+        let legacy = chat("Existing local record", id: oldID)
+        let first = chat("Ten", id: DeepSeekZipImporter.archiveSessionID("scale-10"))
+        let second = chat("One hundred and eight", id: DeepSeekZipImporter.archiveSessionID("scale-108"))
+        let incoming = [first, second]
+        let initial = try ChatStore.mergeSessions(incoming, into: [legacy]) { _ in
+            throw DeepSeekZipError.incompleteBackup
+        }
+        let repeated = try ChatStore.mergeSessions(incoming, into: initial.sessions) { _ in
+            throw DeepSeekZipError.incompleteBackup
+        }
+        XCTAssertEqual(initial.outcome.addedCount, 2)
+        XCTAssertEqual(initial.sessions, [legacy, first, second])
+        XCTAssertEqual(repeated.outcome.skippedCount, 2)
+        XCTAssertEqual(repeated.outcome.importedCount, 0)
+        XCTAssertEqual(repeated.sessions, initial.sessions)
+        XCTAssertTrue(repeated.changed.isEmpty)
+    }
+
     func testZip64AndWrappedClassicCountRestoreSessionsPast65535() throws {
         let fixture = try paddedArchive()
         let bounds = try ArchiveZipDirectory.bounds(fixture.bytes)
@@ -77,7 +115,7 @@ final class ArchiveZip64Tests: XCTestCase {
             let batch = try DeepSeekZipImporter.prepareArchive(data)
             XCTAssertEqual(batch.records.map(\.title), ["first", "last"])
             XCTAssertTrue(batch.records.allSatisfy { !$0.hasLoadedMessages && $0.messages.isEmpty })
-            let staged = try XCTUnwrap(batch.staging)
+            let staged = try XCTUnwrap(batch.staging).open()
             let last = try staged.materialize(XCTUnwrap(batch.records.last))
             XCTAssertEqual(last.messages.last?.content, "reply")
             XCTAssertEqual(last.messages.last?.parentId, last.messages.first?.id)
@@ -184,7 +222,7 @@ final class ArchiveZip64Tests: XCTestCase {
         let added = chat("new")
         let source = try DeepSeekZipExporter.exportSessionsToZip([complete, other, same, added])
         let batch = try DeepSeekZipImporter.prepareArchive(source)
-        let staging = try XCTUnwrap(batch.staging)
+        let staging = try XCTUnwrap(batch.staging).open()
         let result = try ChatStore.mergeSessions(batch.records, into: existing.map(\.metadataOnly), staging: staging) {
             try writer.loadSession($0, revision: 1, legacyURL: url)
         }

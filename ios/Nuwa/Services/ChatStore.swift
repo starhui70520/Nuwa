@@ -4534,7 +4534,7 @@ final class ChatStore: ObservableObject {
     }
 
     private func commitImportedSessions(
-        _ incoming: [ChatSession], staging: ArchiveImportStaging? = nil
+        _ incoming: [ChatSession], staging prepared: ArchiveImportStaging.Prepared? = nil
     ) async throws -> SessionImportOutcome {
         try Task.checkCancellation()
         guard !committingImport else { throw HistoryImportInProgress() }
@@ -4570,6 +4570,7 @@ final class ChatStore: ObservableObject {
                 (continuation: CheckedContinuation<([ChatSession], SessionImportOutcome, [UUID: UInt64]), Error>) in
                 Self.persistenceQueue.async {
                     continuation.resume(with: Result {
+                        let staging = try prepared?.open()
                         // Tree comparison checks local image bytes, so publish staged
                         // files for the comparison as well as for the SQLite transaction.
                         func mergeAndSave() throws -> ([ChatSession], SessionImportOutcome, [UUID: UInt64]) {

@@ -212,7 +212,11 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          gcloud firebase test android run --project nuwa-app --type instrumentation \
+          # Video post-processing on the 128 MiB heap device repeatedly failed after
+          # instrumentation had passed. Keep device metrics and strict XML checks.
+          media=()
+          if [[ "$DEVICE_ID" == "aruba" ]]; then media+=(--no-record-video); fi
+          gcloud firebase test android run "${media[@]}" --project nuwa-app --type instrumentation \
             --app packages/app.apk --test packages/tests.apk \
             --test-targets "class com.rankchord.nuwa.nativeapp.LargeHistoryDeviceTest" \
             --environment-variables "sessions=300000,samples=24,phase=all,shape=$SHAPE,runUi=true" \

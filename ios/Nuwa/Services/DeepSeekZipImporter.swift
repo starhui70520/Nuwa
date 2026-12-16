@@ -380,8 +380,7 @@ enum DeepSeekZipImporter {
     ) throws -> ArchiveImportBatch {
         let staging = try ArchiveImportStaging()
         let records = try parseRecords(data, staging: staging, onProgress: onProgress)
-        try staging.flush()
-        return ArchiveImportBatch(records: records, staging: staging)
+        return try ArchiveImportBatch(records: records, staging: staging.seal())
     }
 
     /// Compatibility API for callers explicitly requesting complete in-memory sessions.
@@ -390,7 +389,7 @@ enum DeepSeekZipImporter {
         _ rawData: Data, onProgress: ((_ sessions: Int, _ images: Int) -> Void)? = nil
     ) throws -> [ChatSession] {
         let batch = try prepareArchive(rawData, onProgress: onProgress)
-        guard let staging = batch.staging else { return batch.records }
+        guard let staging = try batch.staging?.open() else { return batch.records }
         return try staging.withPublishedImages(to: AttachmentStore.filesDirectory) {
             try batch.records.map { try staging.materialize($0) }
         }
@@ -946,10 +945,12 @@ enum DeepSeekZipImporter {
         let externalId = obj["id"] as? String
         let isPinned = (obj["pinned"] as? Bool) ?? false
         let pinnedAt: Date? = (obj["pinned_at"] as? String).map(parseDate) ?? (isPinned ? updatedAt : nil)
-        if strict {
-            guard let externalId, !externalId.isEmpty, !externalId.contains("/"),
-                  path == "chat_sessions/\(externalId).json"
-            else { return nil }
+        if strict, let externalId, !externalId.isEmpty {
+            guard !externalId.contains("/") else { return nil }
+            if path != "chat_sessions/\(externalId).json" {
+                let trimmed = externalId.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard trimmed.isEmpty || path == "chat_sessions/\(trimmed).json" else { return nil }
+            }
         }
         let imagePrefix = String(path.dropLast(".json".count)) + "_files/"
         var importedImages: [String: (localFileName: String, mimeType: String)] = [:]
@@ -1255,7 +1256,7 @@ enum DeepSeekZipImporter {
         }
 
         extractedImagesCount = importedImages.count
-        let sessionId = externalId.flatMap(UUID.init(uuidString:)) ?? stableUUID(for: externalId ?? UUID().uuidString)
+        let sessionId = archiveSessionID(externalId)
         return ChatSession(
             id: sessionId,
             title: title,
@@ -1330,7 +1331,7 @@ enum DeepSeekZipImporter {
                 }
             }
 
-            let sessionId = externalId.flatMap(UUID.init(uuidString:)) ?? stableUUID(for: externalId ?? UUID().uuidString)
+            let sessionId = archiveSessionID(externalId)
             var session = ChatSession(
                 id: sessionId,
                 title: title,
@@ -1385,12 +1386,18 @@ enum DeepSeekZipImporter {
         return results
     }
 
-    private static func stableUUID(for string: String) -> UUID {
-        var bytes = [UInt8](repeating: 0, count: 16)
-        for (idx, b) in string.utf8.enumerated() {
-            bytes[idx % 16] ^= b &+ UInt8(idx & 0xFF)
-        }
-        bytes[6] = (bytes[6] & 0x0F) | 0x40
+    /// Canonical cross-client ID for external archives. Never look up an old
+    /// XOR-derived ID: different original IDs may have shared that same key.
+    static func archiveSessionID(_ raw: String?) -> UUID {
+        guard let raw else { return UUID() }
+        if raw.utf8.count == 36, let id = UUID(uuidString: raw) { return id }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return UUID() }
+        if trimmed.utf8.count == 36, let id = UUID(uuidString: trimmed) { return id }
+        var input = Data("nuwa.archive.session/v1\0".utf8)
+        input.append(contentsOf: trimmed.utf8)
+        var bytes = Array(SHA256.hash(data: input).prefix(16))
+        bytes[6] = (bytes[6] & 0x0F) | 0x80
         bytes[8] = (bytes[8] & 0x3F) | 0x80
         return NSUUID(uuidBytes: bytes) as UUID
     }
