@@ -5,59 +5,9 @@ import FoundationNetworking
 import XCTest
 @testable import Nuwa
 
-/// One isolated route per case. Every URL is intercepted, including unexpected
-/// additional attempts. No request header, query string or body is recorded.
-private final class ScriptedStream: URLProtocol {
-    struct Reply: Sendable {
-        let status: Int
-        let body: String
-        var calls = 0
-    }
-    static let replies = LockedState { [String: Reply]() }
-
-    override class func canInit(with request: URLRequest) -> Bool { true }
-    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
-    override func stopLoading() {}
-
-    override func startLoading() {
-        guard let url = request.url, let host = url.host, host.hasSuffix(".test.invalid"),
-              request.httpMethod == "POST",
-              let result = Self.replies.withLock({ (entries: inout [String: Reply]) -> Reply? in
-                  entries[host]?.calls += 1
-                  return entries[host]
-              }) else {
-            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
-            return
-        }
-        guard result.status != 0 else {
-            client?.urlProtocol(self, didFailWithError: URLError(.networkConnectionLost))
-            return
-        }
-        let mime = result.status == 200 ? "text/event-stream" : "application/json"
-        guard let response = HTTPURLResponse(url: url, statusCode: result.status, httpVersion: "HTTP/1.1",
-                                             headerFields: ["Content-Type": mime]) else {
-            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
-            return
-        }
-        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: Data(result.body.utf8))
-        client?.urlProtocolDidFinishLoading(self)
-    }
-}
-
 final class StreamBoundaryTests: XCTestCase {
     private enum Mode { case chat, summary, studio, director }
     private let protocols: [ApiProtocol] = [.openai, .anthropic, .gemini]
-
-    private func request(_ api: ApiProtocol, host: String) -> AIClient.StreamParams {
-        AIClient.StreamParams(
-            history: [], compactions: nil, question: ChatMessage(role: .user, content: "question"),
-            prefixReply: nil, useAccount: false, apiProtocol: api, baseUrl: "https://" + host,
-            secret: UUID().uuidString, model: "demo", customSystemPrompt: "", thinkingEnabled: true,
-            searchEnabled: true, wantsTitle: false, latestReminder: nil, omitExtendedFor1M: false,
-            rejectedFileIds: [], imageCap: 5, openAISearchMode: .deepseekTools, openAIIncludeThinking: true
-        )
-    }
 
     private func stream(
         _ api: ApiProtocol, _ body: String, status: Int = 200, mode: Mode = .chat,
@@ -73,7 +23,7 @@ final class StreamBoundaryTests: XCTestCase {
             let calls = ScriptedStream.replies.withLock { $0.removeValue(forKey: host)?.calls }
             XCTAssertEqual(calls, 1, "Unexpected retry for \(api)")
         }
-        var params = request(api, host: host)
+        var params = ScriptedStream.request(api, host: host)
         params.requiresSummaryFinish = mode == .summary
         try await AIClient.$streamSession.withValue(session) {
             switch mode {
@@ -89,25 +39,10 @@ final class StreamBoundaryTests: XCTestCase {
         }
     }
 
-    private func complete(_ api: ApiProtocol) -> String {
-        func line(_ value: String) -> String { "data: " + value + "\n\n" }
-        switch api {
-        case .openai:
-            return line(#"{"choices":[{"delta":{"content":"partial"},"finish_reason":"stop"}]}"#)
-                + line(#"{"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":23}}"#) + line("[DONE]")
-        case .anthropic:
-            return line(#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"partial"}}"#)
-                + line(#"{"type":"message_delta","delta":{"stop_reason":"end_turn"}}"#)
-                + line(#"{"type":"message_stop"}"#)
-        case .gemini:
-            return line(#"{"candidates":[{"content":{"parts":[{"text":"partial"}]},"finishReason":"STOP"}]}"#)
-        }
-    }
-
     func testValidTerminalsAndBenignTrailingFramesRemainCompatible() async throws {
         for api in protocols {
             var text = ""
-            try await stream(api, complete(api) + ": ping\n\ndata: {\"error\":null}\n\n") { event in
+            try await stream(api, ScriptedStream.complete(api) + ": ping\n\ndata: {\"error\":null}\n\n") { event in
                 if case .textDelta(_, let part) = event { text += part }
             }
             XCTAssertEqual(text, "partial")
@@ -125,7 +60,7 @@ final class StreamBoundaryTests: XCTestCase {
                     guard case .httpError(let actual, _) = error else { return XCTFail("Lost HTTP status") }
                     XCTAssertEqual(actual, code)
                     XCTAssertFalse(error.is32kInputLimit)
-                    var turn = DirectorAttempt(request(api, host: "director.test.invalid"))
+                    var turn = DirectorAttempt(ScriptedStream.request(api, host: "director.test.invalid"))
                     XCTAssertEqual(turn.recover(error), .stop)
                     XCTAssertEqual(CompactionRecovery.action(for: error), .pauseQueue)
                 }
@@ -142,7 +77,7 @@ final class StreamBoundaryTests: XCTestCase {
             ] {
                 var text = ""
                 do {
-                    try await stream(api, complete(api) + tail) { event in
+                    try await stream(api, ScriptedStream.complete(api) + tail) { event in
                         if case .textDelta(_, let part) = event { text += part }
                     }
                     XCTFail("A trailing error must invalidate a completed-looking turn")
@@ -154,7 +89,7 @@ final class StreamBoundaryTests: XCTestCase {
     }
 
     func testFailureFinishReasonAndNestedErrorCannotLookSuccessful() throws {
-        let params = request(.openai, host: "frames.test.invalid")
+        let params = ScriptedStream.request(.openai, host: "frames.test.invalid")
         for line in [
             #"data: {"choices":[{"finish_reason":"error"}]}"#,
             #"data: {"message":{"stop_reason":"failed"}}"#,
@@ -172,7 +107,7 @@ final class StreamBoundaryTests: XCTestCase {
         for api in protocols {
             for mode in [Mode.summary, .studio, .director] {
                 do {
-                    try await stream(api, complete(api) + "event: error\ndata: [DONE]\n\n", mode: mode)
+                    try await stream(api, ScriptedStream.complete(api) + "event: error\ndata: [DONE]\n\n", mode: mode)
                     XCTFail("A failed response was accepted")
                 } catch CompactionRejection.incomplete {
                     XCTAssertTrue(mode == .summary)
@@ -215,7 +150,7 @@ final class StreamBoundaryTests: XCTestCase {
         let user = ChatMessage(role: .user, content: "question")
         var reply = ChatMessage(parentId: user.id, role: .assistant, content: "", status: .streaming)
         do {
-            try await stream(.anthropic, complete(.anthropic) + "data: {\"error\":\"late\"}\n\n") { event in
+            try await stream(.anthropic, ScriptedStream.complete(.anthropic) + "data: {\"error\":\"late\"}\n\n") { event in
                 switch event {
                 case .textDelta(_, let part): reply.content += part
                 case .messageDelta(let reason, _): reply.stopReason = reason
@@ -242,7 +177,7 @@ final class StreamBoundaryTests: XCTestCase {
     }
 
     func testRetryRequiresAnActualRequestNoProviderOutputAndAvailableBudget() throws {
-        let sent = request(.openai, host: "options.test.invalid")
+        let sent = ScriptedStream.request(.openai, host: "options.test.invalid")
         let error = AIClientError.openAIThinkingParamRejected(message: "fixture")
         var recovery = StreamRecovery(maxRetries: 1)
         XCTAssertEqual(recovery.recover(error, sent: nil), .stop)
@@ -266,7 +201,7 @@ final class StreamBoundaryTests: XCTestCase {
     }
 
     func testCurrentAttachmentsRemainMandatoryAndLateFailuresNeverRestoreOrRefresh() throws {
-        var sent = request(.openai, host: "documents.test.invalid")
+        var sent = ScriptedStream.request(.openai, host: "documents.test.invalid")
         sent.openAIFileBlockStyle = .openaiNested
         sent.question.files = [FileAttachment(serverId: "document", name: "sample.pdf", size: 32, isImage: false)]
         let denied = AIClientError.openAIFileBlockRejected(message: "")

@@ -5,6 +5,7 @@ import Foundation
 struct StreamRecovery {
     enum Decision: Equatable { case retry, refresh(Set<String>), stop }
 
+    let scope = StreamRequestScope()
     private let maxRetries: Int
     private let rememberCapabilities: Bool
     private var received = false
@@ -55,7 +56,9 @@ struct StreamRecovery {
                 request.openAIForceInlineFallback = true
             }
         case .tooManyImages(let cap, _) where cap > 0 && cap < request.imageCap:
-            guard request.question.files.filter(\.isImage).count <= cap else { return .stop }
+            let current = request.question.files.filter(\.isImage).count
+            guard current <= cap, let previous = request.requestScope?.historyImageCount,
+                  current + previous > cap else { return .stop }
             request.imageCap = cap
         case .unsupportedImage(let ids, _):
             guard request.rejectedFileIds.count < 60,
@@ -68,7 +71,8 @@ struct StreamRecovery {
             pending = request
             return .refresh(ids)
         default:
-            guard !request.omitExtendedFor1M, error.is32kInputLimit else { return .stop }
+            guard !request.omitExtendedFor1M, error.is32kInputLimit,
+                  request.requestScope?.canDropExtendedFields == true else { return .stop }
             request.omitExtendedFor1M = true
             request.searchEnabled = false
             request.openAISearchMode = .none

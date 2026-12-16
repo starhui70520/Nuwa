@@ -1614,6 +1614,7 @@ final class ChatStore: ObservableObject {
             try Task.checkCancellation()
             guard AttachmentRequestContext(settings: settings) == context else { return nil }
             let fresh = try await AIClient.uploadStoredFile(file, context: context, secret: secret)
+            guard AttachmentRecovery.changesReference(fresh, replacing: file) else { return nil }
             for reference in prepared.question.files + historyFiles
             where reference.serverId == file.serverId && reference.serverIdScope == context.scope
                 && reference.localFileName == file.localFileName {
@@ -1996,7 +1997,8 @@ final class ChatStore: ObservableObject {
                         openAIFileBlockStyle: currentOpenAIFileStyle,
                         openAIForceInlineFallback: next?.openAIForceInlineFallback ?? false,
                         openAISearchMode: activeOpenAISearchMode,
-                        openAIIncludeThinking: activeOpenAIIncludeThinking
+                        openAIIncludeThinking: activeOpenAIIncludeThinking,
+                        requestScope: recovery.scope
                     )
 
                     guard let initSIdx = sessions.firstIndex(where: { $0.id == sessionId }),

@@ -939,6 +939,7 @@ enum AIClient {
         var openAIIncludeThinking: Bool = false
         var requiresSummaryFinish: Bool = false
         var requiresStudioFinish: Bool = false
+        var requestScope: StreamRequestScope? = nil
 
         /// Inspect the provider's reason before mapping it to the chat UI's stop reasons.
         func validateFinish(_ reason: String?) throws {
@@ -1010,12 +1011,13 @@ enum AIClient {
                     for file in params.question.files where file.size > 0 {
                         try policy.validateForDelivery(name: file.name, isImage: file.isImage, bytes: file.size)
                     }
+                    let scope = params.requestScope ?? StreamRequestScope()
                     if !params.useAccount && params.apiProtocol == .gemini {
-                        try await streamGemini(params, continuation: continuation)
+                        try await streamGemini(params, scope: scope, continuation: continuation)
                     } else if !params.useAccount && params.apiProtocol == .openai {
-                        try await streamOpenAI(params, continuation: continuation)
+                        try await streamOpenAI(params, scope: scope, continuation: continuation)
                     } else {
-                        try await streamAnthropic(params, continuation: continuation)
+                        try await streamAnthropic(params, scope: scope, continuation: continuation)
                     }
                     await AppLogStore.shared.record(.info, source: "api.stream", message: requestInfo + " completed")
                     continuation.finish()
@@ -1051,7 +1053,7 @@ enum AIClient {
     }
 
     private static func streamAnthropic(
-        _ params: StreamParams,
+        _ params: StreamParams, scope: StreamRequestScope,
         continuation: AsyncThrowingStream<AIStreamEvent, Error>.Continuation
     ) async throws {
         guard let url = resolveAnthropicEndpoint(params.baseUrl, useAccount: params.useAccount, path: "messages") else {
@@ -1066,7 +1068,8 @@ enum AIClient {
             : params.customSystemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
 
         var payloadMessages: [[String: Any]] = []
-        var hasAnyFile = false
+        let images = scope.beginImages()
+        var positions = [Int: [Int: StreamImageSelection.Position]]()
         var previousReminder: String?
 
         func appendReminder(_ reminder: String?) {
@@ -1084,18 +1087,18 @@ enum AIClient {
             secret: params.secret
         )
         let projected = ContextCompaction.projectContextItems(history: params.history, compactions: params.compactions)
-        for item in projected {
+        for (index, item) in projected.enumerated() {
             switch item {
             case .compaction(let span, let carriedFiles):
                 let pair = ContextCompaction.toCompactionMessagePair(span, carriedFiles: carriedFiles)
                 if !carriedFiles.isEmpty,
-                   let (message, hasFile) = buildAnthropicUserMessage(
+                   let turn = buildAnthropicUserMessage(
                        ChatMessage(role: .user, content: pair.userText, files: carriedFiles),
                        rejectedFileIds: params.rejectedFileIds,
-                       currentScope: currentScope
+                       currentScope: currentScope, projectedIndex: index
                    ) {
-                    hasAnyFile = hasAnyFile || hasFile
-                    payloadMessages.append(message)
+                    if !turn.images.isEmpty { positions[payloadMessages.count] = turn.images }
+                    payloadMessages.append(turn.message)
                 } else {
                     payloadMessages.append(["role": "user", "content": pair.userText])
                 }
@@ -1108,27 +1111,26 @@ enum AIClient {
                         ? recalledPrefix
                         : "\(recalledPrefix)\n\n\(effectiveQuestion.content)"
                 }
-                guard let (message, hasFile) = buildAnthropicUserMessage(
+                guard let turn = buildAnthropicUserMessage(
                     effectiveQuestion,
                     rejectedFileIds: params.rejectedFileIds,
-                    currentScope: currentScope
+                    currentScope: currentScope, projectedIndex: index
                 )
                 else { continue }
                 let blocks = buildAnthropicAssistantBlocks(reply, includeReadLinks: isDeepSeekTarget)
                 guard !blocks.isEmpty else { continue }
-                hasAnyFile = hasAnyFile || hasFile
                 appendReminder(reply.latestReminder)
-                payloadMessages.append(message)
+                if !turn.images.isEmpty { positions[payloadMessages.count] = turn.images }
+                payloadMessages.append(turn.message)
                 payloadMessages.append(["role": "assistant", "content": blocks])
             }
         }
 
         appendReminder(params.latestReminder)
-        let (qObj, qHasFile) = try buildCurrentAnthropicTurn(
+        let (qObj, _) = try buildCurrentAnthropicTurn(
             TurnContext.current(params, hasRounds: !projected.isEmpty, includeReminder: !isDeepSeekTarget),
             currentScope: currentScope, imageCap: params.imageCap
         )
-        hasAnyFile = hasAnyFile || qHasFile
         payloadMessages.append(qObj)
 
         if let prefix = params.prefixReply, prefix.canContinueReply {
@@ -1141,7 +1143,10 @@ enum AIClient {
             }
         }
 
-        payloadMessages = limitRequestImages(payloadMessages, maxImages: params.imageCap)
+        let currentImageCount = params.question.files.filter(\.isImage).count
+        images.limitAnthropicHistory(
+            &payloadMessages, positions: positions, budget: params.imageCap - currentImageCount
+        )
         let sentCount = payloadMessages.reduce(into: 0) { count, message in
             guard message["role"] as? String == "user",
                   let blocks = message["content"] as? [[String: Any]] else { return }
@@ -1150,7 +1155,7 @@ enum AIClient {
                 if kind == "image" || kind == "document" { count += 1 }
             }
         }
-        hasAnyFile = sentCount > 0
+        let hasAnyFile = sentCount > 0
         let omittedHistory = projected.reduce(params.question.files.count - sentCount) { count, item in
             switch item {
             case .round(let question, _): return count + question.files.count
@@ -1199,7 +1204,7 @@ enum AIClient {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
         ProviderRouting.authenticateAnthropic(&request, secret: params.secret, account: params.useAccount, files: hasAnyFile)
-        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        request.httpBody = try scope.encode(body, images: images, canDropExtendedFields: body["tools"] != nil)
 
         let (bytes, response) = try await openStreamBytes(for: request)
         guard let http = response as? HTTPURLResponse else {
@@ -1209,6 +1214,7 @@ enum AIClient {
             let errorText = try await collectErrorText(from: bytes)
             let error = AIClientError.httpError(http.statusCode, errorText)
             if let reportedCap = error.tooManyImagesLimit() {
+                guard currentImageCount + images.sent.count > reportedCap else { throw error }
                 throw AIClientError.tooManyImages(maxImages: reportedCap, message: errorText)
             }
             if let rejection = HistoryImageRejection.resolve(
@@ -1330,42 +1336,6 @@ enum AIClient {
             }
         }
         if !sawStopReason && !sawMessageStop { throw AIClientError.interruptedStream }
-    }
-
-    /// Keeps at most `maxImages` image blocks walking backwards from the latest message (never mutating local history).
-    private static func limitRequestImages(_ messages: [[String: Any]], maxImages: Int) -> [[String: Any]] {
-        var remaining = max(0, maxImages)
-        var changed = false
-        var result = messages
-        for i in stride(from: messages.count - 1, through: 0, by: -1) {
-            let message = messages[i]
-            guard message["role"] as? String == "user",
-                  let blocks = message["content"] as? [[String: Any]]
-            else { continue }
-            var kept: [[String: Any]] = []
-            var droppedInMessage = false
-            for j in stride(from: blocks.count - 1, through: 0, by: -1) {
-                let block = blocks[j]
-                if block["type"] as? String == "image" {
-                    if remaining > 0 {
-                        remaining -= 1
-                        kept.append(block)
-                    } else {
-                        droppedInMessage = true
-                        changed = true
-                    }
-                } else {
-                    kept.append(block)
-                }
-            }
-            if droppedInMessage {
-                kept.reverse()
-                var updated = message
-                updated["content"] = kept.isEmpty ? [["type": "text", "text": "[图片]"]] : kept
-                result[i] = updated
-            }
-        }
-        return changed ? result : messages
     }
 
     private static func buildAnthropicAssistantBlocks(
@@ -1540,12 +1510,15 @@ enum AIClient {
 
     /// Serializes JSON request payloads inside an `autoreleasepool` and streams bodies >512KB from a
     /// temporary file via `httpBodyStream` so multimodal base64 payloads aren't duplicated in URLSession RAM.
-    private static func attachStreamingJSONBody(_ jsonObject: [String: Any], to request: inout URLRequest) throws -> URL? {
+    private static func attachStreamingJSONBody(
+        _ jsonObject: [String: Any], to request: inout URLRequest, scope: StreamRequestScope,
+        images: StreamImageSelection, canDropExtendedFields: Bool
+    ) throws -> URL? {
         var tempURL: URL?
         var inlineData: Data?
         var serializedCount = 0
         try autoreleasepool {
-            let encoded = try JSONSerialization.data(withJSONObject: jsonObject)
+            let encoded = try scope.encode(jsonObject, images: images, canDropExtendedFields: canDropExtendedFields)
             serializedCount = encoded.count
             if encoded.count > 512 * 1024 {
                 let spill = FileManager.default.temporaryDirectory
@@ -1570,7 +1543,7 @@ enum AIClient {
     }
 
     private static func streamOpenAI(
-        _ params: StreamParams, includeUsage: Bool = true,
+        _ params: StreamParams, scope: StreamRequestScope,
         continuation: AsyncThrowingStream<AIStreamEvent, Error>.Continuation
     ) async throws {
         guard let url = resolveOpenAIEndpoint(params.baseUrl, endpoint: "chat/completions") else {
@@ -1587,6 +1560,8 @@ enum AIClient {
         let allowFileBlocks = !params.openAIForceInlineFallback && currentCap != .unsupported
 
         let projected = ContextCompaction.projectContextItems(history: params.history, compactions: params.compactions)
+        let images = scope.beginImages()
+        let includeUsage = scope.allows(.usage)
         var totalImageBudget = max(0, params.imageCap)
         var inlineImageBudget = min(maxOpenAIInlineImages, totalImageBudget)
         var usedFileBlocks = false
@@ -1621,6 +1596,7 @@ enum AIClient {
                     rejectedFileIds: params.rejectedFileIds,
                     totalImageBudget: &totalImageBudget,
                     inlineImageBudget: &inlineImageBudget,
+                    historyImages: images.turn(idx),
                     onHistoryOmitted: { omittedHistory += $0 }
                 )
                 usedFileBlocks = usedFileBlocks || built.usedFileBlock
@@ -1645,6 +1621,7 @@ enum AIClient {
                     rejectedFileIds: params.rejectedFileIds,
                     totalImageBudget: &totalImageBudget,
                     inlineImageBudget: &inlineImageBudget,
+                    historyImages: images.turn(idx),
                     onHistoryOmitted: { omittedHistory += $0 }
                 )
                 usedFileBlocks = usedFileBlocks || built.usedFileBlock
@@ -1715,7 +1692,10 @@ enum AIClient {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("Bearer \(params.secret)", forHTTPHeaderField: "Authorization")
         request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
-        let bodySpillURL = try attachStreamingJSONBody(body, to: &request)
+        let bodySpillURL = try attachStreamingJSONBody(
+            body, to: &request, scope: scope, images: images,
+            canDropExtendedFields: body["tools"] != nil || body["web_search_options"] != nil
+        )
         defer {
             if let bodySpillURL {
                 try? FileManager.default.removeItem(at: bodySpillURL)
@@ -1732,10 +1712,12 @@ enum AIClient {
             // field before the stream starts. Never replay a successful stream.
             if includeUsage, TurnContext.unsupportedStreamUsage(status: http.statusCode, body: errText) {
                 try Task.checkCancellation()
-                return try await streamOpenAI(params, includeUsage: false, continuation: continuation)
+                scope.reject(.usage)
+                return try await streamOpenAI(params, scope: scope, continuation: continuation)
             }
             let err = AIClientError.httpError(http.statusCode, errText)
             if let reportedCap = err.tooManyImagesLimit() {
+                guard params.imageCap - totalImageBudget > reportedCap else { throw err }
                 throw AIClientError.tooManyImages(maxImages: reportedCap, message: errText)
             }
             if let invalidated = err.invalidatedFiles(in: payloadMessages) {
@@ -2189,7 +2171,7 @@ enum AIClient {
     }
 
     private static func streamGemini(
-        _ params: StreamParams,
+        _ params: StreamParams, scope: StreamRequestScope,
         continuation: AsyncThrowingStream<AIStreamEvent, Error>.Continuation
     ) async throws {
         guard let url = resolveGeminiStreamURL(params.baseUrl, model: params.model) else {
@@ -2197,6 +2179,7 @@ enum AIClient {
         }
 
         let projected = ContextCompaction.projectContextItems(history: params.history, compactions: params.compactions)
+        let images = scope.beginImages()
         var remainingImages = min(maxOpenAIInlineImages, max(0, params.imageCap))
         var remainingBytes = maxGeminiInlineFileBytes
 
@@ -2219,6 +2202,7 @@ enum AIClient {
                     isHistory: true,
                     remainingImages: &remainingImages,
                     remainingBytes: &remainingBytes,
+                    historyImages: images.turn(idx),
                     onHistoryOmitted: { omittedHistory += $0 }
                 )
                 if !built.isEmpty {
@@ -2237,6 +2221,7 @@ enum AIClient {
                     isHistory: true,
                     remainingImages: &remainingImages,
                     remainingBytes: &remainingBytes,
+                    historyImages: images.turn(idx),
                     onHistoryOmitted: { omittedHistory += $0 }
                 )
                 if !built.isEmpty {
@@ -2284,8 +2269,8 @@ enum AIClient {
         }
 
         let trimmedSystem = params.customSystemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        var includeThinking = params.thinkingEnabled
-        var includeSearch = params.searchEnabled
+        var includeThinking = params.thinkingEnabled && scope.allows(.geminiThinking)
+        var includeSearch = params.searchEnabled && scope.allows(.geminiSearch)
 
         for _ in 0..<3 {
             var body: [String: Any] = ["contents": contents]
@@ -2305,7 +2290,9 @@ enum AIClient {
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.setValue(params.secret, forHTTPHeaderField: "x-goog-api-key")
             request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
-            let bodySpillURL = try attachStreamingJSONBody(body, to: &request)
+            let bodySpillURL = try attachStreamingJSONBody(
+                body, to: &request, scope: scope, images: images, canDropExtendedFields: includeSearch
+            )
             defer {
                 if let bodySpillURL {
                     try? FileManager.default.removeItem(at: bodySpillURL)
@@ -2319,10 +2306,12 @@ enum AIClient {
             if !(200...299).contains(http.statusCode) {
                 let errText = try await collectErrorText(from: bytes)
                 if includeThinking && isGeminiThinkingRejected(status: http.statusCode, message: errText) {
+                    scope.reject(.geminiThinking)
                     includeThinking = false
                     continue
                 }
                 if includeSearch && isGeminiSearchRejected(status: http.statusCode, message: errText) {
+                    scope.reject(.geminiSearch)
                     includeSearch = false
                     continue
                 }

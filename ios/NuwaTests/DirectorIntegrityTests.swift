@@ -28,8 +28,14 @@ final class DirectorIntegrityTests: XCTestCase {
         XCTAssertThrowsError(try CharacterCreationService.completedDirectorPlan(four + "<call_character"))
     }
 
-    func testRecoverableInputsChangeBeforeOutputOnlyAndSynthesisUsesTheSelectedNonThinkingModel() {
-        var attempt = DirectorAttempt(request)
+    func testRecoverableInputsChangeBeforeOutputOnlyAndSynthesisUsesTheSelectedNonThinkingModel() throws {
+        let files = (0..<4).map { FileAttachment(name: "history-\($0).png", size: 8, isImage: true) }
+        var original = request
+        original.history = [
+            ChatMessage(role: .user, content: "history", files: files),
+            ChatMessage(role: .assistant, content: "reply")
+        ]
+        var attempt = DirectorAttempt(original)
         XCTAssertTrue(attempt.request.requiresStudioFinish)
         XCTAssertEqual(attempt.recover(.openAIThinkingParamRejected(message: "")), .retry)
         XCTAssertFalse(attempt.request.openAIIncludeThinking)
@@ -39,6 +45,10 @@ final class DirectorIntegrityTests: XCTestCase {
         XCTAssertEqual(attempt.request.openAIFileBlockStyle, .openaiNested)
         XCTAssertEqual(attempt.recover(.openAIFileBlockRejected(message: "")), .retry)
         XCTAssertTrue(attempt.request.openAIForceInlineFallback)
+        let scope = try XCTUnwrap(attempt.request.requestScope)
+        let images = scope.beginImages()
+        for (index, file) in files.enumerated() { images.turn(0).included(file, at: index) }
+        _ = try scope.encode(["web_search_options": [String: String]()], images: images, canDropExtendedFields: true)
         XCTAssertEqual(attempt.recover(.tooManyImages(maxImages: 3, message: "")), .retry)
         let limit = AIClientError.httpError(400, "user input too long, exceeds max 32768 tokens")
         XCTAssertEqual(attempt.recover(limit), .retry)
@@ -47,6 +57,7 @@ final class DirectorIntegrityTests: XCTestCase {
         XCTAssertEqual(attempt.recover(limit), .stop)
         let final = DirectorContext.synthesis(from: attempt.request, prompt: "answer", model: "nonreasoning")
         XCTAssertEqual(final.model, "nonreasoning")
+        XCTAssertNil(final.requestScope)
         XCTAssertFalse(final.thinkingEnabled)
         XCTAssertEqual(final.openAISearchMode, .none)
         XCTAssertTrue(final.omitExtendedFor1M)

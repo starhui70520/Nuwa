@@ -99,15 +99,16 @@ extension AIClient {
         guard let turn = buildAnthropicUserMessage(question, rejectedFileIds: [], currentScope: currentScope) else {
             throw AIClientError.decodingError
         }
-        return turn
+        return (turn.message, turn.hasFile)
     }
 
     static func buildAnthropicUserMessage(
         _ message: ChatMessage,
         rejectedFileIds: Set<String>,
-        currentScope: String
-    ) -> ([String: Any], Bool)? {
-        let uploadedFiles = message.files.filter { file in
+        currentScope: String,
+        projectedIndex: Int = 0
+    ) -> (message: [String: Any], hasFile: Bool, images: [Int: StreamImageSelection.Position])? {
+        let uploadedFiles = message.files.enumerated().filter { _, file in
             guard isServerIdUsable(file.serverId, scope: file.serverIdScope, currentScope: currentScope),
                   let fid = file.serverId
             else { return false }
@@ -120,19 +121,24 @@ extension AIClient {
             }
             guard !message.content.isEmpty || hasRejectedImage else { return nil }
             let text = message.content.isEmpty ? "[图片]" : message.content
-            return (["role": "user", "content": text], false)
+            return (["role": "user", "content": text], false, [:])
         }
-        var blocks: [[String: Any]] = uploadedFiles.compactMap { file in
-            guard let fid = file.serverId else { return nil }
-            return [
+        var positions = [Int: StreamImageSelection.Position]()
+        var blocks = [[String: Any]]()
+        for (offset, file) in uploadedFiles {
+            guard let fid = file.serverId else { continue }
+            if file.isImage {
+                positions[blocks.count] = .init(item: projectedIndex, offset: offset, id: file.id)
+            }
+            blocks.append([
                 "type": file.isImage ? "image" : "document",
                 "source": ["type": "file", "file_id": fid],
-            ]
+            ])
         }
         if !message.content.isEmpty {
             blocks.append(["type": "text", "text": message.content])
         }
-        return (["role": "user", "content": blocks], true)
+        return (["role": "user", "content": blocks], true, positions)
     }
 
     private static func buildOpenAIImagePart(for file: FileAttachment) -> [String: Any]? {
@@ -175,6 +181,7 @@ extension AIClient {
         rejectedFileIds: Set<String>,
         totalImageBudget: inout Int,
         inlineImageBudget: inout Int,
+        historyImages: StreamImageSelection.Turn? = nil,
         onHistoryOmitted: ((Int) -> Void)? = nil
     ) throws -> (content: Any?, usedFileBlock: Bool) {
         var mediaParts: [[String: Any]] = []
@@ -182,8 +189,12 @@ extension AIClient {
         var skippedBinaryNames: [String] = []
         var usedFileBlock = false
 
-        for file in message.files {
+        for (offset, file) in message.files.enumerated() {
             if file.isImage {
+                if let historyImages {
+                    guard historyImages.allows(file, at: offset),
+                          file.serverId.map({ !rejectedFileIds.contains($0) }) ?? true else { continue }
+                }
                 guard totalImageBudget > 0 else {
                     if isHistory { continue }
                     throw AttachmentDeliveryError(fileName: file.name, reason: "本轮图片数量超过渠道限制")
@@ -194,6 +205,7 @@ extension AIClient {
                    isServerIdUsable(sid, scope: file.serverIdScope, currentScope: currentScope),
                    !rejectedFileIds.contains(sid) {
                     mediaParts.append(makeOpenAIFilePart(fileId: sid, style: fileBlockStyle))
+                    historyImages?.included(file, at: offset)
                     totalImageBudget -= 1
                     usedFileBlock = true
                     continue
@@ -204,6 +216,7 @@ extension AIClient {
                 }
                 if let part = buildOpenAIImagePart(for: file) {
                     mediaParts.append(part)
+                    historyImages?.included(file, at: offset)
                     totalImageBudget -= 1
                     inlineImageBudget -= 1
                 } else if !isHistory {
@@ -324,20 +337,23 @@ extension AIClient {
         isHistory: Bool,
         remainingImages: inout Int,
         remainingBytes: inout Int,
+        historyImages: StreamImageSelection.Turn? = nil,
         onHistoryOmitted: ((Int) -> Void)? = nil
     ) throws -> [[String: Any]] {
         var mediaParts: [[String: Any]] = []
         var inlineTextParts: [String] = []
         var skippedNames: [String] = []
 
-        for file in message.files {
+        for (offset, file) in message.files.enumerated() {
             if file.isImage {
+                if let historyImages, !historyImages.allows(file, at: offset) { continue }
                 guard remainingImages > 0 else {
                     if isHistory { continue }
                     throw AttachmentDeliveryError(fileName: file.name, reason: "本轮可内联的图片数量已达上限")
                 }
                 if let part = buildGeminiInlinePart(for: file, remainingBytes: &remainingBytes) {
                     mediaParts.append(part)
+                    historyImages?.included(file, at: offset)
                     remainingImages -= 1
                 } else if !isHistory {
                     throw AttachmentDeliveryError(fileName: file.name, reason: "图片不可读或本轮二进制附件合计超过 18 MiB")

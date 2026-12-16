@@ -154,6 +154,11 @@ struct AttachmentUploadKey: Hashable {
 }
 
 enum AttachmentRecovery {
+    static func changesReference(_ id: String, replacing file: FileAttachment) -> Bool {
+        let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !trimmed.isEmpty && trimmed == id && id != file.serverId
+    }
+
     /// The transport has already intersected the error with IDs in its serialized
     /// body. Require one unambiguous local source per ID in this projected branch.
     static func candidates(

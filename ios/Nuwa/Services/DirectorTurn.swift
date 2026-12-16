@@ -33,6 +33,7 @@ enum DirectorContext {
     ) -> AIClient.StreamParams {
         var next = original
         next.rejectedFileIds.removeAll()
+        next.requestScope = nil
         next.question.content = prompt
         next.model = model
         next.thinkingEnabled = false
@@ -54,6 +55,7 @@ struct DirectorAttempt {
     init(_ params: AIClient.StreamParams) {
         request = params
         request.requiresStudioFinish = true
+        request.requestScope = recovery.scope
     }
 
     mutating func observe(_ event: AIStreamEvent) {

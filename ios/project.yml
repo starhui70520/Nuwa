@@ -204,6 +204,11 @@ targets:
     platform: iOS
     sources:
       - path: NuwaTests
+        excludes:
+          - Fixtures
+      - path: NuwaTests/Fixtures
+        type: folder
+        buildPhase: resources
     dependencies:
       - target: Nuwa
     settings:
