@@ -78,15 +78,21 @@ class SessionPersistenceCoordinator(
 
     fun currentCommitSeq(sessionId: String): Long = latestCommitSeq[sessionId] ?: 0L
 
-    /** Enqueues a finalized, authoritative session state (e.g. send, reply done/stopped/error, edit, branch). */
+    // Queue transfers and metadata merges share the same monitor. Never hold it during SQLite I/O.
+    @Synchronized
     fun enqueueCommit(session: ChatSession): Long {
+        val resolved = if (session.hasLoadedMessages) session else {
+            // A catalog update only owns metadata. Preserve a pending, in-flight or failed body
+            // even if its writer subsequently fails and this commit supersedes the retry.
+            peekLatestSession(session.id)?.applyMetadataFrom(session) ?: session
+        }
         val seq = globalSeq.incrementAndGet()
         deletedTombstoneSeq.remove(session.id)
         latestCommitSeq.compute(session.id) { _, prev ->
             if (prev == null || seq > prev) seq else prev
         }
         val item = QueuedSave(
-            session = session,
+            session = resolved,
             commitSeq = seq,
             checkpointSeq = 0L,
             isCheckpoint = false,
@@ -106,6 +112,7 @@ class SessionPersistenceCoordinator(
      * Enqueues a best-effort mid-stream crash-recovery checkpoint (marked STOPPED on disk).
      * Atomically rejected if any newer commit or deletion occurred since [expectedCommitSeq].
      */
+    @Synchronized
     fun enqueueCheckpoint(session: ChatSession, expectedCommitSeq: Long): Boolean {
         val deletedAt = deletedTombstoneSeq[session.id]
         if (deletedAt != null && deletedAt >= expectedCommitSeq) return false
@@ -139,6 +146,7 @@ class SessionPersistenceCoordinator(
     }
 
     /** Marks sessions as deleted so no queued or racing checkpoint/commit can resurrect them. */
+    @Synchronized
     fun markDeleted(ids: Collection<String>) {
         if (ids.isEmpty()) return
         val seq = globalSeq.incrementAndGet()
@@ -150,6 +158,7 @@ class SessionPersistenceCoordinator(
         }
     }
 
+    @Synchronized
     fun markAllDeleted() {
         val seq = globalSeq.incrementAndGet()
         val allIds = HashSet<String>().apply {
@@ -170,6 +179,7 @@ class SessionPersistenceCoordinator(
      * Read-your-writes O(1) lookup of any full session snapshot still queued, writing, or awaiting retry.
      * Prevents `selectSession` / `loadFullSession` from ever loading stale SQLite data!
      */
+    @Synchronized
     fun peekLatestSession(sessionId: String): ChatSession? {
         val delAt = deletedTombstoneSeq[sessionId]
         val candidates = listOfNotNull(pending[sessionId], inFlight[sessionId], retryBuffer[sessionId])
@@ -182,6 +192,14 @@ class SessionPersistenceCoordinator(
             }
         }
         return best.session
+    }
+
+    /** A success notification must be about the target session, not another queued write. */
+    suspend fun confirmStored(id: String): Boolean = runSerializedRead {
+        synchronized(this@SessionPersistenceCoordinator) {
+            !deletedTombstoneSeq.containsKey(id) && latestCommitSeq.containsKey(id) &&
+                !pending.containsKey(id) && !inFlight.containsKey(id) && !retryBuffer.containsKey(id)
+        }
     }
 
     fun hasPendingOrFailedWrites(): Boolean =
@@ -280,6 +298,7 @@ class SessionPersistenceCoordinator(
         }
     }
 
+    @Synchronized
     private fun requeueRetriesIntoPending() {
         if (retryBuffer.isEmpty()) return
         val keys = retryBuffer.keys.toList()
@@ -295,42 +314,44 @@ class SessionPersistenceCoordinator(
         }
     }
 
+    @Synchronized
+    private fun takeForWrite(id: String): QueuedSave? {
+        val entry = pending.remove(id) ?: return null
+        if ((deletedTombstoneSeq[id] ?: -1L) >= entry.commitSeq) return null
+        if ((latestCommitSeq[id] ?: 0L) > entry.commitSeq) return null
+        inFlight[id] = entry
+        return entry
+    }
+
+    @Synchronized
+    private fun retainFailed(id: String, entry: QueuedSave) {
+        if ((deletedTombstoneSeq[id] ?: -1L) >= entry.commitSeq) return
+        if ((latestCommitSeq[id] ?: 0L) > entry.commitSeq) return
+        retryBuffer.compute(id) { _, existing ->
+            if (existing == null || entry.isNewerThan(existing)) entry else existing
+        }
+    }
+
     private fun drainPendingNow() {
         while (true) {
             val keys = pending.keys.toList()
             if (keys.isEmpty()) break
             for (k in keys) {
-                val entry = pending.remove(k) ?: continue
-                val delAt = deletedTombstoneSeq[k]
-                if (delAt != null && delAt >= entry.commitSeq) continue
-                val liveSeq = latestCommitSeq[k] ?: 0L
-                if (entry.isCheckpoint && liveSeq > entry.commitSeq) {
-                    // A newer finalized commit superseded this mid-stream checkpoint before we wrote it.
-                    continue
-                }
-
-                inFlight[k] = entry
+                val entry = takeForWrite(k) ?: continue
                 try {
                     saveSession(entry.session, !entry.isCheckpoint)
                     walDirty.set(true)
                     retryBuffer.computeIfPresent(k) { _, prev ->
                         if (entry.isAtLeastAsNewAs(prev)) null else prev
                     }
-                    val prevFails = consecutiveFailures.getAndSet(0L)
-                    if (prevFails > 0L) {
+                    if (retryBuffer.isEmpty() && pending.isEmpty() && consecutiveFailures.getAndSet(0L) > 0L) {
                         onPersistRecovered()
                     }
                 } catch (err: Throwable) {
                     val failCount = consecutiveFailures.incrementAndGet().toInt()
                     // Keep the unsaved session alive in `retryBuffer` (unless superseded by a newer snapshot)
                     // so data is NEVER silently discarded on transient lock/IO/OOM failures!
-                    val stillRelevant = (deletedTombstoneSeq[k]?.let { it < entry.commitSeq } ?: true) &&
-                        (!entry.isCheckpoint || (latestCommitSeq[k] ?: 0L) <= entry.commitSeq)
-                    if (stillRelevant) {
-                        retryBuffer.compute(k) { _, existing ->
-                            if (existing == null || entry.isNewerThan(existing)) entry else existing
-                        }
-                    }
+                    retainFailed(k, entry)
                     onPersistError(k, err, failCount)
                     scheduleBackoffRetry(failCount)
                 } finally {

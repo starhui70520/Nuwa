@@ -27,6 +27,11 @@ android {
         !System.getenv("NUWA_KEY_ALIAS").isNullOrBlank() &&
         !System.getenv("NUWA_KEY_PASSWORD").isNullOrBlank()
 
+    // Only the isolated instrumentation target uses the offline/backup-free manifest.
+    if (defaultConfig.applicationId == "com.rankchord.nuwa.scalelab") {
+        sourceSets.getByName("debug").manifest.srcFile("src/scaleLab/AndroidManifest.xml")
+    }
+
     signingConfigs {
         if (hasReleaseKeystore) {
             create("release") {

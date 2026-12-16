@@ -600,7 +600,7 @@ fun NewInCreationGroupChoiceDialog(
     onCreateNewCharacterForGroup: (groupId: String) -> Unit,
 ) {
     val palette = LocalNuwaPalette.current
-    val candidates = if (charactersInGroup.isNotEmpty()) charactersInGroup else allCharacters
+    val candidates = if (group.characterIds.isEmpty()) allCharacters else charactersInGroup
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -1039,6 +1039,24 @@ fun CharacterStudioSheet(
                 var persona by remember(cardId) { mutableStateOf(liveEditingCard.combinedPersona) }
                 var openingGreeting by remember(cardId) { mutableStateOf(liveEditingCard.openingGreeting) }
                 var localNewMemories by remember(cardId) { mutableStateOf(liveEditingCard.memories) }
+                var confirmDeleteCard by remember(cardId) { mutableStateOf(false) }
+                if (confirmDeleteCard) {
+                    AlertDialog(
+                        onDismissRequest = { confirmDeleteCard = false },
+                        title = { NuwaProvideFontScale { Text("删除角色「${liveEditingCard.name}」") } },
+                        text = { NuwaProvideFontScale {
+                            Text("将删除此角色卡、全部角色记忆和专属单聊记录。项目对话会保留。此操作不可撤销。")
+                        } },
+                        confirmButton = {
+                            TextButton(onClick = {
+                                confirmDeleteCard = false
+                                onDeleteCharacter(cardId)
+                                if (initialEditingCharacter != null) dismissSmooth() else editingCardId = null
+                            }) { Text("删除", color = palette.error) }
+                        },
+                        dismissButton = { TextButton(onClick = { confirmDeleteCard = false }) { Text("取消") } },
+                    )
+                }
 
                 // Sync live memories when already persisted in DB (e.g. after AI extraction completes!)
                 val displayedMemories = if (isNew) localNewMemories else liveEditingCard.memories
@@ -1172,10 +1190,7 @@ fun CharacterStudioSheet(
                                 modifier = Modifier
                                     .size(34.dp)
                                     .nuwaPillSurface(palette, destructive = true)
-                                    .clickable {
-                                        onDeleteCharacter(cardId)
-                                        if (initialEditingCharacter != null) dismissSmooth() else editingCardId = null
-                                    },
+                                    .clickable { confirmDeleteCard = true },
                                 contentAlignment = Alignment.Center,
                             ) {
                                 Icon(
@@ -2481,9 +2496,8 @@ fun CreationGroupWorldbookSheet(
                                 leadingIcon = Icons.Rounded.SupervisorAccount,
                                 onClick = { sandboxPerspectiveCharId = null },
                             )
-                            val groupChars = studioState.characters
-                                .filter { it.id in selectedCharIds }
-                                .ifEmpty { studioState.characters }
+                            val groupChars = if (selectedCharIds.isEmpty()) studioState.characters
+                                else studioState.characters.filter { it.id in selectedCharIds }
                             for (c in groupChars) {
                                 NuwaSelectChip(
                                     label = "${c.name} 视角",
@@ -2686,9 +2700,7 @@ fun ActiveRoleCreationComposerBar(
             SessionRoleMode.CREATION_SESSION -> {
                 if (group == null) return
                 val loreCount = studioState.worldbookByGroupId[group.id]?.size ?: 0
-                val cast = group.characterIds
-                    .mapNotNull { studioState.characterById(it) }
-                    .ifEmpty { studioState.characters }
+                val cast = studioState.castFor(group)
                 Row(
                     modifier = Modifier
                         .nuwaGlassSurface(palette, CircleShape, elevation = 3.dp)
@@ -2817,9 +2829,7 @@ fun RoleCreationWelcomeOverlay(
 
                 SessionRoleMode.CREATION_SESSION -> {
                     if (group == null) return@Box
-                    val cast = group.characterIds
-                        .mapNotNull { studioState.characterById(it) }
-                        .ifEmpty { studioState.characters }
+                    val cast = studioState.castFor(group)
                     val groupLore = studioState.worldbookByGroupId[group.id].orEmpty()
                     val loreCount = groupLore.count { it.enabled }
                     Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = palette.brand, modifier = Modifier.size(34.dp))

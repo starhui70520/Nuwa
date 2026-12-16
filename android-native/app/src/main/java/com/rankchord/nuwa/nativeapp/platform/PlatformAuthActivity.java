@@ -1,7 +1,6 @@
 package com.rankchord.nuwa.nativeapp.platform;
 
 import android.annotation.SuppressLint;
-import android.app.Activity;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.res.ColorStateList;
@@ -30,6 +29,8 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import androidx.activity.ComponentActivity;
+import androidx.activity.OnBackPressedCallback;
 import androidx.core.graphics.Insets;
 import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowCompat;
@@ -52,7 +53,7 @@ import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
-public class PlatformAuthActivity extends Activity {
+public class PlatformAuthActivity extends ComponentActivity {
     private static final String TAG = "DSAPP_PLATFORM_AUTH";
     private static final String CLIENT_VERSION = "0.2.2";
     public static final String AUTH_PREFS = "dsapp_platform_auth";
@@ -264,6 +265,17 @@ public class PlatformAuthActivity extends Activity {
 
         setContentView(root);
         ViewCompat.requestApplyInsets(root);
+        getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
+            @Override
+            public void handleOnBackPressed() {
+                if (webView != null && webView.canGoBack()) {
+                    webView.goBack();
+                    return;
+                }
+                setResult(RESULT_CANCELED);
+                finish();
+            }
+        });
         startPkceInit();
     }
 
@@ -487,16 +499,6 @@ public class PlatformAuthActivity extends Activity {
             out.write(buf, 0, len);
         }
         return new String(out.toByteArray(), StandardCharsets.UTF_8);
-    }
-
-    @Override
-    public void onBackPressed() {
-        if (webView != null && webView.canGoBack()) {
-            webView.goBack();
-            return;
-        }
-        setResult(RESULT_CANCELED);
-        super.onBackPressed();
     }
 
     @Override

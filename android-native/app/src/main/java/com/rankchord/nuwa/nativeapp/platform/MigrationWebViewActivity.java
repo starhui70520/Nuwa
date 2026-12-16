@@ -1,7 +1,6 @@
 package com.rankchord.nuwa.nativeapp.platform;
 
 import android.annotation.SuppressLint;
-import android.app.Activity;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.res.ColorStateList;
@@ -34,6 +33,8 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import androidx.activity.ComponentActivity;
+import androidx.activity.OnBackPressedCallback;
 import androidx.core.graphics.Insets;
 import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowCompat;
@@ -48,7 +49,7 @@ import java.net.URL;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
-public class MigrationWebViewActivity extends Activity {
+public class MigrationWebViewActivity extends ComponentActivity {
     private static final String TAG = "DSAPP_MIGRATION";
     public static final String PREFS_NAME = "dsapp_migration";
     public static final String KEY_PENDING_PATH = "pending_path";
@@ -363,6 +364,17 @@ public class MigrationWebViewActivity extends Activity {
 
         setContentView(root);
         ViewCompat.requestApplyInsets(root);
+        getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
+            @Override
+            public void handleOnBackPressed() {
+                if (webView != null && webView.canGoBack()) {
+                    webView.goBack();
+                    return;
+                }
+                setResult(RESULT_CANCELED);
+                finish();
+            }
+        });
         boolean clearSession = getIntent().getBooleanExtra(EXTRA_CLEAR_SESSION, false);
         forceReExport = getIntent().getBooleanExtra(EXTRA_FORCE_RE_EXPORT, false);
         if (clearSession) {
@@ -1095,16 +1107,6 @@ public class MigrationWebViewActivity extends Activity {
         result.putExtra(EXTRA_FILE_NAME, fileName);
         setResult(RESULT_OK, result);
         runOnUiThread(this::finish);
-    }
-
-    @Override
-    public void onBackPressed() {
-        if (webView != null && webView.canGoBack()) {
-            webView.goBack();
-            return;
-        }
-        setResult(RESULT_CANCELED);
-        super.onBackPressed();
     }
 
     @Override

@@ -270,6 +270,8 @@ data class FileAttachment(
     val isImage: Boolean,
     val mimeType: String,
     val localFileName: String? = null,
+    // Local preference for summary projection only. It never removes a message or its original.
+    val excludeFromMemory: Boolean = false,
 )
 
 enum class DraftAttachmentStatus { UPLOADING, READY, FAILED }
@@ -281,6 +283,8 @@ data class DraftAttachment(
     val status: DraftAttachmentStatus = DraftAttachmentStatus.READY,
     val errorMessage: String? = null,
     val sourcePhotoId: Long? = null,
+    /** Failed message history can still reference the uploaded object. Removing its draft must not delete it. */
+    val sharedWithHistory: Boolean = false,
 )
 
 @Immutable
@@ -295,7 +299,13 @@ data class MessageTokenUsage(
     val inputTokens: Int? = null,
     val outputTokens: Int? = null,
     val cachedInputTokens: Int? = null,
-)
+    // Billing can span multiple calls. Only the last call represents a context window.
+    val contextInputTokens: Int? = null,
+    val contextVersion: Long? = null,
+) {
+    val measuredInput: Int? get() =
+        if (contextVersion == null) contextInputTokens ?: inputTokens else contextInputTokens
+}
 
 @Immutable
 data class CompactionSpan(
@@ -494,7 +504,40 @@ data class ChatSession(
     val isPinned: Boolean = false,
     val pinnedAt: Long? = null,
     val hasLoadedMessages: Boolean = true,
+    // In-memory only. Until a character retry finishes, every durable snapshot keeps the old answer.
+    val retryOriginal: ChatMessage? = null,
 ) {
+    fun beginCharacterRetry(target: ChatMessage, draft: ChatMessage): ChatSession {
+        require(retryOriginal == null && target.role == "assistant" && !target.status.isLive)
+        require(draft.status.isLive && draft.role == "assistant" && target == visibleMessages().lastOrNull())
+        val next = draft.copy(id = target.id, parentId = target.parentId, selectedChildId = target.selectedChildId)
+        return copy(messages = messages.map { if (it.id == target.id) next else it }, retryOriginal = target)
+    }
+
+    fun durableSnapshot(): ChatSession {
+        val old = retryOriginal ?: return this
+        return copy(messages = messages.map { if (it.id == old.id) old else it }, retryOriginal = null)
+    }
+
+    fun resolveCharacterRetry(): ChatSession {
+        val old = retryOriginal ?: return this
+        val reply = messages.firstOrNull { it.id == old.id } ?: return durableSnapshot()
+        if (reply.status.isLive) return this
+        if (reply.status != ReplyStatus.DONE || reply.fullTextContent.isBlank() || reply.hasTemplateBlock ||
+            reply.stopReason !in setOf("end_turn", "stop_sequence", "stop")
+        ) return durableSnapshot()
+        // A retry is only permitted on the last answer. A summary ending there is now stale.
+        val stale = compactions?.any { it.endMessageId == old.id && it.disabled != true } == true
+        val now = System.currentTimeMillis()
+        return copy(
+            retryOriginal = null,
+            compactions = if (stale) compactions?.map {
+                if (it.endMessageId == old.id && it.disabled != true) it.copy(disabled = true, updatedAt = now) else it
+            } else compactions,
+            compactionsUpdatedAt = if (stale) now else compactionsUpdatedAt,
+        )
+    }
+
     fun toSummary(): SessionSummary = SessionSummary(
         id = id,
         title = title,
@@ -507,6 +550,7 @@ data class ChatSession(
 
     fun metadataOnly(): ChatSession = copy(
         messages = emptyList(),
+        retryOriginal = null,
         compactions = null,
         compactionsUpdatedAt = null,
         hasLoadedMessages = false,

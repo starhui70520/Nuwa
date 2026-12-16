@@ -1,0 +1,271 @@
+package com.rankchord.nuwa.nativeapp
+
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Rect
+import android.os.Build
+import android.os.Bundle
+import android.os.Debug
+import android.os.Process
+import android.os.SystemClock
+import android.util.Log
+import android.view.accessibility.AccessibilityNodeInfo
+import androidx.lifecycle.ViewModelProvider
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import com.rankchord.nuwa.nativeapp.data.SearchIndexDatabase
+import com.rankchord.nuwa.nativeapp.ui.components.DrawerRow
+import com.rankchord.nuwa.nativeapp.viewmodel.ChatViewModel
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+
+/**
+ * Run in a fresh instrumentation process with -e phase ui after LargeHistoryDeviceTest's
+ * seed phase. Use the same sessions and shape. No fixture setup or VM commands here.
+ * Timings include accessibility polling and rendering, not just database work.
+ */
+@RunWith(AndroidJUnit4::class)
+class LargeHistoryUiTest {
+    private val runner = InstrumentationRegistry.getInstrumentation()
+    private val app get() = runner.targetContext
+    private val automation by lazy { runner.uiAutomation }
+    private val screen get() = app.resources.displayMetrics
+    private val wide get() = app.resources.configuration.screenWidthDp >= 680
+    private val clock get() = SystemClock.elapsedRealtime()
+    private lateinit var model: ChatViewModel
+
+    private companion object {
+        const val LAB = "com.rankchord.nuwa.scalelab"
+        const val PAGE_SIZE = 256
+        const val TITLE = "青鸟藏书"
+        const val BODY = "冷杉黎明"
+    }
+
+    private fun report(fields: String) {
+        val line = "NW_SCALE $fields"
+        Log.i("NuwaScale", line)
+        println(line)
+    }
+
+    private fun await(label: String, timeoutMs: Long = 30_000, check: () -> Boolean) {
+        val deadline = clock + timeoutMs
+        while (!check()) {
+            if (clock >= deadline) throw AssertionError("Timed out waiting for $label")
+            SystemClock.sleep(25)
+        }
+    }
+
+    private fun AccessibilityNodeInfo.bounds() = Rect().also { getBoundsInScreen(it) }
+
+    private fun find(match: (AccessibilityNodeInfo) -> Boolean): AccessibilityNodeInfo? {
+        if (Build.VERSION.SDK_INT >= 33) automation.clearCache()
+        val root = automation.rootInActiveWindow ?: return null
+        if (root.packageName?.toString() != LAB || !root.refresh()) return null
+        val viewport = Rect(0, 0, screen.widthPixels, screen.heightPixels)
+        fun visit(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+            if (node.packageName?.toString() != LAB) return null
+            if (node.isVisibleToUser && match(node) && Rect.intersects(viewport, node.bounds())) return node
+            for (i in 0 until node.childCount) {
+                val child = node.getChild(i) ?: continue
+                visit(child)?.let { return it }
+            }
+            return null
+        }
+        return visit(root)
+    }
+
+    private fun visible(
+        label: String,
+        match: (AccessibilityNodeInfo) -> Boolean,
+    ): AccessibilityNodeInfo {
+        val deadline = clock + 30_000
+        do {
+            find(match)?.let { return it }
+            SystemClock.sleep(65)
+        } while (clock < deadline)
+        throw AssertionError("No visible $label in the isolated test app")
+    }
+
+    // Compose can expose the label and its clickable row as separate nodes.
+    // Never fall back to blind taps or key events outside the verified package.
+    private fun click(node: AccessibilityNodeInfo) {
+        var current = node
+        repeat(5) {
+            check(current.packageName?.toString() == LAB && current.isVisibleToUser)
+            if (current.isClickable) {
+                check(current.isEnabled && current.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                    "Lab UI rejected click"
+                }
+                return
+            }
+            current = current.parent ?: error("Missing clickable parent")
+        }
+        error("Clickable parent too far from label")
+    }
+
+    private fun searchField(node: AccessibilityNodeInfo): Boolean =
+        node.isEditable && node.bounds().centerY() < screen.heightPixels / 4
+
+    private fun drawerButton(zh: String, en: String, forward: Boolean = false): AccessibilityNodeInfo {
+        val action = if (forward) AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+            else AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+        var nextScroll = clock + 700
+        var attempts = 0
+        val deadline = clock + 30_000
+        do {
+            find { it.isEnabled && it.text?.toString() in setOf(zh, en) }?.let { return it }
+            if (clock >= nextScroll && attempts < 5) {
+                val list = find { node ->
+                    node.isScrollable && node.bounds().centerX() < screen.widthPixels / 2 &&
+                        node.actionList.any { it.id == action }
+                }
+                if (list?.performAction(action) == true) attempts++
+                nextScroll = clock + 700
+            }
+            SystemClock.sleep(75)
+        } while (clock < deadline)
+        throw AssertionError("Drawer button $en unavailable")
+    }
+
+    private fun ids() = model.drawerState.value.snapshot.rows
+        .filterIsInstance<DrawerRow.Session>().map { it.summary.id }
+
+    private fun page(zh: String, en: String, newer: Boolean): List<String> {
+        val button = drawerButton(zh, en)
+        val version = model.historyPaging.value.positionVersion
+        val start = clock
+        click(button)
+        await("page $en") {
+            val current = model.historyPaging.value
+            current.positionVersion > version && !current.loading && current.newer == newer &&
+                ids().size == PAGE_SIZE
+        }
+        val rows = ids()
+        assertEquals(PAGE_SIZE, rows.toSet().size)
+        val firstTitle = "目录 第" + rows.first().removePrefix("scale-") + " 卷"
+        visible("$en first row") { !it.isEditable && it.text?.contains(firstTitle) == true }
+        report("stage=uiPage action=$en rows=" + rows.size + " visibleMs=" + (clock - start))
+        return rows
+    }
+
+    private fun search(query: String, expectedId: String, expectedText: String): AccessibilityNodeInfo {
+        val field = visible("drawer search field", ::searchField)
+        val args = Bundle().apply {
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, query)
+        }
+        val start = clock
+        check(field.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
+            "Could not set drawer query"
+        }
+        await("search result $expectedId") {
+            val d = model.drawerState.value
+            d.searchQuery == query && !d.isSearching && expectedId in d.searchHitsBySessionId
+        }
+        val resultMs = clock - start
+        val hits = model.drawerState.value.searchHitsBySessionId
+        assertEquals(setOf(expectedId), hits.keys)
+        assertEquals(listOf(expectedId), ids())
+        val hit = hits.getValue(expectedId)
+        assertEquals(query == TITLE, hit.matchedTitle)
+        assertEquals(query, hit.snippetText.substring(hit.highlightStart, hit.highlightEnd))
+        val node = visible("rendered hit $expectedId") {
+            !it.isEditable && it.text?.contains(expectedText) == true &&
+                (!wide || it.bounds().centerX() < screen.widthPixels * 0.35f)
+        }
+        report("stage=uiSearch target=$expectedId resultMs=$resultMs visibleMs=" + (clock - start))
+        return node
+    }
+
+    @Test
+    fun coldLaunchBrowseSearchAndJump() {
+        val args = InstrumentationRegistry.getArguments()
+        assumeTrue("Requires isolated scale lab and explicit UI phase",
+            app.packageName == LAB && args.getString("phase") == "ui")
+        check(app.packageManager.checkPermission(Manifest.permission.INTERNET, LAB) == PackageManager.PERMISSION_DENIED)
+        val size = args.getString("sessions")?.toInt() ?: 300_000
+        val shape = args.getString("shape") ?: "archive"
+        require(size in 10_000..500_000 && size % 1_000 == 0 && shape in setOf("archive", "pairs"))
+        for (name in listOf("nuwa_native_preview.db", SearchIndexDatabase.DB_NAME)) {
+            check(app.getDatabasePath(name).isFile) { "Seed the scale lab before UI verification" }
+        }
+
+        val intent = Intent(app, MainActivity::class.java).addFlags(
+            Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK,
+        )
+        val start = clock
+        val activity = runner.startActivitySync(intent) as MainActivity
+        try {
+            runner.runOnMainSync { model = ViewModelProvider(activity)[ChatViewModel::class.java] }
+            await("cold history", 90_000) {
+                val state = model.uiState.value
+                state.historyLoadFailed || (state.historyLoaded && model.drawerState.value.totalSessionCount > 0)
+            }
+            val historyMs = clock - start
+            val state = model.uiState.value
+            assertTrue("History failed to open", state.historyLoaded && !state.historyLoadFailed)
+            assertEquals(size, state.sessionCount)
+            assertEquals(size, model.drawerState.value.totalSessionCount)
+            val first = ids()
+            assertEquals(PAGE_SIZE, first.size)
+            assertEquals(PAGE_SIZE, first.toSet().size)
+            assertTrue(first.all { it.startsWith("scale-") })
+            assertTrue("scale-1" !in first && "scale-41" !in first)
+            assertTrue(model.historyPaging.value.older && !model.historyPaging.value.newer)
+            val menu = if (wide) null else visible("open drawer") {
+                it.contentDescription?.contains("打开边栏") == true
+            }
+            if (wide) visible("open sidebar", ::searchField)
+            report("stage=uiCold sessions=$size shape=$shape historyMs=$historyMs readyMs=" +
+                (clock - start) + " processAgeMs=" + (clock - Process.getStartElapsedRealtime()))
+
+            val open = clock
+            if (menu != null) click(menu)
+            visible("drawer search field", ::searchField)
+            visible("first page row") { !it.isEditable && it.text?.contains("目录 第") == true }
+            report("stage=uiDrawer wide=$wide visibleMs=" + (clock - open))
+            click(drawerButton("展开", "Expand", forward = true))
+            val second = page("下一页", "Next", true)
+            assertTrue("Page boundary duplicated a record", first.intersect(second.toSet()).isEmpty())
+            assertEquals(first, page("上一页", "Previous", false))
+            assertEquals(second, page("下一页", "Next", true))
+            assertEquals(first, page("返回最新", "Latest", false))
+
+            search(TITLE, "scale-41", "$TITLE 第41 卷")
+            val body = search(BODY, "scale-1", "$BODY 记录1")
+            val rounds = if (shape == "pairs") 1 else 50
+            val target = "a1-$rounds"
+            assertEquals(target, model.drawerState.value.searchHitsBySessionId.getValue("scale-1").messageId)
+            val before = model.uiState.value.pendingJumpToken
+            val jump = clock
+            click(body)
+            await("loaded timeline and consumed jump") {
+                val s = model.uiState.value
+                s.activeSessionId == "scale-1" && s.activeSession?.hasLoadedMessages == true &&
+                    !s.activeSessionLoading && !s.activeSessionLoadFailed && s.activeTimeline?.sessionId == "scale-1" &&
+                    s.pendingJumpToken > before && s.pendingJumpMessageId == null
+            }
+            val consumedMs = clock - jump
+            val session = checkNotNull(model.uiState.value.activeSession)
+            assertEquals("scale-1", session.id)
+            assertEquals(rounds * 2, session.messages.size)
+            assertEquals(target, session.messages.last().id)
+            assertTrue(session.messages.last().content.contains("$BODY 记录1"))
+            if (!wide) await("closed drawer") { find(::searchField) == null }
+            visible("target answer in timeline") {
+                !it.isEditable && it.text?.contains("$BODY 记录1") == true &&
+                    (!wide || it.bounds().centerX() > screen.widthPixels * 0.35f)
+            }
+            val visibleMs = clock - jump
+            assertEquals(size, model.uiState.value.sessionCount)
+            val memory = Debug.MemoryInfo().also { Debug.getMemoryInfo(it) }
+            report("stage=uiJump target=$target messages=" + session.messages.size +
+                " consumedMs=$consumedMs visibleMs=$visibleMs pssKiB=" + memory.totalPss)
+        } finally {
+            runner.runOnMainSync { activity.finish() }
+        }
+    }
+}

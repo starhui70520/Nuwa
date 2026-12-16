@@ -13,6 +13,10 @@ import android.provider.OpenableColumns
 import android.util.Base64
 import android.util.LruCache
 import com.rankchord.nuwa.nativeapp.model.FileAttachment
+import com.rankchord.nuwa.nativeapp.model.AppSettings
+import kotlinx.coroutines.ensureActive
+import java.io.InputStream
+import java.security.DigestOutputStream
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
@@ -67,22 +71,35 @@ class AttachmentStore(private val appContext: Context) {
 
     fun localFile(attachment: FileAttachment): File? {
         val name = attachment.localFileName?.takeIf { it.isNotBlank() } ?: return null
+        if (File(name).name != name || name == "." || name == "..") return null
         val f = File(filesDirectory, name)
-        return if (f.exists() && f.isFile) f else null
+        return if (f.isFile && f.canonicalFile.parentFile == filesDirectory.canonicalFile) f else null
     }
 
-    fun clearAllFiles() {
+    fun storedFileNames(): Set<String> = checkNotNull(filesDirectory.listFiles()) { "无法读取附件目录" }
+        .filter { it.isFile }.mapTo(HashSet()) { it.name }
+
+    fun clearAllFiles() = clearFiles(storedFileNames())
+
+    fun clearFiles(names: Set<String>) {
         purgeThumbnailCache()
-        filesDirectory.listFiles()?.forEach { runCatching { it.delete() } }
+        for (name in names) {
+            require(name.isNotBlank() && File(name).name == name && name != "." && name != "..")
+            val f = File(filesDirectory, name)
+            check(!f.exists() || f.isFile && f.delete()) { "附件清理未完成" }
+        }
     }
 
-    fun saveBytes(bytes: ByteArray, fileName: String, mimeType: String): FileAttachment {
+    fun saveBytes(bytes: ByteArray, fileName: String, mimeType: String, settings: AppSettings? = null): FileAttachment {
         val isImage = isImageFile(fileName, mimeType)
-        val normalized = if (isImage) normalizeImageBytes(bytes, fileName, mimeType) else Triple(bytes, fileName, mimeType)
+        val normalized = if (isImage) normalizeImageBytes(bytes, fileName, mimeType, AttachmentPolicy.isRankAI(settings)) else Triple(bytes, fileName, mimeType)
         val finalBytes = normalized.first
         val finalName = normalized.second
         val finalMime = normalized.third
-        val ext = finalName.substringAfterLast('.', "").lowercase().ifBlank { extFromMime(finalMime) }
+        if (isImage && AttachmentPolicy.isRankAI(settings)) {
+            AttachmentPolicy.requireWithin(finalBytes.size.toLong(), AttachmentPolicy.RANKAI_VISION_BYTES)
+        }
+        val ext = safeExtension(finalName, finalMime)
         val localName = "${sha256Hex(finalBytes).take(24)}_${UUID.randomUUID().toString().take(8)}${if (ext.isNotEmpty()) ".$ext" else ""}"
         val target = File(filesDirectory, localName)
         writeBytesAtomically(target, finalBytes)
@@ -97,7 +114,7 @@ class AttachmentStore(private val appContext: Context) {
     }
 
     fun saveImageContentAddressed(bytes: ByteArray, hintName: String): String {
-        val ext = sniffImageExtension(bytes) ?: hintName.substringAfterLast('.', "jpg").lowercase().ifBlank { "jpg" }
+        val ext = sniffImageExtension(bytes) ?: safeExtension(hintName, "image/jpeg")
         val name = "${sha256Hex(bytes)}.$ext"
         val target = File(filesDirectory, name)
         if (!target.exists() || target.length() <= 0L) {
@@ -114,46 +131,82 @@ class AttachmentStore(private val appContext: Context) {
             FileOutputStream(tmp).use { fos ->
                 fos.write(bytes)
                 fos.flush()
-                runCatching { fos.fd.sync() }
+                fos.fd.sync()
             }
-            if (target.exists() && !tmp.renameTo(target)) {
-                target.delete()
-            }
-            if (!tmp.renameTo(target)) {
-                tmp.copyTo(target, overwrite = true)
-                tmp.delete()
-            }
+            publishFile(tmp, target, bytes.size.toLong())
         } catch (t: Throwable) {
             runCatching { tmp.delete() }
             throw t
         }
     }
 
-    suspend fun importFromUri(uri: Uri): FileAttachment = withContext(Dispatchers.IO) {
+    private fun publishFile(tmp: File, target: File, expectedBytes: Long) {
+        require(tmp.parentFile == target.parentFile && expectedBytes > 0L)
+        check(tmp.length() == expectedBytes && tmp.renameTo(target) &&
+            target.isFile && target.length() == expectedBytes) { "附件未能完整保存，请检查存储后重试" }
+    }
+
+    private fun safeExtension(fileName: String, mime: String): String =
+        fileName.substringAfterLast('.', "").lowercase().takeIf { it.matches(Regex("[a-z0-9]{1,16}")) }
+            ?: extFromMime(mime)
+
+    suspend fun importFromUri(uri: Uri, settings: AppSettings? = null): FileAttachment = withContext(Dispatchers.IO) {
         val cr = appContext.contentResolver
         var displayName = "file"
-        cr.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
-            if (c.moveToFirst()) {
-                c.getString(0)?.takeIf { it.isNotBlank() }?.let { displayName = it }
+        var size = -1L
+        cr.query(uri, null, null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val nameIndex = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                val sizeIndex = cursor.getColumnIndex(OpenableColumns.SIZE)
+                if (nameIndex >= 0) cursor.getString(nameIndex)?.takeIf { it.isNotBlank() }?.let { displayName = it }
+                if (sizeIndex >= 0 && !cursor.isNull(sizeIndex)) size = cursor.getLong(sizeIndex)
             }
         }
         val mime = cr.getType(uri)?.takeIf { it.isNotBlank() } ?: mimeFromExtension(displayName)
-        val bytes = cr.openInputStream(uri)?.use { it.readBytes() }
+        // Validate advertised length and format before opening large remote content providers.
+        validateImport(displayName, mime, size, settings)
+        cr.openInputStream(uri)?.use { importStream(it, displayName, mime, size, settings) }
             ?: throw IllegalStateException("无法读取所选文件")
-        validateFileSizeAndType(displayName, mime, bytes)
-        saveBytes(bytes, displayName, mime)
+    }
+
+    private fun validateImport(name: String, mime: String, size: Long, settings: AppSettings?): Long {
+        val image = isImageFile(name, mime)
+        val limit = AttachmentPolicy.selectionLimit(name, image, AttachmentPolicy.isRankAI(settings))
+        AttachmentPolicy.requireWithin(size, limit)
+        val ext = name.substringAfterLast('.', "").lowercase()
+        if (!image && ext in BLOCKED_BINARY_EXTS) throw IllegalStateException("暂不支持上传 .$ext 类型的二进制文件")
+        return limit
     }
 
     fun validateFileSizeAndType(fileName: String, mimeType: String, bytes: ByteArray) {
-        val isImg = isImageFile(fileName, mimeType)
-        val purpose = uploadPurpose(fileName, isImg)
-        val maxMb = if (isImg || purpose == "rich_layout_recognition") MAX_SIZE_MB else MAX_USER_DATA_SIZE_MB
-        if (bytes.size > maxMb * 1024L * 1024L) {
-            throw IllegalStateException("文件体积超过 ${maxMb}MB 限制")
-        }
-        val ext = fileName.substringAfterLast('.', "").lowercase()
-        if (!isImg && ext in BLOCKED_BINARY_EXTS) {
-            throw IllegalStateException("暂不支持上传 .$ext 类型的二进制文件")
+        validateImport(fileName, mimeType, bytes.size.toLong(), null)
+    }
+
+    internal suspend fun importStream(
+        input: InputStream, fileName: String, mime: String, size: Long, settings: AppSettings?,
+        entryLimit: Long = Long.MAX_VALUE,
+    ): FileAttachment = withContext(Dispatchers.IO) {
+        val limit = minOf(entryLimit, validateImport(fileName, mime, size, settings))
+        AttachmentPolicy.requireWithin(size, limit)
+        val tmp = File.createTempFile("import-", ".part", filesDirectory)
+        try {
+            val hash = MessageDigest.getInstance("SHA-256")
+            val bytes = FileOutputStream(tmp).use { stream ->
+                val written = AttachmentPolicy.copyBounded(input, DigestOutputStream(stream, hash), limit) { ensureActive() }
+                stream.fd.sync()
+                written
+            }
+            check(bytes > 0) { "附件为空，未添加" }
+            if (size > 0) check(bytes == size) { "文件读取不完整，请重新选择" }
+            if (isImageFile(fileName, mime)) return@withContext saveBytes(tmp.readBytes(), fileName, mime, settings)
+            val digest = hash.digest().take(12).joinToString("") { "%02x".format(it) }
+            val ext = safeExtension(fileName, mime)
+            val localName = "${digest}_${UUID.randomUUID().toString().take(8)}" + if (ext.isEmpty()) "" else ".$ext"
+            val destination = File(filesDirectory, localName)
+            publishFile(tmp, destination, bytes)
+            FileAttachment(name = fileName, size = bytes, isImage = false, mimeType = mime, localFileName = localName)
+        } finally {
+            if (tmp.exists()) tmp.delete()
         }
     }
 
@@ -298,9 +351,9 @@ class AttachmentStore(private val appContext: Context) {
 
     fun readImageAsDataUrl(attachment: FileAttachment, maxBytes: Int = MAX_OPENAI_INLINE_IMAGE_BYTES): String? {
         val file = localFile(attachment) ?: return null
-        val bytes = runCatching { file.readBytes() }.getOrNull() ?: return null
-        val finalBytes = if (bytes.size <= maxBytes) {
-            bytes
+        val originalFits = file.length() in 1L..maxBytes.toLong()
+        val finalBytes = if (originalFits) {
+            runCatching { file.readBytes() }.getOrNull() ?: return null
         } else {
             val bmp = decodeSampledBitmap(file, 1600) ?: return null
             val out = ByteArrayOutputStream()
@@ -309,7 +362,7 @@ class AttachmentStore(private val appContext: Context) {
             out.toByteArray()
         }
         if (finalBytes.size > maxBytes) return null
-        val mime = if (finalBytes !== bytes) "image/jpeg" else attachment.mimeType.ifBlank { "image/jpeg" }
+        val mime = if (!originalFits) "image/jpeg" else attachment.mimeType.ifBlank { "image/jpeg" }
         val b64 = Base64.encodeToString(finalBytes, Base64.NO_WRAP)
         return "data:$mime;base64,$b64"
     }
@@ -364,31 +417,45 @@ class AttachmentStore(private val appContext: Context) {
         bmp
     }
 
-    suspend fun unpackZipToAttachments(zipFile: File, maxCount: Int = 15): List<FileAttachment> = withContext(Dispatchers.IO) {
+    suspend fun unpackZipToAttachments(zipFile: File, maxCount: Int = 15, settings: AppSettings? = null): List<FileAttachment> = withContext(Dispatchers.IO) {
         val out = mutableListOf<FileAttachment>()
-        ZipInputStream(zipFile.inputStream().buffered()).use { zis ->
-            while (out.size < maxCount) {
-                val entry = zis.nextEntry ?: break
-                if (entry.isDirectory) continue
-                val name = entry.name.substringAfterLast('/')
-                if (name.isBlank() || name.startsWith(".") || entry.name.contains("__MACOSX")) continue
-                val ext = name.substringAfterLast('.', "").lowercase()
-                if (ext in BLOCKED_BINARY_EXTS) continue
-                val bytes = zis.readBytes()
-                if (bytes.isEmpty() || bytes.size > 16 * 1024 * 1024) continue
-                val mime = mimeFromExtension(name)
-                runCatching { saveBytes(bytes, name, mime) }.getOrNull()?.let { out.add(it) }
+        try {
+            java.util.zip.ZipFile(zipFile).use { zip ->
+                val entries = zip.entries()
+                while (entries.hasMoreElements()) {
+                    ensureActive()
+                    val entry = entries.nextElement()
+                    if (entry.isDirectory) continue
+                    val name = entry.name.substringAfterLast('/')
+                    if (name.isBlank() || name.startsWith(".") || entry.name.contains("__MACOSX")) continue
+                    val ext = name.substringAfterLast('.', "").lowercase()
+                    if (ext in BLOCKED_BINARY_EXTS || entry.size == 0L) continue
+                    check(out.size < maxCount) { "压缩包内文件超过本次可添加的数量，请分批添加" }
+                    val mime = mimeFromExtension(name)
+                    zip.getInputStream(entry).use { input ->
+                        val checked = java.util.zip.CheckedInputStream(input, java.util.zip.CRC32())
+                        out.add(importStream(checked, name, mime, entry.size, settings, entryLimit = 16 * AttachmentPolicy.MIB))
+                        check(entry.crc == -1L || checked.checksum.value == entry.crc) { "压缩包中文件不完整，请重新选择" }
+                    }
+                }
             }
+            out
+        } catch (e: Exception) {
+            runCatching { clearFiles(out.mapNotNull { it.localFileName }.toSet()) }
+            throw e
         }
-        out
     }
 
     fun prepareAvatarJpeg(uri: Uri): ByteArray {
-        val bytes = appContext.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-            ?: throw IllegalStateException("无法读取图片")
-        val raw = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-            ?: throw IllegalStateException("图片解码失败")
-        val oriented = applyExifOrientation(raw, ByteArrayInputStream(bytes))
+        val tmp = File.createTempFile("avatar-", ".part", appContext.cacheDir)
+        val oriented = try {
+            appContext.contentResolver.openInputStream(uri)?.use { input ->
+                tmp.outputStream().use { AttachmentPolicy.copyBounded(input, it, MAX_SIZE_MB * AttachmentPolicy.MIB) }
+            } ?: throw IllegalStateException("无法读取图片")
+            decodeSampledBitmap(tmp, 1024) ?: throw IllegalStateException("图片解码失败")
+        } finally {
+            tmp.delete()
+        }
         val side = minOf(oriented.width, oriented.height)
         val x = (oriented.width - side) / 2
         val y = (oriented.height - side) / 2
@@ -403,13 +470,14 @@ class AttachmentStore(private val appContext: Context) {
         return out.toByteArray()
     }
 
-    private fun normalizeImageBytes(bytes: ByteArray, fileName: String, mimeType: String): Triple<ByteArray, String, String> {
+    private fun normalizeImageBytes(bytes: ByteArray, fileName: String, mimeType: String, rankAI: Boolean): Triple<ByteArray, String, String> {
         val sniffedExt = sniffImageExtension(bytes)
         val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
         val w = opts.outWidth
         val h = opts.outHeight
-        if (sniffedExt in setOf("jpg", "png", "gif", "webp") && w in 1..MAX_IMAGE_DIMENSION && h in 1..MAX_IMAGE_DIMENSION) {
+        if ((!rankAI || bytes.size <= AttachmentPolicy.RANKAI_VISION_BYTES) &&
+            sniffedExt in setOf("jpg", "png", "gif", "webp") && w in 1..MAX_IMAGE_DIMENSION && h in 1..MAX_IMAGE_DIMENSION) {
             val mime = when (sniffedExt) {
                 "png" -> "image/png"
                 "gif" -> "image/gif"
@@ -419,7 +487,10 @@ class AttachmentStore(private val appContext: Context) {
             return Triple(bytes, fileName, mime)
         }
         val maxEdge = max(w, h)
-        val sample = if (maxEdge > MAX_IMAGE_DIMENSION) max(1, maxEdge / MAX_IMAGE_DIMENSION) else 1
+        var sample = 1
+        while (maxEdge.toLong() / sample > MAX_IMAGE_DIMENSION * 2L ||
+            (w.toLong() / sample) * (h.toLong() / sample) > MAX_IMAGE_DIMENSION.toLong() * MAX_IMAGE_DIMENSION
+        ) sample *= 2
         val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sample }
         val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts)
             ?: return Triple(bytes, fileName, mimeType)
@@ -732,8 +803,8 @@ class AttachmentStore(private val appContext: Context) {
 
         fun formatFileSize(bytes: Long): String = when {
             bytes < 1024 -> "${bytes} B"
-            bytes < 1024 * 1024 -> String.format("%.1f KB", bytes / 1024.0)
-            else -> String.format("%.1f MB", bytes / (1024.0 * 1024.0))
+            bytes < 1024 * 1024 -> String.format(java.util.Locale.getDefault(), "%.1f KB", bytes / 1024.0)
+            else -> String.format(java.util.Locale.getDefault(), "%.1f MB", bytes / (1024.0 * 1024.0))
         }
 
         fun sha256Hex(bytes: ByteArray): String {

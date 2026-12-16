@@ -155,6 +155,29 @@ class CharacterCreationServiceTest {
     }
 
     @Test
+    fun extractedUpdatesRequireConsistentOwnerSlotAndUnchangedSnapshot() {
+        val state = CharacterMemoryEntry(id = "one", characterId = "c", category = "状态", slotKey = "专属称呼", content = "旧的称呼")
+        val preference = CharacterMemoryEntry(id = "two", characterId = "c", category = "偏好", content = "喜欢蓝色")
+        val memories = listOf(state, preference)
+        val card = com.rankchord.nuwa.nativeapp.model.CharacterCard(id = "c", name = "test", persona = "", memories = memories)
+        fun parse(index: Int, slot: String) = CharacterCreationService.parseMemoryMutationsJson(
+            """[{"action":"update","replace_index":$index,"slot_key":"$slot","category":"状态","content":"新的称呼"}]""",
+            card.id, memories, "chat",
+        )
+        assertTrue(parse(2, "专属称呼").isEmpty())
+        assertTrue(parse(2, "新槽位").isEmpty())
+        assertTrue(parse(1, "当前联络暗号").isEmpty())
+        val valid = parse(1, "昵称")
+        assertEquals(state.id, valid.single().id)
+        fun accepts(entries: List<CharacterMemoryEntry>, change: CharacterMemoryEntry) =
+            CharacterCreationService.canApplyExtractedMemories(card, entries, listOf(change))
+        assertTrue(accepts(memories, valid.single()))
+        assertFalse(accepts(memories, valid.single().copy(id = preference.id)))
+        assertFalse(accepts(memories, valid.single().copy(characterId = "other")))
+        assertFalse(accepts(listOf(state.copy(content = "手动修改"), preference), valid.single()))
+    }
+
+    @Test
     fun parseMemoryMutationsJson_updatesOutdatedMemoryInPlaceAndCategorizesNewOnes() {
         val existing = listOf(
             CharacterMemoryEntry(

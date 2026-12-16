@@ -46,6 +46,13 @@ data class ContextStats(
     val disabledCompactions: List<CompactionSpan>,
     val canManualCompact: Boolean,
     val shouldAutoCompact: Boolean,
+    val lastMeasuredInputTokens: Int? = null,
+    val lastMeasuredRound: Int? = null,
+    val measuredBeforeChange: Boolean = false,
+    val recentOriginalRounds: Int = 0,
+    val uncoveredRoundRanges: List<IntRange> = emptyList(),
+    val carriedDocs: Int = 0,
+    val carriedImages: Int = 0,
 )
 
 sealed class ProjectedContextItem {
@@ -260,7 +267,7 @@ object ContextCompaction {
             endIndexById[r.reply.id] = idx
         }
         val candidates = compactions.mapNotNull { span ->
-            if (span.disabled == true) return@mapNotNull null
+            if (span.disabled == true || span.summary.isBlank()) return@mapNotNull null
             val s = startIndexById[span.startMessageId] ?: return@mapNotNull null
             val e = endIndexById[span.endMessageId] ?: return@mapNotNull null
             if (s > e) return@mapNotNull null
@@ -306,7 +313,8 @@ object ContextCompaction {
         var compactedCount = 0
         var projectedTokens = 0
         for (a in active) {
-            projectedTokens += a.span.summaryTokensEstimate
+            // Saved estimates can come from a different tokenizer or a previous edit.
+            projectedTokens += estimateTextTokens(a.span.summary)
             for (i in a.startRoundIndex..a.endRoundIndex) {
                 if (!coveredFlags[i]) {
                     coveredFlags[i] = true
@@ -325,14 +333,22 @@ object ContextCompaction {
 
         val latestCompactionTs = max(
             compactionsUpdatedAt ?: 0L,
-            active.maxOfOrNull { it.span.updatedAt } ?: 0L,
+            compactions?.maxOfOrNull { it.updatedAt } ?: 0L,
         )
         var latestUsageInput: Int? = null
+        var measured: Int? = null
+        var measuredRound: Int? = null
+        var beforeChange = false
         for (i in rounds.indices.reversed()) {
             val reply = rounds[i].reply
-            val inp = reply.usage?.inputTokens ?: continue
+            val usage = reply.usage ?: continue
+            val inp = usage.measuredInput ?: continue
             if (inp <= 0) continue
-            if (reply.createdAt > latestCompactionTs &&
+            measured = inp
+            measuredRound = i + 1
+            beforeChange = usage.contextVersion?.let { it != latestCompactionTs }
+                ?: (reply.createdAt <= latestCompactionTs)
+            if (!beforeChange &&
                 (projectedTokens == 0 || inp >= projectedTokens * STALE_USAGE_RATIO_THRESHOLD)
             ) {
                 latestUsageInput = inp
@@ -341,11 +357,17 @@ object ContextCompaction {
         }
 
         val effectiveTokens = latestUsageInput ?: projectedTokens
-        val pressure = min(1.0, effectiveTokens.toDouble() / DISPLAY_CONTEXT_WINDOW_TOKENS.toDouble())
+        // Both the label and gauge always describe the same local estimate.
+        val pressure = min(1.0, projectedTokens.toDouble() / DISPLAY_CONTEXT_WINDOW_TOKENS.toDouble())
         val uncompactedCount = rounds.size - compactedCount
 
         val manualTailKeep = if (uncompactedCount >= 10) PROTECTED_TAIL_ROUNDS else MANUAL_MIN_TAIL_ROUNDS
         val manualRanges = uncoveredRanges(rounds.size, coveredFlags, manualTailKeep)
+        // The manual button can intentionally shrink the last eight turns to two on a
+        // second pass. Those six turns are still recent, not failures from the prior pass.
+        val olderRanges = uncoveredRanges(rounds.size, coveredFlags, PROTECTED_TAIL_ROUNDS)
+        val olderOriginalRounds = olderRanges.sumOf { (start, end) -> end - start + 1 }
+        val carried = selectCarriedAttachmentsBySpan(rounds, active).values.flatten()
         val canManual = manualRanges.any { (s, e) -> (e - s + 1) >= MANUAL_MIN_COMPACTABLE_ROUNDS }
 
         val autoRanges = uncoveredRanges(rounds.size, coveredFlags, PROTECTED_TAIL_ROUNDS)
@@ -375,6 +397,13 @@ object ContextCompaction {
             disabledCompactions = disabled,
             canManualCompact = canManual,
             shouldAutoCompact = shouldAuto,
+            lastMeasuredInputTokens = measured,
+            lastMeasuredRound = measuredRound,
+            measuredBeforeChange = beforeChange,
+            recentOriginalRounds = uncompactedCount - olderOriginalRounds,
+            uncoveredRoundRanges = olderRanges.map { (start, end) -> (start + 1)..(end + 1) },
+            carriedDocs = carried.count { !it.isImage },
+            carriedImages = carried.count { it.isImage },
         )
     }
 
@@ -416,7 +445,7 @@ object ContextCompaction {
         val uncompactedCount = rounds.size - compactedCount
         var remainingUncompacted = uncompactedCount
         var remainingUncompactedTokens = rounds.indices.sumOf { idx -> if (!covered[idx]) estimateRoundTokens(rounds[idx]) else 0 }
-        var remainingProjectedTokens = active.sumOf { it.span.summaryTokensEstimate } + remainingUncompactedTokens
+        var remainingProjectedTokens = active.sumOf { estimateTextTokens(it.span.summary) } + remainingUncompactedTokens
         val statsForAuto = if (isAuto) inspectContextStats(visibleMessages, compactions, compactionsUpdatedAt) else null
         if (isAuto && statsForAuto?.shouldAutoCompact != true) {
             return emptyList()
@@ -560,6 +589,7 @@ object ContextCompaction {
             val rawUserText = r.question.content.trim()
             val attachmentNotes = buildList {
                 for (f in r.question.files) {
+                    if (f.excludeFromMemory) continue
                     if (!f.isImage && attachmentTextResolver != null && remainingAttachmentBudget > 256) {
                         val extracted = runCatching { attachmentTextResolver(f) }.getOrNull()?.trim().orEmpty()
                         if (extracted.isNotEmpty()) {
@@ -571,9 +601,9 @@ object ContextCompaction {
                         }
                     }
                     if (f.isImage) {
-                        add("【附带图片：《${f.name}》（原图已随记忆保留，请结合对话记录其中提及的规则或要点）】")
+                        add("【附带图片：《${f.name}》（仅依据对话文字记录已提及的要点，不猜测图片内容）】")
                     } else {
-                        add("【附带文档：《${f.name}》（原文件已随记忆保留，请结合对话记录其中提及的规则或要点）】")
+                        add("【附带文档：《${f.name}》（仅依据对话文字记录已提及的要点，不猜测文档内容）】")
                     }
                 }
             }
@@ -660,7 +690,7 @@ object ContextCompaction {
         val file: FileAttachment,
     )
 
-    private fun attachmentDedupKey(file: FileAttachment): String {
+    internal fun attachmentDedupKey(file: FileAttachment): String {
         val local = file.localFileName?.trim().orEmpty()
         if (local.isNotEmpty()) {
             val hashMatch = HASH_PREFIX_REGEX.find(local)
@@ -668,27 +698,33 @@ object ContextCompaction {
                 return "hash:${hashMatch.groupValues[1].lowercase(Locale.ROOT)}"
             }
         }
-        return "meta:${file.name.trim().lowercase(Locale.ROOT)}:${file.size}"
+        return when {
+            local.isNotEmpty() -> "local:$local"
+            !file.serverId.isNullOrBlank() && !file.serverIdScope.isNullOrBlank() ->
+                "remote:${file.serverIdScope}:${file.serverId}"
+            else -> "id:${file.id}"
+        }
     }
 
-    private fun isEligibleCarriedDoc(file: FileAttachment, priority: Int): Boolean {
+    private fun isEligibleCarriedDoc(file: FileAttachment, priority: Int, bytes: Long): Boolean {
+        if (bytes <= 0L) return false
         val ext = file.name.substringAfterLast('.', "").lowercase(Locale.ROOT)
         if (ext in PLAIN_TEXT_DOC_EXTS) {
             val limit = if (priority >= 3) MAX_CARRIED_RULE_TEXT_DOC_BYTES else MAX_CARRIED_PLAIN_TEXT_DOC_BYTES
-            return file.size <= 0L || file.size <= limit
+            return bytes <= limit
         }
-        return file.size <= 0L || file.size <= MAX_CARRIED_RICH_DOC_BYTES
+        return bytes <= MAX_CARRIED_RICH_DOC_BYTES
     }
 
     /**
      * Deterministically selects bounded rule/reference attachments (files + images) from active
-     * compacted spans to carry forward in context. Purely depends on compacted spans (never on
-     * uncompacted tail), preserving 100% DeepSeek Prefix Cache immutability across turns while
-     * immediately rescuing already-compacted sessions with zero schema migration.
+     * compacted spans. Keep selection independent of the tail. Suppress repeated references
+     * only when constructing the final request, after checking which files can be sent.
      */
     fun selectCarriedAttachmentsBySpan(
         rounds: List<ContextRound>,
         active: List<ResolvedCompactionSpan>,
+        resolveMissingSize: ((FileAttachment) -> Long?)? = null,
     ): Map<Int, List<FileAttachment>> {
         if (active.isEmpty() || rounds.isEmpty()) return emptyMap()
         val dedupedDocs = LinkedHashMap<String, CarriedAttachmentCandidate>()
@@ -710,8 +746,12 @@ object ContextCompaction {
                 }
                 for (fIdx in files.indices) {
                     val f = files[fIdx]
+                    if (f.excludeFromMemory) continue
                     val filePriority = if (RULE_ATTACHMENT_SIGNAL_REGEX.containsMatchIn(f.name)) 3 else roundPriority
-                    if (!f.isImage && !isEligibleCarriedDoc(f, filePriority)) continue
+                    if (!f.isImage) {
+                        val size = f.size.takeIf { it > 0L } ?: resolveMissingSize?.invoke(f) ?: continue
+                        if (!isEligibleCarriedDoc(f, filePriority, size)) continue
+                    }
                     val key = attachmentDedupKey(f)
                     val map = if (f.isImage) dedupedImgs else dedupedDocs
                     val prev = map[key]
@@ -767,13 +807,14 @@ object ContextCompaction {
     fun projectContextItems(
         visibleMessages: List<ChatMessage>,
         compactions: List<CompactionSpan>?,
+        resolveMissingSize: ((FileAttachment) -> Long?)? = null,
     ): List<ProjectedContextItem> {
         val rounds = contextRounds(visibleMessages)
         val active = resolveActiveCompactions(rounds, compactions)
         if (active.isEmpty()) {
             return rounds.map { ProjectedContextItem.Round(it) }
         }
-        val carriedBySpanIdx = selectCarriedAttachmentsBySpan(rounds, active)
+        val carriedBySpanIdx = selectCarriedAttachmentsBySpan(rounds, active, resolveMissingSize)
         val byStart = HashMap<Int, Pair<ResolvedCompactionSpan, Int>>(active.size * 2)
         active.forEachIndexed { sIdx, resolved ->
             byStart[resolved.startRoundIndex] = resolved to sIdx

@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       run_mode:
-        description: 'iOS staged or single-device tests, or inspect available Android and iOS devices'
+        description: 'iOS staged or single-device tests, Android 300k, or available devices'
         required: false
         default: 'staged-downgrade'
         type: choice
@@ -12,6 +12,7 @@ on:
           - staged-downgrade
           - single-device
           - device-catalog
+          - android-scale
       device_model:
         description: 'Optional custom model ID (used in single-device mode; blank = auto-pick flagship)'
         required: false
@@ -63,6 +64,98 @@ jobs:
           path: catalog/*.json
           if-no-files-found: error
           retention-days: 7
+
+  android-scale-build:
+    if: inputs.run_mode == 'android-scale'
+    name: Build and test isolated Android history fixture
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      NUWA_APPLICATION_ID: com.rankchord.nuwa.scalelab
+      NUWA_APP_LABEL: Nuwa scale test
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Test and build debug APKs with no Internet or backup
+        working-directory: android-native
+        run: |
+          bash ./gradlew :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest --console=plain
+          mkdir -p ../packages
+          cp app/build/outputs/apk/debug/app-debug.apk ../packages/app.apk
+          cp app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk ../packages/tests.apk
+          AAPT=$(find "$ANDROID_HOME/build-tools" -name aapt -type f | sort -V | tail -1)
+          "$AAPT" dump badging ../packages/app.apk > "$RUNNER_TEMP/app.txt"
+          grep -F "package: name='com.rankchord.nuwa.scalelab'" "$RUNNER_TEMP/app.txt"
+          "$AAPT" dump permissions ../packages/app.apk > "$RUNNER_TEMP/permissions.txt"
+          if grep -F 'android.permission.INTERNET' "$RUNNER_TEMP/permissions.txt"; then exit 1; fi
+          sha256sum ../packages/*.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-scale-build
+          path: packages/*.apk
+          if-no-files-found: error
+          retention-days: 1
+
+  android-scale:
+    if: inputs.run_mode == 'android-scale'
+    needs: android-scale-build
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { id: shiba, api: '34', name: 'Pixel 8' }
+          - { id: a03sutfn, api: '33', name: 'Galaxy A03s' }
+          - { id: TECNO-BF6, api: '31', name: 'TECNO POP 7' }
+          - { id: a10, api: '29', name: 'Galaxy A10' }
+    name: 'Android 300k / ${{ matrix.name }} / API ${{ matrix.api }}'
+    env:
+      DEVICE_ID: ${{ matrix.id }}
+      DEVICE_API: ${{ matrix.api }}
+      LAB_TIMEOUT: ${{ inputs.timeout || '40m' }}
+      RESULT_DIR: nuwa-scale/${{ github.run_id }}-${{ github.run_attempt }}/${{ matrix.id }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: android-scale-build
+          path: packages
+      - uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+          create_credentials_file: true
+      - uses: google-github-actions/setup-gcloud@v2
+        with:
+          project_id: nuwa-app
+      - name: Exercise the production database, search and session opening on a physical device
+        shell: bash
+        run: |
+          set -o pipefail
+          gcloud firebase test android run --project nuwa-app --type instrumentation \
+            --app packages/app.apk --test packages/tests.apk \
+            --test-targets "class com.rankchord.nuwa.nativeapp.LargeHistoryDeviceTest" \
+            --environment-variables "sessions=300000,samples=12,phase=all,shape=archive" \
+            --device "model=$DEVICE_ID,version=$DEVICE_API,locale=zh_CN,orientation=portrait" \
+            --timeout="$LAB_TIMEOUT" --results-dir="$RESULT_DIR" 2>&1 | tee "$RUNNER_TEMP/android-ftl.log"
+      - name: Require real test execution, full row counts and all measurements
+        if: '!cancelled()'
+        run: python3 .github/scripts/firebase-history.py "$RUNNER_TEMP/android-ftl.log"
+      - uses: actions/upload-artifact@v4
+        if: '!cancelled()'
+        with:
+          name: android-history-${{ matrix.id }}
+          path: scale-metrics/*.json
+          if-no-files-found: error
+          retention-days: 14
 
   build-xcuitest:
     if: inputs.run_mode == 'staged-downgrade' || inputs.run_mode == 'single-device'

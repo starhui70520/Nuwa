@@ -235,7 +235,7 @@ fun ContextMemorySheet(
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     val tokLabel = L10n.t("contextStatusCurrentTokens", locale)
-                        .replace("{tokens}", ContextCompaction.formatTokens(stats.effectiveTokens))
+                        .replace("{tokens}", ContextCompaction.formatTokens(stats.estimatedProjectedTokens))
                     Text(tokLabel, fontSize = 16.sp, fontWeight = FontWeight.Medium, color = palette.labelPrimary)
 
                     val fillRatio = max(0.04f, stats.pressure.toFloat().coerceIn(0f, 1f))
@@ -255,11 +255,35 @@ fun ContextMemorySheet(
                         )
                     }
 
+                    val measured = stats.lastMeasuredInputTokens?.let { tokens ->
+                        L10n.t("contextStatusMeasured", locale)
+                            .replace("{round}", stats.lastMeasuredRound.toString())
+                            .replace("{tokens}", ContextCompaction.formatTokens(tokens)) +
+                            if (stats.measuredBeforeChange) L10n.t("contextStatusOlder", locale) else ""
+                    } ?: L10n.t("contextStatusMissing", locale)
+                    Text(measured, fontSize = 14.sp, color = palette.labelPrimary)
                     val breakdown = L10n.t("contextStatusBreakdown", locale)
                         .replace("{total}", stats.totalRounds.toString())
                         .replace("{compacted}", stats.compactedRounds.toString())
-                        .replace("{tail}", stats.uncompactedRounds.toString())
+                        .replace("{raw}", stats.uncompactedRounds.toString())
+                        .replace("{tail}", stats.recentOriginalRounds.toString())
                     Text(breakdown, fontSize = 13.sp, color = palette.labelSecondary)
+                    if (stats.uncoveredRoundRanges.isNotEmpty()) {
+                        val ranges = stats.uncoveredRoundRanges.joinToString(", ", limit = 5, truncated = "…") {
+                            if (it.first == it.last) it.first.toString() else "${it.first}–${it.last}"
+                        }
+                        Text(L10n.t("contextStatusGaps", locale).replace("{ranges}", ranges),
+                            fontSize = 13.sp, color = palette.labelSecondary)
+                    }
+                    Text(L10n.t("contextStatusNote", locale)
+                        .replace("{docs}", stats.carriedDocs.toString()).replace("{images}", stats.carriedImages.toString()),
+                        fontSize = 12.sp, color = palette.labelSecondary)
+                    if (stats.activeCompactions.isNotEmpty()) {
+                        MemoryAttachmentList(
+                            session, viewModel, english = locale == AppLocale.EN_US,
+                            editingEnabled = compactProgress == null && state.streamingSessionId != session.id,
+                        )
+                    }
                 }
 
                 // Card 2: Per-Session Auto-Compact Switch (hidden in Character sessions where compaction is fixed ON)

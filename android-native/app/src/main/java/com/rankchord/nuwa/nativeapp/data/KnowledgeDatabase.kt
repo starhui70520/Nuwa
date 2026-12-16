@@ -3,6 +3,7 @@ package com.rankchord.nuwa.nativeapp.data
 import android.content.ContentValues
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
+import androidx.core.database.sqlite.transaction
 import android.database.sqlite.SQLiteOpenHelper
 import com.rankchord.nuwa.nativeapp.model.CharacterAvatarPreset
 import com.rankchord.nuwa.nativeapp.model.CharacterCallStatus
@@ -18,6 +19,7 @@ import com.rankchord.nuwa.nativeapp.model.SessionRoleMode
 import com.rankchord.nuwa.nativeapp.model.StudioPackagePayload
 import com.rankchord.nuwa.nativeapp.model.WorldbookEntry
 import com.rankchord.nuwa.nativeapp.service.ContextCompaction
+import com.rankchord.nuwa.nativeapp.service.CharacterCreationService
 import org.json.JSONArray
 import kotlin.math.ln
 import kotlin.math.max
@@ -147,12 +149,12 @@ class KnowledgeDatabase(
 
     // MARK: - Characters & Character Memories CRUD
 
-    fun loadAllCharacters(): List<CharacterCard> {
-        val db = readableDatabase
+    private fun readMemories(db: SQLiteDatabase, characterId: String? = null): Map<String, List<CharacterMemoryEntry>> {
         val memoriesByChar = HashMap<String, MutableList<CharacterMemoryEntry>>()
+        val filter = if (characterId == null) "" else " WHERE character_id = ?"
         db.rawQuery(
-            "SELECT id, character_id, content, keywords_json, category, slot_key, is_pinned, source_session_id, created_at, updated_at FROM character_memories ORDER BY is_pinned DESC, updated_at DESC",
-            null,
+            "SELECT id, character_id, content, keywords_json, category, slot_key, is_pinned, source_session_id, created_at, updated_at FROM character_memories$filter ORDER BY is_pinned DESC, updated_at DESC",
+            characterId?.let { arrayOf(it) },
         ).use { c ->
             while (c.moveToNext()) {
                 val cid = c.getString(1) ?: continue
@@ -173,6 +175,12 @@ class KnowledgeDatabase(
             }
         }
 
+        return memoriesByChar
+    }
+
+    fun loadAllCharacters(): List<CharacterCard> {
+        val db = readableDatabase
+        val memoriesByChar = readMemories(db)
         val out = mutableListOf<CharacterCard>()
         db.rawQuery(
             "SELECT id, name, aliases_json, avatar_preset, avatar_uri, personality, persona, opening_greeting, created_at, updated_at FROM characters ORDER BY updated_at DESC",
@@ -200,10 +208,16 @@ class KnowledgeDatabase(
         return out
     }
 
-    fun upsertCharacter(card: CharacterCard) {
+    /** Nested operations run on the same thread and commit only with the outer transaction. */
+    internal fun <T> writeTransaction(block: KnowledgeDatabase.() -> T): T {
+        return writableDatabase.transaction(exclusive = false) {
+            this@KnowledgeDatabase.block()
+        }
+    }
+
+    fun upsertCharacter(card: CharacterCard, preserveExistingMemories: Boolean = false) {
         val db = writableDatabase
-        db.beginTransactionNonExclusive()
-        try {
+        db.transaction(exclusive = false) {
             val cv = ContentValues().apply {
                 put("id", card.id)
                 put("name", card.name.trim())
@@ -216,7 +230,11 @@ class KnowledgeDatabase(
                 put("created_at", card.createdAt)
                 put("updated_at", card.updatedAt)
             }
-            db.insertWithOnConflict("characters", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+            // A profile edit must not replay an old memory list over the current database.
+            if (preserveExistingMemories && db.update("characters", cv, "id = ?", arrayOf(card.id)) == 1) {
+                return@transaction
+            }
+            check(db.insertWithOnConflict("characters", null, cv, SQLiteDatabase.CONFLICT_REPLACE) != -1L)
 
             val existingMemIds = HashSet<String>()
             db.rawQuery("SELECT id FROM character_memories WHERE character_id = ?", arrayOf(card.id)).use { c ->
@@ -230,25 +248,38 @@ class KnowledgeDatabase(
             for (mem in card.memories) {
                 upsertMemoryInTx(db, mem.copy(characterId = card.id))
             }
-            db.setTransactionSuccessful()
-        } finally {
-            db.endTransaction()
+        }
+    }
+
+    /** Validate the snapshot in the same transaction as the entire model-generated batch. */
+    fun applyExtractedMemories(snapshot: CharacterCard, changes: List<CharacterMemoryEntry>) {
+        if (changes.isEmpty()) return
+        val db = writableDatabase
+        db.transaction(exclusive = false) {
+            val current = readMemories(db, snapshot.id)[snapshot.id].orEmpty()
+            check(CharacterCreationService.canApplyExtractedMemories(snapshot, current, changes)) {
+                "角色记忆已变化，请重新提炼"
+            }
+            val updated = db.update("characters", ContentValues().apply { put("updated_at", System.currentTimeMillis()) },
+                "id = ? AND updated_at = ?", arrayOf(snapshot.id, snapshot.updatedAt.toString()))
+            check(updated == 1) { "角色已变化，请重新提炼" }
+            for (mem in changes) upsertMemoryInTx(db, mem)
         }
     }
 
     fun upsertCharacterMemory(memory: CharacterMemoryEntry) {
         val db = writableDatabase
-        db.beginTransactionNonExclusive()
-        try {
+        db.transaction(exclusive = false) {
             upsertMemoryInTx(db, memory)
-            db.execSQL("UPDATE characters SET updated_at = ? WHERE id = ?", arrayOf<Any>(System.currentTimeMillis(), memory.characterId))
-            db.setTransactionSuccessful()
-        } finally {
-            db.endTransaction()
+            check(db.update("characters", ContentValues().apply { put("updated_at", System.currentTimeMillis()) },
+                "id = ?", arrayOf(memory.characterId)) == 1) { "角色已不存在" }
         }
     }
 
     private fun upsertMemoryInTx(db: SQLiteDatabase, mem: CharacterMemoryEntry) {
+        val foreign = db.rawQuery("SELECT 1 FROM character_memories WHERE id = ? AND character_id != ?",
+            arrayOf(mem.id, mem.characterId)).use { it.moveToFirst() }
+        check(!foreign) { "记忆归属不一致" }
         val cleanCat = mem.category.trim().ifEmpty { CharacterMemoryEntry.DEFAULT_CATEGORY }
         val cleanSlot = mem.slotKey.trim()
         // Physical unique slot overwrite: if this mutable state carries a slotKey, purge any stale row sharing the same slot!
@@ -277,7 +308,7 @@ class KnowledgeDatabase(
             put("created_at", mem.createdAt)
             put("updated_at", mem.updatedAt)
         }
-        db.insertWithOnConflict("character_memories", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        check(db.insertWithOnConflict("character_memories", null, cv, SQLiteDatabase.CONFLICT_REPLACE) != -1L)
         indexEntityInTx(
             db = db,
             docKind = KIND_MEMORY,
@@ -289,20 +320,15 @@ class KnowledgeDatabase(
 
     fun deleteCharacterMemory(memoryId: String) {
         val db = writableDatabase
-        db.beginTransactionNonExclusive()
-        try {
+        db.transaction(exclusive = false) {
             db.delete("character_memories", "id = ?", arrayOf(memoryId))
             deactivateEntityInTx(db, KIND_MEMORY, memoryId)
-            db.setTransactionSuccessful()
-        } finally {
-            db.endTransaction()
         }
     }
 
     fun deleteCharacter(characterId: String) {
         val db = writableDatabase
-        db.beginTransactionNonExclusive()
-        try {
+        db.transaction(exclusive = false) {
             db.rawQuery("SELECT id FROM character_memories WHERE character_id = ?", arrayOf(characterId)).use { c ->
                 while (c.moveToNext()) {
                     c.getString(0)?.let { deactivateEntityInTx(db, KIND_MEMORY, it) }
@@ -310,10 +336,12 @@ class KnowledgeDatabase(
             }
             db.delete("character_memories", "character_id = ?", arrayOf(characterId))
             db.delete("session_creation_bindings", "character_id = ?", arrayOf(characterId))
+            for (group in loadAllCreationGroups()) {
+                if (characterId in group.characterIds) {
+                    upsertCreationGroup(group.copy(characterIds = group.characterIds - characterId, updatedAt = System.currentTimeMillis()))
+                }
+            }
             db.delete("characters", "id = ?", arrayOf(characterId))
-            db.setTransactionSuccessful()
-        } finally {
-            db.endTransaction()
         }
     }
 
@@ -350,13 +378,12 @@ class KnowledgeDatabase(
             put("created_at", group.createdAt)
             put("updated_at", group.updatedAt)
         }
-        writableDatabase.insertWithOnConflict("creation_groups", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        check(writableDatabase.insertWithOnConflict("creation_groups", null, cv, SQLiteDatabase.CONFLICT_REPLACE) != -1L)
     }
 
     fun deleteCreationGroup(groupId: String) {
         val db = writableDatabase
-        db.beginTransactionNonExclusive()
-        try {
+        db.transaction(exclusive = false) {
             db.rawQuery("SELECT id FROM worldbook_entries WHERE group_id = ?", arrayOf(groupId)).use { c ->
                 while (c.moveToNext()) {
                     c.getString(0)?.let { deactivateEntityInTx(db, KIND_LORE, it) }
@@ -365,9 +392,6 @@ class KnowledgeDatabase(
             db.delete("worldbook_entries", "group_id = ?", arrayOf(groupId))
             db.delete("session_creation_bindings", "group_id = ?", arrayOf(groupId))
             db.delete("creation_groups", "id = ?", arrayOf(groupId))
-            db.setTransactionSuccessful()
-        } finally {
-            db.endTransaction()
         }
     }
 
@@ -403,13 +427,9 @@ class KnowledgeDatabase(
 
     fun upsertWorldbookEntry(entry: WorldbookEntry) {
         val db = writableDatabase
-        db.beginTransactionNonExclusive()
-        try {
+        db.transaction(exclusive = false) {
             upsertWorldbookInTx(db, entry)
             db.execSQL("UPDATE creation_groups SET updated_at = ? WHERE id = ?", arrayOf<Any>(System.currentTimeMillis(), entry.groupId))
-            db.setTransactionSuccessful()
-        } finally {
-            db.endTransaction()
         }
     }
 
@@ -429,7 +449,7 @@ class KnowledgeDatabase(
             put("created_at", entry.createdAt)
             put("updated_at", entry.updatedAt)
         }
-        db.insertWithOnConflict("worldbook_entries", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        check(db.insertWithOnConflict("worldbook_entries", null, cv, SQLiteDatabase.CONFLICT_REPLACE) != -1L)
         if (entry.enabled) {
             indexEntityInTx(
                 db = db,
@@ -445,13 +465,9 @@ class KnowledgeDatabase(
 
     fun deleteWorldbookEntry(entryId: String) {
         val db = writableDatabase
-        db.beginTransactionNonExclusive()
-        try {
+        db.transaction(exclusive = false) {
             db.delete("worldbook_entries", "id = ?", arrayOf(entryId))
             deactivateEntityInTx(db, KIND_LORE, entryId)
-            db.setTransactionSuccessful()
-        } finally {
-            db.endTransaction()
         }
     }
 
@@ -485,21 +501,24 @@ class KnowledgeDatabase(
             put("character_id", binding.characterId)
             put("created_at", binding.createdAt)
         }
-        writableDatabase.insertWithOnConflict("session_creation_bindings", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        check(writableDatabase.insertWithOnConflict("session_creation_bindings", null, cv, SQLiteDatabase.CONFLICT_REPLACE) != -1L)
+    }
+
+    fun historySessionIds(): Set<String> = buildSet {
+        readableDatabase.rawQuery(
+            "SELECT session_id FROM session_creation_bindings UNION SELECT session_id FROM message_character_calls",
+            null,
+        ).use { cursor -> while (cursor.moveToNext()) add(cursor.getString(0)) }
     }
 
     fun deleteSessionBindings(sessionIds: Collection<String>) {
         if (sessionIds.isEmpty()) return
         val db = writableDatabase
-        db.beginTransactionNonExclusive()
-        try {
+        db.transaction(exclusive = false) {
             for (sid in sessionIds) {
                 db.delete("session_creation_bindings", "session_id = ?", arrayOf(sid))
                 db.delete("message_character_calls", "session_id = ?", arrayOf(sid))
             }
-            db.setTransactionSuccessful()
-        } finally {
-            db.endTransaction()
         }
     }
 
@@ -555,7 +574,7 @@ class KnowledgeDatabase(
             put("seq_order", record.seqOrder)
             put("created_at", record.createdAt)
         }
-        writableDatabase.insertWithOnConflict("message_character_calls", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        check(writableDatabase.insertWithOnConflict("message_character_calls", null, cv, SQLiteDatabase.CONFLICT_REPLACE) != -1L)
     }
 
     // MARK: - 3-Tier Lightweight Local Knowledge Engine (<2ms, FTS4 + Lorebook + Information Fog)
@@ -906,8 +925,7 @@ class KnowledgeDatabase(
 
     fun importStudioPackage(payload: StudioPackagePayload, overrideGroupId: String? = null) {
         val db = writableDatabase
-        db.beginTransactionNonExclusive()
-        try {
+        db.transaction(exclusive = false) {
             for (card in payload.characters) {
                 val cv = ContentValues().apply {
                     put("id", card.id)
@@ -921,7 +939,7 @@ class KnowledgeDatabase(
                     put("created_at", card.createdAt)
                     put("updated_at", card.updatedAt)
                 }
-                db.insertWithOnConflict("characters", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+                check(db.insertWithOnConflict("characters", null, cv, SQLiteDatabase.CONFLICT_REPLACE) != -1L)
                 for (mem in card.memories) {
                     upsertMemoryInTx(db, mem.copy(characterId = card.id))
                 }
@@ -942,16 +960,13 @@ class KnowledgeDatabase(
                     put("created_at", finalGroup.createdAt)
                     put("updated_at", finalGroup.updatedAt)
                 }
-                db.insertWithOnConflict("creation_groups", null, gcv, SQLiteDatabase.CONFLICT_REPLACE)
+                check(db.insertWithOnConflict("creation_groups", null, gcv, SQLiteDatabase.CONFLICT_REPLACE) != -1L)
             }
             val singleTargetGid = if (allGroups.size <= 1) (overrideGroupId ?: allGroups.firstOrNull()?.id) else null
             for (entry in payload.worldbook) {
                 val finalEntry = if (singleTargetGid != null) entry.copy(groupId = singleTargetGid) else entry
                 upsertWorldbookInTx(db, finalEntry)
             }
-            db.setTransactionSuccessful()
-        } finally {
-            db.endTransaction()
         }
     }
 

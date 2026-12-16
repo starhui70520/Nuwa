@@ -107,6 +107,7 @@ import com.rankchord.nuwa.nativeapp.ui.theme.LocalNuwaPalette
 import com.rankchord.nuwa.nativeapp.ui.theme.NuwaPalette
 import com.rankchord.nuwa.nativeapp.ui.theme.NuwaProvideFontScale
 import com.rankchord.nuwa.nativeapp.ui.theme.nuwaGlassSurface
+import com.rankchord.nuwa.nativeapp.viewmodel.HistoryPaging
 import java.util.Calendar
 
 private val SessionRowShape = RoundedCornerShape(16.dp)
@@ -255,6 +256,8 @@ fun buildDrawerRowsSnapshot(
 @Composable
 fun SessionDrawer(
     snapshot: DrawerRowsSnapshot,
+    paging: HistoryPaging = HistoryPaging(),
+    onPage: (Boolean?) -> Unit = {},
     totalSessionCount: Int,
     activeSessionId: String?,
     searchQuery: String,
@@ -292,7 +295,12 @@ fun SessionDrawer(
     val locale = settings.locale
     val listState = rememberLazyListState()
     var multiSelectMode by remember { mutableStateOf(false) }
-    var selectedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    // Keep selection metadata when its rows have scrolled out of the database page.
+    var selected by remember { mutableStateOf<Map<String, Boolean>>(emptyMap()) }
+    val selectedIds = selected.keys
+    LaunchedEffect(paging.positionVersion) {
+        if (paging.positionVersion > 0L) listState.scrollToItem(0)
+    }
     var menuSessionId by remember { mutableStateOf<String?>(null) }
     var menuCharacterId by remember { mutableStateOf<String?>(null) }
     var menuGroupId by remember { mutableStateOf<String?>(null) }
@@ -317,7 +325,9 @@ fun SessionDrawer(
     val allSummaries = remember(snapshot.version, snapshot.rows) {
         snapshot.rows.mapNotNull { (it as? DrawerRow.Session)?.summary }
     }
-    val summaryById = remember(allSummaries) { allSummaries.associateBy { it.id } }
+    val summaryById = remember(allSummaries, studioState.bindingsBySessionId) {
+        if (studioState.bindingsBySessionId.isEmpty()) emptyMap() else allSummaries.associateBy { it.id }
+    }
 
     val activeBinding = remember(activeSessionId, studioState.bindingsBySessionId, studioState.pendingNewSessionBinding) {
         studioState.activeBinding(activeSessionId)
@@ -350,7 +360,7 @@ fun SessionDrawer(
     }
 
     val ordinarySummaries = remember(allSummaries, allBoundSessionIds, isSearchMode) {
-        if (isSearchMode) allSummaries
+        if (isSearchMode || allBoundSessionIds.isEmpty()) allSummaries
         else allSummaries.filter { it.id !in allBoundSessionIds }
     }
 
@@ -403,7 +413,7 @@ fun SessionDrawer(
                             .nuwaGlassSurface(palette, CircleShape, elevation = 4.dp)
                             .clickable {
                                 multiSelectMode = false
-                                selectedIds = emptySet()
+                                selected = emptyMap()
                             },
                         contentAlignment = Alignment.Center,
                     ) {
@@ -477,25 +487,7 @@ fun SessionDrawer(
         // Session List OR Empty States (Classic v0.1.39 uses clean flex column; Modern uses overlaid gradient transition)
         val footerContent: @Composable () -> Unit = {
             if (multiSelectMode) {
-                val allSelectedPinned = remember(selectedIds, snapshot.version) {
-                    if (selectedIds.isEmpty()) {
-                        false
-                    } else {
-                        var matched = 0
-                        var allPinned = true
-                        for (r in snapshot.rows) {
-                            if (r is DrawerRow.Session && r.summary.id in selectedIds) {
-                                matched += 1
-                                if (!r.summary.isPinned) {
-                                    allPinned = false
-                                    break
-                                }
-                                if (matched == selectedIds.size) break
-                            }
-                        }
-                        matched > 0 && allPinned
-                    }
-                }
+                val allSelectedPinned = selected.isNotEmpty() && selected.values.all { it }
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -510,7 +502,7 @@ fun SessionDrawer(
                             .clickable(enabled = selectedIds.isNotEmpty()) {
                                 onBatchSetPinned(selectedIds, !allSelectedPinned)
                                 multiSelectMode = false
-                                selectedIds = emptySet()
+                                selected = emptyMap()
                             }
                             .padding(horizontal = 4.dp, vertical = 8.dp),
                         contentAlignment = Alignment.Center,
@@ -533,7 +525,7 @@ fun SessionDrawer(
                             .clickable(enabled = selectedIds.isNotEmpty()) {
                                 val ids = selectedIds
                                 multiSelectMode = false
-                                selectedIds = emptySet()
+                                selected = emptyMap()
                                 onBatchExport(ids)
                             }
                             .padding(horizontal = 4.dp, vertical = 8.dp),
@@ -855,6 +847,13 @@ fun SessionDrawer(
                         )
                     }
 
+                    val showPaging = !isSearchMode && (paging.newer || paging.older) &&
+                        (paging.newer || chatsExpanded || multiSelectMode || ordinarySummaries.size <= maxCollapsedChats)
+                    if (showPaging) {
+                        item(key = "__chats_pages_top__", contentType = "history_nav") {
+                            HistoryNavigation(paging, locale, onPage)
+                        }
+                    }
                     if (visibleChats.isEmpty()) {
                         item(key = "__chats_empty__", contentType = "empty_state") {
                             Text(
@@ -902,7 +901,8 @@ fun SessionDrawer(
                                 classicUi = classicUi,
                                 onClick = {
                                     if (multiSelectMode) {
-                                        selectedIds = if (isChecked) selectedIds - summary.id else selectedIds + summary.id
+                                        selected = if (isChecked) selected - summary.id
+                                        else selected + (summary.id to summary.isPinned)
                                     } else {
                                         onSelectSession(
                                             summary.id,
@@ -917,7 +917,7 @@ fun SessionDrawer(
                                 onStartMultiSelect = {
                                     menuSessionId = null
                                     multiSelectMode = true
-                                    selectedIds = setOf(summary.id)
+                                    selected = mapOf(summary.id to summary.isPinned)
                                 },
                                 onRequestRename = { menuSessionId = null; onRequestRename(summary) },
                                 onExportSession = { menuSessionId = null; onExportSession(summary) },
@@ -939,6 +939,11 @@ fun SessionDrawer(
                                         .padding(horizontal = 12.dp, vertical = 10.dp),
                                 )
                             }
+                        }
+                    }
+                    if (showPaging && visibleChats.size > maxCollapsedChats) {
+                        item(key = "__chats_pages_bottom__", contentType = "history_nav") {
+                            HistoryNavigation(paging, locale, onPage)
                         }
                     }
                     }
@@ -1047,7 +1052,7 @@ fun SessionDrawer(
                 NuwaProvideFontScale {
                     TextButton(onClick = {
                         onBatchDelete(selectedIds)
-                        selectedIds = emptySet()
+                        selected = emptyMap()
                         multiSelectMode = false
                         deleteConfirmBatch = false
                     }) { Text("删除", color = palette.error) }
@@ -1065,7 +1070,7 @@ fun SessionDrawer(
         AlertDialog(
             onDismissRequest = { deleteConfirmCharacter = null },
             title = { NuwaProvideFontScale { Text("删除角色「${card.name}」") } },
-            text = { NuwaProvideFontScale { Text("确定删除该角色卡及其全部角色记忆？此操作不可撤销。") } },
+            text = { NuwaProvideFontScale { Text("将删除此角色卡、全部角色记忆和专属单聊记录。项目对话会保留。此操作不可撤销。") } },
             confirmButton = {
                 NuwaProvideFontScale {
                     TextButton(onClick = {
@@ -1101,6 +1106,33 @@ fun SessionDrawer(
                 }
             },
         )
+    }
+}
+
+@Composable
+private fun HistoryNavigation(paging: HistoryPaging, locale: AppLocale, onPage: (Boolean?) -> Unit) {
+    val palette = LocalNuwaPalette.current
+    val english = locale == AppLocale.EN_US
+    Row(modifier = Modifier.fillMaxWidth()) {
+        @Composable
+        fun Link(label: String, older: Boolean?) {
+            Text(
+                text = label,
+                fontSize = 14.sp,
+                color = if (paging.loading) palette.labelTertiary else palette.brandText,
+                textAlign = TextAlign.Center,
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable(enabled = !paging.loading) { onPage(older) }
+                    .padding(vertical = 14.dp),
+            )
+        }
+        if (paging.newer) {
+            Link(if (english) "Latest" else "返回最新", null)
+            Link(if (english) "Previous" else "上一页", false)
+        }
+        if (paging.older) Link(if (english) "Next" else "下一页", true)
     }
 }
 

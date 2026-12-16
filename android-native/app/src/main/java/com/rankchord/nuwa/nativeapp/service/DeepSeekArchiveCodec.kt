@@ -138,7 +138,7 @@ object DeepSeekArchiveCodec {
 
     fun exportSessionsToZipStream(
         output: OutputStream,
-        sessions: List<ChatSession>,
+        sessions: Iterable<ChatSession>,
         attachmentStore: AttachmentStore? = null,
         loadSession: (ChatSession) -> ChatSession = { it },
     ): ArchiveExportSummary {
@@ -157,7 +157,8 @@ object DeepSeekArchiveCodec {
             // 2. chat_sessions/<id>.json (isolated per-session runCatching so 1 corrupt record NEVER blocks backup export)
             for (record in sessions) {
                 val ok = runCatching {
-                    val session = loadSession(record).normalizedTree()
+                    val session = loadSession(record).durableSnapshot().normalizedTree()
+                    check(session.hasLoadedMessages && session.id == record.id) { "对话正文未读取，已跳过" }
                     val sidLower = session.id.lowercase()
                     val insertedIso = formatIso(session.createdAt)
                     val updatedIso = formatIso(session.updatedAt)
@@ -197,6 +198,7 @@ object DeepSeekArchiveCodec {
                                         put("is_image", f.isImage)
                                         put("width", JSONObject.NULL)
                                         put("height", JSONObject.NULL)
+                                        if (f.excludeFromMemory) put("nuwa_exclude_from_memory", true)
                                     })
                                 }
                                 fragments.put(JSONObject().put("type", "FILE").put("files", filesArr))
@@ -648,17 +650,17 @@ object DeepSeekArchiveCodec {
         return runCatching {
             ZipFile(file).use { zf ->
                 val entries = zf.entries().toList().filter { !it.isDirectory && !it.name.contains("__MACOSX") }
-                val hasManifest = entries.any { stripWrapper(it.name, entries) == "manifest.json" }
-                val hasConversations = entries.any { stripWrapper(it.name, entries) == "conversations.json" }
+                val prefix = archiveRootPrefix(entries)
+                val hasManifest = entries.any { it.name.trimStart('/').removePrefix(prefix) == "manifest.json" }
+                val conversations = entries.firstOrNull { it.name.trimStart('/').removePrefix(prefix) == "conversations.json" }
                 val sessionJsons = entries.filter {
-                    val p = stripWrapper(it.name, entries)
+                    val p = it.name.trimStart('/').removePrefix(prefix)
                     p.startsWith("chat_sessions/") && p.endsWith(".json")
                 }
                 if (hasManifest || sessionJsons.isNotEmpty()) {
                     sessionJsons.size to entries.size
-                } else if (hasConversations) {
-                    val e = entries.first { stripWrapper(it.name, entries) == "conversations.json" }
-                    val arr = JSONArray(decodeUtf8NoBom(readBoundedBytes(zf, e, MAX_SINGLE_ENTRY_BYTES)))
+                } else if (conversations != null) {
+                    val arr = JSONArray(decodeUtf8NoBom(readBoundedBytes(zf, conversations, MAX_SINGLE_ENTRY_BYTES)))
                     arr.length() to entries.size
                 } else {
                     null to entries.size
@@ -684,8 +686,9 @@ object DeepSeekArchiveCodec {
                 ZipFile(file).use { zf ->
                     val allEntries = zf.entries().toList().filter { !it.isDirectory && !it.name.contains("__MACOSX") && !it.name.endsWith(".DS_Store") }
                     val byPath = LinkedHashMap<String, ZipEntry>()
+                    val prefix = archiveRootPrefix(allEntries)
                     for (e in allEntries) {
-                        val p = stripWrapper(e.name, allEntries)
+                        val p = e.name.trimStart('/').removePrefix(prefix)
                         if (p.isNotEmpty()) byPath[p] = e
                     }
 
@@ -1080,9 +1083,21 @@ object DeepSeekArchiveCodec {
         var focusId: String? = null
         val changed = LinkedHashSet<String>()
 
-        fun materialize(s: ChatSession): ChatSession = if (s.hasLoadedMessages) s else loadExisting(s)
+        fun materialize(s: ChatSession): ChatSession {
+            val loaded = if (s.hasLoadedMessages) s else loadExisting(s)
+            check(loaded.hasLoadedMessages && loaded.id == s.id) { "本地对话正文读取失败，已取消合并，原记录未改动" }
+            return loaded
+        }
 
         for (itemRaw in incoming) {
+            require(itemRaw.hasLoadedMessages) { "导入记录缺少正文，已取消合并" }
+            // Callers can also supply sessions directly. A new row bypasses path matching,
+            // so enforce the same identity constraints as a strict database read here.
+            require(itemRaw.id.isNotBlank()) { "对话标识为空，已取消合并" }
+            val messageIds = HashSet<String>(itemRaw.messages.size)
+            require(itemRaw.messages.all { it.id.isNotBlank() && messageIds.add(it.id) }) {
+                "存在空白或重复消息标识，已取消合并"
+            }
             val item = itemRaw.normalizedTree()
             val idx = existingById[item.id]
             if (idx == null) {
@@ -1095,10 +1110,12 @@ object DeepSeekArchiveCodec {
             }
 
             val local = materialize(merged[idx]).normalizedTree()
-            val localPaths = buildSessionPathSignatures(local)
-            val incomingPaths = buildSessionPathSignatures(item)
-            val localHasExtra = localPaths.any { it !in incomingPaths }
-            val incomingHasExtra = incomingPaths.any { it !in localPaths }
+            val localKeys = messagePathKeys(local)
+            val incomingKeys = messagePathKeys(item)
+            val localPaths = localKeys.values.groupingBy { it }.eachCount()
+            val incomingPaths = incomingKeys.values.groupingBy { it }.eachCount()
+            val localHasExtra = localPaths.any { (k, count) -> count > (incomingPaths[k] ?: 0) }
+            val incomingHasExtra = incomingPaths.any { (k, count) -> count > (localPaths[k] ?: 0) }
 
             if (!incomingHasExtra) {
                 // Rules 1 & 2: Local identical or strictly ahead -> skip without overwriting
@@ -1107,15 +1124,14 @@ object DeepSeekArchiveCodec {
                 continue
             }
 
-            if (!localHasExtra) {
-                // Rule 3: Local behind -> update messages preserving local attachments & pin
+            val extended = if (!localHasExtra) extendLocalTree(local, item, localKeys, incomingKeys) else null
+            if (extended != null) {
+                // Reuse local nodes, including IDs referenced by summaries, usage and local file bindings.
                 val nextTitle = item.title.trim().ifEmpty { local.title }
                 val nextPinned = local.isPinned || item.isPinned
                 val nextPinnedAt = if (nextPinned) (local.pinnedAt ?: item.pinnedAt ?: item.updatedAt) else null
-                merged[idx] = local.copy(
+                merged[idx] = extended.copy(
                     title = nextTitle,
-                    rootMessageId = item.rootMessageId,
-                    messages = carryOverLocalAttachments(local, item.messages),
                     updatedAt = maxOf(local.updatedAt, item.updatedAt),
                     isPinned = nextPinned,
                     pinnedAt = nextPinnedAt,
@@ -1129,7 +1145,8 @@ object DeepSeekArchiveCodec {
 
             // Rule 4: Both diverged -> guard duplicate D分支·, else fork N分支· + D分支·
             val duplicateBranch = merged.firstOrNull { candidate ->
-                candidate.title.startsWith("D分支·") && buildSessionPathSignatures(materialize(candidate)) == incomingPaths
+                candidate.title.startsWith("D分支·") &&
+                    messagePathKeys(materialize(candidate)).values.groupingBy { it }.eachCount() == incomingPaths
             }
             if (duplicateBranch != null) {
                 skipped += 1
@@ -1158,7 +1175,9 @@ object DeepSeekArchiveCodec {
         )
     }
 
-    fun buildSessionPathSignatures(session: ChatSession): Set<String> {
+    fun buildSessionPathSignatures(session: ChatSession): Set<String> = messagePathKeys(session).values.toHashSet()
+
+    private fun messagePathKeys(session: ChatSession): Map<String, String> {
         val norm = session.normalizedTree()
         val byId = HashMap<String, ChatMessage>(norm.messages.size * 2)
         for (m in norm.messages) if (m.id !in byId) byId[m.id] = m
@@ -1180,7 +1199,8 @@ object DeepSeekArchiveCodec {
                 parentSig = sig
             }
         }
-        return memo.values.toHashSet()
+        require(memo.size == norm.messages.size) { "存在重复消息标识，已取消合并" }
+        return memo
     }
 
     internal fun hashStep(seed: String, text: String): String {
@@ -1202,11 +1222,11 @@ object DeepSeekArchiveCodec {
     }
 
     private fun messageSignature(msg: ChatMessage): String = if (msg.role == "user") {
-        val files = msg.files.joinToString(",") { "${it.name}:${it.size}" }
-        "U:${msg.content}|$files"
+        val files = msg.files.joinToString(",") { "${it.name.length}:${it.name}:${it.size}" }
+        "U:${msg.content.length}:${msg.content}|$files"
     } else {
         val joined = msg.blocks.filterIsInstance<ReplyBlock.Text>().joinToString("\n") { it.text }.ifEmpty { msg.content }
-        "A:$joined"
+        "${msg.role}:$joined"
     }
 
     private fun withBranchPrefix(title: String, prefix: String): String {
@@ -1218,33 +1238,41 @@ object DeepSeekArchiveCodec {
         return "$prefix$clean"
     }
 
-    private fun carryOverLocalAttachments(local: ChatSession, incoming: List<ChatMessage>): List<ChatMessage> {
-        val byId = HashMap<String, FileAttachment>()
-        val byKey = HashMap<String, FileAttachment>()
-        for (m in local.messages) {
-            for (f in m.files) {
-                if (f.localFileName != null || f.serverId != null) {
-                    byId[f.id] = f
-                    byKey["${f.name}:${f.size}"] = f
-                }
-            }
+    // ZIP v3 assigns numeric IDs. Matching a filename globally can silently attach a file
+    // from a different turn. Only extend a tree with an unambiguous, parent-preserving map.
+    private fun extendLocalTree(
+        local: ChatSession, incoming: ChatSession,
+        localKeys: Map<String, String>, incomingKeys: Map<String, String>,
+    ): ChatSession? {
+        val candidates = incoming.messages.groupBy { incomingKeys.getValue(it.id) }
+        val retained = HashMap<String, ChatMessage>()
+        for (old in local.messages) {
+            val matches = candidates[localKeys.getValue(old.id)] ?: return null
+            val match = matches.singleOrNull() ?: matches.singleOrNull { it.id == old.id } ?: return null
+            if (messageSignature(match) != messageSignature(old) || retained.put(match.id, old) != null) return null
         }
-        if (byId.isEmpty()) return incoming
-        return incoming.map { m ->
-            if (m.files.isEmpty()) m else m.copy(
-                files = m.files.map { f ->
-                    val match = byId[f.id] ?: byKey["${f.name}:${f.size}"]
-                    if (match != null) {
-                        f.copy(
-                            localFileName = f.localFileName ?: match.localFileName,
-                            serverId = f.serverId ?: match.serverId,
-                            serverIdScope = f.serverIdScope ?: match.serverIdScope,
-                            mimeType = if (f.mimeType == "application/octet-stream") match.mimeType else f.mimeType,
-                        )
-                    } else f
-                }
+        val reserved = localKeys.keys.toMutableSet()
+        val remap = incoming.messages.associate { node ->
+            val id = retained[node.id]?.id ?: if (reserved.add(node.id)) node.id else UUID.randomUUID().toString()
+            node.id to id
+        }
+        val messages = incoming.messages.map { node ->
+            val old = retained[node.id]
+            val parent = node.parentId?.let { remap[it] ?: return null }
+            if (old != null && old.parentId != parent) return null
+            val source = old ?: node
+            val files = if (old == null) node.files else old.files.mapIndexed { index, file ->
+                val restored = node.files[index]
+                if (file.localFileName == null && restored.localFileName != null && file.id == restored.id)
+                    file.copy(localFileName = restored.localFileName, mimeType = restored.mimeType)
+                else file
+            }
+            source.copy(
+                id = remap.getValue(node.id), parentId = parent,
+                selectedChildId = node.selectedChildId?.let { remap[it] ?: return null }, files = files,
             )
         }
+        return local.copy(rootMessageId = incoming.rootMessageId?.let(remap::get), messages = messages)
     }
 
     // MARK: - Share Link & Direct ZIP URL Importer
@@ -1384,7 +1412,9 @@ object DeepSeekArchiveCodec {
 
     private fun numberMessagesIterative(messages: List<ChatMessage>): Pair<List<ChatMessage>, Map<String, Int>> {
         val indexById = HashMap<String, Int>(messages.size * 2)
-        messages.forEachIndexed { idx, m -> if (m.id !in indexById) indexById[m.id] = idx }
+        messages.forEachIndexed { idx, m ->
+            require(indexById.put(m.id, idx) == null) { "对话含重复消息标识，已跳过导出" }
+        }
         val ids = HashMap<String, Int>(messages.size * 2)
         val ordered = ArrayList<ChatMessage>(messages.size)
         for (start in messages) {
@@ -1560,6 +1590,9 @@ object DeepSeekArchiveCodec {
         val uuidByRawKey = HashMap<String, String>(rawMsgs.size * 2)
         for (m in rawMsgs) {
             val rawKey = m.optRawIdKey() ?: continue
+            // Missing legacy IDs get independent UUIDs below. Reused IDs make parent
+            // references ambiguous, so let the archive reader skip this session only.
+            require(rawKey !in uuidByRawKey) { "对话含重复消息标识" }
             uuidByRawKey[rawKey] = UUID.randomUUID().toString()
         }
 
@@ -1609,6 +1642,7 @@ object DeepSeekArchiveCodec {
                                             isImage = isImg,
                                             mimeType = AttachmentStore.mimeFromExtension(fname),
                                             localFileName = localName,
+                                            excludeFromMemory = fo.optBoolean("nuwa_exclude_from_memory", false),
                                         )
                                     )
                                 }
@@ -1793,17 +1827,20 @@ object DeepSeekArchiveCodec {
         ).normalizedTree()
     }
 
-    private fun stripWrapper(path: String, all: List<ZipEntry>): String {
-        val clean = path.trimStart('/')
-        if (all.isEmpty()) return clean
-        val firstSegs = all.mapNotNull { e ->
-            val p = e.name.trimStart('/')
-            val slash = p.indexOf('/')
-            if (slash > 0) p.substring(0, slash) else null
-        }.toSet()
-        return if (firstSegs.size == 1 && all.all { it.name.trimStart('/').startsWith("${firstSegs.first()}/") }) {
-            clean.removePrefix("${firstSegs.first()}/")
-        } else clean
+    // Resolve once per archive. Scanning every entry for every path is quadratic for large exports.
+    private fun archiveRootPrefix(all: List<ZipEntry>): String {
+        val clean = all.firstOrNull()?.name?.trimStart('/') ?: return ""
+        val folder = clean.substringBefore('/', missingDelimiterValue = "")
+        if (folder.isEmpty()) return ""
+        val prefix = "$folder/"
+        if (all.any { !it.name.trimStart('/').startsWith(prefix) }) return ""
+        // Archives can omit the manifest and contain only chat_sessions/*.json.
+        // A wrapper also named chat_sessions has a legacy file or another archive root inside.
+        if (folder == "chat_sessions" && all.none { entry ->
+                val relative = entry.name.trimStart('/').removePrefix(prefix)
+                relative == "conversations.json" || relative == "manifest.json" || relative.startsWith("chat_sessions/")
+            }) return ""
+        return prefix
     }
 
     private fun readBoundedBytes(zf: ZipFile, entry: ZipEntry, maxBytes: Long): ByteArray {

@@ -5,6 +5,8 @@ import com.rankchord.nuwa.nativeapp.model.ChatSession
 import com.rankchord.nuwa.nativeapp.model.ReplyBlock
 import com.rankchord.nuwa.nativeapp.model.ReplyStatus
 import com.rankchord.nuwa.nativeapp.ui.screens.countFollowingRoundsAfter
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
@@ -26,6 +28,75 @@ import java.util.concurrent.atomic.AtomicReference
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class SessionPersistenceCoordinatorTest {
+    @Test fun confirmationIsScopedAndNeverAcknowledgesDeletedOrFailedSessions() = runBlocking {
+        val fail = AtomicBoolean(true)
+        val coordinator = SessionPersistenceCoordinator(Dispatchers.IO.limitedParallelism(1), { session, _ ->
+            check(session.id != "fail" || !fail.get())
+        }, {})
+        coordinator.enqueueCommit(makeSession("fail", 3))
+        coordinator.enqueueCommit(makeSession("pass", 3))
+        assertFalse(coordinator.confirmStored("unknown"))
+        assertFalse(coordinator.confirmStored("fail"))
+        assertTrue(coordinator.confirmStored("pass"))
+        fail.set(false)
+        assertTrue(coordinator.confirmStored("fail"))
+        coordinator.markDeleted(setOf("fail"))
+        assertFalse(coordinator.confirmStored("fail"))
+    }
+
+    private class PausedWriter : CoroutineDispatcher() {
+        val tasks = ArrayDeque<Runnable>()
+        override fun dispatch(context: CoroutineContext, block: Runnable) { tasks.addLast(block) }
+        fun drain() {
+            repeat(20) { if (tasks.isEmpty()) return else tasks.removeFirst().run() }
+            error("Persistence did not settle")
+        }
+    }
+
+    @Test
+    fun metadataPreservesQueuedInFlightAndFailedBodies() {
+        for (whenEdited in listOf("queued", "inFlight", "failed")) {
+            val writer = PausedWriter()
+            val full = makeSession("race", 20)
+            val meta = full.toSummary().toMetadataSession().copy(title = "new", isPinned = true)
+            var persisted: ChatSession? = null
+            var attempts = 0
+            lateinit var coordinator: SessionPersistenceCoordinator
+            coordinator = SessionPersistenceCoordinator(writer, { value, _ ->
+                if (++attempts == 1 && whenEdited != "queued") {
+                    if (whenEdited == "inFlight") coordinator.enqueueCommit(meta)
+                    error("temporary write failure")
+                }
+                persisted = value
+            }, {}, retryDelaysMs = longArrayOf(0L))
+            coordinator.enqueueCommit(full)
+            if (whenEdited == "failed") writer.tasks.removeFirst().run()
+            if (whenEdited != "inFlight") {
+                coordinator.enqueueCommit(meta)
+                assertEquals(full.messages, coordinator.peekLatestSession(full.id)?.messages)
+            }
+            writer.drain()
+            assertEquals(whenEdited, full.applyMetadataFrom(meta), persisted)
+            assertFalse(coordinator.hasPendingOrFailedWrites())
+        }
+    }
+
+    @Test
+    fun metadataDuringStreamPreservesLastCheckpointAndRejectsStaleUpdates() {
+        val writer = PausedWriter()
+        var persisted: ChatSession? = null
+        val coordinator = SessionPersistenceCoordinator(writer, { value, _ -> persisted = value }, {})
+        val pending = makeSession("live", 4, ReplyStatus.PENDING, "")
+        val seq = coordinator.enqueueCommit(pending)
+        val latest = makeSession("live", 4, ReplyStatus.STOPPED, "last checkpoint")
+        assertTrue(coordinator.enqueueCheckpoint(latest, seq))
+        val metadata = pending.toSummary().toMetadataSession().copy(title = "new")
+        coordinator.enqueueCommit(metadata)
+        assertFalse(coordinator.enqueueCheckpoint(pending, seq))
+        writer.drain()
+        assertEquals(latest.applyMetadataFrom(metadata), persisted)
+    }
+
 
     private fun makeSession(
         id: String,

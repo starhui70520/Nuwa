@@ -16,10 +16,12 @@ import com.rankchord.nuwa.nativeapp.model.TextCitation
 import com.rankchord.nuwa.nativeapp.model.WebFetchResultInfo
 import com.rankchord.nuwa.nativeapp.model.WebSearchResultItem
 import com.rankchord.nuwa.nativeapp.service.AttachmentStore
+import com.rankchord.nuwa.nativeapp.service.AttachmentPolicy
 import com.rankchord.nuwa.nativeapp.service.ContextCompaction
 import com.rankchord.nuwa.nativeapp.service.ProjectedContextItem
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.channels.trySendBlocking
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.buffer
@@ -66,6 +68,7 @@ enum class OpenAISearchMode { DEEPSEEK_TOOLS, OPENAI_WEB_SEARCH_OPTIONS, NONE }
 
 sealed class AiFailureKind {
     data object Generic : AiFailureKind()
+    data object MissingCurrentAttachments : AiFailureKind()
     data object InterruptedStream : AiFailureKind()
     data object Input32kLimit : AiFailureKind()
     data object OpenAISearchRejected : AiFailureKind()
@@ -104,6 +107,7 @@ data class StreamChatParams(
     val openAIIncludeThinkingOverride: Boolean? = null,
     val openAIFileStyleOverride: OpenAIFileStyle? = null,
     val openAIForceInlineFallback: Boolean = false,
+    val onAttachmentsBuilt: ((RequestAttachments) -> Unit)? = null,
 )
 
 class AiStreamClient(private val attachmentStore: AttachmentStore? = null) {
@@ -123,20 +127,54 @@ class AiStreamClient(private val attachmentStore: AttachmentStore? = null) {
         runCatching { streamConnectionPool.evictAll() }
     }
 
+    /** Each collector owns exactly its current HTTP attempt, including fallback requests. */
+    private class StreamCall {
+        private var stopped = false
+        private var call: okhttp3.Call? = null
+
+        @Synchronized fun attach(next: okhttp3.Call): okhttp3.Call {
+            if (stopped) throw CancellationException("Stream cancelled")
+            call = next
+            return next
+        }
+
+        fun stop() {
+            val active = synchronized(this) {
+                stopped = true
+                call.also { call = null }
+            }
+            active?.cancel()
+        }
+    }
+
     private fun executeStreamWithPreHeaderRecovery(
         req: Request,
+        owner: StreamCall,
         onResponse: (okhttp3.Response) -> Unit,
     ) {
+        // A reset after writing a paid POST but before receiving response headers is ambiguous.
+        // Retry only when the request body never started, even on a pooled socket.
+        val body = checkNotNull(req.body)
+        val started = java.util.concurrent.atomic.AtomicBoolean()
+        val guarded = req.newBuilder().post(object : okhttp3.RequestBody() {
+            override fun contentType() = body.contentType()
+            override fun contentLength() = body.contentLength()
+            override fun isOneShot() = true
+            override fun writeTo(sink: okio.BufferedSink) {
+                started.set(true)
+                body.writeTo(sink)
+            }
+        }).build()
         var attempt = 0
         while (true) {
             var responseHeadersReceived = false
             val callReq = if (attempt == 0) {
-                req
+                guarded
             } else {
-                req.newBuilder().header("Connection", "close").build()
+                guarded.newBuilder().header("Connection", "close").build()
             }
             try {
-                streamClient.newCall(callReq).execute().use { res ->
+                owner.attach(streamClient.newCall(callReq)).execute().use { res ->
                     responseHeadersReceived = true
                     onResponse(res)
                 }
@@ -145,7 +183,7 @@ class AiStreamClient(private val attachmentStore: AttachmentStore? = null) {
                 if (isBrokenSocketTransportError(e)) {
                     evictStaleConnections()
                 }
-                if (!responseHeadersReceived && attempt == 0 && isPreHeaderSafeSocketRetryable(e)) {
+                if (!started.get() && !responseHeadersReceived && attempt == 0 && isPreHeaderSafeSocketRetryable(e)) {
                     attempt += 1
                     try {
                         Thread.sleep(200L)
@@ -295,6 +333,7 @@ class AiStreamClient(private val attachmentStore: AttachmentStore? = null) {
         val isOpenAI = !useAccount && settings.effectiveProtocol == ApiProtocol.OPENAI
         val secret = settings.effectiveSecret
         val baseUrl = settings.effectiveBaseUrl
+        AttachmentPolicy.validateUpload(attachment, file.length(), AttachmentPolicy.isRankAI(settings))
         val purpose = AttachmentStore.uploadPurpose(attachment.name, attachment.isImage)
         val mediaType = attachment.mimeType.ifBlank { "application/octet-stream" }.toMediaType()
 
@@ -333,7 +372,7 @@ class AiStreamClient(private val attachmentStore: AttachmentStore? = null) {
                 throw classifyHttpError(res.code, raw, settings.effectiveProtocol)
             }
             val id = runCatching { JSONObject(raw).optString("id", "").trim() }.getOrDefault("")
-            if (id.isEmpty()) throw AiStreamException("文件上传成功但未返回 file_id")
+            if (id.isEmpty() || id == "null") throw AiStreamException("文件上传成功但未返回 file_id")
             id
         }
     }
@@ -363,24 +402,32 @@ class AiStreamClient(private val attachmentStore: AttachmentStore? = null) {
 
     fun streamChat(params: StreamChatParams): Flow<StreamEvent> = callbackFlow {
         val currentScope = providerScope(params.protocol, params.baseUrl, params.secret, params.useAccount)
+        val owner = StreamCall()
+        val emitEvent: (StreamEvent) -> Unit = { event ->
+            if (trySendBlocking(event).isFailure) throw CancellationException("Stream closed")
+        }
         val job = launch(Dispatchers.IO) {
             try {
                 when (params.protocol) {
-                    ApiProtocol.GEMINI -> executeGeminiStream(params) { trySend(it) }
-                    ApiProtocol.OPENAI -> executeOpenAIStream(params, currentScope) { trySend(it) }
-                    ApiProtocol.ANTHROPIC -> executeAnthropicStream(params, currentScope) { trySend(it) }
+                    ApiProtocol.GEMINI -> executeGeminiStream(params, owner, emitEvent)
+                    ApiProtocol.OPENAI -> executeOpenAIStream(params, currentScope, owner, emitEvent)
+                    ApiProtocol.ANTHROPIC -> executeAnthropicStream(params, currentScope, owner, emitEvent)
                 }
                 close()
             } catch (e: Exception) {
                 close(e)
             }
         }
-        awaitClose { job.cancel() }
-    }.buffer(Channel.UNLIMITED)
+        awaitClose {
+            owner.stop()
+            job.cancel()
+        }
+    }.buffer(128)
 
     private fun executeAnthropicStream(
         params: StreamChatParams,
         currentScope: String,
+        owner: StreamCall,
         emit: (StreamEvent) -> Unit,
     ) {
         val origin = normalizeOrigin(params.baseUrl)
@@ -388,7 +435,10 @@ class AiStreamClient(private val attachmentStore: AttachmentStore? = null) {
         val isDeepSeekTarget = params.useAccount || !isAnthropicOfficial
         val url = resolveAnthropicEndpoint(params.baseUrl, params.useAccount, "messages")
 
-        val projected = ContextCompaction.projectContextItems(params.history, params.compactions)
+        val projected = ContextCompaction.projectContextItems(params.history, params.compactions) { file ->
+            attachmentStore?.localFile(file)?.length()
+        }
+        val trace = RequestAttachments.Builder(params)
         val rawMessages = mutableListOf<JSONObject>()
         var prevReminder: String? = null
         var hasFileBlocks = false
@@ -402,12 +452,37 @@ class AiStreamClient(private val attachmentStore: AttachmentStore? = null) {
             }
         }
 
-        for (item in projected) {
+        var imageSlots = params.imageCap.coerceAtLeast(0)
+        fun referenceParts(files: List<FileAttachment>, current: Boolean, carried: Boolean): List<FileAttachment> {
+            val accepted = ArrayList<FileAttachment>()
+            for (file in files.asReversed()) {
+                val duplicate = carried && trace.alreadyRetained(file)
+                if ((!current && file.isImage && file.id in params.rejectedImageIds) ||
+                    !isServerIdUsable(file.serverId, file.serverIdScope, currentScope, isOpenAI = false) ||
+                    (file.isImage && imageSlots == 0) || duplicate) {
+                    if (!current) trace.omittedHistory(duplicate)
+                    continue
+                }
+                if (file.isImage) imageSlots--
+                trace.retain(file)
+                accepted.add(file)
+            }
+            return accepted.asReversed()
+        }
+        val currentFiles = referenceParts(params.question.files, current = true, carried = false)
+        val selected = projected.asReversed().map { item ->
+            when (item) {
+                is ProjectedContextItem.Compaction -> referenceParts(item.carriedFiles, current = false, carried = true)
+                is ProjectedContextItem.Round -> referenceParts(item.round.question.files, current = false, carried = false)
+            }
+        }.asReversed()
+        for ((index, item) in projected.withIndex()) {
+            val files = selected[index]
             when (item) {
                 is ProjectedContextItem.Compaction -> {
-                    val (uText, aText) = ContextCompaction.toCompactionMessagePair(item.span, item.carriedFiles)
-                    if (item.carriedFiles.isNotEmpty()) {
-                        val (uContent, usedFile) = buildAnthropicUserContent(item.carriedFiles, uText, currentScope, params.rejectedImageIds)
+                    val (uText, aText) = ContextCompaction.toCompactionMessagePair(item.span, files)
+                    if (files.isNotEmpty()) {
+                        val (uContent, usedFile) = buildAnthropicUserContent(files, uText, trace, false)
                         if (usedFile) hasFileBlocks = true
                         rawMessages.add(JSONObject().put("role", "user").put("content", uContent))
                     } else {
@@ -422,7 +497,7 @@ class AiStreamClient(private val attachmentStore: AttachmentStore? = null) {
                     val qText = if (!r.recalledMemory?.blockText.isNullOrBlank()) {
                         if (q.content.isBlank()) r.recalledMemory!!.blockText!! else "${r.recalledMemory!!.blockText}\n\n${q.content}"
                     } else q.content
-                    val (uContent, usedFile) = buildAnthropicUserContent(q.files, qText, currentScope, params.rejectedImageIds)
+                    val (uContent, usedFile) = buildAnthropicUserContent(files, qText, trace, false)
                     if (usedFile) hasFileBlocks = true
                     rawMessages.add(JSONObject().put("role", "user").put("content", uContent))
                     val aBlocks = buildAnthropicAssistantBlocks(r, isPrefix = false, includeThinking = false, includeReadLinks = isDeepSeekTarget)
@@ -436,7 +511,7 @@ class AiStreamClient(private val attachmentStore: AttachmentStore? = null) {
         }
 
         maybeAddReminder(params.latestReminder)
-        val (curUserContent, curUsedFile) = buildAnthropicUserContent(params.question.files, params.question.content, currentScope, params.rejectedImageIds)
+        val (curUserContent, curUsedFile) = buildAnthropicUserContent(currentFiles, params.question.content, trace, true)
         if (curUsedFile) hasFileBlocks = true
         rawMessages.add(JSONObject().put("role", "user").put("content", curUserContent))
 
@@ -447,9 +522,9 @@ class AiStreamClient(private val attachmentStore: AttachmentStore? = null) {
             }
         }
 
-        limitAnthropicRequestImages(rawMessages, params.imageCap)
         val msgArray = JSONArray()
         rawMessages.forEach { msgArray.put(it) }
+        trace.finish(msgArray)
 
         val systemText = params.systemPrompt.trim().ifEmpty {
             if (isDeepSeekTarget) NuwaDefaults.DEFAULT_SYSTEM_PROMPT else ""
@@ -496,7 +571,7 @@ class AiStreamClient(private val attachmentStore: AttachmentStore? = null) {
             .post(body.toString().toRequestBody(jsonMediaType))
             .build()
 
-        executeStreamWithPreHeaderRecovery(req) { res ->
+        executeStreamWithPreHeaderRecovery(req, owner) { res ->
             if (!res.isSuccessful) {
                 throw classifyHttpError(res.code, res.body?.string().orEmpty(), ApiProtocol.ANTHROPIC)
             }
@@ -509,7 +584,17 @@ class AiStreamClient(private val attachmentStore: AttachmentStore? = null) {
         }
     }
 
-    private fun parseAnthropicSse(stream: java.io.InputStream, wantsTitle: Boolean, emit: (StreamEvent) -> Unit) {
+    private fun streamFrame(raw: String): JSONObject? {
+        if (raw.equals("ping", true) || raw.equals("keep-alive", true)) return null
+        try {
+            return JSONObject(raw)
+        } catch (_: org.json.JSONException) {
+            // Never skip a damaged delta then accept a later marker as a complete reply/summary.
+            throw AiStreamException("回复中有无法读取的片段，请重试。", kind = AiFailureKind.InterruptedStream)
+        }
+    }
+
+    internal fun parseAnthropicSse(stream: java.io.InputStream, wantsTitle: Boolean, emit: (StreamEvent) -> Unit) {
         var eventName = ""
         val dataLines = mutableListOf<String>()
         var gotStopReason = false
@@ -526,10 +611,11 @@ class AiStreamClient(private val attachmentStore: AttachmentStore? = null) {
             eventName = ""
             if (raw.isEmpty()) return
             if (raw == "[DONE]") {
+                if (!gotStopReason) emit(StreamEvent.Meta(stopReason = "end_turn"))
                 gotStopReason = true
                 return
             }
-            val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return
+            val obj = streamFrame(raw) ?: return
             val type = obj.optString("type", curEvent)
 
             if (curEvent == "error" || type == "error" || obj.has("error")) {
@@ -639,6 +725,7 @@ class AiStreamClient(private val attachmentStore: AttachmentStore? = null) {
                         val payload = line.removePrefix("data:").trimStart()
                         if (payload == "[DONE]") {
                             flush()
+                            if (!gotStopReason) emit(StreamEvent.Meta(stopReason = "end_turn"))
                             gotStopReason = true
                         } else {
                             dataLines.add(payload)
@@ -753,6 +840,7 @@ class AiStreamClient(private val attachmentStore: AttachmentStore? = null) {
     private fun executeOpenAIStream(
         params: StreamChatParams,
         currentScope: String,
+        owner: StreamCall,
         emit: (StreamEvent) -> Unit,
     ) {
         val url = resolveOpenAIEndpoint(params.baseUrl, "chat/completions")
@@ -761,15 +849,17 @@ class AiStreamClient(private val attachmentStore: AttachmentStore? = null) {
         val searchMode = params.openAISearchModeOverride ?: openAISearchModeFor(params.baseUrl, params.model)
         val includeThinking = params.openAIIncludeThinkingOverride ?: shouldIncludeOpenAIThinking(params.baseUrl)
 
-        val projected = ContextCompaction.projectContextItems(params.history, params.compactions)
-        val turns = mutableListOf<Pair<String, ChatMessage?>>() // ("user"|"assistant", msg?) + synthetic strings
-        data class RawTurn(val role: String, val text: String, val files: List<FileAttachment>)
+        val projected = ContextCompaction.projectContextItems(params.history, params.compactions) { file ->
+            attachmentStore?.localFile(file)?.length()
+        }
+        val trace = RequestAttachments.Builder(params)
+        data class RawTurn(val role: String, val text: String, val files: List<FileAttachment>, val span: CompactionSpan? = null)
         val rawTurns = mutableListOf<RawTurn>()
         for (item in projected) {
             when (item) {
                 is ProjectedContextItem.Compaction -> {
                     val (uText, aText) = ContextCompaction.toCompactionMessagePair(item.span, item.carriedFiles)
-                    rawTurns.add(RawTurn("user", uText, item.carriedFiles))
+                    rawTurns.add(RawTurn("user", uText, item.carriedFiles, item.span))
                     rawTurns.add(RawTurn("assistant", aText, emptyList()))
                 }
                 is ProjectedContextItem.Round -> {
@@ -783,6 +873,7 @@ class AiStreamClient(private val attachmentStore: AttachmentStore? = null) {
                 }
             }
         }
+        val currentIndex = rawTurns.size
         rawTurns.add(RawTurn("user", params.question.content, params.question.files))
         params.prefixReply?.takeIf { it.canContinueReply }?.let { pref ->
             if (pref.fullTextContent.isNotEmpty()) {
@@ -795,6 +886,8 @@ class AiStreamClient(private val attachmentStore: AttachmentStore? = null) {
         var totalImgBudget = params.imageCap
         var inlineImgBudget = min(MAX_OPENAI_INLINE_IMAGES, totalImgBudget)
         var inlineTextBudgetChars = MAX_TOTAL_OPENAI_INLINE_TEXT_CHARS
+        val isRankAI = AttachmentPolicy.isRankAI(params.protocol, params.baseUrl, params.useAccount)
+        var inlineBytes = inlineImageBudgetBytes()
         val builtTurnContents = arrayOfNulls<Any>(rawTurns.size)
 
         for (idx in rawTurns.indices.reversed()) {
@@ -803,53 +896,61 @@ class AiStreamClient(private val attachmentStore: AttachmentStore? = null) {
                 builtTurnContents[idx] = turn.text
                 continue
             }
+            val current = idx == currentIndex
             val parts = JSONArray()
             val extraText = StringBuilder()
+            val included = mutableListOf<FileAttachment>()
             for (f in turn.files) {
-                if (f.id in params.rejectedImageIds) continue
-                val usableServerId = isServerIdUsable(f.serverId, f.serverIdScope, currentScope, isOpenAI = true)
-                if (f.isImage) {
-                    if (totalImgBudget <= 0) continue
-                    if (allowFileBlocks && usableServerId) {
-                        parts.put(makeOpenAIFilePart(f.serverId!!, fileStyle))
-                        totalImgBudget -= 1
-                    } else if (inlineImgBudget > 0) {
-                        val dataUrl = attachmentStore?.readImageAsDataUrl(f)
-                        if (dataUrl != null) {
-                            parts.put(JSONObject().put("type", "image_url").put("image_url", JSONObject().put("url", dataUrl)))
-                            totalImgBudget -= 1
-                            inlineImgBudget -= 1
-                        }
-                    }
-                } else {
-                    if (allowFileBlocks && usableServerId) {
-                        parts.put(makeOpenAIFilePart(f.serverId!!, fileStyle))
-                    } else if (inlineTextBudgetChars > 4_096) {
-                        val perFileBytes = minOf(AttachmentStore.MAX_INLINE_TEXT_FILE_BYTES, inlineTextBudgetChars.toLong() * 2L)
-                        val inlined = attachmentStore?.readInlineTextFile(f, maxBytes = perFileBytes)
-                        if (inlined != null) {
-                            val clamped = if (inlined.length > inlineTextBudgetChars) {
-                                inlined.substring(0, inlineTextBudgetChars) + "\n...[已达单次内联上限]"
-                            } else inlined
-                            inlineTextBudgetChars = (inlineTextBudgetChars - clamped.length).coerceAtLeast(0)
-                            if (extraText.isNotEmpty()) extraText.append("\n\n")
-                            extraText.append(clamped)
-                        } else if (idx < rawTurns.lastIndex) {
-                            if (extraText.isNotEmpty()) extraText.append("\n")
-                            extraText.append("[附件: ${f.name}]")
-                        }
-                    } else {
-                        if (extraText.isNotEmpty()) extraText.append("\n")
-                        extraText.append("[历史附件: ${f.name} (${AttachmentStore.formatFileSize(f.size)})]")
-                    }
+                val rejected = !current && f.isImage && f.id in params.rejectedImageIds
+                val duplicate = turn.span != null && trace.alreadyRetained(f)
+                if (rejected || duplicate || (f.isImage && totalImgBudget <= 0)) {
+                    if (!current) trace.omittedHistory(duplicate)
+                    continue
                 }
+                val usableServerId = isServerIdUsable(f.serverId, f.serverIdScope, currentScope, isOpenAI = true)
+                val oversizeVision = isRankAI && f.isImage && f.size > AttachmentPolicy.RANKAI_VISION_BYTES
+                if (allowFileBlocks && usableServerId && !oversizeVision) {
+                    parts.put(trace.bind(makeOpenAIFilePart(f.serverId!!, fileStyle), f, current, reference = true))
+                } else if (f.isImage) {
+                    val dataUrl = if (inlineImgBudget > 0 && inlineBytes > 0) {
+                        attachmentStore?.readImageAsDataUrl(f, minOf(inlineBytes, AttachmentStore.MAX_OPENAI_INLINE_IMAGE_BYTES))
+                    } else null
+                    if (dataUrl == null) {
+                        if (!current) trace.omittedHistory()
+                        continue
+                    }
+                    val block = JSONObject().put("type", "image_url").put("image_url", JSONObject().put("url", dataUrl))
+                    parts.put(trace.bind(block, f, current, reference = false))
+                    inlineImgBudget--
+                    inlineBytes -= ((dataUrl.length - dataUrl.indexOf(',') - 1) / 4) * 3
+                } else {
+                    val perFileBytes = minOf(AttachmentStore.MAX_INLINE_TEXT_FILE_BYTES, inlineTextBudgetChars.toLong() * 2L)
+                    val inlined = if (inlineTextBudgetChars > 0 && (!current ||
+                            (attachmentStore?.localFile(f)?.length() ?: Long.MAX_VALUE) <= perFileBytes)) {
+                        attachmentStore?.readInlineTextFile(f, maxBytes = perFileBytes)
+                    } else null
+                    if (inlined == null || (current && inlined.length > inlineTextBudgetChars)) {
+                        if (!current) trace.omittedHistory()
+                        continue
+                    }
+                    val clamped = if (inlined.length > inlineTextBudgetChars) {
+                        inlined.take(inlineTextBudgetChars) + "\n...[已达单次内联上限]"
+                    } else inlined
+                    inlineTextBudgetChars = (inlineTextBudgetChars - clamped.length).coerceAtLeast(0)
+                    if (extraText.isNotEmpty()) extraText.append("\n\n")
+                    extraText.append(clamped)
+                    trace.inlineText(f, current)
+                }
+                included.add(f)
+                if (f.isImage) totalImgBudget--
             }
+            val bodyText = turn.span?.let { ContextCompaction.toCompactionMessagePair(it, included).first } ?: turn.text
             val combinedText = buildString {
                 if (extraText.isNotEmpty()) {
                     append(extraText)
-                    if (turn.text.isNotBlank()) append("\n\n")
+                    if (bodyText.isNotBlank()) append("\n\n")
                 }
-                append(turn.text)
+                append(bodyText)
             }
             if (parts.length() > 0) {
                 if (combinedText.isNotBlank()) parts.put(JSONObject().put("type", "text").put("text", combinedText))
@@ -871,6 +972,7 @@ class AiStreamClient(private val attachmentStore: AttachmentStore? = null) {
             msgArray.put(JSONObject().put("role", rawTurns[idx].role).put("content", builtTurnContents[idx] ?: rawTurns[idx].text))
         }
 
+        trace.finish(msgArray)
         val body = JSONObject().apply {
             put("model", params.model)
             put("messages", msgArray)
@@ -904,7 +1006,7 @@ class AiStreamClient(private val attachmentStore: AttachmentStore? = null) {
             .post(body.toString().toRequestBody(jsonMediaType))
             .build()
 
-        executeStreamWithPreHeaderRecovery(req) { res ->
+        executeStreamWithPreHeaderRecovery(req, owner) { res ->
             if (!res.isSuccessful) {
                 throw classifyHttpError(res.code, res.body?.string().orEmpty(), ApiProtocol.OPENAI)
             }
@@ -922,6 +1024,7 @@ class AiStreamClient(private val attachmentStore: AttachmentStore? = null) {
         var activeThinkingIdx: Int? = null
         var activeTextIdx: Int? = null
         var sawDoneOrFinish = false
+        var emittedFinish = false
         var syntheticToolSeq = 0
         val pendingUrlCitations = mutableListOf<WebSearchResultItem>()
         val fallbackSearchResults = mutableListOf<WebSearchResultItem>()
@@ -1088,7 +1191,7 @@ class AiStreamClient(private val attachmentStore: AttachmentStore? = null) {
                 sawDoneOrFinish = true
                 return
             }
-            val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return
+            val obj = streamFrame(raw) ?: return
             obj.optJSONObject("error")?.let { err ->
                 throw AiStreamException(err.optString("message", "流式接口返回错误"))
             }
@@ -1154,10 +1257,13 @@ class AiStreamClient(private val attachmentStore: AttachmentStore? = null) {
             val finish = choice.optNullable("finish_reason")
             if (finish != null) {
                 sawDoneOrFinish = true
+                emittedFinish = true
                 val mapped = when (finish) {
                     "length" -> "max_tokens"
                     "content_filter" -> "refusal"
-                    else -> "end_turn"
+                    "stop", "end_turn" -> "end_turn"
+                    "tool_calls", "function_call" -> "tool_use"
+                    else -> finish
                 }
                 emit(StreamEvent.Meta(stopReason = mapped))
             }
@@ -1200,9 +1306,10 @@ class AiStreamClient(private val attachmentStore: AttachmentStore? = null) {
         if (!sawDoneOrFinish) {
             throw AiStreamException("连接意外中断，未能完整接收回复。", kind = AiFailureKind.InterruptedStream)
         }
+        if (!emittedFinish) emit(StreamEvent.Meta(stopReason = "end_turn"))
     }
 
-    private fun executeGeminiStream(params: StreamChatParams, emit: (StreamEvent) -> Unit) {
+    private fun executeGeminiStream(params: StreamChatParams, owner: StreamCall, emit: (StreamEvent) -> Unit) {
         val url = resolveGeminiStreamUrl(params.baseUrl, params.model)
         var includeThinking = params.thinkingEnabled
         var includeSearch = params.searchEnabled
@@ -1218,7 +1325,7 @@ class AiStreamClient(private val attachmentStore: AttachmentStore? = null) {
                 .build()
 
             var shouldContinueAttempt = false
-            executeStreamWithPreHeaderRecovery(req) { res ->
+            executeStreamWithPreHeaderRecovery(req, owner) { res ->
                 if (!res.isSuccessful) {
                     val raw = res.body?.string().orEmpty()
                     if (attempt < 2) {
@@ -1254,14 +1361,17 @@ class AiStreamClient(private val attachmentStore: AttachmentStore? = null) {
         includeThinking: Boolean,
         includeSearch: Boolean,
     ): JSONObject {
-        val projected = ContextCompaction.projectContextItems(params.history, params.compactions)
-        data class GTurn(val role: String, val text: String, val files: List<FileAttachment>)
+        val projected = ContextCompaction.projectContextItems(params.history, params.compactions) { file ->
+            attachmentStore?.localFile(file)?.length()
+        }
+        val trace = RequestAttachments.Builder(params)
+        data class GTurn(val role: String, val text: String, val files: List<FileAttachment>, val span: CompactionSpan? = null)
         val rawTurns = mutableListOf<GTurn>()
         for (item in projected) {
             when (item) {
                 is ProjectedContextItem.Compaction -> {
                     val (u, a) = ContextCompaction.toCompactionMessagePair(item.span, item.carriedFiles)
-                    rawTurns.add(GTurn("user", u, item.carriedFiles))
+                    rawTurns.add(GTurn("user", u, item.carriedFiles, item.span))
                     rawTurns.add(GTurn("model", a, emptyList()))
                 }
                 is ProjectedContextItem.Round -> {
@@ -1275,6 +1385,7 @@ class AiStreamClient(private val attachmentStore: AttachmentStore? = null) {
                 }
             }
         }
+        val currentIndex = rawTurns.size
         rawTurns.add(GTurn("user", params.question.content, params.question.files))
         params.prefixReply?.takeIf { it.canContinueReply }?.let { pref ->
             if (pref.fullTextContent.isNotEmpty()) rawTurns.add(GTurn("model", pref.fullTextContent, emptyList()))
@@ -1282,38 +1393,55 @@ class AiStreamClient(private val attachmentStore: AttachmentStore? = null) {
 
         var remImgs = min(MAX_OPENAI_INLINE_IMAGES, params.imageCap)
         var remBytes = AttachmentStore.MAX_GEMINI_INLINE_FILE_BYTES
+        var remText = MAX_TOTAL_OPENAI_INLINE_TEXT_CHARS
         val partsByTurn = arrayOfNulls<JSONArray>(rawTurns.size)
         for (idx in rawTurns.indices.reversed()) {
             val t = rawTurns[idx]
             val arr = JSONArray()
             val extra = StringBuilder()
+            val current = idx == currentIndex
+            val included = mutableListOf<FileAttachment>()
             for (f in t.files) {
                 val m = f.mimeType.lowercase()
-                val isBinaryNative = f.isImage || m == "application/pdf" || m.startsWith("audio/") || m.startsWith("video/")
-                if (isBinaryNative) {
-                    if (f.isImage && remImgs <= 0) continue
-                    val rawSize = f.size.toInt()
-                    if (rawSize in 1..remBytes) {
-                        val pair = attachmentStore?.readRawBase64(f, remBytes)
-                        if (pair != null) {
-                            arr.put(JSONObject().put("inlineData", JSONObject().put("mimeType", pair.first).put("data", pair.second)))
-                            remBytes -= rawSize
-                            if (f.isImage) remImgs -= 1
-                        }
-                    }
-                } else {
-                    attachmentStore?.readInlineTextFile(f)?.let {
-                        if (extra.isNotEmpty()) extra.append("\n\n")
-                        extra.append(it)
-                    }
+                val binary = f.isImage || m == "application/pdf" || m.startsWith("audio/") || m.startsWith("video/")
+                val length = attachmentStore?.localFile(f)?.length() ?: 0L
+                val duplicate = t.span != null && trace.alreadyRetained(f)
+                if (length <= 0L || duplicate ||
+                    (f.isImage && (remImgs <= 0 || (!current && f.id in params.rejectedImageIds)))) {
+                    if (!current) trace.omittedHistory(duplicate)
+                    continue
                 }
+                if (binary) {
+                    val pair = if (length <= remBytes) attachmentStore?.readRawBase64(f, remBytes) else null
+                    if (pair == null) {
+                        if (!current) trace.omittedHistory()
+                        continue
+                    }
+                    val block = JSONObject().put("inlineData", JSONObject().put("mimeType", pair.first).put("data", pair.second))
+                    arr.put(trace.bind(block, f, current, reference = false))
+                    remBytes -= length.toInt()
+                    if (f.isImage) remImgs--
+                } else {
+                    val inline = if (remText > 0 && (!current || length <= AttachmentStore.MAX_INLINE_TEXT_FILE_BYTES))
+                        attachmentStore?.readInlineTextFile(f) else null
+                    if (inline == null || inline.length > remText) {
+                        if (!current) trace.omittedHistory()
+                        continue
+                    }
+                    if (extra.isNotEmpty()) extra.append("\n\n")
+                    extra.append(inline)
+                    remText -= inline.length
+                    trace.inlineText(f, current)
+                }
+                included.add(f)
             }
+            val bodyText = t.span?.let { ContextCompaction.toCompactionMessagePair(it, included).first } ?: t.text
             val combined = buildString {
                 if (extra.isNotEmpty()) {
                     append(extra)
-                    if (t.text.isNotBlank()) append("\n\n")
+                    if (bodyText.isNotBlank()) append("\n\n")
                 }
-                append(t.text)
+                append(bodyText)
             }
             if (combined.isNotBlank()) arr.put(JSONObject().put("text", combined))
             if (arr.length() == 0) arr.put(JSONObject().put("text", " "))
@@ -1338,6 +1466,7 @@ class AiStreamClient(private val attachmentStore: AttachmentStore? = null) {
             }
         }
 
+        trace.finish(contents, key = "parts")
         return JSONObject().apply {
             val sys = params.systemPrompt.trim()
             if (sys.isNotEmpty()) {
@@ -1353,7 +1482,8 @@ class AiStreamClient(private val attachmentStore: AttachmentStore? = null) {
         }
     }
 
-    private fun parseGeminiSse(stream: java.io.InputStream, emit: (StreamEvent) -> Unit) {
+    internal fun parseGeminiSse(stream: java.io.InputStream, emit: (StreamEvent) -> Unit) {
+        var finished = false
         var nextBlockIdx = 0
         var activeThinkingIdx: Int? = null
         var activeTextIdx: Int? = null
@@ -1373,7 +1503,7 @@ class AiStreamClient(private val attachmentStore: AttachmentStore? = null) {
             val raw = dataLines.joinToString("\n").trim()
             dataLines.clear()
             if (raw.isEmpty() || raw == "[DONE]") return
-            val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return
+            val obj = streamFrame(raw) ?: return
             obj.optJSONObject("error")?.let { err ->
                 throw AiStreamException(err.optString("message", "Gemini 流式返回错误"))
             }
@@ -1385,6 +1515,7 @@ class AiStreamClient(private val attachmentStore: AttachmentStore? = null) {
             }
             val blockReason = obj.optJSONObject("promptFeedback")?.optNullable("blockReason")
             if (blockReason != null) {
+                finished = true
                 emit(StreamEvent.Meta(stopReason = "refusal"))
                 return
             }
@@ -1427,10 +1558,12 @@ class AiStreamClient(private val attachmentStore: AttachmentStore? = null) {
             }
             val fin = cand.optNullable("finishReason")
             if (fin != null) {
+                finished = true
                 val mapped = when (fin) {
                     "SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII", "IMAGE_SAFETY" -> "refusal"
                     "MAX_TOKENS" -> "max_tokens"
-                    else -> "end_turn"
+                    "STOP" -> "end_turn"
+                    else -> throw AiStreamException("模型未能正常完成回复", kind = AiFailureKind.InterruptedStream)
                 }
                 emit(StreamEvent.Meta(stopReason = mapped))
             }
@@ -1445,6 +1578,7 @@ class AiStreamClient(private val attachmentStore: AttachmentStore? = null) {
             flush()
         }
         closeThinking(); closeText()
+        if (!finished) throw AiStreamException("连接意外中断，未能完整接收回复。", kind = AiFailureKind.InterruptedStream)
         if (queries.isNotEmpty() || results.isNotEmpty()) {
             val tid = "srvtoolu_gemini_search_0"
             emit(
@@ -1570,36 +1704,20 @@ class AiStreamClient(private val attachmentStore: AttachmentStore? = null) {
     }
 
     private fun buildAnthropicUserContent(
-        files: List<FileAttachment>,
-        text: String,
-        currentScope: String,
-        rejectedImageIds: Set<String>,
+        files: List<FileAttachment>, text: String, trace: RequestAttachments.Builder, current: Boolean,
     ): Pair<Any, Boolean> {
         val blocks = JSONArray()
-        var usedFile = false
-        var skippedRejectedImg = false
         for (f in files) {
-            if (f.id in rejectedImageIds) {
-                skippedRejectedImg = true
-                continue
-            }
-            if (isServerIdUsable(f.serverId, f.serverIdScope, currentScope, isOpenAI = false)) {
-                blocks.put(
-                    JSONObject()
-                        .put("type", if (f.isImage) "image" else "document")
-                        .put("source", JSONObject().put("type", "file").put("file_id", f.serverId))
-                )
-                usedFile = true
-            }
+            val block = JSONObject()
+                .put("type", if (f.isImage) "image" else "document")
+                .put("source", JSONObject().put("type", "file").put("file_id", f.serverId))
+            blocks.put(trace.bind(block, f, current, reference = true))
         }
-        if (blocks.length() == 0) {
-            val fallback = if (text.isBlank() && skippedRejectedImg) "[图片]" else text
-            return fallback to false
-        }
+        if (blocks.length() == 0) return text.ifBlank { "[附件未发送]" } to false
         if (text.isNotBlank()) {
             blocks.put(JSONObject().put("type", "text").put("text", text))
         }
-        return blocks to usedFile
+        return blocks to true
     }
 
     internal fun buildAnthropicAssistantBlocks(
@@ -1701,40 +1819,6 @@ class AiStreamClient(private val attachmentStore: AttachmentStore? = null) {
             out.put(JSONObject().put("type", "text").put("text", reply.content))
         }
         return out
-    }
-
-    private fun limitAnthropicRequestImages(messages: MutableList<JSONObject>, cap: Int) {
-        var remaining = cap
-        for (i in messages.indices.reversed()) {
-            val m = messages[i]
-            if (m.optString("role") != "user") continue
-            val content = m.opt("content") as? JSONArray ?: continue
-            val kept = ArrayList<JSONObject>(content.length())
-            var dropped = false
-            for (j in content.length() - 1 downTo 0) {
-                val block = content.optJSONObject(j) ?: continue
-                if (block.optString("type") == "image") {
-                    if (remaining > 0) {
-                        remaining -= 1
-                        kept.add(block)
-                    } else {
-                        dropped = true
-                    }
-                } else {
-                    kept.add(block)
-                }
-            }
-            if (dropped) {
-                kept.reverse()
-                val nextArr = JSONArray()
-                if (kept.isEmpty()) {
-                    nextArr.put(JSONObject().put("type", "text").put("text", "[图片]"))
-                } else {
-                    kept.forEach { nextArr.put(it) }
-                }
-                m.put("content", nextArr)
-            }
-        }
     }
 
     private fun makeOpenAIFilePart(fileId: String, style: OpenAIFileStyle): JSONObject =
@@ -1850,6 +1934,9 @@ class AiStreamClient(private val attachmentStore: AttachmentStore? = null) {
 
     companion object {
         const val FILES_BETA_HEADER = "files-api-2025-04-14"
+        internal fun inlineImageBudgetBytes(): Int =
+            (Runtime.getRuntime().maxMemory() / 8).coerceIn(20 * AttachmentPolicy.MIB, 64 * AttachmentPolicy.MIB).toInt()
+
         const val MAX_REQUEST_IMAGES = 600
         const val MAX_OPENAI_INLINE_IMAGES = 16
         const val MAX_TOTAL_OPENAI_INLINE_TEXT_CHARS = 320_000
@@ -1924,7 +2011,10 @@ class AiStreamClient(private val attachmentStore: AttachmentStore? = null) {
         fun isServerIdUsable(serverId: String?, scope: String?, currentScope: String, isOpenAI: Boolean): Boolean {
             if (serverId.isNullOrBlank()) return false
             if (!scope.isNullOrBlank()) return scope == currentScope
-            return !isOpenAI || currentScope.contains("deepseek.com")
+            // Old DeepSeek imports predate channel binding. Do not forward these IDs to relays.
+            val origin = currentScope.substringAfter(':').substringBeforeLast(':')
+            return origin.startsWith("https://", ignoreCase = true) &&
+                (isDeepSeekHost(origin) || (!isOpenAI && isAnthropicOfficialHost(origin)))
         }
 
         private fun hostOf(url: String): String =

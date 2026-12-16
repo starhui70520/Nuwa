@@ -2,6 +2,7 @@ package com.rankchord.nuwa.nativeapp.data
 
 import android.content.Context
 import android.os.Build
+import androidx.core.content.edit
 import com.rankchord.nuwa.nativeapp.BuildConfig
 import com.rankchord.nuwa.nativeapp.model.AppSettings
 import kotlinx.coroutines.Dispatchers
@@ -59,13 +60,7 @@ class AppLogStore(private val appContext: Context) {
 
     @Synchronized
     fun record(level: AppLogLevel, source: String, message: String, detail: String? = null) {
-        val entry = AppLogEntry(
-            ts = isoNow(),
-            level = level,
-            source = sanitize(source, 80),
-            message = sanitize(message, 800),
-            detail = detail?.let { sanitize(it, 2500) },
-        )
+        val entry = ClientDiagnostics.project(AppLogEntry(isoNow(), level, source, message, detail))
         val next = (_logs.value + entry).takeLast(MAX_LOGS)
         _logs.value = next
         save(next)
@@ -74,7 +69,7 @@ class AppLogStore(private val appContext: Context) {
     @Synchronized
     fun clear() {
         _logs.value = emptyList()
-        prefs.edit().remove(STORAGE_KEY).apply()
+        prefs.edit { remove(STORAGE_KEY) }
     }
 
     suspend fun submitReport(
@@ -164,7 +159,7 @@ class AppLogStore(private val appContext: Context) {
                     )
                 )
             }
-            out.takeLast(MAX_LOGS)
+            out.takeLast(MAX_LOGS).map(ClientDiagnostics::project)
         }.getOrDefault(emptyList())
     }
 
@@ -179,7 +174,7 @@ class AppLogStore(private val appContext: Context) {
                 if (entry.detail != null) put("detail", entry.detail)
             })
         }
-        prefs.edit().putString(STORAGE_KEY, arr.toString()).apply()
+        prefs.edit { putString(STORAGE_KEY, arr.toString()) }
     }
 
     companion object {
@@ -196,21 +191,6 @@ class AppLogStore(private val appContext: Context) {
             "界面显示或排版异常",
             "其他问题",
         )
-
-        private val sanitizeRules: List<Pair<Regex, String>> = listOf(
-            Regex("""sk-[a-zA-Z0-9_-]{8,}""") to "sk-***",
-            Regex("""chd_[a-zA-Z0-9_-]{8,}""") to "chd_***",
-            Regex("""(?i)Bearer\s+[a-zA-Z0-9._-]{8,}""") to "Bearer ***",
-            Regex("""(?i)(x-api-key|x-dsh-auth-token|apiKey|dshToken)\s*[:=]\s*["']?[^\s"',}]+""") to "$1: ***",
-        )
-
-        fun sanitize(input: String, maxLen: Int): String {
-            var res = input
-            for ((regex, repl) in sanitizeRules) {
-                res = regex.replace(res, repl)
-            }
-            return if (res.length > maxLen) res.take(maxLen) + "…" else res
-        }
 
         private fun isoNow(): String {
             val df = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US)

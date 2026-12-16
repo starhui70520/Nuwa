@@ -437,7 +437,9 @@ object CharacterCreationService {
         )
 
         val buf = StringBuilder()
+        val guard = GeneratedTurnGuard()
         aiClient.streamChat(params).collect { ev ->
+            guard.accept(ev)
             when (ev) {
                 is StreamEvent.BlockStart -> {
                     if (ev.block is ReplyBlock.Text && ev.block.text.isNotEmpty()) {
@@ -454,6 +456,7 @@ object CharacterCreationService {
                 else -> Unit
             }
         }
+        guard.requireComplete(buf)
         val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
         return CharacterDialogueOutcome(
             replyText = buf.toString().trim(),
@@ -541,9 +544,9 @@ object CharacterCreationService {
         val clean = rawName.trim().removeSurrounding("「", "」").removeSurrounding("\"", "\"").trim()
         if (clean.isEmpty() || cast.isEmpty()) return null
         val lower = clean.lowercase()
-        return cast.firstOrNull { it.name.trim().lowercase() == lower }
-            ?: cast.firstOrNull { c -> c.aliases.any { it.trim().lowercase() == lower } }
-            ?: cast.firstOrNull { c -> c.name.lowercase().contains(lower) || lower.contains(c.name.lowercase()) }
+        val named = cast.filter { it.name.trim().lowercase() == lower }
+        if (named.isNotEmpty()) return named.singleOrNull()
+        return cast.singleOrNull { c -> c.aliases.any { it.trim().lowercase() == lower } }
     }
 
     /**
@@ -574,6 +577,15 @@ object CharacterCreationService {
             }
         }
         return preText to calls.take(3)
+    }
+
+    /** Validate the entire plan before the first call. A partial plan must not trigger side effects. */
+    internal fun validatedDirectorCalls(rawText: String): Pair<String, List<ParsedCharacterCall>> {
+        val result = extractCharacterCalls(rawText)
+        val opened = Regex(OPEN_TAG_PREFIX, RegexOption.IGNORE_CASE).findAll(rawText).count()
+        val closed = Regex(CLOSE_TAG, RegexOption.IGNORE_CASE).findAll(rawText).count()
+        check(opened == closed && result.second.size == opened) { "角色调用不完整或超出数量限制，请重试" }
+        return result
     }
 
     /**
@@ -767,14 +779,40 @@ object CharacterCreationService {
 
     private suspend fun collectSingleShotText(aiClient: AiStreamClient, params: StreamChatParams): String {
         val sb = StringBuilder()
+        val guard = GeneratedTurnGuard()
         aiClient.streamChat(params).collect { ev ->
+            guard.accept(ev)
             if (ev is StreamEvent.BlockStart && ev.block is ReplyBlock.Text && ev.block.text.isNotEmpty()) {
                 sb.append(ev.block.text)
             } else if (ev is StreamEvent.TextDelta) {
                 sb.append(ev.text)
             }
         }
+        guard.requireComplete(sb)
         return sb.toString().trim()
+    }
+
+    internal fun canApplyExtractedMemories(
+        snapshot: CharacterCard,
+        current: List<CharacterMemoryEntry>,
+        changes: List<CharacterMemoryEntry>,
+    ): Boolean {
+        val byId = current.associateBy { it.id }
+        if (byId != snapshot.memories.associateBy { it.id }) return false
+        val seenIds = HashSet<String>()
+        val slots = mutableListOf<String>()
+        for (change in changes) {
+            if (change.characterId != snapshot.id || !seenIds.add(change.id)) return false
+            val original = byId[change.id]
+            if (original != null && !original.isMutableStateCategory) return false
+            if (original != null && original.slotKey.isNotBlank() && !slotsMatch(original.slotKey, change.slotKey)) return false
+            if (change.slotKey.isNotBlank()) {
+                if (current.any { it.id != change.id && slotsMatch(it.slotKey, change.slotKey) }) return false
+                if (slots.any { slotsMatch(it, change.slotKey) }) return false
+                slots.add(change.slotKey)
+            }
+        }
+        return true
     }
 
     internal fun parseMemoryMutationsJson(
@@ -803,25 +841,31 @@ object CharacterCreationService {
                 // Drop trivial mechanical loop-counter slots (e.g. "背诵进度", "汉包计数", "连胜数")
                 if (rawSlot.isNotEmpty() && MECHANICAL_COUNTER_SLOT_REGEX.containsMatchIn(rawSlot)) continue
 
-                // Match target by explicit replace_index OR matching canonical slotKey
+                // An index cannot move an unrelated record into another entry's slot.
+                if (action != "add" && action != "update") continue
                 val byIndex = if (action == "update" && replaceIdx in 1..existingMemories.size) {
                     existingMemories[replaceIdx - 1]
                 } else null
+                if (action == "update" && replaceIdx > 0 && byIndex == null) continue
                 val bySlot = if (rawSlot.isNotEmpty()) {
-                    existingMemories.firstOrNull { slotsMatch(it.slotKey, rawSlot) }
+                    val owners = existingMemories.filter { slotsMatch(it.slotKey, rawSlot) }
+                    if (owners.size > 1) continue
+                    owners.singleOrNull()
                 } else null
+                if (byIndex != null && bySlot != null && byIndex.id != bySlot.id) continue
                 val targetExisting = byIndex ?: bySlot
+                if (targetExisting != null) {
+                    if (targetExisting.characterId != characterId || !targetExisting.isMutableStateCategory) continue
+                    if (rawSlot.isNotEmpty() && targetExisting.slotKey.isNotBlank() &&
+                        !slotsMatch(targetExisting.slotKey, rawSlot)) continue
+                }
+                if (rawSlot.isNotEmpty() && out.any { slotsMatch(it.slotKey, rawSlot) }) continue
 
                 val rawCat = obj.optString("category", "").trim()
                 val category = if (rawCat in CharacterMemoryEntry.CATEGORIES) {
                     rawCat
                 } else {
                     targetExisting?.category ?: CharacterMemoryEntry.DEFAULT_CATEGORY
-                }
-
-                // Hard anti-erosion guard: block repeated overwrite of immutable 事件/偏好 entries with no slotKey!
-                if (action == "update" && targetExisting != null && !targetExisting.isMutableStateCategory && rawSlot.isEmpty()) {
-                    continue
                 }
 
                 if (targetExisting == null && content in existingContents) continue

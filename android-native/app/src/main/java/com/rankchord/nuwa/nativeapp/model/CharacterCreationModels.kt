@@ -217,6 +217,10 @@ data class CreationStudioUiState(
     fun groupById(id: String?): CreationGroup? =
         if (id == null) null else creationGroups.firstOrNull { it.id == id }
 
+    /** An explicitly empty roster allows the library. Missing members never enlarge a restricted roster. */
+    fun castFor(group: CreationGroup): List<CharacterCard> =
+        if (group.characterIds.isEmpty()) characters else group.characterIds.mapNotNull(::characterById)
+
     fun activeBinding(activeSessionId: String?): SessionCreationBinding? =
         if (activeSessionId != null) bindingsBySessionId[activeSessionId] else pendingNewSessionBinding
 }
