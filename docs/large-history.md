@@ -37,9 +37,9 @@ python scripts/verify-history.py --serial $Serial --avd $Avd --shape pairs --max
 python scripts/verify-history.py --serial $Serial --avd $Avd --shape pairs --max-ram-mib 2048 --max-cores 2 --samples 100 --result "$env:TEMP/nuwa-pairs-reopen.json"
 ```
 
-`--seed` 会重建 **scalelab 隔离包** 的合成聊天和索引数据库。无此参数时重用现有夹具，仍启动新的 instrumentation 进程。切换数据形状时需重新建库或换一台专用设备。结果路径不能已存在。隔离包在 [清单](../android-native/app/src/scaleLab/AndroidManifest.xml) 中关闭联网、备份和大堆，测试签名与正式发行分开。不要把该包当成正式安装包。
+`--seed` 会重建 **scalelab 隔离包** 的合成聊天和索引数据库。无此参数时重用现有夹具，仍启动新的 instrumentation 进程。切换数据形状时需重新建库或换一台专用设备。结果路径不能已存在。可加 `--scroll` 核验拖动、底部分页和每个窗口内的操作顺序。失败时只把已采集的计数器、失败阶段和异常类型写入同名加 `.failed.json` 的文件。失败样本保留，不计入通过数。隔离包在 [清单](../android-native/app/src/scaleLab/AndroidManifest.xml) 中关闭联网、备份和大堆，测试签名与正式发行分开。不要把该包当成正式安装包。
 
-如要检查经过 R8 的应用，保留已建好的 `pairs` 数据，使用外部探针。此阶段不会执行 AndroidJUnitRunner。探针核对前台窗口、搜索结果、实际打开的问答、进程连续性和系统提供的帧统计。
+如要检查经过 R8 的应用，保留已建好的 `pairs` 数据，使用外部探针。此阶段不会执行 AndroidJUnitRunner。探针核对前台窗口、搜索结果、实际打开的问答、进程连续性和系统提供的帧统计。可通过 `--first-session 149994` 指定要复验的合成会话编号，随后按降序检查。`step` 标明失败阶段，`emptyDumps` 是未读到界面快照的次数。空快照不能用于验证，脚本不会复用先前的界面。
 
 ```powershell
 .\gradlew.bat :app:assembleRelease

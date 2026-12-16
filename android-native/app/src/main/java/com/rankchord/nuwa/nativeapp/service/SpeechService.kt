@@ -19,15 +19,20 @@ import com.rankchord.nuwa.nativeapp.model.AppSettings
 import com.rankchord.nuwa.nativeapp.model.SpeechEngine
 import com.rankchord.nuwa.nativeapp.network.AiStreamClient
 import com.rankchord.nuwa.nativeapp.platform.OemSpeechHelper
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
@@ -57,11 +62,13 @@ data class SpeechUiState(
 class SpeechService(private val appContext: Context) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val client = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS)
-        .writeTimeout(30, TimeUnit.SECONDS)
-        .build()
+    private val client by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
+            .writeTimeout(30, TimeUnit.SECONDS)
+            .build()
+    }
 
     private val _state = MutableStateFlow(SpeechUiState())
     val state: StateFlow<SpeechUiState> = _state.asStateFlow()
@@ -69,7 +76,7 @@ class SpeechService(private val appContext: Context) {
     // TTS state
     private var nativeTts: TextToSpeech? = null
     private var cloudTtsJob: Job? = null
-    private var activeAudioTrack: AudioTrack? = null
+    private val playback = SpeechPlayback<AudioTrack> { it.stop() }
 
     // ASR state
     private var speechRecognizer: SpeechRecognizer? = null
@@ -109,6 +116,7 @@ class SpeechService(private val appContext: Context) {
     // MARK: - TTS Read Aloud
 
     fun toggleSpeak(messageId: String, rawMarkdown: String, settings: AppSettings, onError: (String) -> Unit) {
+        if (!scope.isActive) return
         if (_state.value.speakingMessageId == messageId) {
             stopSpeaking()
             return
@@ -127,11 +135,7 @@ class SpeechService(private val appContext: Context) {
     fun stopSpeaking() {
         cloudTtsJob?.cancel()
         cloudTtsJob = null
-        runCatching {
-            activeAudioTrack?.stop()
-            activeAudioTrack?.release()
-        }
-        activeAudioTrack = null
+        playback.stop()
         runCatching { nativeTts?.stop() }
         if (_state.value.speakingMessageId != null) {
             _state.value = _state.value.copy(speakingMessageId = null)
@@ -159,7 +163,7 @@ class SpeechService(private val appContext: Context) {
                     .header("Content-Type", "application/json")
                     .post(body.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
                     .build()
-                val pcmBytes = client.newCall(req).execute().use { res ->
+                val pcmBytes = client.newCall(req).readSpeechResponse { res ->
                     if (!res.isSuccessful) throw IllegalStateException("HTTP ${res.code}")
                     res.body?.bytes() ?: throw IllegalStateException("Empty PCM")
                 }
@@ -170,6 +174,8 @@ class SpeechService(private val appContext: Context) {
                         _state.value = _state.value.copy(speakingMessageId = null)
                     }
                 }
+            } catch (cancel: CancellationException) {
+                throw cancel
             } catch (_: Exception) {
                 withContext(Dispatchers.Main) {
                     if (_state.value.speakingMessageId == messageId) {
@@ -180,7 +186,9 @@ class SpeechService(private val appContext: Context) {
         }
     }
 
-    private fun playPcm24k(pcmBytes: ByteArray) {
+    private suspend fun playPcm24k(pcmBytes: ByteArray) {
+        val owner = currentCoroutineContext().job
+        owner.ensureActive()
         val sampleRate = 24_000
         val minBuf = AudioTrack.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT)
         val track = AudioTrack.Builder()
@@ -200,22 +208,19 @@ class SpeechService(private val appContext: Context) {
             .setTransferMode(AudioTrack.MODE_STREAM)
             .setBufferSizeInBytes(maxOf(minBuf, 8192))
             .build()
-        activeAudioTrack = track
         try {
-            track.play()
+            playback.start(owner, track) { it.play() }
             var offset = 0
-            while (offset < pcmBytes.size && activeAudioTrack === track) {
+            while (offset < pcmBytes.size && owner.isActive) {
                 val chunk = minOf(4096, pcmBytes.size - offset)
                 val written = track.write(pcmBytes, offset, chunk)
                 if (written <= 0) break
                 offset += written
             }
         } finally {
-            runCatching {
-                track.stop()
-                track.release()
-            }
-            if (activeAudioTrack === track) activeAudioTrack = null
+            playback.finish(track)
+            // Only the writer releases its track, including cancellation during construction.
+            runCatching { track.release() }
         }
     }
 
@@ -259,6 +264,7 @@ class SpeechService(private val appContext: Context) {
             return
         }
         val listener = TextToSpeech.OnInitListener { status ->
+            if (!scope.isActive || _state.value.speakingMessageId != messageId) return@OnInitListener
             val tts = nativeTts
             if (status == TextToSpeech.SUCCESS && tts != null) {
                 enqueueUtterance(tts)
@@ -282,7 +288,7 @@ class SpeechService(private val appContext: Context) {
         onError: (String) -> Unit,
         holdToTalk: Boolean = true,
     ) {
-        if (_state.value.isRecording || _state.value.isTranscribing) return
+        if (!scope.isActive || _state.value.isRecording || _state.value.isTranscribing) return
         stopSpeaking()
         activeSettings = settings
         activeOnTranscript = onTranscript
@@ -468,7 +474,8 @@ class SpeechService(private val appContext: Context) {
         }
         val settings = activeSettings ?: return
         _state.value = _state.value.copy(isRecording = false, isTranscribing = true, audioLevel = 0f)
-        scope.launch(Dispatchers.IO) {
+        // Cancellation of this recording also owns its upload and any ASR fallback.
+        recordJob = scope.launch(Dispatchers.IO) {
             try {
                 val wav = buildWav(pcm, 16_000)
                 val text = uploadAsrWav(wav, settings)
@@ -476,6 +483,8 @@ class SpeechService(private val appContext: Context) {
                     _state.value = _state.value.copy(isTranscribing = false, isHoldToTalk = false, isHoldCanceling = false)
                     if (text.isNotBlank()) activeOnTranscript?.invoke(text) else activeOnError?.invoke("未识别到语音内容")
                 }
+            } catch (cancel: CancellationException) {
+                throw cancel
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
                     _state.value = _state.value.copy(isTranscribing = false, isHoldToTalk = false, isHoldCanceling = false)
@@ -485,12 +494,12 @@ class SpeechService(private val appContext: Context) {
         }
     }
 
-    private fun uploadAsrWav(wavBytes: ByteArray, settings: AppSettings): String {
+    private suspend fun uploadAsrWav(wavBytes: ByteArray, settings: AppSettings): String {
         val origin = AiStreamClient.normalizeOrigin(settings.effectiveBaseUrl)
         val apiKey = settings.apiKey.trim()
         val wavMedia = "audio/wav".toMediaType()
 
-        fun postAsr(url: String, withWhisperModel: Boolean): Pair<Int, String> {
+        suspend fun postAsr(url: String, withWhisperModel: Boolean): Pair<Int, String> {
             val mp = MultipartBody.Builder().setType(MultipartBody.FORM)
                 .addFormDataPart("file", "recording.wav", wavBytes.toRequestBody(wavMedia))
                 .apply { if (withWhisperModel) addFormDataPart("model", "whisper-1") }
@@ -500,7 +509,7 @@ class SpeechService(private val appContext: Context) {
                 .header("Authorization", "Bearer $apiKey")
                 .post(mp)
                 .build()
-            return client.newCall(req).execute().use { res ->
+            return client.newCall(req).readSpeechResponse { res ->
                 res.code to res.body?.string().orEmpty()
             }
         }
@@ -626,6 +635,7 @@ class SpeechService(private val appContext: Context) {
     }
 
     fun release() {
+        scope.cancel()
         cancelRecording()
         stopSpeaking()
         runCatching { nativeTts?.shutdown() }

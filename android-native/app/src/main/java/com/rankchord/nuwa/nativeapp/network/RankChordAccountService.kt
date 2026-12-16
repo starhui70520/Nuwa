@@ -67,13 +67,15 @@ data class DailyCheckinResult(
 class RankChordApiException(val code: String?, message: String, val httpStatus: Int = 0) : Exception(message)
 
 class RankChordAccountService {
-    private val client = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(25, TimeUnit.SECONDS)
-        .writeTimeout(25, TimeUnit.SECONDS)
-        .build()
+    private val client by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(25, TimeUnit.SECONDS)
+            .writeTimeout(25, TimeUnit.SECONDS)
+            .build()
+    }
 
-    private val jsonType = "application/json; charset=utf-8".toMediaType()
+    private val jsonType by lazy { "application/json; charset=utf-8".toMediaType() }
     private val refreshMutex = Mutex()
     private val exchangeMutex = Mutex()
     private var lastExchangeAttempt: Pair<String, Long>? = null

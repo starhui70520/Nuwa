@@ -39,11 +39,31 @@ class RequestAttachmentsTest {
             ChatMessage(role = "user", content = "本轮", files = files),
             openAIFileStyleOverride = OpenAIFileStyle.DEEPSEEK_FLAT)
 
-    private fun client(interceptor: Interceptor): AiStreamClient = AiStreamClient().also { api ->
-        AiStreamClient::class.java.getDeclaredField("streamClient").apply {
-            isAccessible = true
-            set(api, OkHttpClient.Builder().addInterceptor(interceptor).build())
+    private fun client(interceptor: Interceptor): AiStreamClient = AiStreamClient(null) {
+        OkHttpClient.Builder().addInterceptor(interceptor).build()
+    }
+
+    @Test fun streamClientIsCreatedOnceOnFirstCollection() = runBlocking {
+        val builds = AtomicInteger()
+        val calls = AtomicInteger()
+        val api = AiStreamClient(null) {
+            builds.incrementAndGet()
+            OkHttpClient.Builder().addInterceptor {
+                calls.incrementAndGet()
+                throw IllegalStateException("offline")
+            }.build()
         }
+        val stream = api.streamChat(params())
+        assertEquals(0, builds.get())
+        val collectors = List(2) {
+            launch {
+                val failure = runCatching { stream.collect() }.exceptionOrNull()
+                assertEquals("offline", failure?.message)
+            }
+        }
+        collectors.forEach { it.join() }
+        assertEquals(1, builds.get())
+        assertEquals(2, calls.get())
     }
 
     private data class Capture(val body: JSONObject?, val trace: RequestAttachments?, val error: Throwable?)

@@ -92,11 +92,13 @@ import java.util.concurrent.TimeUnit
 
 private object AvatarImageLoader {
     private val memCache = LruCache<String, Bitmap>(24)
-    private val httpClient = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(20, TimeUnit.SECONDS)
-        .followRedirects(true)
-        .build()
+    private val httpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(20, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .build()
+    }
 
     fun resolveUrl(raw: String?): String? {
         val trimmed = raw?.trim().orEmpty()

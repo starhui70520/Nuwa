@@ -62,9 +62,15 @@ class ExternalHistoryProbe:
         while time.monotonic() < deadline:
             self.foreground()
             text = self.shell(
-                "uiautomator dump /data/local/tmp/nuwa-scale-window.xml >/dev/null && "
-                "cat /data/local/tmp/nuwa-scale-window.xml"
+                # A failed dump can exit with status 0. Never read a previous screen.
+                "path=$(mktemp /data/local/tmp/nuwa-probe.XXXXXX) || exit 1; "
+                "trap 'rm -f \"$path\"' EXIT; "
+                'uiautomator dump "$path" >/dev/null && cat "$path"'
             )
+            if not text:
+                self.empty_dumps += 1
+                time.sleep(0.3)
+                continue
             for node in ET.fromstring(text).iter("node"):
                 a = node.attrib
                 if a["package"] == APP and a["enabled"] == "true" and condition(a):
@@ -73,14 +79,20 @@ class ExternalHistoryProbe:
         raise RuntimeError("Target was not visible")
 
     def tap(self, a):
-        x, y, r, b = map(int, re.findall(r"\d+", a["bounds"]))
-        if a["package"] != APP or x >= r or y >= b:
+        area = re.fullmatch(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", a.get("bounds", ""))
+        if not area or a.get("package") != APP:
+            raise RuntimeError("Invalid target")
+        x, y, r, b = map(int, area.groups())
+        if x >= r or y >= b:
             raise RuntimeError("Invalid target")
         self.foreground()
         self.shell(f"input tap {(x + r) // 2} {(y + b) // 2}")
 
     def probe(self, number):
+        self.empty_dumps = 0
+        self.step = "device"
         self.check_device()
+        self.step = "launch"
         started = self.shell(f"am start -W -S -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -n {ACTIVITY}")
         if "Status: ok" not in started:
             raise RuntimeError("Cold start failed")
@@ -91,23 +103,31 @@ class ExternalHistoryProbe:
         launch_pid = self.shell(f"pidof {APP}")
         if not launch_pid.isdecimal():
             raise RuntimeError("No unique lab process")
+        self.step = "drawer"
         time.sleep(0.8)
         self.tap(self.find(lambda a: a["content-desc"] in {"打开边栏", "Open sidebar", "Open drawer"}))
+        self.step = "catalog"
         time.sleep(0.5)
         self.find(lambda a: "目录 第" in a["text"])
+        self.step = "query"
         field = self.find(lambda a: a["class"] == "android.widget.EditText")
         self.tap(field)
         self.foreground()
         self.shell(f"input text {number}")
         time.sleep(0.6)
+        self.step = "title"
         self.tap(self.find(lambda a: a["text"] == f"目录 第{number} 卷"))
         time.sleep(0.6)
+        self.step = "question"
         self.find(lambda a: "继续第1 章" in a["text"])
+        self.step = "answer"
         self.find(lambda a: f"记录{number}" in a["text"] and "青石街道" in a["text"])
         self.foreground()
+        self.step = "process"
         if self.shell(f"pidof {APP}") != launch_pid:
             raise RuntimeError("Lab process restarted during verification")
         # Each -S launch starts a new process and a new gfxinfo interval.
+        self.step = "frames"
         return {"launchMs": elapsed, "gfx": frame_summary(self.shell(f"dumpsys gfxinfo {APP}"))}
 
 
@@ -116,19 +136,23 @@ def main():
     parser.add_argument("--adb", default="adb")
     parser.add_argument("--serial", required=True)
     parser.add_argument("--avd", required=True)
+    parser.add_argument("--first-session", type=int, default=149999, help="First synthetic ID, then descend by one")
     parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument("--result", type=Path, required=True)
     args = parser.parse_args()
     if not (1 <= args.repeats <= 100) or args.result.exists():
         parser.error("Supply 1-100 repetitions and a new output path")
+    if not args.repeats <= args.first_session <= 300000:
+        parser.error("All requested IDs must be in the 300k synthetic pairs fixture")
     probe = ExternalHistoryProbe(args)
     results = []
     for n in range(args.repeats):
-        number = 149999 - n
+        number = args.first_session - n
         try:
             result = {"session": number, **probe.probe(number), "passed": True}
         except (RuntimeError, ET.ParseError, subprocess.SubprocessError) as error:
-            result = {"session": number, "passed": False, "reason": type(error).__name__}
+            result = {"session": number, "passed": False, "reason": type(error).__name__, "step": probe.step}
+        result["emptyDumps"] = probe.empty_dumps
         print(json.dumps(result), flush=True)
         results.append(result)
         args.result.write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")

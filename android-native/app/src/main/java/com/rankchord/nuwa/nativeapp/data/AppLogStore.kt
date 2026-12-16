@@ -52,11 +52,13 @@ class AppLogStore(private val appContext: Context) {
     private val _logs = MutableStateFlow<List<AppLogEntry>>(load())
     val logs: StateFlow<List<AppLogEntry>> = _logs.asStateFlow()
 
-    private val client = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(20, TimeUnit.SECONDS)
-        .writeTimeout(20, TimeUnit.SECONDS)
-        .build()
+    private val client by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(20, TimeUnit.SECONDS)
+            .writeTimeout(20, TimeUnit.SECONDS)
+            .build()
+    }
 
     @Synchronized
     fun record(level: AppLogLevel, source: String, message: String, detail: String? = null) {

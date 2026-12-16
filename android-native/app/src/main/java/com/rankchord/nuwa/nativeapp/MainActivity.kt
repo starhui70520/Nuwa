@@ -60,6 +60,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import androidx.core.view.doOnPreDraw
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import com.rankchord.nuwa.nativeapp.model.AppLocale
 import com.rankchord.nuwa.nativeapp.model.ThemeMode
 import com.rankchord.nuwa.nativeapp.model.UiStyle
@@ -670,11 +674,23 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+
+        // Post past the first traversal. A pause cancels the wait for local startup,
+        // while a request already handed to the ViewModel can finish across recreation.
+        window.decorView.doOnPreDraw { root ->
+            root.post {
+                lifecycleScope.launch {
+                    lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                        viewModel.syncAfterStartup()
+                    }
+                }
+            }
+        }
     }
 
     override fun onResume() {
         super.onResume()
-        viewModel.onForeground()
+        viewModel.retryPendingSaves()
     }
 
     override fun onPause() {

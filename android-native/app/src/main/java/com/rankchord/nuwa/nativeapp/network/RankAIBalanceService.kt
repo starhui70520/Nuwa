@@ -124,19 +124,23 @@ enum class StatementRange(val key: String, val zhLabel: String, val enLabel: Str
 }
 
 class RankAIBalanceService {
-    private val client = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(25, TimeUnit.SECONDS)
-        .writeTimeout(25, TimeUnit.SECONDS)
-        .build()
+    private val client by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(25, TimeUnit.SECONDS)
+            .writeTimeout(25, TimeUnit.SECONDS)
+            .build()
+    }
 
-    private val pdfClient = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(45, TimeUnit.SECONDS)
-        .writeTimeout(25, TimeUnit.SECONDS)
-        .build()
+    private val pdfClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(45, TimeUnit.SECONDS)
+            .writeTimeout(25, TimeUnit.SECONDS)
+            .build()
+    }
 
-    private val jsonType = "application/json; charset=utf-8".toMediaType()
+    private val jsonType by lazy { "application/json; charset=utf-8".toMediaType() }
 
     suspend fun fetchWallet(keyProvider: suspend (Boolean) -> String): RankAIWallet {
         val raw = requestText("GET", "/v1/user/wallet", null, keyProvider)

@@ -110,21 +110,27 @@ data class StreamChatParams(
     val onAttachmentsBuilt: ((RequestAttachments) -> Unit)? = null,
 )
 
-class AiStreamClient(private val attachmentStore: AttachmentStore? = null) {
-    private val streamConnectionPool = okhttp3.ConnectionPool(5, 45, TimeUnit.SECONDS)
+class AiStreamClient internal constructor(
+    private val attachmentStore: AttachmentStore?,
+    streamClientFactory: () -> OkHttpClient,
+) {
+    @JvmOverloads
+    constructor(attachmentStore: AttachmentStore? = null) : this(attachmentStore, {
+        OkHttpClient.Builder()
+            .connectionPool(okhttp3.ConnectionPool(5, 45, TimeUnit.SECONDS))
+            .connectTimeout(30, TimeUnit.SECONDS)
+            .readTimeout(300, TimeUnit.SECONDS)
+            .writeTimeout(90, TimeUnit.SECONDS)
+            .callTimeout(3600, TimeUnit.SECONDS)
+            .pingInterval(20, TimeUnit.SECONDS) // Keep HTTP/2 alive across 5G CGNAT during long thinking pauses & detect dead muxes
+            .retryOnConnectionFailure(false) // NEVER silently retry post-header paid model POSTs; pre-header stale sockets handled explicitly
+            .build()
+    })
 
-    private val streamClient = OkHttpClient.Builder()
-        .connectionPool(streamConnectionPool)
-        .connectTimeout(30, TimeUnit.SECONDS)
-        .readTimeout(300, TimeUnit.SECONDS)
-        .writeTimeout(90, TimeUnit.SECONDS)
-        .callTimeout(3600, TimeUnit.SECONDS)
-        .pingInterval(20, TimeUnit.SECONDS) // Keep HTTP/2 alive across 5G CGNAT during long thinking pauses & detect dead muxes
-        .retryOnConnectionFailure(false) // NEVER silently retry post-header paid model POSTs; pre-header stale sockets handled explicitly
-        .build()
+    private val streamClient by lazy(streamClientFactory)
 
     fun evictStaleConnections() {
-        runCatching { streamConnectionPool.evictAll() }
+        runCatching { streamClient.connectionPool.evictAll() }
     }
 
     /** Each collector owns exactly its current HTTP attempt, including fallback requests. */
@@ -198,19 +204,23 @@ class AiStreamClient(private val attachmentStore: AttachmentStore? = null) {
         }
     }
 
-    private val uploadClient = OkHttpClient.Builder()
-        .connectTimeout(30, TimeUnit.SECONDS)
-        .readTimeout(180, TimeUnit.SECONDS)
-        .writeTimeout(180, TimeUnit.SECONDS)
-        .build()
+    private val uploadClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(30, TimeUnit.SECONDS)
+            .readTimeout(180, TimeUnit.SECONDS)
+            .writeTimeout(180, TimeUnit.SECONDS)
+            .build()
+    }
 
-    private val quickClient = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(15, TimeUnit.SECONDS)
-        .writeTimeout(15, TimeUnit.SECONDS)
-        .build()
+    private val quickClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .writeTimeout(15, TimeUnit.SECONDS)
+            .build()
+    }
 
-    private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
+    private val jsonMediaType by lazy { "application/json; charset=utf-8".toMediaType() }
 
     private data class TimedCap<T>(val value: T, val expiresAtMs: Long)
     private val openAIFileCapCache = ConcurrentHashMap<String, TimedCap<OpenAIFileStyle>>()

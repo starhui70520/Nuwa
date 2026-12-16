@@ -138,6 +138,44 @@ class AndroidProfileTest(unittest.TestCase):
                 next(r for r in broken if r.get("step") == step)[key] = bad
                 ANDROID["validate"](broken, [True])
 
+    def test_external_probe_uses_fresh_dumps_and_ignores_other_packages(self):
+        script = runpy.run_path(str(ROOT.parents[1] / "android-native/scripts/probe-history.py"))
+        probe = script["ExternalHistoryProbe"].__new__(script["ExternalHistoryProbe"])
+        probe.empty_dumps = 0
+        calls = []
+        data = iter(["", '<hierarchy><node package="other" enabled="true" text="decoy"/>'
+                     f'<node package="{script["APP"]}" enabled="true" text="verified"/></hierarchy>'])
+
+        def dump(command):
+            self.assertIn("mktemp", command)
+            calls.append(command)
+            return next(data)
+
+        probe.foreground = lambda: None
+        probe.shell = dump
+        with patch("time.sleep"):
+            self.assertEqual(probe.find(lambda _: True)["text"], "verified")
+        self.assertEqual((probe.empty_dumps, len(calls)), (1, 2))
+        with self.assertRaises(RuntimeError):
+            probe.tap({"package": script["APP"], "bounds": "[-1,2][3,4]"})
+        self.assertEqual(len(calls), 2)
+
+    def test_external_probe_reports_only_the_failing_step(self):
+        script = runpy.run_path(str(ROOT.parents[1] / "android-native/scripts/probe-history.py"))
+        main = script["main"]
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "result.json"
+            args = ["probe-history.py", "--avd", "NuwaMock", "--serial", "emulator-5554", "--repeats", "1",
+                    "--first-session", "149994", "--result", str(path)]
+            with patch.object(sys, "argv", args), patch.object(script["ExternalHistoryProbe"], "__init__",
+                     return_value=None), patch.object(script["ExternalHistoryProbe"], "check_device"), \
+                    patch.object(script["ExternalHistoryProbe"], "shell", side_effect=RuntimeError("private log")), \
+                    redirect_stdout(StringIO()), self.assertRaises(SystemExit) as exit_code:
+                main()
+            self.assertEqual(exit_code.exception.code, 1)
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8")),
+                             [dict(session=149994, passed=False, step="launch", reason="RuntimeError", emptyDumps=0)])
+
     def test_local_failure_keeps_partial_counters_but_no_device_logs(self):
         main = runpy.run_path(str(ROOT.parents[1] / "android-native/scripts/verify-history.py"))["main"]
         rows = [dict(stage="device", sdk="27")]

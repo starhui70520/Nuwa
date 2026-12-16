@@ -134,7 +134,9 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -690,9 +692,6 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 _uiState.update { it.copy(showLegacyFreeUpgrade = true) }
             }
             loadCatalogAsync()
-            viewModelScope.launch {
-                syncOnForeground(silentUpdate = true)
-            }
         }
     }
 
@@ -762,20 +761,19 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             val query = _drawerState.value.searchQuery
             if (query.isNotBlank()) updateSearchQuery(query)
             triggerSearchIndexBackfill()
-            syncOnForeground(silentUpdate = true)
         }
     }
 
     // MARK: - Lifecycle & Foreground Sync
 
-    fun onForeground() {
-        persistence.retryFailedNow()
-        viewModelScope.launch {
-            syncOnForeground(silentUpdate = true)
-        }
-    }
+    fun retryPendingSaves() = persistence.retryFailedNow()
 
-    private suspend fun syncOnForeground(silentUpdate: Boolean) {
+    private val foregroundSync = ForegroundSync(viewModelScope, ::syncOnForeground)
+    private val dailyCheckinLock = Mutex()
+
+    internal suspend fun syncAfterStartup() = foregroundSync.afterStartup(initialCatalogLoad)
+
+    private suspend fun syncOnForeground() {
         val s = _uiState.value.settings
         if (s.isRankChordSignedIn) {
             val request = accounts.beginRankRequest()
@@ -783,7 +781,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 exchangeRankAIManagedKey(force = false)
             }
             maybeRunDailyCheckin()
-            runCatching {
+            try {
                 accountService.fetchMe(
                     settingsProvider = request::settings,
                     onRefreshed = request::refreshed,
@@ -792,13 +790,17 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 )?.let { user ->
                     request.applyProfile(user, background = true)
                 }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                // A transient profile error must not prevent independent balance and update checks.
             }
         }
         if (_uiState.value.settings.hasActiveCredential) {
             refreshBalance(force = false)
         }
         val now = System.currentTimeMillis()
-        if (silentUpdate && now - lastAutoUpdateCheckMs > 10 * 60_000L) {
+        if (now - lastAutoUpdateCheckMs > 10 * 60_000L) {
             lastAutoUpdateCheckMs = now
             checkForUpdates(silent = true)
         }
@@ -838,6 +840,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     if (query.isNotBlank()) updateSearchQuery(query)
                     triggerSearchIndexBackfill()
                 }
+            } catch (cancel: CancellationException) {
+                throw cancel
             } catch (e: Exception) {
                 logStore.record(AppLogLevel.ERROR, "chatStore.load", ClientDiagnostics.failure(e))
                 withContext(Dispatchers.Main) {
@@ -3935,6 +3939,13 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     suspend fun maybeRunDailyCheckin(forceToast: Boolean = false): Boolean {
         val request = accounts.beginRankRequest()
+        return dailyCheckinLock.withLock { runDailyCheckin(request, forceToast) }
+    }
+
+    private suspend fun runDailyCheckin(
+        request: AccountOperations.RankRequest,
+        forceToast: Boolean,
+    ): Boolean {
         val s = request.settings()
         val userId = s.rcUser?.id ?: return false
         if (!s.hasPersonalRankAIKey) return false
@@ -4094,6 +4105,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 } else if (!silent) {
                     showToast("当前已是最新版本 v${info.currentVersion}")
                 }
+            } catch (cancel: CancellationException) {
+                throw cancel
             } catch (e: Exception) {
                 if (!silent) showToast(e.message ?: "检查更新失败")
             } finally {

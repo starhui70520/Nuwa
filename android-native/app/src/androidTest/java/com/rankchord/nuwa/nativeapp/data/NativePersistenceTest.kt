@@ -321,7 +321,6 @@ class NativePersistenceTest {
         val document = store.importStream("document-mark".byteInputStream(), "file.txt", "text/plain", 0, null)
         val pdf = store.importStream("%PDF-synthetic".byteInputStream(), "file.pdf", "application/pdf", 0, null)
         for (f in listOf(document, pdf)) ownedFiles.add(checkNotNull(store.localFile(f)))
-        val api = AiStreamClient(store)
         var captured = ""
         val client = OkHttpClient.Builder().addInterceptor { chain ->
             val sink = Buffer()
@@ -329,10 +328,7 @@ class NativePersistenceTest {
             captured = sink.readUtf8()
             throw IllegalStateException("offline")
         }.build()
-        AiStreamClient::class.java.getDeclaredField("streamClient").apply {
-            isAccessible = true
-            set(api, client)
-        }
+        val api = AiStreamClient(store) { client }
         var trace: RequestAttachments? = null
         val params = StreamChatParams(ApiProtocol.GEMINI, "https://offline.invalid", "synthetic", false, "mock",
             "", emptyList(), null, ChatMessage(role = "user", content = "question", files = listOf(document, pdf)),
