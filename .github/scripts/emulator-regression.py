@@ -17,7 +17,7 @@ DATA = runpy.run_path(str(HERE / "firebase-regression.py"))["expected_tests"]
 OTHER = (
     "DurabilityEmulatorTest", "HistoryInputDeviceTest", "HistoryMutationDeviceTest",
     "HistoryOwnerDeviceTest", "SearchPagingRegressionTest", "TimelinePagingDeviceTest",
-    "service.LegacySessionRecoveryTest", "SearchJumpUiEmulatorTest",
+    "service.LegacySessionRecoveryTest", "platform.WebLoginIsolationDeviceTest", "SearchJumpUiEmulatorTest",
 )
 
 
@@ -88,11 +88,32 @@ def main():
     failures = []
     for group, args, expected in suites():
         try:
+            subprocess.run(adb + ["logcat", "-b", "crash", "-c"], capture_output=True, timeout=12, check=True)
             result = subprocess.run(
                 adb + ["shell", "am", "instrument", "-w", "-r", *args, RUNNER],
-                capture_output=True, text=True, errors="replace", timeout=420, check=True,
+                capture_output=True, text=True, errors="replace", timeout=420, check=False,
             )
-            verify(result.stdout, expected)
+            try:
+                verify(result.stdout, expected)
+                if result.returncode:
+                    raise ValueError("adb returned a nonzero code despite a successful runner")
+            except ValueError as failure:
+                # A dead instrumentation process can also terminate the shell. Retain only
+                # diagnostics with a fixed vocabulary, never messages, extras or raw logcat.
+                logs = subprocess.run(adb + ["logcat", "-b", "crash", "-d", "-t", "240"],
+                                      capture_output=True, text=True, errors="replace", timeout=12)
+                details = result.stdout + "\n" + result.stderr + "\n" + logs.stdout
+                classes = set(re.findall(r"\b([A-Za-z]+(?:Exception|Error))\b", details))
+                locations = list(dict.fromkeys(re.findall(r"\b(\w+\.(?:kt|java):\d+)\)", details)))
+                hints = [flag for flag in (
+                    "Process crashed", "INSTRUMENTATION_FAILED", "INSTRUMENTATION_ABORTED",
+                    "has died", "SIGSEGV", "SIGABRT", "ANR", "device offline",
+                    "no devices", "OutOfMemoryError", "DeadObjectException",
+                ) if flag in details]
+                raise ValueError(
+                    f"exit={result.returncode} {failure} exceptions={sorted(classes)[:5]} "
+                    f"locations={locations[:12]} signals={hints}"
+                ) from failure
             total += len(expected)
             print(f"{group} passed {len(expected)}/{len(expected)}", flush=True)
         except (ValueError, subprocess.SubprocessError) as error:

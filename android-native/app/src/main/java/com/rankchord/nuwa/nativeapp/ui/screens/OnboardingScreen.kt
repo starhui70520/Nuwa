@@ -52,6 +52,8 @@ import androidx.compose.ui.window.DialogProperties
 import com.rankchord.nuwa.nativeapp.R
 import com.rankchord.nuwa.nativeapp.i18n.L10n
 import com.rankchord.nuwa.nativeapp.model.ApiProtocol
+import com.rankchord.nuwa.nativeapp.model.ProviderDraft
+import com.rankchord.nuwa.nativeapp.ui.components.ApiVerification
 import com.rankchord.nuwa.nativeapp.model.NuwaDefaults
 import com.rankchord.nuwa.nativeapp.ui.theme.DeepSeekLogoImage
 import com.rankchord.nuwa.nativeapp.ui.theme.LocalNuwaPalette
@@ -80,12 +82,17 @@ fun OnboardingScreen(
     var baseUrl by remember { mutableStateOf(NuwaDefaults.DEEPSEEK_ORIGIN) }
     var model by remember { mutableStateOf(NuwaDefaults.DEFAULT_ANTHROPIC_MODEL) }
     var apiKey by remember { mutableStateOf("") }
-    var verifying by remember { mutableStateOf(false) }
-    var verifyError by remember { mutableStateOf<String?>(null) }
+    val verification = remember { ApiVerification() }
+    val verifying = verification.busy
+    fun editEndpoint(value: String) {
+        if (!ProviderDraft(baseUrl, model).canCarryKeyTo(value)) apiKey = ""
+        baseUrl = value
+        verification.reset()
+    }
     fun returnHome() {
         step = OnboardingStep.HOME
         apiKey = ""
-        verifyError = null
+        verification.reset()
     }
     androidx.activity.compose.BackHandler(enabled = step != OnboardingStep.HOME, onBack = ::returnHome)
 
@@ -117,7 +124,7 @@ fun OnboardingScreen(
                         baseUrl = NuwaDefaults.DEEPSEEK_ORIGIN
                         model = NuwaDefaults.DEFAULT_ANTHROPIC_MODEL
                         apiKey = ""
-                        verifyError = null
+                        verification.reset()
                         step = OnboardingStep.DEEPSEEK_KEY
                     },
                 )
@@ -128,7 +135,7 @@ fun OnboardingScreen(
                         baseUrl = "https://api.openai.com/v1"
                         model = "gpt-4o-mini"
                         apiKey = ""
-                        verifyError = null
+                        verification.reset()
                         step = OnboardingStep.THIRD_PARTY
                     },
                 )
@@ -158,20 +165,14 @@ fun OnboardingScreen(
                                             .weight(1f)
                                             .nuwaPillSurface(palette, selected = selected)
                                             .clickable {
-                                                protocol = p
-                                                when (p) {
-                                                    ApiProtocol.OPENAI -> {
-                                                        baseUrl = "https://api.openai.com/v1"
-                                                        model = "gpt-4o-mini"
-                                                    }
-                                                    ApiProtocol.ANTHROPIC -> {
-                                                        baseUrl = "https://api.anthropic.com"
-                                                        model = "claude-sonnet-4-20250514"
-                                                    }
-                                                    ApiProtocol.GEMINI -> {
-                                                        baseUrl = NuwaDefaults.DEFAULT_GEMINI_BASE_URL
-                                                        model = NuwaDefaults.DEFAULT_GEMINI_MODEL
-                                                    }
+                                                if (protocol != p) {
+                                                    val current = ProviderDraft(baseUrl, model)
+                                                    val next = current.forProtocol(p, thirdParty = true)
+                                                    if (!current.canCarryKeyTo(next.baseUrl)) apiKey = ""
+                                                    protocol = p
+                                                    baseUrl = next.baseUrl
+                                                    model = next.model
+                                                    verification.reset()
                                                 }
                                             }
                                             .padding(vertical = 8.dp),
@@ -187,33 +188,25 @@ fun OnboardingScreen(
                                     }
                                 }
                             }
-                            AuthCapsuleInput(value = baseUrl, onValueChange = { baseUrl = it }, placeholder = "API 地址 (Base URL)")
-                            AuthCapsuleInput(value = model, onValueChange = { model = it }, placeholder = "模型名称")
+                            AuthCapsuleInput(value = baseUrl, onValueChange = ::editEndpoint, placeholder = "API 地址 (Base URL)")
+                            AuthCapsuleInput(value = model, onValueChange = { model = it; verification.reset() }, placeholder = "模型名称")
                         }
 
                         AuthCapsuleInput(
                             value = apiKey,
-                            onValueChange = { apiKey = it },
+                            onValueChange = { apiKey = it; verification.reset() },
                             placeholder = "粘贴 API Key",
                             isPassword = true,
                         )
-                        verifyError?.let { Text(it, fontSize = 13.sp, color = palette.error) }
+                        verification.error?.let { Text(it, fontSize = 13.sp, color = palette.error) }
 
                         PrimaryCapsuleButton(
                             label = if (verifying) "正在验证..." else "验证并继续",
                             enabled = !verifying && apiKey.trim().isNotEmpty(),
                             loading = verifying,
                             onClick = {
-                                verifying = true
-                                verifyError = null
-                                scope.launch {
-                                    try {
-                                        viewModel.saveAndVerifyApiKey(protocol, baseUrl, model, apiKey)
-                                    } catch (e: Exception) {
-                                        verifyError = e.message ?: "API Key 验证失败"
-                                    } finally {
-                                        verifying = false
-                                    }
+                                verification.start(scope) {
+                                    viewModel.saveAndVerifyApiKey(protocol, baseUrl, model, apiKey)
                                 }
                             },
                         )

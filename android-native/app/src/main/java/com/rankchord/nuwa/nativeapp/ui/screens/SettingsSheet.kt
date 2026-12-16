@@ -153,6 +153,8 @@ import com.rankchord.nuwa.nativeapp.data.AppLogStore
 import com.rankchord.nuwa.nativeapp.data.LocationCatalog
 import com.rankchord.nuwa.nativeapp.i18n.L10n
 import com.rankchord.nuwa.nativeapp.model.ApiProtocol
+import com.rankchord.nuwa.nativeapp.model.ProviderDraft
+import com.rankchord.nuwa.nativeapp.ui.components.ApiVerification
 import com.rankchord.nuwa.nativeapp.model.AppLocale
 import com.rankchord.nuwa.nativeapp.model.AuthMode
 import com.rankchord.nuwa.nativeapp.model.NuwaDefaults
@@ -1318,8 +1320,13 @@ private fun AccountSettingsSubpage(
     var model by remember(s.apiModel) { mutableStateOf(s.apiModel) }
     var apiKey by remember(s.apiKey) { mutableStateOf(s.apiKey) }
     var showKey by remember { mutableStateOf(false) }
-    var verifying by remember { mutableStateOf(false) }
-    var verifyError by remember { mutableStateOf<String?>(null) }
+    val verification = remember { ApiVerification() }
+    val verifying = verification.busy
+    fun editEndpoint(value: String) {
+        if (!ProviderDraft(baseUrl, model).canCarryKeyTo(value)) apiKey = ""
+        baseUrl = value
+        verification.reset()
+    }
     val dropdownHost = LocalSettingsDropdownHost.current
     val focusManager = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
@@ -1646,9 +1653,8 @@ private fun AccountSettingsSubpage(
                                     isSelected = baseUrl.trim().equals(preset.baseUrl, ignoreCase = true) && protocol == preset.protocol,
                                     onSelect = {
                                         protocol = preset.protocol
-                                        baseUrl = preset.baseUrl
+                                        editEndpoint(preset.baseUrl)
                                         model = preset.model
-                                        verifyError = null
                                     },
                                 )
                             },
@@ -1687,40 +1693,14 @@ private fun AccountSettingsSubpage(
                                     label = p.label(locale),
                                     isSelected = protocol == p,
                                     onSelect = {
-                                        protocol = p
-                                        val curBase = baseUrl.trim().lowercase()
-                                        val curModel = model.trim()
-                                        val isKnownOfficialBase = curBase.isEmpty() ||
-                                            curBase.contains("api.deepseek.com") ||
-                                            curBase.contains("api.openai.com") ||
-                                            curBase.contains("api.anthropic.com") ||
-                                            curBase.contains("generativelanguage.googleapis.com")
-                                        val isKnownOfficialModel = curModel.isEmpty() ||
-                                            curModel.startsWith("deepseek-", ignoreCase = true) ||
-                                            curModel.startsWith("gpt-", ignoreCase = true) ||
-                                            curModel.startsWith("claude-", ignoreCase = true) ||
-                                            curModel.startsWith("gemini-", ignoreCase = true)
-                                        when (p) {
-                                            ApiProtocol.GEMINI -> {
-                                                if (isKnownOfficialBase) baseUrl = NuwaDefaults.DEFAULT_GEMINI_BASE_URL
-                                                if (isKnownOfficialModel) model = NuwaDefaults.DEFAULT_GEMINI_MODEL
-                                            }
-                                            ApiProtocol.ANTHROPIC -> {
-                                                if (curBase.isEmpty() || curBase.contains("generativelanguage.googleapis.com") || curBase.contains("api.deepseek.com/v1")) {
-                                                    baseUrl = NuwaDefaults.DEEPSEEK_ORIGIN
-                                                }
-                                                if (curModel.isEmpty() || curModel == "deepseek-chat" || curModel.startsWith("gemini-", ignoreCase = true)) {
-                                                    model = NuwaDefaults.DEFAULT_ANTHROPIC_MODEL
-                                                }
-                                            }
-                                            ApiProtocol.OPENAI -> {
-                                                if (curBase.isEmpty() || curBase.contains("generativelanguage.googleapis.com")) {
-                                                    baseUrl = NuwaDefaults.DEFAULT_OPENAI_BASE_URL
-                                                }
-                                                if (curModel.isEmpty() || curModel == "deepseek-flash" || curModel.startsWith("gemini-", ignoreCase = true)) {
-                                                    model = NuwaDefaults.DEFAULT_OPENAI_MODEL
-                                                }
-                                            }
+                                        if (protocol != p) {
+                                            val current = ProviderDraft(baseUrl, model)
+                                            val next = current.forProtocol(p)
+                                            if (!current.canCarryKeyTo(next.baseUrl)) apiKey = ""
+                                            protocol = p
+                                            baseUrl = next.baseUrl
+                                            model = next.model
+                                            verification.reset()
                                         }
                                     },
                                 )
@@ -1738,12 +1718,12 @@ private fun AccountSettingsSubpage(
                 }
             }
 
-            SettingsFormField("API 地址 (Base URL)", baseUrl, { baseUrl = it }, "https://api.deepseek.com")
-            SettingsFormField("模型名称", model, { model = it }, "deepseek-flash / gpt-4o / gemini-flash-latest")
+            SettingsFormField("API 地址 (Base URL)", baseUrl, ::editEndpoint, "https://api.deepseek.com")
+            SettingsFormField("模型名称", model, { model = it; verification.reset() }, "deepseek-flash / gpt-4o / gemini-flash-latest")
             SettingsFormField(
                 label = "API Key",
                 value = apiKey,
-                onValueChange = { apiKey = it; verifyError = null },
+                onValueChange = { apiKey = it; verification.reset() },
                 placeholder = "sk-...",
                 isSecret = !showKey,
                 trailing = {
@@ -1756,23 +1736,15 @@ private fun AccountSettingsSubpage(
                 },
             )
 
-            verifyError?.let { Text(it, fontSize = 12.5.sp, color = palette.error) }
+            verification.error?.let { Text(it, fontSize = 12.5.sp, color = palette.error) }
 
             PrimaryCapsuleButton(
                 label = if (verifying) "正在验证..." else "验证并保存 API Key",
                 enabled = !verifying && apiKey.trim().isNotEmpty(),
                 loading = verifying,
                 onClick = {
-                    verifying = true
-                    verifyError = null
-                    scope.launch {
-                        try {
-                            viewModel.saveAndVerifyApiKey(protocol, baseUrl, model, apiKey)
-                        } catch (e: Exception) {
-                            verifyError = e.message ?: "API Key 验证失败"
-                        } finally {
-                            verifying = false
-                        }
+                    verification.start(scope) {
+                        viewModel.saveAndVerifyApiKey(protocol, baseUrl, model, apiKey)
                     }
                 },
             )

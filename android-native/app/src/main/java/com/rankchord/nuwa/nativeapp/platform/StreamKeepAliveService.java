@@ -11,6 +11,7 @@ import android.content.pm.ServiceInfo;
 import android.os.Build;
 import android.os.IBinder;
 import android.os.PowerManager;
+import androidx.core.app.ServiceCompat;
 import androidx.core.content.ContextCompat;
 import com.rankchord.nuwa.nativeapp.MainActivity;
 import com.rankchord.nuwa.nativeapp.R;
@@ -133,9 +134,6 @@ public class StreamKeepAliveService extends Service {
     }
 
     private void ensureNotificationChannel() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
-            return;
-        }
         try {
             NotificationManager manager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
             if (manager == null) {
@@ -156,7 +154,6 @@ public class StreamKeepAliveService extends Service {
         }
     }
 
-    @SuppressWarnings("deprecation")
     private void promoteToForeground() {
         Intent launchIntent = new Intent(this, MainActivity.class);
         launchIntent.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
@@ -167,9 +164,7 @@ public class StreamKeepAliveService extends Service {
             PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
         );
 
-        Notification.Builder builder = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
-            ? new Notification.Builder(this, CHANNEL_ID)
-            : new Notification.Builder(this).setPriority(Notification.PRIORITY_LOW);
+        Notification.Builder builder = new Notification.Builder(this, CHANNEL_ID);
 
         Notification notification = builder
             .setSmallIcon(R.drawable.ic_stat_nuwa)
@@ -183,10 +178,8 @@ public class StreamKeepAliveService extends Service {
             .build();
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+            ServiceCompat.startForeground(
+                this, NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
             );
         } else {
             startForeground(NOTIFICATION_ID, notification);

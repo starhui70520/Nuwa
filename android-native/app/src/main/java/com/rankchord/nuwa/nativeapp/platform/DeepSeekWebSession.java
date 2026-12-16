@@ -49,24 +49,24 @@ public final class DeepSeekWebSession {
     static void clearLogin(Runnable done) {
         WebStorage.getInstance().deleteOrigin(PLATFORM);
         WebStorage.getInstance().deleteOrigin(PLATFORM + "/");
-        if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
-            expireCookies(PLATFORM, LOGIN_PATHS, done);
-            return;
-        }
-        Profile profile = ProfileStore.getInstance().getOrCreateProfile(LOGIN_PROFILE);
-        AtomicInteger remaining = new AtomicInteger(2);
-        Runnable complete = () -> { if (remaining.decrementAndGet() == 0) done.run(); };
-        expireCookies(PLATFORM, LOGIN_PATHS, complete);
-        // This profile is used solely by PlatformAuthActivity.
-        if (WebViewFeature.isFeatureSupported(WebViewFeature.DELETE_BROWSING_DATA)) {
-            WebStorageCompat.deleteBrowsingData(profile.getWebStorage(), complete);
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
+            Profile profile = ProfileStore.getInstance().getOrCreateProfile(LOGIN_PROFILE);
+            AtomicInteger remaining = new AtomicInteger(2);
+            Runnable complete = () -> { if (remaining.decrementAndGet() == 0) done.run(); };
+            expireCookies(PLATFORM, LOGIN_PATHS, complete);
+            // This profile is used solely by PlatformAuthActivity.
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.DELETE_BROWSING_DATA)) {
+                WebStorageCompat.deleteBrowsingData(profile.getWebStorage(), complete);
+            } else {
+                profile.getWebStorage().deleteAllData();
+                CookieManager jar = profile.getCookieManager();
+                jar.removeAllCookies(ignored -> {
+                    jar.flush();
+                    complete.run();
+                });
+            }
         } else {
-            profile.getWebStorage().deleteAllData();
-            CookieManager jar = profile.getCookieManager();
-            jar.removeAllCookies(ignored -> {
-                jar.flush();
-                complete.run();
-            });
+            expireCookies(PLATFORM, LOGIN_PATHS, done);
         }
     }
 

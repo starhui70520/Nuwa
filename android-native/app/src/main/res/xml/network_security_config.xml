@@ -3,8 +3,8 @@
     <base-config cleartextTrafficPermitted="false" />
     <!-- Legacy on-device migration and locally hosted models only. -->
     <domain-config cleartextTrafficPermitted="true">
-        <domain>localhost</domain>
-        <domain>127.0.0.1</domain>
-        <domain>::1</domain>
+        <domain includeSubdomains="false">localhost</domain>
+        <domain includeSubdomains="false">127.0.0.1</domain>
+        <domain includeSubdomains="false">::1</domain>
     </domain-config>
 </network-security-config>

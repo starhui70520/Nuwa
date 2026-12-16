@@ -3859,6 +3859,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     suspend fun saveAndVerifyApiKey(protocol: ApiProtocol, baseUrl: String, model: String, apiKey: String) {
         val verification = accounts.beginApiVerification()
         aiClient.verifyApiKey(protocol, baseUrl, apiKey)
+        kotlinx.coroutines.currentCoroutineContext().ensureActive()
         val wasConfigured = _uiState.value.settings.hasActiveCredential
         val saved = verification.apply {
             it.copy(

@@ -2213,7 +2213,7 @@ fun CreationGroupWorldbookSheet(
                                         onSaveWorldbookEntry(
                                             WorldbookEntry(
                                                 id = base?.id ?: UUID.randomUUID().toString(),
-                                                        createdAt = base?.createdAt ?: System.currentTimeMillis(),
+                                                createdAt = base?.createdAt ?: System.currentTimeMillis(),
                                                 groupId = groupId,
                                                 title = title.trim(),
                                                 category = category.trim().ifEmpty { "设定" },

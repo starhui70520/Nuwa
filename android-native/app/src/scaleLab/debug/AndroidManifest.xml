@@ -5,6 +5,14 @@
         android:allowBackup="false"
         android:largeHeap="false"
         tools:replace="android:allowBackup,android:largeHeap">
+        <!-- Keep this declaration identical to src/main. Lint checks this debug overlay
+             separately once the recovery service below is present. The merger matches the
+             existing service by name. The recovery process itself is not a foreground service. -->
+        <service
+            android:name="com.rankchord.nuwa.nativeapp.platform.StreamKeepAliveService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+
         <!-- Only the offline debug lab variant can interrupt this secondary process. -->
         <service
             android:name=".data.ImportRecoveryProcess"

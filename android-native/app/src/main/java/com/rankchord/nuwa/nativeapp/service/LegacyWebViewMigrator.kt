@@ -322,7 +322,7 @@ object LegacyWebViewMigrator {
             }.onFailure { e ->
                 if (e is CancellationException) throw e
                 vaultSucceeded = false
-                logStore.record(AppLogLevel.ERROR, "legacyMigration.vault", e.message ?: "vault sweep failed")
+                logStore.record(AppLogLevel.ERROR, "legacyMigration.vault", "Vault migration failed: " + e.javaClass.simpleName)
             }
             prefs.setLegacyVaultMigrated(vaultSucceeded)
         }
@@ -431,8 +431,13 @@ object LegacyWebViewMigrator {
                 "settings" -> onLocalStorage(text(1))
                 "counts" -> onCounts(message.getInt(1), message.getInt(2))
                 "known" -> return hasFile(text(1))
-                "file" -> beginFile(text(1), text(2), message.getLong(3))
-                "bytes" -> writeFileChunk(text(1), text(2))
+                "file", "bytes" -> {
+                    val key = text(1)
+                    if (text(0) == "file") beginFile(key, text(2), message.getLong(3))
+                    else writeFileChunk(key, text(2))
+                    // A failed write ends this attachment immediately. Other records can still migrate.
+                    return synchronized(lock) { key in openFileStreams && key !in failedFileIds }
+                }
                 "finishFile" -> finishFile(text(1))
                 "wanted" -> return wantsSession(text(1))
                 "session" -> saveSession(text(1), text(2))
@@ -607,7 +612,7 @@ object LegacyWebViewMigrator {
                     runCatching { pair.second.close() }
                     runCatching { pair.first.delete() }
                     filesFailed.incrementAndGet()
-                    logStore.record(AppLogLevel.WARN, "legacyMigration.file", "writeChunk($fileId): ${e.message}")
+                    logStore.record(AppLogLevel.WARN, "legacyMigration.file", "Could not write legacy attachment")
                 }
             }
         }
@@ -861,7 +866,7 @@ object LegacyWebViewMigrator {
                     if (converted == null) {
                         corruptSkipped++
                         val reason = if (rawJson.isNullOrBlank()) "unreadable or empty gzip" else "invalid session json"
-                        logStore.record(AppLogLevel.WARN, "legacyMigration.vault", "$name: $reason")
+                        logStore.record(AppLogLevel.WARN, "legacyMigration.vault", reason)
                     } else {
                         if (mergeLegacySession(db, converted, retries, name)) rescued++
                         retries.resolved(name)

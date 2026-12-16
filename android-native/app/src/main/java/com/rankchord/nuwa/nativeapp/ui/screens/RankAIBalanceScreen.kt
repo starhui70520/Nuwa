@@ -81,7 +81,8 @@ fun RankAIBalanceSection(
 ) {
     val owner by remember(viewModel) {
         viewModel.uiState.map { it.settings.rcUser?.id to it.settings.rcSessionId }.distinctUntilChanged()
-    }.collectAsState(viewModel.uiState.value.settings.let { it.rcUser?.id to it.rcSessionId })
+    }.collectAsState(initial = null)
+    if (owner == null) return
     key(owner) {
         AccountBalanceContent(viewModel, onOpenUrl, onSharePdf, onSavePdf)
     }

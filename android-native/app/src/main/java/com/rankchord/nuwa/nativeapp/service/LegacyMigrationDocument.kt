@@ -86,13 +86,39 @@ internal object LegacyMigrationDocument {
             return reqToPromise(db.transaction(name,'readonly').objectStore(name).count());
           }
 
+          function nextKeys(store,range) {
+            if (typeof store.getAllKeys==='function') return reqToPromise(store.getAllKeys(range,128));
+            return new Promise((resolve,reject)=>{
+              const keys=[];
+              const query=store.openKeyCursor(range);
+              query.onerror=()=>reject(new Error('Key scan failed'));
+              query.onsuccess=()=>{
+                const cursor=query.result;
+                if (!cursor) { resolve(keys); return; }
+                keys.push(cursor.key);
+                if (keys.length===128) resolve(keys);
+                else cursor.continue();
+              };
+            });
+          }
+
+          function readSlice(slice) {
+            if (typeof slice.arrayBuffer==='function') return slice.arrayBuffer();
+            return new Promise((resolve,reject)=>{
+              const reader=new FileReader();
+              reader.onload=()=>resolve(reader.result);
+              reader.onerror=reader.onabort=()=>reject(new Error('File read failed'));
+              reader.readAsArrayBuffer(slice);
+            });
+          }
+
           // Keep readonly transactions short. A failed cursor must not mark a partial scan as complete.
           async function scan(db,name,expected,process) {
             let last,visited=0;
             while (visited<expected) {
               const store=db.transaction(name,'readonly').objectStore(name);
               const range=visited ? IDBKeyRange.lowerBound(last,true) : undefined;
-              const keys=await reqToPromise(store.getAllKeys(range,128));
+              const keys=await nextKeys(store,range);
               if (!keys.length) throw new Error('Incomplete key scan');
               for (const key of keys) {
                 last=key;
@@ -132,11 +158,11 @@ internal object LegacyMigrationDocument {
                     if (!blob || typeof blob.slice!=='function' || !blob.size || blob.size>MAX_FILE_BYTES) {
                       throw new Error('Invalid legacy attachment');
                     }
-                    await send('file',key,blob.type||'',blob.size);
-                    for (let off=0;off<blob.size;off+=CHUNK_BYTES) {
+                    let accepted=await send('file',key,blob.type||'',blob.size);
+                    for (let off=0;accepted && off<blob.size;off+=CHUNK_BYTES) {
                       const slice=blob.slice(off,Math.min(off+CHUNK_BYTES,blob.size));
-                      const buf=await slice.arrayBuffer();
-                      await send('bytes',key,uint8ToBase64(new Uint8Array(buf)));
+                      const buf=await readSlice(slice);
+                      accepted=await send('bytes',key,uint8ToBase64(new Uint8Array(buf)));
                     }
                     await send('finishFile',key);
                   } catch (_) { await send('failed','file',key); }
