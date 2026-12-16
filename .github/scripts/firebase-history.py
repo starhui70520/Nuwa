@@ -14,7 +14,7 @@ CASE = "diskHistorySearchAndOpen"
 TEST = "com.rankchord.nuwa.nativeapp.LargeHistoryDeviceTest"
 STAGES = {
     "device", "seeded", "cold", "rare", "hot", "detail", "integrity", "finished",
-    "uiCold", "uiDrawer", "uiSearch", "uiPage", "uiJump",
+    "uiCold", "uiDrawer", "uiSearch", "uiPage", "uiJump", "nearMiss", "indexState",
 }
 
 
@@ -30,7 +30,9 @@ def matrix(mode):
         ]
     elif mode == "android-compat":
         devices = [
-            ("TECNO-BF6", "31", "TECNO POP 7", "archive"),
+            ("RMX3231", "30", "RMX3231", "pairs"),
+            ("a12", "31", "Galaxy A12", "archive"),
+            ("gta4lwifi", "31", "Galaxy Tab A7", "archive"),
             ("F01L", "27", "F-01L", "archive"),
             ("SH-01L", "28", "AQUOS sense2", "archive"),
         ]
@@ -186,9 +188,14 @@ def validate(records, passed):
         "cold": {"sessions": "300000", "visible": "256"},
         "integrity": {"sessions": "300000", "latestQuery": "true", "checked": "24"},
         "uiCold": {"sessions": "300000", "shape": shape},
+        "indexState": {"covered": "true", "firstTicket": "0", "backlog": "false"},
         "uiJump": {"messages": "2" if dense else "100", "target": "a1-1" if dense else "a1-50"},
         **{stage: {"n": "24"} for stage in ("rare", "hot", "detail")},
     }
+    misses = [r for r in records if r["stage"] == "nearMiss"]
+    if ({r.get("kind") for r in misses} != {"title", "body"}
+            or any(r.get("reads") != "0" or r.get("canceled") != "false" or int(r["ms"]) < 0 for r in misses)):
+        raise RuntimeError("Unbounded or incomplete punctuation search")
     for stage, keys in (("uiPage", {"Next", "Previous", "Latest"}), ("uiSearch", {"scale-41", "scale-1"})):
         values = {r.get("action", r.get("target")) for r in records if r["stage"] == stage}
         if values != keys:

@@ -23,6 +23,21 @@ class SearchTokenBoundaryTest {
     }
 
     @Test
+    fun historySymbolTermsUseOnePerCodePointAndStayOutOfKnowledgeRanking() {
+        val source = "一次🦊🐳，ＦＯＯ_雪落"
+        val terms = SearchTokenizer.tokenizeForHistory(source).split(' ')
+        val fox = SearchTokenizer.parseQuery("🦊")!!
+        assertTrue(fox.ftsMatchExpr in terms)
+        assertFalse(fox.ftsMatchExpr.contains(' '))
+        assertFalse(fox.ftsMatchExpr in SearchTokenizer.tokenizeForIndex(source))
+        assertNull(SearchTokenizer.withoutSymbolTerms(fox))
+        val query = SearchTokenizer.parseQuery("🐳,foo_雪落")!!
+        assertTrue(query.ftsMatchExpr.split(' ').all { it.removeSuffix("*") in terms })
+        assertEquals("foo* 雪落", SearchTokenizer.withoutSymbolTerms(query)?.ftsMatchExpr)
+        assertTrue(SearchTokenizer.historyHash("桥下·雪落") != SearchTokenizer.stableHash64("桥下·雪落"))
+    }
+
+    @Test
     fun boundedTermsKeepTheWholeQueryForVerification() {
         val nine = SearchTokenizer.parseQuery("甲 乙 丙 丁 戊 己 庚 辛 壬")!!
         assertNull(SearchTokenizer.extractSnippet("甲乙丙丁戊己庚辛", nine.clauses))

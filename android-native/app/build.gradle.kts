@@ -21,15 +21,19 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
-    val keystoreFileEnv = System.getenv("NUWA_KEYSTORE_FILE")?.takeIf { it.isNotBlank() }?.let { file(it) }
+    val scaleLab = defaultConfig.applicationId == "com.rankchord.nuwa.scalelab"
+    val keystoreFileEnv = System.getenv("NUWA_KEYSTORE_FILE")?.takeIf { !scaleLab && it.isNotBlank() }?.let { file(it) }
     val hasReleaseKeystore = keystoreFileEnv != null && keystoreFileEnv.exists() &&
         !System.getenv("NUWA_KEYSTORE_PASSWORD").isNullOrBlank() &&
         !System.getenv("NUWA_KEY_ALIAS").isNullOrBlank() &&
         !System.getenv("NUWA_KEY_PASSWORD").isNullOrBlank()
 
-    // Only the isolated instrumentation target uses the offline/backup-free manifest.
-    if (defaultConfig.applicationId == "com.rankchord.nuwa.scalelab") {
-        sourceSets.getByName("debug").manifest.srcFile("src/scaleLab/AndroidManifest.xml")
+    // Both the instrumentation target and its minified cold-start build stay
+    // offline, without largeHeap, backups or access to release signing keys.
+    if (scaleLab) {
+        for (variant in listOf("debug", "release")) {
+            sourceSets.getByName(variant).manifest.srcFile("src/scaleLab/AndroidManifest.xml")
+        }
     }
 
     signingConfigs {

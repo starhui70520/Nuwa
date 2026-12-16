@@ -60,6 +60,22 @@ class SearchPagingRegressionTest {
     }
 
     @Test
+    fun punctuationAndSupplementarySymbolsAreSearchableInNonResidentMessages() {
+        val a = chat("a", "红🦊蓝🌊 桥下，雪落", "读本_章节 · 石桥")
+        val b = chat("b", "红🦁蓝🌳 桥下雪落", "读本章节 石桥")
+        val raw = listOf(a, b).associate { it.id to ChatDatabase.encodeSession(it) }
+        index.indexSessionsIncremental(listOf(a, b))
+        for (query in listOf("🦊", "🌊", "读本_章节", "桥下,雪落", "·", "红🦊蓝")) {
+            val hit = index.search(query, raw::get, { null }).single()
+            assertEquals("a", hit.sessionId)
+            assertEquals(SearchTokenizer.normalizeForMatch(query),
+                SearchTokenizer.normalizeForMatch(hit.snippetText.substring(hit.highlightStart, hit.highlightEnd)))
+        }
+        assertTrue(index.search("🪼", raw::get, { null }).isEmpty())
+        assertTrue(index.search("红🦁蓝🌊", raw::get, { null }).isEmpty())
+    }
+
+    @Test
     fun mixedWidthInfixBlockOnlyAndOversizeTailAreSearchable() {
         val block = ChatMessage(
             id = "answer",
@@ -149,6 +165,27 @@ class SearchPagingRegressionTest {
             assertEquals(selected, index.search(visible, { raw }, { null }).single().messageId)
             assertTrue(index.search(hidden, { raw }, { null }).isEmpty())
         }
+    }
+
+    @Test
+    fun wordOnlyV2PostingsRemainAvailableUntilTheNewSymbolIndexIsBuilt() {
+        val session = chat("symbols", "桥下·雪落")
+        val raw = ChatDatabase.encodeSession(session)
+        val db = index.writableDatabase
+        db.execSQL("INSERT INTO indexed_sessions VALUES ('symbols','',123,0,1,123)")
+        db.execSQL("INSERT INTO history_coverage VALUES (1, 'v2')")
+        db.execSQL("INSERT INTO search_docs VALUES (1,'symbols','m0',1,'user',123,?,1)",
+            arrayOf<Any>(SearchTokenizer.stableHash64("桥下·雪落")))
+        db.execSQL("INSERT INTO search_fts(rowid,tokens) VALUES(1,'桥下 下 雪落 落')")
+        db.version = 2
+        index.close()
+        assertFalse(index.covers("v2"))
+        assertTrue(index.getIndexedSessionTimestamps().isEmpty())
+        assertEquals("symbols", index.search("桥下·雪落", { raw }, { null }, allowLegacySymbols = true).single().sessionId)
+        assertEquals(1, index.indexSessionIncremental(session))
+        assertEquals("m0", index.search("·", { raw }, { null }).single().messageId)
+        assertEquals(0, index.indexSessionIncremental(session))
+        assertEquals(1L, index.getActiveDocCount())
     }
 
     @Test

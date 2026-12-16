@@ -24,6 +24,10 @@ internal class SearchJournal(private val store: ChatDatabase) {
         return out
     }
 
+    fun hasPending(): Boolean = store.readableDatabase.rawQuery(
+        "SELECT 1 FROM $TABLE LIMIT 1", null,
+    ).use { it.moveToFirst() }
+
     /** For a large restore the sequential catalog scan beats one random fetch per queued ID. */
     fun hasBacklog(): Boolean = store.readableDatabase.rawQuery(
         "SELECT 1 FROM $TABLE LIMIT 1 OFFSET 2048", null,

@@ -33,6 +33,7 @@ internal class HistorySearch(
         if (live != null) findLive(live, parsed, signal)?.let { hits[live.id] = it }
         var covered = false
         try {
+            val hasCoverage = parsed.ftsMatchExpr.isNotEmpty() && index.covers(store.searchJournal.identity)
             val indexed = index.search(
                 rawQuery = query,
                 loadRawSessionJson = { id ->
@@ -43,8 +44,10 @@ internal class HistorySearch(
                 loadSessionTitle = { id -> resident[id]?.title ?: store.catalog.find(listOf(id)).firstOrNull()?.title },
                 limit = limit,
                 cancellationSignal = signal,
+                allowLegacySymbols = !hasCoverage ||
+                    (SearchTokenizer.withoutSymbolTerms(parsed) != null && store.searchJournal.hasPending()),
             )
-            covered = parsed.ftsMatchExpr.isNotEmpty() && index.covers(store.searchJournal.identity)
+            covered = hasCoverage
             for (hit in indexed) {
                 if (signal.isCanceled) return HistoryMatches()
                 if (hit.sessionId != live?.id) hits.putIfAbsent(hit.sessionId, hit)

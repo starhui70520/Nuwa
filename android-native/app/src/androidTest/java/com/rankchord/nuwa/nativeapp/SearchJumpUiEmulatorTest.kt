@@ -197,7 +197,7 @@ class SearchJumpUiEmulatorTest {
     }
 
     private fun freshRoot(ui: UiAutomation): AccessibilityNodeInfo? {
-        if (android.os.Build.VERSION.SDK_INT >= 33) {
+        if (android.os.Build.VERSION.SDK_INT >= 34) {
             runCatching { ui.clearCache() }
         }
         return ui.rootInActiveWindow?.also { runCatching { it.refresh() } }

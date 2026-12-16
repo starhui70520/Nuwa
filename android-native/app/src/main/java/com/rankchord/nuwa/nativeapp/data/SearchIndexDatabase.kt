@@ -62,6 +62,11 @@ class SearchIndexDatabase(
             // v1 used updated_at for both title-only and full writes. Retain all
             // searchable postings while the background reader verifies each body.
             db.execSQL("ALTER TABLE indexed_sessions ADD COLUMN body_updated_at INTEGER")
+        } else if (oldVersion == 2) {
+            // Retain the working word index until the symbol terms are ready. Only
+            // pre-release v2 has existing body certificates to invalidate.
+            db.execSQL("UPDATE indexed_sessions SET body_updated_at = NULL WHERE body_updated_at IS NOT NULL")
+            db.execSQL("DROP TABLE IF EXISTS history_coverage")
         }
     }
 
@@ -387,6 +392,7 @@ class SearchIndexDatabase(
         loadSessionTitle: (String) -> String?,
         limit: Int = DEFAULT_SEARCH_LIMIT,
         cancellationSignal: CancellationSignal? = null,
+        allowLegacySymbols: Boolean = false,
     ): List<SearchHit> {
         if (cancellationSignal?.isCanceled == true) return emptyList()
         val parsed = SearchTokenizer.parseQuery(rawQuery) ?: return emptyList()
@@ -398,9 +404,12 @@ class SearchIndexDatabase(
         val seen = LinkedHashSet<String>(safeLimit)
         val source = LastSessionJson(loadRawSessionJson)
 
+        val legacy = if (allowLegacySymbols) SearchTokenizer.withoutSymbolTerms(parsed) else null
         val expressions = listOfNotNull(
             parsed.ftsMatchExpr,
             SearchTokenizer.infixExpression(parsed),
+            legacy?.ftsMatchExpr,
+            legacy?.let(SearchTokenizer::infixExpression),
             SearchTokenizer.OVERFLOW_TERM,
         )
         try {
@@ -615,7 +624,7 @@ class SearchIndexDatabase(
 
     companion object {
         const val DB_NAME = "nuwa_search_index.db"
-        private const val DB_VERSION = 2
+        private const val DB_VERSION = 3
         private const val INSERT_DOC =
             "INSERT INTO search_docs(session_id, message_id, round_num, role, updated_at, content_hash, active) " +
                 "VALUES (?, ?, ?, ?, ?, ?, 1)"

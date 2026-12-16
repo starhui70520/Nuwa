@@ -62,7 +62,7 @@ class LargeHistoryUiTest {
     private fun AccessibilityNodeInfo.bounds() = Rect().also { getBoundsInScreen(it) }
 
     private fun find(match: (AccessibilityNodeInfo) -> Boolean): AccessibilityNodeInfo? {
-        if (Build.VERSION.SDK_INT >= 33) automation.clearCache()
+        if (Build.VERSION.SDK_INT >= 34) automation.clearCache()
         val root = automation.rootInActiveWindow ?: return null
         if (root.packageName?.toString() != LAB || !root.refresh()) return null
         val viewport = Rect(0, 0, screen.widthPixels, screen.heightPixels)

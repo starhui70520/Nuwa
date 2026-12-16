@@ -41,6 +41,25 @@ object SearchTokenizer {
     private const val MAX_CLAUSES_FOR_INDEX = 8
     private const val MAX_ASCII_WORD = 48
 
+    // SQLite FTS4's simple tokenizer treats non-ASCII code points as word material.
+    // Keep symbol terms outside the ASCII/CJK prefix space, so searching for a single
+    // letter does not also retrieve every message containing punctuation.
+    private const val SYMBOL_PREFIX = '\uE000'
+
+    private fun symbolTerm(ch: Char, input: String, position: Int): String? {
+        if (ch.isWhitespace()) return null
+        if (ch.isLowSurrogate() && position > 0 && input[position - 1].isHighSurrogate()) return null
+        val code = if (ch.isHighSurrogate()) Character.codePointAt(input, position) else ch.code
+        return SYMBOL_PREFIX + code.toString(16)
+    }
+
+    /** v1 and v2 did not index punctuation. Keep searching their postings during migration. */
+    internal fun withoutSymbolTerms(query: ParsedSearchQuery): ParsedSearchQuery? {
+        if (SYMBOL_PREFIX !in query.ftsMatchExpr) return null
+        val words = query.ftsMatchExpr.split(' ').filterNot { it.startsWith(SYMBOL_PREFIX) }
+        return if (words.isEmpty()) null else query.copy(ftsMatchExpr = words.joinToString(" "))
+    }
+
     // Longer than an ordinary ASCII token. Verify these documents in a final
     // pass so a token cap does not silently lose matches in the document tail.
     internal const val OVERFLOW_TERM = "nuwasearchoverflowtextlimitexceededbeyondthispoint"
@@ -112,7 +131,8 @@ object SearchTokenizer {
             previousAscii = null
         }
 
-        for (raw in text) {
+        for (position in text.indices) {
+            val raw = text[position]
             if (unique.size >= MAX_TOKENS_PER_DOC) {
                 overflow = true
                 break
@@ -133,6 +153,7 @@ object SearchTokenizer {
                 else -> {
                     flushCjk()
                     flushAscii()
+                    if (history) symbolTerm(ch, text, position)?.let(::add)
                 }
             }
         }
@@ -142,19 +163,20 @@ object SearchTokenizer {
         return unique.joinToString(" ")
     }
 
-    /** Only invalidate postings affected by the new tokenizer during v1 backfill. */
+    /** Reuse postings whose vocabulary is unchanged across tokenizer generations. */
     internal fun historyHash(text: String): Long {
         val hash = stableHash64(text)
         val changed = hash xor 0x764E5541574F5244L
-        if (text.length >= MAX_TOKENS_PER_DOC) return changed
+        var hasPairs = text.length >= MAX_TOKENS_PER_DOC
         var ascii = false
         for (raw in text) {
             val ch = normalizeChar(raw)
-            val current = isAsciiWordChar(ch)
-            if ((current && ascii) || ch == '_') return changed
+            val current = isAsciiWordChar(ch) && ch != '_'
+            if (!current && !isCjkChar(ch) && !ch.isWhitespace()) return hash xor 0x53594D424F4C5633L
+            if (current && ascii) hasPairs = true
             ascii = current
         }
-        return hash
+        return if (hasPairs) changed else hash
     }
 
     /**
@@ -216,6 +238,7 @@ object SearchTokenizer {
                     else -> {
                         flushQueryCjk()
                         flushQueryAscii()
+                        symbolTerm(ch, clause, i)?.let(ftsTerms::add)
                     }
                 }
             }

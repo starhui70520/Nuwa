@@ -4,6 +4,7 @@ import android.app.ActivityManager
 import android.app.Application
 import android.content.Context
 import android.os.Build
+import android.os.CancellationSignal
 import android.os.Debug
 import android.os.SystemClock
 import android.util.Log
@@ -13,7 +14,6 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.rankchord.nuwa.nativeapp.data.ChatDatabase
 import com.rankchord.nuwa.nativeapp.data.HistoryIndexer
-import kotlinx.coroutines.runBlocking
 import com.rankchord.nuwa.nativeapp.data.SearchIndexDatabase
 import com.rankchord.nuwa.nativeapp.data.SettingsPrefs
 import com.rankchord.nuwa.nativeapp.model.ChatMessage
@@ -21,6 +21,7 @@ import com.rankchord.nuwa.nativeapp.model.ChatSession
 import com.rankchord.nuwa.nativeapp.model.ReplyStatus
 import com.rankchord.nuwa.nativeapp.ui.components.DrawerRow
 import com.rankchord.nuwa.nativeapp.viewmodel.ChatViewModel
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
@@ -183,6 +184,33 @@ class LargeHistoryDeviceTest {
         }
     }
 
+    /** All regular words occur in the data. Only their punctuation makes these queries absent. */
+    private fun verifyNearMiss() {
+        ChatDatabase(app).use { chat ->
+            SearchIndexDatabase(app).use { index ->
+                assertEquals(size, chat.prepareCatalog())
+                check(index.covers(chat.searchJournal.identity) && chat.searchJournal.page(0).isEmpty())
+                for ((kind, query) in listOf("body" to "青石·街道", "title" to "目录_第")) {
+                    var reads = 0
+                    val signal = CancellationSignal()
+                    fun recordRead() {
+                        if (++reads > 2_000) signal.cancel()
+                    }
+                    val start = clock
+                    val hits = index.search(
+                        query,
+                        { id -> recordRead(); chat.readRawSessionJson(id) },
+                        { id -> recordRead(); chat.catalog.find(listOf(id)).firstOrNull()?.title },
+                        cancellationSignal = signal,
+                    )
+                    report("stage=nearMiss kind=$kind reads=$reads ms=" + (clock - start) + " canceled=" + signal.isCanceled)
+                    assertTrue(hits.isEmpty())
+                    assertTrue("A punctuation-only mismatch should not load the full corpus", !signal.isCanceled)
+                }
+            }
+        }
+    }
+
     private fun waitFor(note: String, budget: Long = 30_000, ready: () -> Boolean) {
         val start = clock
         while (!ready()) {
@@ -313,6 +341,10 @@ class LargeHistoryDeviceTest {
     @Test
     fun diskHistorySearchAndOpen() {
         assumeTrue("Use a dedicated lab application id", app.packageName == "com.rankchord.nuwa.scalelab")
+        if (phase == "miss") {
+            verifyNearMiss()
+            return
+        }
         check(phase in setOf("all", "seed", "verify", "repair"))
         if (phase == "repair") {
             repair()
@@ -331,8 +363,9 @@ class LargeHistoryDeviceTest {
         }
         if (phase != "verify") seed()
         if (phase != "seed") verify()
-        if (phase == "all" && args.getString("runUi") == "true") {
-            LargeHistoryUiTest().exercise()
+        if (phase == "all") {
+            verifyNearMiss()
+            if (args.getString("runUi") == "true") LargeHistoryUiTest().exercise()
         }
     }
 }
