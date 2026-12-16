@@ -3,7 +3,28 @@ import SQLite3
 
 // Owned exclusively by ChatStore's serial persistence queue.
 final class ChatHistoryPersistence {
-    private var savedMetadata: [UUID: ChatSession] = [:]
+    /// Every varying field of ChatSession.metadataOnly except the dictionary key.
+    /// Keep exact equality, without storing empty message and compaction state
+    /// in both the committed and pending dictionaries for every catalog row.
+    private struct SavedMetadata: Equatable {
+        let title: String
+        let rootMessageId: UUID?
+        let createdAt: Date
+        let updatedAt: Date
+        let pinnedAt: Date?
+        let isPinned: Bool
+
+        init(_ session: ChatSession) {
+            title = session.title
+            rootMessageId = session.rootMessageId
+            createdAt = session.createdAt
+            updatedAt = session.updatedAt
+            pinnedAt = session.pinnedAt
+            isPinned = session.isPinned
+        }
+    }
+
+    private var savedMetadata: [UUID: SavedMetadata] = [:]
     /// Tracks only a lightweight 8-byte revision per resident session instead of retaining a full
     /// duplicate copy of every loaded mega-conversation in RAM (prevents 2x memory spike on 4GB devices).
     private var savedRevisions: [UUID: UInt64] = [:]
@@ -36,6 +57,9 @@ final class ChatHistoryPersistence {
             autoreleasepool {
                 guard let data, let session = try? decoder.decode(ChatSession.self, from: data)
                 else { return nil }
+                // A valid blob under the wrong UUID would hide its own session
+                // and duplicate another row. Recover via the durable payload.
+                if let key, let id = UUID(uuidString: key), id != session.id { return nil }
                 return session.metadataOnly
             }
         }
@@ -234,7 +258,7 @@ final class ChatHistoryPersistence {
         // The schema version prevents re-importing the old snapshot even if cleanup fails.
         try? FileManager.default.removeItem(at: legacyURL)
         // Avoid materializing a second full (UUID, ChatSession) tuple array on launch.
-        savedMetadata = Dictionary(loaded.lazy.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        savedMetadata = Dictionary(loaded.lazy.map { ($0.id, SavedMetadata($0)) }, uniquingKeysWith: { first, _ in first })
         savedRevisions = [:]
         phase?("metadata_cache")
         return loaded
@@ -247,7 +271,7 @@ final class ChatHistoryPersistence {
         legacyURL: URL,
         archivePayload: ((UUID) throws -> Data?)? = nil
     ) throws {
-        let next = Dictionary(sessions.lazy.map { ($0.id, $0.metadataOnly) }, uniquingKeysWith: { _, latest in latest })
+        let next = Dictionary(sessions.lazy.map { ($0.id, SavedMetadata($0)) }, uniquingKeysWith: { _, latest in latest })
         let changed = sessions.filter { session in
             if forcedDirtyIDs.contains(session.id) { return true }
             if session.hasLoadedMessages {
@@ -825,6 +849,9 @@ enum SearchTokenizer {
     }
 
     static func normalizeForMatch(_ text: String) -> String {
+        // ASCII lowercasing is identical to normalizeScalar on this subset.
+        // Preserve the scalar path for mixed scripts and full-width forms.
+        if text.utf8.allSatisfy({ $0 < 0x80 }) { return text.lowercased() }
         var out = String.UnicodeScalarView()
         out.reserveCapacity(text.unicodeScalars.count)
         for s in text.unicodeScalars {

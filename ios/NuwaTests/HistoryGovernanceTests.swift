@@ -23,6 +23,56 @@ final class HistoryGovernanceTests: XCTestCase {
               sqlite3_exec(db, statement, nil, nil, nil) == SQLITE_OK else { throw CocoaError(.fileWriteUnknown) }
     }
 
+    func testSavedMetadataDetectsEveryFieldAndOnlyCommitsAfterSuccess() throws {
+        let date = Date(timeIntervalSince1970: 1_770_000_000)
+        let writer = ChatHistoryPersistence()
+        _ = try writer.load(legacyURL: historyURL)
+        var session = ChatSession(title: "original", createdAt: date, updatedAt: date)
+        session.messages = [
+            ChatMessage(role: .user, content: "first", createdAt: date),
+            ChatMessage(role: .assistant, content: "second", createdAt: date)
+        ]
+        session.ensureTreeNormalized()
+        let revisions = [session.id: UInt64(7)]
+        let db = historyURL.deletingPathExtension().appendingPathExtension("sqlite3")
+        func saveAndCheck() throws {
+            try writer.save([session], revisions: revisions, legacyURL: historyURL)
+            let restored = try ChatHistoryPersistence.withSessionLoader(legacyURL: historyURL) { read in
+                try read(session.id)
+            }
+            XCTAssertEqual(restored, session)
+        }
+        try saveAndCheck()
+        try sql("""
+            CREATE TRIGGER reject_save BEFORE INSERT ON sessions
+            BEGIN SELECT RAISE(ABORT, 'unexpected write'); END;
+            """, at: db)
+        // An unchanged resident session and its unloaded form both skip the write.
+        try saveAndCheck()
+        try writer.save([session.metadataOnly], revisions: revisions, legacyURL: historyURL)
+        session.title = "renamed 🌱"
+        XCTAssertThrowsError(try writer.save([session], revisions: revisions, legacyURL: historyURL))
+        try sql("DROP TRIGGER reject_save", at: db)
+        try saveAndCheck()
+        session.rootMessageId = session.messages[1].id
+        try saveAndCheck()
+        session.createdAt.addTimeInterval(-1)
+        try saveAndCheck()
+        session.updatedAt.addTimeInterval(1)
+        try saveAndCheck()
+        session.isPinned = true
+        try saveAndCheck()
+        session.pinnedAt = date.addingTimeInterval(2)
+        try saveAndCheck()
+    }
+
+    func testSearchNormalizationPreservesAllASCIIBytesAndMixedScripts() {
+        let ascii = String(decoding: Array(UInt8(0)...UInt8(127)), as: UTF8.self)
+        let expected = String(decoding: ascii.utf8.map { (65...90).contains($0) ? $0 + 32 : $0 }, as: UTF8.self)
+        XCTAssertEqual(Array(SearchTokenizer.normalizeForMatch(ascii).utf8), Array(expected.utf8))
+        XCTAssertEqual(SearchTokenizer.normalizeForMatch("ＡＴＬＡＳ Z-１２ 🌱ÉK汉字"), "atlas z-12 🌱ÉK汉字")
+    }
+
     func testCatalogLimitsWorkersOnConstrainedDevices() {
         typealias Mode = ChatHistoryPersistence.CatalogDecoding
         for processors in [0, 1, 2, 8] {
@@ -60,6 +110,14 @@ final class HistoryGovernanceTests: XCTestCase {
                 }
             }
         }
+        try checkBothReaders(expected)
+        // A valid JSON blob belonging to another key must not silently
+        // duplicate its session ID and make the original chat unreachable.
+        try sql("""
+            UPDATE session_catalog
+            SET metadata = (SELECT metadata FROM session_catalog WHERE id = '\(sessions[129].id)')
+            WHERE id = '\(sessions[128].id)'
+            """, at: db)
         try checkBothReaders(expected)
         // A zero-byte corrupt row is still a queued row. An exactly 512 KiB
         // successor must not bypass its recovery on the serial path.
