@@ -123,9 +123,6 @@ object ContextCompaction {
         "srt", "vtt", "rst", "adoc", "org",
     )
 
-    private val CREATIVE_SCENE_REGEX = Regex(
-        """角色扮演|扮演|人设|世界观|小说|剧情|伏笔|口癖|第一章|第一卷|章节|主控|设定|修仙|穿越|重生|旁白|内心独白|叙事视角|续写|文学创作|散文|独白|对手戏|以.{1,12}的口吻|情感陪伴|陪我说说话|抱抱我|别离开我|陪在我身边|「[^」]{2,}」|『[^』]{2,}』|(?:他|她)[^。\n]{0,12}(?:说道|低声|轻笑|皱眉|冷声|问道)"""
-    )
     private val KEYWORDS_TAIL_REGEX = Regex("""\n*<!--\s*KEYWORDS:\s*([^\n]+?)\s*-->\s*$""", RegexOption.IGNORE_CASE)
     private val RECALL_INTENT_REGEX = Regex(
         """记得|记不记得|来着|当初|之前|最早|上次|那次|那块|那半张|那个|刻着|写着|发誓|答应|说过|原话|临终|临走|叫什么|具体|背错|暗号|押的|真名|付出|失去|记得吗"""
@@ -210,35 +207,7 @@ object ContextCompaction {
         rounds: List<ContextRound>,
         sessionRounds: List<ContextRound>? = null,
         activeCompactions: List<ResolvedCompactionSpan>? = null,
-    ): CompactionScene {
-        fun scoreSample(sampleRounds: List<ContextRound>): Int {
-            var score = 0
-            val headCount = min(sampleRounds.size, 6)
-            for (i in 0 until headCount) {
-                val r = sampleRounds[i]
-                score += CREATIVE_SCENE_REGEX.findAll("${r.question.content}\n${r.reply.fullTextContent}").count()
-                if (score >= 3) return score
-            }
-            if (sampleRounds.size > headCount) {
-                val tailStart = max(headCount, sampleRounds.size - 4)
-                for (i in tailStart until sampleRounds.size) {
-                    val r = sampleRounds[i]
-                    score += CREATIVE_SCENE_REGEX.findAll("${r.question.content}\n${r.reply.fullTextContent}").count()
-                    if (score >= 3) return score
-                }
-            }
-            return score
-        }
-
-        if (scoreSample(rounds) >= 3) return CompactionScene.CREATIVE
-        if (activeCompactions?.any { it.span.title.contains("剧情记忆") } == true) {
-            return CompactionScene.CREATIVE
-        }
-        if (sessionRounds != null && sessionRounds !== rounds && scoreSample(sessionRounds) >= 3) {
-            return CompactionScene.CREATIVE
-        }
-        return CompactionScene.GENERAL
-    }
+    ): CompactionScene = CompactionScenes.detect(rounds, sessionRounds, activeCompactions)
 
     fun recentPreviousSummaries(
         active: List<ResolvedCompactionSpan>,
@@ -574,126 +543,13 @@ object ContextCompaction {
             "第 $startRound1Based–$endRound1Based 轮对话记忆"
         }
 
-    fun compactionSystemPrompt(scene: CompactionScene): String = if (scene == CompactionScene.CREATIVE) {
-        """
-        你是一位专业的小说编辑与剧情档案员，擅长为长篇写作与角色扮演整理高保真、低幻觉的记忆档案。
-        你必须严格遵守以下规则：
-        1. 忠实原文：严禁编造、脑补对话中未发生的事件、台词或心理活动。
-        2. 保留专有名词：所有人名、昵称、地名、组织、招式、道具、特定称呼与角色口癖必须原样保留。未明确的性别或关系保持未知，不根据名字猜测代词。
-        3. 硬性规则零损耗：用户提出的任何格式规范、对话排版、环境/心理描写要求、字数或次数限制、人称视角、写作禁忌及附件中的规则，无论出现在开篇还是对话中途，必须逐条原样保留，严禁省略、合并或模糊概括。
-        4. 增量不重复（硬性规则除外）：若提供了既有记忆，剧情与状态仅总结本次新增片段，不要重复抄写未变化剧情；但本段出现或重申的任何格式、篇幅、禁忌等硬性写作约束仍须完整保留。
-        5. 直接输出记忆档案正文，不要输出任何开场白或元解释。
-        """.trimIndent()
-    } else {
-        """
-        你是一位严谨的对话上下文整理助手，擅长为长对话（日常咨询、学习、分析、技术协作等）提炼高保真、低冗余的阶段记忆。
-        你必须严格遵守以下规则：
-        1. 忠实原文：严禁编造对话中未出现的结论、数字、参数或事实。
-        2. 硬性规则零损耗：人名、项目名、文件路径、代码标识、明确的数字/日期、输出格式规范、字数/次数约束及附件里的要求，无论出现在开篇还是中途，必须逐条原样保留。
-        3. 增量不重复（硬性规范除外）：若提供了既有记忆，仅总结本次新增片段，不要重复抄写未变化内容；但本段出现或重申的输出格式与硬性约束必须完整保留。
-        4. 高信息密度：删去客套寒暄与重复解释，保留目标、已定结论、关键依据与待办事项。
-        5. 直接输出整理后的正文，不要输出任何开场白或元解释。
-        """.trimIndent()
-    }
+    fun compactionSystemPrompt(scene: CompactionScene): String = CompactionPrompt.system(scene)
 
     fun buildCompactionUserPrompt(
         scene: CompactionScene,
         target: CompactionTarget,
         attachmentTextResolver: ((FileAttachment) -> String?)? = null,
-    ): String {
-        val sections = mutableListOf<String>()
-        if (target.previousSummaries.isNotEmpty()) {
-            val prev = target.previousSummaries.joinToString("\n\n") { "[${it.title}]\n${it.summary}" }
-            sections.add("【既有记忆（仅供参考，请勿重复抄写未变化剧情；若本段重申或补充了硬性格式/写作规则仍须完整记录）】\n$prev")
-        }
-        val start1 = target.startRoundIndex + 1
-        val end1 = target.endRoundIndex + 1
-        val isOpeningBlock = start1 == 1
-        var remainingAttachmentBudget = MAX_COMPACTION_ATTACHMENT_CHARS_PER_CHUNK
-        val transcript = target.rounds.mapIndexed { idx, r ->
-            val rawUserText = r.question.content.trim()
-            val attachmentNotes = buildList {
-                for (f in r.question.files) {
-                    if (f.excludeFromMemory) continue
-                    if (!f.isImage && attachmentTextResolver != null && remainingAttachmentBudget > 256) {
-                        val extracted = runCatching { attachmentTextResolver(f) }.getOrNull()?.trim().orEmpty()
-                        if (extracted.isNotEmpty()) {
-                            val cap = min(MAX_COMPACTION_ATTACHMENT_CHARS_PER_FILE, remainingAttachmentBudget)
-                            val clamped = DocumentExcerpt.fit(extracted, cap)
-                            remainingAttachmentBudget = (remainingAttachmentBudget - clamped.length).coerceAtLeast(0)
-                            add("【附带文档：《${f.name}》内容】\n$clamped")
-                            continue
-                        }
-                    }
-                    if (f.isImage) {
-                        add("【附带图片：《${f.name}》（仅依据对话文字记录已提及的要点，不猜测图片内容）】")
-                    } else {
-                        add("【附带文档：《${f.name}》（仅依据对话文字记录已提及的要点，不猜测文档内容）】")
-                    }
-                }
-            }
-            val userText = buildString {
-                if (rawUserText.isNotEmpty()) append(rawUserText)
-                if (attachmentNotes.isNotEmpty()) {
-                    if (isNotEmpty()) append("\n\n")
-                    append(attachmentNotes.joinToString("\n\n"))
-                }
-            }.ifEmpty { "（附件消息）" }
-            val replyText = r.reply.fullTextContent.trim()
-            "--- 第 ${start1 + idx} 轮 ---\n【用户】\n$userText\n\n【助手】\n$replyText"
-        }.joinToString("\n\n")
-        sections.add("【本次需要整理的对话片段（第 $start1–$end1 轮）】\n$transcript")
-
-        val instructions = if (scene == CompactionScene.CREATIVE) {
-            val anchorHint = if (isOpeningBlock) {
-                "（完整提炼角色性格、称呼、口癖、文风要求与世界观规则）"
-            } else {
-                "（仅记录本段新增或变更的设定）"
-            }
-            """
-            只输出本段有依据的内容。明确规定的硬性约束保留原文，风格偏好用简短原句或例句记录语气，不要把示例和临时情节升级为永久指令。未提出硬性约束时省略第 0 节。
-            ### 0. 硬性格式、篇幅与写作约束（逐条原样保留对话及附件中的对话格式、环境描写、字数/次数限制、视角与禁忌，无论首段或中途补发均禁止省略或改写）
-            - ...
-            ### 1. 核心设定与人设锚点$anchorHint
-            - ...
-            ### 2. 剧情脉络
-            - ...
-            ### 3. 人物状态与关系变化
-            - 角色名：当前位置 / 状态 / 关系变化 / 秘密
-            ### 4. 关键物品、约定与未回收伏笔
-            - ...
-            ### 5. 尾声衔接锚点
-            - （本片段结束时的精确时间、地点、在场人物与动作）
-
-            最后另起一行，列出 5–12 个本段最核心的专有名词、人名、地点或道具关键词（用顿号分隔）：
-            <!-- KEYWORDS: 关键词1、关键词2、关键词3 -->
-            """.trimIndent()
-        } else {
-            val goalHint = if (isOpeningBlock) {
-                "（提炼用户背景、核心需求、格式或风格要求）"
-            } else {
-                "（仅记录本段新增或变更的要求）"
-            }
-            """
-            请按以下结构输出整理后的阶段记忆（无内容的条目可省略）：
-            ### 0. 硬性格式、输出规范与约束（逐条原样保留对话及附件中的格式模板、字数/次数限制与禁止项，无论首段或中途补发均禁止省略或改写）
-            - ...
-            ### 1. 核心目标与约束偏好$goalHint
-            - ...
-            ### 2. 已确认的结论与关键事实
-            - ...
-            ### 3. 重要细节（数据 / 专有名词 / 路径 / 决策依据）
-            - ...
-            ### 4. 未决问题与后续衔接点
-            - ...
-
-            最后另起一行，列出 5–12 个本段最核心的专有名词、主题或实体关键词（用顿号分隔）：
-            <!-- KEYWORDS: 关键词1、关键词2、关键词3 -->
-            """.trimIndent()
-        }
-        sections.add(instructions)
-        return sections.joinToString("\n\n")
-    }
+    ): String = CompactionPrompt.user(scene, target, attachmentTextResolver)
 
     fun extractSummaryAndKeywords(raw: String): Pair<String, List<String>> {
         val trimmed = raw.trim()
@@ -730,6 +586,12 @@ object ContextCompaction {
             else -> "id:${file.id}"
         }
     }
+
+    internal fun hasRuleSignal(value: String): Boolean = RULE_ATTACHMENT_SIGNAL_REGEX.containsMatchIn(value)
+
+    internal fun isOversizedRuleText(file: FileAttachment, bytes: Long): Boolean =
+        bytes > MAX_CARRIED_RULE_TEXT_DOC_BYTES &&
+            file.name.substringAfterLast('.', "").lowercase(Locale.ROOT) in PLAIN_TEXT_DOC_EXTS
 
     private fun isEligibleCarriedDoc(file: FileAttachment, priority: Int, bytes: Long): Boolean {
         if (bytes <= 0L) return false
@@ -777,7 +639,7 @@ object ContextCompaction {
                 val qTrim = round.question.content.trim()
                 val replyHead = round.reply.fullTextContent.trim().take(320)
                 val roundPriority = when {
-                    RULE_ATTACHMENT_SIGNAL_REGEX.containsMatchIn(qTrim) -> 3
+                    hasRuleSignal(qTrim) -> 3
                     rIdx < 3 -> 2
                     qTrim.length <= 40 && RULE_REPLY_ACK_REGEX.containsMatchIn(replyHead) -> 2
                     else -> 1
@@ -785,16 +647,14 @@ object ContextCompaction {
                 for (fIdx in files.indices) {
                     val f = files[fIdx]
                     if (f.excludeFromMemory) continue
-                    val filePriority = if (RULE_ATTACHMENT_SIGNAL_REGEX.containsMatchIn(f.name)) 3 else roundPriority
+                    val filePriority = if (hasRuleSignal(f.name)) 3 else roundPriority
                     val key = attachmentDedupKey(f)
                     if (f.isImage) {
                         inventory?.images?.add(key)
                     } else {
                         inventory?.docs?.add(key)
                         val size = f.size.takeIf { it > 0L } ?: resolveMissingSize?.invoke(f) ?: continue
-                        if (filePriority >= 3 && size > MAX_CARRIED_RULE_TEXT_DOC_BYTES &&
-                            f.name.substringAfterLast('.', "").lowercase(Locale.ROOT) in PLAIN_TEXT_DOC_EXTS
-                        ) inventory?.largeRules?.add(key)
+                        if (filePriority >= 3 && isOversizedRuleText(f, size)) inventory?.largeRules?.add(key)
                         if (!isEligibleCarriedDoc(f, filePriority, size)) continue
                     }
                     val map = if (f.isImage) dedupedImgs else dedupedDocs
@@ -897,10 +757,10 @@ object ContextCompaction {
         carriedFiles: List<FileAttachment> = emptyList(),
     ): Pair<String, String> {
         val footer = if (carriedFiles.isEmpty()) {
-            "以上是此前已整理的对话记忆，请严格遵循其中的设定、事实、约束与上下文状态，自然承接后续对话。"
+            "按用户当前要求自然承接已确认的事实、设定和约束，偏好和示例只作参考。"
         } else {
             val names = carriedFiles.joinToString("、") { it.name }
-            "以上是此前已整理的对话记忆，并随本段原样保留了此前发送的规则/参考附件（$names）。请严格遵循记忆与附件中的格式规范、字数/篇幅要求、设定、禁忌与上下文状态，自然承接后续对话。"
+            "本段附有此前的规则或参考资料（$names）。请在用户指定的范围内严格遵循记忆与附件中的格式规范、篇幅要求、设定和禁忌，偏好和示例只作参考。"
         }
         val user = "<context_memory title=\"${span.title}\" rounds=\"${span.coveredRounds}\">\n${span.summary.trim()}\n</context_memory>\n$footer"
         val assistant = "已载入此前记忆，我将保持上下文与设定连贯继续。"

@@ -77,22 +77,33 @@ internal object AvatarImageLoader {
         val fromDisk = local?.use { runCatching { decode(it.readBytes()) }.getOrNull() }
         val bytes = if (fromDisk == null) download(url) ?: return@withContext null else null
         val image = fromDisk ?: decode(requireNotNull(bytes)) ?: return@withContext null
-        synchronized(boundary) {
-            if (expected != revision) return@withContext null
-            cache.put(url, image)
-            if (diskEnabled && bytes != null) runCatching {
+        // Do not hold the login boundary while writing a multi-megabyte image.
+        val temp = if (bytes == null) null else runCatching {
+            val (part, output) = synchronized(boundary) {
+                if (expected != revision || !diskEnabled) return@runCatching null
                 disk.mkdirs()
-                // A cache miss is harmless, but partially downloaded images must not be published.
-                val temp = File.createTempFile("avatar-", ".part", disk)
-                try {
-                    temp.writeBytes(bytes)
-                    check(temp.renameTo(target))
-                } finally {
-                    temp.delete()
-                }
+                // Open while this revision owns the directory. Never reopen a detached path.
+                val file = File.createTempFile("avatar-", ".part", disk)
+                file to file.outputStream()
             }
+            try {
+                output.use { it.write(bytes) }
+                part
+            } catch (error: Exception) {
+                part.delete()
+                throw error
+            }
+        }.getOrNull()
+        try {
+            synchronized(boundary) {
+                if (expected != revision) return@withContext null
+                cache.put(url, image)
+                if (diskEnabled && temp != null) runCatching { check(temp.renameTo(target)) }
+            }
+            image
+        } finally {
+            temp?.delete()
         }
-        image
     }
 
     private fun download(url: String): ByteArray? = runCatching {

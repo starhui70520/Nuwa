@@ -13,6 +13,8 @@ import com.rankchord.nuwa.nativeapp.model.NuwaDefaults
 import com.rankchord.nuwa.nativeapp.model.ReplyBlock
 import com.rankchord.nuwa.nativeapp.model.WorldbookEntry
 import com.rankchord.nuwa.nativeapp.network.AiStreamClient
+import com.rankchord.nuwa.nativeapp.network.AiStreamException
+import com.rankchord.nuwa.nativeapp.network.CharacterVisionImage
 import com.rankchord.nuwa.nativeapp.network.StreamChatParams
 import com.rankchord.nuwa.nativeapp.network.StreamEvent
 import kotlinx.coroutines.CancellationException
@@ -716,48 +718,51 @@ object CharacterCreationService {
         )
     }
 
-    /**
-     * Tier-2 Vision fallback: uses the user's configured multimodal model to read a plain text
-     * character-sheet screenshot (when no embedded PNG `ccv3`/`chara` metadata exists) and return
-     * a structured [ImportedCharacterDraft].
-     */
+    const val MAX_VISION_JPEG_BYTES = CharacterVisionImage.MAX_BYTES
+
+    /** After confirmation, send just the normalized screenshot to the selected multimodal model. */
     suspend fun extractCharacterCardFromImage(
         aiClient: AiStreamClient,
         settings: AppSettings,
-        imageAttachment: com.rankchord.nuwa.nativeapp.model.FileAttachment,
+        imageJpeg: ByteArray,
     ): ImportedCharacterDraft? {
-        if (!settings.hasActiveCredential) return null
+        if (!settings.hasActiveCredential || settings.effectiveSecret.isBlank()) {
+            throw AiStreamException("当前识图渠道尚未获得授权，请检查登录或 API 配置")
+        }
+        val image = CharacterVisionImage(imageJpeg)
         val (systemPrompt, userPrompt) = CharacterCardImageCodec.buildVisionExtractionPrompts()
-        val raw = collectSingleShotText(
-            aiClient = aiClient,
-            params = StreamChatParams(
-                protocol = settings.effectiveProtocol,
-                baseUrl = settings.effectiveBaseUrl,
-                secret = settings.effectiveSecret,
-                useAccount = settings.isUsingDeepSeekAccount,
-                model = settings.effectiveModel(thinking = false),
-                systemPrompt = systemPrompt,
-                history = emptyList(),
-                compactions = null,
-                question = ChatMessage(
-                    role = "user",
-                    content = userPrompt,
-                    files = listOf(imageAttachment),
-                ),
-                thinkingEnabled = false,
-                searchEnabled = false,
-                wantsTitle = false,
-                omitExtendedFor1M = true,
-                imageCap = 1,
-            )
+        val params = StreamChatParams(
+            protocol = settings.effectiveProtocol,
+            baseUrl = settings.effectiveBaseUrl,
+            secret = settings.effectiveSecret,
+            useAccount = settings.isUsingDeepSeekAccount,
+            model = settings.effectiveModel(thinking = false),
+            systemPrompt = systemPrompt,
+            history = emptyList(),
+            compactions = null,
+            question = ChatMessage(role = "user", content = userPrompt),
+            omitExtendedFor1M = true,
+            imageCap = 1,
         )
+        val raw = try {
+            collectSingleShotText(aiClient, params, image)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            // A provider error may echo an image, prompt or authorization header.
+            throw CharacterVisionImage.safeFailure(failure)
+        }
         return CharacterCardImageCodec.parseAiVisionCardJson(raw)
     }
 
-    private suspend fun collectSingleShotText(aiClient: AiStreamClient, params: StreamChatParams): String {
+    private suspend fun collectSingleShotText(
+        aiClient: AiStreamClient,
+        params: StreamChatParams,
+        vision: CharacterVisionImage? = null,
+    ): String {
         val sb = StringBuilder()
         val guard = GeneratedTurnGuard()
-        aiClient.streamChat(params).collect { ev ->
+        aiClient.streamChat(params, vision).collect { ev ->
             guard.accept(ev)
             if (ev is StreamEvent.BlockStart && ev.block is ReplyBlock.Text && ev.block.text.isNotEmpty()) {
                 sb.append(ev.block.text)

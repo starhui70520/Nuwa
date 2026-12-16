@@ -1,5 +1,6 @@
 package com.rankchord.nuwa.nativeapp.ui.screens
 
+import com.rankchord.nuwa.nativeapp.service.CharacterCardImportOutcome
 import android.graphics.BitmapFactory
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -732,10 +733,11 @@ fun CharacterStudioSheet(
     onSaveCharacter: (CharacterCard, String?, List<WorldbookEntry>, String) -> Unit,
     onDeleteCharacter: (String) -> Unit,
     onImportAvatarUri: (Uri, (String) -> Unit) -> Unit,
+    onCancelCardImport: () -> Unit,
     onImportCharacterCardUri: (
         Uri,
         (String) -> Unit,
-        (com.rankchord.nuwa.nativeapp.service.CharacterCardImportOutcome) -> Unit,
+        (CharacterCardImportOutcome) -> Unit,
     ) -> Unit,
     onSaveMemory: (CharacterMemoryEntry) -> Unit,
     onDeleteMemory: (String) -> Unit,
@@ -1067,6 +1069,28 @@ fun CharacterStudioSheet(
                 var editingMemoryItem by remember { mutableStateOf<CharacterMemoryEntry?>(null) }
 
                 // Two-tier character card import state (PNG V1/V2/V3 + CHARX + JSON + AI Vision fallback)
+                androidx.compose.runtime.DisposableEffect(cardId) {
+                    onDispose { onCancelCardImport() }
+                }
+                var pendingVision by remember(cardId) { mutableStateOf<CharacterCardImportOutcome.AskVision?>(null) }
+                pendingVision?.let { request ->
+                    fun finish(allow: Boolean) {
+                        pendingVision = null
+                        request.decide(allow)
+                    }
+                    androidx.compose.runtime.DisposableEffect(request) {
+                        onDispose { request.decide(false) }
+                    }
+                    AlertDialog(
+                        onDismissRequest = { finish(false) },
+                        title = { Text("使用当前模型识别截图？") },
+                        text = {
+                            Text("没有找到本地角色卡数据。继续会将压缩后的整张图片发送至 ${request.host} 识别人设，可能产生模型费用。")
+                        },
+                        confirmButton = { TextButton(onClick = { finish(true) }) { Text("发送并识别") } },
+                        dismissButton = { TextButton(onClick = { finish(false) }) { Text("取消") } },
+                    )
+                }
                 var cardImportRunning by remember(cardId) { mutableStateOf(false) }
                 var cardImportProgress by remember(cardId) { mutableStateOf("") }
                 var cardImportNotice by remember(cardId) { mutableStateOf<String?>(null) }
@@ -1087,10 +1111,12 @@ fun CharacterStudioSheet(
                         uri,
                         { stepMsg -> cardImportProgress = stepMsg },
                         { outcome ->
-                            cardImportRunning = false
+                            cardImportRunning = outcome is CharacterCardImportOutcome.AskVision
+                            pendingVision = outcome as? CharacterCardImportOutcome.AskVision
                             cardImportProgress = ""
                             when (outcome) {
-                                is com.rankchord.nuwa.nativeapp.service.CharacterCardImportOutcome.Success -> {
+                                is CharacterCardImportOutcome.AskVision -> Unit
+                                is CharacterCardImportOutcome.Success -> {
                                     val d = outcome.draft
                                     if (d.name.isNotBlank()) name = d.name
                                     if (d.aliases.isNotEmpty()) aliasesRaw = d.aliases.joinToString("、")
@@ -1113,7 +1139,7 @@ fun CharacterStudioSheet(
                                     } else ""
                                     cardImportNotice = "已导入：${d.sourceKind.label}$loreSuffix，可核对微调后点右上角保存"
                                 }
-                                is com.rankchord.nuwa.nativeapp.service.CharacterCardImportOutcome.Failure -> {
+                                is CharacterCardImportOutcome.Failure -> {
                                     cardImportError = outcome.message
                                 }
                             }

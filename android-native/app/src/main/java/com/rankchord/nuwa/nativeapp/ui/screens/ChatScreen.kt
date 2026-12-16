@@ -1191,6 +1191,7 @@ fun ChatScreen(
             onImportAvatarUri = { uri, cb ->
                 viewModel.importCharacterAvatar(uri, cb)
             },
+            onCancelCardImport = viewModel::cancelCharacterImport,
             onImportCharacterCardUri = { uri, onProgress, onResult ->
                 viewModel.importCharacterCardFromUri(uri, onProgress, onResult)
             },

@@ -100,9 +100,13 @@ def main():
             except ValueError as failure:
                 # A dead instrumentation process can also terminate the shell. Retain only
                 # diagnostics with a fixed vocabulary, never messages, extras or raw logcat.
-                logs = subprocess.run(adb + ["logcat", "-b", "crash", "-d", "-t", "240"],
-                                      capture_output=True, text=True, errors="replace", timeout=12)
-                details = result.stdout + "\n" + result.stderr + "\n" + logs.stdout
+                try:
+                    logs = subprocess.run(adb + ["logcat", "-b", "crash", "-d", "-t", "240"],
+                                          capture_output=True, text=True, errors="replace", timeout=12)
+                    crash_log = logs.stdout
+                except subprocess.TimeoutExpired:
+                    crash_log = "device offline"
+                details = result.stdout + "\n" + result.stderr + "\n" + crash_log
                 classes = set(re.findall(r"\b([A-Za-z]+(?:Exception|Error))\b", details))
                 locations = list(dict.fromkeys(re.findall(r"\b(\w+\.(?:kt|java):\d+)\)", details)))
                 hints = [flag for flag in (

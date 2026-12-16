@@ -171,6 +171,20 @@ class KnowledgeDatabase(
         return memoriesByChar
     }
 
+    /** Group replies retain the portrait displayed at the time of the call. */
+    internal fun referencedAvatars(): Set<String> = readableDatabase.rawQuery(
+        "SELECT avatar_uri FROM characters WHERE avatar_uri IS NOT NULL " +
+            "UNION SELECT avatar_uri FROM message_character_calls WHERE avatar_uri IS NOT NULL",
+        null,
+    ).use { rows ->
+        buildSet {
+            while (rows.moveToNext()) {
+                val value = rows.getString(0)
+                android.net.Uri.parse(value).lastPathSegment?.let { add(it) }
+            }
+        }
+    }
+
     fun loadAllCharacters(): List<CharacterCard> {
         val db = readableDatabase
         val memoriesByChar = readMemories(db)

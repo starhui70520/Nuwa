@@ -45,6 +45,7 @@ sealed class CharacterCardImportOutcome {
         val candidateAvatarPath: String?,
     ) : CharacterCardImportOutcome()
 
+    class AskVision(val host: String, val decide: (Boolean) -> Unit) : CharacterCardImportOutcome()
     data class Failure(val message: String) : CharacterCardImportOutcome()
 }
 

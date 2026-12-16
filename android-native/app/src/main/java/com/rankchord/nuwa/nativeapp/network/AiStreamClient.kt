@@ -83,6 +83,8 @@ class AiStreamException(
     message: String,
     val httpStatus: Int = 0,
     val kind: AiFailureKind = AiFailureKind.Generic,
+    // A gateway can write a status inside an already accepted stream. Never retry it as an HTTP rejection.
+    val gatewayStatus: Int? = null,
 ) : Exception(message)
 
 data class StreamChatParams(
@@ -384,7 +386,9 @@ class AiStreamClient internal constructor(
         runCatching { quickClient.newCall(req).execute().close() }
     }
 
-    fun streamChat(params: StreamChatParams): Flow<StreamEvent> = callbackFlow {
+    fun streamChat(params: StreamChatParams): Flow<StreamEvent> = streamChat(params, null)
+
+    internal fun streamChat(params: StreamChatParams, vision: CharacterVisionImage?): Flow<StreamEvent> = callbackFlow {
         val currentScope = providerScope(params.protocol, params.baseUrl, params.secret, params.useAccount)
         val owner = StreamCall()
         val emitEvent: (StreamEvent) -> Unit = { event ->
@@ -392,10 +396,21 @@ class AiStreamClient internal constructor(
         }
         val job = launch(Dispatchers.IO) {
             try {
-                when (params.protocol) {
-                    ApiProtocol.GEMINI -> executeGeminiStream(params, owner, emitEvent)
-                    ApiProtocol.OPENAI -> executeOpenAIStream(params, currentScope, owner, emitEvent)
-                    ApiProtocol.ANTHROPIC -> executeAnthropicStream(params, currentScope, owner, emitEvent)
+                // Upload and model request share the same cancellation owner and provider snapshot.
+                val request = vision?.attach(params, currentScope) { upload ->
+                    var id = ""
+                    executeStreamWithPreHeaderRecovery(upload, owner) { response ->
+                        if (!response.isSuccessful) throw AiStreamException("当前渠道拒绝了识图图片", response.code)
+                        val value = JSONObject(response.peekBody(64 * 1024L).string()).opt("id")
+                        if (value is String || value is Number) id = value.toString()
+                    }
+                    id
+                } ?: params
+                val inline = vision?.takeIf { request.question.files.single().serverId == null }
+                when (request.protocol) {
+                    ApiProtocol.GEMINI -> executeGeminiStream(request, owner, emitEvent, inline)
+                    ApiProtocol.OPENAI -> executeOpenAIStream(request, currentScope, owner, emitEvent, inline)
+                    ApiProtocol.ANTHROPIC -> executeAnthropicStream(request, currentScope, owner, emitEvent, inline)
                 }
                 close()
             } catch (e: Exception) {
@@ -413,10 +428,11 @@ class AiStreamClient internal constructor(
         currentScope: String,
         owner: StreamCall,
         emit: (StreamEvent) -> Unit,
+        inlineVision: CharacterVisionImage?,
     ) {
         val origin = normalizeOrigin(params.baseUrl)
         val isAnthropicOfficial = !params.useAccount && isAnthropicOfficialHost(origin)
-        val isDeepSeekTarget = params.useAccount || !isAnthropicOfficial
+        val isDeepSeekTarget = params.useAccount || (!isAnthropicOfficial && inlineVision == null)
         val url = resolveAnthropicEndpoint(params.baseUrl, params.useAccount, "messages")
 
         val projected = ContextCompaction.projectContextItems(params.history, params.compactions) { file ->
@@ -496,7 +512,9 @@ class AiStreamClient internal constructor(
 
         maybeAddReminder(params.latestReminder)
         val currentText = if (isDeepSeekTarget) params.question.content else ProviderRequests.currentText(params)
-        val (curUserContent, curUsedFile) = buildAnthropicUserContent(currentFiles, currentText, trace, true)
+        val (curUserContent, curUsedFile) = if (inlineVision != null) {
+            inlineVision.inlineContent(params.protocol, currentText, trace) to false
+        } else buildAnthropicUserContent(currentFiles, currentText, trace, true)
         if (curUsedFile) hasFileBlocks = true
         rawMessages.add(JSONObject().put("role", "user").put("content", curUserContent))
 
@@ -549,7 +567,7 @@ class AiStreamClient internal constructor(
             .header("Content-Type", "application/json")
             .header("Accept", "text/event-stream")
             .apply {
-                ProviderRequests.anthropic(this, params.secret, params.useAccount, isAnthropicOfficial, hasFileBlocks)
+                ProviderRequests.anthropic(this, params.secret, params.useAccount, !isDeepSeekTarget, hasFileBlocks)
             }
             .post(body.toString().toRequestBody(jsonMediaType))
             .build()
@@ -585,6 +603,7 @@ class AiStreamClient internal constructor(
 
         fun flush() {
             if (dataLines.isEmpty()) {
+                if (eventName == "error") throw ProviderRequests.gatewayError("")
                 eventName = ""
                 return
             }
@@ -592,14 +611,20 @@ class AiStreamClient internal constructor(
             val curEvent = eventName
             dataLines.clear()
             eventName = ""
-            if (raw.isEmpty()) return
-            if (raw == "[DONE]") {
-                if (!gotStopReason) emit(StreamEvent.Meta(stopReason = "end_turn"))
-                gotStopReason = true
-                return
+            val obj = when {
+                curEvent == "error" -> try {
+                    JSONObject(raw)
+                } catch (_: org.json.JSONException) {
+                    throw ProviderRequests.gatewayError(raw)
+                }
+                raw.isEmpty() -> return
+                raw == "[DONE]" -> {
+                    if (!gotStopReason) emit(StreamEvent.Meta(stopReason = "end_turn"))
+                    gotStopReason = true
+                    return
+                }
+                else -> streamFrame(raw) ?: return
             }
-            if (curEvent == "error" && !raw.startsWith("{")) throw ProviderRequests.gatewayError(raw)
-            val obj = streamFrame(raw) ?: return
             val type = obj.optString("type", curEvent)
 
             if (curEvent == "error" || type == "error" || obj.has("error")) {
@@ -826,6 +851,7 @@ class AiStreamClient internal constructor(
         currentScope: String,
         owner: StreamCall,
         emit: (StreamEvent) -> Unit,
+        inlineVision: CharacterVisionImage?,
     ) {
         val url = resolveOpenAIEndpoint(params.baseUrl, "chat/completions")
         val fileStyle = params.openAIFileStyleOverride ?: openAIFileStyleFor(params.baseUrl)
@@ -876,6 +902,10 @@ class AiStreamClient internal constructor(
 
         for (idx in rawTurns.indices.reversed()) {
             val turn = rawTurns[idx]
+            if (idx == currentIndex && inlineVision != null) {
+                builtTurnContents[idx] = inlineVision.inlineContent(params.protocol, turn.text, trace)
+                continue
+            }
             if (turn.role != "user" || turn.files.isEmpty()) {
                 builtTurnContents[idx] = turn.text
                 continue
@@ -1304,13 +1334,18 @@ class AiStreamClient internal constructor(
         if (!emittedFinish) emit(StreamEvent.Meta(stopReason = "end_turn"))
     }
 
-    private fun executeGeminiStream(params: StreamChatParams, owner: StreamCall, emit: (StreamEvent) -> Unit) {
+    private fun executeGeminiStream(
+        params: StreamChatParams,
+        owner: StreamCall,
+        emit: (StreamEvent) -> Unit,
+        inlineVision: CharacterVisionImage?,
+    ) {
         val url = resolveGeminiStreamUrl(params.baseUrl, params.model)
         var includeThinking = params.thinkingEnabled
         var includeSearch = params.searchEnabled
 
         for (attempt in 0 until 3) {
-            val body = buildGeminiRequestBody(params, includeThinking, includeSearch)
+            val body = buildGeminiRequestBody(params, includeThinking, includeSearch, inlineVision)
             val req = Request.Builder()
                 .url(url)
                 .header("Content-Type", "application/json")
@@ -1355,6 +1390,7 @@ class AiStreamClient internal constructor(
         params: StreamChatParams,
         includeThinking: Boolean,
         includeSearch: Boolean,
+        inlineVision: CharacterVisionImage?,
     ): JSONObject {
         val projected = ContextCompaction.projectContextItems(params.history, params.compactions) { file ->
             attachmentStore?.localFile(file)?.length()
@@ -1392,6 +1428,10 @@ class AiStreamClient internal constructor(
         val partsByTurn = arrayOfNulls<JSONArray>(rawTurns.size)
         for (idx in rawTurns.indices.reversed()) {
             val t = rawTurns[idx]
+            if (idx == currentIndex && inlineVision != null) {
+                partsByTurn[idx] = inlineVision.inlineContent(params.protocol, t.text, trace)
+                continue
+            }
             val arr = JSONArray()
             val extra = StringBuilder()
             val current = idx == currentIndex

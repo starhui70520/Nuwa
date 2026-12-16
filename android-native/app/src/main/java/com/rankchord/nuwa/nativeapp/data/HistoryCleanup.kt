@@ -162,7 +162,7 @@ internal data class HistoryCleanup(
                         pages("character").forEach { ids -> ids.forEach(::deleteCharacter) }
                     }
                 }
-                if ("file" in kinds) pages("file").forEach { store.clearFiles(it.toSet()) }
+                if ("file" in kinds) pages("file").forEach { HistoryMediaIndex.clearRetired(db, store, it.toSet()) }
                 if ("index" in kinds) {
                     if (!db.rawQuery("SELECT 1 FROM sessions LIMIT 1", null).use { it.moveToFirst() }) {
                         index.clearAll()

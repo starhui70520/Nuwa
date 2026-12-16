@@ -78,6 +78,7 @@ internal object ProviderRequests {
     fun gatewayError(raw: String): AiStreamException {
         val status = Regex("""^(?:HTTP/\d(?:\.\d)?\s+)?([45]\d{2})\b""", RegexOption.IGNORE_CASE)
             .find(raw)?.groupValues?.get(1)
-        return AiStreamException(if (status != null) "流式请求失败（HTTP $status）" else "流式服务返回错误，请稍后重试。")
+        val message = if (status != null) "流式请求失败（HTTP $status）" else "流式服务返回错误，请稍后重试。"
+        return AiStreamException(message, gatewayStatus = status?.toIntOrNull())
     }
 }

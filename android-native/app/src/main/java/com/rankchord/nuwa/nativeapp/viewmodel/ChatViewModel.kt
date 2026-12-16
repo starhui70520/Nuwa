@@ -4,7 +4,9 @@ import android.app.Application
 import android.content.Intent
 import android.net.Uri
 import android.os.CancellationSignal
-import android.provider.OpenableColumns
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import com.rankchord.nuwa.nativeapp.service.CharacterCardImportOutcome
+import com.rankchord.nuwa.nativeapp.service.CharacterCardReader
 import androidx.compose.runtime.Immutable
 import androidx.core.content.FileProvider
 import androidx.core.database.sqlite.transaction
@@ -93,6 +95,8 @@ import com.rankchord.nuwa.nativeapp.service.MemoryAttachments
 import com.rankchord.nuwa.nativeapp.service.ContextDiagnostics
 import com.rankchord.nuwa.nativeapp.service.GeneratedTurnGuard
 import com.rankchord.nuwa.nativeapp.data.ClientDiagnostics
+import com.rankchord.nuwa.nativeapp.data.HistoryMediaMaintenance
+import com.rankchord.nuwa.nativeapp.service.CharacterAvatarStore
 import com.rankchord.nuwa.nativeapp.service.DraftAttachmentCheck
 import com.rankchord.nuwa.nativeapp.service.AttachmentPolicy
 import com.rankchord.nuwa.nativeapp.network.RequestAttachments
@@ -260,6 +264,11 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     val logStore = storage.logStore
     private val contextDiagnostics = ContextDiagnostics()
     val attachmentStore = AttachmentStore(appContext)
+    private val characterAvatars = CharacterAvatarStore(File(appContext.filesDir, "character_avatars"))
+    private val mediaMaintenance = HistoryMediaMaintenance(
+        db, knowledgeDb, attachmentStore, characterAvatars, storage.persistence,
+    )
+    private var coldMediaSweep = true
     val aiClient = AiStreamClient(attachmentStore)
     val accountService = RankChordAccountService()
     val balanceService = RankAIBalanceService()
@@ -759,6 +768,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
 
+            requestMediaCleanup()
             if (migResult != null && migResult.ran) {
                 val skippedTotal = migResult.filesFailed + migResult.sessionsFailed + migResult.vaultCorruptSkipped
                 val incomplete = migResult.webViewIncomplete || migResult.vaultIncomplete
@@ -857,6 +867,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     _uiState.update {
                         it.copy(sessionCount = count, historyLoaded = true, historyLoadFailed = false)
                     }
+                    requestMediaCleanup()
                     val query = _drawerState.value.searchQuery
                     if (query.isNotBlank()) updateSearchQuery(query)
                     triggerSearchIndexBackfill()
@@ -1230,6 +1241,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         val key = currentDraftKey()
         val removed = _composerDraft.value.attachments.firstOrNull { it.id == id }
         mutateDraftAttachments(key) { list -> list.filterNot { it.id == id } }
+        removed?.file?.localFileName?.let { requestMediaCleanup(listOf(it)) }
         if (removed?.sharedWithHistory == true) return
         removed?.file?.serverId?.let { sid ->
             val s = _uiState.value.settings
@@ -3155,6 +3167,31 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     fun clearAllSessions() = deleteHistory(emptySet(), clearAll = true)
 
+    /** Capture live drafts on Main. The writer separately checks uncommitted and failed saves. */
+    private fun requestMediaCleanup(discarded: Collection<String> = emptyList(), retired: Set<String> = emptySet()) {
+        val state = _uiState.value
+        if (!state.historyLoaded || !studioBindingsReady || state.migratingLegacyData || state.historyLoadFailed) return
+        val cold = coldMediaSweep
+        coldMediaSweep = false
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                mediaMaintenance.recover(cold, discarded, retired) {
+                    val now = _uiState.value
+                    if (now.importingHistory || now.migratingLegacyData || now.historyLoadFailed ||
+                        deletingHistory || bulkEditing || draftReads.activeKeys().isNotEmpty()
+                    ) null else buildSet {
+                        for (files in draftFilesBySession.values) files.mapNotNullTo(this) { it.file.localFileName }
+                        _composerDraft.value.attachments.mapNotNullTo(this) { it.file.localFileName }
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                logStore.record(AppLogLevel.WARN, "history.media", ClientDiagnostics.failure(e))
+            }
+        }
+    }
+
     private fun recoverHistoryCleanup() {
         HistoryCleanup.recover(db, knowledgeDb, attachmentStore, searchIndex)
         SessionBindingJournal.recover(db, knowledgeDb)
@@ -3227,6 +3264,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     Triple(runCatching { recoverHistoryCleanup() }, result.deletedCount, result.affectedIds)
                 }
+                val retiredAvatars = _creationStudioState.value.characters
+                    .firstOrNull { it.id == characterId }?.avatarUri?.let { setOf(File(it).name) }.orEmpty()
+                val discarded = mutableSetOf<String>()
                 contextDiagnostics.forget(if (clearAll) null else ids)
                 // The catalog reflects the committed primary transaction, even when a
                 // secondary store still needs recovery. Never acknowledge a failed DELETE.
@@ -3242,7 +3282,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     prefs.saveRejectedHistoryImageIds(emptyList())
                 } else for (id in ids) {
                     draftTextBySession.remove(id)
-                    draftFilesBySession.remove(id)
+                    draftFilesBySession.remove(id)?.mapNotNullTo(discarded) { it.file.localFileName }
                     draftReads.clear(id)
                     lastAutoExtractMsgCount.remove(id)
                     sessionsRequiring1M.remove(id)
@@ -3270,7 +3310,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                         SessionRoleMode.CHARACTER_CHAT, characterId = characterId))
                     draftReads.clear(key)
                     draftTextBySession.remove(key)
-                    draftFilesBySession.remove(key)
+                    draftFilesBySession.remove(key)?.mapNotNullTo(discarded) { it.file.localFileName }
                 }
                 if (clearedActive || droppedPending) restoreDraft(NEW_CHAT_DRAFT_KEY)
                 acceptPage(
@@ -3302,6 +3342,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     showToast("对话已删除，关联数据尚未清理完，重启时将重试")
                 } else if (clearAll) showToast("已清空所有历史对话")
                 else if (characterId != null) showToast("已删除角色卡、记忆和专属单聊")
+                if (cleanup.isSuccess) requestMediaCleanup(discarded, retiredAvatars)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -4070,6 +4111,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(settings = saved) }
         if (routeChanged || summaryChanged || extractionChanged) viewModelScope.launch {
             memoryApproval.reset()
+            if (routeChanged) characterImportJob?.cancel()
             if (routeChanged || summaryChanged && !MemoryAccess.allowsSummary(saved)) {
                 compactionJobs.values.toList().forEach { it.cancel() }
             }
@@ -4298,6 +4340,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 withContext(Dispatchers.Main) {
                     if (epoch != historyEpoch) return@withContext
                     studioBindingsReady = true
+                    requestMediaCleanup()
                     _creationStudioState.update { cur ->
                         cur.copy(
                             characters = chars,
@@ -4522,6 +4565,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         embeddedWorldbook: List<WorldbookEntry> = emptyList(),
         embeddedWorldbookName: String = "",
     ) {
+        val previousAvatar = _creationStudioState.value.characters.firstOrNull { it.id == card.id }?.avatarUri
         val updated = card.copy(updatedAt = System.currentTimeMillis())
         editStudio("saveCard", {
             saveCharacterWithLore(updated, attachToGroupId, embeddedWorldbook, embeddedWorldbookName)
@@ -4530,6 +4574,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 it.copy(characters = chars, creationGroups = groups, worldbookByGroupId = loreMap)
             }
             val loreNote = if (embeddedWorldbook.isNotEmpty()) "（同时导入 ${embeddedWorldbook.size} 条内嵌世界书）" else ""
+            if (previousAvatar != null && previousAvatar != updated.avatarUri) {
+                requestMediaCleanup(retired = setOf(File(previousAvatar).name))
+            }
             showToast("角色卡「${updated.name}」已保存$loreNote")
         }
     }
@@ -4551,7 +4598,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 val bytes = appContext.contentResolver.openInputStream(uri)?.use { StudioInput.readBytes(it) }
                     ?: throw IllegalStateException("无法读取头像图片")
-                val path = saveCharacterAvatarBytes(bytes)
+                val path = characterAvatars.save(bytes)
                 withContext(Dispatchers.Main) {
                     onSavedPath(path)
                 }
@@ -4563,224 +4610,83 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    /**
-     * Two-tier character card import from image/file:
-     * - Tier 1 (<5ms, lossless, 0 tokens): SillyTavern/Chub PNG `ccv3`/`chara` metadata, `.charx` ZIP, or JSON card.
-     * - Tier 2 (fallback): Multimodal AI vision extraction for plain screenshots / metadata-stripped JPEGs.
-     */
+    private var characterImportJob: Job? = null
+
+    fun cancelCharacterImport() {
+        characterImportJob?.cancel()
+        characterImportJob = null
+    }
+
     fun importCharacterCardFromUri(
         uri: Uri,
         onProgress: (String) -> Unit,
-        onResult: (com.rankchord.nuwa.nativeapp.service.CharacterCardImportOutcome) -> Unit,
+        onResult: (CharacterCardImportOutcome) -> Unit,
     ) {
-        viewModelScope.launch(Dispatchers.IO) {
+        characterImportJob?.cancel()
+        val selected = _uiState.value.settings
+        val owner = accounts.beginRankRequest()
+        characterImportJob = viewModelScope.launch {
             try {
-                withContext(Dispatchers.Main) { onProgress("正在读取并解析角色卡数据…") }
-                val cr = appContext.contentResolver
-                var displayName = "character_card"
-                cr.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
-                    if (c.moveToFirst()) {
-                        c.getString(0)?.takeIf { it.isNotBlank() }?.let { displayName = it }
-                    }
+                onProgress("正在本地解析角色卡…")
+                val reader = CharacterCardReader(characterAvatars::save) {
+                    CharacterAvatarStore.visionJpeg(it, CharacterCreationService.MAX_VISION_JPEG_BYTES)
                 }
-                val mime = cr.getType(uri)?.takeIf { it.isNotBlank() } ?: ""
-                val rawBytes = cr.openInputStream(uri)?.use { StudioInput.readBytes(it) }
-                    ?: throw IllegalStateException("无法读取所选文件")
-                if (rawBytes.isEmpty()) {
-                    throw IllegalStateException("所选文件为空（0 字节）")
+                val card = withContext(Dispatchers.IO) {
+                    appContext.contentResolver.openInputStream(uri)?.use(reader::read)
+                        ?: error("无法读取所选文件")
                 }
-
-                // Tier 1A: Standard PNG Character Card (`ccv3` / `chara` metadata chunk)
-                if (com.rankchord.nuwa.nativeapp.service.CharacterCardImageCodec.isPngBytes(rawBytes)) {
-                    val pngDraft = com.rankchord.nuwa.nativeapp.service.CharacterCardImageCodec.parsePngCardBytes(rawBytes)
-                    if (pngDraft != null) {
-                        val avatarPath = runCatching { saveCharacterAvatarBytes(rawBytes) }.getOrNull()
-                        val outcome = com.rankchord.nuwa.nativeapp.service.CharacterCardImportOutcome.Success(
-                            draft = pngDraft.copy(avatarImageBytes = null),
-                            savedAvatarPath = avatarPath,
-                            candidateAvatarPath = avatarPath,
-                        )
-                        withContext(Dispatchers.Main) { onResult(outcome) }
-                        return@launch
-                    }
-                }
-
-                // Tier 1B: `.charx` (ZIP-packaged Character Card V3)
-                if (com.rankchord.nuwa.nativeapp.service.CharacterCardImageCodec.isZipBytes(rawBytes)) {
-                    val charxDraft = com.rankchord.nuwa.nativeapp.service.CharacterCardImageCodec.parseCharxBytes(rawBytes)
-                    if (charxDraft != null) {
-                        val avatarPath = charxDraft.avatarImageBytes?.let { bytes ->
-                            runCatching { saveCharacterAvatarBytes(bytes) }.getOrNull()
+                when (card) {
+                    is CharacterCardReader.Result.Local -> onResult(card.outcome)
+                    is CharacterCardReader.Result.Image -> {
+                        if (!selected.hasActiveCredential) {
+                            onResult(CharacterCardImportOutcome.Failure("使用识图前请登录账号或配置当前渠道。"))
+                            return@launch
                         }
-                        val outcome = com.rankchord.nuwa.nativeapp.service.CharacterCardImportOutcome.Success(
-                            draft = charxDraft.copy(avatarImageBytes = null),
-                            savedAvatarPath = avatarPath,
-                            candidateAvatarPath = avatarPath,
-                        )
-                        withContext(Dispatchers.Main) { onResult(outcome) }
-                        return@launch
-                    }
-                }
-
-                // Tier 1C: Raw SillyTavern / Nuwa JSON Character Card
-                val looksLikeImage = isImageMagicOrMime(rawBytes, displayName, mime)
-                if (!looksLikeImage && rawBytes.size <= com.rankchord.nuwa.nativeapp.service.CharacterCardImageCodec.MAX_JSON_CARD_BYTES) {
-                    val text = rawBytes.toString(Charsets.UTF_8)
-                    val jsonDraft = com.rankchord.nuwa.nativeapp.service.CharacterCardImageCodec.parseCharacterCardJson(text)
-                    if (jsonDraft != null) {
-                        val outcome = com.rankchord.nuwa.nativeapp.service.CharacterCardImportOutcome.Success(
-                            draft = jsonDraft,
-                            savedAvatarPath = null,
-                            candidateAvatarPath = null,
-                        )
-                        withContext(Dispatchers.Main) { onResult(outcome) }
-                        return@launch
-                    }
-                    withContext(Dispatchers.Main) {
-                        onResult(
-                            com.rankchord.nuwa.nativeapp.service.CharacterCardImportOutcome.Failure(
-                                "无法识别该文件格式，请选择标准 PNG/JSON/CHARX 角色卡或包含人设文字的图片截图。"
-                            )
-                        )
-                    }
-                    return@launch
-                }
-
-                // Tier 2: Plain image / screenshot without PNG metadata -> AI Vision extraction fallback
-                val settings = _uiState.value.settings
-                if (!settings.hasActiveCredential) {
-                    withContext(Dispatchers.Main) {
-                        onResult(
-                            com.rankchord.nuwa.nativeapp.service.CharacterCardImportOutcome.Failure(
-                                "图片中未检测到标准 PNG 角色卡隐写数据；如需使用 AI 识图提取人设文字，请先在设置中登录账号或配置 API。"
-                            )
-                        )
-                    }
-                    return@launch
-                }
-
-                withContext(Dispatchers.Main) {
-                    onProgress("未检测到 PNG 隐写数据，正在用 AI 识图提取角色设定…")
-                }
-                val candidateAvatarPath = runCatching { saveCharacterAvatarBytes(rawBytes) }.getOrNull()
-                val safeName = if (displayName.contains('.')) displayName else "$displayName.jpg"
-                val safeMime = mime.ifBlank { "image/jpeg" }
-                val staged = attachmentStore.saveBytes(rawBytes, safeName, safeMime)
-                val stagedFile = attachmentStore.localFile(staged)
-                try {
-                    val preparedAttachment = if (settings.effectiveProtocol != ApiProtocol.GEMINI && stagedFile != null) {
-                        val uploadedId = runCatching { aiClient.uploadFile(stagedFile, staged, settings) }.getOrNull()
-                        if (!uploadedId.isNullOrBlank()) {
-                            val scope = AiStreamClient.providerScope(
-                                settings.effectiveProtocol,
-                                settings.effectiveBaseUrl,
-                                settings.effectiveSecret,
-                                settings.isUsingDeepSeekAccount,
-                            )
-                            staged.copy(serverId = uploadedId, serverIdScope = scope)
-                        } else if (!settings.isUsingDeepSeekAccount && settings.effectiveProtocol == ApiProtocol.OPENAI) {
-                            staged
-                        } else {
-                            throw IllegalStateException("上传图片到当前模型服务失败，请检查网络或模型是否支持图片输入")
+                        val host = selected.effectiveBaseUrl.toHttpUrlOrNull()?.host ?: error("无效的渠道地址")
+                        val decision = kotlinx.coroutines.CompletableDeferred<Boolean>()
+                        onResult(CharacterCardImportOutcome.AskVision(host) { decision.complete(it) })
+                        if (kotlinx.coroutines.withTimeoutOrNull(120_000L) { decision.await() } != true) {
+                            onResult(CharacterCardImportOutcome.Failure("已取消识图，图片未发送。"))
+                            return@launch
                         }
-                    } else {
-                        staged
-                    }
-
-                    val visionDraft = com.rankchord.nuwa.nativeapp.service.CharacterCreationService.extractCharacterCardFromImage(
-                        aiClient = aiClient,
-                        settings = settings,
-                        imageAttachment = preparedAttachment,
-                    )
-                    if (visionDraft == null) {
-                        withContext(Dispatchers.Main) {
-                            onResult(
-                                com.rankchord.nuwa.nativeapp.service.CharacterCardImportOutcome.Failure(
-                                    "未能从该图片识别出角色设定文字。如果这是酒馆 PNG 角色卡，请确认选择的是未被微信/相册二次压缩过的原图。"
-                                )
-                            )
+                        onProgress("正在使用当前模型提取角色设定…")
+                        val authorized = managedAccess.chatSettings(selected, owner)
+                        fun requireCurrent() {
+                            if (MemoryAccess.scope(selected) != MemoryAccess.scope(owner.settings())) {
+                                throw CancellationException("模型渠道已变更")
+                            }
                         }
-                    } else {
-                        val outcome = com.rankchord.nuwa.nativeapp.service.CharacterCardImportOutcome.Success(
-                            draft = visionDraft,
-                            savedAvatarPath = null,
-                            candidateAvatarPath = candidateAvatarPath,
-                        )
-                        withContext(Dispatchers.Main) { onResult(outcome) }
+                        requireCurrent()
+                        val draft = withContext(Dispatchers.IO) {
+                            CharacterCreationService.extractCharacterCardFromImage(aiClient, authorized, card.jpeg)
+                        }
+                        if (draft == null) {
+                            onResult(CharacterCardImportOutcome.Failure("未能从图片识别出角色设定，请检查图片内容。"))
+                            return@launch
+                        }
+                        val avatar = withContext(Dispatchers.IO) {
+                            runCatching { characterAvatars.save(card.jpeg) }.getOrNull()
+                        }
+                        requireCurrent()
+                        onResult(CharacterCardImportOutcome.Success(draft, null, avatar))
                     }
-                } finally {
-                    runCatching { stagedFile?.delete() }
                 }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                val hint = e.message?.take(120).orEmpty().ifBlank { "解析失败" }
-                withContext(Dispatchers.Main) {
-                    onResult(
-                        com.rankchord.nuwa.nativeapp.service.CharacterCardImportOutcome.Failure(
-                            "角色卡导入失败：$hint"
-                        )
-                    )
+            } catch (cancel: CancellationException) {
+                onResult(CharacterCardImportOutcome.Failure("导入已取消，请检查账号和当前模型。"))
+                throw cancel
+            } catch (failure: Exception) {
+                logStore.record(AppLogLevel.WARN, "studio.cardImport", ClientDiagnostics.failure(failure))
+                val code = (failure as? AiStreamException)?.httpStatus?.takeIf { it in 400..599 }
+                val hint = when (code) {
+                    401, 403 -> "识图未获授权，请检查账号或 API 配置"
+                    413 -> "当前渠道拒绝了图片大小，请裁剪后重试"
+                    429 -> "当前渠道额度或频率受限，请稍后再试"
+                    in 500..599 -> "当前识图服务暂时不可用，请稍后再试"
+                    else -> "导入失败，请检查文件格式、大小或当前渠道的识图能力"
                 }
+                onResult(CharacterCardImportOutcome.Failure(hint + (code?.let { "（HTTP $it）" } ?: "")))
             }
         }
-    }
-
-    private fun isImageMagicOrMime(bytes: ByteArray, fileName: String, mime: String): Boolean {
-        if (com.rankchord.nuwa.nativeapp.service.CharacterCardImageCodec.isPngBytes(bytes)) return true
-        if (bytes.size >= 3 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xD8.toByte() && bytes[2] == 0xFF.toByte()) return true
-        if (bytes.size >= 12 &&
-            bytes[0] == 'R'.code.toByte() && bytes[1] == 'I'.code.toByte() &&
-            bytes[2] == 'F'.code.toByte() && bytes[3] == 'F'.code.toByte() &&
-            bytes[8] == 'W'.code.toByte() && bytes[9] == 'E'.code.toByte() &&
-            bytes[10] == 'B'.code.toByte() && bytes[11] == 'P'.code.toByte()
-        ) return true
-        if (bytes.size >= 6 &&
-            bytes[0] == 'G'.code.toByte() && bytes[1] == 'I'.code.toByte() && bytes[2] == 'F'.code.toByte()
-        ) return true
-        if (mime.startsWith("image/", ignoreCase = true)) return true
-        val ext = fileName.substringAfterLast('.', "").lowercase()
-        return ext in setOf("png", "jpg", "jpeg", "webp", "heic", "heif", "bmp", "gif")
-    }
-
-    private fun saveCharacterAvatarBytes(bytes: ByteArray): String {
-        val dir = File(appContext.filesDir, "character_avatars").apply { mkdirs() }
-        val dest = File(dir, "char_${UUID.randomUUID()}.jpg")
-        // Downsample large card images safely (<= 768px) to keep 4GB devices fast & low-RAM
-        val opts = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
-        val maxSide = maxOf(opts.outWidth, opts.outHeight)
-        if (maxSide > 768) {
-            var sample = 1
-            while (maxSide / (sample * 2) >= 768) sample *= 2
-            val decodeOpts = android.graphics.BitmapFactory.Options().apply { inSampleSize = sample }
-            val bmp = android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts)
-            if (bmp != null) {
-                try {
-                    val scale = 768f / maxOf(bmp.width, bmp.height).coerceAtLeast(1)
-                    val finalBmp = if (scale < 0.99f) {
-                        android.graphics.Bitmap.createScaledBitmap(
-                            bmp,
-                            (bmp.width * scale).toInt().coerceAtLeast(1),
-                            (bmp.height * scale).toInt().coerceAtLeast(1),
-                            true,
-                        )
-                    } else bmp
-                    try {
-                        dest.outputStream().use { out ->
-                            finalBmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 90, out)
-                        }
-                    } finally {
-                        if (finalBmp !== bmp) finalBmp.recycle()
-                    }
-                    return dest.absolutePath
-                } finally {
-                    bmp.recycle()
-                }
-            }
-        }
-        dest.writeBytes(bytes)
-        return dest.absolutePath
     }
 
     fun saveCharacterMemory(memory: CharacterMemoryEntry) {
@@ -4922,7 +4828,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 SessionRoleMode.CREATION_SESSION, groupId = groupId))
             draftReads.clear(key)
             draftTextBySession.remove(key)
-            draftFilesBySession.remove(key)
+            val discarded = draftFilesBySession.remove(key).orEmpty().mapNotNull { it.file.localFileName }
             _creationStudioState.update { cur ->
                 val visible = cur.bindingsBySessionId.filterValues { it.groupId != groupId }
                 cur.copy(
@@ -4931,6 +4837,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
             if (dropped) restoreDraft(NEW_CHAT_DRAFT_KEY)
+            if (discarded.isNotEmpty()) requestMediaCleanup(discarded)
             publishCatalogSummaries(currentPage.rows)
             activeSearchSignal?.cancel()
             viewModelScope.launch {

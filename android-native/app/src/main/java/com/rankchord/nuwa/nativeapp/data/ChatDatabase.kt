@@ -46,6 +46,7 @@ class ChatDatabase(
 
     internal val catalog = HistoryCatalog(this)
     internal val searchJournal = SearchJournal(this)
+    internal val media = HistoryMediaIndex(this)
 
     override fun onOpen(db: SQLiteDatabase) {
         super.onOpen(db)
@@ -56,6 +57,7 @@ class ChatDatabase(
             )
             CatalogCounts.install(db)
             SearchJournal.install(db)
+            HistoryMediaIndex.install(db)
         }
     }
 
@@ -396,6 +398,7 @@ class ChatDatabase(
                 "Failed to write session body"
             }
         }
+        HistoryMediaIndex.recorded(db, resolved.durableSnapshot())
         upsertCatalogRow(db, resolved)
         return resolved
     }
