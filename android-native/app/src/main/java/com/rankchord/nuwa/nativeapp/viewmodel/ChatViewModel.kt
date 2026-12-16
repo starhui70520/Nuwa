@@ -11,12 +11,11 @@ import androidx.core.database.sqlite.transaction
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.rankchord.nuwa.nativeapp.data.AppLogLevel
-import com.rankchord.nuwa.nativeapp.data.AppLogStore
 import com.rankchord.nuwa.nativeapp.data.ChatDatabase
 import com.rankchord.nuwa.nativeapp.data.CatalogDirection
 import com.rankchord.nuwa.nativeapp.data.HistoryCatalog
 import com.rankchord.nuwa.nativeapp.data.CatalogPage
-import com.rankchord.nuwa.nativeapp.data.HistoryIndexer
+import com.rankchord.nuwa.nativeapp.data.HistoryStorage
 import com.rankchord.nuwa.nativeapp.data.HistoryImportWriter
 import com.rankchord.nuwa.nativeapp.data.ImportedHistory
 import com.rankchord.nuwa.nativeapp.data.HistoryMatches
@@ -28,7 +27,6 @@ import com.rankchord.nuwa.nativeapp.data.KnowledgeDatabase
 import com.rankchord.nuwa.nativeapp.data.LocationCatalog
 import com.rankchord.nuwa.nativeapp.data.SearchHit
 import com.rankchord.nuwa.nativeapp.data.SearchIndexDatabase
-import com.rankchord.nuwa.nativeapp.data.SessionPersistenceCoordinator
 import com.rankchord.nuwa.nativeapp.data.SettingsPrefs
 import com.rankchord.nuwa.nativeapp.i18n.L10n
 import com.rankchord.nuwa.nativeapp.model.ApiProtocol
@@ -245,11 +243,12 @@ data class ChatUiState(
 
 class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private val appContext = application.applicationContext
-    val db = ChatDatabase(appContext)
-    val searchIndex = SearchIndexDatabase(appContext)
-    val knowledgeDb = KnowledgeDatabase(appContext)
+    private val storage = HistoryStorage.get(application)
+    val db = storage.db
+    val searchIndex = storage.searchIndex
+    val knowledgeDb = storage.knowledgeDb
     val prefs = SettingsPrefs(appContext)
-    val logStore = AppLogStore(appContext)
+    val logStore = storage.logStore
     private val contextDiagnostics = ContextDiagnostics()
     val attachmentStore = AttachmentStore(appContext)
     val aiClient = AiStreamClient(attachmentStore)
@@ -290,7 +289,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private var bulkEditing = false
     private var initialCatalogLoad: Job? = null
     private var studioLoad: Job? = null
-    private val newBindings = ConcurrentHashMap<String, SessionCreationBinding>()
+    private val newBindings = storage.newBindings
     private var studioBindingsReady = false
     private var historyEpoch = 0L
     private val autoExtractionJobs = mutableMapOf<String, Job>()
@@ -566,10 +565,6 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
-    private val dbWriteDispatcher = Dispatchers.IO.limitedParallelism(1)
-    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
-    private val searchWriteDispatcher = Dispatchers.IO.limitedParallelism(1)
-    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     private val searchQueryDispatcher = Dispatchers.IO.limitedParallelism(2)
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     private val streamWorkDispatcher = Dispatchers.Default.limitedParallelism(1)
@@ -580,49 +575,40 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private var activeStreamAssistantId: String? = null
     @Volatile
     private var activeStreamBaseSeq: Long = 0L
-    private val lastPersistErrorToastMs = AtomicLong(0L)
+    private val persistence = storage.persistence
 
-    private val persistence = SessionPersistenceCoordinator(
-        writerDispatcher = dbWriteDispatcher,
-        saveSession = { sess, _ ->
-            val binding = newBindings[sess.id]
-            val committed = db.commitSession(sess, binding)
-            committed?.ticket?.let { enqueueSearchIndexUpdate(committed.session, it) }
-            if (binding != null) {
-                SessionBindingJournal.deliver(db, knowledgeDb, binding)
-                newBindings.remove(sess.id, binding)
+    private fun observeStorage() {
+        viewModelScope.launch {
+            storage.indexedGenerations.collect { generation ->
+                if (generation == searchIndex.writeGeneration && _drawerState.value.searchQuery.isNotBlank()) {
+                    refreshVisibleSearch()
+                }
             }
-        },
-        checkpointWal = { truncate ->
-            db.checkpointWal(truncate = truncate)
-            knowledgeDb.checkpointWal(truncate = truncate)
-            searchIndex.checkpointWal(truncate = truncate)
-        },
-        onPersistError = { sid, err, failCount ->
-            logStore.record(
-                AppLogLevel.ERROR,
-                "chatDb.save",
-                "attempt=$failCount error=${err.javaClass.simpleName}",
-            )
-            val now = System.currentTimeMillis()
-            val prev = lastPersistErrorToastMs.get()
-            if (failCount >= 2 && now - prev >= 12_000L && lastPersistErrorToastMs.compareAndSet(prev, now)) {
-                viewModelScope.launch(Dispatchers.Main) {
-                    val isEn = _uiState.value.settings.locale == AppLocale.EN_US
+        }
+        viewModelScope.launch {
+            var lastWarning: Long? = null
+            var hadFailure = false
+            storage.saveFailures.collect { count ->
+                val last = lastWarning
+                val now = android.os.SystemClock.elapsedRealtime()
+                if (count >= 2 && (last == null || now - last >= 12_000L)) {
+                    lastWarning = now
                     showToast(
-                        if (isEn) {
+                        if (_uiState.value.settings.locale == AppLocale.EN_US) {
                             "Local save failed — retrying automatically (please check device storage)"
                         } else {
                             "本地对话保存异常，正在自动重试（请检查手机存储空间）"
                         }
                     )
                 }
+                // A retry owned by a previous screen may have finished after our first read.
+                if (count == 0 && hadFailure) {
+                    initialCatalogLoad?.join()
+                    if (_uiState.value.historyLoaded) refreshStoredPage()
+                }
+                hadFailure = count > 0
             }
-        },
-    )
-
-    private val historyIndexer = HistoryIndexer(db, searchIndex) { failure ->
-        logStore.record(AppLogLevel.ERROR, "history.backfill", ClientDiagnostics.failure(failure))
+        }
     }
 
     private val historySearch = HistorySearch(db, searchIndex, persistence::peekLatestSession) { failure ->
@@ -691,6 +677,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     init {
+        observeStorage()
         viewModelScope.launch(Dispatchers.IO) { HistoryInputCache.removeInterrupted(appContext.cacheDir) }
         // Legacy rejection indexes were derived from raw history and can point at unrelated images.
         if (prefs.loadRejectedHistoryImageIds().isNotEmpty()) prefs.saveRejectedHistoryImageIds(emptyList())
@@ -733,8 +720,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             } else _uiState.value.settings
             val loadedPair = withContext(Dispatchers.IO) {
                 runCatching {
-                    val total = db.prepareCatalog()
-                    persistence.runSerializedRead { studioHistory.ordinary() } to total
+                    readInitialPage()
                 }.getOrNull()
             }
 
@@ -834,11 +820,15 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     // MARK: - Startup & Lazy Session Loading
 
+    private suspend fun readInitialPage() = persistence.runSerializedRead {
+        val count = db.prepareCatalog()
+        studioHistory.ordinary() to count
+    }
+
     private fun loadCatalogAsync() {
         initialCatalogLoad = viewModelScope.launch(Dispatchers.IO) {
             try {
-                val count = db.prepareCatalog()
-                val page = persistence.runSerializedRead { studioHistory.ordinary() }
+                val (page, count) = readInitialPage()
                 withContext(Dispatchers.Main) {
                     acceptPage(page, count)
                     _uiState.update {
@@ -3136,25 +3126,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
-    private fun enqueueSearchIndexUpdate(session: ChatSession, ticket: Long) {
-        val generation = searchIndex.writeGeneration
-        viewModelScope.launch(searchWriteDispatcher) {
-            try {
-                historyIndexer.indexCommitted(listOf(session), mapOf(session.id to ticket), generation)
-                if (_drawerState.value.searchQuery.isNotBlank()) {
-                    viewModelScope.launch { if (generation == searchIndex.writeGeneration) refreshVisibleSearch() }
-                }
-            } catch (error: CancellationException) {
-                throw error
-            } catch (error: Exception) {
-                logStore.record(AppLogLevel.ERROR, "history.index", ClientDiagnostics.failure(error))
-            }
-        }
-    }
-
     private fun triggerSearchIndexBackfill(afterImport: Boolean = false) {
         searchBackfillJob?.cancel()
-        searchBackfillJob = viewModelScope.launch(searchWriteDispatcher) {
+        searchBackfillJob = viewModelScope.launch(storage.searchWriter) {
             try {
                 if (afterImport) searchIndex.fenceImportWriters()
                 // Invalidating an import also invalidates previously scheduled writers.
@@ -3162,7 +3136,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 delay(600L)
                 val covered = searchIndex.covers(db.searchJournal.identity)
                 if (!covered) checkCatalogIntegrity(generation)
-                historyIndexer.backfill(
+                storage.indexer.backfill(
                     generation, busy = { _uiState.value.isGenerating },
                     onProgress = { complete ->
                         viewModelScope.launch {
@@ -3189,14 +3163,29 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private suspend fun checkCatalogIntegrity(generation: Long) {
-        if (!db.reconcileCatalog()) return
-        val count = db.catalog.count()
-        val page = studioHistory.ordinary()
-        withContext(Dispatchers.Main) {
-            if (generation == searchIndex.writeGeneration && !persistence.hasPendingOrFailedWrites()) {
+        if (db.reconcileCatalog()) {
+            withContext(Dispatchers.Main) { refreshStoredPage(generation) }
+        }
+    }
+
+    private suspend fun refreshStoredPage(generation: Long = searchIndex.writeGeneration) {
+        val version = catalogChange
+        val epoch = historyEpoch
+        if (historyMutationBusy() || _uiState.value.importingHistory) return
+        try {
+            val (page, count) = persistence.runSerializedRead {
+                studioHistory.ordinary() to db.catalog.count()
+            }
+            if (generation == searchIndex.writeGeneration && version == catalogChange && epoch == historyEpoch &&
+                !persistence.hasPendingOrFailedWrites() && !historyMutationBusy() && !_uiState.value.importingHistory
+            ) {
                 acceptPage(page, count)
                 _uiState.update { it.copy(sessionCount = count) }
             }
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (failure: Exception) {
+            logStore.record(AppLogLevel.ERROR, "history.refresh", ClientDiagnostics.failure(failure))
         }
     }
 
@@ -5591,6 +5580,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         activeSearchSignal?.cancel()
         searchBackfillJob?.cancel()
         flushPersistenceForBackground(blocking = true)
+        activeStreamGeneration.incrementAndGet()
         super.onCleared()
         streamJob?.cancel()
         speechService.release()

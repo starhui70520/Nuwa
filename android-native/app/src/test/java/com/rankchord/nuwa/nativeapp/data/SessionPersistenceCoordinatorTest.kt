@@ -84,6 +84,67 @@ class SessionPersistenceCoordinatorTest {
     }
 
     @Test
+    fun clearingTheLastFailedEntryDismissesItsWarningExactlyOnce() {
+        for (clearAll in listOf(false, true)) {
+            val writer = PausedWriter()
+            var recovered = 0
+            val coordinator = SessionPersistenceCoordinator(
+                writer, saveSession = { _, _ -> error("unavailable") }, checkpointWal = {},
+                onPersistRecovered = { recovered++ }, retryDelaysMs = longArrayOf(0L),
+            )
+            val seq = coordinator.enqueueCommit(makeSession("a", 1))
+            coordinator.enqueueCommit(makeSession("b", 2))
+            writer.tasks.removeFirst().run()
+            coordinator.markDeleted(setOf("a"))
+            assertEquals(0, recovered)
+            assertTrue(coordinator.hasPendingOrFailedWrites())
+            if (clearAll) coordinator.markAllDeleted() else coordinator.markDeleted(setOf("b"))
+            assertEquals(1, recovered)
+            assertFalse(coordinator.enqueueCheckpoint(makeSession("a", 1), seq))
+            writer.drain()
+            coordinator.markAllDeleted()
+            assertFalse(coordinator.hasPendingOrFailedWrites())
+            assertEquals(1, recovered)
+        }
+    }
+
+    @Test
+    fun lifecycleRetryCannotOverwriteANewerCheckpointFromTheSameTurn() {
+        // A foreground retry or pause can land while the next checkpoint is inside SQLite.
+        // Exercise that exact window, including failure of the replacement itself.
+        for (pause in listOf(true, false)) for (failAgain in listOf(false, true)) {
+            val writer = PausedWriter()
+            val first = makeSession("live", 1, ReplyStatus.STOPPED, "prefix")
+            val second = makeSession("live", 1, ReplyStatus.STOPPED, "prefix and continuation")
+            val saved = mutableListOf<ChatSession>()
+            var attempts = 0
+            lateinit var coordinator: SessionPersistenceCoordinator
+            coordinator = SessionPersistenceCoordinator(
+                writer,
+                saveSession = { snapshot, _ ->
+                    when (++attempts) {
+                        1 -> error("first write failed")
+                        2 -> {
+                            if (pause) coordinator.flush(blocking = false) else coordinator.retryFailedNow()
+                            if (failAgain) error("second write failed")
+                        }
+                    }
+                    saved += snapshot
+                },
+                checkpointWal = {},
+                onPersistError = { _, _, count ->
+                    if (count == 1) check(coordinator.enqueueCheckpoint(second, 0))
+                },
+                retryDelaysMs = longArrayOf(0L),
+            )
+            assertTrue(coordinator.enqueueCheckpoint(first, 0))
+            writer.drain()
+            assertEquals("pause=$pause failAgain=$failAgain", listOf(second), saved)
+            assertFalse(coordinator.hasPendingOrFailedWrites())
+        }
+    }
+
+    @Test
     fun metadataPreservesQueuedInFlightAndFailedBodies() {
         for (whenEdited in listOf("queued", "inFlight", "failed")) {
             val writer = PausedWriter()

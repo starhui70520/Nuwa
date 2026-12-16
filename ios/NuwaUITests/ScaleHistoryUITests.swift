@@ -66,7 +66,7 @@ final class ScaleHistoryUITests: XCTestCase {
             XCTAssertTrue(clear.waitForExistence(timeout: 5))
             clear.tap()
             field.tap()
-            var denseMetrics = ""
+            var searchMetrics = ""
             if dense {
                 // Every user message contains this body-only term. Production returns
                 // at most 80 disk hits before any conversation is opened.
@@ -79,7 +79,7 @@ final class ScaleHistoryUITests: XCTestCase {
                 XCTAssertTrue(hit.waitForExistence(timeout: 5), "The visible snippet must contain the shared term")
                 XCTAssertLessThanOrEqual(rows.count, 80)
                 let commonFound = ProcessInfo.processInfo.systemUptime
-                denseMetrics += " common_body_hits=80 common_body_search_ms=\(Int((commonFound - commonTyped) * 1000))"
+                searchMetrics += " common_body_hits=80 common_body_search_ms=\(Int((commonFound - commonTyped) * 1000))"
                 clear.tap()
                 field.tap()
             }
@@ -99,20 +99,18 @@ final class ScaleHistoryUITests: XCTestCase {
                 .matching(NSPredicate(format: "label == %@", title)).firstMatch
             XCTAssertTrue(header.waitForExistence(timeout: 10), "Search opened a different session")
             let opened = ProcessInfo.processInfo.systemUptime
-            if dense {
-                let jumped = app.staticTexts.matching(identifier: "nuwa.scale.jump")
-                    .matching(NSPredicate(format: "label == %@", marker)).firstMatch
-                XCTAssertTrue(jumped.waitForExistence(timeout: 10), "The target assistant reply did not handle the jump")
-                XCTAssertTrue(timeline.frame.intersects(jumped.frame), "The jump target must be in the viewport")
-                let confirmed = ProcessInfo.processInfo.systemUptime
-                denseMetrics += " jump_verified=1 jump_ui_ms=\(Int((confirmed - found) * 1000))"
-            }
+            let jumped = app.staticTexts.matching(identifier: "nuwa.scale.jump")
+                .matching(NSPredicate(format: "label == %@", marker)).firstMatch
+            XCTAssertTrue(jumped.waitForExistence(timeout: 10), "The target assistant reply did not handle the jump")
+            XCTAssertTrue(timeline.frame.intersects(jumped.frame), "The jump target must be in the viewport")
+            let confirmed = ProcessInfo.processInfo.systemUptime
+            searchMetrics += " jump_verified=1 jump_ui_ms=\(Int((confirmed - found) * 1000))"
             XCTAssertEqual(app.state, .runningForeground)
             print("[NUWA_SCALE] reopen=\(reopening) catalog=300000 messages=\(messages) " +
                   "ready_ms=\(Int((ready - start) * 1000)) search_ui_ms=\(Int((found - typed) * 1000)) " +
                   "open_ui_ms=\(Int((opened - found) * 1000)) title_hits=300000 " +
                   "title_search_ms=\(Int((titleFound - titleTyped) * 1000)) \(runner) \(appPhases) " +
-                  "profile=\(profile) full_chats=\(fullChats)\(denseMetrics)")
+                  "profile=\(profile) full_chats=\(fullChats)\(searchMetrics)")
             app.terminate()
         }
     }

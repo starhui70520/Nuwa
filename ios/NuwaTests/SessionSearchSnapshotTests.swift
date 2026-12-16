@@ -3,6 +3,28 @@ import XCTest
 @testable import Nuwa
 
 final class SessionSearchSnapshotTests: XCTestCase {
+    func testDrawerByteScanMatchesTokenizerForShortLongAndMixedTitles() throws {
+        let now = Date()
+        let repeated = String(repeating: "A", count: 33)
+        let titles = [
+            "", "Atlas 2", "ATLAS", "aaaTLas", "atlasatlas", "atlas\u{0}end", "a\r\nb",
+            "ＡＴＬＡＳ ２", "平行 Atlas 项目", "A\u{301}tlas", "🌱", "e\u{301}", "é",
+            repeated, repeated + "b", repeated + "c", "!#$%'\\[]^~ 123", "not a match"
+        ] + (0..<256).map { "Item \($0)" }
+        let items = titles.map { SessionSummaryItem(id: UUID(), title: $0, updatedAt: now, isPinned: false, pinnedAt: nil) }
+        let queries = ["atlas", "LaS", "ATLAs 2", "a", "aT", "123", "5", "Ｍ", "ＡＴＬＡＳ", "平行",
+                       "é", "🌱", "[]^~", "b", "EnD", "not a", String(repeated.prefix(32)), repeated + "B"]
+        for query in queries {
+            let clauses = try XCTUnwrap(SearchTokenizer.parseQuery(query)).clauses
+            let expected = items.filter { SearchTokenizer.matchesAllClauses($0.title, clauses: clauses) }
+            let snapshot = try XCTUnwrap(SessionSearchSnapshot.build(
+                query: query, revision: 1, summaries: items, bodyHits: [:], now: now
+            ))
+            let found = snapshot.rows(in: 0..<Int.max).flatMap { Array($0) }
+            XCTAssertEqual(found, expected, query)
+        }
+    }
+
     func testCommonTitleKeepsAll300kRowsReachableInCatalogOrder() throws {
         let now = Date()
         var items: [SessionSummaryItem] = []

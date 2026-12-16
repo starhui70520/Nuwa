@@ -1,5 +1,6 @@
 package com.rankchord.nuwa.nativeapp
 
+import android.app.Application
 import android.app.UiAutomation
 import android.content.Intent
 import android.graphics.Bitmap
@@ -12,14 +13,19 @@ import android.view.MotionEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
-import com.rankchord.nuwa.nativeapp.data.ChatDatabase
-import com.rankchord.nuwa.nativeapp.data.SearchIndexDatabase
+import com.rankchord.nuwa.nativeapp.data.HistoryCleanup
+import com.rankchord.nuwa.nativeapp.data.HistoryStorage
 import com.rankchord.nuwa.nativeapp.data.SettingsPrefs
 import com.rankchord.nuwa.nativeapp.model.ChatMessage
 import com.rankchord.nuwa.nativeapp.model.ChatSession
 import com.rankchord.nuwa.nativeapp.model.ReplyBlock
 import com.rankchord.nuwa.nativeapp.model.ReplyStatus
+import com.rankchord.nuwa.nativeapp.service.AttachmentStore
+import java.util.UUID
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import org.junit.After
+import org.junit.Assume.assumeTrue
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
@@ -40,21 +46,25 @@ import java.io.FileOutputStream
 class SearchJumpUiEmulatorTest {
 
     private val tag = "SearchJumpUiTest"
+    private val novelId = UUID.randomUUID().toString()
+    private val otherId = UUID.randomUUID().toString()
+    private lateinit var storage: HistoryStorage
 
     @Before
     fun setUp() {
-        val ctx = InstrumentationRegistry.getInstrumentation().targetContext
-        ctx.deleteDatabase("nuwa_native_preview.db")
-        ctx.deleteDatabase("nuwa_search_index.db")
+        val ctx = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as Application
+        assumeTrue(ctx.packageName == "com.rankchord.nuwa.scalelab")
+        check(ctx.checkSelfPermission(android.Manifest.permission.INTERNET) == android.content.pm.PackageManager.PERMISSION_DENIED)
+        storage = HistoryStorage.get(ctx)
 
         // Ensure onboarding is skipped cleanly and light/modern mode is active
         val prefs = SettingsPrefs(ctx)
         val settings = prefs.load().copy(apiKey = "sk-emulator-ui-test-key", alwaysExpandThinking = false)
         prefs.save(settings)
 
-        val chatDb = ChatDatabase(ctx)
-        val searchDb = SearchIndexDatabase(ctx)
-        try {
+        prefs.setLegacyWebViewMigrated(true)
+        prefs.setLegacyWebViewOriginMigrated(true)
+        runBlocking {
             val baseTs = System.currentTimeMillis() - 3_600_000L
             val novelMsgs = ArrayList<ChatMessage>(200)
             var prev: String? = null
@@ -121,8 +131,12 @@ class SearchJumpUiEmulatorTest {
             }
 
             val novelSession = ChatSession(
-                id = "sess-novel-100",
+                id = novelId,
                 title = "青云修仙连载",
+                // The disposable lab may already contain 300k sessions and 17 pins.
+                // Keep the synthetic tail test directly selectable without deleting them.
+                isPinned = true,
+                pinnedAt = System.currentTimeMillis(),
                 rootMessageId = "u-novel-1",
                 messages = novelMsgs,
                 createdAt = baseTs,
@@ -130,7 +144,7 @@ class SearchJumpUiEmulatorTest {
             )
 
             val otherSession = ChatSession(
-                id = "sess-other-latest",
+                id = otherId,
                 title = "日常随手记",
                 rootMessageId = "u-other-1",
                 messages = listOf(
@@ -158,21 +172,29 @@ class SearchJumpUiEmulatorTest {
                 updatedAt = baseTs + 500_000L,
             )
 
-            chatDb.saveSession(novelSession, updateSearchIndex = false)
-            chatDb.saveSession(otherSession, updateSearchIndex = false)
-            searchDb.indexSessionIncremental(novelSession)
-            searchDb.indexSessionIncremental(otherSession)
-        } finally {
-            searchDb.close()
-            chatDb.close()
+            val sessions = listOf(novelSession, otherSession)
+            val tickets = storage.persistence.runSerializedMutation {
+                storage.db.saveSessionsBatch(sessions, updateLegacySearchIndex = false)
+                storage.db.searchJournal.tickets(sessions.map { it.id })
+            }
+            withContext(storage.searchWriter) {
+                storage.indexer.indexCommitted(sessions, tickets, storage.searchIndex.writeGeneration)
+            }
         }
     }
 
     @After
     fun tearDown() {
-        val ctx = InstrumentationRegistry.getInstrumentation().targetContext
-        ctx.deleteDatabase("nuwa_native_preview.db")
-        ctx.deleteDatabase("nuwa_search_index.db")
+        if (!::storage.isInitialized) return
+        val ctx = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext
+        val ids = setOf(novelId, otherId)
+        runBlocking {
+            storage.persistence.runSerializedMutation {
+                storage.db.deleteSessions(ids)
+                storage.persistence.markDeleted(ids)
+                HistoryCleanup.recover(storage.db, storage.knowledgeDb, AttachmentStore(ctx), storage.searchIndex)
+            }
+        }
     }
 
     private fun saveScreenshot(ui: UiAutomation, fileName: String) {
@@ -448,7 +470,7 @@ class SearchJumpUiEmulatorTest {
                 val t = n.text?.toString().orEmpty()
                 val r = Rect()
                 n.getBoundsInScreen(r)
-                t == "青云修仙连载" && r.top > 220
+                t == "青云修仙连载" && n.isVisibleToUser && !r.isEmpty
             }
             assertNotNull("Expected '青云修仙连载' in sidebar", sessionNode)
             val sr = Rect()

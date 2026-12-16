@@ -73,6 +73,76 @@ final class HistoryGovernanceTests: XCTestCase {
         XCTAssertEqual(SearchTokenizer.normalizeForMatch("ＡＴＬＡＳ Z-１２ 🌱ÉK汉字"), "atlas z-12 🌱ÉK汉字")
     }
 
+    func testCatalogFastPathMatchesCodableMetadataAndPreservesUTF8() throws {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let titles = ["", "Atlas 42", "海岛 🌱 试验", "e\u{301}", "é", "ｏＫ", "\u{FEFF}prefix", "{title:[true]}"]
+        for i in 0..<128 {
+            encoder.outputFormatting = i.isMultiple(of: 3) ? [.sortedKeys] : []
+            let date = Date(timeIntervalSince1970: i == 0 ? 0 : 1_709_164_800 + Double(i * 86_399))
+            let session = ChatSession(
+                title: titles[i % titles.count], rootMessageId: i.isMultiple(of: 4) ? nil : UUID(),
+                createdAt: date, updatedAt: date.addingTimeInterval(i.isMultiple(of: 5) ? 0 : 321),
+                isPinned: i.isMultiple(of: 2), pinnedAt: i.isMultiple(of: 3) ? date.addingTimeInterval(99) : nil
+            )
+            let data = try encoder.encode(session.metadataOnly)
+            let expected = try decoder.decode(ChatSession.self, from: data).metadataOnly
+            let result = try XCTUnwrap(SessionCatalogDecoder.decode(data))
+            XCTAssertEqual(result, expected)
+            XCTAssertEqual(Array(result.title.utf8), Array(expected.title.utf8))
+            XCTAssertFalse(result.hasLoadedMessages)
+        }
+    }
+
+    func testCatalogFastPathDeclinesAmbiguousOrDamagedMetadata() throws {
+        let record = #"{"messages":[],"isPinned":false,"updatedAt":"2024-02-29T23:59:59Z","title":"Atlas","createdAt":"2024-02-01T00:00:00Z","id":"12345678-1234-4000-8000-123456789012"}"#
+        let bytes = Data(record.utf8)
+        XCTAssertNotNil(SessionCatalogDecoder.decode(bytes))
+        for end in 0..<bytes.count {
+            XCTAssertNil(SessionCatalogDecoder.decode(bytes.prefix(end)))
+        }
+        let changes = [
+            ("Atlas", #"a\"b"#), ("Atlas", #"a\u0000b"#), ("Atlas", "a\nb"),
+            ("false", "falsex"), ("false", "true"), ("false", "null"),
+            ("[]", "[{}]"), ("[]", "{}"), ("[]", #"[],"messages":[]"#),
+            ("Atlas", #"Atlas","title":"other"#), ("Atlas", #"Atlas","extra":"x"#),
+            ("2024-02-29", "2023-02-29"), ("23:59:59Z", "23:59:59.000Z"),
+            ("2024-02-01", "1500-02-01"), ("00:00:00Z", "08:00:00+08:00"),
+            ("12345678-", "notauuid-"), ("}", "},"), ("}", ",}"), ("{", "{ ")
+        ]
+        for (old, new) in changes {
+            let changed = record.replacingOccurrences(of: old, with: new)
+            XCTAssertNil(SessionCatalogDecoder.decode(Data(changed.utf8)), "\(old) -> \(new)")
+        }
+        var invalid = bytes
+        invalid[try XCTUnwrap(invalid.range(of: Data("Atlas".utf8))).lowerBound] = 0xFF
+        XCTAssertNil(SessionCatalogDecoder.decode(invalid))
+    }
+
+    func testNoncanonicalCatalogStillUsesLegacyDecoderBeforePayloadRecovery() throws {
+        let date = Date(timeIntervalSince1970: 1_700_000_000)
+        let session = ChatSession(title: "stored payload", createdAt: date, updatedAt: date)
+        let writer = ChatHistoryPersistence()
+        _ = try writer.load(legacyURL: historyURL)
+        try writer.save([session], revisions: [:], legacyURL: historyURL)
+        let db = historyURL.deletingPathExtension().appendingPathExtension("sqlite3")
+        // Old pinned rows can have no pin date. An escaped title and extra
+        // key distinguish the cached metadata from both payload and defaults.
+        let cache = #"{"id":"\#(session.id.uuidString)","title":"old\u0000title","isPinned":true,"messages":[],"createdAt":"2022-02-22T00:00:00Z","updatedAt":"2023-01-01T01:02:03Z","extra":1}"#
+        XCTAssertNil(SessionCatalogDecoder.decode(Data(cache.utf8)))
+        try sql("UPDATE session_catalog SET metadata=CAST('\(cache)' AS BLOB)", at: db)
+        for mode in [ChatHistoryPersistence.CatalogDecoding.serial, .paired] {
+            let reader = ChatHistoryPersistence(catalogDecoding: mode)
+            let loaded = try XCTUnwrap(reader.load(legacyURL: historyURL).first)
+            XCTAssertEqual(loaded.title, "old\u{0}title")
+            XCTAssertTrue(loaded.isPinned)
+            XCTAssertNil(loaded.pinnedAt)
+            XCTAssertFalse(loaded.hasLoadedMessages)
+        }
+    }
+
     func testCatalogLimitsWorkersOnConstrainedDevices() {
         typealias Mode = ChatHistoryPersistence.CatalogDecoding
         for processors in [0, 1, 2, 8] {

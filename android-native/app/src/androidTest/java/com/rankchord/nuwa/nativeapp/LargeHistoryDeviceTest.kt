@@ -42,7 +42,7 @@ class LargeHistoryDeviceTest {
     private val args = InstrumentationRegistry.getArguments()
     private val size = (args.getString("sessions")?.toIntOrNull() ?: 300_000).also { require(it in 10_000..500_000 && it % 1_000 == 0) }
     private val dense = args.getString("shape") == "pairs"
-    private val phase = args.getString("phase") ?: "all"
+    private val phase = args.getString("phase")
     private val samples = (args.getString("samples")?.toIntOrNull() ?: 12).coerceIn(3, 100)
     private val positions = listOf(1, size / 2, size)
     private val now = 1_730_000_000_000L
@@ -419,6 +419,8 @@ class LargeHistoryDeviceTest {
     @Test
     fun diskHistorySearchAndOpen() {
         assumeTrue("Use a dedicated lab application id", app.packageName == "com.rankchord.nuwa.scalelab")
+        assumeTrue("Select an explicit lab phase", phase != null)
+        check(app.checkSelfPermission(android.Manifest.permission.INTERNET) == android.content.pm.PackageManager.PERMISSION_DENIED)
         if (phase == "adjacent") {
             verifyAdjacentMiss()
             return

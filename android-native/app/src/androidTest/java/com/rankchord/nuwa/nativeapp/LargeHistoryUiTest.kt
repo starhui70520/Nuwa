@@ -42,6 +42,7 @@ class LargeHistoryUiTest {
     private val clock get() = SystemClock.elapsedRealtime()
     private lateinit var model: ChatViewModel
     private var iteration = 1
+    private var pageOrdinal = 0
 
     private companion object {
         const val LAB = "com.rankchord.nuwa.scalelab"
@@ -194,7 +195,8 @@ class LargeHistoryUiTest {
                 " samePage=" + (ids() == rows) + " elapsedMs=" + (clock - start))
             throw failure
         }
-        report("stage=uiPage action=$en rows=" + rows.size + " modelMs=$modelMs visibleMs=" + (clock - start))
+        pageOrdinal++
+        report("stage=uiPage action=$en ordinal=$pageOrdinal rows=" + rows.size + " modelMs=$modelMs visibleMs=" + (clock - start))
         return rows
     }
 
@@ -349,6 +351,7 @@ class LargeHistoryUiTest {
         require(times in 1..5)
         for (attempt in 1..times) {
             iteration = attempt
+            pageOrdinal = 0
             exerciseOnce(scroll = scroll, awaitFinish = attempt < times ||
                 InstrumentationRegistry.getArguments().getString("verifyStudio") == "true")
         }
@@ -447,11 +450,12 @@ class LargeHistoryUiTest {
             if (!wide) click(visible("open project drawer") { it.contentDescription?.contains("打开边栏") == true })
             visible("project search", ::searchField)
             val group = model.creationStudioState.value.creationGroups.first().id
-            fun pageRows(newer: Boolean): List<String> {
+            fun pageRows(newer: Boolean, previous: List<String> = emptyList()): List<String> {
                 await("project page") {
                     val window = model.creationStudioState.value.projectWindows[group]
                     check(window?.failed != true)
-                    window != null && !window.loading && window.newer == newer && window.rows.size == 48
+                    window != null && !window.loading && window.newer == newer &&
+                        window.rows.size == 48 && window.rows.first().id != previous.firstOrNull()
                 }
                 val rows = model.creationStudioState.value.projectWindows.getValue(group).rows.map { it.id }
                 assertEquals(48, rows.toSet().size)
@@ -461,10 +465,14 @@ class LargeHistoryUiTest {
             }
             val first = pageRows(false)
             click(drawerButton("下一页", "Next"))
-            val next = pageRows(true)
-            assertTrue(first.intersect(next.toSet()).isEmpty())
+            val next = pageRows(true, first)
+            click(drawerButton("下一页", "Next"))
+            val third = pageRows(true, next)
+            assertEquals(144, (first + next + third).toSet().size)
             click(drawerButton("上一页", "Previous"))
-            assertEquals(first, pageRows(false))
+            assertEquals(next, pageRows(true, third))
+            click(drawerButton("上一页", "Previous"))
+            assertEquals(first, pageRows(false, next))
             val id = first.first()
             val number = id.removePrefix("scale-")
             val title = "目录 第$number 卷"

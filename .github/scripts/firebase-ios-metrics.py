@@ -36,16 +36,22 @@ MEASUREMENT = re.compile(
 
 def parse_cases(xml):
     cases = []
-    for tc in ET.fromstring(xml).iter("testcase"):
+    root = ET.fromstring(xml)
+    for tc in root.iter("testcase"):
         error = next((e for e in tc if e.tag in ("failure", "error", "skipped")), None)
-        skipped = tc.get("status", "").lower() in ("skipped", "notrun", "disabled")
+        invalid = (tc.get("status", "").lower() not in ("", "run", "passed", "success", "completed")
+                   or tc.get("result", "").lower() not in ("", "passed", "success", "completed"))
         cases.append({
             "name": tc.get("name", ""),
             "time": float(tc.get("time", "0") or 0),
-            "passed": error is None and not skipped,
+            "passed": error is None and not invalid,
             "failure": ((error.text or error.get("message", "")).strip()[:2000] if error is not None
-                        else "Skipped" if skipped else ""),
+                        else "Skipped or unsuccessful XML status" if invalid else ""),
         })
+    if (all(c["passed"] for c in cases) and any(int(suite.get(key, "0"))
+            for tag in ("testsuite", "testsuites") for suite in root.iter(tag)
+            for key in ("failures", "errors", "skipped"))):
+        cases.append({"name": "", "time": 0, "passed": False, "failure": "Unattributed suite failure or skip"})
     return cases
 
 
@@ -53,7 +59,9 @@ def parse_log(log):
     metrics = {}
     for item in MEASUREMENT.finditer(log):
         case, metric, avg, rsd = item.groups()
-        metrics.setdefault(case, {})[metric] = {"avg": float(avg), "rsd": float(rsd)}
+        value = {"avg": float(avg), "rsd": float(rsd)}
+        if metrics.setdefault(case, {}).setdefault(metric, value) != value:
+            raise ValueError("Conflicting XCUITest performance measurements")
     scale = []
     for line in log.splitlines():
         if "[NUWA_SCALE] reopen=" not in line:
@@ -67,22 +75,30 @@ def parse_log(log):
     return metrics, scale
 
 
-def verify(cases, scale):
+def verify(cases, scale, *, require_baseline_jump=False):
     expected = STRESS | {spec[0] for spec in PROFILES.values()}
     missing = expected - {c["name"] for c in cases if c["passed"]}
-    if missing or any(not c["passed"] for c in cases):
+    if missing or len(cases) != len(expected) or any(not c["passed"] for c in cases):
         raise ValueError(f"Missing or unsuccessful XCUITests: {sorted(missing)}")
     seen = set()
     for payload in scale:
-        row = dict(part.split("=", 1) for part in payload.split())
+        parts = payload.split()
+        row = dict(part.split("=", 1) for part in parts)
+        if len(row) != len(parts):
+            raise ValueError("Duplicate iOS scale field")
         profile, reopen = row["profile"], row["reopen"]
+        if (profile, reopen) in seen:
+            raise ValueError("Conflicting iOS measurements for the same profile and launch")
         _, chats, messages = PROFILES[profile]
         required = {"catalog": "300000", "title_hits": "300000", "messages": str(messages), "full_chats": str(chats)}
         timings = ["ready_ms", "title_search_ms", "search_ui_ms", "open_ui_ms", "launch_ms",
                    "welcome_wait_ms", "catalog_read_decode_ms", "verify_ms"]
         if profile == "dense":
-            required.update({"common_body_hits": "80", "jump_verified": "1"})
-            timings.extend(["common_body_search_ms", "jump_ui_ms"])
+            required["common_body_hits"] = "80"
+            timings.append("common_body_search_ms")
+        if profile == "dense" or require_baseline_jump or "jump_verified" in row:
+            required["jump_verified"] = "1"
+            timings.append("jump_ui_ms")
         if (any(row.get(key) != value for key, value in required.items())
                 or row.get("catalog_workers") not in {"1", "2"}
                 or any(int(row.get(key, "-1")) < 0 for key in timings)):
@@ -158,36 +174,38 @@ def storage(*args):
 
 
 def fetch(text):
-    match = BROWSER.search(text)
-    if not match or "/" not in match[1].strip("/"):
-        raise ValueError("Missing Test Lab result prefix")
-    # iOS names include a literal UTC time (hh:mm:ss). Never accept a
-    # truncated timestamp or list the whole test-artifacts bucket.
-    location = match[1].rstrip("/")
+    locations = {value.rstrip("/") for value in BROWSER.findall(text)}
+    if len(locations) != 1:
+        raise ValueError("Expected exactly one iOS Test Lab result prefix")
+    location = locations.pop()
     if not re.fullmatch(r"test-lab-[a-zA-Z0-9.-]+/\d{4}-\d{2}-\d{2}_\d{2}:\d{2}:\d{2}\.\d+_[a-zA-Z0-9_-]+", location):
         raise ValueError("Unexpected iOS Test Lab result directory")
     prefix = "gs://" + location + "/"
-    xml, log = "", ""
     for attempt in range(4):
         if attempt:
             time.sleep(5 * attempt)
         try:
+            # Both files must come from one execution and one complete polling pass.
             files = storage("ls", prefix + "**").splitlines()
-            for entry in sorted(files):
-                if not entry.startswith(prefix):
-                    continue
-                name = entry.rsplit("/", 1)[-1]
-                if re.fullmatch(r"test_result(?:_\d+)?\.xml", name):
-                    xml = storage("cat", entry)
-                elif name == "xcodebuild_output.log":
+            objects = {entry for entry in files if entry.startswith(prefix) and
+                       re.fullmatch(r"test_result(?:_\d+)?\.xml|xcodebuild_output\.log", entry.rsplit("/", 1)[-1])}
+            if len({entry.rsplit("/", 1)[0] for entry in objects}) > 1:
+                raise ValueError("Multiple iOS execution directories. Cannot combine evidence.")
+            xmls, log = set(), ""
+            for entry in sorted(objects):
+                if entry.endswith("/xcodebuild_output.log"):
                     log = storage("cat", entry)
-        except (subprocess.SubprocessError, OSError) as error:
+                else:
+                    xmls.add(storage("cat", entry))
+            if len(xmls) > 1:
+                raise ValueError("Conflicting iOS result XML files")
+            if xmls and log:
+                xml = xmls.pop()
+                ET.fromstring(xml)
+                return xml, log
+        except (ET.ParseError, subprocess.SubprocessError, OSError) as error:
             print("Retrying incomplete Test Lab artifacts", type(error).__name__)
-        if xml and log:
-            break
-    if not xml or not log:
-        raise ValueError("Incomplete iOS Test Lab XML or device measurements")
-    return xml, log
+    raise ValueError("Incomplete iOS Test Lab XML or device measurements after four reads")
 
 
 def job_log(job):
@@ -298,13 +316,15 @@ def main():
             metrics = verify_studio(cases, log)
         else:
             metrics, scale = parse_log(log)
-            verify(cases, scale)
+            verify(cases, scale, require_baseline_jump=sys.argv[1] != "--recollect")
             verify_benchmarks(metrics)
     except (ValueError, KeyError, ET.ParseError) as exc:
         error = str(exc)
     report = {
         "tier_key": tier_key, "tier_label": tier_label, "model": model, "version": version,
         "commit": commit, "exit_code": int(exit_code), "console_url": url[0] if url else "",
+        "status": "failed" if error or int(exit_code) else "passed",
+        "validation_status": "failed" if error else "passed",
         "cases": cases, "metrics": metrics, "scale": scale, "validation_error": error,
     }
     output = json.dumps(report, ensure_ascii=False, indent=2)

@@ -3496,25 +3496,22 @@ private fun ChatTimelinePane(
                 }
                 withFrameNanos { }
 
-                var rowsNow = latestStaticRowsState.value
-                var rowIdx = findBestSearchJumpRowIndex(rowsNow, targetId, clauses)
-
-                // If the searched keyword only lives inside collapsed thinking/reasoning, expand that message's thinking
-                // so we can scroll straight to the exact matched reasoning paragraph.
-                if (clauses.isNotEmpty()) {
+                // Scan the full answer for disclosure only when a collapsed thought could match.
+                if (clauses.isNotEmpty() && !settings.alwaysExpandThinking) {
                     val targetMsg = baseMessages[targetIdx]
-                    val answerMatches = SearchTokenizer.matchesAllClauses(targetMsg.content, clauses)
-                    val thoughtMatches = !answerMatches && SearchTokenizer.matchesAllClauses(targetMsg.reasoning, clauses)
-                    if (thoughtMatches && disclosureOverrides[targetId] != ThinkingDisplayMode.EXPANDED && !settings.alwaysExpandThinking) {
+                    if (targetMsg.reasoning.isNotEmpty() && disclosureOverrides[targetId] != ThinkingDisplayMode.EXPANDED &&
+                        !SearchTokenizer.matchesAllClauses(targetMsg.content, clauses) &&
+                        SearchTokenizer.matchesAllClauses(targetMsg.reasoning, clauses)
+                    ) {
                         disclosureOverrides[targetId] = ThinkingDisplayMode.EXPANDED
                         disclosureVersion += 1
                         withFrameNanos { }
                         withFrameNanos { }
-                        rowsNow = latestStaticRowsState.value
-                        rowIdx = findBestSearchJumpRowIndex(rowsNow, targetId, clauses)
                     }
                 }
 
+                val rowsNow = latestStaticRowsState.value
+                val rowIdx = findBestSearchJumpRowIndex(rowsNow, targetId, clauses)
                 if (rowIdx >= 0) {
                     val minTopMarginPx = with(density) { 24.dp.roundToPx() }
                     val maxRestingBottomPx = with(density) { 180.dp.roundToPx() }
@@ -3537,7 +3534,9 @@ private fun ChatTimelinePane(
                     withFrameNanos { }
                     withFrameNanos { }
                     val settledRows = latestStaticRowsState.value
-                    val settledRowIdx = findBestSearchJumpRowIndex(settledRows, targetId, clauses)
+                    // The static row builder returns a new list when the displayed blocks change.
+                    val settledRowIdx = if (settledRows === rowsNow) rowIdx
+                        else findBestSearchJumpRowIndex(settledRows, targetId, clauses)
                     if (settledRowIdx >= 0) {
                         val settledKey = settledRows[settledRowIdx].key
                         val settledHeaderSlots = if (latestHiddenBeforeState.value > 0) 1 else 0

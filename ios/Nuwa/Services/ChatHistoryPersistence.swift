@@ -55,12 +55,12 @@ final class ChatHistoryPersistence {
 
         func decode(using decoder: JSONDecoder) -> ChatSession? {
             autoreleasepool {
-                guard let data, let session = try? decoder.decode(ChatSession.self, from: data)
-                else { return nil }
+                guard let data, let session = SessionCatalogDecoder.decode(data)
+                    ?? (try? decoder.decode(ChatSession.self, from: data).metadataOnly) else { return nil }
                 // A valid blob under the wrong UUID would hide its own session
                 // and duplicate another row. Recover via the durable payload.
                 if let key, let id = UUID(uuidString: key), id != session.id { return nil }
-                return session.metadataOnly
+                return session
             }
         }
     }

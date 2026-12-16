@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+from collections import Counter
 from pathlib import Path
 import re
 import subprocess
@@ -16,6 +17,35 @@ STAGES = {
     "device", "seeded", "cold", "rare", "hot", "detail", "integrity", "finished",
     "uiCold", "uiDrawer", "uiSearch", "uiPage", "uiJump", "nearMiss", "indexState",
 }
+MODES = ("android-scale", "android-compat", "android-recovery", "android-backup",
+         "android-profile", "android-scroll")
+
+
+def mode_flags(mode, shape):
+    flags = dict(RECOVERY=mode == "android-recovery", ROUND_TRIP=mode == "android-backup",
+                 PROFILE=mode in ("android-profile", "android-scroll"), SCROLL=mode == "android-scroll",
+                 STUDIO=mode == "android-profile" and shape == "pairs")
+    return {key: str(value).lower() for key, value in flags.items()}
+
+
+def original_mode(log, device):
+    """Recover the requested work from the runner environment, never from the markers."""
+    keys = set(mode_flags("", "")) | {"LAB_MODE"}
+    values = {}
+    for line in re.sub(r"\x1b\[[0-9;]*m", "", log).splitlines():
+        match = re.fullmatch(r"(?:\d{4}-\d\d-\d\dT[0-9:.]+Z\s+)?\s*([A-Z_]+):\s+(\S+)\s*", line)
+        if not match or match[1] not in keys:
+            continue
+        if values.setdefault(match[1], match[2]) != match[2]:
+            raise RuntimeError("Conflicting original Android workload flags")
+    mode = values.pop("LAB_MODE", None)
+    if not mode and values.keys() != keys - {"LAB_MODE"}:
+        raise RuntimeError("Original Android workload is unknown. All five legacy flags or LAB_MODE are required.")
+    candidates = [m for m in MODES if (mode is None or mode == m) and device in matrix(m)
+                  and values.items() <= mode_flags(m, device["shape"]).items()]
+    if len(candidates) != 1:
+        raise RuntimeError("Original Android workload does not match the job device and flags")
+    return candidates[0], bool(mode)
 
 
 def matrix(mode):
@@ -74,7 +104,7 @@ BROWSER = re.compile(r"https://console\.(?:developers|cloud)\.google\.com/storag
 
 def storage(*args):
     return subprocess.run(
-        ["gcloud", "storage", *args], capture_output=True, text=True, errors="replace", check=True
+        ["gcloud", "storage", *args], capture_output=True, text=True, errors="replace", check=True, timeout=90
     ).stdout
 
 
@@ -86,20 +116,28 @@ def extract_markers(text):
         payload = line.split("NW_SCALE ", 1)[1].strip()
         if not re.fullmatch(r"stage=[a-zA-Z]+(?: [a-zA-Z]\w*=[\w.()+-]+)+", payload):
             continue
-        fields = dict(item.split("=", 1) for item in payload.split())
+        parts = payload.split()
+        fields = dict(item.split("=", 1) for item in parts)
+        if len(fields) != len(parts):
+            raise RuntimeError("Duplicate field in Android measurement")
         if not result or result[-1] != fields:
             result.append(fields)
     return result
 
 
 def passed_cases(xml):
-    for node in ET.fromstring(xml).iter("testcase"):
-        if node.get("classname") != TEST or node.get("name") != CASE:
-            continue
-        if any(node.find(tag) is not None for tag in ("failure", "error", "skipped")):
-            continue
-        if node.get("status", "").lower() not in ("skipped", "notrun", "disabled"):
-            yield {"class": TEST, "name": CASE, "seconds": node.get("time")}
+    root = ET.fromstring(xml)
+    cases = list(root.iter("testcase"))
+    if len(cases) != 1 or any(int(node.get(key, "0")) for tag in ("testsuite", "testsuites")
+                              for node in root.iter(tag) for key in ("failures", "errors", "skipped")):
+        return
+    node = cases[0]
+    if (node.get("classname") != TEST or node.get("name") != CASE
+            or any(node.find(tag) is not None for tag in ("failure", "error", "skipped"))
+            or node.get("status", "").lower() not in ("", "run", "passed", "success", "completed")
+            or node.get("result", "").lower() not in ("", "passed", "success", "completed")):
+        return
+    yield {"class": TEST, "name": CASE, "seconds": node.get("time")}
 
 
 def diagnostics(xml):
@@ -152,71 +190,57 @@ def window_events(log):
     }}
 
 
+def browser_location(log):
+    locations = {value.rstrip("/") for value in BROWSER.findall(log)}
+    if len(locations) != 1:
+        raise RuntimeError("Expected exactly one Android Test Lab result prefix")
+    return locations.pop()
+
+
 def inspect_previous_job(job):
-    """Read only instrumented history results for a previous run on this same branch."""
+    """Recover only a complete, attributable execution of the original workload."""
     if not re.fullmatch(r"[0-9]{6,18}", job):
         raise ValueError("Provide the numeric Android Actions job ID")
     uri = f"repos/{os.environ['GITHUB_REPOSITORY']}/actions/jobs/{job}"
-    meta = json.loads(subprocess.check_output(["gh", "api", uri]))
+    meta = json.loads(subprocess.check_output(["gh", "api", uri], timeout=60))
     if (meta["head_branch"] != os.environ["GITHUB_REF_NAME"]
-            or not meta["name"].startswith("Android 300k / ")
             or meta["workflow_name"] != "Nuwa Firebase Test Lab Stress Tests"):
         raise ValueError("Only this branch's Android 300k jobs can be inspected")
-    # Restrict collection to the exact device and shape printed by a known matrix job.
     allowed = {
-        d["id"] + "-" + d["shape"]: d
-        for mode in ("android-scale", "android-compat", "android-recovery", "android-backup", "android-profile", "android-scroll")
-        for d in matrix(mode)
+        d["id"] + "-" + d["shape"]: d for mode in MODES for d in matrix(mode)
         if meta["name"] == f"Android 300k / {d['name']} / API {d['api']} / {d['shape']}"
     }
+    if not allowed:
+        raise ValueError("Unknown Android device job")
     flags = ["--allow-escape-sequences"] if b"--allow-escape-sequences" in subprocess.check_output(
-        ["gh", "api", "--help"]) else []
-    raw = subprocess.check_output(["gh", "api", *flags, uri + "/logs"], timeout=60)
-    match = BROWSER.search(raw.decode(errors="replace"))
-    if not match:
-        raise RuntimeError("No Test Lab directory recorded")
-    parts = match[1].strip("/").split("/")
+        ["gh", "api", "--help"], timeout=60) else []
+    log = subprocess.check_output(["gh", "api", *flags, uri + "/logs"], timeout=60).decode(errors="replace")
+    parts = browser_location(log).split("/")
     if (len(parts) != 4 or not re.fullmatch(r"test-lab-[a-zA-Z0-9.-]+", parts[0])
             or parts[1] != "nuwa-scale" or parts[2] != f"{meta['run_id']}-{meta['run_attempt']}"
             or parts[3] not in allowed):
         raise RuntimeError("Unexpected result prefix")
-    prefix = "gs://" + "/".join(parts) + "/"
-    count = 0
-    successful = False
-    entries = storage("ls", prefix + "**").splitlines()
-    for entry in entries:
-        if not entry.startswith(prefix) or not re.fullmatch(r"test_result(?:_\d+)?\.xml", entry.split("/")[-1]):
-            continue
-        xml = storage("cat", entry)
-        failed, passed = diagnostics(xml), list(passed_cases(xml))
-        print(json.dumps({"job": job, "failed": failed, "passed": passed}))
-        if failed:
-            for obj in entries:
-                if obj.startswith(prefix) and obj.rsplit("/", 1)[-1] in {"logcat", "logcat.txt"}:
-                    print("UI interval event counts", json.dumps(window_events(storage("cat", obj))))
-            return
-        successful |= bool(passed)
-        count += 1
-    if not count:
-        raise ValueError("This test job did not publish a test result XML file")
-    if not successful:
-        return
-    # A runner timeout can occur during the hardware queue. The test may finish later.
-    # Attribute recovered measurements only to the original commit and job.
     device = allowed[parts[3]]
-    os.environ.update(DEVICE_API=device["api"], SHAPE=device["shape"],
-                      RECOVERY=str(device["shape"] in ("array", "rescue")).lower(),
-                      ROUND_TRIP="false")
-    records, passed = collect_prefix(prefix)
-    if any(row.get("stage") == "exportChecked" for row in records):
-        os.environ["ROUND_TRIP"] = "true"
+    mode, current = original_mode(log, device)
+    os.environ.update(DEVICE_API=device["api"], SHAPE=device["shape"], **mode_flags(mode, device["shape"]))
+    # A legacy run can be validated only to its recorded level of evidence.
+    os.environ["LAB_MODE"] = mode if current else ""
+    records, passed = collect_prefix("gs://" + "/".join(parts) + "/")
     validate(records, passed)
+    steps = [s for s in meta.get("steps", []) if s.get("name") ==
+             "Exercise production storage, search, page navigation and visible jumps on hardware"]
+    outcome = (steps[0].get("conclusion") if len(steps) == 1 else None) or "unknown"
+    result = {
+        "sourceJob": job, "sourceRun": meta["run_id"], "sourceAttempt": meta["run_attempt"],
+        "sourceConclusion": meta.get("conclusion") or "unknown", "commit": meta["head_sha"],
+        "deviceId": device["id"], "api": device["api"], "mode": mode, "results": records,
+        "target_xml_passed": True, "validation_status": "passed", "status": "recovered",
+        "lab_outcome": outcome, "passed": passed if outcome == "success" else [], "validation_error": None,
+        "page_evidence": page_evidence(records),
+    }
     out = Path("scale-metrics")
     out.mkdir(exist_ok=True)
-    (out / "android.json").write_text(json.dumps({
-        "sourceJob": job, "sourceRun": meta["run_id"], "commit": meta["head_sha"],
-        "deviceId": device["id"], "api": device["api"], "results": records, "passed": passed,
-    }, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    (out / "android.json").write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
 def required_stages():
@@ -235,52 +259,63 @@ def required_stages():
 
 
 def collect(path):
-    # One invocation = one device and one attempt. Never read unrelated result directories.
-    match = BROWSER.search(Path(path).read_text(errors="replace"))
-    if not match:
-        raise RuntimeError("No Firebase result path. Inspect the gcloud step.")
-    prefix = "gs://" + match[1].rstrip("/") + "/"
+    prefix = "gs://" + browser_location(Path(path).read_text(errors="replace")) + "/"
     if not prefix.endswith("/" + os.environ["RESULT_DIR"].strip("/") + "/"):
         raise RuntimeError("Unexpected result location")
     return collect_prefix(prefix)
 
 
+def single_stream(streams):
+    """Pick one complete source. Never manufacture a pass by joining partial logs."""
+    if not streams:
+        return []
+    longest = max(streams, key=len)
+    def counts(rows):
+        return Counter(tuple(sorted(row.items())) for row in rows)
+    complete = counts(longest)
+    for rows in streams:
+        if not counts(rows) <= complete:
+            raise RuntimeError("Conflicting Android metric streams in one execution")
+    return longest
+
+
 def collect_prefix(prefix):
-    records, passed = [], []
+    logs = {"logcat", "logcat.txt", "instrumentation.results", "instrumentation_result.txt"}
     for attempt in range(4):
         if attempt:
             time.sleep(5 * attempt)
-        sources, signals = [], []
-        failed = False
+        # Every retry must stand on its own, even after a partial read or a parse failure.
         try:
             entries = storage("ls", prefix + "**").splitlines()
-            for obj in entries:
-                if not obj.startswith(prefix):
-                    continue
+            objects = {obj for obj in entries if obj.startswith(prefix) and (
+                obj.rsplit("/", 1)[-1] in logs or re.fullmatch(r"test_result(?:_\d+)?\.xml", obj.rsplit("/", 1)[-1]))}
+            if len({obj.rsplit("/", 1)[0] for obj in objects}) > 1:
+                raise RuntimeError("Multiple Android execution directories. Cannot combine evidence.")
+            xmls, streams, signals = set(), [], []
+            for obj in sorted(objects):
                 name = obj.rsplit("/", 1)[-1]
-                if re.fullmatch(r"test_result(?:_\d+)?\.xml", name):
-                    xml = storage("cat", obj)
-                    passed.extend(passed_cases(xml))
-                    if failures := diagnostics(xml):
-                        failed = True
-                        print("Target test diagnostics", json.dumps(failures))
-                    sources.extend(extract_markers(xml))
-                elif name in {"logcat", "logcat.txt", "instrumentation.results", "instrumentation_result.txt"}:
-                    text = storage("cat", obj)
-                    sources.extend(extract_markers(text))
-                    if name in {"logcat", "logcat.txt"}:
-                        signals.append(window_events(text))
-        except (ET.ParseError, subprocess.CalledProcessError) as error:
+                content = storage("cat", obj)
+                if name not in logs:
+                    xmls.add(content)
+                if name in {"logcat", "logcat.txt"}:
+                    signals.append(window_events(content))
+                streams.append(extract_markers(content))
+            if len(xmls) > 1:
+                raise RuntimeError("Conflicting Android result XML files")
+            if not xmls:
+                continue
+            xml = xmls.pop()
+            passed = list(passed_cases(xml))
+            if not passed:
+                print("Target test diagnostics", json.dumps(diagnostics(xml)))
+                print("UI interval event counts", json.dumps(signals))
+                return max(streams, key=len, default=[]), []
+            records = single_stream(streams)
+            if required_stages() <= {x["stage"] for x in records} or attempt == 3:
+                return records, passed
+        except (ET.ParseError, subprocess.SubprocessError, OSError) as error:
             print("Artifacts still incomplete:", type(error).__name__)
-        for record in sources:
-            if record not in records:
-                records.append(record)
-        if failed:
-            print("UI interval event counts", json.dumps(signals))
-            return records, []
-        if passed and required_stages() <= {x["stage"] for x in records}:
-            break
-    return records, passed[:1]
+    raise RuntimeError("No complete Android Test Lab XML and metric stream after four reads")
 
 
 def validate_misses(records, stage):
@@ -314,8 +349,11 @@ def validate_studio(records):
     rows = [r for r in records if r["stage"] == "studio"]
     by_step = {r.get("step"): r for r in rows}
     steps = {"seed", "start", "history", "ready", "expanded", "page", "search", "character", "complete", "ui"}
-    if by_step.keys() != steps:
+    if by_step.keys() - {"roleSearch"} != steps or len(rows) != len(by_step) + 2:
         raise RuntimeError("Missing or unexpected project checkpoints")
+    if ((os.environ.get("LAB_MODE") or "roleSearch" in by_step)
+            and by_step.get("roleSearch", {}).get("target") != "246801"):
+        raise RuntimeError("Missing or incorrect off-page character search")
     if {r.get("target") for r in rows if r["step"] == "search"} != {"1", "150000", "300000"}:
         raise RuntimeError("Incomplete project and ordinary cross-page search")
     for row in rows:
@@ -365,19 +403,51 @@ def validate_scroll(records):
                     raise RuntimeError("Missing or invalid drag frame data")
 
 
-def validate_iterations(records, required):
+def page_evidence(records):
+    pages = [row for row in records if row["stage"] == "uiPage"]
+    if not pages:
+        return "unavailable"
+    return "ordered" if all("ordinal" in row for row in pages) else "legacy_actions_only"
+
+
+def validate_pages(records):
+    pages = [r for r in records if r["stage"] == "uiPage"]
+    strict = bool(os.environ.get("LAB_MODE")) or any("ordinal" in r for r in pages)
+    expected = ["Next", "Previous", "Next", "Latest"]
+    if os.environ.get("SCROLL") == "true" or any(r["stage"] == "uiScroll" for r in records):
+        expected.extend(["Next", "Latest"])
+    for iteration in {row.get("iteration") for row in pages}:
+        window = [r for r in pages if r.get("iteration") == iteration]
+        if strict and [(r.get("ordinal"), r.get("action")) for r in window] != [
+                (str(n), action) for n, action in enumerate(expected, 1)]:
+            raise RuntimeError(f"Incomplete or unordered UI page sequence in window {iteration}")
+        for row in window:
+            if (strict or "modelMs" in row) and not 0 <= int(row.get("modelMs", -1)) <= int(row["visibleMs"]):
+                raise RuntimeError("Missing or invalid model-to-visible page timing")
+            if (strict or "rows" in row) and row.get("rows") != "256":
+                raise RuntimeError("Unexpected UI page size")
+
+
+def validate_iterations(records, required, profile=True):
     stages = {"uiCold", "uiDrawer", "uiPage", "uiSearch", "uiJump", "uiFrames"}
+    if not profile and not any(r["stage"] == "uiFrames" for r in records):
+        stages.remove("uiFrames")
     rounds = {row.get("iteration") for row in records if row["stage"] in stages}
-    if rounds != {"1", "2", "3"}:
-        raise RuntimeError("Expected three independent windows")
+    if rounds != ({"1", "2", "3"} if profile else {"1"}):
+        raise RuntimeError("Unexpected number of independent UI windows")
     for iteration in sorted(rounds):
         rows = [r for r in records if r.get("iteration") == iteration and r["stage"] in stages]
         if {r["stage"] for r in rows} != stages:
             raise RuntimeError(f"Incomplete UI pass {iteration}")
+        for stage in stages - {"uiPage", "uiSearch"}:
+            if sum(r["stage"] == stage for r in rows) != 1:
+                raise RuntimeError(f"Ambiguous {stage} in UI pass {iteration}")
+        if sum(r["stage"] == "uiSearch" for r in rows) != 2:
+            raise RuntimeError(f"Ambiguous search in UI pass {iteration}")
         for row in rows:
             if any(row.get(k) != v for k, v in required.get(row["stage"], {}).items()):
                 raise RuntimeError(f"Incorrect UI pass {iteration}")
-            if row["stage"] == "uiFrames" and int(row["frames"]) <= 0:
+            if profile and row["stage"] == "uiFrames" and int(row["frames"]) <= 0:
                 raise RuntimeError(f"Missing frame samples in UI pass {iteration}")
         for stage, key, expected in (
             ("uiPage", "action", {"Next", "Previous", "Latest"}),
@@ -401,8 +471,16 @@ def validate(records, passed, *, reuse_fixture=False, samples=24):
     if not passed or missing:
         raise RuntimeError(f"Missing passing target or measurements: passed={bool(passed)}, missing={missing}")
     results = {}
+    unique = {"device", "seeded", "cold", "integrity", "indexState", "finished", "atomicRead",
+              "payloadChecked", "catalogSweep", "spread", "spreadDetail", "rare", "hot", "detail",
+              "fixture", "restoreReady", "restoreCommitted", "restored", "restoreRepeated", "exportChecked"}
     for row in records:
-        results.setdefault(row["stage"], {}).update(row)
+        stage = row["stage"]
+        # Some stages legitimately emit counts and memory on separate lines.
+        current = results.setdefault(stage, {})
+        if stage in unique and any(k in current and current[k] != v for k, v in row.items()):
+            raise RuntimeError(f"Conflicting Android measurements in {stage}")
+        current.update(row)
     shape = os.environ["SHAPE"]
     if os.environ.get("RECOVERY") == "true":
         if shape not in ("array", "rescue"):
@@ -427,6 +505,11 @@ def validate(records, passed, *, reuse_fixture=False, samples=24):
         return
     if shape not in ("pairs", "archive"):
         raise ValueError("Unknown data shape")
+    if int(results["cold"].get("coldMs", -1)) < 0:
+        raise RuntimeError("Missing or invalid cold history timing")
+    if any(int(results["finished"].get(k, 0)) <= 0 for k in ("heapHighKiB", "pssKiB")):
+        raise RuntimeError("Missing final Android memory sample")
+    validate_pages(records)
     dense = shape == "pairs"
     required = {
         "device": {"phase": "all", "sessions": "300000", "shape": shape, "sdk": os.environ["DEVICE_API"]},
@@ -463,6 +546,8 @@ def validate(records, passed, *, reuse_fixture=False, samples=24):
             validate_scroll(records)
         if os.environ.get("PROFILE") == "true" or "catalogSweep" in results:
             validate_coverage(records, results, samples)
+    elif os.environ.get("LAB_MODE"):
+        validate_iterations(records, required, profile=False)
     if os.environ.get("ROUND_TRIP") == "true":
         required.update({
             "exportChecked": {"sessions": "300000", "dense": str(dense).lower()},
@@ -488,6 +573,17 @@ def validate(records, passed, *, reuse_fixture=False, samples=24):
     # Diagnostics may load earlier revisions without frame metrics. A zero-frame
     # sample is reported as unavailable, never as evidence of smooth rendering.
     for row in records:
+        if row["stage"] == "uiCold":
+            ready = int(row.get("readyMs", -1))
+            if ready < 0 or (("historyMs" in row or os.environ.get("LAB_MODE"))
+                             and not 0 <= int(row.get("historyMs", -1)) <= ready):
+                raise RuntimeError("Missing or invalid history-to-ready timing")
+        if row["stage"] == "uiSearch" and ("firstVisibleMs" in row or os.environ.get("LAB_MODE")):
+            if not 0 <= int(row.get("resultMs", -1)) <= int(row.get("firstVisibleMs", -1)) <= int(row["visibleMs"]):
+                raise RuntimeError("Missing or invalid search visibility timings")
+        if row["stage"] == "uiJump" and ("consumedMs" in row or os.environ.get("LAB_MODE")):
+            if not 0 <= int(row.get("consumedMs", -1)) <= int(row["visibleMs"]) or int(row.get("pssKiB", 0)) <= 0:
+                raise RuntimeError("Missing or invalid jump timing or memory")
         if row["stage"] == "uiFrames":
             frames, dropped, over50, over100 = (int(row[k]) for k in ("frames", "dropped", "over50", "over100"))
             median, p95, maximum = (int(row[k]) for k in ("p50Ms", "p95Ms", "maxMs"))
@@ -504,19 +600,36 @@ def validate(records, passed, *, reuse_fixture=False, samples=24):
 def main():
     out = Path("scale-metrics")
     out.mkdir(exist_ok=True)
-    records, passed = collect(sys.argv[1])
+    mode = os.environ.get("LAB_MODE", "")
+    outcome = os.environ.get("LAB_OUTCOME", "unknown")
+    records, passed = [], []
+    error = None
+    try:
+        records, passed = collect(sys.argv[1])
+        if mode:
+            if (mode not in MODES or any(os.environ.get(k) != v for k, v in mode_flags(mode, os.environ["SHAPE"]).items())
+                    or not any((d["id"], d["api"], d["shape"]) == (os.environ["DEVICE_ID"],
+                                os.environ["DEVICE_API"], os.environ["SHAPE"]) for d in matrix(mode))):
+                raise RuntimeError("Android job does not match the requested workload matrix")
+        validate(records, passed)
+        if outcome != "success":
+            raise RuntimeError("Android Test Lab step did not report success. Check LAB_OUTCOME.")
+    except (RuntimeError, ValueError, KeyError, OSError, subprocess.SubprocessError, ET.ParseError) as exc:
+        # Keep failures attributable without publishing raw logs or subprocess arguments.
+        error = str(exc) if isinstance(exc, (RuntimeError, KeyError)) else type(exc).__name__
     meta = {
-        "commit": os.environ["GITHUB_SHA"],
-        "deviceId": os.environ["DEVICE_ID"],
-        "api": os.environ["DEVICE_API"],
+        "commit": os.environ["GITHUB_SHA"], "deviceId": os.environ["DEVICE_ID"], "api": os.environ["DEVICE_API"],
+        "mode": mode or "unknown", "lab_outcome": outcome, "target_xml_passed": bool(passed),
+        "validation_status": "failed" if error else "passed", "validation_error": error,
+        "status": "failed" if error else "passed", "page_evidence": page_evidence(records),
         "sha256": {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in Path("packages").glob("*.apk")},
-        "results": records,
-        "passed": passed,
+        "results": records, "passed": [] if error else passed,
     }
     report = json.dumps(meta, indent=2, ensure_ascii=False)
     (out / "android.json").write_text(report + "\n", encoding="utf-8")
     print(report)
-    validate(records, passed)
+    if error:
+        raise SystemExit(error)
 
 
 if __name__ == "__main__":

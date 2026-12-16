@@ -1415,9 +1415,9 @@ struct ChatView: View {
                         .accessibilityLabel(Text(verbatim: message.content + " " + (jump ?? "-")))
                 }
 #else
-                // The dense test has only two rows. Merely seeing the reply does not
-                // prove the timeline actually handled the search jump to that row.
-                if chatStore.scaleStartupReport != nil, ScaleHistoryFixture.isDense,
+                // A visible reply alone does not prove that the timeline handled the
+                // search jump. Label only the matching assistant row in a scale run.
+                if chatStore.scaleStartupReport != nil,
                    message.id == searchBlinkMessageId, message.role == .assistant,
                    let query = searchBlinkQuery, message.content.contains(query) {
                     Text(verbatim: "✓")

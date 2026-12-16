@@ -24,6 +24,7 @@ def arguments():
     parser.add_argument("--shape", required=True, choices=["pairs", "archive"])
     parser.add_argument("--seed", action="store_true", help="Recreate only the two synthetic scalelab databases")
     parser.add_argument("--studio", action="store_true", help="Add 270000 synthetic links on a fresh pairs install")
+    parser.add_argument("--scroll", action="store_true", help="Require drag frames and navigation from the bottom")
     parser.add_argument("--samples", type=int, default=24)
     parser.add_argument("--max-ram-mib", type=int, help="Fail if the emulator silently inflated RAM")
     parser.add_argument("--max-cores", type=int)
@@ -33,7 +34,8 @@ def arguments():
         parser.error("A dedicated Nuwa AVD and emulator serial are required")
     if args.studio and (not args.seed or args.shape != "pairs"):
         parser.error("--studio requires --seed --shape pairs and an empty studio database")
-    if args.result.exists() or not 3 <= args.samples <= 100:
+    if (args.result.exists() or args.result.with_name(args.result.name + ".failed.json").exists()
+            or not 3 <= args.samples <= 100):
         parser.error("Use a new output file and 3 to 100 samples")
     return args
 
@@ -105,26 +107,45 @@ def main():
     api = check_device(args, call)
     phase = "all" if args.seed else "profile"
     params = dict(sessions=300000, samples=args.samples, shape=args.shape, phase=phase,
-                  runUi="true", uiRepeats=3, verifyAtomic="true", checkCoverage="true", verifyStudio=str(args.studio).lower())
+                  runUi="true", uiRepeats=3, verifyAtomic="true", checkCoverage="true", verifyStudio=str(args.studio).lower(),
+                  uiScroll=str(args.scroll).lower(), uiBottomPage=str(args.scroll).lower())
     flags = [value for name, data in params.items() for value in ("-e", name, str(data))]
     begin = time.monotonic()
-    with collect(adb, call) as records:
-        text = call("shell", "am", "instrument", "-w", "-r", *flags, "-e", "class", CHECKS["TEST"],
-                    INSTRUMENT, timeout=3600)
-    if (not re.search(r"(?m)^OK \(1 test\)\s*$", text) or "INSTRUMENTATION_STATUS_CODE: 0" not in text
-            or f"INSTRUMENTATION_STATUS: test={CHECKS['CASE']}" not in text
-            or "INSTRUMENTATION_CODE: -1" not in text
-            or re.search(r"INSTRUMENTATION_STATUS_CODE: -|FAILURES!!!|Process crashed|INSTRUMENTATION_FAILED", text)):
-        cause = re.search(r"(?m)^INSTRUMENTATION_(?:STATUS: stack|RESULT: shortMsg)=(.*)$", text)
-        raise RuntimeError("Instrumentation did not pass. " + (cause[1][:200] if cause else "Check the emulator."))
-    os.environ.update(STUDIO=str(args.studio).lower(), DEVICE_API=api, SHAPE=args.shape, PROFILE="true", ROUND_TRIP="false", RECOVERY="false")
-    CHECKS["validate"](records, [True], reuse_fixture=not args.seed, samples=args.samples)
-    output = dict(api=api, shape=args.shape, seconds=round(time.monotonic() - begin, 3), phase=phase,
-                  status="passed", samples=args.samples, results=records)
+    records = []
     args.result.parent.mkdir(parents=True, exist_ok=True)
-    with args.result.open("x", encoding="utf-8") as f:
-        json.dump(output, f, indent=2)
-        f.write("\n")
+
+    def save(path, status, **details):
+        output = dict(api=api, shape=args.shape, seconds=round(time.monotonic() - begin, 3), phase=phase,
+                      status=status, samples=args.samples, studio=args.studio, scroll=args.scroll,
+                      results=records, **details)
+        with path.open("x", encoding="utf-8") as f:
+            json.dump(output, f, indent=2)
+            f.write("\n")
+
+    step = "instrumentation"
+    try:
+        with collect(adb, call) as records:
+            text = call("shell", "am", "instrument", "-w", "-r", *flags, "-e", "class", CHECKS["TEST"],
+                        INSTRUMENT, timeout=3600)
+        if (not re.search(r"(?m)^OK \(1 test\)\s*$", text) or "INSTRUMENTATION_STATUS_CODE: 0" not in text
+                or f"INSTRUMENTATION_STATUS: test={CHECKS['CASE']}" not in text
+                or "INSTRUMENTATION_CODE: -1" not in text
+                or re.search(r"INSTRUMENTATION_STATUS_CODE: -|FAILURES!!!|Process crashed|INSTRUMENTATION_FAILED", text)):
+            cause = re.search(r"(?m)^INSTRUMENTATION_(?:STATUS: stack|RESULT: shortMsg)=(.*)$", text)
+            raise RuntimeError("Instrumentation did not pass. " + (cause[1][:200] if cause else "Check the emulator."))
+        step = "validation"
+        os.environ.update(STUDIO=str(args.studio).lower(), DEVICE_API=api, SHAPE=args.shape,
+                          PROFILE="true", SCROLL=str(args.scroll).lower(), ROUND_TRIP="false", RECOVERY="false",
+                          LAB_MODE="android-scroll" if args.scroll else "android-profile")
+        CHECKS["validate"](records, [True], reuse_fixture=not args.seed, samples=args.samples)
+    except (Exception, KeyboardInterrupt) as error:
+        # Keep the requested file reserved for verified results only. Never copy an
+        # exception message, device path, raw logcat or a stack trace into the counters.
+        failed = args.result.with_name(args.result.name + ".failed.json")
+        save(failed, "failed", failedStep=step, errorType=type(error).__name__)
+        print(f"Incomplete profile, partial counters only in {failed.name}", flush=True)
+        raise
+    save(args.result, "passed")
     print(f"Verified {args.shape}, {args.samples} distributed hits, 300000 unique catalog rows and 3 UI passes.")
 
 

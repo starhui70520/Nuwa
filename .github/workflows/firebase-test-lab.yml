@@ -218,6 +218,7 @@ jobs:
         include: ${{ fromJSON(needs.android-scale-build.outputs.devices) }}
     name: 'Android 300k / ${{ matrix.name }} / API ${{ matrix.api }} / ${{ matrix.shape }}'
     env:
+      LAB_MODE: ${{ inputs.run_mode }}
       SHAPE: ${{ matrix.shape }}
       RECOVERY: ${{ inputs.run_mode == 'android-recovery' }}
       PROFILE: ${{ inputs.run_mode == 'android-profile' || inputs.run_mode == 'android-scroll' }}
@@ -244,6 +245,7 @@ jobs:
         with:
           project_id: nuwa-app
       - name: Exercise production storage, search, page navigation and visible jumps on hardware
+        id: device_run
         shell: bash
         run: |
           set -o pipefail
@@ -265,6 +267,8 @@ jobs:
             --timeout="$LAB_TIMEOUT" --results-dir="$RESULT_DIR" 2>&1 | tee "$RUNNER_TEMP/android-ftl.log"
       - name: Require real test execution, full row counts and all measurements
         if: '!cancelled()'
+        env:
+          LAB_OUTCOME: ${{ steps.device_run.outcome }}
         run: python3 .github/scripts/firebase-history.py "$RUNNER_TEMP/android-ftl.log"
       - uses: actions/upload-artifact@v4
         if: '!cancelled()'

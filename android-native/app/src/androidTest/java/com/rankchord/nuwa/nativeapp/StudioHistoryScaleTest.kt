@@ -265,6 +265,27 @@ class StudioHistoryScaleTest {
                 assertTrue(model.uiState.value.activeSession!!.messages.last().content.contains(marker))
                 record("step=search target=$n ms=${clock - begin}")
             }
+            // Keep 240001 cold for the independent eviction check below.
+            val roleStart = clock
+            val roleId = "scale-246801"
+            val marker = "记录246801"
+            runner.runOnMainSync { model.updateSearchQuery(marker) }
+            waitUntil("dedicated character search") {
+                val drawer = model.drawerState.value
+                !drawer.isSearching && drawer.searchHitsBySessionId[roleId]?.messageId == "a246801-1"
+            }
+            runner.runOnMainSync { model.selectSession(roleId, "a246801-1", marker) }
+            waitUntil("dedicated character search detail") {
+                val current = model.uiState.value
+                current.activeSession?.id == roleId && current.activeSession?.hasLoadedMessages == true &&
+                    current.activeTimeline?.sessionId == roleId && !current.activeSessionLoading
+            }
+            runner.runOnMainSync { model.updateSearchQuery("") }
+            val found = model.creationStudioState.value.activeBinding(roleId)
+            assertEquals(SessionRoleMode.CHARACTER_CHAT, found?.mode)
+            assertEquals(character, found?.characterId)
+            assertTrue(model.uiState.value.activeSession!!.messages.last().content.contains(marker))
+            record("step=roleSearch target=246801 ms=${clock - roleStart}")
             val begin = clock
             runner.runOnMainSync { model.openCharacterSession(character) }
             waitUntil("dedicated session") {

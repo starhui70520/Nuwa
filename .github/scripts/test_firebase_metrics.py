@@ -1,7 +1,14 @@
 """Offline contract checks for the Test Lab collectors, using synthetic markers only."""
+from contextlib import contextmanager, redirect_stdout
+from io import StringIO
+import json
+import os
 from pathlib import Path
 import runpy
+import subprocess
+import sys
 import unittest
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent
@@ -30,19 +37,47 @@ def sample_profile():
     ]
     for i in ("1", "2", "3"):
         rows.extend([
-            dict(stage="uiCold", iteration=i, sessions="300000", shape="pairs", readyMs="10"),
+            dict(stage="uiCold", iteration=i, sessions="300000", shape="pairs", historyMs="4", readyMs="10"),
             dict(stage="uiDrawer", iteration=i, visibleMs="5"),
             dict(stage="uiFrames", iteration=i, frames="35", dropped="0", over50="0", over100="0", **durations),
-            dict(stage="uiJump", iteration=i, visibleMs="7", messages="2", target="a1-1"),
-            *(dict(stage="uiSearch", iteration=i, target=t, visibleMs="1") for t in ("scale-41", "scale-1")),
-            *(dict(stage="uiPage", iteration=i, action=a, visibleMs="2")
+            dict(stage="uiJump", iteration=i, visibleMs="7", consumedMs="3", pssKiB="80000", messages="2", target="a1-1"),
+            *(dict(stage="uiSearch", iteration=i, target=t, resultMs="0", firstVisibleMs="1", visibleMs="1")
+              for t in ("scale-41", "scale-1")),
+            *(dict(stage="uiPage", iteration=i, action=a, rows="256", modelMs="1", visibleMs="2")
               for a in ("Next", "Previous", "Latest")),
         ])
     return rows
 
 
+def ordered_pages(rows, scroll=False):
+    actions = ["Next", "Previous", "Next", "Latest"]
+    if scroll:
+        actions += ["Next", "Latest"]
+    return [r for r in rows if r["stage"] != "uiPage"] + [
+        dict(stage="uiPage", iteration=i, action=action, ordinal=str(j), rows="256", modelMs="1", visibleMs="2")
+        for i in ("1", "2", "3") for j, action in enumerate(actions, 1)]
+
+
+def fake_storage(files):
+    def storage(operation, path):
+        if operation == "ls":
+            return "\n".join(files)
+        assert operation == "cat"
+        return files[path]
+    return storage
+
+
+def android_xml(status="run"):
+    return '<testsuite><testcase classname="{}" name="{}" status="{}"/></testsuite>'.format(
+        ANDROID["TEST"], ANDROID["CASE"], status)
+
+
+def android_log(rows):
+    return "\n".join("NW_SCALE " + " ".join(f"{k}={v}" for k, v in r.items()) for r in rows)
+
+
 @patch.dict("os.environ", SHAPE="pairs", DEVICE_API="27", PROFILE="true", RECOVERY="false", ROUND_TRIP="false",
-            STUDIO="false", SCROLL="false")
+            STUDIO="false", SCROLL="false", LAB_MODE="")
 class AndroidProfileTest(unittest.TestCase):
     def test_complete_workload(self):
         ANDROID["validate"](sample_profile(), [True])
@@ -62,6 +97,9 @@ class AndroidProfileTest(unittest.TestCase):
                                  droppedBefore="0", over100="0", over50="2", p50Ms="13", p95Ms="45",
                                  maxMs="81", layoutP95Ms="3", drawP95Ms="11"))
         ANDROID["validate"](rows, [True])
+        ANDROID["validate"](ordered_pages(rows, scroll=True), [True])
+        with self.assertRaises(RuntimeError):
+            ANDROID["validate"](ordered_pages(rows), [True])
         for offset, name, bad in ((-1, "durationMs", "-1"), (-3, "frames", "0"), (-4, "p95Ms", "99"),
                                   (-5, "restored", "false"), (-6, "reachedIndex", "0"), (-7, "iteration", "3")):
             broken = rows.copy()
@@ -83,6 +121,13 @@ class AndroidProfileTest(unittest.TestCase):
             rows.append(dict(stage="studio", step=step, ms="1", heapKiB="128", pssKiB="192",
                              **{key: str(value) for key, value in data.items()}))
         ANDROID["validate"](rows, [True])
+        role = dict(stage="studio", step="roleSearch", target="246801", heapKiB="100", pssKiB="101", ms="1")
+        ANDROID["validate"]([*rows, role], [True])
+        with patch.dict(os.environ, LAB_MODE="android-profile"):
+            ANDROID["validate_studio"]([*rows, role])
+            for extra in ([], [dict(role, target="240001")]):
+                with self.assertRaisesRegex(RuntimeError, "character search"):
+                    ANDROID["validate_studio"]([*rows, *extra])
         for step, key, bad in [
             ("seed", "bindings", "269999"), ("ready", "bindings", "400"), ("ready", "visible", "0"),
             ("page", "ms", "-1"), ("search", "target", "2"), ("character", "heapKiB", "0"),
@@ -92,6 +137,31 @@ class AndroidProfileTest(unittest.TestCase):
                 broken = [dict(r) for r in rows]
                 next(r for r in broken if r.get("step") == step)[key] = bad
                 ANDROID["validate"](broken, [True])
+
+    def test_local_failure_keeps_partial_counters_but_no_device_logs(self):
+        main = runpy.run_path(str(ROOT.parents[1] / "android-native/scripts/verify-history.py"))["main"]
+        rows = [dict(stage="device", sdk="27")]
+
+        @contextmanager
+        def collect(*_):
+            yield rows
+
+        with TemporaryDirectory() as tmp:
+            result = Path(tmp) / "counters.json"
+            args = ["verify-history.py", "--avd", "NuwaMock", "--serial", "emulator-5554",
+                    "--result", str(result), "--shape", "pairs"]
+            with patch.object(sys, "argv", args), patch.dict(
+                main.__globals__, check_device=lambda *_: "27", collect=collect
+            ), patch.object(subprocess, "check_output", return_value="INSTRUMENTATION_RESULT: shortMsg=private detail"), \
+                    redirect_stdout(StringIO()), self.assertRaisesRegex(RuntimeError, "private detail"):
+                main()
+            self.assertFalse(result.exists())
+            raw = (Path(tmp) / "counters.json.failed.json").read_text(encoding="utf-8")
+            self.assertNotIn("private detail", raw)
+            payload = json.loads(raw)
+            self.assertEqual(payload["status"], "failed")
+            self.assertEqual(payload["failedStep"], "instrumentation")
+            self.assertEqual(payload["results"], rows)
 
     def test_absent_or_skipped_test_is_not_success(self):
         xml = '<testsuite><testcase classname="{}" name="{}"><skipped/></testcase></testsuite>'.format(
@@ -134,8 +204,268 @@ class AndroidProfileTest(unittest.TestCase):
             with self.subTest(target=target), self.assertRaises(RuntimeError):
                 ANDROID["validate"]([r for r in sample_profile() if r.get(field) != target], [True])
 
+    def test_incomplete_timings_and_contradictory_counts(self):
+        for stage, key in (("cold", "coldMs"), ("uiCold", "readyMs"), ("finished", "pssKiB")):
+            rows = sample_profile()
+            del next(r for r in rows if r["stage"] == stage)[key]
+            with self.subTest(stage=stage), self.assertRaises(RuntimeError):
+                ANDROID["validate"](rows, [True])
+        with self.assertRaises(RuntimeError):
+            ANDROID["validate"]([dict(sample_profile()[1], docs="1"), *sample_profile()], [True])
+        with self.assertRaises(RuntimeError):
+            ANDROID["extract_markers"]("NW_SCALE stage=cold coldMs=99 coldMs=10")
+        ANDROID["validate"]([*sample_profile(), dict(stage="cold", pssKiB="100")], [True])
+
+    def test_new_page_sequences_are_ordered_and_legacy_actions_are_labelled(self):
+        legacy = sample_profile()
+        self.assertEqual(ANDROID["page_evidence"](legacy), "legacy_actions_only")
+        rows = ordered_pages(legacy)
+        ANDROID["validate"](rows, [True])
+        self.assertEqual(ANDROID["page_evidence"](rows), "ordered")
+        with patch.dict(os.environ, LAB_MODE="android-profile"), self.assertRaises(RuntimeError):
+            ANDROID["validate"](legacy, [True])
+        for field, value in (("ordinal", None), ("ordinal", "4"), ("action", "Previous"),
+                             ("modelMs", None), ("modelMs", "3"), ("rows", "255")):
+            broken = ordered_pages(legacy)
+            if value is None:
+                del broken[-2][field]
+            else:
+                broken[-2][field] = value
+            with self.subTest(field=field, value=value), self.assertRaises(RuntimeError):
+                ANDROID["validate"](broken, [True])
+        with self.assertRaises(RuntimeError):
+            ANDROID["validate"](rows[:-2] + rows[-1:], [True])
+        with self.assertRaises(RuntimeError):
+            ANDROID["validate"](rows[:-2] + rows[-2:][::-1], [True])
+
+    def test_android_status_and_suite_failures(self):
+        self.assertTrue(list(ANDROID["passed_cases"](android_xml())))
+        for xml in (android_xml("failed"), android_xml("alien"), android_xml("skipped"),
+                    android_xml().replace("<testsuite>", '<testsuite failures="1">')):
+            self.assertFalse(list(ANDROID["passed_cases"](xml)))
+
+    def test_android_sources_cannot_supply_each_others_missing_rows(self):
+        fn = ANDROID["collect_prefix"]
+        prefix = "gs://test-lab-offline/run/"
+        rows = sample_profile()
+        left, right = android_log(rows[:20]), android_log(rows[20:])
+        files = {prefix + "a/test_result.xml": android_xml(), prefix + "a/logcat": left,
+                 prefix + "b/logcat": right}
+        with patch.dict(fn.__globals__, storage=fake_storage(files)), self.assertRaisesRegex(RuntimeError, "directories"):
+            fn(prefix)
+        files[prefix + "a/instrumentation.results"] = files.pop(prefix + "b/logcat")
+        with patch.dict(fn.__globals__, storage=fake_storage(files)), self.assertRaisesRegex(RuntimeError, "streams"):
+            fn(prefix)
+        files[prefix + "a/logcat"] = android_log(rows)
+        with patch.dict(fn.__globals__, storage=fake_storage(files)):
+            ANDROID["validate"](*fn(prefix))
+        files[prefix + "a/test_result_1.xml"] = android_xml("failed")
+        with patch.dict(fn.__globals__, storage=fake_storage(files)), self.assertRaisesRegex(RuntimeError, "XML"):
+            fn(prefix)
+
+    @patch("time.sleep")
+    def test_android_partial_retry_is_never_merged(self, _sleep):
+        fn = ANDROID["collect_prefix"]
+        prefix = "gs://test-lab-offline/run/"
+        snapshots = iter([sample_profile()[:20]] + [sample_profile()[20:]] * 3)
+        def storage(op, path):
+            if op == "ls":
+                return prefix + "test_result.xml\n" + prefix + "logcat"
+            return android_xml() if path.endswith(".xml") else android_log(next(snapshots))
+        with patch.dict(fn.__globals__, storage=storage), self.assertRaises(RuntimeError):
+            ANDROID["validate"](*fn(prefix))
+
+    def test_inspect_enforces_original_profile_scroll_and_backup(self):
+        fn = ANDROID["inspect_previous_job"]
+        meta = dict(head_branch="test", name="Android 300k / Pixel 8 / API 34 / pairs",
+                    workflow_name="Nuwa Firebase Test Lab Stress Tests", run_id=777777, run_attempt=1,
+                    head_sha="a" * 40)
+        uri = "https://console.cloud.google.com/storage/browser/test-lab-offline/nuwa-scale/777777-1/shiba-pairs/"
+        for mode, missing in (("android-profile", "studio"), ("android-scroll", "uiScroll"),
+                              ("android-backup", "exportChecked")):
+            rows = ordered_pages(sample_profile(), scroll=mode == "android-scroll")
+            rows[0]["sdk"] = "34"
+            flags = ANDROID["mode_flags"](mode, "pairs")
+            legacy = "\n".join(f"2026-12-01T01:02:03.000Z   {k}: {v}" for k, v in flags.items())
+            for header in (f"  LAB_MODE: {mode}", legacy):
+                with self.subTest(mode=mode, header=header), \
+                     patch.dict(os.environ, GITHUB_REPOSITORY="test/repo", GITHUB_REF_NAME="test"), \
+                     patch.object(subprocess, "check_output", side_effect=[json.dumps(meta).encode(), b"",
+                         (header + "\n" + uri).encode()]), \
+                     patch.dict(fn.__globals__, collect_prefix=lambda _: (rows, [True])), \
+                     patch.object(Path, "write_text") as write, self.assertRaisesRegex(RuntimeError, missing):
+                    fn("888888")
+                write.assert_not_called()
+        device = next(d for d in ANDROID["matrix"]("android-profile") if d["id"] == "shiba")
+        for header in ("", "  SCROLL: false", "  LAB_MODE: android-profile\n  SCROLL: true",
+                       "  LAB_MODE: android-profile\n  LAB_MODE: android-scroll"):
+            with self.assertRaises(RuntimeError):
+                ANDROID["original_mode"](header, device)
+
+    def test_all_matrix_entries_recover_original_flags(self):
+        for mode in ANDROID["MODES"]:
+            for device in ANDROID["matrix"](mode):
+                flags = ANDROID["mode_flags"](mode, device["shape"])
+                legacy = "\n".join(f"2026-12-01T01:02:03.000Z   {k}: {v}" for k, v in flags.items())
+                with self.subTest(mode=mode, device=device["id"]):
+                    self.assertEqual(ANDROID["original_mode"](legacy, device), (mode, False))
+                    self.assertEqual(ANDROID["original_mode"](legacy + "\n  LAB_MODE: " + mode, device), (mode, True))
+
+    def test_current_debug_workflow_and_recovered_timeout_have_distinct_status(self):
+        prefix = "gs://test-lab-offline/nuwa-scale/777777-1/shiba-pairs/"
+        url = "https://console.cloud.google.com/storage/browser/" + prefix[5:]
+        rows = [r for r in ordered_pages(sample_profile()) if r["stage"] in ANDROID["STAGES"] | {"uiFrames"}
+                and r.get("iteration", "1") == "1"]
+        rows[0].update(sdk="34", build="debug", debuggable="true")
+        data = {prefix + "test_result.xml": android_xml(), prefix + "logcat": android_log(rows)}
+        fn = ANDROID["main"]
+        with patch.dict(os.environ, DEVICE_ID="shiba", DEVICE_API="34", GITHUB_SHA="a" * 40,
+                        LAB_MODE="android-scale", LAB_OUTCOME="success", RESULT_DIR="nuwa-scale/777777-1/shiba-pairs",
+                        **ANDROID["mode_flags"]("android-scale", "pairs")), \
+             patch.object(sys, "argv", ["collector", "synthetic"]), patch.object(Path, "mkdir"), \
+             patch.object(Path, "glob", return_value=[]), patch.object(Path, "read_text", return_value=url), \
+             patch.object(Path, "write_text") as write, patch.dict(fn.__globals__, storage=fake_storage(data)), \
+             redirect_stdout(StringIO()):
+            fn()
+            result = json.loads(write.call_args.args[0])
+            self.assertEqual(result["status"], "passed")
+            self.assertEqual(result["page_evidence"], "ordered")
+            self.assertEqual(len(result["passed"]), 1)
+        meta = dict(head_branch="test", name="Android 300k / Pixel 8 / API 34 / pairs",
+                    workflow_name="Nuwa Firebase Test Lab Stress Tests", run_id=777777, run_attempt=1,
+                    head_sha="a" * 40, conclusion="timed_out")
+        recovered = ANDROID["inspect_previous_job"]
+        with patch.dict(os.environ, GITHUB_REPOSITORY="test/repo", GITHUB_REF_NAME="test"), \
+             patch.object(subprocess, "check_output", side_effect=[json.dumps(meta).encode(), b"",
+                          ("  LAB_MODE: android-scale\n" + url).encode()]), \
+             patch.object(Path, "mkdir"), patch.object(Path, "write_text") as write, \
+             patch.dict(recovered.__globals__, storage=fake_storage(data)):
+            recovered("888888")
+            result = json.loads(write.call_args.args[0])
+            self.assertEqual(result["status"], "recovered")
+            self.assertEqual(result["sourceConclusion"], "timed_out")
+            self.assertEqual(result["lab_outcome"], "unknown")
+            self.assertTrue(result["target_xml_passed"])
+            self.assertFalse(result["passed"])
+
+    def test_failed_validation_or_cloud_step_cannot_publish_a_pass(self):
+        fn = ANDROID["main"]
+        for outcome, complete, should_pass in (("success", False, False), ("failure", True, False),
+                                               ("unknown", True, False), ("success", True, True)):
+            data = [r for r in sample_profile() if complete or r["stage"] != "indexState"]
+            with patch.dict(os.environ, DEVICE_ID="synthetic", GITHUB_SHA="a" * 40, LAB_OUTCOME=outcome), \
+                 patch.object(sys, "argv", ["collector", "synthetic"]), patch.object(Path, "mkdir"), \
+                 patch.object(Path, "glob", return_value=[]), patch.object(Path, "write_text") as write, \
+                 patch.dict(fn.__globals__, collect=lambda _: (data, [True])), redirect_stdout(StringIO()):
+                if should_pass:
+                    fn()
+                else:
+                    with self.assertRaises(SystemExit):
+                        fn()
+                report = json.loads(write.call_args.args[0])
+                self.assertTrue(report["target_xml_passed"])
+                self.assertEqual(bool(report["passed"]), should_pass)
+                self.assertEqual(report["status"], "passed" if should_pass else "failed")
+                self.assertEqual(bool(report["validation_error"]), not should_pass)
+
 
 class IOSMetricsTest(unittest.TestCase):
+    def setUp(self):
+        names = sorted(IOS["STRESS"] | {entry[0] for entry in IOS["PROFILES"].values()})
+        self.xml = "<testsuite>" + "".join(
+            f'<testcase name="{name}" status="run" time="45"/>' for name in names) + "</testsuite>"
+        self.bad = self.xml.replace('time="45"/>', 'time="45"><failure>synthetic</failure></testcase>', 1)
+        self.url = "https://console.cloud.google.com/storage/browser/test-lab-offline/2026-12-01_08:00:00.000_abc/"
+        self.prefix = "gs://test-lab-offline/2026-12-01_08:00:00.000_abc/"
+        lines = []
+        for profile, (_, chats, count) in IOS["PROFILES"].items():
+            for reopen in ("true", "false"):
+                extra = " jump_verified=1 jump_ui_ms=70"
+                if profile == "dense":
+                    extra += " common_body_hits=80 common_body_search_ms=16"
+                lines.append(f"[NUWA_SCALE] reopen={reopen} profile={profile} catalog=300000 full_chats={chats} "
+                             f"messages={count} title_hits=300000 catalog_workers=2 ready_ms=100 title_search_ms=20 "
+                             "search_ui_ms=15 open_ui_ms=50 launch_ms=60 welcome_wait_ms=40 catalog_read_decode_ms=12 "
+                             "verify_ms=4" + extra)
+        for name in names:
+            if name.startswith(("test05_", "test06_", "test07_")):
+                for metric in ("Clock Monotonic Time, s", "CPU Time (nuwa), s", "Memory Peak Physical (nuwa), kB"):
+                    lines.append(f"Test Case '-[NuwaUITests.StressTests {name}]' measured [{metric}] "
+                                 "average: 80.0, relative standard deviation: 4.0%")
+        self.log = "\n".join(lines)
+
+    def test_complete_ios_data_and_identical_repeated_lines(self):
+        fn = IOS["fetch"]
+        files = {self.prefix + "test_result.xml": self.xml, self.prefix + "xcodebuild_output.log": self.log}
+        with patch.dict(fn.__globals__, storage=fake_storage(files)):
+            xml, log = fn(self.url)
+        metrics, scale = IOS["parse_log"](log + "\n" + log)
+        IOS["verify"](IOS["parse_cases"](xml), scale)
+        IOS["verify_benchmarks"](metrics)
+        self.assertEqual(len(scale), 4)
+
+    def test_live_baseline_requires_a_visible_handled_jump(self):
+        cases = IOS["parse_cases"](self.xml)
+        _, scale = IOS["parse_log"](self.log)
+        legacy = [row.replace(" jump_verified=1 jump_ui_ms=70", "") if "profile=baseline" in row else row
+                  for row in scale]
+        IOS["verify"](cases, legacy)
+        with self.assertRaises(ValueError):
+            IOS["verify"](cases, legacy, require_baseline_jump=True)
+        IOS["verify"](cases, scale, require_baseline_jump=True)
+
+    def test_valid_ios_measurements_do_not_hide_cloud_failure(self):
+        fn = IOS["main"]
+        for code, expected in (("0", "passed"), ("10", "failed")):
+            args = ["collector", "tier1", "Test", "fixture", "18.3", code, "offline"]
+            with patch.dict(os.environ, GITHUB_SHA="a" * 40), patch.object(sys, "argv", args), \
+                 patch.object(Path, "read_text", return_value=self.url), patch.object(Path, "write_text") as write, \
+                 patch.dict(fn.__globals__, fetch=lambda _: (self.xml, self.log)), redirect_stdout(StringIO()), \
+                 self.assertRaises(SystemExit) as failure:
+                fn()
+            report = json.loads(write.call_args.args[0])
+            self.assertEqual(failure.exception.code, int(code))
+            self.assertEqual(report["status"], expected)
+            self.assertEqual(report["validation_status"], "passed")
+
+    def test_ios_failed_status_duplicate_case_and_conflicting_metrics(self):
+        metrics, scale = IOS["parse_log"](self.log)
+        for xml in (self.bad, self.xml.replace('status="run"', 'status="failed"', 1),
+                    self.xml.replace("<testsuite>", '<testsuite failures="1">')):
+            with self.assertRaises(ValueError):
+                IOS["verify"](IOS["parse_cases"](xml), scale)
+        cases = IOS["parse_cases"](self.xml)
+        with self.assertRaises(ValueError):
+            IOS["verify"](cases + cases[:1], scale)
+        with self.assertRaisesRegex(ValueError, "Conflicting"):
+            IOS["verify"](cases, scale + [scale[0].replace("ready_ms=100", "ready_ms=9999")])
+        with self.assertRaisesRegex(ValueError, "Duplicate"):
+            IOS["verify"](cases, [scale[0] + " catalog=300000", *scale[1:]])
+        with self.assertRaisesRegex(ValueError, "Conflicting"):
+            IOS["parse_log"](self.log + "\n" + self.log.replace("average: 80", "average: 90"))
+
+    def test_ios_fetch_never_overwrites_a_failed_xml_or_mixes_executions(self):
+        fn = IOS["fetch"]
+        files = {self.prefix + "test_result.xml": self.bad, self.prefix + "test_result_1.xml": self.xml,
+                 self.prefix + "xcodebuild_output.log": self.log}
+        with patch.dict(fn.__globals__, storage=fake_storage(files)), self.assertRaisesRegex(ValueError, "XML"):
+            fn(self.url)
+        del files[self.prefix + "test_result.xml"]
+        files[self.prefix + "another/xcodebuild_output.log"] = files.pop(self.prefix + "xcodebuild_output.log")
+        with patch.dict(fn.__globals__, storage=fake_storage(files)), self.assertRaisesRegex(ValueError, "directories"):
+            fn(self.url)
+
+    @patch("time.sleep")
+    def test_ios_retry_does_not_reuse_first_xml(self, _sleep):
+        fn = IOS["fetch"]
+        paths = iter(["test_result.xml"] + ["xcodebuild_output.log"] * 3)
+        def storage(op, path):
+            if op == "ls":
+                return self.prefix + next(paths)
+            return self.xml if path.endswith(".xml") else self.log
+        with patch.dict(fn.__globals__, storage=storage), self.assertRaisesRegex(ValueError, "four reads"):
+            fn(self.url)
+
     def test_incomplete_cpu_or_memory_measurements_do_not_pass(self):
         with self.assertRaises(ValueError):
             IOS["verify_benchmarks"]({})

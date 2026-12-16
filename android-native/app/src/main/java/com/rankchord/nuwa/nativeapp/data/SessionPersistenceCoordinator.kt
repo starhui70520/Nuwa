@@ -22,9 +22,9 @@ import java.util.concurrent.atomic.AtomicLong
  *    and are atomically rejected if any newer commit has occurred (or if a finalized commit is queued).
  * 2. **Zero lost saves on race**: drain re-arming never reads-and-rewrites stale entries into the map.
  * 3. **Zero silent write failure**: if disk persistence throws (lock/IO/OOM), the entry stays queued
- *    (unless superseded by a newer commit), retries with exponential backoff, and notifies [onPersistFailure].
+ *    (unless superseded by a newer commit), retries with exponential backoff, and notifies [onPersistError].
  * 4. **Read-your-writes consistency**: [peekLatestSession] returns any queued, in-flight, or retry-pending
- *    snapshot in O(1), and [runDbRead] / [runDbMutation] serialize cleanly onto the single writer dispatcher.
+ *    snapshot in O(1), and [runSerializedRead] / [runSerializedMutation] serialize cleanly onto the single writer dispatcher.
  * 5. **Guaranteed WAL checkpointing**: tracks [walDirty] across completed writes so background flushes
  *    always checkpoint dirty WAL frames into the main `.db` file even when the queue already drained.
  */
@@ -155,6 +155,7 @@ class SessionPersistenceCoordinator(
             pending.remove(id)
             retryBuffer.remove(id)
         }
+        clearFailureIfIdle()
     }
 
     @Synchronized
@@ -165,6 +166,15 @@ class SessionPersistenceCoordinator(
         deletedTombstoneSeq.clear()
         pending.clear()
         retryBuffer.clear()
+        clearFailureIfIdle()
+    }
+
+    /** A deletion may resolve the last failed write without another successful save. */
+    @Synchronized
+    private fun clearFailureIfIdle() {
+        if (!hasPendingOrFailedWrites() && consecutiveFailures.getAndSet(0L) > 0L) {
+            onPersistRecovered()
+        }
     }
 
     private fun deletedThrough(id: String) = deletedTombstoneSeq[id] ?: clearedThrough
@@ -308,6 +318,12 @@ class SessionPersistenceCoordinator(
         val entry = pending.remove(id) ?: return null
         if (deletedThrough(id) >= entry.commitSeq) return null
         if ((latestCommitSeq[id] ?: 0L) > entry.commitSeq) return null
+        // While this write is in SQLite, a foreground retry or a background flush can
+        // requeue a failed checkpoint from the same turn. Transfer retry ownership
+        // under the queue lock. On failure retainFailed keeps the replacement itself.
+        retryBuffer.computeIfPresent(id) { _, failed ->
+            if (entry.isAtLeastAsNewAs(failed)) null else failed
+        }
         inFlight[id] = entry
         return entry
     }
@@ -333,9 +349,6 @@ class SessionPersistenceCoordinator(
                     retryBuffer.computeIfPresent(k) { _, prev ->
                         if (entry.isAtLeastAsNewAs(prev)) null else prev
                     }
-                    if (retryBuffer.isEmpty() && pending.isEmpty() && consecutiveFailures.getAndSet(0L) > 0L) {
-                        onPersistRecovered()
-                    }
                 } catch (err: Throwable) {
                     val failCount = consecutiveFailures.incrementAndGet().toInt()
                     // Keep the unsaved session alive in `retryBuffer` (unless superseded by a newer snapshot)
@@ -345,6 +358,7 @@ class SessionPersistenceCoordinator(
                     scheduleBackoffRetry(failCount)
                 } finally {
                     inFlight.remove(k, entry)
+                    if (consecutiveFailures.get() > 0) clearFailureIfIdle()
                 }
             }
         }

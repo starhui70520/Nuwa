@@ -123,33 +123,34 @@ enum ScaleHistoryFixture {
     private static func verifyCounts(main: URL) throws {
         let index = main.deletingLastPathComponent().appendingPathComponent("nuwa_search_index.sqlite3")
 #if NUWA_STUDIO_LAB
-        let bodies = StudioScaleFixture.fullChats * 2
-        guard try count("SELECT count(*) FROM indexed_sessions WHERE message_count = 2", in: index)
-                == StudioScaleFixture.fullChats else { throw CocoaError(.fileReadCorruptFile) }
+        let fullChats = StudioScaleFixture.fullChats
+        let perChat = 2
+        let marker = "NUWA_STUDIO_SEED"
 #else
-        let bodies = sessionCount / chatStride * messagesPerChat
+        let fullChats = sessionCount / chatStride
+        let perChat = messagesPerChat
+        let marker = "NUWA_SCALE"
 #endif
+        let bodies = fullChats * perChat
+        // An intact index can outlive a missing body. Check the actual arrays, the
+        // first and last roles, and the number of title-only rows on both launches.
+        let payloads = """
+            SELECT CASE WHEN count(*) = \(sessionCount)
+              AND sum(CASE WHEN json_array_length(CAST(payload AS TEXT), '$.messages') = 0
+                AND json_type(CAST(payload AS TEXT), '$.messages') = 'array' THEN 1 ELSE 0 END)
+                = \(sessionCount - fullChats)
+              AND sum(CASE WHEN json_array_length(CAST(payload AS TEXT), '$.messages') = \(perChat)
+                AND json_extract(CAST(payload AS TEXT), '$.messages[0].role') = 'user'
+                AND json_extract(CAST(payload AS TEXT), '$.messages[\(perChat - 1)].role') = 'assistant'
+                THEN 1 ELSE 0 END) = \(fullChats) THEN 1 ELSE 0 END
+            FROM sessions
+            """
         guard try count("SELECT count(*) FROM session_catalog", in: main) == sessionCount,
-              try count("SELECT count(*) FROM sessions", in: main) == sessionCount,
+              try count(payloads, in: main) == 1,
+              try count("SELECT count(*) FROM indexed_sessions WHERE message_count = \(perChat)", in: index) == fullChats,
               try count("SELECT count(*) FROM search_docs WHERE role <> 0 AND active = 1", in: index) == bodies
         else { throw CocoaError(.fileReadCorruptFile) }
-        if isDense {
-            // The index and the durable payloads must independently agree. Checking
-            // only the total document count would accept empty or duplicated chats.
-            guard try count("SELECT count(*) FROM indexed_sessions WHERE message_count = 2", in: index) == sessionCount,
-                  try count("""
-                      SELECT count(*) FROM sessions
-                      WHERE json_array_length(CAST(payload AS TEXT), '$.messages') = 2
-                        AND json_extract(CAST(payload AS TEXT), '$.messages[0].role') = 'user'
-                        AND json_extract(CAST(payload AS TEXT), '$.messages[1].role') = 'assistant'
-                      """, in: main) == sessionCount
-            else { throw CocoaError(.fileReadCorruptFile) }
-        }
-#if NUWA_STUDIO_LAB
-        print("[NUWA_STUDIO_SEED] catalog=\(sessionCount) full_chats=\(StudioScaleFixture.fullChats) indexed_messages=\(bodies)")
-#else
-        print("[NUWA_SCALE] catalog=\(sessionCount) full_chats=\(sessionCount / chatStride) indexed_messages=\(bodies)")
-#endif
+        print("[\(marker)] catalog=\(sessionCount) full_chats=\(fullChats) indexed_messages=\(bodies)")
     }
 
     private static func count(_ sql: String, in url: URL) throws -> Int {

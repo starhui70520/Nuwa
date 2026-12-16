@@ -45,6 +45,7 @@ struct SessionSearchSnapshot: Sendable {
     ) -> SessionSearchSnapshot? {
         guard !Task.isCancelled else { return nil }
         let clauses = SearchTokenizer.parseQuery(query)?.clauses ?? []
+        let asciiNeedle = shortASCIINeedle(clauses)
         var offsets: [Int] = []
         var sections: [SessionBucketSlice] = []
         if !clauses.isEmpty {
@@ -54,7 +55,7 @@ struct SessionSearchSnapshot: Sendable {
                 for index in section.range {
                     if index.isMultiple(of: 128), Task.isCancelled { return nil }
                     let item = summaries[index]
-                    if bodyHits[item.id] != nil || SearchTokenizer.matchesAllClauses(item.title, clauses: clauses) {
+                    if bodyHits[item.id] != nil || matchesTitle(item.title, clauses: clauses, asciiNeedle: asciiNeedle) {
                         offsets.append(index)
                     }
                 }
@@ -68,6 +69,29 @@ struct SessionSearchSnapshot: Sendable {
             query: query, revision: revision, summaries: summaries, clauses: clauses,
             offsets: offsets, sections: sections, bodyHits: bodyHits
         )
+    }
+
+    /// Bound the cost of a byte scan. Longer or multiple terms keep the full
+    /// matcher, as do non-ASCII titles with normalization or grapheme rules.
+    private static func shortASCIINeedle(_ clauses: [String]) -> [UInt8]? {
+        guard clauses.count == 1, let clause = clauses.first,
+              (1...32).contains(clause.utf8.count),
+              clause.utf8.allSatisfy({ (0x21...0x7E).contains($0) }) else { return nil }
+        return Array(clause.utf8)
+    }
+
+    private static func matchesTitle(_ title: String, clauses: [String], asciiNeedle: [UInt8]?) -> Bool {
+        if let needle = asciiNeedle, title.utf8.allSatisfy({ $0 < 0x80 }),
+           let found = title.lowercased().utf8.withContiguousStorageIfAvailable({ bytes in
+               guard bytes.count >= needle.count else { return false }
+               for i in 0...(bytes.count - needle.count) where bytes[i] == needle[0] {
+                   if bytes[i...].starts(with: needle) { return true }
+               }
+               return false
+           }) {
+            return found
+        }
+        return SearchTokenizer.matchesAllClauses(title, clauses: clauses)
     }
 
     func rows(in requested: Range<Int>) -> [SessionRowBucket] {
