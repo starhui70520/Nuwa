@@ -71,6 +71,10 @@ class AndroidProfileTest(unittest.TestCase):
 
 
 class IOSMetricsTest(unittest.TestCase):
+    def test_incomplete_cpu_or_memory_measurements_do_not_pass(self):
+        with self.assertRaises(ValueError):
+            IOS["verify_benchmarks"]({})
+
     def test_failed_case_stays_failed_and_diagnostics_omit_raw_text(self):
         name = "test05_PerformanceBaseline1200TurnsAnd50kHistory"
         xml = '<testsuite><testcase name=""><failure>TEST_STATUS_UNSPECIFIED</failure></testcase></testsuite>'

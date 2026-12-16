@@ -1671,6 +1671,7 @@ struct SettingsView: View {
                     }
                     .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.92))
                     .accessibilityIdentifier("nuwa.settings.visualMode.\(mode.rawValue)")
+                    .accessibilityAddTraits(selected ? .isSelected : [])
                 }
             }
             .fixedSize(horizontal: true, vertical: false)

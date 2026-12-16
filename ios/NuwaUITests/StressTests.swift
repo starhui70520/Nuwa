@@ -220,11 +220,7 @@ final class StressTests: XCTestCase {
         // 1. Switch Visual Mode: visual (Liquid Glass) -> violent scroll -> smooth -> violent scroll -> auto.
         for mode in ["visual", "smooth", "auto"] {
             openSettings(drawerButton: drawerBtn)
-            let modeBtn = app.buttons["nuwa.settings.visualMode.\(mode)"]
-            if modeBtn.waitForExistence(timeout: 4) && modeBtn.isHittable {
-                modeBtn.tap()
-                assertAppAlive("Selected visual mode \(mode)")
-            }
+            chooseVisualMode(mode)
             closeSettingsAndDrawer(drawerButton: drawerBtn)
 
             XCTAssertTrue(timeline.waitForExistence(timeout: 10))
@@ -352,11 +348,7 @@ final class StressTests: XCTestCase {
 
         // 1. Enable alwaysExpandThinking and torture 1,200-turn violent scrolling + theme switches.
         openSettings(drawerButton: drawerBtn)
-        let expandToggle = app.switches["nuwa.settings.toggle.alwaysExpandThinking"]
-        if expandToggle.waitForExistence(timeout: 4) && expandToggle.isHittable {
-            expandToggle.tap()
-            assertAppAlive("Enabled alwaysExpandThinking toggle")
-        }
+        setThinkingExpanded(true)
         closeSettingsAndDrawer(drawerButton: drawerBtn)
 
         for themeId in ["dark", "light", "system"] {
@@ -375,10 +367,7 @@ final class StressTests: XCTestCase {
 
         // 3. Restore alwaysExpandThinking OFF.
         openSettings(drawerButton: drawerBtn)
-        if expandToggle.waitForExistence(timeout: 4) && expandToggle.isHittable {
-            expandToggle.tap()
-            assertAppAlive("Restored alwaysExpandThinking toggle")
-        }
+        setThinkingExpanded(false)
         closeSettingsAndDrawer(drawerButton: drawerBtn)
     }
 
@@ -545,10 +534,7 @@ final class StressTests: XCTestCase {
 
         if forceVisualLiquidGlass {
             openSettings(drawerButton: drawerBtn)
-            let visualBtn = app.buttons["nuwa.settings.visualMode.visual"]
-            if visualBtn.waitForExistence(timeout: 4) && visualBtn.isHittable {
-                visualBtn.tap()
-            }
+            chooseVisualMode("visual")
             closeSettingsAndDrawer(drawerButton: drawerBtn)
         } else {
             // Brief settle before attaching XCTCPUMetric on iOS 18.3 to avoid Apple's MetricMeasurement
@@ -572,45 +558,74 @@ final class StressTests: XCTestCase {
             timeline.swipeUp(velocity: .fast)
             timeline.swipeUp(velocity: .fast)
 
-            // 2. Open 50,000-session drawer & switch to 600-turn mega session #1, then switch back to #0.
-            openDrawerIfNeeded(drawerButton: drawerBtn, context: "benchmark switch #1")
-            let rows = app.buttons.matching(identifier: "nuwa.drawer.sessionRow")
-            if rows.element(boundBy: 1).waitForExistence(timeout: 6) && rows.element(boundBy: 1).isHittable {
-                rows.element(boundBy: 1).tap()
-            } else if rows.element(boundBy: 0).exists {
-                rows.element(boundBy: 0).tap()
-            }
-            _ = timeline.waitForExistence(timeout: 8)
+            // A visible timeline alone can still belong to the previous session.
+            self.openBenchmarkSession("第二卷·深海档案馆600轮·150图设定集", drawer: drawerBtn)
             timeline.swipeDown(velocity: .fast)
+            self.openBenchmarkSession("长篇连载《潮汐钟楼》1200轮·500图极限卷", drawer: drawerBtn)
 
-            openDrawerIfNeeded(drawerButton: drawerBtn, context: "benchmark switch #0")
-            if rows.element(boundBy: 0).waitForExistence(timeout: 6) && rows.element(boundBy: 0).isHittable {
-                rows.element(boundBy: 0).tap()
-            }
-            _ = timeline.waitForExistence(timeout: 8)
-
-            // 3. Open & dismiss 12-span Context Memory sheet.
-            if contextBtn.waitForExistence(timeout: 4) && contextBtn.isHittable {
-                contextBtn.tap()
-                let closeBtn = app.buttons["nuwa.contextSheet.closeButton"]
-                if closeBtn.waitForExistence(timeout: 4) {
-                    closeBtn.tap()
-                }
-            }
+            // Include the memory sheet in every iteration, including on a small display.
+            XCTAssertTrue(self.waitForVisibleButton(contextBtn), "Missing context menu after switching back")
+            contextBtn.tap()
+            let closeBtn = self.app.buttons["nuwa.contextSheet.closeButton"]
+            XCTAssertTrue(self.waitForVisibleButton(closeBtn), "Missing context memory sheet")
+            closeBtn.tap()
+            self.assertDismissed(closeBtn, "Context memory sheet stayed open")
         }
 
         if forceVisualLiquidGlass {
             openSettings(drawerButton: drawerBtn)
-            let autoBtn = app.buttons["nuwa.settings.visualMode.auto"]
-            if autoBtn.waitForExistence(timeout: 4) && autoBtn.isHittable {
-                autoBtn.tap()
-            }
+            chooseVisualMode("auto")
             closeSettingsAndDrawer(drawerButton: drawerBtn)
         }
         assertAppAlive("Post performance benchmark (forceVisual=\(forceVisualLiquidGlass))")
     }
 
     // MARK: - Helpers
+
+    private func openBenchmarkSession(_ title: String, drawer: XCUIElement) {
+        openDrawerIfNeeded(drawerButton: drawer, context: "benchmark session switch")
+        let row = app.buttons.matching(identifier: "nuwa.drawer.sessionRow")
+            .matching(NSPredicate(format: "label CONTAINS %@", title)).firstMatch
+        XCTAssertTrue(benchmarkReady { row.exists && row.isHittable }, "Target pinned session missing")
+        row.tap()
+        let header = app.staticTexts.matching(identifier: "nuwa.header.title")
+            .matching(NSPredicate(format: "label == %@", title)).firstMatch
+        XCTAssertTrue(header.waitForExistence(timeout: 12), "Opened a different session")
+        XCTAssertTrue(app.collectionViews["nuwa.timeline.collectionView"].waitForExistence(timeout: 12))
+    }
+
+    private func benchmarkReady(_ ready: () -> Bool) -> Bool {
+        let end = ProcessInfo.processInfo.systemUptime + 8
+        repeat {
+            if ready() { return true }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.10))
+        } while ProcessInfo.processInfo.systemUptime < end
+        return false
+    }
+
+    private func revealSetting(_ control: XCUIElement) {
+        for _ in 0..<5 {
+            if control.exists && control.isHittable { return }
+            app.swipeUp()
+        }
+        XCTAssertTrue(waitForVisibleButton(control), "Required benchmark setting unavailable")
+    }
+
+    private func chooseVisualMode(_ mode: String) {
+        let button = app.buttons["nuwa.settings.visualMode.\(mode)"]
+        revealSetting(button)
+        button.tap()
+        XCTAssertTrue(benchmarkReady { button.exists && button.isSelected }, "Visual mode not selected")
+    }
+
+    private func setThinkingExpanded(_ enabled: Bool) {
+        let control = app.switches.matching(identifier: "nuwa.settings.toggle.alwaysExpandThinking").firstMatch
+        revealSetting(control)
+        let expected = enabled ? "1" : "0"
+        if (control.value as? String) != expected { control.tap() }
+        XCTAssertTrue(benchmarkReady { control.exists && (control.value as? String) == expected },
+                      "Thinking toggle did not change")
+    }
 
     private func openSettings(drawerButton: XCUIElement) {
         openDrawerIfNeeded(drawerButton: drawerButton, context: "openSettings")

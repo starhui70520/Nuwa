@@ -89,6 +89,15 @@ def verify(cases, scale):
         raise ValueError(f"Incomplete initial launch and process reopen results: {sorted(seen)}")
 
 
+def verify_benchmarks(metrics):
+    for name in sorted(STRESS):
+        if not name.startswith(("test05_", "test06_", "test07_")):
+            continue
+        for metric in ("Clock Monotonic Time, s", "CPU Time (nuwa), s", "Memory Peak Physical (nuwa), kB"):
+            if metrics.get(name, {}).get(metric, {}).get("avg", 0) <= 0:
+                raise ValueError(f"Missing {metric} for {name}")
+
+
 def storage(*args):
     return subprocess.run(
         ["gcloud", "storage", *args], capture_output=True, text=True, errors="replace", check=True, timeout=90,
@@ -162,6 +171,10 @@ def diagnostics(xml, log):
     cases = parse_cases(xml)
     signals = {
         "timeout": r"timed? ?out|timeout exceeded|time limit exceeded",
+        "metricEngine": r"MXMMetric|MetricKit|willStartAtEstimatedTime|failed to start measuring",
+        "appLaunch": r"failed to launch|launch.*timed? ?out",
+        "accessibility": r"failed to get.*snapshot|accessibility.*timed? ?out|failed to scroll to visible",
+        "executionAllowance": r"time allowance|exceeded.*time limit|execution time.*exceeded",
         "runner": r"test runner (?:exited|crashed)|lost connection|connection (?:was )?invalidated|test runner failed",
         "restart": r"restarting after|retrying test|restart(?:ing)? test runner",
         "memory": r"jetsam|memory pressure|memory limit|memory warning|resource type memory",
@@ -185,7 +198,7 @@ def diagnostics(xml, log):
             counters = categories.setdefault(active, {})
             for flag in flags:
                 counters[flag] = counters.get(flag, 0) + 1
-            where = re.search(r"\b(?:StressTests|HistoryScaleTests)\.swift:(\d{1,5})\b", line)
+            where = re.search(r"\b(?:StressTests|ScaleHistoryUITests)\.swift:(\d{1,5})\b", line)
             if where:
                 counters.setdefault("lines", set()).add(int(where[1]))
         if case and case[2] != "started":
@@ -222,6 +235,7 @@ def main():
         metrics, scale = parse_log(log)
         cases = parse_cases(xml)
         verify(cases, scale)
+        verify_benchmarks(metrics)
     except (ValueError, KeyError, ET.ParseError) as exc:
         error = str(exc)
     report = {
