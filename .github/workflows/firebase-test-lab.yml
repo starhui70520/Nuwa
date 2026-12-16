@@ -392,6 +392,10 @@ jobs:
     timeout-minutes: 70
 
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
       - name: Download ios-tests.zip
         uses: actions/download-artifact@v4
         with:
@@ -441,72 +445,9 @@ jobs:
           FTL_EXIT=${PIPESTATUS[0]}
           set -e
 
-          GCS_BROWSER_URL=$(grep -Eo 'https://console\.developers\.google\.com/storage/browser/[^]]+' "${RUNNER_TEMP}/ftl_run.log" | head -n 1 || true)
-          CONSOLE_URL=$(grep -Eo 'https://console\.firebase\.google\.com/project/[^ ]+' "${RUNNER_TEMP}/ftl_run.log" | head -n 1 || true)
-          XML_OUT="${RUNNER_TEMP}/junit.xml"
-          LOG_OUT="${RUNNER_TEMP}/xcodebuild.log"
-          : > "${XML_OUT}"
-          : > "${LOG_OUT}"
-
-          if [ -n "$GCS_BROWSER_URL" ]; then
-            GCS_PATH="gs://${GCS_BROWSER_URL#https://console.developers.google.com/storage/browser/}"
-            for XML_OBJ in $(gcloud storage ls "${GCS_PATH}**/test_result_*.xml" 2>/dev/null || true); do
-              gcloud storage cat "${XML_OBJ}" > "${XML_OUT}" || true
-            done
-            for LOG_OBJ in $(gcloud storage ls "${GCS_PATH}**/xcodebuild_output.log" 2>/dev/null || true); do
-              gcloud storage cat "${LOG_OBJ}" > "${LOG_OUT}" || true
-              echo "--- Test Cases & Performance Metrics ---"
-              grep -E "NUWA_SCALE|Test Case '|measured \[|Assertion Failure|error: -\[" "${LOG_OUT}" || true
-            done
-          fi
-
-          python3 - "${TIER_KEY}" "${TIER_LABEL}" "${MODEL_ID}" "${OS_VERSION}" "${FTL_EXIT}" "${CONSOLE_URL}" "${XML_OUT}" "${LOG_OUT}" <<'PY'
-          import json, re, sys, xml.etree.ElementTree as ET
-          tier_key, tier_label, model, version, exit_code, console_url, xml_path, log_path = sys.argv[1:9]
-          cases = []
-          try:
-              tree = ET.parse(xml_path)
-              for tc in tree.findall(".//testcase"):
-                  fail = next((e for e in tc if e.tag in ("failure", "error", "skipped")), None)
-                  cases.append({
-                      "name": tc.attrib.get("name", ""),
-                      "time": float(tc.attrib.get("time", "0") or 0),
-                      "passed": fail is None,
-                      "failure": (fail.text or "").strip() if fail is not None else "",
-                  })
-          except Exception:
-              pass
-          metrics = {}
-          scale = []
-          try:
-              text = open(log_path, encoding="utf-8", errors="replace").read()
-              scale = [line.split("[NUWA_SCALE]", 1)[1].strip()[:250] for line in text.splitlines() if "[NUWA_SCALE]" in line]
-              pat = re.compile(r"Test Case '-\[NuwaUITests\.StressTests ([^\]]+)\]' measured \[([^\]]+)\] average: ([-0-9.]+), relative standard deviation: ([-0-9.]+)%")
-              for m in pat.finditer(text):
-                  tc_name, metric_name, avg, rsd = m.group(1), m.group(2), float(m.group(3)), float(m.group(4))
-                  metrics.setdefault(tc_name, {})[metric_name] = {"avg": avg, "rsd": rsd}
-          except Exception:
-              pass
-          out = {
-              "tier_key": tier_key,
-              "tier_label": tier_label,
-              "model": model,
-              "version": version,
-              "exit_code": int(exit_code),
-              "console_url": console_url,
-              "cases": cases,
-              "metrics": metrics,
-              "scale": scale,
-          }
-          with open(f"metrics-{tier_key}.json", "w", encoding="utf-8") as f:
-              json.dump(out, f, ensure_ascii=False, indent=2)
-          if len(cases) < 9 or not all(case["passed"] for case in cases) or not any(
-              "testDiskSearchAndColdReopen300kSessions300kMessages" in case["name"] for case in cases
-          ):
-              raise SystemExit("Incomplete or failed XCUITest result. See tier metrics.")
-          PY
-
-          exit "${FTL_EXIT}"
+          python3 .github/scripts/firebase-ios-metrics.py \
+            "${TIER_KEY}" "${TIER_LABEL}" "${MODEL_ID}" "${OS_VERSION}" \
+            "${FTL_EXIT}" "${RUNNER_TEMP}/ftl_run.log"
 
       - name: Upload Tier 1 metrics
         if: always()
@@ -515,7 +456,7 @@ jobs:
           name: metrics-tier1
           path: metrics-tier1.json
           retention-days: 7
-          if-no-files-found: ignore
+          if-no-files-found: error
 
   tier2-downgrade-4gb-ios18:
     name: "Tier 2 (Downgrade 4GB): iPhone SE 3 / iOS 18.4"
@@ -525,6 +466,10 @@ jobs:
     timeout-minutes: 70
 
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
       - name: Download ios-tests.zip
         uses: actions/download-artifact@v4
         with:
@@ -560,72 +505,9 @@ jobs:
           FTL_EXIT=${PIPESTATUS[0]}
           set -e
 
-          GCS_BROWSER_URL=$(grep -Eo 'https://console\.developers\.google\.com/storage/browser/[^]]+' "${RUNNER_TEMP}/ftl_run.log" | head -n 1 || true)
-          CONSOLE_URL=$(grep -Eo 'https://console\.firebase\.google\.com/project/[^ ]+' "${RUNNER_TEMP}/ftl_run.log" | head -n 1 || true)
-          XML_OUT="${RUNNER_TEMP}/junit.xml"
-          LOG_OUT="${RUNNER_TEMP}/xcodebuild.log"
-          : > "${XML_OUT}"
-          : > "${LOG_OUT}"
-
-          if [ -n "$GCS_BROWSER_URL" ]; then
-            GCS_PATH="gs://${GCS_BROWSER_URL#https://console.developers.google.com/storage/browser/}"
-            for XML_OBJ in $(gcloud storage ls "${GCS_PATH}**/test_result_*.xml" 2>/dev/null || true); do
-              gcloud storage cat "${XML_OBJ}" > "${XML_OUT}" || true
-            done
-            for LOG_OBJ in $(gcloud storage ls "${GCS_PATH}**/xcodebuild_output.log" 2>/dev/null || true); do
-              gcloud storage cat "${LOG_OBJ}" > "${LOG_OUT}" || true
-              echo "--- Test Cases & Performance Metrics ---"
-              grep -E "NUWA_SCALE|Test Case '|measured \[|Assertion Failure|error: -\[" "${LOG_OUT}" || true
-            done
-          fi
-
-          python3 - "${TIER_KEY}" "${TIER_LABEL}" "${MODEL_ID}" "${OS_VERSION}" "${FTL_EXIT}" "${CONSOLE_URL}" "${XML_OUT}" "${LOG_OUT}" <<'PY'
-          import json, re, sys, xml.etree.ElementTree as ET
-          tier_key, tier_label, model, version, exit_code, console_url, xml_path, log_path = sys.argv[1:9]
-          cases = []
-          try:
-              tree = ET.parse(xml_path)
-              for tc in tree.findall(".//testcase"):
-                  fail = next((e for e in tc if e.tag in ("failure", "error", "skipped")), None)
-                  cases.append({
-                      "name": tc.attrib.get("name", ""),
-                      "time": float(tc.attrib.get("time", "0") or 0),
-                      "passed": fail is None,
-                      "failure": (fail.text or "").strip() if fail is not None else "",
-                  })
-          except Exception:
-              pass
-          metrics = {}
-          scale = []
-          try:
-              text = open(log_path, encoding="utf-8", errors="replace").read()
-              scale = [line.split("[NUWA_SCALE]", 1)[1].strip()[:250] for line in text.splitlines() if "[NUWA_SCALE]" in line]
-              pat = re.compile(r"Test Case '-\[NuwaUITests\.StressTests ([^\]]+)\]' measured \[([^\]]+)\] average: ([-0-9.]+), relative standard deviation: ([-0-9.]+)%")
-              for m in pat.finditer(text):
-                  tc_name, metric_name, avg, rsd = m.group(1), m.group(2), float(m.group(3)), float(m.group(4))
-                  metrics.setdefault(tc_name, {})[metric_name] = {"avg": avg, "rsd": rsd}
-          except Exception:
-              pass
-          out = {
-              "tier_key": tier_key,
-              "tier_label": tier_label,
-              "model": model,
-              "version": version,
-              "exit_code": int(exit_code),
-              "console_url": console_url,
-              "cases": cases,
-              "metrics": metrics,
-              "scale": scale,
-          }
-          with open(f"metrics-{tier_key}.json", "w", encoding="utf-8") as f:
-              json.dump(out, f, ensure_ascii=False, indent=2)
-          if len(cases) < 9 or not all(case["passed"] for case in cases) or not any(
-              "testDiskSearchAndColdReopen300kSessions300kMessages" in case["name"] for case in cases
-          ):
-              raise SystemExit("Incomplete or failed XCUITest result. See tier metrics.")
-          PY
-
-          exit "${FTL_EXIT}"
+          python3 .github/scripts/firebase-ios-metrics.py \
+            "${TIER_KEY}" "${TIER_LABEL}" "${MODEL_ID}" "${OS_VERSION}" \
+            "${FTL_EXIT}" "${RUNNER_TEMP}/ftl_run.log"
 
       - name: Upload Tier 2 metrics
         if: always()
@@ -634,7 +516,7 @@ jobs:
           name: metrics-tier2
           path: metrics-tier2.json
           retention-days: 7
-          if-no-files-found: ignore
+          if-no-files-found: error
 
   tier3-extreme-4gb-ios26:
     name: "Tier 3 (Extreme 4GB + iOS 26): iPhone SE 3 / iOS 26.3"
@@ -644,6 +526,10 @@ jobs:
     timeout-minutes: 70
 
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
       - name: Download ios-tests.zip
         uses: actions/download-artifact@v4
         with:
@@ -679,72 +565,9 @@ jobs:
           FTL_EXIT=${PIPESTATUS[0]}
           set -e
 
-          GCS_BROWSER_URL=$(grep -Eo 'https://console\.developers\.google\.com/storage/browser/[^]]+' "${RUNNER_TEMP}/ftl_run.log" | head -n 1 || true)
-          CONSOLE_URL=$(grep -Eo 'https://console\.firebase\.google\.com/project/[^ ]+' "${RUNNER_TEMP}/ftl_run.log" | head -n 1 || true)
-          XML_OUT="${RUNNER_TEMP}/junit.xml"
-          LOG_OUT="${RUNNER_TEMP}/xcodebuild.log"
-          : > "${XML_OUT}"
-          : > "${LOG_OUT}"
-
-          if [ -n "$GCS_BROWSER_URL" ]; then
-            GCS_PATH="gs://${GCS_BROWSER_URL#https://console.developers.google.com/storage/browser/}"
-            for XML_OBJ in $(gcloud storage ls "${GCS_PATH}**/test_result_*.xml" 2>/dev/null || true); do
-              gcloud storage cat "${XML_OBJ}" > "${XML_OUT}" || true
-            done
-            for LOG_OBJ in $(gcloud storage ls "${GCS_PATH}**/xcodebuild_output.log" 2>/dev/null || true); do
-              gcloud storage cat "${LOG_OBJ}" > "${LOG_OUT}" || true
-              echo "--- Test Cases & Performance Metrics ---"
-              grep -E "NUWA_SCALE|Test Case '|measured \[|Assertion Failure|error: -\[" "${LOG_OUT}" || true
-            done
-          fi
-
-          python3 - "${TIER_KEY}" "${TIER_LABEL}" "${MODEL_ID}" "${OS_VERSION}" "${FTL_EXIT}" "${CONSOLE_URL}" "${XML_OUT}" "${LOG_OUT}" <<'PY'
-          import json, re, sys, xml.etree.ElementTree as ET
-          tier_key, tier_label, model, version, exit_code, console_url, xml_path, log_path = sys.argv[1:9]
-          cases = []
-          try:
-              tree = ET.parse(xml_path)
-              for tc in tree.findall(".//testcase"):
-                  fail = next((e for e in tc if e.tag in ("failure", "error", "skipped")), None)
-                  cases.append({
-                      "name": tc.attrib.get("name", ""),
-                      "time": float(tc.attrib.get("time", "0") or 0),
-                      "passed": fail is None,
-                      "failure": (fail.text or "").strip() if fail is not None else "",
-                  })
-          except Exception:
-              pass
-          metrics = {}
-          scale = []
-          try:
-              text = open(log_path, encoding="utf-8", errors="replace").read()
-              scale = [line.split("[NUWA_SCALE]", 1)[1].strip()[:250] for line in text.splitlines() if "[NUWA_SCALE]" in line]
-              pat = re.compile(r"Test Case '-\[NuwaUITests\.StressTests ([^\]]+)\]' measured \[([^\]]+)\] average: ([-0-9.]+), relative standard deviation: ([-0-9.]+)%")
-              for m in pat.finditer(text):
-                  tc_name, metric_name, avg, rsd = m.group(1), m.group(2), float(m.group(3)), float(m.group(4))
-                  metrics.setdefault(tc_name, {})[metric_name] = {"avg": avg, "rsd": rsd}
-          except Exception:
-              pass
-          out = {
-              "tier_key": tier_key,
-              "tier_label": tier_label,
-              "model": model,
-              "version": version,
-              "exit_code": int(exit_code),
-              "console_url": console_url,
-              "cases": cases,
-              "metrics": metrics,
-              "scale": scale,
-          }
-          with open(f"metrics-{tier_key}.json", "w", encoding="utf-8") as f:
-              json.dump(out, f, ensure_ascii=False, indent=2)
-          if len(cases) < 9 or not all(case["passed"] for case in cases) or not any(
-              "testDiskSearchAndColdReopen300kSessions300kMessages" in case["name"] for case in cases
-          ):
-              raise SystemExit("Incomplete or failed XCUITest result. See tier metrics.")
-          PY
-
-          exit "${FTL_EXIT}"
+          python3 .github/scripts/firebase-ios-metrics.py \
+            "${TIER_KEY}" "${TIER_LABEL}" "${MODEL_ID}" "${OS_VERSION}" \
+            "${FTL_EXIT}" "${RUNNER_TEMP}/ftl_run.log"
 
       - name: Upload Tier 3 metrics
         if: always()
@@ -753,7 +576,7 @@ jobs:
           name: metrics-tier3
           path: metrics-tier3.json
           retention-days: 7
-          if-no-files-found: ignore
+          if-no-files-found: error
 
   downgrade-report:
     name: Cross-Tier Degradation Summary Report
@@ -771,18 +594,19 @@ jobs:
 
       - name: Generate side-by-side downgrade benchmark report
         shell: bash
+        env:
+          MODE: ${{ inputs.run_mode }}
         run: |
           python3 - <<'PY' | tee -a "${GITHUB_STEP_SUMMARY}"
-          import glob, json
+          import glob, json, os
 
           files = sorted(glob.glob("tier-metrics/metrics-tier*.json"))
           print("## iOS Progressive Downgrade Extreme Stress Report")
           print("")
-          print("Workload: **1,200 turns (2,400 msgs) + 500 distinct 1600×1200 images + 240 files + 600-turn/150-img secondary session + 50,000 archive sessions**, plus a separate **300,000-row disk catalog and 300,000 messages** reopened in a second process.")
+          print("Memory and CPU cover 1,200 turns, 500 images, 240 files, a secondary 600-turn chat and 50,000 archive sessions. The two independent 300,000-session fixtures measure initial launch, process reopen and search on 300,000 and 600,000 messages.")
           print("")
           if not files:
-              print("_No tier metric artifacts produced._")
-              raise SystemExit(0)
+              raise SystemExit("No tier metric artifacts produced.")
 
           rows = [json.load(open(f, encoding="utf-8")) for f in files]
           print("| Tier | Device / OS | Pass/Total | Auto Peak RAM | Auto CPU | Forced Visual RAM | Forced Visual CPU | Always-Expand RAM | Always-Expand CPU | Report |")
@@ -802,7 +626,7 @@ jobs:
                   return f"{v:.2f} s" if isinstance(v, (int, float)) else "-"
               url = r.get("console_url") or ""
               link = f"[Console]({url})" if url else "-"
-              status_icon = "✅" if r.get("exit_code") == 0 else "❌"
+              status_icon = "✅" if r.get("exit_code") == 0 and not r.get("validation_error") else "❌"
               print(
                   f"| {status_icon} {r['tier_label']} | `{r['model']} / {r['version']}` | {passed}/{total} | "
                   f"{fmt_mb(m_auto, 'Memory Peak Physical (nuwa), kB')} | {fmt_s(m_auto, 'CPU Time (nuwa), s')} | "
@@ -810,11 +634,26 @@ jobs:
                   f"{fmt_mb(m_expand, 'Memory Peak Physical (nuwa), kB')} | {fmt_s(m_expand, 'CPU Time (nuwa), s')} | {link} |"
               )
           print("")
+          print("| Tier | Profile | Open | Ready ms | Read and decode ms | Title ms | Common body ms | Rare body ms | Open chat ms | Jump ms |")
+          print("| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
           for r in rows:
+              for sample in r["scale"]:
+                  d = dict(item.split("=", 1) for item in sample.split())
+                  parts = [r["tier_label"], d["profile"], "reopen" if d["reopen"] == "true" else "first"]
+                  parts.extend(d.get(k, "-") for k in ("ready_ms", "catalog_read_decode_ms", "title_search_ms",
+                               "common_body_search_ms", "search_ui_ms", "open_ui_ms", "jump_ui_ms"))
+                  print("| " + " | ".join(parts) + " |")
+          print("")
+          for r in rows:
+              if r.get("validation_error"):
+                  print(f"**{r['tier_label']}** {r['validation_error']}")
               fails = [c for c in (r.get("cases") or []) if not c.get("passed")]
               if fails:
                   print(f"### Failures in {r['tier_label']}")
                   for f in fails:
                       print(f"- `{f['name']}` ({f['time']:.1f}s): {f['failure']}")
                   print("")
+          expected = {"tier1"} if os.environ["MODE"] == "single-device" else {"tier1", "tier2", "tier3"}
+          if {r["tier_key"] for r in rows} != expected or any(r["exit_code"] or r.get("validation_error") for r in rows):
+              raise SystemExit("Incomplete or failed physical device measurements.")
           PY

@@ -29,6 +29,7 @@ struct ScaleStartupTrace: Sendable {
 
 /// Each XCUITest run has an isolated directory. A cold launch uses the same UUID.
 enum ScaleHistoryFixture {
+    static let isDense = ProcessInfo.processInfo.arguments.contains("-NUWA_SCALE_DENSE")
     static let storeURL: URL? = {
         let args = ProcessInfo.processInfo.arguments
         guard args.contains("-NUWA_UI_TEST_STRESS"),
@@ -36,17 +37,18 @@ enum ScaleHistoryFixture {
               args.indices.contains(key + 1),
               let run = UUID(uuidString: args[key + 1])
         else { return nil }
+        let prefix = isDense ? "Nuwa-Scale-Dense" : "Nuwa-Scale"
         return FileManager.default.temporaryDirectory
-            .appendingPathComponent("Nuwa-Scale-\(run.uuidString)", isDirectory: true)
+            .appendingPathComponent("\(prefix)-\(run.uuidString)", isDirectory: true)
             .appendingPathComponent("sessions.json")
     }()
 
     static let sessionCount = 300_000
-    private static let messagesPerChat = 100
-    private static let chatStride = 100
+    private static let messagesPerChat = isDense ? 2 : 100
+    private static let chatStride = isDense ? 1 : 100
 
-    /// 297,000 title-only records + 3,000 complete conversations (300,000 messages).
-    /// The latter are distributed across the whole catalog, not concentrated at the head.
+    /// Baseline spreads 3,000 complete 100-message chats among 297,000 title-only
+    /// records. Dense uses 300,000 complete user/assistant pairs in its own database.
     static func prepareIfNeeded(at url: URL, phase: ((String) -> Void)? = nil) throws {
         guard url == storeURL else { throw CocoaError(.fileWriteNoPermission) }
         let main = url.deletingPathExtension().appendingPathExtension("sqlite3")
@@ -79,10 +81,13 @@ enum ScaleHistoryFixture {
                         chat.messages.reserveCapacity(messagesPerChat)
                         for j in 0..<messagesPerChat {
                             let text: String
-                            if i == 299_999 && j == 99 {
+                            if i == 299_999 && j == messagesPerChat - 1 {
                                 text = "归档星图 997534128"
-                            } else if i == 99_999 && j == 99 {
+                            } else if i == 99_999 && j == messagesPerChat - 1 {
                                 text = "海岛航线 884219756"
+                            } else if isDense && j == 0 {
+                                // A shared body-only term, outside the numeric title range.
+                                text = "核验 781260 条目 \(i)"
                             } else {
                                 text = j.isMultiple(of: 2) ? "检查章节 \(j / 2)" : "记录 \(i) 的历史剧情"
                             }
@@ -98,7 +103,7 @@ enum ScaleHistoryFixture {
                 // A new writer has no previous revisions to delete. Never run fixture
                 // batches through the live persistence instance or the user database.
                 try ChatHistoryPersistence().save(batch, revisions: [:], legacyURL: url)
-                let full = batch.filter { !$0.messages.isEmpty }
+                let full = isDense ? batch : batch.filter { !$0.messages.isEmpty }
                 guard try index.indexSessionsIncrementalSync(full) == full.count * (messagesPerChat + 1) else {
                     throw CocoaError(.fileWriteUnknown)
                 }
@@ -113,6 +118,18 @@ enum ScaleHistoryFixture {
               try count("SELECT count(*) FROM sessions", in: main) == sessionCount,
               try count("SELECT count(*) FROM search_docs WHERE role <> 0 AND active = 1", in: index) == bodies
         else { throw CocoaError(.fileReadCorruptFile) }
+        if isDense {
+            // The index and the durable payloads must independently agree. Checking
+            // only the total document count would accept empty or duplicated chats.
+            guard try count("SELECT count(*) FROM indexed_sessions WHERE message_count = 2", in: index) == sessionCount,
+                  try count("""
+                      SELECT count(*) FROM sessions
+                      WHERE json_array_length(CAST(payload AS TEXT), '$.messages') = 2
+                        AND json_extract(CAST(payload AS TEXT), '$.messages[0].role') = 'user'
+                        AND json_extract(CAST(payload AS TEXT), '$.messages[1].role') = 'assistant'
+                      """, in: main) == sessionCount
+            else { throw CocoaError(.fileReadCorruptFile) }
+        }
         print("[NUWA_SCALE] catalog=\(sessionCount) full_chats=\(sessionCount / chatStride) indexed_messages=\(bodies)")
     }
 

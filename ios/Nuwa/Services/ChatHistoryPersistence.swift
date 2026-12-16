@@ -210,7 +210,7 @@ final class ChatHistoryPersistence {
                 }
                 try db.check(result, expecting: SQLITE_ROW)
                 let count = Int(sqlite3_column_bytes(statement, 1))
-                if batchBytes + count > maxBytes { consume() }
+                if batchBytes + count >= maxBytes { consume() }
                 let row = CatalogRow(
                     key: sqlite3_column_text(statement, 0).map { String(cString: $0) },
                     data: sqlite3_column_blob(statement, 1).map { Data(bytes: $0, count: count) }

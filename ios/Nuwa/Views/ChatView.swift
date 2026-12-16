@@ -1403,6 +1403,18 @@ struct ChatView: View {
             .frame(maxWidth: 748)
             .frame(maxWidth: .infinity)
             .padding(.horizontal, 24)
+            .overlay(alignment: .trailing) {
+                // The dense test has only two rows. Merely seeing the reply does not
+                // prove the timeline actually handled the search jump to that row.
+                if chatStore.scaleStartupReport != nil, ScaleHistoryFixture.isDense,
+                   message.id == searchBlinkMessageId, message.role == .assistant,
+                   let query = searchBlinkQuery, message.content.contains(query) {
+                    Text(verbatim: "✓")
+                        .font(.caption)
+                        .accessibilityIdentifier("nuwa.scale.jump")
+                        .accessibilityLabel(Text(verbatim: query))
+                }
+            }
         }
     }
 

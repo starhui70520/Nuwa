@@ -61,6 +61,11 @@ final class HistoryGovernanceTests: XCTestCase {
             }
         }
         try checkBothReaders(expected)
+        // A zero-byte corrupt row is still a queued row. An exactly 512 KiB
+        // successor must not bypass its recovery on the serial path.
+        try sql("UPDATE session_catalog SET metadata=zeroblob(0) WHERE id='\(sessions[2_050].id)'", at: db)
+        try sql("UPDATE session_catalog SET metadata=zeroblob(524288) WHERE id='\(sessions[2_051].id)'", at: db)
+        try checkBothReaders(expected)
         for index in [0, 511, 512, 1_023, 1_024, 2_047, 2_048, 2_049, 2_056] {
             let id = sessions[index].id.uuidString
             try sql("UPDATE session_catalog SET metadata=x'00ff' WHERE id='\(id)'", at: db)
