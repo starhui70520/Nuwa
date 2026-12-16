@@ -73,6 +73,64 @@ def passed_cases(xml):
             yield {"class": TEST, "name": CASE, "seconds": node.get("time")}
 
 
+def diagnostics(xml):
+    """Keep test source locations and known failure categories. Never publish arbitrary logs."""
+    failures = []
+    for case in ET.fromstring(xml).iter("testcase"):
+        if case.get("classname") != TEST or case.get("name") != CASE:
+            continue
+        for item in case:
+            if item.tag not in {"error", "failure", "skipped"}:
+                continue
+            message = (item.text or "") + " " + item.get("message", "") + " " + item.get("type", "")
+            failures.append({
+                "type": item.tag,
+                "exceptions": sorted(set(re.findall(r"\b[A-Za-z]+(?:Exception|Error)\b", message)))[:8],
+                "locations": re.findall(r"(?:LargeHistory\w+Test|ChatViewModel|SearchIndexDatabase|"
+                                        r"HistorySearch|HistoryCatalog|MainActivity)\.kt:\d+", message)[:10],
+                "checks": [name for name in ("No visible open drawer", "No visible open sidebar", "cold history",
+                                            "History failed to open", "Drawer button", "No visible rendered hit",
+                                            "No visible search field", "Timed out waiting for", "Could not set drawer query",
+                                            "Instrumentation run failed", "Process crashed", "ANR")
+                           if name.lower() in message.lower()],
+            })
+    return failures
+
+
+def inspect_previous_job(job):
+    """Read only instrumented history results for a previous run on this same branch."""
+    if not re.fullmatch(r"[0-9]{6,18}", job):
+        raise ValueError("Provide the numeric Android Actions job ID")
+    uri = f"repos/{os.environ['GITHUB_REPOSITORY']}/actions/jobs/{job}"
+    meta = json.loads(subprocess.check_output(["gh", "api", uri]))
+    if (meta["head_branch"] != os.environ["GITHUB_REF_NAME"]
+            or not meta["name"].startswith("Android 300k / ")
+            or meta["workflow_name"] != "Nuwa Firebase Test Lab Stress Tests"):
+        raise ValueError("Only this branch's Android 300k jobs can be inspected")
+    allowed = {d["id"] + "-" + d["shape"] for m in ("android-scale", "android-compat") for d in matrix(m)}
+    flags = ["--allow-escape-sequences"] if b"--allow-escape-sequences" in subprocess.check_output(
+        ["gh", "api", "--help"]) else []
+    raw = subprocess.check_output(["gh", "api", *flags, uri + "/logs"], timeout=60)
+    match = BROWSER.search(raw.decode(errors="replace"))
+    if not match:
+        raise RuntimeError("No Test Lab directory recorded")
+    parts = match[1].strip("/").split("/")
+    if (len(parts) != 4 or not re.fullmatch(r"test-lab-[a-zA-Z0-9.-]+", parts[0])
+            or parts[1] != "nuwa-scale" or parts[2] != f"{meta['run_id']}-{meta['run_attempt']}"
+            or parts[3] not in allowed):
+        raise RuntimeError("Unexpected result prefix")
+    prefix = "gs://" + "/".join(parts) + "/"
+    count = 0
+    for entry in storage("ls", prefix + "**").splitlines():
+        if not entry.startswith(prefix) or not re.fullmatch(r"test_result(?:_\d+)?\.xml", entry.split("/")[-1]):
+            continue
+        xml = storage("cat", entry)
+        print(json.dumps({"job": job, "failed": diagnostics(xml), "passed": list(passed_cases(xml))}))
+        count += 1
+    if not count:
+        raise ValueError("This test job did not publish a test result XML file")
+
+
 def collect(path):
     # One invocation = one device and one attempt. Never read unrelated result directories.
     match = BROWSER.search(Path(path).read_text(errors="replace"))
@@ -95,6 +153,8 @@ def collect(path):
                 if re.fullmatch(r"test_result(?:_\d+)?\.xml", name):
                     xml = storage("cat", obj)
                     passed.extend(passed_cases(xml))
+                    if failures := diagnostics(xml):
+                        print("Target test diagnostics", json.dumps(failures))
                     sources.extend(extract_markers(xml))
                 elif name in {"logcat", "logcat.txt", "instrumentation.results", "instrumentation_result.txt"}:
                     sources.extend(extract_markers(storage("cat", obj)))
@@ -165,7 +225,9 @@ def main():
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] == ["--matrix"]:
+    if len(sys.argv) == 3 and sys.argv[1] == "--inspect":
+        inspect_previous_job(sys.argv[2])
+    elif sys.argv[1:] == ["--matrix"]:
         print("devices=" + json.dumps(matrix(os.environ["MODE"]), separators=(",", ":")))
     else:
         main()
