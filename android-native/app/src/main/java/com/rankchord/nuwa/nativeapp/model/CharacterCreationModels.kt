@@ -130,7 +130,18 @@ data class CreationGroup(
     val characterIds: List<String> = emptyList(),
     val createdAt: Long = System.currentTimeMillis(),
     val updatedAt: Long = System.currentTimeMillis(),
-)
+) {
+    /**
+     * Empty means that the user made the whole library available. If automatic
+     * removal would widen that choice, keep the unresolved reference until the
+     * user chooses a new roster. No persona, memory or card data is retained.
+     */
+    fun afterCardRemoval(removed: Set<String>): CreationGroup {
+        val remaining = characterIds.filterNot { it in removed }
+        return if (remaining.isEmpty() || remaining.size == characterIds.size) this
+        else copy(characterIds = remaining)
+    }
+}
 
 enum class SessionRoleMode(val key: String) {
     CHARACTER_CHAT("character_chat"),
@@ -200,12 +211,28 @@ data class KnowledgeRetrievalResult(
         get() = (pinnedLore + triggeredLore + ftsRecalledLore).map { it.title }.distinct()
 }
 
+/** Only expanded projects own a window. Long histories use a stable (time, id) cursor. */
+@Immutable
+data class ProjectHistoryWindow(
+    val rows: List<SessionSummary> = emptyList(),
+    val newer: Boolean = false,
+    val older: Boolean = false,
+    val loading: Boolean = false,
+    val failed: Boolean = false,
+) {
+    companion object {
+        const val MAX_EXPANDED = 4
+    }
+}
+
 @Immutable
 data class CreationStudioUiState(
     val characters: List<CharacterCard> = emptyList(),
     val creationGroups: List<CreationGroup> = emptyList(),
     val worldbookByGroupId: Map<String, List<WorldbookEntry>> = emptyMap(),
+    /** Only resident sessions. Database-wide commands query the store directly. */
     val bindingsBySessionId: Map<String, SessionCreationBinding> = emptyMap(),
+    val projectWindows: Map<String, ProjectHistoryWindow> = emptyMap(),
     /** Pending binding when user created a brand-new empty Character or Creation session before sending message #1 */
     val pendingNewSessionBinding: SessionCreationBinding? = null,
     val invocationsByMessageId: Map<String, List<CharacterInvocationRecord>> = emptyMap(),

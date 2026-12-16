@@ -99,6 +99,7 @@ import com.rankchord.nuwa.nativeapp.model.AppSettings
 import com.rankchord.nuwa.nativeapp.model.CharacterCard
 import com.rankchord.nuwa.nativeapp.model.CreationGroup
 import com.rankchord.nuwa.nativeapp.model.CreationStudioUiState
+import com.rankchord.nuwa.nativeapp.model.ProjectHistoryWindow
 import com.rankchord.nuwa.nativeapp.model.SessionRoleMode
 import com.rankchord.nuwa.nativeapp.model.SessionSummary
 import com.rankchord.nuwa.nativeapp.ui.screens.CharacterAvatarBadge
@@ -259,6 +260,8 @@ fun SessionDrawer(
     snapshot: DrawerRowsSnapshot,
     paging: HistoryPaging = HistoryPaging(),
     onPage: (Boolean?) -> Unit = {},
+    onShowProjects: (Set<String>) -> Unit = {},
+    onProjectPage: (String, Boolean?) -> Unit = { _, _ -> },
     totalSessionCount: Int,
     activeSessionId: String?,
     searchQuery: String,
@@ -312,13 +315,18 @@ fun SessionDrawer(
     var deleteConfirmGroup by remember { mutableStateOf<CreationGroup?>(null) }
     var charactersExpanded by remember { mutableStateOf(false) }
     var chatsExpanded by remember { mutableStateOf(false) }
-    var expandedGroupIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var expandedGroupIds by remember { mutableStateOf(studioState.projectWindows.keys.toSet()) }
     val untitledLabel = remember(locale) { L10n.t("untitledChat", locale) }
 
-    LaunchedEffect(studioState.creationGroups.size) {
-        if (expandedGroupIds.isEmpty() && studioState.creationGroups.isNotEmpty()) {
-            expandedGroupIds = setOf(studioState.creationGroups.first().id)
-        }
+    LaunchedEffect(studioState.creationGroups) {
+        val available = studioState.creationGroups.mapTo(hashSetOf()) { it.id }
+        val expanded = expandedGroupIds.intersect(available)
+        expandedGroupIds = if (expanded.isEmpty() && studioState.creationGroups.isNotEmpty()) {
+            setOf(studioState.creationGroups.first().id)
+        } else expanded
+    }
+    LaunchedEffect(expandedGroupIds) {
+        onShowProjects(expandedGroupIds)
     }
 
     val trimmedQuery = searchQuery.trim()
@@ -326,9 +334,6 @@ fun SessionDrawer(
 
     val allSummaries = remember(snapshot.version, snapshot.rows) {
         snapshot.rows.mapNotNull { (it as? DrawerRow.Session)?.summary }
-    }
-    val summaryById = remember(allSummaries, studioState.bindingsBySessionId) {
-        if (studioState.bindingsBySessionId.isEmpty()) emptyMap() else allSummaries.associateBy { it.id }
     }
 
     val activeBinding = remember(activeSessionId, studioState.bindingsBySessionId, studioState.pendingNewSessionBinding) {
@@ -764,7 +769,10 @@ fun SessionDrawer(
                                     showMenu = menuGroupId == group.id,
                                     palette = palette,
                                     onClick = {
-                                        expandedGroupIds = if (isOpen) expandedGroupIds - group.id else expandedGroupIds + group.id
+                                        expandedGroupIds = if (isOpen) expandedGroupIds - group.id else {
+                                            (expandedGroupIds + group.id).toList()
+                                                .takeLast(ProjectHistoryWindow.MAX_EXPANDED).toSet()
+                                        }
                                     },
                                     onOpenMenu = { menuGroupId = group.id },
                                     onDismissMenu = { if (menuGroupId == group.id) menuGroupId = null },
@@ -788,16 +796,17 @@ fun SessionDrawer(
                             }
 
                             if (isOpen && !isSearchMode) {
-                                val groupSessions = studioState.bindingsBySessionId.values
-                                    .filter { it.groupId == group.id }
-                                    .mapNotNull { b -> summaryById[b.sessionId]?.let { it to b } }
-                                    .sortedByDescending { it.first.updatedAt }
-
+                                val window = studioState.projectWindows[group.id]
+                                if (window == null || window.loading || window.failed || window.older || window.newer) {
+                                    item(key = "proj_${group.id}_nav", contentType = "project_nav") {
+                                        ProjectNavigation(window, locale) { onProjectPage(group.id, it) }
+                                    }
+                                }
                                 items(
-                                    items = groupSessions,
-                                    key = { "proj_${group.id}_s_${it.first.id}" },
+                                    items = window?.rows.orEmpty(),
+                                    key = { "proj_${group.id}_s_${it.id}" },
                                     contentType = { "drawer_session" },
-                                ) { (summary, _) ->
+                                ) { summary ->
                                     DrawerSessionRow(
                                         summary = summary,
                                         untitledLabel = untitledLabel,
@@ -824,6 +833,11 @@ fun SessionDrawer(
                                     )
                                 }
 
+                                if (window != null && (window.older || window.newer)) {
+                                    item(key = "proj_${group.id}_bottom", contentType = "project_nav") {
+                                        ProjectNavigation(window, locale) { onProjectPage(group.id, it) }
+                                    }
+                                }
                                 item(key = "proj_${group.id}_actions", contentType = "flat_proj_actions") {
                                     Row(
                                         modifier = Modifier
@@ -1131,6 +1145,25 @@ fun SessionDrawer(
                 }
             },
         )
+    }
+}
+
+@Composable
+private fun ProjectNavigation(window: ProjectHistoryWindow?, locale: AppLocale, onPage: (Boolean?) -> Unit) {
+    val english = locale == AppLocale.EN_US
+    if (window == null || window.failed || (window.loading && window.rows.isEmpty())) {
+        val failed = window?.failed == true
+        Text(
+            text = if (failed) {
+                if (english) "Retry loading project chats" else "点此重新加载项目对话"
+            } else if (english) "Loading chats…" else "正在加载项目对话…",
+            fontSize = 13.sp,
+            color = LocalNuwaPalette.current.labelSecondary,
+            modifier = Modifier.clickable(enabled = failed) { onPage(null) }
+                .padding(horizontal = 30.dp, vertical = 8.dp),
+        )
+    } else {
+        HistoryNavigation(HistoryPaging(newer = window.newer, older = window.older, loading = window.loading), locale, onPage)
     }
 }
 

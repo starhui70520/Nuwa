@@ -3,6 +3,7 @@ package com.rankchord.nuwa.nativeapp.data
 import android.os.CancellationSignal
 import android.os.OperationCanceledException
 import com.rankchord.nuwa.nativeapp.model.ChatSession
+import com.rankchord.nuwa.nativeapp.model.SessionCreationBinding
 import com.rankchord.nuwa.nativeapp.model.SessionSummary
 import kotlinx.coroutines.CancellationException
 
@@ -13,6 +14,7 @@ internal data class HistoryMatches(
     val hits: Map<String, SearchHit> = emptyMap(),
     val rows: List<SessionSummary> = emptyList(),
     val notice: HistorySearchNotice? = null,
+    val bindings: Map<String, SessionCreationBinding> = emptyMap(),
 )
 
 /** Runs only on a search dispatcher. SQLite remains the source of truth for unloaded sessions. */

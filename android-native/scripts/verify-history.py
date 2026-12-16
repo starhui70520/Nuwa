@@ -23,6 +23,7 @@ def arguments():
     parser.add_argument("--avd", required=True, help="Exact name of a dedicated Nuwa test emulator")
     parser.add_argument("--shape", required=True, choices=["pairs", "archive"])
     parser.add_argument("--seed", action="store_true", help="Recreate only the two synthetic scalelab databases")
+    parser.add_argument("--studio", action="store_true", help="Add 270000 synthetic links on a fresh pairs install")
     parser.add_argument("--samples", type=int, default=24)
     parser.add_argument("--max-ram-mib", type=int, help="Fail if the emulator silently inflated RAM")
     parser.add_argument("--max-cores", type=int)
@@ -30,6 +31,8 @@ def arguments():
     args = parser.parse_args()
     if not re.fullmatch(r"emulator-[0-9]{4,5}", args.serial) or not re.fullmatch(r"Nuwa[\w.-]+", args.avd):
         parser.error("A dedicated Nuwa AVD and emulator serial are required")
+    if args.studio and (not args.seed or args.shape != "pairs"):
+        parser.error("--studio requires --seed --shape pairs and an empty studio database")
     if args.result.exists() or not 3 <= args.samples <= 100:
         parser.error("Use a new output file and 3 to 100 samples")
     return args
@@ -102,7 +105,7 @@ def main():
     api = check_device(args, call)
     phase = "all" if args.seed else "profile"
     params = dict(sessions=300000, samples=args.samples, shape=args.shape, phase=phase,
-                  runUi="true", uiRepeats=3, verifyAtomic="true", checkCoverage="true")
+                  runUi="true", uiRepeats=3, verifyAtomic="true", checkCoverage="true", verifyStudio=str(args.studio).lower())
     flags = [value for name, data in params.items() for value in ("-e", name, str(data))]
     begin = time.monotonic()
     with collect(adb, call) as records:
@@ -114,7 +117,7 @@ def main():
             or re.search(r"INSTRUMENTATION_STATUS_CODE: -|FAILURES!!!|Process crashed|INSTRUMENTATION_FAILED", text)):
         cause = re.search(r"(?m)^INSTRUMENTATION_(?:STATUS: stack|RESULT: shortMsg)=(.*)$", text)
         raise RuntimeError("Instrumentation did not pass. " + (cause[1][:200] if cause else "Check the emulator."))
-    os.environ.update(DEVICE_API=api, SHAPE=args.shape, PROFILE="true", ROUND_TRIP="false", RECOVERY="false")
+    os.environ.update(STUDIO=str(args.studio).lower(), DEVICE_API=api, SHAPE=args.shape, PROFILE="true", ROUND_TRIP="false", RECOVERY="false")
     CHECKS["validate"](records, [True], reuse_fixture=not args.seed, samples=args.samples)
     output = dict(api=api, shape=args.shape, seconds=round(time.monotonic() - begin, 3), phase=phase,
                   status="passed", samples=args.samples, results=records)

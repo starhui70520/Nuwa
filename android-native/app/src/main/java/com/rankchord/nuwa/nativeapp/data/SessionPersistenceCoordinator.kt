@@ -61,6 +61,7 @@ class SessionPersistenceCoordinator(
     /** Latest finalized commit (or deletion tombstone) sequence per session ID. */
     private val latestCommitSeq = ConcurrentHashMap<String, Long>()
     private val deletedTombstoneSeq = ConcurrentHashMap<String, Long>()
+    private var clearedThrough = -1L
 
     /** Pending writes waiting for the single writer thread. */
     private val pending = ConcurrentHashMap<String, QueuedSave>()
@@ -114,8 +115,7 @@ class SessionPersistenceCoordinator(
      */
     @Synchronized
     fun enqueueCheckpoint(session: ChatSession, expectedCommitSeq: Long): Boolean {
-        val deletedAt = deletedTombstoneSeq[session.id]
-        if (deletedAt != null && deletedAt >= expectedCommitSeq) return false
+        if (deletedThrough(session.id) >= expectedCommitSeq) return false
         val currentSeq = latestCommitSeq[session.id] ?: 0L
         if (currentSeq > expectedCommitSeq) return false
 
@@ -129,8 +129,7 @@ class SessionPersistenceCoordinator(
         var accepted = false
         pending.compute(session.id) { _, existing ->
             val liveSeq = latestCommitSeq[session.id] ?: 0L
-            val delAt = deletedTombstoneSeq[session.id]
-            if (liveSeq > expectedCommitSeq || (delAt != null && delAt >= expectedCommitSeq)) {
+            if (liveSeq > expectedCommitSeq || deletedThrough(session.id) >= expectedCommitSeq) {
                 existing
             } else if (existing == null || item.isNewerThan(existing)) {
                 accepted = true
@@ -160,19 +159,22 @@ class SessionPersistenceCoordinator(
 
     @Synchronized
     fun markAllDeleted() {
-        val seq = globalSeq.incrementAndGet()
-        val allIds = HashSet<String>().apply {
-            addAll(latestCommitSeq.keys)
-            addAll(pending.keys)
-            addAll(inFlight.keys)
-            addAll(retryBuffer.keys)
-        }
-        for (id in allIds) {
-            deletedTombstoneSeq[id] = seq
-            latestCommitSeq[id] = seq
-        }
+        // One sequence fences every older write without copying the entire lifetime ID set.
+        clearedThrough = globalSeq.incrementAndGet()
+        latestCommitSeq.clear()
+        deletedTombstoneSeq.clear()
         pending.clear()
         retryBuffer.clear()
+    }
+
+    private fun deletedThrough(id: String) = deletedTombstoneSeq[id] ?: clearedThrough
+
+    /** Snapshot only live owners for an intersection with the character's durable history. */
+    @Synchronized
+    internal fun pendingSessionIds(): Set<String> = buildSet {
+        addAll(pending.keys)
+        addAll(inFlight.keys)
+        addAll(retryBuffer.keys)
     }
 
     /**
@@ -181,9 +183,9 @@ class SessionPersistenceCoordinator(
      */
     @Synchronized
     fun peekLatestSession(sessionId: String): ChatSession? {
-        val delAt = deletedTombstoneSeq[sessionId]
+        val delAt = deletedThrough(sessionId)
         val candidates = listOfNotNull(pending[sessionId], inFlight[sessionId], retryBuffer[sessionId])
-            .filter { it.session.hasLoadedMessages && (delAt == null || it.commitSeq > delAt) }
+            .filter { it.session.hasLoadedMessages && it.commitSeq > delAt }
         if (candidates.isEmpty()) return null
         var best = candidates[0]
         for (i in 1 until candidates.size) {
@@ -292,8 +294,7 @@ class SessionPersistenceCoordinator(
         val keys = retryBuffer.keys.toList()
         for (k in keys) {
             val failed = retryBuffer.remove(k) ?: continue
-            val delAt = deletedTombstoneSeq[k]
-            if (delAt != null && delAt >= failed.commitSeq) continue
+            if (deletedThrough(k) >= failed.commitSeq) continue
             val liveSeq = latestCommitSeq[k] ?: 0L
             if (failed.isCheckpoint && liveSeq > failed.commitSeq) continue
             pending.compute(k) { _, existing ->
@@ -305,7 +306,7 @@ class SessionPersistenceCoordinator(
     @Synchronized
     private fun takeForWrite(id: String): QueuedSave? {
         val entry = pending.remove(id) ?: return null
-        if ((deletedTombstoneSeq[id] ?: -1L) >= entry.commitSeq) return null
+        if (deletedThrough(id) >= entry.commitSeq) return null
         if ((latestCommitSeq[id] ?: 0L) > entry.commitSeq) return null
         inFlight[id] = entry
         return entry
@@ -313,7 +314,7 @@ class SessionPersistenceCoordinator(
 
     @Synchronized
     private fun retainFailed(id: String, entry: QueuedSave) {
-        if ((deletedTombstoneSeq[id] ?: -1L) >= entry.commitSeq) return
+        if (deletedThrough(id) >= entry.commitSeq) return
         if ((latestCommitSeq[id] ?: 0L) > entry.commitSeq) return
         retryBuffer.compute(id) { _, existing ->
             if (existing == null || entry.isNewerThan(existing)) entry else existing

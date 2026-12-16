@@ -18,7 +18,10 @@ internal data class ImportedHistory(
  * A failing final source row, merge, page read or publish preparation rolls back earlier
  * batches together with the catalog counters and secondary-index tickets.
  */
-internal class HistoryImportWriter(private val store: ChatDatabase) {
+internal class HistoryImportWriter(
+    private val store: ChatDatabase,
+    private val studio: KnowledgeDatabase? = null,
+) {
     fun <T> write(
         source: HistoryImportSource,
         active: ChatSession?,
@@ -27,6 +30,7 @@ internal class HistoryImportWriter(private val store: ChatDatabase) {
         prepareResult: (ImportedHistory) -> T,
     ): T {
         checkCurrent()
+        val ownership = studio?.let { ImportOwnership(store, it) }
         val pending = ArrayList<ChatSession>(BATCH_SIZE)
         var messages = 0
         var characters = 0L
@@ -52,6 +56,7 @@ internal class HistoryImportWriter(private val store: ChatDatabase) {
             if (merged.changedIds.isNotEmpty()) {
                 val changed = merged.mergedSessions.filter { it.id in merged.changedIds }
                 val newIds = merged.changedIds - existing.mapTo(hashSetOf()) { it.id }
+                ownership?.reserve(newIds)
                 source.images?.let { images -> changed.forEach(images::include) }
                 store.saveSessionsBatch(changed, updateLegacySearchIndex = false, mustBeNew = newIds)
                 changed.firstOrNull { it.id == active?.id }?.let { updatedActive = it }

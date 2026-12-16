@@ -1045,7 +1045,7 @@ fun CharacterStudioSheet(
                         onDismissRequest = { confirmDeleteCard = false },
                         title = { NuwaProvideFontScale { Text("删除角色「${liveEditingCard.name}」") } },
                         text = { NuwaProvideFontScale {
-                            Text("将删除此角色卡、全部角色记忆和专属单聊记录。项目对话会保留。此操作不可撤销。")
+                            Text("将删除此角色卡、全部角色记忆和单聊记录（含项目内的单聊）。项目创作会话会保留。此操作不可撤销。")
                         } },
                         confirmButton = {
                             TextButton(onClick = {
@@ -2096,6 +2096,21 @@ fun CreationGroupWorldbookSheet(
                             )
                         }
 
+                        val missing = remember(selectedCharIds, studioState.characters) {
+                            selectedCharIds - studioState.characters.mapTo(hashSetOf()) { it.id }
+                        }
+                        if (missing.isNotEmpty()) {
+                            Text(
+                                "有 ${missing.size} 位指定角色已不可用。请重新选择角色，或移除失效关联。清空名单并保存后，项目可使用全部角色。",
+                                fontSize = 12.5.sp,
+                                color = palette.labelSecondary,
+                            )
+                            TextButton(onClick = { selectedCharIds = selectedCharIds - missing }) {
+                                Text(if (missing.size == selectedCharIds.size) "改为允许全部角色" else "移除失效关联")
+                            }
+                        } else if (selectedCharIds.isEmpty()) {
+                            Text("未指定角色时，项目可使用全部角色。", fontSize = 12.5.sp, color = palette.labelSecondary)
+                        }
                         if (studioState.characters.isEmpty()) {
                             Text("暂无角色卡，保存项目后可随时新建角色并挂载。", fontSize = 12.5.sp, color = palette.labelTertiary)
                         } else {

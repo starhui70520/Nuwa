@@ -40,7 +40,7 @@ import kotlin.math.max
 class KnowledgeDatabase(
     context: Context,
     dbName: String = DB_NAME,
-) : SQLiteOpenHelper(context.applicationContext, dbName, null, DB_VERSION), java.io.Closeable {
+) : SQLiteOpenHelper(context.applicationContext, dbName, null, DB_VERSION, PreserveDatabase), java.io.Closeable {
     // SQLiteOpenHelper itself only implements AutoCloseable from API 29.
     // Declare our own closeable contract for use{} on API 26–28.
 
@@ -53,6 +53,13 @@ class KnowledgeDatabase(
             db.rawQuery("PRAGMA temp_store = MEMORY", null).close()
             db.rawQuery("PRAGMA cache_size = -2000", null).close()
         }
+    }
+
+    override fun onOpen(db: SQLiteDatabase) {
+        super.onOpen(db)
+        if (db.isReadOnly) return
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_project_links ON session_creation_bindings(group_id, session_id)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_character_links ON session_creation_bindings(character_id, mode, session_id)")
     }
 
     override fun onCreate(db: SQLiteDatabase) {
@@ -337,10 +344,11 @@ class KnowledgeDatabase(
                 }
             }
             db.delete("character_memories", "character_id = ?", arrayOf(characterId))
-            db.delete("session_creation_bindings", "character_id = ?", arrayOf(characterId))
+            db.delete("session_creation_bindings", "character_id = ? AND mode = ?",
+                arrayOf(characterId, SessionRoleMode.CHARACTER_CHAT.key))
             for (group in loadAllCreationGroups()) {
                 if (characterId in group.characterIds) {
-                    upsertCreationGroup(group.copy(characterIds = group.characterIds - characterId, updatedAt = System.currentTimeMillis()))
+                    upsertCreationGroup(group.afterCardRemoval(setOf(characterId)).copy(updatedAt = System.currentTimeMillis()))
                 }
             }
             db.delete("characters", "id = ?", arrayOf(characterId))
@@ -475,11 +483,18 @@ class KnowledgeDatabase(
 
     // MARK: - Session Bindings & Character Invocation Records
 
-    fun loadAllSessionBindings(): Map<String, SessionCreationBinding> {
+    fun loadAllSessionBindings(): Map<String, SessionCreationBinding> = queryBindings(null)
+
+    internal fun loadSessionBindings(ids: Collection<String>): Map<String, SessionCreationBinding> = buildMap {
+        for (slice in ids.asSequence().chunked(400)) putAll(queryBindings(slice))
+    }
+
+    private fun queryBindings(ids: List<String>?): Map<String, SessionCreationBinding> {
         val out = HashMap<String, SessionCreationBinding>()
+        val filter = if (ids == null) "" else " WHERE session_id IN (${ids.joinToString(",") { "?" }})"
         readableDatabase.rawQuery(
-            "SELECT session_id, mode, group_id, character_id, created_at FROM session_creation_bindings",
-            null,
+            "SELECT session_id, mode, group_id, character_id, created_at FROM session_creation_bindings$filter",
+            ids?.toTypedArray(),
         ).use { c ->
             while (c.moveToNext()) {
                 val sid = c.getString(0) ?: continue
@@ -506,12 +521,22 @@ class KnowledgeDatabase(
         check(writableDatabase.insertWithOnConflict("session_creation_bindings", null, cv, SQLiteDatabase.CONFLICT_REPLACE) != -1L)
     }
 
-    fun historySessionIds(): Set<String> = buildSet {
-        readableDatabase.rawQuery(
-            "SELECT session_id FROM session_creation_bindings UNION SELECT session_id FROM message_character_calls",
-            null,
-        ).use { cursor -> while (cursor.moveToNext()) add(cursor.getString(0)) }
+    /** Read on the session writer. Both scans seek their own index. The journal deduplicates overlaps. */
+    internal fun historyIdPages(characterId: String? = null): Sequence<List<String>> {
+        val db = readableDatabase
+        val bindings = "SELECT session_id FROM session_creation_bindings WHERE session_id IS NOT NULL"
+        if (characterId != null) return db.cleanupPages(
+            "$bindings AND character_id=? AND mode=?", "session_id",
+            listOf(characterId, SessionRoleMode.CHARACTER_CHAT.key),
+        )
+        return db.cleanupPages(bindings, "session_id") + db.cleanupPages(
+            "SELECT DISTINCT session_id FROM message_character_calls WHERE session_id IS NOT NULL", "session_id",
+        )
     }
+
+    /** Compatibility helpers for callers explicitly requesting a small inventory. */
+    internal fun characterChatIds(characterId: String): Set<String> = historyIdPages(characterId).flatten().toSet()
+    fun historySessionIds(): Set<String> = historyIdPages().flatten().toSet()
 
     fun deleteSessionBindings(sessionIds: Collection<String>) {
         if (sessionIds.isEmpty()) return

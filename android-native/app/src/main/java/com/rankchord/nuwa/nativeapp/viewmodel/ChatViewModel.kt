@@ -119,7 +119,8 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.Job
 import com.rankchord.nuwa.nativeapp.data.HistoryCleanup
 import com.rankchord.nuwa.nativeapp.data.SessionBindingJournal
-import com.rankchord.nuwa.nativeapp.data.readVisibleStudio
+import com.rankchord.nuwa.nativeapp.data.StudioHistory
+import com.rankchord.nuwa.nativeapp.data.readStudioDirectory
 import com.rankchord.nuwa.nativeapp.data.deleteSavedGroup
 import com.rankchord.nuwa.nativeapp.data.readStudioSnapshot
 import com.rankchord.nuwa.nativeapp.data.saveCharacterWithLore
@@ -306,7 +307,26 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private var permanentCount = 0
     @Volatile
     private var catalogChange = 0L
-    private var bindingRows: Map<String, SessionSummary> = emptyMap()
+    private val studioHistory = StudioHistory(db, knowledgeDb, newBindings)
+    private var characterOpen: Job? = null
+    private val projectHistory by lazy {
+        ProjectHistoryController(
+            scope = viewModelScope,
+            studio = _creationStudioState,
+            fetch = { id, anchor, dir ->
+                persistence.runSerializedRead {
+                    val result = studioHistory.project(id, anchor, dir)
+                    if (result.page.rows.isEmpty() && anchor != null) studioHistory.project(id) else result
+                }
+            },
+            latest = { catalogById[it] },
+            onChanged = { rebuildCatalogIndex(catalogSummaries) },
+            onFailure = {
+                logStore.record(AppLogLevel.ERROR, "studio.page", ClientDiagnostics.failure(it))
+                showToast("读取项目对话失败，可重试")
+            },
+        )
+    }
     private var searchRows: List<SessionSummary> = emptyList()
     private var searchMatchedIdsCache: Set<String>? = null
     private var searchHitsCache: Map<String, SearchHit> = emptyMap()
@@ -355,21 +375,31 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /** Page changes must keep ongoing chats, projects and off-page search hits addressable. */
-    private fun rebuildCatalogIndex(summaries: List<SessionSummary>) {
+    private fun rebuildCatalogIndex(summaries: List<SessionSummary>, incomingId: String? = null) {
         val previous = catalogById
-        val index = HashMap<String, SessionSummary>(summaries.size + bindingRows.size + searchRows.size + 8)
+        val projects = projectHistory.rows
+        val index = HashMap<String, SessionSummary>(summaries.size + projects.size + searchRows.size + 8)
         fun retain(id: String?) {
             if (id != null) previous[id]?.let { index[id] = it }
         }
         retain(_uiState.value.activeSessionId)
+        retain(incomingId)
         retain(streamingSessionId)
+        newBindings.keys.forEach(::retain)
         compactionJobs.keys.forEach(::retain)
         autoExtractionJobs.keys.forEach(::retain)
-        index.putAll(bindingRows)
         for (s in searchRows) index[s.id] = s
+        for (s in projects) index[s.id] = s
         for (s in summaries) index[s.id] = s
         catalogSummaries = summaries
         catalogById = index
+        _creationStudioState.update { studio ->
+            val old = studio.bindingsBySessionId
+            if (old.isEmpty()) studio else {
+                val resident = old.filterKeys { it in index || newBindings.containsKey(it) }
+                if (resident.size == old.size) studio else studio.copy(bindingsBySessionId = resident)
+            }
+        }
     }
 
     private fun acceptPage(
@@ -386,15 +416,17 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             newer = page.hasNewer, older = page.hasOlder,
             positionVersion = before.positionVersion + if (moveToTop) 1 else 0,
         )
-        val sorted = visibleCatalogRows(page)
+        val sorted = page.rows
         val snapshot = buildDrawerRowsSnapshot(sorted, _uiState.value.settings.locale, version = ++drawerSnapshotVersion)
         publishCatalogSummaries(sorted, snapshot, activeIdOverride, updateActiveId, paging)
     }
 
-    private fun visibleCatalogRows(page: CatalogPage): List<SessionSummary> {
-        if (bindingRows.isEmpty()) return page.rows
-        val pageKeys = page.rows.mapTo(hashSetOf()) { it.id }
-        return sortSummaries(page.rows + bindingRows.values.filterNot { it.id in pageKeys })
+    fun showProjectWindows(ids: Set<String>) {
+        projectHistory.expand(ids)
+    }
+
+    fun loadProjectPage(groupId: String, older: Boolean?) {
+        if (!historyMutationBusy()) projectHistory.page(groupId, older)
     }
 
     /** Direction is null for a bounded refresh, true for older records, false for newer. */
@@ -420,8 +452,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         pageJob = viewModelScope.launch {
             try {
                 val page = persistence.runSerializedRead {
-                    val data = db.catalog.page(key, direction)
-                    if (data.rows.isEmpty() && key != null) db.catalog.page() else data
+                    val data = studioHistory.ordinary(key, direction)
+                    if (data.rows.isEmpty() && key != null) studioHistory.ordinary() else data
                 }
                 if (catalogChange != revision || epoch != historyEpoch || _uiState.value.importingHistory) return@launch
                 if (older != null && _drawerState.value.searchQuery.isNotBlank()) return@launch
@@ -447,7 +479,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         paging: HistoryPaging = _drawerState.value.paging,
     ) {
         catalogChange++
-        rebuildCatalogIndex(sortedSummaries)
+        rebuildCatalogIndex(sortedSummaries, activeIdOverride)
         _uiState.update { cur ->
             if (cur.sessionCount == permanentCount) cur else cur.copy(sessionCount = permanentCount)
         }
@@ -702,7 +734,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             val loadedPair = withContext(Dispatchers.IO) {
                 runCatching {
                     val total = db.prepareCatalog()
-                    db.catalog.page() to total
+                    persistence.runSerializedRead { studioHistory.ordinary() } to total
                 }.getOrNull()
             }
 
@@ -806,7 +838,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         initialCatalogLoad = viewModelScope.launch(Dispatchers.IO) {
             try {
                 val count = db.prepareCatalog()
-                val page = db.catalog.page()
+                val page = persistence.runSerializedRead { studioHistory.ordinary() }
                 withContext(Dispatchers.Main) {
                     acceptPage(page, count)
                     _uiState.update {
@@ -827,6 +859,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     fun selectSession(id: String, targetMessageId: String? = null, targetQuery: String? = null) {
         if (historyMutationBusy()) return
+        cancelCharacterOpen()
         val effectiveQuery = (targetQuery ?: _drawerState.value.searchQuery)
             .trim()
             .takeIf { it.isNotEmpty() }
@@ -927,6 +960,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun newChat(silentIfAlreadyNew: Boolean = false) {
+        cancelCharacterOpen()
         if (historyMutationBusy()) return
         saveCurrentDraftToMemory()
         val cur = _uiState.value
@@ -1204,6 +1238,10 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     fun sendCurrentDraft() {
         if (historyMutationBusy() || draftCheck?.isActive == true) return
         val state = _uiState.value
+        if (!state.historyLoaded) {
+            showToast("正在读取本地历史，请稍后再发送")
+            return
+        }
         val draft = _composerDraft.value
         if (draft.pendingReads > 0) {
             showToast("正在读取所选文件，请稍后发送")
@@ -2863,20 +2901,26 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun turnOffOrdinaryCompaction(restoreSpans: Boolean) {
         if (historyMutationBusy() || !requireStudioBindings()) return
-        val excluded = characterSessionIds()
+        val excluded = residentCharacterSessionIds()
         val now = System.currentTimeMillis()
         editCatalog(
             touches = { it !in excluded },
-            change = { db.disableAllCompactions(restoreSpans, excluded, now) },
+            change = {
+                db.disableAllCompactions(restoreSpans, excluded, now) { ids ->
+                    studioHistory.links(ids).values.asSequence()
+                        .filter { it.mode == SessionRoleMode.CHARACTER_CHAT }
+                        .mapTo(hashSetOf()) { it.sessionId }
+                }
+            },
         ) { count ->
             updateSettings { it.copy(autoCompactEnabled = false) }
             fun disabled(row: SessionSummary): SessionSummary =
                 if (row.id !in excluded && row.autoCompact == true) row.copy(autoCompact = false) else row
             currentPage = currentPage.copy(rows = currentPage.rows.map(::disabled))
-            bindingRows = bindingRows.mapValues { disabled(it.value) }
+            projectHistory.rewrite(::disabled)
             searchRows = searchRows.map(::disabled)
             catalogById = catalogById.mapValues { disabled(it.value) }
-            publishCatalogSummaries(visibleCatalogRows(currentPage))
+            publishCatalogSummaries(currentPage.rows)
             _uiState.update { cur ->
                 val active = cur.activeSession?.let {
                     if (it.id in excluded) it else it.withCompactionOff(restoreSpans, now)
@@ -3014,15 +3058,21 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             if (!refresh) delay(120)
             val results = try {
                 withContext(searchQueryDispatcher) {
-                    historySearch.find(trimmed, signal, _uiState.value.activeSession, catalogById) { first ->
+                    fun linked(matches: HistoryMatches): HistoryMatches {
+                        signal.throwIfCanceled()
+                        val links = studioHistory.links(matches.rows.map { it.id })
+                        return if (links.isEmpty()) matches else matches.copy(bindings = links)
+                    }
+                    linked(historySearch.find(trimmed, signal, _uiState.value.activeSession, catalogById) { first ->
                         // This callback runs before a legacy title scan. A delayed callback
                         // cannot replace the final result, a new query or a deletion.
+                        val visible = linked(first)
                         viewModelScope.launch {
                             if (activeSearchSignal === signal && !signal.isCanceled && _drawerState.value.isSearching) {
-                                publishSearch(first, searching = true)
+                                publishSearch(visible, searching = true)
                             }
                         }
-                    }
+                    })
                 }
             } catch (cancel: CancellationException) {
                 throw cancel
@@ -3039,8 +3089,15 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun retainLinks(bindings: Map<String, SessionCreationBinding>) {
+        if (bindings.isNotEmpty()) _creationStudioState.update { cur ->
+            cur.copy(bindingsBySessionId = cur.bindingsBySessionId + bindings + newBindings)
+        }
+    }
+
     private fun publishSearch(results: HistoryMatches, searching: Boolean) {
         searchRows = results.rows
+        retainLinks(results.bindings)
         rebuildCatalogIndex(catalogSummaries)
         searchMatchedIdsCache = results.hits.keys
         searchHitsCache = results.hits
@@ -3110,7 +3167,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private suspend fun checkCatalogIntegrity(generation: Long) {
         if (!db.reconcileCatalog()) return
         val count = db.catalog.count()
-        val page = db.catalog.page()
+        val page = studioHistory.ordinary()
         withContext(Dispatchers.Main) {
             if (generation == searchIndex.writeGeneration && !persistence.hasPendingOrFailedWrites()) {
                 acceptPage(page, count)
@@ -3143,10 +3200,10 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         ) { changed ->
             if (changed.isEmpty()) return@editCatalog
             catalogById = catalogById.mapValues { (id, row) -> changed[id] ?: row }
-            bindingRows = bindingRows.mapValues { (id, row) -> changed[id] ?: row }
+            projectHistory.rewrite { changed[it.id] ?: it }
             searchRows = searchRows.map { changed[it.id] ?: it }
             currentPage = currentPage.copy(rows = sortSummaries(currentPage.rows.map { changed[it.id] ?: it }))
-            publishCatalogSummaries(visibleCatalogRows(currentPage))
+            publishCatalogSummaries(currentPage.rows)
             // Re-seek the first page after the order key changes, including cross-page selections.
             viewModelScope.launch { yield(); loadHistoryPage(null) }
             _uiState.update { cur ->
@@ -3168,6 +3225,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     fun branchSession(id: String) {
         if (historyMutationBusy()) return
+        cancelCharacterOpen()
         if (!studioBindingsReady) {
             showToast("正在读取项目设置，请稍后创建分支")
             loadCreationStudioStateAsync()
@@ -3229,17 +3287,37 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         SessionBindingJournal.recover(db, knowledgeDb)
     }
 
-    private fun deleteHistory(ids: Set<String>, clearAll: Boolean, characterId: String? = null) {
+    private fun watchedHistoryIds(): Set<String> = buildSet {
+        addAll(catalogById.keys)
+        addAll(draftTextBySession.keys)
+        addAll(draftFilesBySession.keys)
+        addAll(draftReads.activeKeys())
+        addAll(lastAutoExtractMsgCount.keys)
+        addAll(sessionsRequiring1M)
+        addAll(manuallyRenamedSessions)
+        addAll(contextDiagnostics.sessionIds())
+        addAll(streamingSessions.keys)
+        addAll(compactionJobs.keys)
+        addAll(autoExtractionJobs.keys)
+        for (records in _creationStudioState.value.invocationsByMessageId.values) {
+            records.forEach { add(it.sessionId) }
+        }
+    }
+
+    private fun deleteHistory(residentIds: Set<String>, clearAll: Boolean, characterId: String? = null) {
         if (historyMutationBusy()) return
         if (_uiState.value.importingHistory) {
             showToast("导入完成后才能删除对话")
             return
         }
-        if (clearAll || streamingSessionId in ids) stopGenerating()
-        if (clearAll || _uiState.value.activeSessionId in ids) speechService.stopSpeaking()
+        if (clearAll || streamingSessionId in residentIds) stopGenerating()
+        if (clearAll || _uiState.value.activeSessionId in residentIds) speechService.stopSpeaking()
         deletingHistory = true
+        cancelCharacterOpen()
+        projectHistory.invalidate()
         historyEpoch++
-        val targets = if (clearAll) compactionJobs.keys + autoExtractionJobs.keys else ids
+        val watched = if (characterId != null) watchedHistoryIds() + residentIds else emptySet()
+        val targets = if (clearAll) compactionJobs.keys + autoExtractionJobs.keys else residentIds
         targets.forEach { id ->
             compactionJobs.remove(id)?.cancel()
             autoExtractionJobs.remove(id)?.cancel()
@@ -3251,18 +3329,28 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         searchJob?.cancel()
         deleteJob = viewModelScope.launch {
             try {
-                val (cleanup, removed) = persistence.runSerializedMutation {
-                    var deleted = 0
-                    if (clearAll) {
-                        db.clearAll(knowledgeDb.historySessionIds(), attachmentStore.storedFileNames())
-                        persistence.markAllDeleted()
-                        newBindings.clear()
-                    } else {
-                        deleted = db.deleteSessions(ids, characterId)
-                        persistence.markDeleted(ids)
-                        ids.forEach { newBindings.remove(it) }
+                val (cleanup, removed, ids) = persistence.runSerializedMutation {
+                    val result = when {
+                        clearAll -> {
+                            db.clearAll(knowledgeDb, attachmentStore.storedFileNames())
+                            persistence.markAllDeleted()
+                            newBindings.clear()
+                            ChatDatabase.HistoryDeletion(0, emptySet())
+                        }
+                        characterId != null -> {
+                            recoverHistoryCleanup()
+                            val staged = newBindings.values.asSequence().filter {
+                                it.mode == SessionRoleMode.CHARACTER_CHAT && it.characterId == characterId
+                            }.mapTo(hashSetOf()) { it.sessionId }
+                            db.deleteCharacterHistory(knowledgeDb, characterId, staged, watched + persistence.pendingSessionIds())
+                        }
+                        else -> ChatDatabase.HistoryDeletion(db.deleteSessions(residentIds), residentIds)
                     }
-                    runCatching { recoverHistoryCleanup() } to deleted
+                    if (!clearAll) {
+                        persistence.markDeleted(result.affectedIds)
+                        result.affectedIds.forEach { newBindings.remove(it) }
+                    }
+                    Triple(runCatching { recoverHistoryCleanup() }, result.deletedCount, result.affectedIds)
                 }
                 contextDiagnostics.forget(if (clearAll) null else ids)
                 // The catalog reflects the committed primary transaction, even when a
@@ -3273,6 +3361,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     draftReads.clear()
                     lastAutoExtractMsgCount.clear()
                     sessionsRequiring1M.clear()
+                    streamingSessions.clear()
                     manuallyRenamedSessions.clear()
                     prefs.saveRejectedHistoryImageIds(emptyList())
                 } else for (id in ids) {
@@ -3281,6 +3370,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     draftReads.clear(id)
                     lastAutoExtractMsgCount.remove(id)
                     sessionsRequiring1M.remove(id)
+                    streamingSessions.remove(id)
                     manuallyRenamedSessions.remove(id)
                 }
                 searchMatchedIdsCache = null
@@ -3290,7 +3380,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 val clearedActive = clearAll || _uiState.value.activeSessionId in ids
                 if (clearedActive) loadSessionJob?.cancel()
                 searchRows = emptyList()
-                bindingRows = if (clearAll) emptyMap() else bindingRows - ids
+                projectHistory.remove(ids, clearAll)
                 catalogById = if (clearAll) emptyMap() else catalogById - ids
                 currentPage = if (clearAll) CatalogPage.EMPTY else currentPage.copy(
                     rows = currentPage.rows.filterNot { it.id in ids },
@@ -3324,7 +3414,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                         bindingsBySessionId = if (clearAll) emptyMap() else cur.bindingsBySessionId - ids,
                         characters = if (characterId == null) cur.characters else cur.characters.filterNot { it.id == characterId },
                         creationGroups = if (characterId == null) cur.creationGroups else cur.creationGroups.map {
-                            if (characterId in it.characterIds) it.copy(characterIds = it.characterIds - characterId) else it
+                            it.afterCardRemoval(setOf(characterId))
                         },
                         invocationsByMessageId = if (clearAll) emptyMap() else cur.invocationsByMessageId
                             .filterValues { records -> records.none { it.sessionId in ids } },
@@ -3343,7 +3433,10 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             } finally {
                 deletingHistory = false
                 if (!studioBindingsReady) loadCreationStudioStateAsync()
-                if (!clearAll || permanentCount > 0) loadHistoryPage(null)
+                if (!clearAll || permanentCount > 0) {
+                    loadHistoryPage(null)
+                    projectHistory.refresh()
+                }
                 if (permanentCount > 0) triggerSearchIndexBackfill()
                 updateSearchQuery(_drawerState.value.searchQuery)
             }
@@ -3550,7 +3643,12 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun historyMutationBusy(): Boolean {
-        if (!deletingHistory && !bulkEditing && _uiState.value.importProgress?.stage != "saving") return false
+        val state = _uiState.value
+        if (state.historyLoadFailed) {
+            showToast("暂时无法读取对话记录，请保留应用数据并重新打开 Nuwa")
+            return true
+        }
+        if (!deletingHistory && !bulkEditing && state.importProgress?.stage != "saving") return false
         showToast("正在保存历史记录，请稍后再试")
         return true
     }
@@ -3573,30 +3671,42 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         val activeId = _uiState.value.activeSessionId
         pageJob?.cancel()
         val revision = catalogChange
-        val residentIds = bindingRows.keys + searchRows.map { it.id } + listOfNotNull(activeId)
+        val residentIds = projectHistory.rows.mapTo(hashSetOf()) { it.id } +
+            searchRows.map { it.id } + listOfNotNull(activeId)
         val jobContext = kotlin.coroutines.coroutineContext
-        val (merge, loadedPage, total, updatedActiveTimeline) = persistence.runSerializedMutation {
+        projectHistory.invalidate()
+        cancelCharacterOpen()
+        val (merge, loadedPage, total, updatedActiveTimeline, focusLinks) = persistence.runSerializedMutation {
             recoverHistoryCleanup()
             check(!persistence.hasPendingOrFailedWrites()) { "仍有未保存的对话，请先完成保存再导入" }
-            HistoryImportWriter(db).write(source, activeSnap, residentIds, checkCurrent = {
+            val committed = HistoryImportWriter(db, knowledgeDb).write(source, activeSnap, residentIds, checkCurrent = {
                 jobContext.ensureActive()
                 check(catalogChange == revision && !persistence.hasPendingOrFailedWrites()) {
                     "导入期间对话发生变化，已取消合并，请重试"
                 }
             }) { result ->
                 val nextTl = result.active?.let { buildTimeline(it, prewarmInitialWindow = true) }
-                ImportCommitBundle(result, db.catalog.page(), db.catalog.count(), nextTl)
+                val first = studioHistory.importPreview { jobContext.ensureActive() }
+                val links = studioHistory.links(listOfNotNull(result.outcome.focusSessionId))
+                ImportCommitBundle(result, first, db.catalog.count(), nextTl, links)
             }
+            // A failed second WAL leaves the exact IDs durably hidden. The primary
+            // import already succeeded and must not be reported as rolled back.
+            runCatching { recoverHistoryCleanup() }.onFailure {
+                logStore.record(AppLogLevel.ERROR, "import.detach", ClientDiagnostics.failure(it))
+            }
+            committed
         }
         val updatedActiveSession = merge.active
         val changed = merge.summaries
-        bindingRows = bindingRows.mapValues { (id, s) -> changed[id] ?: s }
+        projectHistory.rewrite { changed[it.id] ?: it }
         searchRows = searchRows.map { changed[it.id] ?: it }
         val focusId = merge.outcome.focusSessionId
         catalogById = catalogById + listOfNotNull(focusId, activeId).mapNotNull { id ->
             changed[id]?.let { id to it }
         }
-        acceptPage(loadedPage, total)
+        // Keep the incoming focus even if the project is folded and outside every loaded page.
+        acceptPage(loadedPage, total, activeIdOverride = focusId)
         _uiState.update { cur ->
             cur.copy(
                 sessionCount = total,
@@ -3606,6 +3716,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 showMigrationPrompt = false,
             )
         }
+        retainLinks(focusLinks.filterKeys { it == focusId })
         if (merge.outcome.totalChanged > 0) contextDiagnostics.forget()
         val o = merge.outcome
         val parts = mutableListOf<String>()
@@ -3618,6 +3729,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         if (o.focusSessionId != null && o.totalChanged > 0 && _uiState.value.activeSessionId == activeId) {
             selectSession(o.focusSessionId)
         }
+        projectHistory.refresh()
         triggerSearchIndexBackfill(afterImport = o.totalChanged > 0)
         if (_drawerState.value.searchQuery.isNotBlank()) updateSearchQuery(_drawerState.value.searchQuery)
     }
@@ -4137,7 +4249,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         val inserted = insertIfNew && !exists
         val page = currentPage
         val moved = previous != null && compareSummariesDesc(summary, previous) != 0
-        val refresh = (page.hasOlder || page.hasNewer) && (
+        val binding = _creationStudioState.value.bindingsBySessionId[updated.id] ?: newBindings[updated.id]
+        val refresh = binding == null && (page.hasOlder || page.hasNewer) && (
             inserted && page.hasNewer || moved && (
                 page.hasNewer || previous?.isPinned != summary.isPinned ||
                     (previous?.updatedAt ?: 0L) > summary.updatedAt
@@ -4149,10 +4262,11 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             searchMatchedIdsCache = searchMatchedIdsCache?.minus(updated.id)
         }
         if (exists || insertIfNew || isTargetActive) {
-            if (updated.id in bindingRows || newBindings.containsKey(updated.id)) bindingRows = bindingRows + (updated.id to summary)
+            binding?.groupId?.let { projectHistory.updateRow(it, summary) }
             if (searchRows.isNotEmpty()) searchRows = searchRows.map { if (it.id == updated.id) summary else it }
             val current = currentPage
-            val rows = upsertSummarySorted(current.rows, summary)
+            val rows = if (binding == null) upsertSummarySorted(current.rows, summary)
+                else current.rows.filterNot { it.id == updated.id }
             val pageSize = HistoryCatalog.PAGE_SIZE
             currentPage = current.copy(
                 rows = if (rows.size > pageSize) rows.take(pageSize) else rows,
@@ -4160,7 +4274,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             )
             catalogById = catalogById + (summary.id to summary)
             publishCatalogSummaries(
-                sortedSummaries = visibleCatalogRows(currentPage),
+                sortedSummaries = currentPage.rows,
                 paging = _drawerState.value.paging.copy(older = currentPage.hasOlder),
                 activeIdOverride = if (makeActive) updated.id else _drawerState.value.activeSessionId,
                 updateActiveId = makeActive,
@@ -4177,6 +4291,17 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
         val nextSeq = scheduleSessionPersist(if (metadataOnly) summary.toMetadataSession() else updated)
+        val group = binding?.groupId
+        if (group != null && (inserted || moved)) {
+            val window = _creationStudioState.value.projectWindows[group]
+            if (window != null && (window.newer || window.loading)) {
+                viewModelScope.launch {
+                    if (persistence.confirmStored(updated.id) && group in _creationStudioState.value.projectWindows) {
+                        projectHistory.page(group, null)
+                    }
+                }
+            }
+        }
         if (refresh) {
             val change = catalogChange
             viewModelScope.launch {
@@ -4233,6 +4358,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         val page: CatalogPage,
         val count: Int,
         val activeTimeline: ActiveTimeline?,
+        val focusLinks: Map<String, SessionCreationBinding>,
     )
 
     private fun compareSummariesDesc(a: SessionSummary, b: SessionSummary): Int =
@@ -4268,24 +4394,18 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             val clean = runCatching { persistence.runSerializedMutation { recoverHistoryCleanup() } }.isSuccess
             if (!clean) withContext(Dispatchers.Main) { showToast("历史关联数据仍待清理，请检查存储并重启") }
             runCatching {
-                val (snapshot, bindings) = persistence.runSerializedRead {
-                    knowledgeDb.readVisibleStudio(db, newBindings)
+                val (chars, groups, loreMap) = persistence.runSerializedRead {
+                    knowledgeDb.readStudioDirectory(db)
                 }
-                val (chars, groups, loreMap) = snapshot
-                val storedRows = db.catalog.find(bindings.keys)
                 withContext(Dispatchers.Main) {
                     if (epoch != historyEpoch) return@withContext
-                    bindingRows = storedRows.associate { it.id to (catalogById[it.id] ?: it) }
-                    if (_uiState.value.historyLoaded && bindingRows.isNotEmpty()) {
-                        publishCatalogSummaries(visibleCatalogRows(currentPage))
-                    }
                     studioBindingsReady = true
                     _creationStudioState.update { cur ->
                         cur.copy(
                             characters = chars,
                             creationGroups = groups,
                             worldbookByGroupId = loreMap,
-                            bindingsBySessionId = bindings + newBindings,
+                            bindingsBySessionId = cur.bindingsBySessionId + newBindings,
                         )
                     }
                 }
@@ -4301,7 +4421,10 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         val epoch = historyEpoch
         viewModelScope.launch(Dispatchers.IO) {
             runCatching {
-                val callsByMsg = knowledgeDb.loadCharacterCallsForSession(sessionId)
+                val callsByMsg = persistence.runSerializedRead {
+                    if (HistoryCleanup.hidesSession(db, sessionId)) emptyMap()
+                    else knowledgeDb.loadCharacterCallsForSession(sessionId)
+                }
                 withContext(Dispatchers.Main) {
                     if (epoch != historyEpoch || sessionId !in catalogById) return@withContext
                     _creationStudioState.update { cur ->
@@ -4875,9 +4998,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         editCatalog(affected::contains, {
             recoverHistoryCleanup()
             knowledgeDb.deleteSavedGroup(groupId, db, newBindings)
-        }) { (groups, loreMap, bindings) ->
+        }) { (groups, loreMap) ->
             val old = _creationStudioState.value
-            bindingRows = bindingRows.filterKeys { it in bindings || newBindings.containsKey(it) }
+            projectHistory.expand(old.projectWindows.keys - groupId)
             val dropped = old.pendingNewSessionBinding?.groupId == groupId
             val key = DraftReads.key(null, SessionCreationBinding(NEW_CHAT_DRAFT_KEY,
                 SessionRoleMode.CREATION_SESSION, groupId = groupId))
@@ -4885,16 +5008,20 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             draftTextBySession.remove(key)
             draftFilesBySession.remove(key)
             _creationStudioState.update { cur ->
-                val visible = (bindings + newBindings).filter { (id, binding) ->
-                    binding.groupId != groupId && id in catalogById
-                }
+                val visible = cur.bindingsBySessionId.filterValues { it.groupId != groupId }
                 cur.copy(
                     creationGroups = groups, worldbookByGroupId = loreMap, bindingsBySessionId = visible,
                     pendingNewSessionBinding = cur.pendingNewSessionBinding?.takeIf { it.groupId != groupId },
                 )
             }
             if (dropped) restoreDraft(NEW_CHAT_DRAFT_KEY)
-            publishCatalogSummaries(visibleCatalogRows(currentPage))
+            publishCatalogSummaries(currentPage.rows)
+            activeSearchSignal?.cancel()
+            viewModelScope.launch {
+                yield()
+                loadHistoryPage(null)
+                updateSearchQuery(_drawerState.value.searchQuery)
+            }
             showToast("已删除创作分组")
         }
     }
@@ -4936,7 +5063,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         return _creationStudioState.value.activeBinding(sessionId)?.mode == SessionRoleMode.CHARACTER_CHAT
     }
 
-    private fun characterSessionIds(): Set<String> {
+    private fun residentCharacterSessionIds(): Set<String> {
         return _creationStudioState.value.bindingsBySessionId.values
             .filter { it.mode == SessionRoleMode.CHARACTER_CHAT }
             .mapTo(HashSet()) { it.sessionId }
@@ -4949,23 +5076,45 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
      */
     fun openCharacterSession(characterId: String) {
         if (historyMutationBusy() || !requireStudioBindings()) return
-        val studio = _creationStudioState.value
-        if (studio.characterById(characterId) == null) return
-        val existingSessionId = studio.bindingsBySessionId.values
-            .filter {
-                it.mode == SessionRoleMode.CHARACTER_CHAT &&
-                    it.characterId == characterId &&
-                    it.groupId.isNullOrBlank() &&
-                    catalogById.containsKey(it.sessionId)
+        if (_creationStudioState.value.characterById(characterId) == null) return
+        cancelCharacterOpen()
+        val epoch = historyEpoch
+        characterOpen = viewModelScope.launch {
+            try {
+                val stored = persistence.runSerializedRead { studioHistory.dedicated(characterId) }
+                if (epoch != historyEpoch || historyMutationBusy() ||
+                    _creationStudioState.value.characterById(characterId) == null
+                ) return@launch
+                val saved = stored.page.rows.singleOrNull()
+                val current = _creationStudioState.value.bindingsBySessionId.values.asSequence()
+                    .filter { it.mode == SessionRoleMode.CHARACTER_CHAT && it.characterId == characterId && it.groupId.isNullOrBlank() }
+                    .mapNotNull { catalogById[it.sessionId] }
+                val best = (current + listOfNotNull(saved?.let { catalogById[it.id] ?: it }))
+                    .maxWithOrNull(compareBy<SessionSummary> { it.updatedAt }.thenBy { it.id })
+                characterOpen = null
+                if (best == null) enterEmptyCharacterSession(characterId)
+                else {
+                    if (best.id == saved?.id) retainLinks(stored.bindings)
+                    catalogById = catalogById + (best.id to best)
+                    selectSession(best.id)
+                    rebuildCatalogIndex(catalogSummaries)
+                }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (error: Exception) {
+                logStore.record(AppLogLevel.ERROR, "studio.character", ClientDiagnostics.failure(error))
+                showToast("无法读取角色对话，已保留原记录，请重试")
             }
-            .maxByOrNull { catalogById[it.sessionId]?.updatedAt ?: it.createdAt }
-            ?.sessionId
-
-        if (existingSessionId != null) {
-            selectSession(existingSessionId)
-            return
         }
+    }
 
+    private fun cancelCharacterOpen() {
+        characterOpen?.cancel()
+        characterOpen = null
+    }
+
+    private fun enterEmptyCharacterSession(characterId: String) {
+        val studio = _creationStudioState.value
         val pending = studio.pendingNewSessionBinding
         if (_uiState.value.activeSessionId == null &&
             pending?.mode == SessionRoleMode.CHARACTER_CHAT &&

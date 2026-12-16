@@ -16,22 +16,16 @@ internal fun KnowledgeDatabase.readStudioSnapshot() =
     StudioSnapshot(loadAllCharacters(), loadAllCreationGroups(), loadAllWorldbookEntriesByGroup())
 
 /** The primary commit already removed these records, even if the secondary WAL is still busy. */
-internal fun KnowledgeDatabase.readVisibleStudio(
-    chat: ChatDatabase,
-    unsaved: Map<String, SessionCreationBinding>,
-): Pair<StudioSnapshot, Map<String, SessionCreationBinding>> {
-    val cleanup = HistoryCleanup.pending(chat)
-    val bindings = loadAllSessionBindings() + SessionBindingJournal.pending(chat) + unsaved
+internal fun KnowledgeDatabase.readStudioDirectory(chat: ChatDatabase): StudioSnapshot {
     val snapshot = readStudioSnapshot()
-    if (cleanup == null) return snapshot to bindings
+    val hidden = HistoryCleanup.pendingCharacters(chat)
+    if (hidden.isEmpty()) return snapshot
     return snapshot.copy(
-        characters = snapshot.characters.filterNot { it.id in cleanup.characters },
+        characters = snapshot.characters.filterNot { it.id in hidden },
         groups = snapshot.groups.map { group ->
-            group.copy(characterIds = group.characterIds.filterNot { it in cleanup.characters })
+            group.afterCardRemoval(hidden)
         },
-    ) to bindings.filterNot { (id, binding) ->
-        id in cleanup.sessions || binding.characterId in cleanup.characters
-    }
+    )
 }
 
 /** Call on the session writer while creation and branching are paused. */
@@ -45,7 +39,7 @@ internal fun KnowledgeDatabase.deleteSavedGroup(
         "项目对话尚未保存，已保留原项目"
     }
     deleteCreationGroup(groupId)
-    Triple(loadAllCreationGroups(), loadAllWorldbookEntriesByGroup(), loadAllSessionBindings())
+    loadAllCreationGroups() to loadAllWorldbookEntriesByGroup()
 }
 
 /** The card, memories, group membership and embedded lore must all survive, or all roll back. */

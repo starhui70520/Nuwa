@@ -475,6 +475,10 @@ class LargeHistoryDeviceTest {
                     payload.close()
                 }
             }
+            if (phase == "all" && dense && args.getString("verifyStudio") == "true") {
+                require(size == 300_000 && args.getString("roundTrip") != "true")
+                StudioHistoryScaleTest().exercise(seed = true, verify = true, ui = true)
+            }
             if (phase == "all" && args.getString("roundTrip") == "true") {
                 val archive = java.io.File(app.filesDir, "scale-roundtrip.zip")
                 try {

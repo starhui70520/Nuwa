@@ -18,6 +18,9 @@ internal class ContextDiagnostics {
     }
 
     @Synchronized
+    fun sessionIds(): Set<String> = recent.keys.toSet()
+
+    @Synchronized
     fun forget(ids: Set<String>? = null) {
         if (ids == null) recent.clear() else ids.forEach { recent.remove(it) }
     }

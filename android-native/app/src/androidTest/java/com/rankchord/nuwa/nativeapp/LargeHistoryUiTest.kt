@@ -227,7 +227,8 @@ class LargeHistoryUiTest {
         require(times in 1..5)
         for (attempt in 1..times) {
             iteration = attempt
-            exerciseOnce(awaitFinish = attempt < times)
+            exerciseOnce(awaitFinish = attempt < times ||
+                InstrumentationRegistry.getArguments().getString("verifyStudio") == "true")
         }
     }
 
@@ -303,6 +304,68 @@ class LargeHistoryUiTest {
         }
         SystemClock.sleep(500)
         assertTrue("Composer must stay close to the keyboard without hiding the conversation", sample("editing"))
+    }
+
+    /** Actual accessibility clicks and a rendered answer, independent of the ViewModel checks. */
+    internal fun exerciseProject() {
+        check(app.packageName == LAB)
+        check(app.packageManager.checkPermission(Manifest.permission.INTERNET, LAB) == PackageManager.PERMISSION_DENIED)
+        prepareWindow()
+        val activity = runner.startActivitySync(Intent(app, MainActivity::class.java).addFlags(
+            Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK,
+        )) as MainActivity
+        try {
+            runner.runOnMainSync {
+                activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                model = ViewModelProvider(activity)[ChatViewModel::class.java]
+            }
+            await("project catalog", 90_000) {
+                model.uiState.value.historyLoaded && model.creationStudioState.value.creationGroups.size == 2
+            }
+            if (!wide) click(visible("open project drawer") { it.contentDescription?.contains("打开边栏") == true })
+            visible("project search", ::searchField)
+            val group = model.creationStudioState.value.creationGroups.first().id
+            fun pageRows(newer: Boolean): List<String> {
+                await("project page") {
+                    val window = model.creationStudioState.value.projectWindows[group]
+                    check(window?.failed != true)
+                    window != null && !window.loading && window.newer == newer && window.rows.size == 48
+                }
+                val rows = model.creationStudioState.value.projectWindows.getValue(group).rows.map { it.id }
+                assertEquals(48, rows.toSet().size)
+                val label = "目录 第" + rows.first().removePrefix("scale-") + " 卷"
+                drawerButton(label, label, forward = true)
+                return rows
+            }
+            val first = pageRows(false)
+            click(drawerButton("下一页", "Next"))
+            val next = pageRows(true)
+            assertTrue(first.intersect(next.toSet()).isEmpty())
+            click(drawerButton("上一页", "Previous"))
+            assertEquals(first, pageRows(false))
+            val id = first.first()
+            val number = id.removePrefix("scale-")
+            val title = "目录 第$number 卷"
+            click(drawerButton(title, title))
+            await("selected project and loaded timeline") {
+                val view = model.uiState.value
+                view.activeSession?.id == id && view.activeSession?.hasLoadedMessages == true &&
+                    view.activeTimeline?.sessionId == id && !view.activeSessionLoading
+            }
+            assertEquals(group, model.creationStudioState.value.activeBinding(id)?.groupId)
+            assertEquals("a$number-1", model.uiState.value.activeSession?.messages?.lastOrNull()?.id)
+            visible("project answer") {
+                !it.isEditable && it.text?.contains("记录$number") == true &&
+                    (!wide || it.bounds().centerX() > screen.widthPixels * 0.35f)
+            }
+            assertEquals(300_000, model.uiState.value.sessionCount)
+        } catch (failure: Throwable) {
+            reportWindowFailure(activity)
+            throw failure
+        } finally {
+            runner.runOnMainSync { activity.finish() }
+        }
+        await("project activity destruction") { activity.isDestroyed }
     }
 
     private fun exerciseOnce(awaitFinish: Boolean) {

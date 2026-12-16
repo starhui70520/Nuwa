@@ -222,7 +222,7 @@ def required_stages():
         return STAGES | {
             "uiFrames", "atomicRead", "payloadChecked", "adjacentMiss",
             "spread", "spreadDetail", "shortQuery", "catalogSweep",
-        }
+        } | ({"studio"} if os.environ.get("STUDIO") == "true" and os.environ["SHAPE"] == "pairs" else set())
     return STAGES
 
 
@@ -300,6 +300,26 @@ def validate_coverage(records, results, samples):
         row = results.get(stage, {})
         if row.get("n") != str(samples) or not 0 <= int(row["p50Ms"]) <= int(row["p95Ms"]) <= int(row["maxMs"]):
             raise RuntimeError(f"Invalid distributed search samples: {stage}")
+
+
+def validate_studio(records):
+    rows = [r for r in records if r["stage"] == "studio"]
+    by_step = {r.get("step"): r for r in rows}
+    steps = {"seed", "start", "history", "ready", "expanded", "page", "search", "character", "complete", "ui"}
+    if by_step.keys() != steps:
+        raise RuntimeError("Missing or unexpected project checkpoints")
+    if {r.get("target") for r in rows if r["step"] == "search"} != {"1", "150000", "300000"}:
+        raise RuntimeError("Incomplete project and ordinary cross-page search")
+    for row in rows:
+        if any(int(row.get(key, 0)) <= 0 for key in ("heapKiB", "pssKiB")):
+            raise RuntimeError("Missing project memory measurements")
+        if row["step"] != "start" and int(row.get("ms", -1)) < 0:
+            raise RuntimeError("Missing project timings")
+    if (by_step["seed"].get("bindings") != "270000" or by_step["ready"].get("visible") != "256"
+            or not 0 <= int(by_step["ready"].get("bindings", -1)) <= 256
+            or not 0 <= int(by_step["complete"].get("bindings", -1)) <= 2
+            or by_step["ui"].get("pages") != "3" or by_step["ui"].get("selected") != "true"):
+        raise RuntimeError("Incomplete project fixture, unbounded resident links or an unverified UI selection")
 
 
 def validate_iterations(records, required):
@@ -381,6 +401,10 @@ def validate(records, passed, *, reuse_fixture=False, samples=24):
         required["device"]["phase"] = "profile"
         if "seeded" in results:
             raise RuntimeError("Existing fixture was unexpectedly replaced")
+    if "studio" in seen or (dense and os.environ.get("STUDIO") == "true"):
+        if reuse_fixture or not dense:
+            raise RuntimeError("A studio benchmark requires a fresh pairs fixture")
+        validate_studio(records)
     if os.environ.get("PROFILE") == "true" or results["device"].get("build") == "benchmark":
         required["device"].update(build="benchmark", debuggable="false")
         required["atomicRead"] = {"reads": "40", "writes": "36", "mixed": "0"}

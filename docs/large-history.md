@@ -49,6 +49,28 @@ python scripts/probe-history.py --serial $Serial --avd $Avd --repeats 10 --resul
 
 `benchmark` 是非调试、未混淆的测试变体。`release` 才经过 R8。对比时保持系统版本、AVD、数据、编译状态与宿主负载相同。低内存分档要读取实际 MemTotal、CPU 数、进程堆上限和 `isLowRamDevice`。仅改模拟器配置文件、发出 trim 信号或限制虚拟机堆大小都不足以证明低端真机稳定。
 
+### 角色和项目专项
+
+另用一套全新、没有角色、项目和个人数据的隔离安装。首次构造 `pairs` 时加 `--studio`。该选项只接受 `--seed --shape pairs`。普通分页与回复跳转验证完成后增加 27 万条关联，其中两个项目各含 224,000 和 16,000 条会话，另有 30,000 条角色单聊和 30,000 条普通聊天。全局搜索应能在三类会话中找到页外内容。角色卡直接打开最近的独立单聊。核对真实界面里的项目翻页、返回和选中后的回答。
+
+普通分页最多 256 条，每个展开项目每页 48 条，同时最多展开四个项目。继续展开时收起最早展开的项目，记录仍保存在本地。一个项目或角色超过 1,024 条关联时，第一次读取会按需建时间索引。将该次耗时与后续翻页分开报告。合成用例只校验分页、身份和内容，不调用模型。
+
+```powershell
+python scripts/verify-history.py --serial $Serial --avd $Avd --shape pairs --samples 100 --seed --studio --result "$env:TEMP/nuwa-projects.json"
+$Target = 'com.rankchord.nuwa.nativeapp.StudioHistoryScaleTest'
+$Runner = 'com.rankchord.nuwa.scalelab.test/androidx.test.runner.AndroidJUnitRunner'
+adb -s $Serial shell am instrument -w -r -e class $Target -e studioScale check $Runner
+adb -s $Serial shell am instrument -w -r -e class $Target -e studioScale ui $Runner
+```
+
+专项结束后可在这套一次性安装上运行 `adb -s $Serial shell am instrument -w -r -e class $Target -e studioScale cleanup -e fixture pairs-300000 $Runner`。**此命令会删除隔离包内合成的 3 万条角色单聊，再清空其余 27 万条聊天。** 重开数据库后核对未丢失的两个项目、零会话、零关联、零索引和空清理队列。此操作不会自动用于其他测试。更换普通、项目或备份场景请使用独立安装。单独运行测试时确认目标方法已执行，不能只看退出码或被跳过的用例。
+
+### 额外检查
+
+- 小屏软键盘回归在已建好的普通夹具上给 `LargeHistoryUiTest` 传入 `-e phase ui -e sessions 300000 -e shape archive -e uiRepeats 3 -e imeProbe true`。仅用没有真实账号、初始弹窗和锁屏遮挡的独立测试机。先核对输入法真正可见，再看输入框是否被重复向上推。
+- `DatabaseRetentionDeviceTest` 仅给临时数据库写入受损内容。两次打开均须失败且文件字节不变。聊天主库、角色知识库使用应用自己的错误处理器，独立搜索索引可重建。保留文件不保证其内容可修复。
+- `HistoryCleanupPagingDeviceTest` 与 `StudioHistoryDeviceTest` 覆盖跨页删除回滚、提交后重启、写队列屏障、导入同 ID 会话、项目遮挡首页和全局关闭压缩。删除最后一位指定角色时保留失效的 ID，用户可在项目设置中重新选择或明确开放全部角色。不会因此自动使用其他角色。
+
 ## Firebase Test Lab
 
 从仓库根目录运行。用当前测试分支和有权触发工作流的账号，云端使用已有的测试项目配置。若其他分支尚未合入这些工作流，需要指定含本次更改的 ref。
@@ -63,7 +85,7 @@ gh workflow run firebase-test-lab.yml --ref $Branch -f run_mode=android-profile 
 | --- | --- |
 | `android-scale` | Android 多系统版本、两种数据形状和可见内容 |
 | `android-compat` | 较旧 API、低堆设备和平板布局 |
-| `android-profile` | 六组非调试真机、分散命中、全目录、三次 UI、帧采样和并发读写 |
+| `android-profile` | 六组非调试真机、分散命中、全目录、三次 UI、帧采样和并发读写，pairs 额外验证 27 万关联 |
 | `android-backup` | 三组设备建库、导出、校验、恢复和再次逐条检查 |
 | `android-recovery` | 五组设备、旧数组和受损目录恢复、重复导入 |
 | `staged-downgrade` | iOS 旗舰机与 SE 3 的分档测试，含 30 万目录、两个数据形状、冷重开、长会话及 UI 性能 |

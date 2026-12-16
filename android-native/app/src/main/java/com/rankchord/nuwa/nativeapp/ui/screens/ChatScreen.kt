@@ -1295,6 +1295,8 @@ private fun SessionDrawerHost(
         snapshot = drawer.snapshot,
         paging = drawer.paging,
         onPage = viewModel::loadHistoryPage,
+        onShowProjects = viewModel::showProjectWindows,
+        onProjectPage = viewModel::loadProjectPage,
         totalSessionCount = drawer.totalSessionCount,
         activeSessionId = drawer.activeSessionId,
         searchQuery = drawer.searchQuery,
@@ -1818,7 +1820,7 @@ private fun ChatMainSurface(
             state.historyLoadFailed -> {
                 CenterStatusMessage(
                     title = "无法读取对话记录",
-                    subtitle = "数据未被修改，请重新打开 Nuwa 后重试。",
+                    subtitle = "请重新打开 Nuwa 后重试。若仍无法读取，请保留应用数据，不要卸载或清除存储。",
                     actionLabel = null,
                     onAction = null,
                 )

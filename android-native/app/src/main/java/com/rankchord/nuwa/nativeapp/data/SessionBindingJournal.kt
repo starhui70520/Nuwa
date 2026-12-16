@@ -11,7 +11,7 @@ import com.rankchord.nuwa.nativeapp.model.SessionRoleMode
  * Calls are serialized on the session writer.
  */
 internal object SessionBindingJournal {
-    private const val TABLE = "pending_session_bindings"
+    internal const val TABLE = "pending_session_bindings"
 
     private fun exists(db: SQLiteDatabase): Boolean =
         db.rawQuery("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", arrayOf(TABLE))
@@ -38,13 +38,17 @@ internal object SessionBindingJournal {
         else for (id in ids) db.delete(TABLE, "session_id = ?", arrayOf(id))
     }
 
-    fun pending(chat: ChatDatabase): Map<String, SessionCreationBinding> {
+    fun pending(chat: ChatDatabase, requested: Set<String>? = null): Map<String, SessionCreationBinding> {
         val db = chat.readableDatabase
-        if (!exists(db)) return emptyMap()
+        if (requested?.isEmpty() == true || !exists(db)) return emptyMap()
+        if (requested != null && requested.size > 400) {
+            return buildMap { requested.chunked(400).forEach { putAll(pending(chat, it.toSet())) } }
+        }
+        val filter = if (requested == null) "" else " WHERE b.session_id IN (${requested.joinToString(",") { "?" }})"
         return buildMap {
             db.rawQuery(
                 "SELECT b.session_id, b.mode, b.group_id, b.character_id, b.created_at FROM $TABLE b " +
-                    "JOIN sessions s ON s.id = b.session_id", null,
+                    "JOIN sessions s ON s.id = b.session_id$filter", requested?.toTypedArray(),
             ).use { cursor ->
                 while (cursor.moveToNext()) {
                     val id = cursor.getString(0)

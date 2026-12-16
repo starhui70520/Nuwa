@@ -23,8 +23,11 @@ internal enum class CatalogDirection { FIRST, NEWER, OLDER }
  * proportional to a caller-selected set. Timestamps are not unique. The ID is part of
  * both the sort order and the cursor, including for pinned legacy rows without pinned_at.
  */
-internal class HistoryCatalog(private val store: ChatDatabase) {
-    private val db get() = store.readableDatabase
+internal class HistoryCatalog(
+    private val store: ChatDatabase,
+    private val ordinaryReader: SQLiteDatabase? = null,
+) {
+    private val db get() = ordinaryReader ?: store.readableDatabase
 
     fun count(): Int = CatalogCounts.read(db).catalog
 
@@ -89,6 +92,9 @@ internal class HistoryCatalog(private val store: ChatDatabase) {
                 args.add(if (pinned) "1" else "0")
                 append(if (hasPinTime) " AND pinned_at IS NOT NULL" else " AND pinned_at IS NULL")
             }
+            if (ordinaryReader != null) {
+                append(" AND NOT EXISTS (SELECT 1 FROM visible_bindings b WHERE b.session_id=session_catalog.id)")
+            }
             if (anchor != null) {
                 if (pinned) {
                     // Both pin groups compare against the same logical tuple, even when the
@@ -108,7 +114,7 @@ internal class HistoryCatalog(private val store: ChatDatabase) {
             args.add(limit.toString())
         }
         db.rawQuery(sql, args.toTypedArray()).use { cursor ->
-            while (cursor.moveToNext()) rows.add(cursor.summary())
+            while (cursor.moveToNext()) rows.add(cursor.catalogSummary())
         }
     }
 
@@ -118,7 +124,7 @@ internal class HistoryCatalog(private val store: ChatDatabase) {
         ids.asSequence().chunked(400).forEach { slice ->
             val binds = slice.joinToString(",") { "?" }
             db.rawQuery("SELECT $COLUMNS FROM session_catalog WHERE id IN ($binds)", slice.toTypedArray()).use { c ->
-                while (c.moveToNext()) output.add(c.summary())
+                while (c.moveToNext()) output.add(c.catalogSummary())
             }
         }
         return output
@@ -151,7 +157,7 @@ internal class HistoryCatalog(private val store: ChatDatabase) {
             val args = cursorId?.let { arrayOf(it) }
             val rows = db.rawQuery(
                 "SELECT $COLUMNS FROM session_catalog $where ORDER BY id LIMIT $PAGE_SIZE", args,
-            ).use { c -> buildList { while (c.moveToNext()) add(c.summary()) } }
+            ).use { c -> buildList { while (c.moveToNext()) add(c.catalogSummary()) } }
             yieldAll(rows)
             if (rows.size < PAGE_SIZE) break
             last = rows.last().id
@@ -189,18 +195,11 @@ internal class HistoryCatalog(private val store: ChatDatabase) {
             while (found.size < limit && c.moveToNext()) {
                 signal.throwIfCanceled()
                 if (c.getString(0) in excluded) continue
-                if (SearchTokenizer.extractSnippet(c.getString(1), clauses) != null) found.add(c.summary())
+                if (SearchTokenizer.extractSnippet(c.getString(1), clauses) != null) found.add(c.catalogSummary())
             }
         }
         return found
     }
-
-    private fun Cursor.summary() = SessionSummary(
-        id = getString(0), title = getString(1),
-        isPinned = getInt(2) != 0, pinnedAt = if (isNull(3)) null else getLong(3),
-        createdAt = getLong(4), updatedAt = getLong(5),
-        autoCompact = if (isNull(6)) null else getInt(6) != 0,
-    )
 
     companion object {
         const val PAGE_SIZE = 256
@@ -218,3 +217,10 @@ internal class HistoryCatalog(private val store: ChatDatabase) {
         }
     }
 }
+
+internal fun Cursor.catalogSummary() = SessionSummary(
+    id = getString(0), title = getString(1),
+    isPinned = getInt(2) != 0, pinnedAt = if (isNull(3)) null else getLong(3),
+    createdAt = getLong(4), updatedAt = getLong(5),
+    autoCompact = if (isNull(6)) null else getInt(6) != 0,
+)

@@ -36,7 +36,8 @@ class ChatDatabase(
     context.applicationContext,
     dbName,
     null,
-    3
+    3,
+    PreserveDatabase,
 ), java.io.Closeable {
     // SQLiteOpenHelper itself only implements AutoCloseable from API 29.
     // Declare our own closeable contract for use{} on API 26–28.
@@ -475,34 +476,69 @@ class ChatDatabase(
 
     fun deleteSession(id: String) = deleteSessions(setOf(id))
 
-    fun deleteSessions(ids: Set<String>, characterId: String? = null): Int {
-        if (ids.isEmpty() && characterId == null) return 0
+    fun deleteSessions(ids: Set<String>, characterId: String? = null): Int =
+        if (ids.isEmpty() && characterId == null) 0 else
+            deletePages(ids.asSequence().chunked(CLEANUP_PAGE_SIZE), characterId, emptySet(), emptySet()).deletedCount
+
+    internal data class HistoryDeletion(val deletedCount: Int, val affectedIds: Set<String>)
+
+    /**
+     * Call on the session writer after binding recovery. The UI supplies the small set of
+     * memory owners and any unsaved first turns for this character, including failed writes.
+     */
+    internal fun deleteCharacterHistory(
+        studio: KnowledgeDatabase, characterId: String, stagedIds: Set<String>, watchedIds: Set<String>,
+    ): HistoryDeletion {
+        require(characterId.isNotBlank())
+        val pages = studio.historyIdPages(characterId) + stagedIds.asSequence().chunked(CLEANUP_PAGE_SIZE)
+        return deletePages(pages, characterId, stagedIds, watchedIds)
+    }
+
+    private fun deletePages(
+        pages: Sequence<List<String>>, characterId: String?, stagedIds: Set<String>, watchedIds: Set<String>,
+    ): HistoryDeletion {
         val db = writableDatabase
         return db.transaction(exclusive = false) {
             val before = CatalogCounts.cached(db)
             var deleted = 0
             var summaries = 0
-            SessionBindingJournal.discard(db, ids, all = false)
-            HistoryCleanup.enqueue(db, ids, characterId = characterId)
-            for (id in ids) {
-                deleted += db.delete("sessions", "id = ?", arrayOf(id))
-                summaries += db.delete("session_catalog", "id = ?", arrayOf(id))
-                db.delete("session_search", "id = ?", arrayOf(id))
+            val affected = stagedIds.toMutableSet()
+            val journal = SessionBindingJournal.TABLE
+            val hasJournal = db.rawQuery("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", arrayOf(journal))
+                .use { it.moveToFirst() }
+            // A character without chats still needs a durable deletion intent.
+            HistoryCleanup.enqueue(db, emptyList(), characterId = characterId)
+            for (ids in pages) {
+                if (watchedIds.isNotEmpty()) affected.addAll(db.existingChatIds(ids.filter { it in watchedIds }))
+                val placeholders = ids.joinToString(",") { "?" }
+                val where = "id IN ($placeholders)"
+                val args = ids.toTypedArray()
+                if (hasJournal) db.delete(journal, "session_id IN ($placeholders)", args)
+                HistoryCleanup.enqueueSessionPage(db, ids)
+                deleted += db.delete("sessions", where, args)
+                summaries += db.delete("session_catalog", where, args)
+                db.delete("session_search", where, args)
             }
             if (deleted > 0 || summaries > 0) before?.recordDelete(db, deleted, summaries)
-            deleted
+            HistoryDeletion(deleted, affected)
         }
     }
 
     /** A complete studio inventory includes orphans. Callers without one fall back to all chat IDs. */
-    fun clearAll(studioSessionIds: Set<String>? = null, storedFileNames: Set<String> = emptySet()) {
+    fun clearAll(studioSessionIds: Set<String>? = null, storedFileNames: Set<String> = emptySet()) =
+        clearHistory(studioSessionIds?.asSequence()?.chunked(CLEANUP_PAGE_SIZE), storedFileNames)
+
+    internal fun clearAll(studio: KnowledgeDatabase, storedFileNames: Set<String> = emptySet()) =
+        clearHistory(studio.historyIdPages(), storedFileNames)
+
+    private fun clearHistory(links: Sequence<List<String>>?, storedFileNames: Set<String>) {
         val db = writableDatabase
         db.transaction(exclusive = false) {
             SessionBindingJournal.discard(db, emptyList(), all = true)
             HistoryCleanup.enqueue(
-                db, studioSessionIds.orEmpty(), storedFileNames, clear = true,
-                includeAllChatIds = studioSessionIds == null,
+                db, emptyList(), storedFileNames, clear = true, includeAllChatIds = links == null,
             )
+            links?.forEach { HistoryCleanup.enqueueSessionPage(db, it) }
             db.delete("sessions", null, null)
             db.delete("session_catalog", null, null)
             db.delete("session_search", null, null)
@@ -571,13 +607,17 @@ class ChatDatabase(
 
     fun disableAllCompactions(
         disableSpans: Boolean, excludeSessionIds: Set<String> = emptySet(), now: Long = System.currentTimeMillis(),
+        pageExclusions: ((List<String>) -> Set<String>)? = null,
     ): Int {
         val db = writableDatabase
         var changed = 0
         db.transaction(exclusive = false) {
             // The payload table is authoritative, including rows with a damaged catalog.
-            for (id in sessionIdsByPage(db)) {
-                if (id in excludeSessionIds) continue
+            val included = sessionIdsByPage(db).chunked(256).flatMap { ids ->
+                val excluded = pageExclusions?.invoke(ids).orEmpty()
+                ids.filterNot { it in excludeSessionIds || it in excluded }
+            }
+            for (id in included) {
                 val session = checkNotNull(loadSession(id)) { "有对话无法读取，本次批量操作已取消" }
                 val updated = session.withCompactionOff(disableSpans, now)
                 if (updated !== session) {

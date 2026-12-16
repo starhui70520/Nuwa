@@ -41,10 +41,35 @@ def sample_profile():
     return rows
 
 
-@patch.dict("os.environ", SHAPE="pairs", DEVICE_API="27", PROFILE="true", RECOVERY="false", ROUND_TRIP="false")
+@patch.dict("os.environ", SHAPE="pairs", DEVICE_API="27", PROFILE="true", RECOVERY="false", ROUND_TRIP="false",
+            STUDIO="false")
 class AndroidProfileTest(unittest.TestCase):
     def test_complete_workload(self):
         ANDROID["validate"](sample_profile(), [True])
+
+    @patch.dict("os.environ", STUDIO="true")
+    def test_project_fixture_and_drawer_are_independently_required(self):
+        rows = sample_profile()
+        with self.assertRaises(RuntimeError):
+            ANDROID["validate"](rows, [True])
+        for step, data in [
+            ("seed", {"bindings": 270000}), ("start", {}), ("history", {}),
+            ("ready", {"visible": 256, "bindings": 0}), ("expanded", {}), ("page", {}),
+            *(("search", {"target": n}) for n in (1, 150000, 300000)),
+            ("character", {}), ("complete", {"bindings": 1}), ("ui", {"pages": 3, "selected": "true"}),
+        ]:
+            rows.append(dict(stage="studio", step=step, ms="1", heapKiB="128", pssKiB="192",
+                             **{key: str(value) for key, value in data.items()}))
+        ANDROID["validate"](rows, [True])
+        for step, key, bad in [
+            ("seed", "bindings", "269999"), ("ready", "bindings", "400"), ("ready", "visible", "0"),
+            ("page", "ms", "-1"), ("search", "target", "2"), ("character", "heapKiB", "0"),
+            ("complete", "bindings", "3"), ("ui", "pages", "1"), ("ui", "selected", "false"),
+        ]:
+            with self.subTest(step=step, key=key), self.assertRaises(RuntimeError):
+                broken = [dict(r) for r in rows]
+                next(r for r in broken if r.get("step") == step)[key] = bad
+                ANDROID["validate"](broken, [True])
 
     def test_absent_or_skipped_test_is_not_success(self):
         xml = '<testsuite><testcase classname="{}" name="{}"><skipped/></testcase></testsuite>'.format(

@@ -15,6 +15,8 @@ internal class DraftReads {
         return Ticket(key, count).also { active.add(it) }
     }
 
+    fun activeKeys(): Set<String> = active.mapTo(hashSetOf()) { it.key }
+
     fun isCurrent(ticket: Ticket) = ticket in active
     fun finish(ticket: Ticket) { active.remove(ticket) }
     fun clear(key: String? = null) { active.removeAll { key == null || it.key == key } }

@@ -252,7 +252,8 @@ class NativePersistenceTest {
                 SearchIndexDatabase(context, searchName).use { index ->
                     assertTrue(runCatching { HistoryCleanup.recover(db, studio, store, index) }.isFailure)
                     assertEquals(binding, studio.loadAllSessionBindings()[session.id])
-                    val (visible, links) = studio.readVisibleStudio(db, emptyMap())
+                    val visible = studio.readStudioDirectory(db)
+                    val links = StudioHistory(db, studio, emptyMap()).links(listOf(session.id))
                     assertTrue(links.isEmpty())
                     assertTrue(visible.characters.isEmpty())
                     assertEquals(listOf("survivor"), visible.groups.single().characterIds)
@@ -260,7 +261,7 @@ class NativePersistenceTest {
                     HistoryCleanup.recover(db, studio, store, index)
                     val imported = sample(session.id).copy(title = "新会话")
                     db.saveSessionsBatch(listOf(imported), mustBeNew = setOf(session.id))
-                    assertTrue(studio.readVisibleStudio(db, emptyMap()).second.isEmpty())
+                    assertTrue(StudioHistory(db, studio, emptyMap()).links(listOf(session.id)).isEmpty())
                     assertEquals(imported, db.loadSession(session.id))
                 }
             }
@@ -279,7 +280,7 @@ class NativePersistenceTest {
                 assertEquals(group, studio.loadAllCreationGroups().single())
                 db.saveSession(session, binding = binding)
                 assertTrue(runCatching { studio.deleteSavedGroup(group.id, db, emptyMap()) }.isFailure)
-                assertEquals(binding, studio.readVisibleStudio(db, emptyMap()).second[session.id])
+                assertEquals(binding, StudioHistory(db, studio, emptyMap()).links(listOf(session.id))[session.id])
                 SessionBindingJournal.recover(db, studio)
                 assertTrue(runCatching { studio.deleteSavedGroup(group.id, db, failed) }.isFailure)
                 studio.deleteSavedGroup(group.id, db, emptyMap())
