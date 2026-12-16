@@ -17,7 +17,9 @@ import com.rankchord.nuwa.nativeapp.model.ChatSession
 class SearchIndexDatabase(
     context: Context,
     dbName: String = DB_NAME,
-) : SQLiteOpenHelper(context.applicationContext, dbName, null, DB_VERSION) {
+) : SQLiteOpenHelper(context.applicationContext, dbName, null, DB_VERSION), java.io.Closeable {
+    // SQLiteOpenHelper itself only implements AutoCloseable from API 29.
+    // Declare our own closeable contract for use{} on API 26–28.
 
     // SQLiteOpenHelper guards connection access with its own monitor. Holding that
     // monitor while tokenizing a large batch would block independent WAL readers.
@@ -350,6 +352,11 @@ class SearchIndexDatabase(
         } finally {
             db.endTransaction()
         }
+    }
+
+    /** Every imported body already has a durable, sequence-specific ticket in the primary DB. */
+    internal fun fenceImportWriters() = synchronized(writeLock) {
+        writeGeneration++
     }
 
     /** For diagnostics only. Cold-start backfill uses the page-scoped overload. */

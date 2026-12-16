@@ -36,7 +36,9 @@ class ChatDatabase(
     dbName,
     null,
     3
-) {
+), java.io.Closeable {
+    // SQLiteOpenHelper itself only implements AutoCloseable from API 29.
+    // Declare our own closeable contract for use{} on API 26–28.
     init {
         setWriteAheadLoggingEnabled(true)
     }
@@ -259,7 +261,55 @@ class ChatDatabase(
 
     fun loadSession(id: String): ChatSession? {
         val raw = readPayloadJsonSafe(readableDatabase, id) ?: return null
-        return runCatching { decodeSession(raw, strict = true) }.getOrNull()?.takeIf { it.id == id }
+        return decodeStoredSession(id, raw)
+    }
+
+    private fun decodeStoredSession(id: String, raw: String): ChatSession? =
+        runCatching { decodeSession(raw, strict = true) }.getOrNull()?.takeIf { it.id == id }
+
+    /**
+     * Keep catalog order (including explicit selections) and decode one body at a time.
+     * Close each cursor before yielding so a cancelled export never leaves an open reader.
+     * An unreadable body stays metadata-only for the archive writer's skipped-row accounting.
+     */
+    internal fun exportSessions(
+        records: Sequence<ChatSession>,
+        pending: (String) -> ChatSession?,
+    ): Sequence<ChatSession> = sequence {
+        for (page in records.chunked(EXPORT_PAGE_ROWS)) {
+            val bodies = smallExportPayloads(page)
+            for (record in page) {
+                if (record.hasLoadedMessages) {
+                    yield(record)
+                    continue
+                }
+                val id = record.id
+                val latest = pending(id)
+                val raw = bodies.remove(id)
+                val session = when {
+                    latest != null -> latest.takeIf { it.hasLoadedMessages && it.id == id }
+                    raw != null -> decodeStoredSession(id, raw)
+                    else -> loadSession(id)
+                }
+                yield(session?.applyMetadataFrom(record) ?: record)
+            }
+        }
+    }
+
+    /** At most 512 KiB of UTF-8 JSON per page. Oversized rows use the original safe reader. */
+    private fun smallExportPayloads(page: List<ChatSession>): MutableMap<String, String> {
+        val ids = page.mapNotNull { if (it.hasLoadedMessages) null else it.id }
+        val result = HashMap<String, String>(ids.size * 2)
+        if (ids.isEmpty()) return result
+        val binds = ids.joinToString(",") { "?" }
+        readableDatabase.rawQuery(
+            "SELECT id, payload_json FROM sessions WHERE id IN ($binds) " +
+                "AND length(CAST(payload_json AS BLOB)) BETWEEN 1 AND $EXPORT_PAYLOAD_BYTES",
+            ids.toTypedArray(),
+        ).use { cursor ->
+            while (cursor.moveToNext()) result[cursor.getString(0)] = cursor.getString(1)
+        }
+        return result
     }
 
     /** Primary-key raw JSON fetch for O(1) verified snippet extraction without full session decode. */
@@ -530,6 +580,8 @@ class ChatDatabase(
     }
 
     companion object {
+        private const val EXPORT_PAGE_ROWS = 64
+        private const val EXPORT_PAYLOAD_BYTES = 8 * 1024
         private const val MAX_SEARCH_BODY_CHARS = 2_000_000
 
         private fun appendLowerBounded(sb: StringBuilder, text: String, maxChars: Int) {

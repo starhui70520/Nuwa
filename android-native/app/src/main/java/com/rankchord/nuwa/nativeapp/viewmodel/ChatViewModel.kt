@@ -17,6 +17,8 @@ import com.rankchord.nuwa.nativeapp.data.CatalogDirection
 import com.rankchord.nuwa.nativeapp.data.HistoryCatalog
 import com.rankchord.nuwa.nativeapp.data.CatalogPage
 import com.rankchord.nuwa.nativeapp.data.HistoryIndexer
+import com.rankchord.nuwa.nativeapp.data.HistoryImportWriter
+import com.rankchord.nuwa.nativeapp.data.ImportedHistory
 import com.rankchord.nuwa.nativeapp.data.HistoryMatches
 import com.rankchord.nuwa.nativeapp.data.HistorySearch
 import com.rankchord.nuwa.nativeapp.model.makeUniqueBranchTitle
@@ -58,7 +60,7 @@ import com.rankchord.nuwa.nativeapp.model.ReplyPresentation
 import com.rankchord.nuwa.nativeapp.model.ReplyStatus
 import com.rankchord.nuwa.nativeapp.model.ReplyStep
 import com.rankchord.nuwa.nativeapp.model.SessionCreationBinding
-import com.rankchord.nuwa.nativeapp.model.SessionImportOutcome
+import com.rankchord.nuwa.nativeapp.service.HistoryImportSource
 import com.rankchord.nuwa.nativeapp.model.SessionRoleMode
 import com.rankchord.nuwa.nativeapp.model.SessionSummary
 import com.rankchord.nuwa.nativeapp.model.UiStyle
@@ -109,6 +111,7 @@ import com.rankchord.nuwa.nativeapp.service.SpeechUiState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.Job
 import com.rankchord.nuwa.nativeapp.data.HistoryCleanup
 import com.rankchord.nuwa.nativeapp.data.SessionBindingJournal
@@ -3040,11 +3043,11 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun triggerSearchIndexBackfill(changed: Set<String> = emptySet()) {
+    private fun triggerSearchIndexBackfill(afterImport: Boolean = false) {
         searchBackfillJob?.cancel()
         searchBackfillJob = viewModelScope.launch(searchWriteDispatcher) {
             try {
-                if (changed.isNotEmpty()) searchIndex.invalidateSessionBodies(changed)
+                if (afterImport) searchIndex.fenceImportWriters()
                 // Invalidating an import also invalidates previously scheduled writers.
                 val generation = searchIndex.writeGeneration
                 delay(600L)
@@ -3361,16 +3364,13 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     return@launch
                 }
 
-                val report = withContext(Dispatchers.IO) {
-                    DeepSeekArchiveCodec.importFromAnyLocalFileDetailed(file, attachmentStore) { sessCount, attCount ->
-                        _uiState.update { it.copy(importProgress = ImportProgress("reading", sessCount, attCount)) }
+                withContext(Dispatchers.IO) {
+                    HistoryImportSource.withFile(file, appContext.cacheDir, attachmentStore, { sessions, files ->
+                        _uiState.update { it.copy(importProgress = ImportProgress("reading", sessions, files)) }
+                    }) { source ->
+                        withContext(Dispatchers.Main.immediate) { commitImportedSessions(source) }
                     }
                 }
-                val extraNotes = mutableListOf<String>()
-                if (report.recoveredFromTruncatedZip) extraNotes.add("已从受损压缩包抢救")
-                if (report.skippedSessions > 0) extraNotes.add("跳过 ${report.skippedSessions} 条损坏对话")
-                if (report.skippedAttachments > 0) extraNotes.add("跳过 ${report.skippedAttachments} 个损坏附件")
-                commitImportedSessions(report.sessions, extraNotes.joinToString("，").ifEmpty { null })
                 if (fromOneClickMigration) {
                     updateSettings { it.copy(oneClickMigrationUsed = true, migrationPromptHandled = true) }
                 }
@@ -3410,10 +3410,11 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             try {
                 prepareHistoryImport()
-                val incoming = DeepSeekArchiveCodec.importFromShareInput(rawInput, attachmentStore) { stage ->
+                DeepSeekArchiveCodec.withShareInput(rawInput, appContext.cacheDir, attachmentStore, { stage ->
                     _uiState.update { it.copy(shareImportStage = stage) }
+                }) { source ->
+                    withContext(Dispatchers.Main.immediate) { commitImportedSessions(source) }
                 }
-                commitImportedSessions(incoming)
                 onFinished(true, null)
             } catch (e: Exception) {
                 logStore.record(AppLogLevel.ERROR, "import.link", ClientDiagnostics.failure(e))
@@ -3511,50 +3512,32 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         persistence.runSerializedMutation { recoverHistoryCleanup() }
     }
 
-    private suspend fun commitImportedSessions(incoming: List<ChatSession>, extraNote: String? = null) {
-        require(incoming.isNotEmpty()) { "未发现可导入的对话" }
+    private suspend fun commitImportedSessions(source: HistoryImportSource) {
+        require(source.count > 0) { "未发现可导入的对话" }
         check(!_uiState.value.isGenerating && compactionJobs.values.none { it.isActive } &&
             loadSessionJob?.isActive != true) { "请等待对话加载、生成或压缩结束后再导入" }
-        _uiState.update { it.copy(importProgress = ImportProgress("saving", incoming.size, 0)) }
+        _uiState.update { it.copy(importProgress = ImportProgress("saving", source.count, 0)) }
         val activeSnap = _uiState.value.activeSession
         val activeId = _uiState.value.activeSessionId
         pageJob?.cancel()
         val revision = catalogChange
-        val (merge, loadedPage, total, updatedActiveSession, updatedActiveTimeline) = persistence.runSerializedMutation {
+        val residentIds = bindingRows.keys + searchRows.map { it.id } + listOfNotNull(activeId)
+        val jobContext = kotlin.coroutines.coroutineContext
+        val (merge, loadedPage, total, updatedActiveTimeline) = persistence.runSerializedMutation {
             recoverHistoryCleanup()
             check(!persistence.hasPendingOrFailedWrites()) { "仍有未保存的对话，请先完成保存再导入" }
-            // Merge only inspects same IDs and previously created divergent D branches. Neither
-            // the drawer page nor 300k unrelated shells belong in its collision/branch map.
-            val existing = db.catalog.find(incoming.mapTo(hashSetOf()) { it.id })
-            val known = existing.mapTo(hashSetOf()) { it.id }
-            val branches = if (existing.isNotEmpty() || incoming.size != incoming.distinctBy { it.id }.size) {
-                db.catalog.branchRecords().filterNot { it.id in known }
-            } else emptyList()
-            val existingSnapshot = (existing + branches).map { s ->
-                if (activeSnap != null && activeSnap.id == s.id && activeSnap.hasLoadedMessages) activeSnap
-                else s.toMetadataSession()
-            }
-            val res = DeepSeekArchiveCodec.mergeSessions(
-                incoming = incoming,
-                existing = existingSnapshot,
-                loadExisting = { s -> db.loadSession(s.id)?.applyMetadataFrom(s)
-                    ?: error("本地对话正文读取失败，已取消合并，原记录未改动") },
-            )
-            val toSave = res.mergedSessions.filter { it.id in res.changedIds }
-            val nextAct = activeId?.let { id -> res.mergedSessions.firstOrNull { it.id == id && it.hasLoadedMessages } }
-            val nextTl = nextAct?.let { buildTimeline(it, prewarmInitialWindow = true) }
-            check(catalogChange == revision && !persistence.hasPendingOrFailedWrites()) {
-                "导入期间对话发生变化，已取消合并，请重试"
-            }
-            // Read the publishable page before committing so a failed read cannot silently
-            // turn a durable import into a reported failure that the user then retries.
-            val newIds = res.changedIds - existingSnapshot.mapTo(HashSet()) { it.id }
-            db.writableDatabase.transaction(exclusive = false) {
-                db.saveSessionsBatch(toSave, updateLegacySearchIndex = false, mustBeNew = newIds)
-                ImportCommitBundle(res, db.catalog.page(), db.catalog.count(), nextAct, nextTl)
+            HistoryImportWriter(db).write(source, activeSnap, residentIds, checkCurrent = {
+                jobContext.ensureActive()
+                check(catalogChange == revision && !persistence.hasPendingOrFailedWrites()) {
+                    "导入期间对话发生变化，已取消合并，请重试"
+                }
+            }) { result ->
+                val nextTl = result.active?.let { buildTimeline(it, prewarmInitialWindow = true) }
+                ImportCommitBundle(result, db.catalog.page(), db.catalog.count(), nextTl)
             }
         }
-        val changed = merge.mergedSessions.filter { it.id in merge.changedIds }.associate { it.id to it.toSummary() }
+        val updatedActiveSession = merge.active
+        val changed = merge.summaries
         bindingRows = bindingRows.mapValues { (id, s) -> changed[id] ?: s }
         searchRows = searchRows.map { changed[it.id] ?: it }
         val focusId = merge.outcome.focusSessionId
@@ -3571,7 +3554,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 showMigrationPrompt = false,
             )
         }
-        contextDiagnostics.forget(merge.changedIds)
+        if (merge.outcome.totalChanged > 0) contextDiagnostics.forget()
         val o = merge.outcome
         val parts = mutableListOf<String>()
         if (o.addedCount > 0) parts.add("新增 ${o.addedCount}")
@@ -3579,11 +3562,11 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         if (o.branchedCount > 0) parts.add("分叉保留 ${o.branchedCount}")
         if (o.skippedCount > 0) parts.add("跳过已有 ${o.skippedCount}")
         val baseMsg = "导入完成：" + parts.joinToString("，").ifEmpty { "已是最新" }
-        showToast(if (!extraNote.isNullOrBlank()) "$baseMsg（$extraNote）" else baseMsg)
+        showToast(source.note?.let { "$baseMsg（$it）" } ?: baseMsg)
         if (o.focusSessionId != null && o.totalChanged > 0 && _uiState.value.activeSessionId == activeId) {
             selectSession(o.focusSessionId)
         }
-        triggerSearchIndexBackfill(merge.changedIds)
+        triggerSearchIndexBackfill(afterImport = o.totalChanged > 0)
         if (_drawerState.value.searchQuery.isNotBlank()) updateSearchQuery(_drawerState.value.searchQuery)
     }
 
@@ -3629,15 +3612,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         writeFileAtomically(outFile) { fos ->
             summary = DeepSeekArchiveCodec.exportSessionsToZipStream(
                 output = fos,
-                sessions = targets.asIterable(),
+                sessions = db.exportSessions(targets, persistence::peekLatestSession).asIterable(),
                 attachmentStore = attachmentStore,
                 cacheDirectory = appContext.cacheDir,
-                loadSession = { s ->
-                    if (s.hasLoadedMessages) s
-                    else (persistence.peekLatestSession(s.id)?.applyMetadataFrom(s)
-                        ?: db.loadSession(s.id)?.applyMetadataFrom(s)
-                        ?: error("本地对话正文读取失败"))
-                },
             )
         }
         if (summary.exportedSessions <= 0 || !DeepSeekArchiveCodec.verifyZipArchiveIntegrity(outFile)) {
@@ -4225,10 +4202,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private data class ImportCommitBundle(
-        val merge: com.rankchord.nuwa.nativeapp.service.MergeSessionsResult,
+        val merge: ImportedHistory,
         val page: CatalogPage,
         val count: Int,
-        val activeSession: ChatSession?,
         val activeTimeline: ActiveTimeline?,
     )
 

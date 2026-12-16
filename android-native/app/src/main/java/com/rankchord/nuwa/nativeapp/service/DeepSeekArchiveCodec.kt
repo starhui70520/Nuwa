@@ -16,7 +16,6 @@ import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
-import java.io.BufferedOutputStream
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.Closeable
@@ -41,7 +40,6 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipException
 import java.util.zip.ZipFile
 import java.util.zip.ZipInputStream
-import java.util.zip.ZipOutputStream
 
 data class MergeSessionsResult(
     val mergedSessions: List<ChatSession>,
@@ -155,11 +153,11 @@ object DeepSeekArchiveCodec {
         cacheDirectory: File? = null,
         loadSession: (ChatSession) -> ChatSession = { it },
     ): ArchiveExportSummary {
-        ZipOutputStream(BufferedOutputStream(output)).use { zos ->
+        return ArchiveZipWriter.writeTo(output, cacheDirectory) { zos ->
             writeZipEntry(zos, "manifest.json", JSONObject().put("export_format_version", 3).toString(2).toByteArray(Charsets.UTF_8))
             ExportSpool(cacheDirectory).use { index ->
                 attachmentStore?.let { ExportSpool(cacheDirectory) }.use { images ->
-                    return writeArchive(zos, sessions, attachmentStore, loadSession, index, images)
+                    writeArchive(zos, sessions, attachmentStore, loadSession, index, images)
                 }
             }
         }
@@ -182,7 +180,7 @@ object DeepSeekArchiveCodec {
     }
 
     private fun writeArchive(
-        zos: ZipOutputStream,
+        zos: ArchiveZipWriter,
         sessions: Iterable<ChatSession>,
         attachmentStore: AttachmentStore?,
         loadSession: (ChatSession) -> ChatSession,
@@ -228,9 +226,9 @@ object DeepSeekArchiveCodec {
             }
             rows.write(']'.code)
         }
-        zos.putNextEntry(ZipEntry("chat_session_index.json"))
-        index.input().use { it.copyTo(zos, 32 * 1024) }
-        zos.closeEntry()
+        zos.write(ZipEntry("chat_session_index.json")) { target ->
+            index.input().use { it.copyTo(target, 32 * 1024) }
+        }
 
         if (images != null && imageCount > 0) {
             DataInputStream(images.input()).use { paths ->
@@ -346,7 +344,7 @@ object DeepSeekArchiveCodec {
         return ArchiveSessionEntry("chat_sessions/$sidLower.json", entryBytes, indexRow, sessionImageRefs)
     }
 
-    private fun writeArchiveImage(zos: ZipOutputStream, zipPath: String, file: File): Boolean {
+    private fun writeArchiveImage(zos: ArchiveZipWriter, zipPath: String, file: File): Boolean {
         if (!file.exists() || !file.isFile) {
             return false
         }
@@ -366,9 +364,7 @@ object DeepSeekArchiveCodec {
                 compressedSize = bytes.size.toLong()
                 this.crc = crc.value
             }
-            zos.putNextEntry(entry)
-            zos.write(bytes)
-            zos.closeEntry()
+            zos.write(entry) { it.write(bytes) }
         } else {
             val prepared = runCatching {
                 val crc = CRC32()
@@ -389,11 +385,8 @@ object DeepSeekArchiveCodec {
             }
             // Use DEFLATED for >8MB files so even concurrent size change never throws ZipException on STORED mismatch
             val entry = ZipEntry(zipPath).apply { method = ZipEntry.DEFLATED }
-            zos.putNextEntry(entry)
-            try {
-                file.inputStream().buffered().use { it.copyTo(zos) }
-            } finally {
-                zos.closeEntry()
+            zos.write(entry) { target ->
+                file.inputStream().buffered().use { it.copyTo(target) }
             }
         }
         return true
@@ -704,21 +697,14 @@ object DeepSeekArchiveCodec {
         }
         return runCatching {
             ZipFile(file).use { zf ->
-                val entries = zf.entries().toList().filter { !it.isDirectory && !it.name.contains("__MACOSX") }
-                val prefix = archiveRootPrefix(entries)
-                val hasManifest = entries.any { it.name.trimStart('/').removePrefix(prefix) == "manifest.json" }
-                val conversations = entries.firstOrNull { it.name.trimStart('/').removePrefix(prefix) == "conversations.json" }
-                val sessionJsons = entries.filter {
-                    val p = it.name.trimStart('/').removePrefix(prefix)
-                    p.startsWith("chat_sessions/") && p.endsWith(".json")
-                }
-                if (hasManifest || sessionJsons.isNotEmpty()) {
-                    sessionJsons.size to entries.size
-                } else if (conversations != null) {
-                    val arr = JSONArray(decodeUtf8NoBom(readBoundedBytes(zf, conversations, MAX_SINGLE_ENTRY_BYTES)))
-                    arr.length() to entries.size
-                } else {
-                    null to entries.size
+                val layout = inspectZip(zf)
+                when {
+                    layout.sessions > 0 || layout.manifest -> layout.sessions to layout.files
+                    layout.legacy != null -> {
+                        val body = readBoundedBytes(zf, layout.legacy, MAX_SINGLE_ENTRY_BYTES)
+                        JSONArray(decodeUtf8NoBom(body)).length() to layout.files
+                    }
+                    else -> null to layout.files
                 }
             }
         }.getOrDefault(null to null)
@@ -741,7 +727,7 @@ object DeepSeekArchiveCodec {
                 ZipFile(file).use { zf ->
                     val allEntries = zf.entries().toList().filter { !it.isDirectory && !it.name.contains("__MACOSX") && !it.name.endsWith(".DS_Store") }
                     val byPath = LinkedHashMap<String, ZipEntry>()
-                    val prefix = archiveRootPrefix(allEntries)
+                    val prefix = archiveRootPrefix(allEntries.asSequence())
                     for (e in allEntries) {
                         val p = e.name.trimStart('/').removePrefix(prefix)
                         if (p.isNotEmpty()) byPath[p] = e
@@ -1126,6 +1112,14 @@ object DeepSeekArchiveCodec {
         incoming: List<ChatSession>,
         existing: List<ChatSession>,
         loadExisting: (ChatSession) -> ChatSession,
+    ): MergeSessionsResult = mergeSessionBatch(incoming, existing, { null }, loadExisting)
+
+    /** A streamed import supplies the previously committed branches only on actual divergence. */
+    internal fun mergeSessionBatch(
+        incoming: List<ChatSession>,
+        existing: List<ChatSession>,
+        previousBranch: (matches: (ChatSession) -> Boolean) -> ChatSession?,
+        loadExisting: (ChatSession) -> ChatSession,
     ): MergeSessionsResult {
         val merged = existing.toMutableList()
         val existingById = HashMap<String, Int>(existing.size * 2)
@@ -1199,9 +1193,10 @@ object DeepSeekArchiveCodec {
             }
 
             // Rule 4: Both diverged -> guard duplicate D分支·, else fork N分支· + D分支·
-            val duplicateBranch = merged.firstOrNull { candidate ->
-                candidate.title.startsWith("D分支·") &&
-                    messagePathKeys(materialize(candidate)).values.groupingBy { it }.eachCount() == incomingPaths
+            fun matchesBranch(candidate: ChatSession) = candidate.title.startsWith("D分支·") &&
+                messagePathKeys(materialize(candidate)).values.groupingBy { it }.eachCount() == incomingPaths
+            val duplicateBranch = merged.firstOrNull(::matchesBranch) ?: previousBranch {
+                it.id !in existingById && matchesBranch(it)
             }
             if (duplicateBranch != null) {
                 skipped += 1
@@ -1332,20 +1327,24 @@ object DeepSeekArchiveCodec {
 
     // MARK: - Share Link & Direct ZIP URL Importer
 
-    suspend fun importFromShareInput(
+    internal suspend fun withShareInput(
         rawInput: String,
-        attachmentStore: AttachmentStore? = null,
-        onStage: ((String) -> Unit)? = null,
-    ): List<ChatSession> = withContext(Dispatchers.IO) {
+        cache: File,
+        attachmentStore: AttachmentStore,
+        onStage: (String) -> Unit,
+        consume: suspend (HistoryImportSource) -> Unit,
+    ) = withContext(Dispatchers.IO) {
+        suspend fun acceptShare(id: String) = consume(HistoryImportSource.of(listOf(fetchShareSession(id))))
+
         val shareId = extractShareId(rawInput)
         if (shareId != null) {
-            onStage?.invoke("正在获取分享对话...")
-            return@withContext listOf(fetchShareSession(shareId))
+            onStage("正在获取分享对话...")
+            return@withContext acceptShare(shareId)
         }
         val urlMatch = Regex("""https?://[^\s<>"'`）)】》]+""").find(rawInput)
             ?: throw IllegalStateException("未识别到有效的 DeepSeek 分享链接或导出包地址")
         val targetUrl = urlMatch.value.trimEnd('.', ',', ';', ':', '!', '?', '。', '，', '；', '：', '！', '？')
-        onStage?.invoke("正在下载链接内容...")
+        onStage("正在下载链接内容...")
         val req = Request.Builder()
             .url(targetUrl)
             .header("User-Agent", SHARE_BROWSER_USER_AGENT)
@@ -1355,8 +1354,8 @@ object DeepSeekArchiveCodec {
         httpClient.newCall(req).execute().use { res ->
             val finalUrl = res.request.url.toString()
             extractShareId(finalUrl)?.let { id ->
-                onStage?.invoke("正在获取分享对话...")
-                return@withContext listOf(fetchShareSession(id))
+                onStage("正在获取分享对话...")
+                return@withContext acceptShare(id)
             }
             if (res.code in setOf(403, 404, 410)) {
                 throw IllegalStateException("链接已失效或已过期（HTTP ${res.code}）")
@@ -1365,7 +1364,7 @@ object DeepSeekArchiveCodec {
                 throw IllegalStateException("下载失败（HTTP ${res.code}）")
             }
             val body = res.body ?: throw IllegalStateException("链接内容为空")
-            val tmp = File.createTempFile("nuwa-url-import-", ".download")
+            val tmp = File.createTempFile("nuwa-url-import-", ".download", cache)
             try {
                 var totalRead = 0L
                 val magic = ByteArray(4)
@@ -1393,14 +1392,16 @@ object DeepSeekArchiveCodec {
                 val isZip = magicFilled >= 4 && magic[0] == 0x50.toByte() && magic[1] == 0x4B.toByte() &&
                     (magic[2] == 0x03.toByte() || magic[2] == 0x05.toByte())
                 if (isZip) {
-                    onStage?.invoke("正在解析对话压缩包...")
-                    return@withContext importFromZipFile(tmp, attachmentStore)
+                    onStage("正在解析对话压缩包...")
+                    return@withContext HistoryImportSource.withFile(tmp, cache, attachmentStore, { count, _ ->
+                        onStage("正在读取备份（$count 条对话）")
+                    }, consume)
                 }
                 if (totalRead <= 512 * 1024) {
                     val html = tmp.readBytes().toString(Charsets.UTF_8)
                     extractShareId(html)?.let { id ->
-                        onStage?.invoke("正在获取分享对话...")
-                        return@withContext listOf(fetchShareSession(id))
+                        onStage("正在获取分享对话...")
+                        return@withContext acceptShare(id)
                     }
                 }
             } finally {
@@ -1604,9 +1605,10 @@ object DeepSeekArchiveCodec {
     private fun parseDeepSeekSessionJson(
         obj: JSONObject,
         savedImageByZipPath: Map<String, String>,
+        lookupImage: (String) -> String? = savedImageByZipPath::get,
     ): ChatSession {
-        val rawId = obj.optString("id", "").trim()
-        val sessionId = runCatching { UUID.fromString(rawId).toString() }.getOrElse { UUID.randomUUID().toString() }
+        val rawId = if (obj.isNull("id")) "" else obj.optString("id", "").trim()
+        val sessionId = ArchiveSessionIdentity.fromExternal(rawId)
         val title = if (obj.isNull("title")) "" else obj.optString("title", "")
         val pinned = obj.optBoolean("pinned", false)
         val createdAt = parseTimestampMs(obj.opt("inserted_at") ?: obj.opt("created_at")) ?: System.currentTimeMillis()
@@ -1687,7 +1689,7 @@ object DeepSeekArchiveCodec {
                                     val fo = farr.optJSONObject(j) ?: continue
                                     val fname = fo.optString("file_name", fo.optString("name", "file"))
                                     val exportPath = if (fo.isNull("export_path")) null else fo.optString("export_path", "").takeIf { it.isNotBlank() }
-                                    val localName = exportPath?.let { savedImageByZipPath[it] }
+                                    val localName = exportPath?.let(lookupImage)
                                     val isImg = fo.optBoolean("is_image", AttachmentStore.isImageFile(fname, ""))
                                     files.add(
                                         FileAttachment(
@@ -1882,29 +1884,96 @@ object DeepSeekArchiveCodec {
         ).normalizedTree()
     }
 
-    // Resolve once per archive. Scanning every entry for every path is quadratic for large exports.
-    private fun archiveRootPrefix(all: List<ZipEntry>): String {
-        val clean = all.firstOrNull()?.name?.trimStart('/') ?: return ""
-        val folder = clean.substringBefore('/', missingDelimiterValue = "")
-        if (folder.isEmpty()) return ""
-        val prefix = "$folder/"
-        if (all.any { !it.name.trimStart('/').startsWith(prefix) }) return ""
-        // Archives can omit the manifest and contain only chat_sessions/*.json.
-        // A wrapper also named chat_sessions has a legacy file or another archive root inside.
-        if (folder == "chat_sessions" && all.none { entry ->
-                val relative = entry.name.trimStart('/').removePrefix(prefix)
-                relative == "conversations.json" || relative == "manifest.json" || relative.startsWith("chat_sessions/")
-            }) return ""
-        return prefix
+    internal data class ZipLayout(
+        val prefix: String,
+        val sessions: Int,
+        val files: Int,
+        val manifest: Boolean,
+        val legacy: ZipEntry?,
+        val index: ZipEntry?,
+    )
+
+    internal fun files(zip: ZipFile): Sequence<ZipEntry> = zip.entries().asSequence().filter {
+        !it.isDirectory && !it.name.contains("__MACOSX") && !it.name.endsWith(".DS_Store")
     }
 
-    private fun readBoundedBytes(zf: ZipFile, entry: ZipEntry, maxBytes: Long): ByteArray {
+    internal fun inspectZip(zip: ZipFile): ZipLayout {
+        val prefix = archiveRootPrefix(files(zip))
+        var bodies = 0
+        var total = 0
+        var manifest = false
+        var conversations: ZipEntry? = null
+        var index: ZipEntry? = null
+        for (entry in files(zip)) {
+            total++
+            val name = entry.name.trimStart('/').removePrefix(prefix)
+            when (name) {
+                "manifest.json" -> manifest = true
+                "conversations.json" -> conversations = entry
+                "chat_session_index.json" -> index = entry
+                else -> if (isSessionPath(name)) bodies++
+            }
+        }
+        return ZipLayout(prefix, bodies, total, manifest, conversations, index)
+    }
+
+    internal fun isSessionPath(name: String) =
+        name.startsWith("chat_sessions/") && name.endsWith(".json") && !name.contains("_files/")
+
+    // A wrapper can itself be called "chat_sessions". Inspect a single iterator so
+    // detection doesn't keep a ZipEntry and several maps per record on the Java heap.
+    private fun archiveRootPrefix(all: Sequence<ZipEntry>): String {
+        val iterator = all.iterator()
+        if (!iterator.hasNext()) return ""
+        val first = iterator.next().name.trimStart('/')
+        val folder = first.substringBefore('/', missingDelimiterValue = "")
+        if (folder.isEmpty()) return ""
+        val prefix = "$folder/"
+        fun wrapped(relative: String) = relative == "conversations.json" || relative == "manifest.json" ||
+            relative.startsWith("chat_sessions/")
+        var wrapper = folder != "chat_sessions" || wrapped(first.removePrefix(prefix))
+        while (iterator.hasNext()) {
+            val clean = iterator.next().name.trimStart('/')
+            if (!clean.startsWith(prefix)) return ""
+            if (!wrapper && wrapped(clean.removePrefix(prefix))) wrapper = true
+        }
+        return if (wrapper) prefix else ""
+    }
+
+    internal fun readZipSession(
+        zip: ZipFile,
+        entry: ZipEntry,
+        lookupImage: (String) -> String?,
+    ): ChatSession {
+        val bytes = readBoundedBytes(zip, entry, MAX_SINGLE_ENTRY_BYTES)
+        val raw = JSONObject(decodeUtf8NoBom(bytes))
+        check(raw.optJSONArray("messages") != null || raw.optJSONObject("mapping") != null) {
+            "备份中的会话缺少消息列表，已取消导入"
+        }
+        return parseDeepSeekSessionJson(raw, emptyMap(), lookupImage)
+    }
+
+    internal fun readBoundedBytes(zf: ZipFile, entry: ZipEntry, maxBytes: Long): ByteArray {
         val declared = entry.size
         // Guard against valid oversize entries while still allowing unknown (-1) or ZIP64 0xFFFFFFFF sentinel via stream cap
         if (declared > maxBytes && declared != 0xFFFFFFFFL) {
             throw IllegalStateException("压缩包单文件体积超过安全上限")
         }
+        fun checked(data: ByteArray): ByteArray {
+            if (entry.crc >= 0 && CRC32().apply { update(data) }.value != entry.crc) {
+                throw ZipException("压缩包文件校验失败")
+            }
+            return data
+        }
         zf.getInputStream(entry).use { ins ->
+            // Tiny two-message sessions dominate large libraries. Avoid a 32 KiB
+            // scratch buffer and a second copy for every small record.
+            if (declared in 0L..1_048_576L) {
+                val data = ByteArray(declared.toInt())
+                DataInputStream(ins).readFully(data)
+                if (ins.read() != -1) throw ZipException("压缩包记录大小不符")
+                return checked(data)
+            }
             val initialCap = if (declared in 1..16_777_216L) declared.toInt() else 32 * 1024
             val out = java.io.ByteArrayOutputStream(initialCap)
             val buf = ByteArray(32 * 1024)
@@ -1918,14 +1987,12 @@ object DeepSeekArchiveCodec {
                 }
                 out.write(buf, 0, r)
             }
-            return out.toByteArray()
+            return checked(out.toByteArray())
         }
     }
 
-    private fun writeZipEntry(zos: ZipOutputStream, name: String, data: ByteArray) {
-        zos.putNextEntry(ZipEntry(name))
-        zos.write(data)
-        zos.closeEntry()
+    private fun writeZipEntry(zos: ArchiveZipWriter, name: String, data: ByteArray) {
+        zos.write(ZipEntry(name)) { it.write(data) }
     }
 
     private fun parseTimestampMs(raw: Any?): Long? {

@@ -40,7 +40,9 @@ import kotlin.math.max
 class KnowledgeDatabase(
     context: Context,
     dbName: String = DB_NAME,
-) : SQLiteOpenHelper(context.applicationContext, dbName, null, DB_VERSION) {
+) : SQLiteOpenHelper(context.applicationContext, dbName, null, DB_VERSION), java.io.Closeable {
+    // SQLiteOpenHelper itself only implements AutoCloseable from API 29.
+    // Declare our own closeable contract for use{} on API 26–28.
 
     override fun onConfigure(db: SQLiteDatabase) {
         super.onConfigure(db)

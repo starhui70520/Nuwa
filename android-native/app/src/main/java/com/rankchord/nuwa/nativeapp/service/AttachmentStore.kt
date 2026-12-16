@@ -39,9 +39,13 @@ data class RecentPhotoItem(
     val mimeType: String,
 )
 
-class AttachmentStore(private val appContext: Context) {
+class AttachmentStore private constructor(private val appContext: Context, private val directory: File?) {
+    constructor(appContext: Context) : this(appContext, null)
+
+    internal fun inImportDirectory(path: File) = AttachmentStore(appContext, path)
+
     val filesDirectory: File by lazy {
-        File(appContext.filesDir, "nuwa_attachments").apply { mkdirs() }
+        (directory ?: File(appContext.filesDir, "nuwa_attachments")).apply { mkdirs() }
     }
 
     private val thumbCache = object : LruCache<String, Bitmap>(16 * 1024 * 1024) {

@@ -115,10 +115,14 @@ internal class HistoryCatalog(private val store: ChatDatabase) {
         return output
     }
 
-    /** Used during import only. Existing divergent branches participate in deduplication. */
-    fun branchRecords(): List<SessionSummary> =
+    /** Load a candidate only while resolving a real divergence, never for an ordinary re-import. */
+    fun findBranch(matches: (SessionSummary) -> Boolean): SessionSummary? =
         db.rawQuery("SELECT $COLUMNS FROM session_catalog WHERE title GLOB 'D分支·*'", null).use { c ->
-            buildList { while (c.moveToNext()) add(c.summary()) }
+            while (c.moveToNext()) {
+                val row = c.summary()
+                if (matches(row)) return@use row
+            }
+            null
         }
 
     fun branchTitles(prefix: String): Set<String> =

@@ -12,6 +12,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import com.rankchord.nuwa.nativeapp.viewmodel.ChatViewModel
 import java.io.File
 import java.util.BitSet
+import java.util.zip.ZipFile
 import java.util.zip.ZipInputStream
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -44,6 +45,7 @@ class LargeHistoryExportTest {
     }
 
     private fun verifyArchive(file: File) {
+        val verifyStart = now
         val bodies = BitSet(size + 1)
         val rows = BitSet(size + 1)
         var messages = 0
@@ -101,6 +103,17 @@ class LargeHistoryExportTest {
                 zip.closeEntry()
             }
         }
+        report("stage=exportStreamChecked ms=" + (now - verifyStart))
+        ZipFile(file).use { zip ->
+            assertEquals(size + 2, zip.size())
+            for (id in listOf(1, size / 2, size)) {
+                val entry = checkNotNull(zip.getEntry("chat_sessions/scale-$id.json"))
+                zip.getInputStream(entry).use { data ->
+                    assertEquals(expectedMessages(id),
+                        JSONObject(data.readBytes().decodeToString()).getJSONArray("messages").length())
+                }
+            }
+        }
         assertTrue(manifest && index)
         assertEquals(size, bodies.cardinality())
         assertEquals(bodies, rows)
@@ -146,6 +159,7 @@ class LargeHistoryExportTest {
             val (_, file) = model.exportSessionsToTempZip()
             try {
                 val written = now
+                report("stage=exportWritten bytes=" + file.length() + " heapHighKiB=" + high / 1024 + " pssKiB=$peakPss")
                 verifyArchive(file)
                 val verified = now
                 monitor.cancel()
@@ -154,6 +168,9 @@ class LargeHistoryExportTest {
                 report("stage=exportChecked sessions=$size dense=$dense bytes=" + file.length() +
                     " exportMs=" + (written - exportStart) + " checkMs=" + (verified - written) +
                     " heapHighKiB=" + high / 1024 + " pssKiB=$peakPss")
+                if (args.getString("retain") == "true") {
+                    check(file.renameTo(File(app.filesDir, "scale-roundtrip.zip")))
+                }
             } finally {
                 check(file.delete() || !file.exists())
             }
