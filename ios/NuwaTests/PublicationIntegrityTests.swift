@@ -69,6 +69,31 @@ final class PublicationIntegrityTests: XCTestCase {
     func testRestartAfterAllFilesBeforeDatabaseCommit() throws { try interrupt(at: .moved(2)) }
     func testRestartImmediatelyAfterCommitBeforeAcknowledgement() throws { try interrupt(at: .committed) }
 
+    func testColdLaunchRecognizesOnlyOwnUnlinkedSpoolDirectories() throws {
+        let fm = FileManager.default
+        func spool(_ name: String = "NuwaImport-" + UUID().uuidString) throws -> URL {
+            let dir = root.appendingPathComponent(name, isDirectory: true)
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            try Data([3]).write(to: dir.appendingPathComponent("records"))
+            return dir
+        }
+        let abandoned = try spool()
+        let unrelated = try spool("NuwaImport-not-a-run")
+        let extra = try spool()
+        try Data([4]).write(to: extra.appendingPathComponent("unrelated"))
+        let linked = try spool()
+        try fm.createSymbolicLink(at: linked.appendingPathComponent("images"), withDestinationURL: unrelated)
+        let alias = root.appendingPathComponent("NuwaImport-" + UUID().uuidString)
+        try fm.createSymbolicLink(at: alias, withDestinationURL: unrelated)
+
+        XCTAssertEqual(try ArchiveImportStaging.removeInterruptedWorkspaces(in: root), 1)
+        XCTAssertEqual(try ArchiveImportStaging.removeInterruptedWorkspaces(in: root), 0)
+        XCTAssertFalse(fm.fileExists(atPath: abandoned.path))
+        for kept in [unrelated, extra, linked, alias] {
+            XCTAssertEqual(try Data(contentsOf: kept.appendingPathComponent("records")), Data([3]))
+        }
+    }
+
     func testExistingDifferentContentIsNeverReplacedOrIncludedInCleanup() throws {
         let files = root.appendingPathComponent("files", isDirectory: true)
         let url = root.appendingPathComponent("local.json")

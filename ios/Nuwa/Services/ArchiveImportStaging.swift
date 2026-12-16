@@ -9,6 +9,49 @@ struct ArchiveImportBatch: Sendable {
 }
 
 final class ArchiveImportStaging {
+    // Both startup and the first importer use this same one-time barrier. A new
+    // importer cannot create a directory while the old process's work is swept.
+    private static let prepareTemporaryRoot: Void = {
+        _ = try? removeInterruptedWorkspaces(in: FileManager.default.temporaryDirectory)
+    }()
+
+    static func prepareForLaunch() { _ = prepareTemporaryRoot }
+
+    /// A process exit bypasses Directory.deinit. Only remove our UUID-named
+    /// spool with the known records/images layout, never a link or unrelated folder.
+    static func removeInterruptedWorkspaces(in parent: URL) throws -> Int {
+        let fm = FileManager.default
+        let prefix = "NuwaImport-"
+        func type(_ url: URL) -> FileAttributeType? {
+            (try? fm.attributesOfItem(atPath: url.path))?[.type] as? FileAttributeType
+        }
+        guard type(parent) == .typeDirectory else { return 0 }
+        var removed = 0
+        for url in try fm.contentsOfDirectory(at: parent, includingPropertiesForKeys: nil) {
+            let name = url.lastPathComponent
+            guard name.hasPrefix(prefix),
+                  let id = UUID(uuidString: String(name.dropFirst(prefix.count))),
+                  name == prefix + id.uuidString, type(url) == .typeDirectory,
+                  let children = try? fm.contentsOfDirectory(atPath: url.path),
+                  Set(children).isSubset(of: ["records", "images"]),
+                  type(url.appendingPathComponent("records")) == .typeRegular else { continue }
+            if children.contains("images") {
+                let images = url.appendingPathComponent("images", isDirectory: true)
+                guard type(images) == .typeDirectory,
+                      let files = try? fm.contentsOfDirectory(at: images, includingPropertiesForKeys: nil),
+                      files.allSatisfy({ type($0) == .typeRegular }) else { continue }
+            }
+            do {
+                try fm.removeItem(at: url)
+                removed += 1
+            } catch {
+                // Locked or unavailable items remain eligible on the next cold launch.
+                continue
+            }
+        }
+        return removed
+    }
+
     fileprivate struct Slice: Sendable {
         let offset: UInt64
         let size: Int
@@ -47,6 +90,9 @@ final class ArchiveImportStaging {
     var recoveryNote: String?
 
     convenience init(parent: URL = FileManager.default.temporaryDirectory) throws {
+        if parent.standardizedFileURL == FileManager.default.temporaryDirectory.standardizedFileURL {
+            Self.prepareForLaunch()
+        }
         let directory = try Directory(parent: parent)
         guard FileManager.default.createFile(atPath: directory.records.path, contents: nil)
         else { throw CocoaError(.fileWriteUnknown) }

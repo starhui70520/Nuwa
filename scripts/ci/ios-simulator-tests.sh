@@ -66,6 +66,18 @@ fi
 } >> "$GITHUB_STEP_SUMMARY"
 
 if [[ "$mode" == ios-regression ]]; then
+  recovery_log="$work/recovery.log"
+  xcodebuild test "${common[@]}" -scheme NuwaRecoveryTests -configuration Debug \
+    -destination "platform=iOS Simulator,id=$sim" -parallel-testing-enabled NO \
+    -only-testing:NuwaRecoveryUITests/PublicationRelaunchUITests 2>&1 | tee "$recovery_log"
+  for method in testRecordedBeforeFirstMove testFirstFileMoved testAllFilesMovedBeforeCommit \
+                testDatabaseCommittedBeforeAcknowledgement; do
+    if ! grep -Eq "PublicationRelaunchUITests[ .]$method.*passed" "$recovery_log"; then
+      echo "::error::No passing recovery case for $method"
+      exit 1
+    fi
+  done
+  echo 'Four interruption points passed with two cold launches each.' >> "$GITHUB_STEP_SUMMARY"
   xcodebuild build "${common[@]}" -scheme Nuwa -configuration Release \
     -destination 'generic/platform=iOS Simulator' -quiet
 fi

@@ -4887,6 +4887,7 @@ final class ChatStore: ObservableObject {
                     try ScaleHistoryFixture.prepareIfNeeded(at: targetURL) { trace?.finish($0) }
                     readySessions = try Self.persistence.load(legacyURL: targetURL) { trace?.finish($0) }
                 } else {
+                    ArchiveImportStaging.prepareForLaunch()
                     readySessions = try Self.persistence.load(legacyURL: targetURL)
                 }
                 if ScaleHistoryFixture.storeURL != nil, readySessions.count != ScaleHistoryFixture.sessionCount {

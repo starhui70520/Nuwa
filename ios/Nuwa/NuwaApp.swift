@@ -152,11 +152,24 @@ struct NuwaApp: App {
 
     var body: some Scene {
         WindowGroup {
-            if Self.isUnitTestHost {
-                Color.clear
+            #if DEBUG && targetEnvironment(simulator)
+            if PublicationRecoveryTestScene.isRequested {
+                PublicationRecoveryTestScene()
             } else {
-                NuwaRootView()
+                regularContent
             }
+            #else
+            regularContent
+            #endif
+        }
+    }
+
+    @ViewBuilder
+    private var regularContent: some View {
+        if Self.isUnitTestHost {
+            Color.clear
+        } else {
+            NuwaRootView()
         }
     }
 
