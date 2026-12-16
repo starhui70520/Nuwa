@@ -485,6 +485,7 @@ final class AttachmentGovernanceTests: XCTestCase {
         let body = try await send(.gemini, mode: "request", prefix: prefix)
         let turns = try XCTUnwrap(body["contents"] as? [[String: Any]])
         XCTAssertEqual(turns.compactMap { $0["role"] as? String }, ["user", "model", "user"])
+        guard turns.count == 3 else { return }
         let middle = try XCTUnwrap(turns[1]["parts"] as? [[String: Any]])
         XCTAssertEqual(middle.first?["text"] as? String, "partial-marker")
         let instruction = try XCTUnwrap(turns[2]["parts"] as? [[String: Any]])

@@ -349,6 +349,7 @@ final class ChatStore: ObservableObject {
     private var materializeLiveReply: (@MainActor () -> ChatMessage)?
     private var pendingHistoryCleanup: [HistoryCleanup] = []
     private var cleaningHistory = false
+    private var cleanupWaiters: [CheckedContinuation<Void, Never>] = []
     private var discardedDraftFiles = Set<String>()
     private var deletingHistory = false
     private var queuedDeletions = Set<UUID>()
@@ -1094,9 +1095,14 @@ final class ChatStore: ObservableObject {
     }
 
     private func retryHistoryCleanup() async {
-        guard !cleaningHistory, !NuwaUITestMode.isStressTestEnabled else { return }
+        guard !cleaningHistory, !committingImport, !NuwaUITestMode.isStressTestEnabled else { return }
         cleaningHistory = true
-        defer { cleaningHistory = false }
+        defer {
+            cleaningHistory = false
+            let waiting = cleanupWaiters
+            cleanupWaiters.removeAll()
+            for waiter in waiting { waiter.resume() }
+        }
         let url = Self.storageURL
         let index = searchIndex
         while !pendingHistoryCleanup.isEmpty || !discardedDraftFiles.isEmpty {
@@ -4331,6 +4337,18 @@ final class ChatStore: ObservableObject {
         }
     }
 
+    private func reconcileImportFiles() async {
+        let url = Self.storageURL
+        do {
+            let pending = try await onPersistenceQueue { try $0.pendingCleanup(legacyURL: url) }
+            let queued = Set(pendingHistoryCleanup.map(\.id))
+            pendingHistoryCleanup.append(contentsOf: pending.filter { !queued.contains($0.id) })
+            await retryHistoryCleanup()
+        } catch {
+            showToast("附件清理记录暂时不可读，将在下次打开应用时重试")
+        }
+    }
+
     private func commitImportedSessions(
         _ incoming: [ChatSession], staging prepared: ArchiveImportStaging.Prepared? = nil
     ) async throws -> SessionImportOutcome {
@@ -4343,6 +4361,13 @@ final class ChatStore: ObservableObject {
                 throw HistoryImportInProgress()
             }
         }
+        // A cleanup of an earlier import must finish before testing whether
+        // its content-addressed files can safely be reused.
+        while cleaningHistory {
+            await withCheckedContinuation { cleanupWaiters.append($0) }
+            try Task.checkCancellation()
+        }
+        guard !committingImport else { throw HistoryImportInProgress() }
         if isGenerating, let streamSid = streamingSessionId, incoming.contains(where: { $0.id == streamSid }) { stopGenerating() }
         committingImport = true
         saveWorkItem?.cancel()
@@ -4357,6 +4382,7 @@ final class ChatStore: ObservableObject {
         nextRevision &+= UInt64(max(1, incoming.count + snapshot.count + 4))
         defer {
             committingImport = false
+            if prepared != nil { Task { await self.reconcileImportFiles() } }
             if saveDeferredByImport {
                 saveDeferredByImport = false
                 scheduleSave(immediate: true)
@@ -4396,7 +4422,10 @@ final class ChatStore: ObservableObject {
                             return (changes, merged.outcome, nextRevs)
                         }
                         if let staging {
-                            return try staging.withPublishedImages(to: AttachmentStore.filesDirectory, commit: mergeAndSave)
+                            return try staging.withJournaledFiles(
+                                to: AttachmentStore.filesDirectory, persistence: Self.persistence,
+                                legacyURL: targetURL, commit: mergeAndSave
+                            )
                         }
                         return try mergeAndSave()
                     })
@@ -4995,6 +5024,16 @@ final class ChatStore: ObservableObject {
     ) async {
         defer {
             if generationID == generation {
+                // A binding or actor edit may invalidate this turn without an explicit stop.
+                if let index = sessionIndex(for: sessionId),
+                   let pending = sessions[index].messages.first(where: { $0.id == assistantId }),
+                   pending.isStreaming {
+                    studioStore.stopInvocations(for: assistantId)
+                    var stopped = materializeLiveReply?() ?? pending
+                    stopped.status = .stopped
+                    stopped.prefixEnabled = false
+                    commitReply(stopped, sessionId: sessionId)
+                }
                 generationID = nil
                 streamingSessionId = nil
                 streamingAssistantId = nil
@@ -5036,6 +5075,7 @@ final class ChatStore: ObservableObject {
                 && attachmentContext == AttachmentRequestContext(settings: settings)
                 && studioStore.activeBinding(for: sessionId)?.groupId == group.id
                 && studioStore.groupById(group.id) == group
+                && studioStore.cast(for: group) == cast
         }
         func refreshDirectorFiles(_ ids: Set<String>, _ request: AIClient.StreamParams) async throws -> DirectorContext.Prepared? {
             guard validDirector() else { throw CancellationError() }
@@ -5230,13 +5270,13 @@ final class ChatStore: ObservableObject {
         } catch is CancellationError {
             return
         } catch {
-            guard generationID == generation, !Task.isCancelled else { return }
+            guard validDirector(), !Task.isCancelled else { return }
             failDirector(error, visibleText: CharacterCreationService.visibleDirectorStreamPrefix(pass1RawText),
                          restoringDraft: pass1RawText.isEmpty && pass1Thinking.isEmpty)
             return
         }
 
-        guard generationID == generation, !Task.isCancelled else { return }
+        guard validDirector(), !Task.isCancelled else { return }
         let (preNarrative, parsedCalls) = plan
 
         if parsedCalls.isEmpty {
@@ -5276,7 +5316,7 @@ final class ChatStore: ObservableObject {
             return
         }
         for (seqIdx, call) in parsedCalls.enumerated() {
-            guard generationID == generation, !Task.isCancelled else { return }
+            guard validDirector(), !Task.isCancelled else { return }
             let matchedChar = matchedCast[seqIdx]
             guard studioStore.activeBinding(for: sessionId)?.groupId == group.id,
                   studioStore.groupById(group.id) == group,
@@ -5316,14 +5356,16 @@ final class ChatStore: ObservableObject {
                     )
                 ) { [weak self] partial in
                     Task { @MainActor [weak self] in
-                        guard let self, self.generationID == generation else { return }
+                        guard let self, self.generationID == generation,
+                              self.studioStore.activeBinding(for: sessionId)?.groupId == group.id,
+                              self.studioStore.characterById(matchedChar.id) == matchedChar else { return }
                         var curList = self.studioStore.invocationsByMessageId[msgIdStr] ?? []
                         guard recPos < curList.count, curList[recPos].status == .streaming else { return }
                         curList[recPos].characterReply = partial
                         self.studioStore.publishInvocations(messageId: msgIdStr, records: curList)
                     }
                 }
-                guard generationID == generation, !Task.isCancelled else { return }
+                guard validDirector(), !Task.isCancelled else { return }
                 record.characterReply = outcome.replyText
                 record.recalledMemoriesUsed = outcome.retrieval.pinnedMemories.count + outcome.retrieval.recalledMemories.count
                 record.triggeredLoreTitles = outcome.retrieval.allMatchedLoreTitles
@@ -5335,7 +5377,7 @@ final class ChatStore: ObservableObject {
             } catch is CancellationError {
                 return
             } catch {
-                guard generationID == generation, !Task.isCancelled else { return }
+                guard validDirector(), !Task.isCancelled else { return }
                 record.characterReply = "角色调用未完成，请重试"
                 record.status = .error
                 liveRecords[recPos] = record
@@ -5345,7 +5387,7 @@ final class ChatStore: ObservableObject {
             }
         }
 
-        guard generationID == generation, !Task.isCancelled else { return }
+        guard validDirector(), !Task.isCancelled else { return }
 
         // Pass 2: Director Final Narrative Synthesis
         let feedbackBlock = completedResponses.map { c, r in
@@ -5417,12 +5459,12 @@ final class ChatStore: ObservableObject {
         } catch is CancellationError {
             return
         } catch {
-            guard generationID == generation, !Task.isCancelled else { return }
+            guard validDirector(), !Task.isCancelled else { return }
             failDirector(error, visibleText: opening + CharacterCreationService.visibleDirectorStreamPrefix(pass2Buf))
             return
         }
 
-        guard generationID == generation, !Task.isCancelled else { return }
+        guard validDirector(), !Task.isCancelled else { return }
         let fallbackTitle = rawQuestionText.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression).trimmingCharacters(in: .whitespacesAndNewlines)
         let finalTitle = pendingTitle ?? (wantsTitle ? (fallbackTitle.isEmpty ? group.name : String(fallbackTitle.prefix(24))) : nil)
         let doneDraft = makeLiveSnapshot(visibleText: finalAnswer, status: .done)

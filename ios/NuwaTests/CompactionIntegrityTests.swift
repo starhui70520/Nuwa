@@ -105,6 +105,7 @@ final class CompactionIntegrityTests: XCTestCase {
             visibleMessages: rows.flatMap { [$0.question, $0.reply] }, compactions: nil
         )
         XCTAssertEqual(targets.map { $0.rounds.count }, [36, 6])
+        guard targets.count == 2 else { return }
         XCTAssertEqual(targets[0].endRoundNumber + 1, targets[1].startRoundNumber)
         var target = targets[0]
         let earlier = span(rows)

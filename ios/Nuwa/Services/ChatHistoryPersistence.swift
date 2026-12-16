@@ -382,7 +382,21 @@ final class ChatHistoryPersistence {
     }
 
     func referencedLocalFiles(legacyURL: URL) throws -> Set<String> {
-        try Self.referencedFiles(Database(url: Self.databaseURL(for: legacyURL)))
+        let db = try Database(url: Self.databaseURL(for: legacyURL))
+        // A damaged payload may still own an attachment. Do not authorize
+        // physical deletion from an incomplete reference scan.
+        try db.statement("""
+            SELECT 1 FROM sessions
+            WHERE CASE WHEN json_valid(CAST(payload AS TEXT))
+                       THEN COALESCE(json_type(CAST(payload AS TEXT), '$.messages'), '') != 'array'
+                       ELSE 1 END
+            LIMIT 1
+            """) { stmt in
+            let code = sqlite3_step(stmt)
+            guard code != SQLITE_ROW else { throw CocoaError(.fileReadCorruptFile) }
+            try db.check(code, expecting: SQLITE_DONE)
+        }
+        return try Self.referencedFiles(db)
     }
 
     func pendingCleanup(legacyURL: URL) throws -> [HistoryCleanup] {

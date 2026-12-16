@@ -504,8 +504,6 @@ final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelega
             if tapInstalled {
                 inputNode.removeTap(onBus: 0)
                 tapInstalled = false
-            } else {
-                inputNode.removeTap(onBus: 0)
             }
             let recordingFormat = inputNode.outputFormat(forBus: 0)
             // Validate hardware bus format before `installTap` — `0 Hz / 0 ch` during call/Siri/Bluetooth

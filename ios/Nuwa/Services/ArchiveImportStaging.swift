@@ -120,9 +120,36 @@ final class ArchiveImportStaging {
         return session
     }
 
-    /// Promote only after validation. A failed database commit rolls back new
-    /// files, never pre-existing content-addressed files shared with other chats.
+    enum PublicationStep: Equatable { case recorded, moved(Int), committed }
+
+    /// Materializing a standalone export has no database. Undo only our new
+    /// files if the caller rejects the materialized object.
     func withPublishedImages<T>(to directory: @autoclosure () -> URL, commit: () throws -> T) throws -> T {
+        try publish(to: directory, journal: nil, checkpoint: { _ in }, commit: commit)
+    }
+
+    /// The durable cleanup record must be committed *before* the first move.
+    /// On restart only files still unreferenced by the committed DB and live
+    /// drafts may be removed. This includes a crash after the SQLite commit.
+    func withJournaledFiles<T>(
+        to directory: @autoclosure () -> URL,
+        persistence: ChatHistoryPersistence, legacyURL: URL,
+        checkpoint: (PublicationStep) throws -> Void = { _ in },
+        commit: () throws -> T
+    ) throws -> T {
+        try publish(to: directory, journal: { names in
+            _ = try persistence.commitDeletion(
+                sessionIDs: [], clearAll: false, localFileNames: names, legacyURL: legacyURL
+            )
+        }, checkpoint: checkpoint, commit: commit)
+    }
+
+    private func publish<T>(
+        to directory: () -> URL,
+        journal: ((Set<String>) throws -> Void)?,
+        checkpoint: (PublicationStep) throws -> Void,
+        commit: () throws -> T
+    ) throws -> T {
         let fm = FileManager.default
         var moved: [URL] = []
         do {
@@ -130,21 +157,37 @@ final class ArchiveImportStaging {
             if fm.fileExists(atPath: images.path) {
                 let destination = directory()
                 try fm.createDirectory(at: destination, withIntermediateDirectories: true)
+                var candidates = [(file: URL, target: URL)]()
                 for file in try fm.contentsOfDirectory(at: images, includingPropertiesForKeys: nil) {
+                    let bytes = try ArchiveAttachments.validateRegularFile(file)
                     let target = destination.appendingPathComponent(file.lastPathComponent)
                     if fm.fileExists(atPath: target.path) {
-                        guard try ArchiveAttachments.validateRegularFile(target) == ArchiveAttachments.validateRegularFile(file),
+                        guard try ArchiveAttachments.validateRegularFile(target) == bytes,
                               fm.contentsEqual(atPath: file.path, andPath: target.path)
                         else { throw DeepSeekZipError.incompleteBackup }
                         continue
                     }
-                    try fm.moveItem(at: file, to: target)
-                    moved.append(target)
+                    candidates.append((file, target))
+                }
+                if !candidates.isEmpty {
+                    try journal?(Set(candidates.map { $0.target.lastPathComponent }))
+                    try checkpoint(.recorded)
+                    for candidate in candidates {
+                        try fm.moveItem(at: candidate.file, to: candidate.target)
+                        moved.append(candidate.target)
+                        try checkpoint(.moved(moved.count))
+                    }
                 }
             }
-            return try commit()
+            let result = try commit()
+            try checkpoint(.committed)
+            return result
         } catch {
-            for file in moved { try? fm.removeItem(at: file) }
+            // A journaled operation may already have committed, or it may be
+            // restoring the missing file of an existing session. Recheck refs.
+            if journal == nil {
+                for file in moved { try? fm.removeItem(at: file) }
+            }
             throw error
         }
     }

@@ -947,12 +947,15 @@ enum DeepSeekZipImporter {
         let localURL = AttachmentStore.filesDirectory.appendingPathComponent(localName)
         let stagedURL = staging.appendingPathComponent(localName)
         let manager = FileManager.default
-        if let existing = [localURL, stagedURL].first(where: { manager.fileExists(atPath: $0.path) }) {
+        // Keep a staged copy even when the live digest currently exists. A
+        // deletion can finish while the confirmation sheet is still open.
+        for existing in [localURL, stagedURL] where manager.fileExists(atPath: existing.path) {
             guard try ArchiveAttachments.validateRegularFile(existing) == bytes.count,
                   try Data(contentsOf: existing, options: .mappedIfSafe) == bytes else {
                 throw DeepSeekZipError.incompleteBackup
             }
-        } else {
+        }
+        if !manager.fileExists(atPath: stagedURL.path) {
             try manager.createDirectory(at: staging, withIntermediateDirectories: true)
             try bytes.write(to: stagedURL, options: [.atomic])
         }
