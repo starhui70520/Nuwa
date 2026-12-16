@@ -134,6 +134,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           ANDROID_JOB: ${{ inputs.android_job_id }}
         run: python3 .github/scripts/firebase-history.py --inspect "$ANDROID_JOB"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-history-recovered
+          path: scale-metrics/android.json
+          if-no-files-found: ignore
+          retention-days: 14
 
   android-scale-build:
     if: inputs.run_mode == 'android-scale' || inputs.run_mode == 'android-compat' || inputs.run_mode == 'android-backup' || inputs.run_mode == 'android-recovery'
@@ -183,7 +189,8 @@ jobs:
     if: inputs.run_mode == 'android-scale' || inputs.run_mode == 'android-compat' || inputs.run_mode == 'android-backup' || inputs.run_mode == 'android-recovery'
     needs: android-scale-build
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    # Hardware queues on the 2 GB tier have exceeded 70 min before device execution starts.
+    timeout-minutes: 155
     strategy:
       fail-fast: false
       matrix:

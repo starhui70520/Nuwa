@@ -27,6 +27,8 @@ def matrix(mode):
             ("shiba", "34", "Pixel 8", "pairs"),
             ("aruba", "30", "moto e20", "pairs"),
             ("a10", "29", "Galaxy A10", "pairs"),
+            ("a06", "35", "Galaxy A06", "pairs"),
+            ("a15x", "36", "Galaxy A15 5G", "pairs"),
         ]
     elif mode == "android-backup":
         devices = [
@@ -40,6 +42,7 @@ def matrix(mode):
             ("aruba", "30", "moto e20", "rescue"),
             ("F01L", "27", "F-01L", "array"),
             ("SH-01L", "28", "AQUOS sense2", "rescue"),
+            ("shiba", "36", "Pixel 8", "rescue"),
         ]
     elif mode == "android-compat":
         devices = [
@@ -122,7 +125,13 @@ def inspect_previous_job(job):
             or not meta["name"].startswith("Android 300k / ")
             or meta["workflow_name"] != "Nuwa Firebase Test Lab Stress Tests"):
         raise ValueError("Only this branch's Android 300k jobs can be inspected")
-    allowed = {d["id"] + "-" + d["shape"] for m in ("android-scale", "android-compat") for d in matrix(m)}
+    # Restrict collection to the exact device and shape printed by a known matrix job.
+    allowed = {
+        d["id"] + "-" + d["shape"]: d
+        for mode in ("android-scale", "android-compat", "android-recovery", "android-backup")
+        for d in matrix(mode)
+        if meta["name"] == f"Android 300k / {d['name']} / API {d['api']} / {d['shape']}"
+    }
     flags = ["--allow-escape-sequences"] if b"--allow-escape-sequences" in subprocess.check_output(
         ["gh", "api", "--help"]) else []
     raw = subprocess.check_output(["gh", "api", *flags, uri + "/logs"], timeout=60)
@@ -136,14 +145,37 @@ def inspect_previous_job(job):
         raise RuntimeError("Unexpected result prefix")
     prefix = "gs://" + "/".join(parts) + "/"
     count = 0
+    successful = False
     for entry in storage("ls", prefix + "**").splitlines():
         if not entry.startswith(prefix) or not re.fullmatch(r"test_result(?:_\d+)?\.xml", entry.split("/")[-1]):
             continue
         xml = storage("cat", entry)
-        print(json.dumps({"job": job, "failed": diagnostics(xml), "passed": list(passed_cases(xml))}))
+        failed, passed = diagnostics(xml), list(passed_cases(xml))
+        print(json.dumps({"job": job, "failed": failed, "passed": passed}))
+        if failed:
+            return
+        successful |= bool(passed)
         count += 1
     if not count:
         raise ValueError("This test job did not publish a test result XML file")
+    if not successful:
+        return
+    # A runner timeout can occur during the hardware queue. The test may finish later.
+    # Attribute recovered measurements only to the original commit and job.
+    device = allowed[parts[3]]
+    os.environ.update(DEVICE_API=device["api"], SHAPE=device["shape"],
+                      RECOVERY=str(device["shape"] in ("array", "rescue")).lower(),
+                      ROUND_TRIP="false")
+    records, passed = collect_prefix(prefix)
+    if any(row.get("stage") == "exportChecked" for row in records):
+        os.environ["ROUND_TRIP"] = "true"
+    validate(records, passed)
+    out = Path("scale-metrics")
+    out.mkdir(exist_ok=True)
+    (out / "android.json").write_text(json.dumps({
+        "sourceJob": job, "sourceRun": meta["run_id"], "commit": meta["head_sha"],
+        "deviceId": device["id"], "api": device["api"], "results": records, "passed": passed,
+    }, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
 def required_stages():
@@ -162,6 +194,10 @@ def collect(path):
     prefix = "gs://" + match[1].rstrip("/") + "/"
     if not prefix.endswith("/" + os.environ["RESULT_DIR"].strip("/") + "/"):
         raise RuntimeError("Unexpected result location")
+    return collect_prefix(prefix)
+
+
+def collect_prefix(prefix):
     records, passed = [], []
     for attempt in range(4):
         if attempt:
