@@ -10,6 +10,7 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipException
 import java.util.zip.ZipFile
 import java.util.zip.ZipInputStream
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -44,6 +45,16 @@ class ArchiveZipWriterTest {
         assertTrue(cache.listFiles()!!.isEmpty())
         ZipFile(file).use { zip ->
             assertEquals(65_536, zip.size())
+            val layout = runBlocking { DeepSeekArchiveCodec.inspectImportZip(zip) }
+            assertEquals(65_536, layout.sessions)
+            assertEquals(DeepSeekArchiveCodec.inspectZip(zip), layout)
+            var checks = 0
+            assertThrows(CancellationException::class.java) {
+                DeepSeekArchiveCodec.inspectZip(zip) {
+                    if (++checks == 2) throw CancellationException("cancel directory scan")
+                }
+            }
+            assertEquals(2, checks)
             assertEquals("chat_sessions/0.json", zip.entries().nextElement().name)
             assertArrayEquals(lastBody, zip.getInputStream(zip.getEntry(lastName)).use { it.readBytes() })
         }

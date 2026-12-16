@@ -91,6 +91,7 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.rankchord.nuwa.nativeapp.data.HistorySearchNotice
 import com.rankchord.nuwa.nativeapp.data.SearchHit
 import com.rankchord.nuwa.nativeapp.i18n.L10n
 import com.rankchord.nuwa.nativeapp.model.AppLocale
@@ -263,6 +264,7 @@ fun SessionDrawer(
     searchQuery: String,
     isSearching: Boolean,
     searchHitsBySessionId: Map<String, SearchHit> = emptyMap(),
+    searchNotice: HistorySearchNotice? = null,
     settings: AppSettings,
     studioState: CreationStudioUiState = CreationStudioUiState(),
     onSearchChange: (String) -> Unit,
@@ -482,6 +484,27 @@ fun SessionDrawer(
                     }
                 }
             }
+        }
+
+        if (!multiSelectMode && isSearchMode && searchNotice != null) {
+            val english = locale == AppLocale.EN_US
+            val notice = when (searchNotice) {
+                HistorySearchNotice.INDEX_PENDING -> if (english) "Some messages are not indexed yet."
+                    else "部分消息尚未建好索引，搜索结果可能不全"
+                HistorySearchNotice.INDEX_UNAVAILABLE -> if (english) "Message search is limited. Try again later."
+                    else "正文搜索暂时受限，请稍后重试"
+                HistorySearchNotice.RESULT_LIMIT -> {
+                    val limit = searchHitsBySessionId.size
+                    if (english) "Showing up to $limit chats. Add a keyword to narrow the results."
+                    else "最多显示 $limit 个会话，添加关键词可缩小范围"
+                }
+            }
+            Text(
+                text = notice,
+                color = palette.labelSecondary,
+                fontSize = 12.sp,
+                modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 6.dp),
+            )
         }
 
         // Session List OR Empty States (Classic v0.1.39 uses clean flex column; Modern uses overlaid gradient transition)
@@ -857,7 +880,9 @@ fun SessionDrawer(
                     if (visibleChats.isEmpty()) {
                         item(key = "__chats_empty__", contentType = "empty_state") {
                             Text(
-                                text = if (isSearchMode) L10n.t("emptySearch", locale)
+                                text = if (isSearchMode && searchNotice != null) {
+                                    if (locale == AppLocale.EN_US) "No matches so far" else "暂未找到匹配的会话"
+                                } else if (isSearchMode) L10n.t("emptySearch", locale)
                                 else if (locale == AppLocale.EN_US) "No chats yet — tap to start" else "暂无聊天记录，点击开始聊天",
                                 fontSize = 14.sp,
                                 color = palette.labelTertiary,

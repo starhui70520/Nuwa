@@ -19,8 +19,9 @@ on:
           - android-recovery
           - android-diagnostics
           - ios-recollect
+          - ios-diagnostics
       ios_job_id:
-        description: 'Recover an existing ten-case iOS device result on this branch (ios-recollect only)'
+        description: 'Existing iOS job on this branch for metrics recovery or redacted diagnostics'
         type: string
         required: false
         default: ''
@@ -82,7 +83,7 @@ jobs:
           retention-days: 7
 
   ios-recollect:
-    if: inputs.run_mode == 'ios-recollect'
+    if: inputs.run_mode == 'ios-recollect' || inputs.run_mode == 'ios-diagnostics'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -99,16 +100,22 @@ jobs:
       - uses: google-github-actions/setup-gcloud@v2
         with:
           project_id: nuwa-app
-      - name: Revalidate existing results without re-running device tests
+      - name: Revalidate existing results or collect redacted test events
         env:
           GH_TOKEN: ${{ github.token }}
           IOS_JOB: ${{ inputs.ios_job_id }}
-        run: python3 .github/scripts/firebase-ios-metrics.py --recollect "$IOS_JOB"
+          DIAGNOSE: ${{ inputs.run_mode == 'ios-diagnostics' }}
+        run: |
+          mode=--recollect
+          if [[ "$DIAGNOSE" == "true" ]]; then mode=--diagnose; fi
+          python3 .github/scripts/firebase-ios-metrics.py "$mode" "$IOS_JOB"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: metrics-recovered-${{ inputs.ios_job_id }}
-          path: metrics-tier*.json
+          name: ${{ inputs.run_mode }}-${{ inputs.ios_job_id }}
+          path: |
+            metrics-tier*.json
+            ios-diagnostics.json
           retention-days: 7
           if-no-files-found: error
 
@@ -162,6 +169,8 @@ jobs:
           distribution: temurin
           java-version: '21'
       - uses: gradle/actions/setup-gradle@v4
+      - name: Check workload validation and redaction offline
+        run: python3 .github/scripts/test_firebase_metrics.py
       - name: Select physical devices and history shapes
         id: matrix
         env:

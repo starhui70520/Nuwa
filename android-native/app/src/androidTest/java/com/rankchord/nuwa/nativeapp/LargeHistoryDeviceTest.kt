@@ -212,6 +212,36 @@ class LargeHistoryDeviceTest {
         }
     }
 
+    /** All terms and symbols exist, but never in this exact order. */
+    private fun verifyAdjacentMiss() {
+        ChatDatabase(app).use { chat ->
+            SearchIndexDatabase(app).use { index ->
+                assertEquals(size, chat.prepareCatalog())
+                check(index.covers(chat.searchJournal.identity) && !chat.searchJournal.hasPending())
+                var complete = true
+                for ((kind, query) in listOf("title" to "第1卷", "body" to "剧情。")) {
+                    val signal = CancellationSignal()
+                    val start = clock
+                    var reads = 0
+                    fun read() {
+                        if (++reads > 2_000 || clock - start >= 15_000) signal.cancel()
+                    }
+                    val result = index.search(
+                        query,
+                        { id -> read(); chat.readRawSessionJson(id) },
+                        { id -> read(); chat.catalog.find(listOf(id)).firstOrNull()?.title },
+                        cancellationSignal = signal,
+                    )
+                    report("stage=adjacentMiss kind=$kind reads=$reads ms=" + (clock - start) +
+                        " canceled=" + signal.isCanceled)
+                    assertTrue(result.isEmpty())
+                    complete = complete && !signal.isCanceled && reads == 0
+                }
+                assertTrue("A non-adjacent phrase still loaded a candidate session", complete)
+            }
+        }
+    }
+
     private fun waitFor(note: String, budget: Long = 30_000, ready: () -> Boolean) {
         val start = clock
         while (!ready()) {
@@ -342,11 +372,15 @@ class LargeHistoryDeviceTest {
     @Test
     fun diskHistorySearchAndOpen() {
         assumeTrue("Use a dedicated lab application id", app.packageName == "com.rankchord.nuwa.scalelab")
+        if (phase == "adjacent") {
+            verifyAdjacentMiss()
+            return
+        }
         if (phase == "miss") {
             verifyNearMiss()
             return
         }
-        check(phase in setOf("all", "seed", "verify", "repair", "recover"))
+        check(phase in setOf("all", "seed", "verify", "profile", "repair", "recover"))
         if (phase == "repair") {
             repair()
             return
@@ -377,12 +411,14 @@ class LargeHistoryDeviceTest {
             setLegacyWebViewMigrated(true)
             setLegacyWebViewOriginMigrated(true)
         }
-        if (phase != "verify") seed()
+        if (phase != "verify" && phase != "profile") seed()
         if (phase != "seed") verify()
-        if (phase == "all") {
+        // Recheck an existing fixture without reseeding or replacing its contents.
+        if (phase == "all" || phase == "profile") {
             verifyNearMiss()
             if (args.getString("runUi") == "true") LargeHistoryUiTest().exercise()
             if (args.getString("verifyAtomic") == "true") {
+                verifyAdjacentMiss()
                 val payload = SessionPayloadReadDeviceTest()
                 try {
                     payload.concurrentReadsNeverSpliceTwoVersionsOfTheSameLength()
@@ -392,7 +428,7 @@ class LargeHistoryDeviceTest {
                     payload.close()
                 }
             }
-            if (args.getString("roundTrip") == "true") {
+            if (phase == "all" && args.getString("roundTrip") == "true") {
                 val archive = java.io.File(app.filesDir, "scale-roundtrip.zip")
                 try {
                     LargeHistoryExportTest().checkExport(retain = true)

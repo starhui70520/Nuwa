@@ -25,9 +25,9 @@ import org.json.JSONObject
 import java.util.UUID
 
 /**
- * Production SQLite WAL persistence with lightweight `session_catalog` metadata table,
- * compact `session_search` native SQLite search index (zero JVM decode OOM across 100k+ records),
- * zero-DOM streaming JSON serialization, chunked CursorWindow-safe reading, and lazy full-session decoding.
+ * Primary SQLite WAL store. Pages are read from the metadata catalog. A body is
+ * decoded on demand from one committed snapshot. Full-text postings live in a
+ * separate database and are replayed from SearchJournal after interrupted writes.
  */
 class ChatDatabase(
     context: Context,
@@ -155,15 +155,30 @@ class ChatDatabase(
      * splice successive WAL snapshots when an edit or streaming save interleaves.
      * A scalar query returns the string directly without a CursorWindow row limit.
      */
-    private fun readPayloadJsonSafe(db: SQLiteDatabase, id: String): String? =
-        db.compileStatement("SELECT payload_json FROM sessions WHERE id = ?").use { statement ->
-            statement.bindString(1, id)
+    private fun readPayloadJsonSafe(db: SQLiteDatabase, id: String, maxChars: Int? = null): String? {
+        // A pending-search probe requests one bounded prefix with a sentinel. Never
+        // decode a truncated record, and never concatenate pieces across snapshots.
+        val sql = if (maxChars == null) "SELECT payload_json FROM sessions WHERE id = ?"
+            else "SELECT substr(payload_json, 1, ?) FROM sessions WHERE id = ?"
+        return db.compileStatement(sql).use { statement ->
+            if (maxChars == null) {
+                statement.bindString(1, id)
+            } else {
+                statement.bindLong(1, maxChars + 1L)
+                statement.bindString(2, id)
+            }
             try {
-                statement.simpleQueryForString()?.takeIf { it.isNotEmpty() }
+                statement.simpleQueryForString()?.takeIf {
+                    it.isNotEmpty() && (maxChars == null || it.length <= maxChars)
+                }
             } catch (_: SQLiteDoneException) {
                 null // Missing row. Preserve actual I/O and database errors for the caller.
             }
         }
+    }
+
+    internal fun pendingSearchSession(id: String): ChatSession? =
+        readPayloadJsonSafe(readableDatabase, id, maxChars = 64 * 1024)?.let { decodeStoredSession(id, it) }
 
     private fun upsertCatalogRow(db: SQLiteDatabase, session: ChatSession) {
         val cv = ContentValues().apply {

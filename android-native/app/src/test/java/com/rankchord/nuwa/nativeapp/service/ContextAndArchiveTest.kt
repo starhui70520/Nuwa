@@ -1,5 +1,6 @@
 package com.rankchord.nuwa.nativeapp.service
 
+import kotlinx.coroutines.async
 import com.rankchord.nuwa.nativeapp.model.ChatMessage
 import com.rankchord.nuwa.nativeapp.model.ChatSession
 import com.rankchord.nuwa.nativeapp.model.CompactionSpan
@@ -433,6 +434,19 @@ class ContextAndArchiveTest {
     }
 
     @Test
+    fun cancelledArchivePreviewStopsBeforeOpeningTheFile() = kotlinx.coroutines.runBlocking {
+        var returned = false
+        val preview = async(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+            kotlin.coroutines.coroutineContext[kotlinx.coroutines.Job]!!.cancel()
+            DeepSeekArchiveCodec.detectArchiveSessionsCount(java.io.File("cancelled.nuwa"))
+            returned = true
+        }
+        preview.join()
+        assertTrue(preview.isCancelled)
+        assertTrue(!returned)
+    }
+
+    @Test
     fun archiveMagicSniffing_handlesNuwaExtensionlessBomGzipTrailingJunkPreambleAndTruncatedConversations() {
         val dir = kotlin.io.path.createTempDirectory("nuwa_archive_fix_").toFile()
         try {
@@ -448,7 +462,7 @@ class ContextAndArchiveTest {
             assertEquals(DetectedArchiveFormat.JSON, DeepSeekArchiveCodec.probeArchiveFile(nuwaFile).format)
             assertEquals(25, DeepSeekArchiveCodec.importFromAnyLocalFileDetailed(nuwaFile).sessions.size)
             assertEquals(25, DeepSeekArchiveCodec.importFromAnyLocalFileDetailed(mangledFile).sessions.size)
-            assertEquals(25, DeepSeekArchiveCodec.detectArchiveSessionsCount(nuwaFile).first)
+            assertEquals(25, kotlinx.coroutines.runBlocking { DeepSeekArchiveCodec.detectArchiveSessionsCount(nuwaFile).first })
 
             // 2. GZIP-wrapped JSON backup (.json.gz renamed to .zip) auto-decompresses cleanly!
             val gzFile = File(dir, "deepseek_export.zip")

@@ -38,6 +38,36 @@ class SearchTokenBoundaryTest {
     }
 
     @Test
+    fun scriptTransitionsRespectSpacingWidthAndLegacyWordMatches() {
+        val cases = listOf(
+            Triple("剧情。", "剧情继续。", "剧情。"),
+            Triple("第1卷", "第1 卷", "第１卷"),
+            Triple("A_甲", "a_ 甲", "Ａ＿甲"),
+            Triple("桥-2", "桥- 2", "桥-２"),
+        )
+        for ((q, miss, exact) in cases) {
+            val parsed = SearchTokenizer.parseQuery(q)!!
+            val old = SearchTokenizer.withoutSymbolTerms(parsed)!!
+            fun accepts(text: String, query: ParsedSearchQuery): Boolean {
+                val terms = SearchTokenizer.tokenizeForHistory(text).split(' ')
+                return query.ftsMatchExpr.split(' ').all { token ->
+                    if (token.endsWith('*')) terms.any { it.startsWith(token.dropLast(1)) }
+                    else token in terms
+                }
+            }
+            assertTrue(q, accepts(miss, old))
+            assertFalse(q, accepts(miss, parsed))
+            assertTrue(q, accepts(exact, parsed))
+            assertTrue(SearchTokenizer.matchesAllClauses(exact, parsed.clauses))
+        }
+        val mixed = SearchTokenizer.parseQuery("第1卷 2")!!.ftsMatchExpr
+        val fast = SearchTokenizer.narrowHistoryExpression(mixed)
+        assertTrue("2*" in fast)
+        assertFalse(fast.split(' ').any { it == "1*" || it == "第*" || it == "卷*" })
+        assertEquals("第* 1* 卷*", SearchTokenizer.parseQuery("第 1 卷")!!.ftsMatchExpr)
+    }
+
+    @Test
     fun boundedTermsKeepTheWholeQueryForVerification() {
         val nine = SearchTokenizer.parseQuery("甲 乙 丙 丁 戊 己 庚 辛 壬")!!
         assertNull(SearchTokenizer.extractSnippet("甲乙丙丁戊己庚辛", nine.clauses))

@@ -33,6 +33,11 @@ internal class SearchJournal(private val store: ChatDatabase) {
         "SELECT 1 FROM $TABLE LIMIT 1 OFFSET 2048", null,
     ).use { it.moveToFirst() }
 
+    /** Newest first. A search must never deserialize an entire import backlog. */
+    fun recent(limit: Int): List<String> = store.readableDatabase.rawQuery(
+        "SELECT session_id FROM $TABLE ORDER BY seq DESC LIMIT ?", arrayOf(limit.toString()),
+    ).use { cursor -> buildList { while (cursor.moveToNext()) add(cursor.getString(0)) } }
+
     fun page(after: Long): Map<String, Long> = store.readableDatabase.rawQuery(
         "SELECT session_id,seq FROM $TABLE WHERE seq > ? ORDER BY seq LIMIT $PAGE", arrayOf(after.toString()),
     ).use { c -> buildMap { while (c.moveToNext()) put(c.getString(0), c.getLong(1)) } }

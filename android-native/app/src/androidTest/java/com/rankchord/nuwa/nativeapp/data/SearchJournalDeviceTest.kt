@@ -190,6 +190,73 @@ class SearchJournalDeviceTest {
     }
 
     @Test
+    fun committedEditIsImmediatelySearchableBeforeItsPostingWriterRuns() {
+        val first = row("commit", "晨雾")
+        store.saveSession(first, false)
+        sync()
+        store.saveSession(row("commit", "旧渡口"), false)
+        assertTrue(journal.hasPending())
+        assertEquals(setOf("commit"), hits("旧渡口").keys)
+        assertTrue(hits("晨雾").isEmpty())
+        assertTrue("Reading must not acknowledge postings", journal.hasPending())
+        sync()
+        assertEquals(setOf("commit"), hits("旧渡口").keys)
+    }
+
+    @Test
+    fun selectedBranchChangesBeforePostingsCannotExposeThePreviousBranch() {
+        val parent = row("branch")
+        val first = parent.copy(messages = listOf(
+            parent.messages.first().copy(selectedChildId = "old"),
+            ChatMessage(id = "old", parentId = "question", role = "assistant", content = "隐去的月亮"),
+            ChatMessage(id = "new", parentId = "question", role = "assistant", content = "选中的太阳"),
+        ))
+        store.saveSession(first, false)
+        sync()
+        store.saveSession(first.selectVersion("new"), false)
+        assertTrue(hits("隐去的月亮").isEmpty())
+        assertEquals("new", hits("选中的太阳").getValue("branch").messageId)
+        // The switched chat has now moved out of the direct-read window.
+        store.saveSessionsBatch((0..20).map { row("more$it") }, false)
+        assertTrue(hits("隐去的月亮").isEmpty())
+        sync()
+        assertTrue(hits("隐去的月亮").isEmpty())
+    }
+
+    @Test
+    fun oversizedPayloadAndImportBacklogStayPartialUntilSearchCatchesUp() {
+        val history = HistorySearch(store, index, { null }) { throw it }
+        fun search(q: String) = history.find(q, CancellationSignal(), null, emptyMap())
+        sync()
+        store.saveSession(row("large", "海".repeat(70_000) + "港口"), false)
+        assertNull(store.pendingSearchSession("large"))
+        assertEquals(HistorySearchNotice.INDEX_PENDING, search("港口").notice)
+        store.saveSessionsBatch((1..100).map { row("a$it", "候选") }, false)
+        val first = search("候选")
+        assertEquals(8, first.hits.size)
+        assertEquals(HistorySearchNotice.INDEX_PENDING, first.notice)
+        assertEquals(101, journal.page(0).size)
+        sync()
+        assertEquals(HistorySearchNotice.RESULT_LIMIT, search("候选").notice)
+        val result = search("港口")
+        assertNull(result.notice)
+        assertEquals(setOf("large"), result.hits.keys)
+    }
+
+    @Test
+    fun secondaryIndexFailureKeepsTitleFallbackExplicitlyPartial() {
+        store.saveSession(row("real"), false)
+        sync()
+        index.writableDatabase.execSQL("DROP TABLE search_fts")
+        var failures = 0
+        val history = HistorySearch(store, index, { null }) { failures++ }
+        val result = history.find("文库", CancellationSignal(), null, emptyMap())
+        assertEquals(1, failures)
+        assertEquals(HistorySearchNotice.INDEX_UNAVAILABLE, result.notice)
+        assertEquals(setOf("real"), result.hits.keys)
+    }
+
+    @Test
     fun checkpointDoesNotCertifyIncompleteBodyAndRenameRetainsText() {
         val start = row("live")
         val transient = start.copy(messages = start.messages.map { it.copy(status = ReplyStatus.STREAMING) })

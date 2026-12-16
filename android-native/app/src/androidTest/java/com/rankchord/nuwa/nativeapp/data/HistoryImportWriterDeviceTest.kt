@@ -230,7 +230,7 @@ class HistoryImportWriterDeviceTest {
         val data = "\ufeff{\"sessions\":$array,\"version\":1}".toByteArray()
         doc.writeBytes(data)
         assertFalse(HistoryJsonStream.isStudioPackage(doc))
-        assertEquals(270, DeepSeekArchiveCodec.detectArchiveSessionsCount(doc).first)
+        assertEquals(270, runBlocking { DeepSeekArchiveCodec.detectArchiveSessionsCount(doc).first })
         assertEquals(270, fromZip(doc).outcome.addedCount)
         val row = checkNotNull(store.loadSession(ArchiveSessionIdentity.fromExternal("conv-270")))
         assertEquals("x".repeat(4100) + "世界", row.messages.single().fullTextContent)
@@ -243,7 +243,7 @@ class HistoryImportWriterDeviceTest {
             it.write(data)
             it.closeEntry()
         }
-        assertEquals(270, DeepSeekArchiveCodec.detectArchiveSessionsCount(doc).first)
+        assertEquals(270, runBlocking { DeepSeekArchiveCodec.detectArchiveSessionsCount(doc).first })
         assertEquals(270, fromZip(doc).outcome.skippedCount)
         doc.writeBytes(ByteArray(100) { 32 } + doc.readBytes())
         assertEquals(270, fromZip(doc).outcome.skippedCount)

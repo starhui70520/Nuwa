@@ -36,7 +36,7 @@ internal class HistoryJsonStream private constructor(
         var checksum: Long = 0,
     )
 
-    fun count() = scan().count
+    fun count(progress: (Int) -> Unit = {}) = scan(progress).count
 
     fun prepare(
         images: ImportImages,

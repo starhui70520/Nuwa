@@ -20,6 +20,7 @@ import com.rankchord.nuwa.nativeapp.data.HistoryIndexer
 import com.rankchord.nuwa.nativeapp.data.HistoryImportWriter
 import com.rankchord.nuwa.nativeapp.data.ImportedHistory
 import com.rankchord.nuwa.nativeapp.data.HistoryMatches
+import com.rankchord.nuwa.nativeapp.data.HistorySearchNotice
 import com.rankchord.nuwa.nativeapp.data.HistorySearch
 import com.rankchord.nuwa.nativeapp.model.makeUniqueBranchTitle
 import com.rankchord.nuwa.nativeapp.data.withCompactionOff
@@ -196,6 +197,7 @@ data class DrawerUiState(
     val isSearching: Boolean = false,
     val totalSessionCount: Int = 0,
     val searchHitsBySessionId: Map<String, SearchHit> = emptyMap(),
+    val searchNotice: HistorySearchNotice? = null,
 )
 
 @Immutable
@@ -480,6 +482,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         activeSessionId: String? = _drawerState.value.activeSessionId,
         isSearching: Boolean = _drawerState.value.isSearching,
         searchHits: Map<String, SearchHit> = searchHitsCache,
+        searchNotice: HistorySearchNotice? = _drawerState.value.takeIf {
+            query.isNotBlank() && it.searchQuery == query
+        }?.searchNotice,
         paging: HistoryPaging = _drawerState.value.paging,
     ) {
         drawerRebuildJob?.cancel()
@@ -495,6 +500,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 isSearching = isSearching,
                 totalSessionCount = permanentCount,
                 searchHitsBySessionId = if (query.isBlank()) emptyMap() else searchHits,
+                searchNotice = searchNotice,
             )
             return
         }
@@ -507,6 +513,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 isSearching = isSearching,
                 totalSessionCount = permanentCount,
                 searchHitsBySessionId = if (query.isBlank()) emptyMap() else searchHits,
+                searchNotice = searchNotice,
             )
         }
         drawerRebuildJob = viewModelScope.launch(Dispatchers.Default) {
@@ -3024,7 +3031,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     logStore.record(AppLogLevel.ERROR, "history.search", ClientDiagnostics.failure(error))
                     showToast("搜索暂时不可用，请稍后重试")
                 }
-                HistoryMatches()
+                HistoryMatches(notice = HistorySearchNotice.INDEX_UNAVAILABLE)
             }
             if (signal.isCanceled || _drawerState.value.searchQuery.trim() != trimmed) return@launch
             activeSearchSignal = null
@@ -3044,6 +3051,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             locale = _uiState.value.settings.locale,
             isSearching = searching,
             searchHits = results.hits,
+            searchNotice = results.notice,
         )
     }
 

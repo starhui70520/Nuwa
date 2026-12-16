@@ -38,9 +38,9 @@ internal class HistoryIndexer(
      * Once each legacy row is either indexed or durably queued, all future primary writes
      * create a ticket themselves. The completion row belongs to this pair of databases.
      */
-    private suspend fun coverLegacyRows(generation: Long, busy: () -> Boolean) {
+    private suspend fun coverLegacyRows(generation: Long, busy: () -> Boolean): Boolean {
         val uid = journal.identity
-        if (index.covers(uid)) return
+        if (index.covers(uid)) return false
         var after: String? = null
         while (generation == index.writeGeneration) {
             currentCoroutineContext().ensureActive()
@@ -48,13 +48,14 @@ internal class HistoryIndexer(
             val page = store.catalog.timestamps(after)
             if (page.isEmpty()) {
                 index.markCovered(uid, generation)
-                return
+                return true
             }
             val indexed = index.getIndexedSessionTimestamps(page.map { it.first })
             journal.enqueueMissing(page.mapNotNull { (id, time) -> id.takeIf { indexed[it] != time } })
             after = page.last().first
             yield()
         }
+        return false
     }
 
     /** Bounded by text, messages and sessions. One damaged row never blocks a later page. */
@@ -63,7 +64,7 @@ internal class HistoryIndexer(
         busy: () -> Boolean,
         onProgress: (Boolean) -> Unit,
     ) {
-        coverLegacyRows(generation, busy)
+        val newlyCovered = coverLegacyRows(generation, busy)
         var after = 0L
         var failed = false
         var processed = false
@@ -129,6 +130,6 @@ internal class HistoryIndexer(
             flush(page)
             yield()
         }
-        if (generation == index.writeGeneration && (processed || failed)) onProgress(true)
+        if (generation == index.writeGeneration && (newlyCovered || processed || failed)) onProgress(true)
     }
 }

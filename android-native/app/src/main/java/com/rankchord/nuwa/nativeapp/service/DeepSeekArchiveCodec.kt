@@ -10,6 +10,9 @@ import com.rankchord.nuwa.nativeapp.model.SessionImportOutcome
 import com.rankchord.nuwa.nativeapp.model.WebFetchResultInfo
 import com.rankchord.nuwa.nativeapp.model.WebSearchResultItem
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -668,35 +671,46 @@ object DeepSeekArchiveCodec {
 
     // MARK: - DeepSeek / Nuwa ZIP & JSON Importer
 
-    fun detectArchiveSessionsCount(file: File): Pair<Int?, Int?> {
+    /** Previewing a shared backup must yield under the same memory pressure as importing it. */
+    suspend fun detectArchiveSessionsCount(file: File): Pair<Int?, Int?> {
+        val context = currentCoroutineContext()
+        context.ensureActive()
         val probe = probeArchiveFile(file)
-        if (probe.format == DetectedArchiveFormat.JSON) {
-            if (probe.sizeBytes > MAX_SINGLE_ENTRY_BYTES) return null to null
-            val count = runCatching {
-                if (probe.sizeBytes >= HistoryJsonStream.STREAM_THRESHOLD) HistoryJsonStream(file).count()
-                else importFromJsonBytes(file.readBytes()).size
-            }.getOrNull()
-            return count to null
-        }
-        if (probe.format != DetectedArchiveFormat.ZIP) {
-            return null to null
-        }
-        return runCatching {
-            ZipFile(file).use { zf ->
-                val layout = inspectZip(zf)
-                when {
-                    layout.sessions > 0 -> layout.sessions to layout.files
-                    layout.legacy != null && (layout.legacy.size >= HistoryJsonStream.STREAM_THRESHOLD ||
-                        layout.legacy.size < 0) -> HistoryJsonStream(zf, layout.legacy).count() to layout.files
-                    layout.legacy != null -> {
-                        val body = readBoundedBytes(zf, layout.legacy, MAX_SINGLE_ENTRY_BYTES)
-                        JSONArray(decodeUtf8NoBom(body)).length() to layout.files
+        return try {
+            when (probe.format) {
+                DetectedArchiveFormat.JSON -> {
+                    val count = when {
+                        probe.sizeBytes > MAX_SINGLE_ENTRY_BYTES -> null
+                        probe.sizeBytes >= HistoryJsonStream.STREAM_THRESHOLD ->
+                            HistoryJsonStream(file).count { context.ensureActive() }
+                        else -> importFromJsonBytes(file.readBytes()).size
                     }
-                    layout.manifest -> 0 to layout.files
-                    else -> null to layout.files
+                    count to null
                 }
+                DetectedArchiveFormat.ZIP -> ZipFile(file).use { zf ->
+                    val layout = inspectImportZip(zf)
+                    val legacy = layout.legacy
+                    val count = when {
+                        layout.sessions > 0 -> layout.sessions
+                        legacy != null && (legacy.size >= HistoryJsonStream.STREAM_THRESHOLD || legacy.size < 0) ->
+                            HistoryJsonStream(zf, legacy).count { context.ensureActive() }
+                        legacy != null -> {
+                            val body = readBoundedBytes(zf, legacy, MAX_SINGLE_ENTRY_BYTES)
+                            JSONArray(decodeUtf8NoBom(body)).length()
+                        }
+                        layout.manifest -> 0
+                        else -> null
+                    }
+                    count to layout.files
+                }
+                else -> null to null
             }
-        }.getOrDefault(null to null)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            context.ensureActive()
+            null to null
+        }
     }
 
     fun importFromZipFile(
@@ -714,9 +728,10 @@ object DeepSeekArchiveCodec {
         val primary = if (zipStartOffset == 0L) {
             runCatching {
                 ZipFile(file).use { zf ->
-                    val allEntries = zf.entries().toList().filter { !it.isDirectory && !it.name.contains("__MACOSX") && !it.name.endsWith(".DS_Store") }
+                    val scan = ZipLayoutScan()
+                    val allEntries = files(zf).onEach(scan::add).toList()
                     val byPath = LinkedHashMap<String, ZipEntry>()
-                    val prefix = inspectEntries(allEntries.asSequence()).prefix
+                    val prefix = scan.result().prefix
                     for (e in allEntries) {
                         val p = e.name.trimStart('/').removePrefix(prefix)
                         if (p.isNotEmpty()) byPath[p] = e
@@ -1892,15 +1907,35 @@ object DeepSeekArchiveCodec {
         val index: ZipEntry?,
     )
 
-    internal fun files(zip: ZipFile): Sequence<ZipEntry> = zip.entries().asSequence().filter {
-        !it.isDirectory && !it.name.contains("__MACOSX") && !it.name.endsWith(".DS_Store")
+    private fun isArchiveFile(entry: ZipEntry) =
+        !entry.isDirectory && !entry.name.contains("__MACOSX") && !entry.name.endsWith(".DS_Store")
+
+    internal fun files(zip: ZipFile): Sequence<ZipEntry> = zip.entries().asSequence().filter(::isArchiveFile)
+
+    internal fun inspectZip(zip: ZipFile): ZipLayout = inspectZip(zip) {}
+
+    internal suspend fun inspectImportZip(zip: ZipFile): ZipLayout {
+        if (zip.size() < 65_536) return inspectZip(zip)
+        return withContext(Dispatchers.IO) {
+            val heap = Runtime.getRuntime()
+            val pressure = heap.maxMemory() / 2
+            inspectZip(zip) {
+                ensureActive()
+                if (Thread.currentThread().isInterrupted) throw CancellationException("压缩包目录读取被中断")
+                // ZipFile can leave a large temporary name table behind. On one core,
+                // let the collector run before a burst of ZipEntry allocations fills the heap.
+                if (heap.totalMemory() - heap.freeMemory() > pressure) delay(1)
+            }
+        }
     }
 
-    internal fun inspectZip(zip: ZipFile): ZipLayout = inspectEntries(files(zip))
-
-    private fun inspectEntries(entries: Sequence<ZipEntry>): ZipLayout {
+    internal inline fun inspectZip(zip: ZipFile, checkpoint: () -> Unit): ZipLayout {
         val scan = ZipLayoutScan()
-        for (entry in entries) scan.add(entry)
+        var visited = 0
+        for (entry in zip.entries()) {
+            if (visited++ % 1024 == 0) checkpoint()
+            if (isArchiveFile(entry)) scan.add(entry)
+        }
         return scan.result()
     }
 

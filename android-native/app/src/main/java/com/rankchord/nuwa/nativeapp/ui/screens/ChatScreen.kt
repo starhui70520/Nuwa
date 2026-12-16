@@ -1298,6 +1298,7 @@ private fun SessionDrawerHost(
         searchQuery = drawer.searchQuery,
         isSearching = drawer.isSearching,
         searchHitsBySessionId = drawer.searchHitsBySessionId,
+        searchNotice = drawer.searchNotice,
         settings = settings,
         studioState = studioState,
         onSearchChange = viewModel::updateSearchQuery,

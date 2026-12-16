@@ -106,7 +106,7 @@ internal class HistoryImportSource(
                 opened.use { zip ->
                     // Recovery already inspected the verified entries. Re-enumerating a large directory
                     // immediately after ZipFile builds its name table can exhaust a small Android heap.
-                    val layout = recovered ?: DeepSeekArchiveCodec.inspectZip(zip)
+                    val layout = recovered ?: DeepSeekArchiveCodec.inspectImportZip(zip)
                     val expanded = if (zip.size() > 256) Long.MAX_VALUE else DeepSeekArchiveCodec.files(zip).sumOf {
                         if (it.size < 0) HistoryJsonStream.STREAM_THRESHOLD
                         else it.size.coerceAtMost(HistoryJsonStream.STREAM_THRESHOLD)

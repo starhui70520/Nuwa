@@ -202,8 +202,6 @@ def inspect_previous_job(job):
                       RECOVERY=str(device["shape"] in ("array", "rescue")).lower(),
                       ROUND_TRIP="false")
     records, passed = collect_prefix(prefix)
-    if any(row.get("build") == "benchmark" for row in records):
-        os.environ["PROFILE"] = "true"
     if any(row.get("stage") == "exportChecked" for row in records):
         os.environ["ROUND_TRIP"] = "true"
     validate(records, passed)
@@ -221,7 +219,7 @@ def required_stages():
     if os.environ.get("ROUND_TRIP") == "true":
         return STAGES | {"exportChecked", "restoreReady", "restoreCommitted", "restored"}
     if os.environ.get("PROFILE") == "true":
-        return STAGES | {"uiFrames", "atomicRead", "payloadChecked"}
+        return STAGES | {"uiFrames", "atomicRead", "payloadChecked", "adjacentMiss"}
     return STAGES
 
 
@@ -272,6 +270,13 @@ def collect_prefix(prefix):
         if passed and required_stages() <= {x["stage"] for x in records}:
             break
     return records, passed[:1]
+
+
+def validate_misses(records, stage):
+    misses = [r for r in records if r["stage"] == stage]
+    if ({r.get("kind") for r in misses} != {"title", "body"}
+            or any(r.get("reads") != "0" or r.get("canceled") != "false" or int(r["ms"]) < 0 for r in misses)):
+        raise RuntimeError(f"Unexpected payload reads or incomplete search in {stage}")
 
 
 def validate_iterations(records, required):
@@ -344,6 +349,10 @@ def validate(records, passed):
         required["device"].update(build="benchmark", debuggable="false")
         required["atomicRead"] = {"reads": "40", "writes": "36", "mixed": "0"}
         required["payloadChecked"] = {"unicode": "true"}
+        # Older diagnostic captures predate the held WAL write and adjacency checks.
+        if os.environ.get("PROFILE") == "true" or "walSnapshot" in results.get("atomicRead", {}):
+            required["atomicRead"]["walSnapshot"] = "true"
+            validate_misses(records, "adjacentMiss")
         if not 0 < int(results.get("atomicRead", {}).get("concurrent", 0)) <= 40:
             raise RuntimeError("No reads during the write sequence")
         validate_iterations(records, required)
@@ -360,10 +369,7 @@ def validate(records, passed):
         }.items():
             if any(int(results[stage][k]) <= 0 for k in fields):
                 raise RuntimeError(f"Missing archive timings in {stage}")
-    misses = [r for r in records if r["stage"] == "nearMiss"]
-    if ({r.get("kind") for r in misses} != {"title", "body"}
-            or any(r.get("reads") != "0" or r.get("canceled") != "false" or int(r["ms"]) < 0 for r in misses)):
-        raise RuntimeError("Unbounded or incomplete punctuation search")
+    validate_misses(records, "nearMiss")
     for stage, keys in (("uiPage", {"Next", "Previous", "Latest"}), ("uiSearch", {"scale-41", "scale-1"})):
         values = {r.get("action", r.get("target")) for r in records if r["stage"] == stage}
         if values != keys:

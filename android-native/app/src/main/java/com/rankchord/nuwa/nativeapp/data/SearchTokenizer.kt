@@ -45,6 +45,34 @@ object SearchTokenizer {
     // Keep symbol terms outside the ASCII/CJK prefix space, so searching for a single
     // letter does not also retrieve every message containing punctuation.
     private const val SYMBOL_PREFIX = '\uE000'
+    private const val BOUNDARY_PREFIX = '\uE001'
+
+    // Existing bigrams stop at a change of script. Without these extra terms,
+    // "第1卷" also visits every "第1 卷", and "剧情。" every "剧情继续。".
+    // Raw text verification remains mandatory. Space-separated clauses never join.
+    private fun crossesBoundary(left: Char, right: Char): Boolean {
+        if (left.isWhitespace() || right.isWhitespace() || left.isSurrogate() || right.isSurrogate()) return false
+        if (isCjkChar(left) != isCjkChar(right)) return true
+        return (isAsciiWordChar(left) && left != '_') != (isAsciiWordChar(right) && right != '_')
+    }
+
+    private fun boundaryTerm(left: Char, right: Char) =
+        BOUNDARY_PREFIX + ((left.code.toLong() shl 16) or right.code.toLong()).toString(16)
+
+    /** A literal boundary already requires both endpoints. Expanding the same
+     * one-character prefix (e.g. every number starting in 1) can cost seconds. */
+    internal fun narrowHistoryExpression(expression: String): String {
+        if (BOUNDARY_PREFIX !in expression) return expression
+        val terms = expression.split(' ')
+        val endpoints = HashSet<Char>()
+        for (term in terms) {
+            if (!term.startsWith(BOUNDARY_PREFIX)) continue
+            val pair = term.substring(1).toLong(16)
+            endpoints.add((pair ushr 16).toInt().toChar())
+            endpoints.add(pair.toInt().toChar())
+        }
+        return terms.filterNot { it.length == 2 && it[1] == '*' && it[0] in endpoints }.joinToString(" ")
+    }
 
     private fun symbolTerm(ch: Char, input: String, position: Int): String? {
         if (ch.isWhitespace()) return null
@@ -53,10 +81,12 @@ object SearchTokenizer {
         return SYMBOL_PREFIX + code.toString(16)
     }
 
-    /** v1 and v2 did not index punctuation. Keep searching their postings during migration. */
+    /** v1/v2 lacked symbol terms. v3 did not encode cross-script adjacency. */
     internal fun withoutSymbolTerms(query: ParsedSearchQuery): ParsedSearchQuery? {
-        if (SYMBOL_PREFIX !in query.ftsMatchExpr) return null
-        val words = query.ftsMatchExpr.split(' ').filterNot { it.startsWith(SYMBOL_PREFIX) }
+        if (SYMBOL_PREFIX !in query.ftsMatchExpr && BOUNDARY_PREFIX !in query.ftsMatchExpr) return null
+        val words = query.ftsMatchExpr.split(' ').filterNot {
+            it.startsWith(SYMBOL_PREFIX) || it.startsWith(BOUNDARY_PREFIX)
+        }
         return if (words.isEmpty()) null else query.copy(ftsMatchExpr = words.joinToString(" "))
     }
 
@@ -112,6 +142,7 @@ object SearchTokenizer {
         val prefix = StringBuilder(MAX_ASCII_WORD)
         var previousCjk: Char? = null
         var previousAscii: Char? = null
+        var previous = ' '
         var overflow = false
 
         fun add(token: String) {
@@ -138,6 +169,8 @@ object SearchTokenizer {
                 break
             }
             val ch = normalizeChar(raw)
+            if (history && crossesBoundary(previous, ch)) add(boundaryTerm(previous, ch))
+            previous = ch
             when {
                 isCjkChar(ch) -> {
                     flushAscii()
@@ -169,13 +202,18 @@ object SearchTokenizer {
         val changed = hash xor 0x764E5541574F5244L
         var hasPairs = text.length >= MAX_TOKENS_PER_DOC
         var ascii = false
+        var symbol = false
+        var previous = ' '
         for (raw in text) {
             val ch = normalizeChar(raw)
+            if (crossesBoundary(previous, ch)) return hash xor 0x5041495256495834L
             val current = isAsciiWordChar(ch) && ch != '_'
-            if (!current && !isCjkChar(ch) && !ch.isWhitespace()) return hash xor 0x53594D424F4C5633L
+            if (!current && !isCjkChar(ch) && !ch.isWhitespace()) symbol = true
             if (current && ascii) hasPairs = true
             ascii = current
+            previous = ch
         }
+        if (symbol) return hash xor 0x53594D424F4C5633L
         return if (hasPairs) changed else hash
     }
 
@@ -226,6 +264,7 @@ object SearchTokenizer {
             for (i in 0 until clause.length) {
                 if (ftsTerms.size >= MAX_MATCH_TERMS) break
                 val ch = clause[i]
+                if (i > 0 && crossesBoundary(clause[i - 1], ch)) ftsTerms.add(boundaryTerm(clause[i - 1], ch))
                 when {
                     isCjkChar(ch) -> {
                         flushQueryAscii()

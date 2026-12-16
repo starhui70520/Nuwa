@@ -168,6 +168,44 @@ class SearchPagingRegressionTest {
     }
 
     @Test
+    fun mixedTermsRejectSeparatedNeighborsWithoutLosingInfixOrWidthMatches() {
+        val sessions = listOf(
+            chat("exact", "剧情。", "第１卷", "写abcXYZ_故事"),
+            chat("separate", "剧情继续。", "第1 卷", "写abcXYZ _故事"),
+        )
+        val sources = sessions.associate { it.id to ChatDatabase.encodeSession(it) }
+        assertEquals(6, index.indexSessionsIncremental(sessions))
+        for (q in listOf("剧情。", "第1卷", "xyz_故事")) {
+            val result = index.search(q, { id -> assertEquals(q, "exact", id); sources[id] }, { null })
+            assertEquals(q, "exact", result.single().sessionId)
+        }
+        assertEquals(2, index.search("第1 卷", { sources[it] }, { null }).size)
+        assertEquals(2, index.search("剧情 。", { sources[it] }, { null }).size)
+        assertEquals(0, index.indexSessionsIncremental(sessions))
+    }
+
+    @Test
+    fun versionThreePostingsSurviveUpgradeUntilTheirBoundaryTermsAreReady() {
+        val session = chat("version3", "第1卷")
+        val raw = ChatDatabase.encodeSession(session)
+        val db = index.writableDatabase
+        db.execSQL("INSERT INTO indexed_sessions VALUES ('version3','',123,0,1,123)")
+        db.execSQL("INSERT INTO history_coverage VALUES (1, 'v3')")
+        db.execSQL("INSERT INTO search_docs VALUES (1,'version3','m0',1,'user',123,?,1)",
+            arrayOf<Any>(SearchTokenizer.stableHash64("第1卷")))
+        db.execSQL("INSERT INTO search_fts(rowid,tokens) VALUES(1,'第 1 卷')")
+        db.version = 3
+        index.close()
+        assertFalse(index.covers("v3"))
+        assertTrue(index.getIndexedSessionTimestamps().isEmpty())
+        assertEquals("m0", index.search("第1卷", { raw }, { null }, allowLegacySymbols = true).single().messageId)
+        assertEquals(1, index.indexSessionIncremental(session))
+        assertEquals("m0", index.search("第1卷", { raw }, { null }).single().messageId)
+        assertEquals(0, index.indexSessionIncremental(session))
+        assertEquals(1L, index.getActiveDocCount())
+    }
+
+    @Test
     fun wordOnlyV2PostingsRemainAvailableUntilTheNewSymbolIndexIsBuilt() {
         val session = chat("symbols", "桥下·雪落")
         val raw = ChatDatabase.encodeSession(session)

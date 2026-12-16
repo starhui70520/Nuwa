@@ -64,9 +64,9 @@ class SearchIndexDatabase(
             // v1 used updated_at for both title-only and full writes. Retain all
             // searchable postings while the background reader verifies each body.
             db.execSQL("ALTER TABLE indexed_sessions ADD COLUMN body_updated_at INTEGER")
-        } else if (oldVersion == 2) {
-            // Retain the working word index until the symbol terms are ready. Only
-            // pre-release v2 has existing body certificates to invalidate.
+        } else if (oldVersion < 4) {
+            // Only pre-release v2/v3 already certified bodies. Keep existing
+            // postings usable while their cross-script terms are rebuilt.
             db.execSQL("UPDATE indexed_sessions SET body_updated_at = NULL WHERE body_updated_at IS NOT NULL")
             db.execSQL("DROP TABLE IF EXISTS history_coverage")
         }
@@ -400,6 +400,7 @@ class SearchIndexDatabase(
         limit: Int = DEFAULT_SEARCH_LIMIT,
         cancellationSignal: CancellationSignal? = null,
         allowLegacySymbols: Boolean = false,
+        verifiedIds: Set<String> = emptySet(),
     ): List<SearchHit> {
         if (cancellationSignal?.isCanceled == true) return emptyList()
         val parsed = SearchTokenizer.parseQuery(rawQuery) ?: return emptyList()
@@ -409,12 +410,13 @@ class SearchIndexDatabase(
         val safeLimit = limit.coerceIn(1, 200)
         val hits = ArrayList<SearchHit>(safeLimit)
         val seen = LinkedHashSet<String>(safeLimit)
+        seen.addAll(verifiedIds)
         val source = LastSessionJson(loadRawSessionJson)
 
         val legacy = if (allowLegacySymbols) SearchTokenizer.withoutSymbolTerms(parsed) else null
         val expressions = listOfNotNull(
-            parsed.ftsMatchExpr,
-            SearchTokenizer.infixExpression(parsed),
+            SearchTokenizer.narrowHistoryExpression(parsed.ftsMatchExpr),
+            SearchTokenizer.infixExpression(parsed)?.let(SearchTokenizer::narrowHistoryExpression),
             legacy?.ftsMatchExpr,
             legacy?.let(SearchTokenizer::infixExpression),
             SearchTokenizer.OVERFLOW_TERM,
@@ -531,7 +533,7 @@ class SearchIndexDatabase(
             WHERE search_fts MATCH ? AND d.active = 1
             LIMIT ?
             """.trimIndent(),
-            arrayOf(parsed.ftsMatchExpr, limit.toString()),
+            arrayOf(SearchTokenizer.narrowHistoryExpression(parsed.ftsMatchExpr), limit.toString()),
             cancellationSignal,
         ).use { c ->
             while (c.moveToNext()) {
@@ -631,7 +633,7 @@ class SearchIndexDatabase(
 
     companion object {
         const val DB_NAME = "nuwa_search_index.db"
-        private const val DB_VERSION = 3
+        private const val DB_VERSION = 4
         private const val INSERT_DOC =
             "INSERT INTO search_docs(session_id, message_id, round_num, role, updated_at, content_hash, active) " +
                 "VALUES (?, ?, ?, ?, ?, ?, 1)"
