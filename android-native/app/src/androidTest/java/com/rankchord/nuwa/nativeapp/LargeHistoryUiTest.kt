@@ -163,8 +163,9 @@ class LargeHistoryUiTest {
         en: String,
         newer: Boolean,
         firstTurn: HistoryFrameSampler? = null,
+        verifiedButton: AccessibilityNodeInfo? = null,
     ): List<String> {
-        val button = drawerButton(zh, en)
+        val button = verifiedButton ?: drawerButton(zh, en)
         val version = model.drawerState.value.paging.positionVersion
         firstTurn?.mark("firstPageWait")
         val start = clock
@@ -175,11 +176,25 @@ class LargeHistoryUiTest {
                 ids().size == PAGE_SIZE
         }
         firstTurn?.mark("firstPageLayout")
+        val modelMs = clock - start
         val rows = ids()
         assertEquals(PAGE_SIZE, rows.toSet().size)
-        val firstTitle = "目录 第" + rows.first().removePrefix("scale-") + " 卷"
-        visible("$en first row") { !it.isEditable && it.text?.contains(firstTitle) == true }
-        report("stage=uiPage action=$en rows=" + rows.size + " visibleMs=" + (clock - start))
+        fun title(id: String) = "目录 第" + id.removePrefix("scale-") + " 卷"
+        val firstTitle = title(rows.first())
+        try {
+            visible("$en first row") { !it.isEditable && it.text?.contains(firstTitle) == true }
+        } catch (failure: AssertionError) {
+            // Keep the original failure. Distinguish a visible non-first row, an old
+            // page and an empty accessibility tree without logging any UI content.
+            val shown = runCatching {
+                find { !it.isEditable && it.text?.contains("目录 第") == true }?.text?.toString()
+            }.getOrNull()
+            val observed = if (shown == null) -2 else rows.indexOfFirst { shown.contains(title(it)) }
+            report("stage=uiPageUnavailable action=$en modelMs=$modelMs observedIndex=$observed" +
+                " samePage=" + (ids() == rows) + " elapsedMs=" + (clock - start))
+            throw failure
+        }
+        report("stage=uiPage action=$en rows=" + rows.size + " modelMs=$modelMs visibleMs=" + (clock - start))
         return rows
     }
 
@@ -225,6 +240,62 @@ class LargeHistoryUiTest {
         checkPage()
         report("stage=uiScroll rows=${first.size} reachedIndex=$reached viewportPx=${viewport.height()}" +
             " olderDrags=4 newerDrags=4 homeDrags=1 restored=true")
+    }
+
+    // Optional boundary regression after the measured drags. Keep positioning and
+    // accessibility polling out of both scroll timing windows.
+    private fun pageFromBottom(first: List<String>, second: List<String>, frames: HistoryFrameSampler) {
+        frames.mark("bottomSetup")
+        val selected = model.uiState.value.activeSessionId
+        fun title(id: String) = "目录 第" + id.removePrefix("scale-") + " 卷"
+        val startLabel = title(first.first())
+        val endLabel = title(first.last())
+        val origin = visible("latest page first row") { it.text?.toString() == startLabel }.bounds()
+        val forward = AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+        val list = visible("latest page list") { node ->
+            node.isScrollable && node.bounds().contains(origin.centerX(), origin.centerY()) &&
+                node.actionList.any { it.id == forward }
+        }
+        val viewport = list.bounds()
+        val move = AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_TO_POSITION.id
+        val direct = list.actionList.any { it.id == move } && list.performAction(move, Bundle().apply {
+            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_ROW_INT, PAGE_SIZE - 1)
+            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_COLUMN_INT, 0)
+        })
+        if (direct) SystemClock.sleep(450)
+        val nextLabels = setOf("下一页", "Next")
+        var steps = 0
+        var bottom: AccessibilityNodeInfo? = null
+        val deadline = clock + 60_000
+        do {
+            val last = find { it.text?.toString() == endLabel }?.bounds()
+            if (last != null) {
+                bottom = find { node ->
+                    node.isEnabled && node.text?.toString() in nextLabels &&
+                        node.bounds().centerY() > last.centerY() && Rect.intersects(node.bounds(), viewport)
+                }
+                if (bottom != null) break
+            }
+            val scroller = find { node ->
+                node.isScrollable && node.bounds().contains(viewport.centerX(), viewport.centerY()) &&
+                    node.actionList.any { it.id == forward }
+            }
+            if (scroller?.performAction(forward) == true) steps++
+            SystemClock.sleep(400)
+        } while (clock < deadline)
+        checkNotNull(bottom) { "Last session and bottom page link never became visible together" }
+        check(find { it.text?.toString() == startLabel } == null)
+        assertEquals(first, ids())
+        frames.mark("bottomNext")
+        // Use the actual lower control. The ordinary helper may scroll to find a top control.
+        assertEquals(second, page("下一页", "Next", true, verifiedButton = bottom))
+        frames.mark("bottomLatest")
+        assertEquals(first, page("返回最新", "Latest", false))
+        await("restored latest page position") {
+            find { it.text?.toString() == startLabel && kotlin.math.abs(it.bounds().top - origin.top) <= 2 } != null
+        }
+        assertEquals(selected, model.uiState.value.activeSessionId)
+        report("stage=uiBottomPage direct=$direct accessibilityScrolls=$steps rows=${first.size} restored=true")
     }
 
     private fun search(query: String, expectedId: String, expectedText: String): AccessibilityNodeInfo {
@@ -485,6 +556,7 @@ class LargeHistoryUiTest {
             if (scroll) {
                 frames.mark("scrollSetup")
                 scrollDrawer(activity, first, frames)
+                if (args.getString("uiBottomPage") == "true") pageFromBottom(first, second, frames)
             }
 
             frames.samplePressure()

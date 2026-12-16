@@ -37,6 +37,10 @@ def matrix(mode):
                     ("shiba", "pairs"), ("aruba", "pairs"), ("a10", "pairs"),
                     ("a15x", "pairs"), ("F01L", "archive"), ("a03sutfn", "archive"),
                 }]
+    elif mode == "android-scroll":
+        # Compare actual frame intervals on the two 128 MiB heap devices, the slow
+        # archive devices and one high-end reference. Keep these out of ordinary timings.
+        return [d for d in matrix("android-profile") if d["id"] != "a15x"]
     elif mode == "android-backup":
         devices = [
             ("shiba", "34", "Pixel 8", "pairs"),
@@ -115,7 +119,9 @@ def diagnostics(xml):
                                         r"HistorySearch|HistoryCatalog|MainActivity)\.kt:\d+", message)[:10],
                 "checks": [name for name in ("No visible open drawer", "No visible open sidebar", "cold history",
                                             "History failed to open", "Drawer button", "No visible rendered hit",
-                                            "No visible search field", "Timed out waiting for", "Could not set drawer query",
+                                            "No visible search field", "No visible Next first row",
+                                            "No visible Previous first row", "No visible Latest first row",
+                                            "Last session and bottom page link", "Timed out waiting for", "Could not set drawer query",
                                             "Instrumentation run failed", "Process crashed", "ANR")
                            if name.lower() in message.lower()],
             })
@@ -159,7 +165,7 @@ def inspect_previous_job(job):
     # Restrict collection to the exact device and shape printed by a known matrix job.
     allowed = {
         d["id"] + "-" + d["shape"]: d
-        for mode in ("android-scale", "android-compat", "android-recovery", "android-backup", "android-profile")
+        for mode in ("android-scale", "android-compat", "android-recovery", "android-backup", "android-profile", "android-scroll")
         for d in matrix(mode)
         if meta["name"] == f"Android 300k / {d['name']} / API {d['api']} / {d['shape']}"
     }
@@ -222,7 +228,9 @@ def required_stages():
         return STAGES | {
             "uiFrames", "atomicRead", "payloadChecked", "adjacentMiss",
             "spread", "spreadDetail", "shortQuery", "catalogSweep",
-        } | ({"studio"} if os.environ.get("STUDIO") == "true" and os.environ["SHAPE"] == "pairs" else set())
+        } | ({"studio"} if os.environ.get("STUDIO") == "true" and os.environ["SHAPE"] == "pairs" else set()) | (
+            {"uiScroll", "uiPhase", "uiBottomPage"} if os.environ.get("SCROLL") == "true" else set()
+        )
     return STAGES
 
 
@@ -322,6 +330,41 @@ def validate_studio(records):
         raise RuntimeError("Incomplete project fixture, unbounded resident links or an unverified UI selection")
 
 
+def validate_scroll(records):
+    """Both directions and a real bottom-page action must pass in each window."""
+    rows = [r for r in records if r["stage"] in {"uiScroll", "uiPhase", "uiBottomPage"}]
+    if {r.get("iteration") for r in rows} != {"1", "2", "3"}:
+        raise RuntimeError("Missing scroll windows")
+    for i in ("1", "2", "3"):
+        window = [r for r in rows if r["iteration"] == i]
+
+        def only(stage, phase=None):
+            samples = [r for r in window if r["stage"] == stage and r.get("phase") == phase]
+            if len(samples) != 1:
+                raise RuntimeError(f"Missing or ambiguous {stage}/{phase} in window {i}")
+            return samples[0]
+
+        drag = only("uiScroll")
+        bottom = only("uiBottomPage")
+        if any(r.get("restored") != "true" or r.get("rows") != "256" for r in (drag, bottom)):
+            raise RuntimeError("Scroll did not restore the original page")
+        if (not 5 <= int(drag.get("reachedIndex", -1)) < 256 or int(drag.get("viewportPx", 0)) <= 0
+                or [drag.get(key) for key in ("olderDrags", "newerDrags", "homeDrags")] != ["4", "4", "1"]
+                or bottom.get("direct") not in {"true", "false"} or int(bottom.get("accessibilityScrolls", -1)) < 0):
+            raise RuntimeError("Incomplete scroll sequence")
+        for name in ("scrollOlder", "scrollNewer", "bottomNext", "bottomLatest"):
+            phase = only("uiPhase", name)
+            if int(phase.get("durationMs", -1)) < 0:
+                raise RuntimeError("Missing gesture duration")
+            if name.startswith("scroll"):
+                if (int(phase["durationMs"]) <= 0 or int(phase.get("frames", 0)) <= 0
+                        or int(phase.get("droppedBefore", -1)) < 0
+                        or int(phase.get("layoutP95Ms", -1)) < 0 or int(phase.get("drawP95Ms", -1)) < 0
+                        or not 0 <= int(phase["over100"]) <= int(phase["over50"]) <= int(phase["frames"])
+                        or not 0 <= int(phase["p50Ms"]) <= int(phase["p95Ms"]) <= int(phase["maxMs"])):
+                    raise RuntimeError("Missing or invalid drag frame data")
+
+
 def validate_iterations(records, required):
     stages = {"uiCold", "uiDrawer", "uiPage", "uiSearch", "uiJump", "uiFrames"}
     rounds = {row.get("iteration") for row in records if row["stage"] in stages}
@@ -416,6 +459,8 @@ def validate(records, passed, *, reuse_fixture=False, samples=24):
         if not 0 < int(results.get("atomicRead", {}).get("concurrent", 0)) <= 40:
             raise RuntimeError("No reads during the write sequence")
         validate_iterations(records, required)
+        if os.environ.get("SCROLL") == "true" or "uiScroll" in seen:
+            validate_scroll(records)
         if os.environ.get("PROFILE") == "true" or "catalogSweep" in results:
             validate_coverage(records, results, samples)
     if os.environ.get("ROUND_TRIP") == "true":

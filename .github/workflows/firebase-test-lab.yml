@@ -14,6 +14,7 @@ on:
           - device-catalog
           - android-scale
           - android-profile
+          - android-scroll
           - android-compat
           - android-backup
           - android-recovery
@@ -152,7 +153,7 @@ jobs:
           retention-days: 14
 
   android-scale-build:
-    if: inputs.run_mode == 'android-scale' || inputs.run_mode == 'android-profile' || inputs.run_mode == 'android-compat' || inputs.run_mode == 'android-backup' || inputs.run_mode == 'android-recovery'
+    if: inputs.run_mode == 'android-scale' || inputs.run_mode == 'android-profile' || inputs.run_mode == 'android-scroll' || inputs.run_mode == 'android-compat' || inputs.run_mode == 'android-backup' || inputs.run_mode == 'android-recovery'
     name: Build and test isolated Android history fixture
     outputs:
       devices: ${{ steps.matrix.outputs.devices }}
@@ -161,7 +162,7 @@ jobs:
     env:
       NUWA_APPLICATION_ID: com.rankchord.nuwa.scalelab
       NUWA_APP_LABEL: Nuwa scale test
-      NUWA_SCALE_PROFILE: ${{ inputs.run_mode == 'android-profile' }}
+      NUWA_SCALE_PROFILE: ${{ inputs.run_mode == 'android-profile' || inputs.run_mode == 'android-scroll' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -206,7 +207,7 @@ jobs:
           retention-days: 1
 
   android-scale:
-    if: inputs.run_mode == 'android-scale' || inputs.run_mode == 'android-profile' || inputs.run_mode == 'android-compat' || inputs.run_mode == 'android-backup' || inputs.run_mode == 'android-recovery'
+    if: inputs.run_mode == 'android-scale' || inputs.run_mode == 'android-profile' || inputs.run_mode == 'android-scroll' || inputs.run_mode == 'android-compat' || inputs.run_mode == 'android-backup' || inputs.run_mode == 'android-recovery'
     needs: android-scale-build
     runs-on: ubuntu-latest
     # Hardware queues on the 2 GB tier have exceeded 70 min before device execution starts.
@@ -219,7 +220,8 @@ jobs:
     env:
       SHAPE: ${{ matrix.shape }}
       RECOVERY: ${{ inputs.run_mode == 'android-recovery' }}
-      PROFILE: ${{ inputs.run_mode == 'android-profile' }}
+      PROFILE: ${{ inputs.run_mode == 'android-profile' || inputs.run_mode == 'android-scroll' }}
+      SCROLL: ${{ inputs.run_mode == 'android-scroll' }}
       STUDIO: ${{ inputs.run_mode == 'android-profile' && matrix.shape == 'pairs' }}
       ROUND_TRIP: ${{ inputs.run_mode == 'android-backup' }}
       DEVICE_ID: ${{ matrix.id }}
@@ -258,7 +260,7 @@ jobs:
           gcloud firebase test android run "${media[@]}" --project nuwa-app --type instrumentation \
             --app packages/app.apk --test packages/tests.apk \
             --test-targets "class com.rankchord.nuwa.nativeapp.LargeHistoryDeviceTest" \
-            --environment-variables "sessions=300000,samples=24,phase=$phase,shape=$SHAPE,runUi=true,uiRepeats=$repeats,verifyAtomic=$PROFILE,verifyStudio=$STUDIO,checkCoverage=$PROFILE,roundTrip=$ROUND_TRIP,repeat=$RECOVERY" \
+            --environment-variables "sessions=300000,samples=24,phase=$phase,shape=$SHAPE,runUi=true,uiRepeats=$repeats,uiScroll=$SCROLL,uiBottomPage=$SCROLL,verifyAtomic=$PROFILE,verifyStudio=$STUDIO,checkCoverage=$PROFILE,roundTrip=$ROUND_TRIP,repeat=$RECOVERY" \
             --device "model=$DEVICE_ID,version=$DEVICE_API,locale=zh_CN,orientation=portrait" \
             --timeout="$LAB_TIMEOUT" --results-dir="$RESULT_DIR" 2>&1 | tee "$RUNNER_TEMP/android-ftl.log"
       - name: Require real test execution, full row counts and all measurements

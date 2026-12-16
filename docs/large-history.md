@@ -77,6 +77,8 @@ adb -s $Serial shell am instrument -w -r -e class $ScrollTest -e phase uiScroll 
 
 每个窗口先翻页再回到最新页，向后连续拖动四次，再反向四次并校正顶部。核对首行移出后回到原处、页内 ID 没有变化、未误选会话，随后搜索并打开正确的回答。拖动期间不轮询无障碍树。查看 `uiScroll` 和按帧时间戳分段的 `uiPhase`，两个滚动方向都要有样本。没有采到帧的环节会标为不可用。窗口级指标覆盖搜索、等待、列表和跳转，不代表滚动期间的帧率。手势由测试在前台窗口内分发，未覆盖硬件输入延迟。
 
+加上 `-e uiBottomPage true` 可到达第 256 条，点击末行下方的翻页按钮，比较第二页的全部 ID，再回到最新页核对首条位置。Test Lab 的 `android-scroll` 模式使用非调试构建，执行上述三轮滚动和页底边界回归，分别保留两个方向的帧分布、回调丢失数量和页底操作时长。首行在超时前未出现时，记录 `uiPageUnavailable`，其中 `observedIndex` 为测试能读到的首个合成标题在当前页的下标，-1 表示其他页，-2 表示未读到标题。普通翻页会记录目录状态就绪的 `modelMs` 和界面可见的 `visibleMs`，两者均从点击前开始计时。
+
 ### 额外检查
 
 - 小屏软键盘回归在已建好的普通夹具上给 `LargeHistoryUiTest` 传入 `-e phase ui -e sessions 300000 -e shape archive -e uiRepeats 3 -e imeProbe true`。仅用没有真实账号、初始弹窗和锁屏遮挡的独立测试机。先核对输入法真正可见，再看输入框是否被重复向上推。

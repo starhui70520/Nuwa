@@ -42,10 +42,32 @@ def sample_profile():
 
 
 @patch.dict("os.environ", SHAPE="pairs", DEVICE_API="27", PROFILE="true", RECOVERY="false", ROUND_TRIP="false",
-            STUDIO="false")
+            STUDIO="false", SCROLL="false")
 class AndroidProfileTest(unittest.TestCase):
     def test_complete_workload(self):
         ANDROID["validate"](sample_profile(), [True])
+
+    @patch.dict("os.environ", SCROLL="true")
+    def test_scroll_must_move_restore_and_sample_both_directions(self):
+        rows = sample_profile()
+        with self.assertRaises(RuntimeError):
+            ANDROID["validate"](rows, [True])
+        for i in ("1", "2", "3"):
+            rows.append(dict(stage="uiScroll", iteration=i, restored="true", rows="256", reachedIndex="28",
+                             viewportPx="1100", olderDrags="4", newerDrags="4", homeDrags="1"))
+            rows.append(dict(stage="uiBottomPage", iteration=i, restored="true", rows="256",
+                             direct="false", accessibilityScrolls="18"))
+            for phase in ("scrollOlder", "scrollNewer", "bottomNext", "bottomLatest"):
+                rows.append(dict(stage="uiPhase", phase=phase, iteration=i, durationMs="1320", frames="39",
+                                 droppedBefore="0", over100="0", over50="2", p50Ms="13", p95Ms="45",
+                                 maxMs="81", layoutP95Ms="3", drawP95Ms="11"))
+        ANDROID["validate"](rows, [True])
+        for offset, name, bad in ((-1, "durationMs", "-1"), (-3, "frames", "0"), (-4, "p95Ms", "99"),
+                                  (-5, "restored", "false"), (-6, "reachedIndex", "0"), (-7, "iteration", "3")):
+            broken = rows.copy()
+            broken[offset] = dict(broken[offset], **{name: bad})
+            with self.assertRaises(RuntimeError):
+                ANDROID["validate"](broken, [True])
 
     @patch.dict("os.environ", STUDIO="true")
     def test_project_fixture_and_drawer_are_independently_required(self):
