@@ -22,7 +22,8 @@ echo no | avdmanager create avd -n NuwaRecoveryCI -k "$image" -d pixel
 # API 35 twice lost the whole AVD during UiAutomation capture with the deprecated indirect backend.
 graphics=(-gpu swiftshader)
 if [[ "$API_LEVEL" == 35 ]]; then graphics=(-gpu software -feature -Vulkan); fi
-emulator -version | sed -n '1,2p'
+# Read the installed package version without starting a second QEMU with audio enabled.
+sed -n '/^Pkg.Revision/p' "$ANDROID_HOME/emulator/source.properties"
 emulator -avd NuwaRecoveryCI -port 5554 -accel on -no-window -no-audio -no-boot-anim \
   -no-snapshot -no-metrics "${graphics[@]}" -cores 2 -memory 2048 > "$work/emulator.log" 2>&1 &
 pid=$!

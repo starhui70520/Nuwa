@@ -559,7 +559,7 @@ class AttachmentStore private constructor(private val appContext: Context, priva
     companion object {
         private val MANAGED_ATTACHMENT = Regex(
             "(?:[a-f0-9]{24}_[a-f0-9]{8}|[a-f0-9]{64})(?:[.][a-z0-9]{1,16})?" +
-                "|legacy_[a-zA-Z0-9_-]{1,96}[.](?:jpe?g|png|gif|webp|bmp|heic|heif|avif)",
+                "|legacy_[a-zA-Z0-9_-]{1,96}[.](?:jpe?g|png|gif|webp|bmp|heic|heif|avif|pdf|txt|json|bin)",
         )
         const val MAX_SIZE_MB = 64
         const val MAX_USER_DATA_SIZE_MB = 32

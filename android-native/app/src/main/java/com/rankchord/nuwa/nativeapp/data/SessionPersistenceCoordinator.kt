@@ -146,14 +146,18 @@ class SessionPersistenceCoordinator(
 
     /** Marks sessions as deleted so no queued or racing checkpoint/commit can resurrect them. */
     @Synchronized
-    fun markDeleted(ids: Collection<String>) {
+    fun markDeleted(ids: Collection<String>, discardedFiles: MutableSet<String>? = null) {
         if (ids.isEmpty()) return
         val seq = globalSeq.incrementAndGet()
         for (id in ids) {
             deletedTombstoneSeq[id] = seq
             latestCommitSeq[id] = seq
-            pending.remove(id)
-            retryBuffer.remove(id)
+            val snapshots = listOfNotNull(pending.remove(id), retryBuffer.remove(id), inFlight[id])
+            if (discardedFiles != null) {
+                for (snapshot in snapshots) for (message in snapshot.session.messages) {
+                    message.files.mapNotNullTo(discardedFiles) { it.localFileName }
+                }
+            }
         }
         clearFailureIfIdle()
     }

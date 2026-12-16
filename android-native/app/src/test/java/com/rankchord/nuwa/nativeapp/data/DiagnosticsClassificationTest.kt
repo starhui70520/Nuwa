@@ -46,6 +46,7 @@ class DiagnosticsClassificationTest {
     @Test fun activeSourcesKeepTheirNamesButDropDetailsAndUnexpectedMessages() {
         val known = listOf(
             "history.backfill", "history.index", "history.page", "history.refresh", "history.search",
+            "history.media", "studio.cardImport",
             "import.detach", "memory.extractManual", "studio.character", "studio.page", "legacyMigration.record",
         )
         for (source in known) {

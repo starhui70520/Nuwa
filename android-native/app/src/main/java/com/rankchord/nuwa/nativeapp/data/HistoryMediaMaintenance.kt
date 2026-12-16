@@ -28,34 +28,42 @@ internal class HistoryMediaMaintenance(
         discarded: Collection<String>,
         retiredAvatars: Set<String>,
         pins: () -> Set<String>?,
-    ) = gate.withLock {
-        // The process may have stopped after unlink, after commit, or before publishing a draft.
+        liveAvatars: () -> Set<String>?,
+    ): Boolean = gate.withLock {
+        // A writer may retire an uncommitted draft after a failed save. The ticket is idempotent.
         if (discarded.isNotEmpty()) writer.runSerializedMutation { chat.media.retire(discarded) }
-        if (withContext(Dispatchers.Main.immediate) { pins() } == null) return@withLock
-        writer.runSerializedRead {
-            if (!writer.hasPendingOrFailedWrites()) studio.writeTransaction {
-                avatars.collect(referencedAvatars(), startup, retiredAvatars)
+        val ready = writer.runSerializedRead {
+            if (writer.hasPendingOrFailedWrites()) return@runSerializedRead false
+            studio.writeTransaction {
+                // A director call can already be visible while its reply is still in flight.
+                val held = liveAvatars() ?: return@writeTransaction false
+                avatars.collect(referencedAvatars() + held, startup, retiredAvatars)
+                true
             }
         }
-        if (cold) recoverOldFiles()
-        if (!writer.runSerializedRead { chat.media.hasTickets() }) return@withLock
-        while (true) {
-            yield()
-            when (writer.runSerializedMutation { chat.media.advance() }) {
-                Step.BLOCKED -> return@withLock
-                Step.READY -> break
-                Step.MORE -> continue
-            }
+        if (!ready) return@withLock false
+        if (cold && !scanned) {
+            recoverOldFiles()
+            scanned = true
         }
-        while (true) {
+        if (!writer.runSerializedRead { chat.media.hasTickets() }) return@withLock true
+        var step: Step
+        do {
             yield()
-            val protected = withContext(Dispatchers.Main.immediate) { pins() } ?: return@withLock
-            val step = writer.runSerializedMutation {
+            step = writer.runSerializedMutation { chat.media.advance() }
+        } while (step == Step.MORE)
+        if (step == Step.BLOCKED) return@withLock false
+        do {
+            yield()
+            val protected = withContext(Dispatchers.Main.immediate) { pins() } ?: return@withLock false
+            step = writer.runSerializedMutation {
                 chat.media.collectPage(files, protected) { !writer.hasPendingOrFailedWrites() }
             }
-            if (step != Step.MORE) return@withLock
-        }
+        } while (step == Step.MORE)
+        step == Step.READY
     }
+
+    private var scanned = false
 
     private suspend fun recoverOldFiles() = withContext(Dispatchers.IO) {
         val folder = files.filesDirectory.toPath()

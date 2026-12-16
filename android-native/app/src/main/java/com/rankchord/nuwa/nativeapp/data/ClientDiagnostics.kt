@@ -35,6 +35,7 @@ internal object ClientDiagnostics {
         "request.attachments", "request.context", "compaction.start", "compaction.segment",
         "compaction.batch", "compaction.cancel", "history.batch", "history.cleanup", "history.delete",
         "history.backfill", "history.index", "history.page", "history.refresh", "history.search",
+        "history.media", "studio.cardImport",
         "import.file", "import.link", "import.detach", "memory.extract", "memory.extractManual",
         "studio.character", "studio.page", "studio.load", "studio.saveCard",
         "studio.saveMemory", "studio.deleteMemory", "studio.saveGroup", "studio.deleteGroup",

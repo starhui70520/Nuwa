@@ -84,6 +84,29 @@ class SessionPersistenceCoordinatorTest {
     }
 
     @Test
+    fun failedFirstCommitHandsOnlyDeletedMediaToTheCollector() {
+        val writer = PausedWriter()
+        val coordinator = SessionPersistenceCoordinator(
+            writer, saveSession = { _, _ -> error("unavailable") }, checkpointWal = {},
+            retryDelaysMs = longArrayOf(0L),
+        )
+        for (id in listOf("doomed", "survivor")) {
+            val file = com.rankchord.nuwa.nativeapp.model.FileAttachment(
+                name = "rule", localFileName = "$id.txt", size = 1L, isImage = false, mimeType = "text/plain",
+            )
+            coordinator.enqueueCommit(ChatSession(id = id, messages = listOf(ChatMessage(role = "user", files = listOf(file)))))
+        }
+        writer.tasks.removeFirst().run()
+        val names = mutableSetOf<String>()
+        coordinator.markDeleted(setOf("doomed"), names)
+        assertEquals(setOf("doomed.txt"), names)
+        assertNull(coordinator.peekLatestSession("doomed"))
+        assertNotNull(coordinator.peekLatestSession("survivor"))
+        coordinator.markAllDeleted()
+        writer.drain()
+    }
+
+    @Test
     fun clearingTheLastFailedEntryDismissesItsWarningExactlyOnce() {
         for (clearAll in listOf(false, true)) {
             val writer = PausedWriter()

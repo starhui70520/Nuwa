@@ -95,7 +95,6 @@ import com.rankchord.nuwa.nativeapp.service.MemoryAttachments
 import com.rankchord.nuwa.nativeapp.service.ContextDiagnostics
 import com.rankchord.nuwa.nativeapp.service.GeneratedTurnGuard
 import com.rankchord.nuwa.nativeapp.data.ClientDiagnostics
-import com.rankchord.nuwa.nativeapp.data.HistoryMediaMaintenance
 import com.rankchord.nuwa.nativeapp.service.CharacterAvatarStore
 import com.rankchord.nuwa.nativeapp.service.DraftAttachmentCheck
 import com.rankchord.nuwa.nativeapp.service.AttachmentPolicy
@@ -263,12 +262,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     val prefs = SettingsPrefs(appContext)
     val logStore = storage.logStore
     private val contextDiagnostics = ContextDiagnostics()
-    val attachmentStore = AttachmentStore(appContext)
-    private val characterAvatars = CharacterAvatarStore(File(appContext.filesDir, "character_avatars"))
-    private val mediaMaintenance = HistoryMediaMaintenance(
-        db, knowledgeDb, attachmentStore, characterAvatars, storage.persistence,
-    )
-    private var coldMediaSweep = true
+    val attachmentStore = storage.attachments
+    private val characterAvatars = storage.portraits
     val aiClient = AiStreamClient(attachmentStore)
     val accountService = RankChordAccountService()
     val balanceService = RankAIBalanceService()
@@ -609,6 +604,17 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private var activeStreamBaseSeq: Long = 0L
     private val persistence = storage.persistence
 
+    private val mediaCleanup by lazy {
+        MediaCleanupQueue(
+            scope = viewModelScope,
+            ready = ::canCleanMedia,
+            runBatch = { batch ->
+                storage.media.recover(batch.cold, batch.files, batch.portraits, ::draftMediaPins, ::livePortraits)
+            },
+            onFailure = { logStore.record(AppLogLevel.WARN, "history.media", ClientDiagnostics.failure(it)) },
+        )
+    }
+
     private fun observeStorage() {
         viewModelScope.launch {
             storage.indexedGenerations.collect { generation ->
@@ -637,6 +643,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 if (count == 0 && hadFailure) {
                     initialCatalogLoad?.join()
                     if (_uiState.value.historyLoaded) refreshStoredPage()
+                    mediaCleanup.resume()
                 }
                 hadFailure = count > 0
             }
@@ -768,7 +775,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
 
-            requestMediaCleanup()
+            mediaCleanup.resume()
             if (migResult != null && migResult.ran) {
                 val skippedTotal = migResult.filesFailed + migResult.sessionsFailed + migResult.vaultCorruptSkipped
                 val incomplete = migResult.webViewIncomplete || migResult.vaultIncomplete
@@ -867,7 +874,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     _uiState.update {
                         it.copy(sessionCount = count, historyLoaded = true, historyLoadFailed = false)
                     }
-                    requestMediaCleanup()
+                    mediaCleanup.resume()
                     val query = _drawerState.value.searchQuery
                     if (query.isNotBlank()) updateSearchQuery(query)
                     triggerSearchIndexBackfill()
@@ -1104,6 +1111,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 showToast(e.message ?: "添加附件失败，请重新选择")
             } finally {
                 draftReads.finish(ticket)
+                mediaCleanup.resume()
                 if (key == currentDraftKey()) _composerDraft.update { it.copy(pendingReads = draftReads.pending(key)) }
             }
         }.invokeOnCompletion { onFinished?.invoke() }
@@ -1241,7 +1249,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         val key = currentDraftKey()
         val removed = _composerDraft.value.attachments.firstOrNull { it.id == id }
         mutateDraftAttachments(key) { list -> list.filterNot { it.id == id } }
-        removed?.file?.localFileName?.let { requestMediaCleanup(listOf(it)) }
+        removed?.file?.localFileName?.let { mediaCleanup.request(listOf(it)) }
         if (removed?.sharedWithHistory == true) return
         removed?.file?.serverId?.let { sid ->
             val s = _uiState.value.settings
@@ -1646,6 +1654,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         if (_uiState.value.isGenerating || _uiState.value.streamingSessionId != null) {
             val wasGenerating = _uiState.value.isGenerating
             _uiState.update { it.copy(isGenerating = false, streamingSessionId = null) }
+            mediaCleanup.resume()
             if (wasGenerating) releaseKeepAlive()
         }
     }
@@ -2294,6 +2303,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     _liveReply.value = null
                     val wasGen = _uiState.value.isGenerating
                     _uiState.update { it.copy(isGenerating = false, streamingSessionId = null) }
+                    mediaCleanup.resume()
                     if (wasGen) releaseKeepAlive()
                 }
             }
@@ -2851,6 +2861,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 showToast("批量操作未完成，请检查对话和存储后重试")
             } finally {
                 bulkEditing = false
+                mediaCleanup.resume()
             }
         }
     }
@@ -3167,27 +3178,29 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     fun clearAllSessions() = deleteHistory(emptySet(), clearAll = true)
 
-    /** Capture live drafts on Main. The writer separately checks uncommitted and failed saves. */
-    private fun requestMediaCleanup(discarded: Collection<String> = emptyList(), retired: Set<String> = emptySet()) {
+    private fun canCleanMedia(): Boolean {
         val state = _uiState.value
-        if (!state.historyLoaded || !studioBindingsReady || state.migratingLegacyData || state.historyLoadFailed) return
-        val cold = coldMediaSweep
-        coldMediaSweep = false
-        viewModelScope.launch(Dispatchers.IO) {
-            try {
-                mediaMaintenance.recover(cold, discarded, retired) {
-                    val now = _uiState.value
-                    if (now.importingHistory || now.migratingLegacyData || now.historyLoadFailed ||
-                        deletingHistory || bulkEditing || draftReads.activeKeys().isNotEmpty()
-                    ) null else buildSet {
-                        for (files in draftFilesBySession.values) files.mapNotNullTo(this) { it.file.localFileName }
-                        _composerDraft.value.attachments.mapNotNullTo(this) { it.file.localFileName }
-                    }
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                logStore.record(AppLogLevel.WARN, "history.media", ClientDiagnostics.failure(e))
+        return state.historyLoaded && studioBindingsReady && !state.historyLoadFailed &&
+            !state.isGenerating && !state.importingHistory && !state.migratingLegacyData &&
+            !deletingHistory && !bulkEditing && draftReads.activeKeys().isEmpty() && prefs.isLegacyWebViewMigrated()
+    }
+
+    private fun draftMediaPins(): Set<String>? {
+        if (!canCleanMedia()) return null
+        return buildSet {
+            for (items in draftFilesBySession.values) items.mapNotNullTo(this) { it.file.localFileName }
+            _composerDraft.value.attachments.mapNotNullTo(this) { it.file.localFileName }
+        }
+    }
+
+    // The writer rechecks immutable published state. Never read Main's mutable draft maps on IO.
+    private fun livePortraits(): Set<String>? {
+        if (_uiState.value.isGenerating) return null
+        val snapshot = _creationStudioState.value
+        return buildSet {
+            for (card in snapshot.characters) card.avatarUri?.let { add(File(it).name) }
+            for (calls in snapshot.invocationsByMessageId.values) {
+                for (call in calls) call.avatarUri?.let { add(File(it).name) }
             }
         }
     }
@@ -3241,6 +3254,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         searchJob?.cancel()
         deleteJob = viewModelScope.launch {
             try {
+                val discarded = mutableSetOf<String>()
                 val (cleanup, removed, ids) = persistence.runSerializedMutation {
                     val result = when {
                         clearAll -> {
@@ -3259,14 +3273,13 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                         else -> ChatDatabase.HistoryDeletion(db.deleteSessions(residentIds), residentIds)
                     }
                     if (!clearAll) {
-                        persistence.markDeleted(result.affectedIds)
+                        persistence.markDeleted(result.affectedIds, discarded)
                         result.affectedIds.forEach { newBindings.remove(it) }
                     }
                     Triple(runCatching { recoverHistoryCleanup() }, result.deletedCount, result.affectedIds)
                 }
                 val retiredAvatars = _creationStudioState.value.characters
                     .firstOrNull { it.id == characterId }?.avatarUri?.let { setOf(File(it).name) }.orEmpty()
-                val discarded = mutableSetOf<String>()
                 contextDiagnostics.forget(if (clearAll) null else ids)
                 // The catalog reflects the committed primary transaction, even when a
                 // secondary store still needs recovery. Never acknowledge a failed DELETE.
@@ -3342,7 +3355,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     showToast("对话已删除，关联数据尚未清理完，重启时将重试")
                 } else if (clearAll) showToast("已清空所有历史对话")
                 else if (characterId != null) showToast("已删除角色卡、记忆和专属单聊")
-                if (cleanup.isSuccess) requestMediaCleanup(discarded, retiredAvatars)
+                mediaCleanup.request(discarded, retiredAvatars)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -3350,6 +3363,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 showToast("未完成删除，请检查存储后重试")
             } finally {
                 deletingHistory = false
+                mediaCleanup.resume()
                 if (!studioBindingsReady) loadCreationStudioStateAsync()
                 if (!clearAll || permanentCount > 0) {
                     loadHistoryPage(null)
@@ -3393,6 +3407,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 showToast(friendly)
             } finally {
                 _uiState.update { it.copy(importingHistory = false, importProgress = null) }
+                mediaCleanup.resume()
             }
         }
         return true
@@ -3472,6 +3487,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 onFinished(false, e.message ?: "通过链接导入失败")
             } finally {
                 _uiState.update { it.copy(importingHistory = false, shareImportStage = null, importProgress = null) }
+                mediaCleanup.resume()
             }
         }
     }
@@ -4340,7 +4356,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 withContext(Dispatchers.Main) {
                     if (epoch != historyEpoch) return@withContext
                     studioBindingsReady = true
-                    requestMediaCleanup()
+                    mediaCleanup.resume()
                     _creationStudioState.update { cur ->
                         cur.copy(
                             characters = chars,
@@ -4575,7 +4591,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             }
             val loreNote = if (embeddedWorldbook.isNotEmpty()) "（同时导入 ${embeddedWorldbook.size} 条内嵌世界书）" else ""
             if (previousAvatar != null && previousAvatar != updated.avatarUri) {
-                requestMediaCleanup(retired = setOf(File(previousAvatar).name))
+                mediaCleanup.request(retired = setOf(File(previousAvatar).name))
             }
             showToast("角色卡「${updated.name}」已保存$loreNote")
         }
@@ -4837,7 +4853,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
             if (dropped) restoreDraft(NEW_CHAT_DRAFT_KEY)
-            if (discarded.isNotEmpty()) requestMediaCleanup(discarded)
+            if (discarded.isNotEmpty()) mediaCleanup.request(discarded)
             publishCatalogSummaries(currentPage.rows)
             activeSearchSignal?.cancel()
             viewModelScope.launch {

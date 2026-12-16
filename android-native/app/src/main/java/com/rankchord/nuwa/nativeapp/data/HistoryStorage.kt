@@ -27,6 +27,8 @@ internal class HistoryStorage private constructor(app: Application) {
     val db = ChatDatabase(app)
     val searchIndex = SearchIndexDatabase(app)
     val knowledgeDb = KnowledgeDatabase(app)
+    val attachments = com.rankchord.nuwa.nativeapp.service.AttachmentStore(app)
+    val portraits = com.rankchord.nuwa.nativeapp.service.CharacterAvatarStore(java.io.File(app.filesDir, "character_avatars"))
     val logStore = AppLogStore(app)
     val newBindings = ConcurrentHashMap<String, SessionCreationBinding>()
 
@@ -55,6 +57,8 @@ internal class HistoryStorage private constructor(app: Application) {
         },
         onPersistRecovered = { failures.value = 0 },
     )
+
+    val media = HistoryMediaMaintenance(db, knowledgeDb, attachments, portraits, persistence)
 
     private fun save(session: ChatSession) {
         val binding = newBindings[session.id]

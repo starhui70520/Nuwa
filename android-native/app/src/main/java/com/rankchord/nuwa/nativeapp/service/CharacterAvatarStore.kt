@@ -40,15 +40,22 @@ internal class CharacterAvatarStore(private val folder: File) {
 
     /** New images may be held by a card editor. Only collect those predating this process,
      * or a previously published image explicitly retired by a successful edit. */
+    // An old portrait can still belong to historical group calls. Retain its
+    // candidacy until the last such call is deleted. A cold pass covers process loss.
+    private val awaitingRelease = mutableSetOf<String>()
+
+    @Synchronized
     fun collect(referenced: Set<String>, before: Long, retired: Set<String> = emptySet()) {
+        awaitingRelease.addAll(retired.filter(MANAGED::matches))
         if (!folder.isDirectory || Files.isSymbolicLink(folder.toPath())) return
         Files.newDirectoryStream(folder.toPath()).use { entries ->
             for (entry in entries) {
                 val name = entry.fileName.toString()
                 if (name in referenced || !MANAGED.matches(name) || !isPrivateRegularFile(folder, name)) continue
                 val file = entry.toFile()
-                if (name in retired || file.lastModified() in 1L until before) {
+                if (name in awaitingRelease || file.lastModified() in 1L until before) {
                     check(!file.exists() || file.delete()) { "角色头像清理未完成" }
+                    awaitingRelease.remove(name)
                 }
             }
         }

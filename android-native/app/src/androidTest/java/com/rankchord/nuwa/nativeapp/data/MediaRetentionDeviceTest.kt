@@ -173,6 +173,39 @@ class MediaRetentionDeviceTest {
         assertNotNull(files.localFile(item))
     }
 
+    @Test fun migrationDocumentsRetireOnlyWhenNotReferencedAndIgnoreUnmanagedNames() {
+        val items = listOf("pdf", "txt", "json", "bin").map { ext ->
+            val name = "legacy_tag-02.$ext"
+            File(files.filesDirectory, name).writeText("retained data")
+            FileAttachment(name = name, size = 13, isImage = false, mimeType = "text/plain", localFileName = name)
+        }
+        for (item in items) chat.saveSession(session(item.id, item))
+        val unknown = File(files.filesDirectory, "legacy_a.else").apply { writeText("preserve") }
+        chat.media.retire(items.mapNotNull { it.localFileName } + unknown.name)
+        drain()
+        assertTrue(items.all { files.localFile(it) != null })
+        chat.deleteSessions(items.map { it.id }.toSet())
+        drain()
+        assertTrue(items.none { files.localFile(it) != null })
+        assertTrue(unknown.isFile)
+    }
+
+    @Test fun pendingActorCanKeepItsSnapshotUntilDatabasePublication() {
+        val portrait = File(portraits.save(image()))
+        val live = setOf(portrait.name)
+        portraits.collect(studio.referencedAvatars() + live, 1L, live)
+        assertTrue(portrait.isFile)
+        studio.upsertCharacterCall(CharacterInvocationRecord(
+            sessionId = "s", assistantMessageId = "m", characterId = "a", characterName = "Actor",
+            avatarUri = portrait.path,
+        ))
+        portraits.collect(studio.referencedAvatars(), 1L)
+        assertTrue(portrait.isFile)
+        studio.deleteSessionBindings(listOf("s"))
+        portraits.collect(studio.referencedAvatars(), 1L)
+        assertFalse(portrait.exists())
+    }
+
     private fun image(): ByteArray {
         val bitmap = Bitmap.createBitmap(2100, 160, Bitmap.Config.ARGB_8888)
         return try {
@@ -208,7 +241,7 @@ class MediaRetentionDeviceTest {
         portraits.collect(studio.referencedAvatars(), 1, setOf(file.name))
         assertTrue(file.exists())
         studio.deleteSessionBindings(listOf("group"))
-        portraits.collect(studio.referencedAvatars(), Long.MAX_VALUE)
+        portraits.collect(studio.referencedAvatars(), 1)
         assertFalse(file.exists())
     }
 
