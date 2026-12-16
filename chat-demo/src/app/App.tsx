@@ -244,8 +244,12 @@ export const App = () => {
 
   useEffect(bindMigrationBridge, [])
   useEffect(() => {
+    if (ready && !importingHistory) {
+      void maybeAutoBackupToIcloud()
+    }
+  }, [ready, importingHistory])
+  useEffect(() => {
     const stopUpdateWatcher = startAppUpdateWatcher()
-    void maybeAutoBackupToIcloud()
     void syncRankChordOnActive()
     const onVisibility = () => {
       if (document.visibilityState === 'visible') {

@@ -10,21 +10,31 @@ import {
   readSessionFromNativeVault,
   saveSessionToNativeVault,
 } from '../nativeBridge.js'
-import { toSessionSummary, type Message, type Session, type SessionSummary } from './types.js'
+import { toSessionSummary, type Session, type SessionSummary } from './types.js'
+import { planHistoryMerge, sameFileContents } from './history/merge.js'
 
 /** IndexedDB 存储结构版本；新增或调整存储、索引时递增。 */
-const DB_VERSION = 11
+const DB_VERSION = 12
 
 /** 文件原件按附件的本地 id 存储，所有引用同一 id 的消息共用一份；用于缩略图、打开查看，以及没有 serverId 时补传。 */
 export type StoredFile = {
   id: string
   blob: Blob
+  /** 每次写入都刷新。只用来复核事务外比对时读取的版本，不代表内容相同。 */
+  revision?: string
 }
+
+const versionFile = (file: StoredFile): StoredFile => ({ ...file, revision: createId() })
 
 /** 文件引用留在摘要中，删除会话时通过索引判断原件是否仍被引用。 */
 type StoredSessionSummary = SessionSummary & { fileIds: string[] }
 
+type VaultDeletion = { id: string; sessionId?: string; token: string }
+const vaultDeletionKey = (id: string) => 'session:' + id
+
 interface ChatDB extends DBSchema {
+  /** 原生层明确确认删除前，与主库删除原子写入的标记阻止任何镜像恢复。 */
+  vaultDeletes: { key: string; value: VaultDeletion }
   /** 当前使用的会话，界面读写都在这里 */
   sessions: { key: string; value: Session }
   sessionSummaries: {
@@ -117,8 +127,7 @@ const mirrorSessionToVault = (session: Session) => {
   }
 }
 
-/** 仅在用户主动确认「删除所有对话」时同步清空 Android 原生会话保险库。 */
-export const clearNativeVault = async (): Promise<void> => {
+const invalidateVaultMirrors = () => {
   vaultEpoch += 1
   deletedInVaultEpoch.clear()
   pendingVaultMirrors.clear()
@@ -126,7 +135,6 @@ export const clearNativeVault = async (): Promise<void> => {
     clearTimeout(vaultMirrorTimer)
     vaultMirrorTimer = null
   }
-  await clearNativeVaultSessions()
 }
 
 const isValidVaultSession = (value: unknown): value is Session => {
@@ -198,7 +206,9 @@ const storedSummary = (session: Session): StoredSessionSummary => {
   }
 }
 
-const abortTransaction = (tx: { abort(): void }) => {
+const abortTransaction = (tx: { abort(): void; done: Promise<unknown> }) => {
+  // 同步 put 抛错时 Promise.all 还未注册，必须消费随后生成的 AbortError。
+  void tx.done.catch(() => {})
   try {
     tx.abort()
   } catch {
@@ -219,7 +229,7 @@ const getDB = () => {
         )
       }
       // 初始化当前格式需要的存储与索引，不迁移旧消息。
-      for (const name of ['sessions', 'files', 'sessionsStaging', 'filesStaging'] as const) {
+      for (const name of ['sessions', 'files', 'sessionsStaging', 'filesStaging', 'vaultDeletes'] as const) {
         if (!db.objectStoreNames.contains(name)) {
           db.createObjectStore(name, { keyPath: 'id' })
         }
@@ -230,6 +240,11 @@ const getDB = () => {
       if (!summaries.indexNames.contains('fileIds')) {
         summaries.createIndex('fileIds', 'fileIds', { multiEntry: true })
       }
+    },
+    blocking(_current, _blocked, event) {
+      // 其他标签页需要升级存储结构时释放连接。
+      ;(event.target as IDBDatabase).close()
+      dbPromise = null
     },
     terminated() {
       // 系统回收存储进程或连接异常终止时释放旧连接，下次读写自动重连。
@@ -280,6 +295,7 @@ const rebuildSummariesFromSessions = async (
     (async () => {
       try {
         const summaryStore = tx.objectStore('sessionSummaries')
+        await summaryStore.clear()
         for (
           let cursor = await tx.objectStore('sessions').openCursor();
           cursor;
@@ -299,15 +315,80 @@ const rebuildSummariesFromSessions = async (
   return rebuilt
 }
 
+let vaultCleanup: Promise<void> = Promise.resolve()
+let cleanupPending = false
+export const hasPendingVaultCleanup = () => cleanupPending
+
+/** 旧壳可能无条件 resolve。仅新版原生层确认实际删除后才解除保护。 */
+export const retryVaultCleanup = async (): Promise<void> => {
+  if (!isNativeAndroid()) {
+    return
+  }
+  vaultCleanup = vaultCleanup.then(async () => {
+    const db = await getDB()
+    const pending = await db.getAll('vaultDeletes')
+    for (const marker of pending) {
+      try {
+        if (marker.sessionId === undefined) {
+          await clearNativeVaultSessions()
+        } else {
+          await deleteSessionFromNativeVault(marker.sessionId)
+        }
+        const tx = db.transaction('vaultDeletes', 'readwrite')
+        await Promise.all([
+          (async () => {
+            if ((await tx.store.get(marker.id))?.token === marker.token) {
+              await tx.store.delete(marker.id)
+            }
+          })(),
+          tx.done,
+        ])
+      } catch {
+        recordAppLog('warn', 'storage.vault', 'Native cleanup pending')
+      }
+    }
+    cleanupPending = (await db.count('vaultDeletes')) > 0
+    if (!cleanupPending && pending.length) {
+      // 清理重试期间用户可能已经新建对话，用主库最新版本补齐保险库。
+      const keys = pending.some((entry) => entry.sessionId === undefined)
+        ? await db.getAllKeys('sessions')
+        : pending.flatMap((entry) => entry.sessionId ? [entry.sessionId] : [])
+      void backfillVaultFromDb(keys, vaultEpoch)
+    }
+  }).catch(() => {
+    // 清理属于已提交删除后的补偿任务，不能反向让界面误判主库回滚。
+    cleanupPending = true
+  })
+  await vaultCleanup
+}
+
 export const loadSessionSummaries = async (): Promise<SessionSummary[]> => {
   let summaries = await withDbReconnect(async (db) => {
-    const list = (await db.getAll('sessionSummaries')).map(toSessionSummary)
-    if (list.length > 0) {
-      return list
+    const tx = db.transaction(['sessions', 'sessionSummaries'], 'readonly')
+    // 在同一个事务快照内按主键逐页核对，避免一次反序列化整个目录和所有文件引用。
+    const readPages = async (): Promise<SessionSummary[] | null> => {
+      const size = isLowPerfDevice() ? 512 : 8192
+      const result: SessionSummary[] = []
+      let range: IDBKeyRange | undefined
+      for (;;) {
+        const [page, keys] = await Promise.all([
+          tx.objectStore('sessionSummaries').getAll(range, size),
+          tx.objectStore('sessions').getAllKeys(range, size),
+        ])
+        if (page.length !== keys.length || page.some((item, i) => item.id !== keys[i])) {
+          return null
+        }
+        for (const item of page) {
+          result.push(toSessionSummary(item))
+        }
+        if (keys.length < size) {
+          return result
+        }
+        range = IDBKeyRange.lowerBound(keys[keys.length - 1], true)
+      }
     }
-    // 摘要表异常为空但主表仍有记录时，自动从 sessions 主表重建摘要
-    const count = await db.count('sessions')
-    if (count > 0) {
+    const [summaries] = await Promise.all([readPages(), tx.done])
+    if (summaries === null) {
       const rebuilt = await rebuildSummariesFromSessions(db)
       if (rebuilt.length > 0) {
         recordAppLog(
@@ -318,10 +399,11 @@ export const loadSessionSummaries = async (): Promise<SessionSummary[]> => {
       }
       return rebuilt
     }
-    return list
+    return summaries
   })
 
   if (isNativeAndroid()) {
+    await retryVaultCleanup()
     const epoch = vaultEpoch
     const vaultKeys = await listNativeVaultSessionIds()
     const existingIds = new Set(summaries.map((s) => s.id))
@@ -345,13 +427,20 @@ export const loadSessionSummaries = async (): Promise<SessionSummary[]> => {
             continue
           }
           const summary = storedSummary(parsed)
-          await withDbReconnect(async (db) => {
-            const tx = db.transaction(['sessions', 'sessionSummaries'], 'readwrite')
-            await Promise.all([
+          const restored = await withDbReconnect(async (db) => {
+            const tx = db.transaction(['sessions', 'sessionSummaries', 'vaultDeletes'], 'readwrite')
+            const [accepted] = await Promise.all([
               (async () => {
                 try {
-                  await tx.objectStore('sessions').put(parsed)
+                  const markers = tx.objectStore('vaultDeletes')
+                  if (await markers.get('all') || await markers.get(vaultDeletionKey(parsed.id)) ||
+                    await tx.objectStore('sessions').getKey(parsed.id) !== undefined ||
+                    epoch !== vaultEpoch || deletedInVaultEpoch.has(parsed.id)) {
+                    return false
+                  }
+                  await tx.objectStore('sessions').add(parsed)
                   await tx.objectStore('sessionSummaries').put(summary)
+                  return true
                 } catch (error) {
                   abortTransaction(tx)
                   throw error
@@ -359,7 +448,11 @@ export const loadSessionSummaries = async (): Promise<SessionSummary[]> => {
               })(),
               tx.done,
             ])
+            return accepted
           })
+          if (!restored || epoch !== vaultEpoch) {
+            continue
+          }
           existingIds.add(parsed.id)
           recovered.push(toSessionSummary(summary))
         } catch {
@@ -397,21 +490,26 @@ export const loadSession = async (id: string): Promise<Session | undefined> => {
   if (fromDb || !isNativeAndroid()) {
     return fromDb
   }
+  const epoch = vaultEpoch
   const raw = await readSessionFromNativeVault(id)
   if (!raw) {
     return undefined
   }
   try {
     const parsed: unknown = JSON.parse(raw)
-    return isValidVaultSession(parsed) ? parsed : undefined
+    const db = await getDB()
+    const tx = db.transaction('vaultDeletes')
+    const [all, single] = await Promise.all([
+      tx.store.get('all'), tx.store.get(vaultDeletionKey(id)), tx.done,
+    ])
+    return !all && !single && epoch === vaultEpoch && !deletedInVaultEpoch.has(id) &&
+      isValidVaultSession(parsed) && parsed.id === id ? parsed : undefined
   } catch {
     return undefined
   }
 }
 
 export const saveSession = async (session: Session, files: StoredFile[] = []): Promise<void> => {
-  // 异步合并镜像到 Android 原生保险库，既保底防丢，又避免大对象同步 JSON.stringify 阻塞 IndexedDB 事务
-  mirrorSessionToVault(session)
   await withDbReconnect(async (db) => {
     const summary = storedSummary(session)
     if (files.length === 0) {
@@ -433,7 +531,7 @@ export const saveSession = async (session: Session, files: StoredFile[] = []): P
     try {
       const fileStore = tx.objectStore('files')
       await Promise.all([
-        ...files.map((file) => fileStore.put(file)),
+        ...files.map(async (file) => fileStore.put(versionFile(file))),
         tx.objectStore('sessions').put(session),
         tx.objectStore('sessionSummaries').put(summary),
         tx.done,
@@ -443,6 +541,7 @@ export const saveSession = async (session: Session, files: StoredFile[] = []): P
       throw error
     }
   })
+  mirrorSessionToVault(session)
 }
 
 /** 未打开的会话也可重命名，只读取该会话，原子更新详情和列表。 */
@@ -509,17 +608,19 @@ export const setSessionPinned = async (id: string, pinnedAt: number | undefined)
 
 /** 删除会话，仅清理已无会话引用的本地原件；远端文件不删。 */
 export const deleteSession = async (sessionId: string): Promise<void> => {
-  // 先删原生保险库再删 IndexedDB，防止中途强杀导致已删除会话在下次启动被恢复
-  deletedInVaultEpoch.add(sessionId)
-  pendingVaultMirrors.delete(sessionId)
-  await deleteSessionFromNativeVault(sessionId)
+  const native = isNativeAndroid()
   await withDbReconnect(async (db) => {
-    const tx = db.transaction(['sessions', 'sessionSummaries', 'files'], 'readwrite')
+    const tx = db.transaction(['sessions', 'sessionSummaries', 'files', 'vaultDeletes'], 'readwrite')
     await Promise.all([
       (async () => {
         try {
           const summaries = tx.objectStore('sessionSummaries')
           const summary = await summaries.get(sessionId)
+          if (native) {
+            await tx.objectStore('vaultDeletes').put({
+              id: vaultDeletionKey(sessionId), sessionId, token: createId(),
+            })
+          }
           await tx.objectStore('sessions').delete(sessionId)
           await summaries.delete(sessionId)
           for (const id of summary?.fileIds ?? []) {
@@ -535,12 +636,22 @@ export const deleteSession = async (sessionId: string): Promise<void> => {
       tx.done,
     ])
   })
+  if (native) {
+    deletedInVaultEpoch.add(sessionId)
+    pendingVaultMirrors.delete(sessionId)
+    await retryVaultCleanup()
+  }
 }
 
 const putFiles = async (store: 'files' | 'filesStaging', files: StoredFile[]) =>
   withDbReconnect(async (db) => {
     const tx = db.transaction(store, 'readwrite')
-    await Promise.all([...files.map((file) => tx.store.put(file)), tx.done])
+    try {
+      await Promise.all([...files.map(async (file) => tx.store.put(versionFile(file))), tx.done])
+    } catch (error) {
+      abortTransaction(tx)
+      throw error
+    }
   })
 
 export const saveFiles = (files: StoredFile[]): Promise<void> => putFiles('files', files)
@@ -654,7 +765,7 @@ export const updateStagingFileTypes = async (
 export const commitStaging = async (): Promise<SessionSummary[]> => {
   const summaries: SessionSummary[] = []
   const tx = (await getDB()).transaction(
-    ['sessions', 'sessionSummaries', 'files', 'sessionsStaging', 'filesStaging'],
+    ['sessions', 'sessionSummaries', 'files', 'sessionsStaging', 'filesStaging', 'vaultDeletes'],
     'readwrite'
   )
   const move = async (from: 'sessionsStaging' | 'filesStaging', to: 'sessions' | 'files') => {
@@ -682,6 +793,11 @@ export const commitStaging = async (): Promise<SessionSummary[]> => {
       try {
         await move('sessionsStaging', 'sessions')
         await move('filesStaging', 'files')
+        if (isNativeAndroid()) {
+          const markers = tx.objectStore('vaultDeletes')
+          await markers.clear()
+          await markers.put({ id: 'all', token: createId() })
+        }
       } catch (error) {
         // 同步抛出的错误不会让事务自动回滚，需显式中止，避免只提交清空和部分移入。
         abortTransaction(tx)
@@ -690,6 +806,10 @@ export const commitStaging = async (): Promise<SessionSummary[]> => {
     })(),
     tx.done,
   ])
+  if (isNativeAndroid()) {
+    invalidateVaultMirrors()
+    await retryVaultCleanup()
+  }
   // 直接返回本次提交的列表，调用方无需在替换成功后再发起可能失败的读取。
   if (summaries.length > 0) {
     void backfillVaultFromDb(
@@ -700,87 +820,52 @@ export const commitStaging = async (): Promise<SessionSummary[]> => {
   return summaries
 }
 
-const messageSignature = (message: Message): string => {
-  if (message.role === 'user') {
-    if (message.files.length === 0) {
-      return `U:${message.content}|`
-    }
-    let files = ''
-    for (let i = 0; i < message.files.length; i++) {
-      const file = message.files[i]
-      if (i > 0) {
-        files += ','
-      }
-      files += `${file.name}:${file.size}`
-    }
-    return `U:${message.content}|${files}`
-  }
-  let text = ''
-  let hasText = false
-  for (let i = 0; i < message.blocks.length; i++) {
-    const block = message.blocks[i]
-    if (block.type === 'text') {
-      if (hasText) {
-        text += '\n'
-      }
-      text += block.text
-      hasText = true
-    }
-  }
-  return `A:${text}`
-}
+export const loadStagingFile = async (id: string): Promise<Blob | undefined> =>
+  (await (await getDB()).get('filesStaging', id))?.blob
 
-/** 双 32 位 FNV-1a 迭代哈希，将任意长度文本压缩为 16 位十六进制指纹，避免长会话 O(N^2) 内存爆炸。 */
-const hashStep = (seed: string, text: string): string => {
-  let h1 = 0x811c9dc5
-  let h2 = 0x01000193
-  for (let i = 0; i < seed.length; i++) {
-    const c = seed.charCodeAt(i)
-    h1 = Math.imul(h1 ^ c, 0x01000193)
-    h2 = Math.imul(h2 ^ (c + 17), 0x85ebca6b)
+// 保存相同字节的两端版本，不持有 Blob。跨会话复用还需要双方都有版本，旧记录保守改号。
+const compareOriginals = async (db: IDBPDatabase<ChatDB>) => {
+  const matches = new Map<string, { local?: string; staged?: string }>()
+  const key = (local: string, source: string) => JSON.stringify([local, source])
+  const candidates = new Map<string, Set<string>>()
+  for (const source of await db.getAllKeys('filesStaging')) {
+    candidates.set(source, new Set([source]))
   }
-  h1 = Math.imul(h1 ^ 0x3e, 0x01000193)
-  h2 = Math.imul(h2 ^ 0x3e, 0x85ebca6b)
-  for (let i = 0; i < text.length; i++) {
-    const c = text.charCodeAt(i)
-    h1 = Math.imul(h1 ^ c, 0x01000193)
-    h2 = Math.imul(h2 ^ (c + 31), 0x85ebca6b)
+  if (candidates.size) {
+    // 改号后的 B 要与 B 的本地原件比较，不能拿占用归档 ID 的 A 作证。
+    const existing = new Set(await db.getAllKeys('sessions'))
+    for (const id of await db.getAllKeys('sessionsStaging')) {
+      if (!existing.has(id)) {
+        continue
+      }
+      const session = await db.get('sessions', id)
+      for (const message of session?.messages ?? []) {
+        if (message.role === 'user') {
+          for (const file of message.files) {
+            if (file.archiveSourceId) {
+              candidates.get(file.archiveSourceId)?.add(file.id)
+            }
+          }
+        }
+      }
+    }
   }
-  return `${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}`
-}
-
-/** 为会话消息树中的每个节点计算从根到该节点的路径哈希集合（迭代计算，O(N) 时间与内存，无递归爆栈）。 */
-const buildSessionPathSignatures = (session: Session): Set<string> => {
-  const byId = new Map<string, Message>()
-  for (let i = 0; i < session.messages.length; i++) {
-    const message = session.messages[i]
-    byId.set(message.id, message)
-  }
-  const memo = new Map<string, string>()
-  const paths = new Set<string>()
-  for (let idx = 0; idx < session.messages.length; idx++) {
-    const start = session.messages[idx]
-    if (memo.has(start.id)) {
+  for (const [source, localIds] of candidates) {
+    const staged = await db.get('filesStaging', source)
+    if (!staged) {
       continue
     }
-    const chain: Message[] = []
-    const seen = new Set<string>()
-    let cur: Message | undefined = start
-    while (cur && !memo.has(cur.id) && !seen.has(cur.id)) {
-      seen.add(cur.id)
-      chain.push(cur)
-      cur = cur.parentId ? byId.get(cur.parentId) : undefined
-    }
-    let parentHash = cur ? (memo.get(cur.id) ?? '') : ''
-    for (let i = chain.length - 1; i >= 0; i--) {
-      const node = chain[i]
-      const digest = hashStep(parentHash, messageSignature(node))
-      memo.set(node.id, digest)
-      paths.add(digest)
-      parentHash = digest
+    for (const local of localIds) {
+      const original = await db.get('files', local)
+      if (original && await sameFileContents(original.blob, staged.blob)) {
+        matches.set(key(local, source), { local: original.revision, staged: staged.revision })
+      }
     }
   }
-  return paths
+  return (original: StoredFile, staged: StoredFile) => {
+    const match = matches.get(key(original.id, staged.id))
+    return match !== undefined && original.revision === match.local && staged.revision === match.staged
+  }
 }
 
 const withBranchPrefix = (title: string, prefix: 'N分支·' | 'D分支·'): string => {
@@ -798,18 +883,80 @@ const withBranchPrefix = (title: string, prefix: 'N分支·' | 'D分支·'): str
  */
 export const mergeStaging = async (): Promise<{
   importedCount: number
+  changedSessionIds: string[]
   summaries: SessionSummary[]
 }> => {
   let importedCount = 0
   let stored: StoredSessionSummary[] = []
   const changedSessionIds: string[] = []
-  const tx = (await getDB()).transaction(
+  const db = await getDB()
+  const bytesMatch = await compareOriginals(db)
+  const tx = db.transaction(
     ['sessions', 'sessionSummaries', 'files', 'sessionsStaging', 'filesStaging'],
     'readwrite'
   )
+  const target = tx.objectStore('sessions')
+  const summaries = tx.objectStore('sessionSummaries')
+  const files = tx.objectStore('files')
+  const stagedFiles = tx.objectStore('filesStaging')
+  const remapped = new Map<string, string>()
+
+  // 只有真正接纳的新节点才能移入原件。即使缺少原件也不能借用同 ID 的其他本地文件。
+  const importAttachments = async (
+    session: Session,
+    sharedIds?: ReadonlySet<string>,
+    verified?: ReadonlyMap<string, string>
+  ) => {
+    for (const message of session.messages) {
+      if (message.role !== 'user' || sharedIds?.has(message.id)) {
+        continue
+      }
+      for (const attachment of message.files) {
+        const source = attachment.id
+        let id = verified?.get(source) ?? remapped.get(source)
+        if (!id) {
+          const staged = await stagedFiles.get(source)
+          const original = await files.get(source)
+          id = source
+          if (!(original?.revision && staged?.revision && bytesMatch(original, staged))) {
+            if (original || await summaries.index('fileIds').getKey(source) !== undefined) {
+              id = createId()
+            }
+            if (staged) {
+              await files.add(versionFile({ id, blob: staged.blob }))
+            }
+          }
+          remapped.set(source, id)
+        }
+        if (id !== source) {
+          attachment.archiveSourceId = source
+          attachment.id = id
+        }
+      }
+    }
+  }
+  const storeSession = async (session: Session) => {
+    await target.put(session)
+    await summaries.put(storedSummary(session))
+    changedSessionIds.push(session.id)
+  }
+  const verifySharedFiles = async (pairs: ReadonlyMap<string, string>) => {
+    const verified = new Map<string, string>()
+    for (const [local, source] of pairs) {
+      const staged = await stagedFiles.get(source)
+      const original = staged && await files.get(local)
+      if (original && staged) {
+        if (!bytesMatch(original, staged)) {
+          return null
+        }
+        if (original.revision && staged.revision) {
+          verified.set(source, local)
+        }
+      }
+    }
+    return verified
+  }
   const mergeSessions = async () => {
-    const target = tx.objectStore('sessions')
-    const summaryStore = tx.objectStore('sessionSummaries')
     for (
       let cursor = await tx.objectStore('sessionsStaging').openCursor();
       cursor;
@@ -818,84 +965,36 @@ export const mergeStaging = async (): Promise<{
       const incoming = cursor.value
       const existing = await target.get(incoming.id)
       if (!existing) {
-        await target.put(incoming)
-        await summaryStore.put(storedSummary(incoming))
-        changedSessionIds.push(incoming.id)
-        importedCount += 1
-        continue
-      }
-      const localPaths = buildSessionPathSignatures(existing)
-      const incomingPaths = buildSessionPathSignatures(incoming)
-      let localHasExtra = false
-      for (const path of localPaths) {
-        if (!incomingPaths.has(path)) {
-          localHasExtra = true
-          break
+        await importAttachments(incoming)
+        await storeSession(incoming)
+      } else {
+        const plan = planHistoryMerge(existing, incoming)
+        if (plan.kind === 'skip') {
+          continue
+        }
+        const verified = plan.kind === 'extend' && await verifySharedFiles(plan.sharedFiles)
+        if (plan.kind === 'extend' && verified) {
+          await importAttachments(plan.session, plan.sharedIds, verified)
+          await storeSession(plan.session)
+        } else {
+          await importAttachments(incoming)
+          await storeSession({ ...existing, title: withBranchPrefix(existing.title, 'N分支·') })
+          await storeSession({
+            ...incoming,
+            id: createId(),
+            title: withBranchPrefix(incoming.title, 'D分支·'),
+          })
         }
       }
-      let incomingHasExtra = false
-      for (const path of incomingPaths) {
-        if (!localPaths.has(path)) {
-          incomingHasExtra = true
-          break
-        }
-      }
-      if (!incomingHasExtra) {
-        // 规则 1：DeepSeek 记录落后或等于本地，跳过不覆盖
-        continue
-      }
-      if (!localHasExtra) {
-        // 规则 3：DeepSeek 记录多于本地且本地无新增，直接覆盖，保留本机压缩记忆与自动压缩开关
-        const merged: Session = {
-          ...incoming,
-          ...(existing.pinnedAt && !incoming.pinnedAt ? { pinnedAt: existing.pinnedAt } : {}),
-          ...(existing.autoCompact !== undefined ? { autoCompact: existing.autoCompact } : {}),
-          ...(existing.compactions?.length ? { compactions: existing.compactions } : {}),
-          ...(existing.compactionsUpdatedAt
-            ? { compactionsUpdatedAt: existing.compactionsUpdatedAt }
-            : {}),
-        }
-        await target.put(merged)
-        await summaryStore.put(storedSummary(merged))
-        changedSessionIds.push(merged.id)
-        importedCount += 1
-        continue
-      }
-      // 规则 2：两边均有各自新增，开分支保留两条独立会话
-      const localBranched: Session = {
-        ...existing,
-        title: withBranchPrefix(existing.title, 'N分支·'),
-      }
-      const incomingBranched: Session = {
-        ...incoming,
-        id: createId(),
-        title: withBranchPrefix(incoming.title, 'D分支·'),
-      }
-      await target.put(localBranched)
-      await summaryStore.put(storedSummary(localBranched))
-      await target.put(incomingBranched)
-      await summaryStore.put(storedSummary(incomingBranched))
-      changedSessionIds.push(localBranched.id, incomingBranched.id)
       importedCount += 1
     }
     await tx.objectStore('sessionsStaging').clear()
-  }
-  const mergeFiles = async () => {
-    const target = tx.objectStore('files')
-    for (
-      let cursor = await tx.objectStore('filesStaging').openCursor();
-      cursor;
-      cursor = await cursor.continue()
-    ) {
-      await target.put(cursor.value)
-    }
-    await tx.objectStore('filesStaging').clear()
+    await stagedFiles.clear()
   }
   await Promise.all([
     (async () => {
       try {
         await mergeSessions()
-        await mergeFiles()
         stored = (await tx.objectStore('sessionSummaries').getAll()) as StoredSessionSummary[]
       } catch (error) {
         abortTransaction(tx)
@@ -907,13 +1006,13 @@ export const mergeStaging = async (): Promise<{
   if (changedSessionIds.length > 0) {
     void backfillVaultFromDb(changedSessionIds, vaultEpoch)
   }
-  return { importedCount, summaries: stored.map(toSessionSummary) }
+  return { importedCount, changedSessionIds, summaries: stored.map(toSessionSummary) }
 }
 
 /** 本地存储失败不打断对话，只在控制台留痕 */
 export const reportStorageError = (action: string) => (error: unknown) => {
   // eslint-disable-next-line no-console
-  console.error(`[storage] ${action} failed`, error)
+  console.error(`[storage] ${action} failed`, error instanceof Error ? error.name : 'unknown')
 }
 
 const sessionMatchesKeyword = (session: Session, q: string): boolean => {
@@ -979,30 +1078,30 @@ export const bulkUpdateSessions = async (
   const batchSize = isLowPerfDevice() ? 16 : 32
   for (let offset = 0; offset < allKeys.length; offset += batchSize) {
     const keys = allKeys.slice(offset, offset + batchSize)
-    const changed: Session[] = []
-    await withDbReconnect(async (conn) => {
-      const readTx = conn.transaction('sessions', 'readonly')
-      readTx.done.catch(() => {})
-      const loaded = await Promise.all(keys.map((id) => readTx.store.get(id)))
-      for (const session of loaded) {
-        if (!session) {
-          continue
-        }
-        const next = transform(session)
-        if (next) {
-          changed.push(next)
-        }
-      }
-      if (changed.length === 0) {
-        return
-      }
-      const writeTx = conn.transaction('sessions', 'readwrite')
-      try {
-        await Promise.all([...changed.map((item) => writeTx.store.put(item)), writeTx.done])
-      } catch (error) {
-        abortTransaction(writeTx)
-        throw error
-      }
+    const changed = await withDbReconnect(async (conn) => {
+      const tx = conn.transaction(['sessions', 'sessionSummaries'], 'readwrite')
+      const updates: Session[] = []
+      await Promise.all([
+        (async () => {
+          try {
+            const sessions = tx.objectStore('sessions')
+            const loaded = await Promise.all(keys.map((id) => sessions.get(id)))
+            for (const session of loaded) {
+              const next = session && transform(session)
+              if (next) {
+                await sessions.put(next)
+                await tx.objectStore('sessionSummaries').put(storedSummary(next))
+                updates.push(next)
+              }
+            }
+          } catch (error) {
+            abortTransaction(tx)
+            throw error
+          }
+        })(),
+        tx.done,
+      ])
+      return updates
     })
     for (const item of changed) {
       updatedIds.push(item.id)
@@ -1017,7 +1116,9 @@ export const bulkUpdateSessions = async (
 export const searchSessionIdsByContent = async (
   keyword: string,
   signal?: AbortSignal,
-  skipIds?: ReadonlySet<string>
+  skipIds?: ReadonlySet<string>,
+  summaries?: readonly SessionSummary[],
+  preview?: { limit: number; show: (matches: SessionSummary[]) => void }
 ): Promise<Set<string>> => {
   const q = keyword.trim().toLowerCase()
   const matched = new Set<string>()
@@ -1025,47 +1126,55 @@ export const searchSessionIdsByContent = async (
     return matched
   }
   const db = await getDB()
-  if (signal?.aborted) {
-    return matched
+  // 逐个检查完成的点读，限制同时在途的长会话数量。
+  const readCandidates = async (candidates: readonly SessionSummary[]) => {
+    const hits = new Set<string>()
+    const batchSize = 8
+    for (let i = 0; i < candidates.length && !signal?.aborted; i += batchSize) {
+      const tx = db.transaction('sessions', 'readonly')
+      await Promise.all([
+        ...candidates.slice(i, i + batchSize).map(async ({ id }) => {
+          const session = await tx.store.get(id)
+          if (!signal?.aborted && session && sessionMatchesKeyword(session, q)) {
+            hits.add(id)
+          }
+        }),
+        tx.done,
+      ])
+    }
+    return hits
   }
-  const allKeys = await db.getAllKeys('sessions')
-  if (signal?.aborted) {
-    return matched
+  if (summaries && summaries.length - (skipIds?.size ?? 0) <= 4096) {
+    return readCandidates(skipIds?.size ? summaries.filter((s) => !skipIds.has(s.id)) : summaries)
   }
+
+  // 主键顺序和侧栏的置顶、时间顺序可能不同。仅预览已按侧栏顺序核对的前缀，
+  // 后续扫描只在全部完成时更新列表，避免新命中挤走正在操作的行。
+  if (preview && summaries && !skipIds?.size && !signal?.aborted) {
+    const first = summaries.slice(0, preview.limit)
+    const hits = await readCandidates(first)
+    if (hits.size && !signal?.aborted) {
+      preview.show(first.filter((s) => hits.has(s.id)))
+    }
+  }
+
   const batchSize = isLowPerfDevice() ? 24 : 40
-  let lastYieldAt = Date.now()
-  for (let offset = 0; offset < allKeys.length; ) {
+  let range: IDBKeyRange | undefined
+  while (!signal?.aborted) {
+    // 每页一次异步读取，允许在两页间响应输入和取消，无需先拉取全库主键。
+    const sessions = await db.getAll('sessions', range, batchSize)
     if (signal?.aborted) {
       break
     }
-    const keys: string[] = []
-    while (offset < allKeys.length && keys.length < batchSize) {
-      const id = allKeys[offset++]
-      if (!skipIds?.has(id)) {
-        keys.push(id)
-      }
-    }
-    if (keys.length === 0) {
-      break
-    }
-    const tx = db.transaction('sessions', 'readonly')
-    tx.done.catch(() => {})
-    const store = tx.store
-    // 同一只读事务内并发管线化批读，消除逐条 await 的 IDB IPC 往返延迟，同时保持峰值驻留可控
-    const sessions = await Promise.all(keys.map((id) => store.get(id)))
-    if (signal?.aborted) {
-      break
-    }
-    for (let i = 0; i < sessions.length; i++) {
-      const session = sessions[i]
-      if (session && sessionMatchesKeyword(session, q)) {
+    for (const session of sessions) {
+      if (!skipIds?.has(session.id) && sessionMatchesKeyword(session, q)) {
         matched.add(session.id)
       }
     }
-    if (Date.now() - lastYieldAt >= 16) {
-      await yieldToMain()
-      lastYieldAt = Date.now()
+    if (sessions.length < batchSize) {
+      break
     }
+    range = IDBKeyRange.lowerBound(sessions[sessions.length - 1].id, true)
   }
   return matched
 }

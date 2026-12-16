@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { useTranslate } from '../../i18n/index.js'
-import { MAX_COUNT, MAX_SIZE_MB } from '../../services/attachments.js'
+import { MAX_COUNT, MAX_SIZE_MB, MAX_USER_DATA_SIZE_MB, RANKAI_DOCUMENT_MIB, RANKAI_IMAGE_MIB, usesRankAIFilePolicy } from '../../services/attachments.js'
 import styles from './DragMask.module.css'
 
 const hasFiles = (event: DragEvent) => event.dataTransfer?.types.includes('Files') ?? false
@@ -67,7 +67,10 @@ const DragMaskContent = () => {
         <UploadIcon />
         <div className={styles.title}>{t('dragFileToUpload')}</div>
         <div className={styles.desc}>
-          {t('dragFileDesc', { count: MAX_COUNT, size: MAX_SIZE_MB })}
+          {t(usesRankAIFilePolicy() ? 'dragRankAIFiles' : 'dragFileDesc', {
+            count: MAX_COUNT, size: MAX_SIZE_MB, text: MAX_USER_DATA_SIZE_MB, docs: RANKAI_DOCUMENT_MIB,
+            image: RANKAI_IMAGE_MIB,
+          })}
         </div>
       </div>
     </div>

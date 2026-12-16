@@ -174,48 +174,41 @@ public class DeepSeekMigrationPlugin extends Plugin {
 
     @PluginMethod
     public void consumePendingExport(PluginCall call) {
-        SharedPreferences prefs = getContext().getSharedPreferences(
-            MigrationWebViewActivity.PREFS_NAME,
-            Context.MODE_PRIVATE
-        );
-        String path = prefs.getString(MigrationWebViewActivity.KEY_PENDING_PATH, null);
-        String name = prefs.getString(MigrationWebViewActivity.KEY_PENDING_NAME, "deepseek_data.zip");
-
-        JSObject ret = new JSObject();
-        if (path == null) {
-            ret.put("hasPending", false);
+        try {
+            JSArray exclusions = call.getArray("excludeExportIds");
+            Set<String> excluded = new HashSet<>();
+            if (exclusions != null) {
+                for (int i = 0; i < exclusions.length(); i++) {
+                    excluded.add(exclusions.optString(i));
+                }
+            }
+            File file = PendingMigrationExports.latest(getContext(), excluded);
+            JSObject ret = new JSObject();
+            ret.put("hasPending", file != null);
+            if (file != null) {
+                ret.put("exportId", file.getName());
+                ret.put("filePath", file.getAbsolutePath());
+                ret.put("fileName", PendingMigrationExports.displayName(getContext(), file));
+            }
             call.resolve(ret);
-            return;
+        } catch (Exception error) {
+            call.reject("PENDING_EXPORT_READ_FAILED");
         }
-
-        File file = new File(path);
-        if (!file.exists()) {
-            prefs.edit().clear().apply();
-            ret.put("hasPending", false);
-            call.resolve(ret);
-            return;
-        }
-
-        android.util.Log.d("DSAPP_MIGRATION", "consumePendingExport: " + file.getAbsolutePath() + " size=" + file.length());
-        ret.put("hasPending", true);
-        ret.put("filePath", file.getAbsolutePath());
-        ret.put("fileName", name);
-        call.resolve(ret);
     }
 
     @PluginMethod
     public void clearPendingExport(PluginCall call) {
-        SharedPreferences prefs = getContext().getSharedPreferences(
-            MigrationWebViewActivity.PREFS_NAME,
-            Context.MODE_PRIVATE
-        );
-        String path = prefs.getString(MigrationWebViewActivity.KEY_PENDING_PATH, null);
-        if (path != null) {
-            //noinspection ResultOfMethodCallIgnored
-            new File(path).delete();
+        try {
+            boolean cleared = PendingMigrationExports.clear(
+                getContext(), call.getString("exportId"), call.getString("filePath")
+            );
+            JSObject ret = new JSObject();
+            ret.put("cleared", cleared);
+            ret.put("hasPending", PendingMigrationExports.latest(getContext()) != null);
+            call.resolve(ret);
+        } catch (Exception error) {
+            call.reject("PENDING_EXPORT_CLEANUP_FAILED");
         }
-        prefs.edit().clear().apply();
-        call.resolve();
     }
 
     @PluginMethod
@@ -904,25 +897,27 @@ public class DeepSeekMigrationPlugin extends Plugin {
     @PluginMethod
     public void vaultDeleteSession(PluginCall call) {
         final String id = call.getString("id", "");
-        new Thread(() -> {
-            try {
-                if (id != null && !id.trim().isEmpty()) {
-                    SessionVault.getInstance(getContext()).deleteSync(id);
-                }
-            } catch (Throwable ignored) {
-            }
-            mainHandler.post(call::resolve);
-        }).start();
+        runVaultDelete(call, () -> SessionVault.getInstance(getContext()).deleteSync(id));
     }
 
     @PluginMethod
     public void vaultClearSessions(PluginCall call) {
+        runVaultDelete(call, () -> SessionVault.getInstance(getContext()).clearSync());
+    }
+
+    private void runVaultDelete(PluginCall call, java.util.concurrent.Callable<Boolean> delete) {
         new Thread(() -> {
             try {
-                SessionVault.getInstance(getContext()).clearSync();
-            } catch (Throwable ignored) {
+                if (Boolean.TRUE.equals(delete.call())) {
+                    JSObject result = new JSObject();
+                    result.put("deleted", true);
+                    mainHandler.post(() -> call.resolve(result));
+                    return;
+                }
+            } catch (Exception ignored) {
+                // 明确回报失败，交给 Web 端保留删除标记并重试。
             }
-            mainHandler.post(call::resolve);
+            mainHandler.post(() -> call.reject("Vault cleanup failed"));
         }).start();
     }
 

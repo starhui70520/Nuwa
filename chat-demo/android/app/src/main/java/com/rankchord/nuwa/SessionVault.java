@@ -135,47 +135,49 @@ final class SessionVault {
         }
     }
 
-    void deleteSync(String rawId) {
+    private static boolean deleteIfPresent(File file) {
+        return !file.exists() || file.delete() || !file.exists();
+    }
+
+    boolean deleteSync(String rawId) {
         final String key = toSafeKey(rawId);
         if (key == null) {
-            return;
+            return false;
         }
         synchronized (pendingLock) {
             pendingWrites.remove(key);
         }
-        runOnExecutorSync(() -> {
+        return Boolean.TRUE.equals(runOnExecutorSync(() -> {
             synchronized (pendingLock) {
                 pendingWrites.remove(key);
             }
             File target = new File(sessionsDir, key + SUFFIX);
             File tmp = new File(sessionsDir, key + TMP_SUFFIX);
-            //noinspection ResultOfMethodCallIgnored
-            target.delete();
-            //noinspection ResultOfMethodCallIgnored
-            tmp.delete();
-            return null;
-        });
+            boolean deleted = deleteIfPresent(target);
+            return deleteIfPresent(tmp) && deleted;
+        }));
     }
 
-    void clearSync() {
+    boolean clearSync() {
         synchronized (pendingLock) {
             pendingWrites.clear();
         }
-        runOnExecutorSync(() -> {
+        return Boolean.TRUE.equals(runOnExecutorSync(() -> {
             synchronized (pendingLock) {
                 pendingWrites.clear();
             }
             File[] files = sessionsDir.listFiles();
-            if (files != null) {
-                for (File f : files) {
-                    if (f != null && f.isFile()) {
-                        //noinspection ResultOfMethodCallIgnored
-                        f.delete();
-                    }
+            if (files == null) {
+                return !sessionsDir.exists();
+            }
+            boolean deleted = true;
+            for (File file : files) {
+                if (file != null && file.isFile() && !deleteIfPresent(file)) {
+                    deleted = false;
                 }
             }
-            return null;
-        });
+            return deleted;
+        }));
     }
 
     List<String> listKeysSync() {

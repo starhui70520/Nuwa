@@ -95,7 +95,7 @@ export const request = async (url: string, init: RequestInit): Promise<Response>
       throw error
     }
     const msg = error instanceof Error ? error.message : String(error)
-    recordAppLog('error', 'api.network', `${init.method || 'GET'} ${url.split('?')[0]}`, msg)
+    recordAppLog('error', 'api.network', `${init.method || 'GET'} request failed`)
     throw new ApiError('network', msg)
   }
   if (!response.ok) {
@@ -103,8 +103,7 @@ export const request = async (url: string, init: RequestInit): Promise<Response>
     recordAppLog(
       'error',
       'api.http',
-      `${init.method || 'GET'} ${url.split('?')[0]} -> HTTP ${response.status}`,
-      apiErr.message
+      `${init.method || 'GET'} HTTP ${response.status}`
     )
     throw apiErr
   }
@@ -173,7 +172,7 @@ export const verifyApiKey = async (apiKey: string, signal?: AbortSignal): Promis
 }
 
 /**
- * 上传附件（不设过期时间，会话里的历史附件一直可用）：
+ * 上传附件（有效期沿用服务端配置）：
  * - OpenAI 兼容 / RankAI 模式：POST /v1/files（Authorization: Bearer，purpose 必填且须排在 file 之前，图片传 user_data）；
  * - DeepSeek 账号 / Anthropic 兼容模式：POST /anthropic/v1/files（purpose 为 null 时不传该字段）。
  */
@@ -271,6 +270,7 @@ async function* streamOpenAICompatible(
   signal: AbortSignal,
   options?: {
     includeThinking?: boolean
+    requireExplicitFinish?: boolean
     fileBlockStyle?: OpenAIFileBlockStyle
     searchMode?: OpenAISearchMode
   }
@@ -294,25 +294,19 @@ async function* streamOpenAICompatible(
   const contentType = response.headers.get('Content-Type') ?? ''
   if (!response.body || !contentType.includes('text/event-stream')) {
     const protocolErr = await readErrorResponse(response, 'protocol', '')
-    recordAppLog(
-      'error',
-      'api.stream',
-      `POST ${endpoint.split('?')[0]} non-SSE (${contentType || 'unknown'})`,
-      protocolErr.message
-    )
+    recordAppLog('error', 'api.stream', 'OpenAI non-SSE response')
     throw protocolErr
   }
   try {
     yield* parseOpenAIStream(response.body, signal, (message) => {
-      recordAppLog('error', 'api.stream', `OpenAI stream error`, message)
+      recordAppLog('error', 'api.stream', 'OpenAI stream error')
       return new ApiError('stream', message)
-    })
+    }, options?.requireExplicitFinish)
   } catch (error) {
     if (signal.aborted || error instanceof ApiError) {
       throw error
     }
-    const msg = error instanceof Error ? error.message : String(error)
-    recordAppLog('error', 'api.stream', `POST ${endpoint.split('?')[0]} stream read failed`, msg)
+    recordAppLog('error', 'api.stream', 'OpenAI stream read failed')
     throw new ApiError('interrupted', '')
   }
 }
@@ -345,25 +339,19 @@ async function* streamGeminiCompatible(
   const contentType = response.headers.get('Content-Type') ?? ''
   if (!response.body || !contentType.includes('text/event-stream')) {
     const protocolErr = await readErrorResponse(response, 'protocol', '')
-    recordAppLog(
-      'error',
-      'api.stream',
-      `POST ${endpoint.split('?')[0]} non-SSE (${contentType || 'unknown'})`,
-      protocolErr.message
-    )
+    recordAppLog('error', 'api.stream', 'Gemini non-SSE response')
     throw protocolErr
   }
   try {
     yield* parseGeminiStream(response.body, signal, (message) => {
-      recordAppLog('error', 'api.stream', 'Gemini stream error', message)
+      recordAppLog('error', 'api.stream', 'Gemini stream error')
       return new ApiError('stream', message)
     })
   } catch (error) {
     if (signal.aborted || error instanceof ApiError) {
       throw error
     }
-    const msg = error instanceof Error ? error.message : String(error)
-    recordAppLog('error', 'api.stream', `POST ${endpoint.split('?')[0]} stream read failed`, msg)
+    recordAppLog('error', 'api.stream', 'Gemini stream read failed')
     throw new ApiError('interrupted', '')
   }
 }
@@ -385,7 +373,7 @@ export async function* streamRankAICompaction(
       thinking: { type: 'disabled' },
     },
     signal,
-    { includeThinking: true, searchMode: 'none' }
+    { includeThinking: true, searchMode: 'none', requireExplicitFinish: true }
   )
 }
 
@@ -460,12 +448,7 @@ export async function* streamMessage(
   const contentType = response.headers.get('Content-Type') ?? ''
   if (!response.body || !contentType.includes('text/event-stream')) {
     const protocolErr = await readErrorResponse(response, 'protocol', '')
-    recordAppLog(
-      'error',
-      'api.stream',
-      `POST ${anthropicUrl.split('?')[0]} non-SSE (${contentType || 'unknown'})`,
-      protocolErr.message
-    )
+    recordAppLog('error', 'api.stream', 'Anthropic non-SSE response')
     throw protocolErr
   }
   try {
@@ -479,11 +462,11 @@ export async function* streamMessage(
         }
       }
       if (isErrorBody(payload)) {
-        recordAppLog('error', 'api.stream', 'Anthropic stream error', payload.error.message)
+        recordAppLog('error', 'api.stream', 'Anthropic stream error')
         throw new ApiError('stream', payload.error.message)
       }
       if (eventName === 'error') {
-        recordAppLog('error', 'api.stream', 'Anthropic stream error event', data)
+        recordAppLog('error', 'api.stream', 'Anthropic stream error event')
         throw new ApiError('stream', data)
       }
       const event = readMessageEvent(payload)
@@ -499,20 +482,10 @@ export async function* streamMessage(
     if (signal.aborted || error instanceof ApiError) {
       throw error
     }
-    const msg = error instanceof Error ? error.message : String(error)
-    recordAppLog(
-      'error',
-      'api.stream',
-      `POST ${anthropicUrl.split('?')[0]} stream read failed`,
-      msg
-    )
+    recordAppLog('error', 'api.stream', 'Anthropic stream read failed')
     throw new ApiError('interrupted', '')
   }
-  recordAppLog(
-    'error',
-    'api.stream',
-    `POST ${anthropicUrl.split('?')[0]} interrupted before message_stop`
-  )
+  recordAppLog('error', 'api.stream', 'Anthropic stream interrupted before message_stop')
   // 服务端没有提供错误内容时保持为空，由展示层映射为统一中断提示。
   throw new ApiError('interrupted', '')
 }

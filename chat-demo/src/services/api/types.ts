@@ -283,6 +283,7 @@ export type FileObject = {
   id: string
   type: 'file'
   size_bytes: number
+  expires_at?: number | string | null
   created_at: string
   filename: string
   mime_type: string

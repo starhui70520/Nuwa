@@ -16,9 +16,13 @@ import type {
  */
 export type FileAttachment = {
   id: string
+  /** 原件 ID 冲突后保留的归档标识。只用于同一会话再次合并，不能用于读取原件或发送。 */
+  archiveSourceId?: string
   serverId: string | null
   /** 记录 serverId 所属的上传渠道与账号指纹，跨渠道切换时自动隔离防止误用 */
   serverIdScope?: string
+  /** 仅记录服务端返回的到期时间，毫秒。 */
+  expiresAt?: number
   name: string
   size: number
   /** 附件类别；导入时沿用归档的 is_image，不由 MIME 识别结果决定。 */
@@ -92,8 +96,12 @@ export type AssistantMessage = MessageBranch & {
   blocks: ReplyBlock[]
   stopReason?: StopReason
   stopDetails?: StopDetails
+  /** 本次请求实际使用的压缩版本，不以回复创建时间推断自动整理的先后。 */
+  requestContext?: { id: string; revision: string; historyEstimate: number; batchId?: string }
   /** 最近一次请求的用量，续写后更新 */
   usage?: MessageUsage
+  /** 本次请求未能携带的历史附件数（不含压缩筛选之外的附件）。 */
+  omittedHistoryFiles?: number
   /** 本条回复计费来源：RankAI 免费额度或 DeepSeek 官方计费 */
   billingSource?: 'deepseek' | 'rankai'
   /** 本轮请求自动回溯的历史原文轮次（同时保留 blockText 供后续轮次复原字节级前缀以命中 Prefix Cache） */
@@ -147,6 +155,22 @@ export type CompactionSpan = {
   updatedAt: number
 }
 
+export type CompactionFailure = {
+  startMessageId: string
+  endMessageId: string
+  reason: 'truncated' | 'empty' | 'noGain' | 'changed' | 'request' | 'cancelled'
+}
+
+export type CompactionReport = {
+  id: string
+  before: number
+  after: number
+  succeeded: number
+  total: number
+  endMessageId: string
+  failures: CompactionFailure[]
+}
+
 export type Session = {
   id: string
   title: string
@@ -156,6 +180,9 @@ export type Session = {
   messages: Message[]
   /** 非破坏性上下文压缩块列表；按分支路径锚定，不影响原消息展示与导出。 */
   compactions?: CompactionSpan[]
+  compactionReport?: CompactionReport
+  /** 精确命中服务端拒绝的历史图片，仅在原账号和渠道下排除，可手动恢复。 */
+  excludedHistoryImages?: { scope: string; serverId: string }[]
   /** 最近一次变更压缩记忆（新增/编辑/单条撤销/全部还原/撤销还原）的时间戳，用于避免沿用还原前的旧服务端 usage */
   compactionsUpdatedAt?: number
   /** 是否允许发送前自动压缩上下文；缺省或 false 表示默认不自动压缩。 */

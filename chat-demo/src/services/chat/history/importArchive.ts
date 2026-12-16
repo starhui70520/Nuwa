@@ -1,6 +1,7 @@
 import { isLowPerfDevice } from '../../../app/devicePerf.js'
 import * as db from '../db.js'
 import { BackupError, fail } from './errors.js'
+import { sameFileContents } from './merge.js'
 import type { SessionIndexEntry } from './format.js'
 import { INDEX_PATH, MANIFEST_PATH, USER_PATH, parseSessionPath, sessionFilesDir } from './paths.js'
 import { checkManifest, readSessionFile, readSessionIndex } from './schema.js'
@@ -179,15 +180,18 @@ export const importArchive = async (
   }
 
   const saveImage = async (entry: ArchiveEntry, id: string) => {
-    if (stored.has(id)) {
-      await skipEntry(entry)
-      return
-    }
     let detectedType = ''
     const blob = await readEntry(entry, (head) => {
       detectedType = imageType(head)
       return detectedType
     })
+    if (stored.has(id)) {
+      const first = imageBatch.find((file) => file.id === id)?.blob ?? await db.loadStagingFile(id)
+      if (!first || !(await sameFileContents(first, blob))) {
+        fail('backupInvalidFiles')
+      }
+      return
+    }
     stored.set(id, detectedType)
     imageBatch.push({ id, blob })
     imageBatchBytes += entry.size

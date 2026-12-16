@@ -20,6 +20,7 @@ import {
   EMPTY_DRAFT,
   getDraft,
   prepareDraftMessage,
+  readDraftPhoto,
   removeDraftAttachment,
   retryDraftAttachment,
   setDraftText,
@@ -80,7 +81,6 @@ const Input = ({ sessionId }: { sessionId: string | null }) => {
   const [recentLoading, setRecentLoading] = useState(false)
   /** 最近相册照片 ID → 已添加到草稿的附件 ID，用于支持再次点击取消选中与双向同步 */
   const [pickedPhotoMap, setPickedPhotoMap] = useState<Record<string, string>>({})
-  const [pickingPhotoIds, setPickingPhotoIds] = useState<string[]>([])
   const search = useSettings((state) => state.search)
   const composerRootRef = useRef<HTMLDivElement>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
@@ -94,7 +94,6 @@ const Input = ({ sessionId }: { sessionId: string | null }) => {
   // 切换会话时重置最近相册的勾选映射
   useEffect(() => {
     setPickedPhotoMap({})
-    setPickingPhotoIds([])
   }, [sessionId])
 
   // 点击底栏与输入框外的空白区域，或按系统返回键时，收起移动端附件面板
@@ -119,7 +118,6 @@ const Input = ({ sessionId }: { sessionId: string | null }) => {
   // 打开移动端附件面板时加载原生最近相册缩略图
   useEffect(() => {
     if (!attachSheetOpen) {
-      setPickingPhotoIds([])
       return
     }
     if (!isMobile || !isNativeMobile) {
@@ -614,7 +612,7 @@ const Input = ({ sessionId }: { sessionId: string | null }) => {
                     const picked = Boolean(
                       mappedAttachmentId && attachments.some((item) => item.id === mappedAttachmentId)
                     )
-                    const picking = pickingPhotoIds.includes(photo.id)
+                    const picking = draft.pendingPhotos?.some((item) => item.photoId === photo.id)
                     return (
                       <button
                         key={photo.id}
@@ -639,27 +637,21 @@ const Input = ({ sessionId }: { sessionId: string | null }) => {
                           if (!ensureApiKey()) {
                             return
                           }
-                          setPickingPhotoIds((prev) => [...prev, photo.id])
-                          void DeepSeekMigration.readRecentPhoto({ id: photo.id })
-                            .then((res) => {
-                              const file = base64ToFile(res.data, res.name, res.mimeType)
-                              const beforeIds = new Set(
-                                getDraft(sessionId).attachments.map((item) => item.id)
-                              )
-                              acceptFiles([file])
-                              const added = getDraft(sessionId).attachments.find(
-                                (item) => !beforeIds.has(item.id)
-                              )
-                              if (added) {
-                                setPickedPhotoMap((prev) => ({ ...prev, [photo.id]: added.id }))
-                              }
-                            })
-                            .catch(() => {
-                              // 读取失败时静默恢复可点击状态
-                            })
-                            .finally(() => {
-                              setPickingPhotoIds((prev) => prev.filter((item) => item !== photo.id))
-                            })
+                          void readDraftPhoto(
+                            sessionId,
+                            photo.id,
+                            async () => {
+                              const result = await DeepSeekMigration.readRecentPhoto({ id: photo.id })
+                              return base64ToFile(result.data, result.name, result.mimeType)
+                            },
+                            () => !useChatStore.getState().importingHistory
+                          ).then(({ attachmentId, error }) => {
+                            if (error) {
+                              showToast({ ...error, type: 'error' })
+                            } else if (attachmentId) {
+                              setPickedPhotoMap((prev) => ({ ...prev, [photo.id]: attachmentId }))
+                            }
+                          })
                         }}
                       >
                         <img src={photo.thumbnail} alt="" loading="lazy" />

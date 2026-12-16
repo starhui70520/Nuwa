@@ -56,15 +56,51 @@ const writeNativeBlobEntry = async (
   await DeepSeekMigration.exportZipCloseEntry({ exportId })
 }
 
-/**
- * Android 原生零 OOM 流式 ZIP 导出：
- * - 第一阶段仅用 db.hasFile(id) 判断本地原件是否存在（0 字节 Blob 读入内存），逐条写入会话 JSON 并立即释放；
- * - 第二阶段按需逐张读取图片原件，按 384KB 分片流式写入 Android 原生 ZipOutputStream，峰值内存恒定 < 2MB。
- */
+/** 先登记归档中的图片路径，再逐张输出。待写原件直接复用快照，其余图片仅在写入时读取。 */
+const archiveImages = (pending?: ReadonlyMap<string, Blob>) => {
+  const available = new Map<string, boolean>()
+  const refs = new Map<string, string>()
+  const encodeSession = async (session: Session) => {
+    for (const message of session.messages) {
+      if (message.role !== 'user') {
+        continue
+      }
+      for (const file of message.files) {
+        if (file.isImage && !available.has(file.id)) {
+          available.set(file.id, pending?.has(file.id) || (await db.hasFile(file.id)))
+        }
+      }
+    }
+    return toSessionFile(session, ({ id, name, isImage }) => {
+      if (!isImage || !available.get(id)) {
+        return null
+      }
+      const path = imagePath(session.id, id, name)
+      if (refs.has(path) && refs.get(path) !== id) {
+        throw new Error('Conflicting archive image paths')
+      }
+      refs.set(path, id)
+      return path
+    })
+  }
+  async function* entries() {
+    for (const [path, id] of refs) {
+      const blob = pending?.get(id) ?? (await db.loadFile(id))
+      if (!blob) {
+        throw new Error('Image disappeared during export')
+      }
+      yield { name: path, blob }
+    }
+  }
+  return { encodeSession, entries }
+}
+
+/** Android 原生流式 ZIP 导出，逐条写入会话 JSON，按 384 KiB 分片写入图片。 */
 export const exportArchiveToNativeAndroid = async (
   sessions: Iterable<Session> | AsyncIterable<Session>,
   fileName: string,
-  mode: 'save' | 'share'
+  mode: 'save' | 'share',
+  pending?: ReadonlyMap<string, Blob>
 ): Promise<{ savedPath?: string }> => {
   const { exportId } = await DeepSeekMigration.exportZipBegin({ name: fileName, mode })
   let finished = false
@@ -73,33 +109,11 @@ export const exportArchiveToNativeAndroid = async (
     await writeNativeTextEntry(exportId, MANIFEST_PATH, JSON.stringify(manifest))
 
     const index: SessionIndexEntry[] = []
-    const fileExistsCache = new Map<string, boolean>()
-    const imageRefs: Array<{ path: string; fileId: string }> = []
-    const seenImagePaths = new Set<string>()
+    const images = archiveImages(pending)
     let sessionCount = 0
 
     for await (const session of sessions) {
-      for (const message of session.messages) {
-        if (message.role !== 'user') {
-          continue
-        }
-        for (const file of message.files) {
-          if (file.isImage && !fileExistsCache.has(file.id)) {
-            fileExistsCache.set(file.id, await db.hasFile(file.id))
-          }
-        }
-      }
-      const data = toSessionFile(session, ({ id, name, isImage }) => {
-        if (!isImage || !fileExistsCache.get(id)) {
-          return null
-        }
-        const path = imagePath(session.id, id, name)
-        if (!seenImagePaths.has(path)) {
-          seenImagePaths.add(path)
-          imageRefs.push({ path, fileId: id })
-        }
-        return path
-      })
+      const data = await images.encodeSession(session)
       await writeNativeTextEntry(exportId, sessionPath(session.id), JSON.stringify(data))
       index.push(toIndexEntry(data))
       sessionCount += 1
@@ -110,13 +124,10 @@ export const exportArchiveToNativeAndroid = async (
 
     await writeNativeTextEntry(exportId, INDEX_PATH, JSON.stringify(index))
 
-    for (let i = 0; i < imageRefs.length; i++) {
-      const ref = imageRefs[i]
-      const blob = await db.loadFile(ref.fileId)
-      if (blob && blob.size > 0) {
-        await writeNativeBlobEntry(exportId, ref.path, blob, false)
-      }
-      if ((i + 1) % 4 === 0) {
+    let imageCount = 0
+    for await (const { name, blob } of images.entries()) {
+      await writeNativeBlobEntry(exportId, name, blob, false)
+      if (++imageCount % 4 === 0) {
         await yieldToMain()
       }
     }
@@ -136,47 +147,23 @@ export const exportArchiveToNativeAndroid = async (
  * 只写出本地有原件的图片，每个会话目录各写一份；其他附件只有元数据。
  */
 export const exportArchive = async (
-  sessions: Iterable<Session> | AsyncIterable<Session>
+  sessions: Iterable<Session> | AsyncIterable<Session>,
+  pending?: ReadonlyMap<string, Blob>
 ): Promise<Blob> => {
   const manifest: Manifest = { export_format_version: EXPORT_FORMAT_VERSION }
   const entries = [{ name: MANIFEST_PATH, blob: json(manifest) }]
-  const imageRefs: Array<{ path: string; fileId: string }> = []
-  const seenImagePaths = new Set<string>()
+  const images = archiveImages(pending)
   const index: SessionIndexEntry[] = []
-  const fileExistsCache = new Map<string, boolean>()
 
   for await (const session of sessions) {
-    for (const message of session.messages) {
-      if (message.role === 'user') {
-        for (const file of message.files) {
-          if (file.isImage && !fileExistsCache.has(file.id)) {
-            fileExistsCache.set(file.id, await db.hasFile(file.id))
-          }
-        }
-      }
-    }
-    const data = toSessionFile(session, ({ id, name, isImage }) => {
-      if (!isImage || !fileExistsCache.get(id)) {
-        return null
-      }
-      const path = imagePath(session.id, id, name)
-      if (!seenImagePaths.has(path)) {
-        seenImagePaths.add(path)
-        imageRefs.push({ path, fileId: id })
-      }
-      return path
-    })
+    const data = await images.encodeSession(session)
     entries.push({ name: sessionPath(session.id), blob: json(data) })
     index.push(toIndexEntry(data))
   }
   entries.push({ name: INDEX_PATH, blob: json(index) })
 
-  const imageEntries: { name: string; blob: Blob }[] = []
-  for (const ref of imageRefs) {
-    const blob = await db.loadFile(ref.fileId)
-    if (blob) {
-      imageEntries.push({ name: ref.path, blob })
-    }
+  for await (const entry of images.entries()) {
+    entries.push(entry)
   }
-  return writeArchive(entries.concat(imageEntries))
+  return writeArchive(entries)
 }

@@ -1,5 +1,5 @@
 import clsx from 'clsx'
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { useIsMobile } from '../../app/viewport.js'
 import { useTranslate, type TranslationKey, type TranslationMessage } from '../../i18n/index.js'
 import {
@@ -32,7 +32,10 @@ import {
   type ExportDestination,
 } from '../../services/chat/backup.js'
 import {
+  hasDeferredMigration,
   hasUsedOneClickMigration,
+  retryDeferredMigration,
+  subscribeDeferredMigration,
   triggerOneClickMigration,
 } from '../../services/chat/migrationBridge.js'
 import { importFromLink } from '../../services/chat/history/importShareLink.js'
@@ -40,6 +43,7 @@ import {
   clearAllHistoryCompactions,
   disableAllAutoCompact,
   inspectAllSessionsCompaction,
+  retryNativeCleanup,
   useChatStore,
 } from '../../services/chat/store.js'
 import { getRegionName, provinces, regionCodes } from '../../services/location.js'
@@ -136,6 +140,7 @@ const SettingsContent = () => {
   const apiKeyEditor = useApiKeyEditor()
   const historyImport = useHistoryImport()
   const historyDelete = useHistoryDelete()
+  const vaultCleanupPending = useChatStore((state) => state.vaultCleanupPending)
   const replacingHistory = useChatStore((state) => state.importingHistory)
   const sessionCount = useChatStore((state) => state.sessions.length)
   const isAccount = useSettings((state) => isUsingDeepSeekAccount(state))
@@ -658,6 +663,17 @@ const SettingsContent = () => {
                 <GlobalCompactionManagement disabled={historyBusy} />
               </div>
               <div className={clsx(styles.groupCard, styles.cardGap)}>
+                {vaultCleanupPending ? (
+                  <SettingCell
+                    label={t('vaultCleanupPending')}
+                    status={null}
+                    action={
+                      <Button size="m" disabled={historyBusy} onClick={() => void retryNativeCleanup()}>
+                        {t('retry')}
+                      </Button>
+                    }
+                  />
+                ) : null}
                 <SettingCell
                   label={t('deleteAllSessions')}
                   status={null}
@@ -810,7 +826,9 @@ const useHistoryDelete = () => {
     try {
       await clearHistory()
       setOpened(false)
-      showToast({ key: 'historyDeleted' })
+      showToast(useChatStore.getState().vaultCleanupPending
+        ? { key: 'vaultCleanupPending', type: 'error' }
+        : { key: 'historyDeleted' })
     } catch {
       showToast({ key: 'historyDeleteFailed', type: 'error' })
     } finally {
@@ -1235,6 +1253,8 @@ const RankChordAccountSetting = () => {
 const OneClickMigrateSetting = ({ disabled }: { disabled: boolean }) => {
   const t = useTranslate()
   const [choosingAccount, setChoosingAccount] = useState(false)
+  const [retrying, setRetrying] = useState(false)
+  const deferred = useSyncExternalStore(subscribeDeferredMigration, hasDeferredMigration)
   const hasSessions = useChatStore((state) => state.sessions.length > 0)
   const legacyWebView = isLegacyWebView()
 
@@ -1273,6 +1293,25 @@ const OneClickMigrateSetting = ({ disabled }: { disabled: boolean }) => {
           </Button>
         }
       />
+      {deferred && (isNativeAndroid() || isNativeIos()) ? (
+        <SettingCell
+          label={t('migrationDeferredLabel')}
+          description={t('migrationDeferredDesc')}
+          status={null}
+          action={
+            <Button
+              size="m"
+              disabled={disabled || retrying}
+              onClick={() => {
+                setRetrying(true)
+                void retryDeferredMigration().catch(() => {}).finally(() => setRetrying(false))
+              }}
+            >
+              {t('retry')}
+            </Button>
+          }
+        />
+      ) : null}
       {choosingAccount ? (
         <Modal
           title={t('historyMigrationAccountTitle')}

@@ -17,8 +17,14 @@ import {
   canInlineTextFile,
   clearOpenAIFileCapability,
   getOpenAIFileCapability,
+  getActiveFileProviderScope,
 } from '../api/openaiFiles.js'
-import { isUsingDeepSeekAccount, isUsingRankAIFree, useSettings } from '../settings.js'
+import {
+  getActiveSecret,
+  isUsingDeepSeekAccount,
+  isUsingRankAIFree,
+  useSettings,
+} from '../settings.js'
 import type { FileAttachment } from './types.js'
 
 export type DraftAttachment = {
@@ -29,7 +35,12 @@ export type DraftAttachment = {
   previewUrl: string | null
 }
 
-type Draft = { text: string; attachments: DraftAttachment[] }
+type PendingPhoto = { photoId: string }
+export type Draft = {
+  text: string
+  attachments: DraftAttachment[]
+  pendingPhotos?: PendingPhoto[]
+}
 
 export const EMPTY_DRAFT: Draft = { text: '', attachments: [] }
 
@@ -45,7 +56,7 @@ const updateDraft = (sessionId: string | null, update: (draft: Draft) => Draft) 
   useDrafts.setState((state) => {
     const draft = update(state.drafts.get(sessionId) ?? EMPTY_DRAFT)
     const drafts = new Map(state.drafts)
-    if (draft.text || draft.attachments.length > 0) {
+    if (draft.text || draft.attachments.length > 0 || draft.pendingPhotos?.length) {
       drafts.set(sessionId, draft)
     } else {
       drafts.delete(sessionId)
@@ -57,7 +68,8 @@ export const setDraftText = (sessionId: string | null, text: string) =>
   updateDraft(sessionId, (draft) => ({ ...draft, text }))
 
 const isOpenAIMode = () =>
-  isUsingRankAIFree() || (!isUsingDeepSeekAccount() && useSettings.getState().apiProtocol === 'openai')
+  isUsingRankAIFree() ||
+  (!isUsingDeepSeekAccount() && useSettings.getState().apiProtocol === 'openai')
 
 const isGeminiMode = () =>
   !isUsingRankAIFree() &&
@@ -139,6 +151,45 @@ export const addDraftFiles = (
   return null
 }
 
+/** 原生相册读取期间锁定该草稿的发送资格。按对象身份回填，清空或重建后的同名草稿不接收旧结果。 */
+export const readDraftPhoto = async (
+  sessionId: string | null,
+  photoId: string,
+  read: () => Promise<File>,
+  canAttach: () => boolean
+): Promise<{ attachmentId?: string; error?: TranslationMessage }> => {
+  if (!canAttach() || getDraft(sessionId).pendingPhotos?.some((item) => item.photoId === photoId)) {
+    return {}
+  }
+  const scope = getActiveFileProviderScope()
+  const pending = { photoId }
+  updateDraft(sessionId, (draft) => ({
+    ...draft,
+    pendingPhotos: [...(draft.pendingPhotos ?? []), pending],
+  }))
+  const active = () => getDraft(sessionId).pendingPhotos?.includes(pending)
+  try {
+    const file = await read()
+    if (!active() || !canAttach()) {
+      return {}
+    }
+    if (scope !== getActiveFileProviderScope()) {
+      return { error: { key: 'attachmentScopeChanged' } }
+    }
+    const error = addDraftFiles(sessionId, [file], getActiveSecret())
+    return error ? { error } : { attachmentId: getDraft(sessionId).attachments.at(-1)?.id }
+  } catch {
+    return active() ? { error: { key: 'draftPhotoReadFailed' } } : {}
+  } finally {
+    if (active()) {
+      updateDraft(sessionId, (draft) => ({
+        ...draft,
+        pendingPhotos: draft.pendingPhotos?.filter((item) => item !== pending),
+      }))
+    }
+  }
+}
+
 export const retryDraftAttachment = (
   sessionId: string | null,
   attachmentId: string,
@@ -146,6 +197,11 @@ export const retryDraftAttachment = (
 ) => {
   const attachment = getDraft(sessionId).attachments.find((item) => item.id === attachmentId)
   if (attachment) {
+    const validation = validateFiles([attachment.file], 0)
+    if (validation) {
+      showToast({ ...validation, type: 'error' })
+      return
+    }
     if (isOpenAIMode()) {
       // 用户主动重试时清空该端点的 unsupported 缓存，以便服务端刚上线 /files 后能立即生效
       clearOpenAIFileCapability()
@@ -154,35 +210,23 @@ export const retryDraftAttachment = (
   }
 }
 
-/** 发送按钮和实际提交共用规则：有内容，且全部附件已就绪（Anthropic 需 serverId；OpenAI 允许 serverId 或本地内联降级）。 */
+/** 发送按钮和提交共用规则。切换渠道后，已就绪的本地原件交给发送前检查按新渠道补传。 */
 export const prepareDraftMessage = (draft: Draft, tasks: Record<string, UploadTask>) => {
   const text = draft.text.trim()
-  if (!text && draft.attachments.length === 0) {
+  if (draft.pendingPhotos?.length || (!text && draft.attachments.length === 0)) {
     return null
   }
-  const openAI = isOpenAIMode()
   const files: (FileAttachment & { serverId: string | null; blob: Blob })[] = []
   for (const attachment of draft.attachments) {
     const task = tasks[attachment.id]
     if (task?.status !== 'done') {
       return null
     }
-    if (!openAI && !task.serverId) {
-      return null
-    }
-    if (
-      openAI &&
-      !task.serverId &&
-      !attachment.isImage &&
-      !task.inlineFallback &&
-      !canInlineTextFile(attachment.file.name, attachment.file.size)
-    ) {
-      return null
-    }
     files.push({
       id: attachment.id,
       serverId: task.serverId,
       ...(task.serverIdScope ? { serverIdScope: task.serverIdScope } : {}),
+      expiresAt: task.expiresAt,
       name: attachment.file.name,
       size: attachment.file.size,
       isImage: attachment.isImage,
@@ -218,6 +262,21 @@ export const removeDraftAttachment = (sessionId: string | null, attachmentId: st
 export const clearSentDraft = (sessionId: string | null) => {
   getDraft(sessionId).attachments.forEach((attachment) => releaseAttachment(attachment, false))
   updateDraft(sessionId, () => EMPTY_DRAFT)
+}
+
+// 降级或切换渠道导致本轮未能送达时还原原始选择，保留用户在等待期间另写的新草稿。
+export const restoreUnsentDraft = (sessionId: string, draft: Draft) => {
+  const current = getDraft(sessionId)
+  if (current.text || current.attachments.length > 0 || current.pendingPhotos?.length) {
+    return
+  }
+  updateDraft(sessionId, () => ({
+    text: draft.text,
+    attachments: draft.attachments.map((attachment) => ({
+      ...attachment,
+      previewUrl: attachment.isImage ? URL.createObjectURL(attachment.file) : null,
+    })),
+  }))
 }
 
 /** 删除会话或替换历史成功后，释放尚未发送的草稿及上传任务。 */

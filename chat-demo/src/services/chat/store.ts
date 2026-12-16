@@ -45,13 +45,15 @@ import type {
   MessageParam,
   OpenAIFileBlockParam,
 } from '../api/types.js'
-import { extractFileIds, getFileErrorCode, isRetryableApiError } from '../api/errors.js'
+import { isRetryableApiError } from '../api/errors.js'
 import {
   blobToDataUrl,
   cancelUpload,
   describeUploadFailure,
   normalizeImageForUpload,
   uploadAttachment,
+  fileSizeError,
+  validateFiles,
   useUploads,
 } from '../attachments.js'
 import { recordAppLog } from '../errorLog.js'
@@ -73,26 +75,42 @@ import {
   selectVersion,
 } from './branches.js'
 import * as db from './db.js'
+import { SessionWrites } from './sessionWrites.js'
 import {
   clearAllDrafts,
   clearDraft,
   clearSentDraft,
   getDraft,
   prepareDraftMessage,
+  restoreUnsentDraft,
   setDraftText,
 } from './drafts.js'
+import {
+  AttachmentDeliveryError,
+  assertCurrentFileBlocks,
+  assertFileScope,
+  countMediaBlocks,
+  invalidatedFileIds,
+  resolveBadHistoryImageIds,
+} from './requestFiles.js'
 import { createLatestReminder } from './latestReminder.js'
 import {
   applyEvent,
   canContinueReply,
-  getContextRounds,
   getReplyText,
   settleReply,
   toRequestMessages,
   type RequestHistoryItem,
+  getContextRounds,
 } from './reply.js'
 import {
   buildSessionHandoffText,
+  CompactionRejected,
+  estimateWrappedSummary,
+  isCurrentCompactionTarget,
+  measuredInputTokens,
+  refreshCompactionEstimates,
+  retryCompactionTargets,
   disableAllCompactions,
   disableCompactionSpan,
   enableDisabledCompactions,
@@ -117,6 +135,7 @@ import {
 import {
   toSessionSummary,
   type AssistantMessage,
+  type CompactionFailure,
   type CompactionSource,
   type CompactionSpan,
   type FileAttachment,
@@ -168,41 +187,19 @@ const is32kInputLimitError = (error: unknown): boolean =>
   error instanceof ApiError &&
   /user input too long.*exceeds max 32768 tokens/i.test(error.message)
 
-/** 被服务端判定为不支持/已损坏/超尺寸的历史图片 file_id；持久化到 localStorage，后续轮次与重启后直接跳过，避免整段对话死锁。 */
-const REJECTED_IMAGES_STORAGE_KEY = 'nuwa_rejected_history_images'
+// 只记录能精确定位的历史块。旧版全局名单没有账号和会话信息，不能继续据此跳过附件。
 const MAX_STORED_REJECTED_IMAGES = 500
 const MAX_SKIPPED_BAD_IMAGES = 60
 
-const loadRejectedHistoryImages = (): Set<string> => {
-  try {
-    const raw = localStorage.getItem(REJECTED_IMAGES_STORAGE_KEY)
-    if (!raw) {
-      return new Set()
-    }
-    const parsed: unknown = JSON.parse(raw)
-    if (Array.isArray(parsed)) {
-      return new Set(parsed.filter((item): item is string => typeof item === 'string'))
-    }
-  } catch {
-    // 忽略存储受限或损坏数据
-  }
-  return new Set()
-}
+const rejectedImageIds = (session: Session | undefined, scope: string) =>
+  new Set(session?.excludedHistoryImages?.filter((entry) => entry.scope === scope).map((entry) => entry.serverId))
 
-const rejectedHistoryImageIds = loadRejectedHistoryImages()
-
-const markRejectedHistoryImage = (fileId: string): boolean => {
-  if (!fileId || rejectedHistoryImageIds.has(fileId)) {
-    return false
+export const restoreExcludedImages = (sessionId: string) => {
+  if (get().importingHistory || deletingSessions.has(sessionId) || getStreamController(sessionId)) {
+    return
   }
-  rejectedHistoryImageIds.add(fileId)
-  try {
-    const list = Array.from(rejectedHistoryImageIds).slice(-MAX_STORED_REJECTED_IMAGES)
-    localStorage.setItem(REJECTED_IMAGES_STORAGE_KEY, JSON.stringify(list))
-  } catch {
-    // 忽略存储受限
-  }
-  return true
+  updateSession(sessionId, (session) => ({ ...session, excludedHistoryImages: undefined }))
+  persist(sessionId)
 }
 
 const parseUnsupportedImageError = (
@@ -222,70 +219,6 @@ const parseUnsupportedImageError = (
     messageIndex: Number.parseInt(match[1], 10),
     blockIndex: Number.parseInt(match[2], 10),
   }
-}
-
-/**
- * 根据服务端报错的 `messages.{N}.content.{M}` 定位被拒绝的历史图片 file_id。
- * 兼容服务端是否剔除/合并 `latest_reminder` 导致的索引偏移，确保一定能准确命中并跳过坏图。
- */
-const resolveBadHistoryImageIds = (
-  sentMessages: MessageParam[],
-  messageIndex: number,
-  blockIndex: number
-): { ids: string[]; isCurrentTurn: boolean } => {
-  const lastUserMsg = sentMessages.findLast((m) => m.role === 'user')
-  const nonReminders = sentMessages.filter((m) => m.role !== 'latest_reminder')
-  const candidates: MessageParam[] = []
-  const direct = sentMessages[messageIndex]
-  const withoutReminder = nonReminders[messageIndex]
-  // 若请求中包含 latest_reminder，服务端通常按剔除/合并后的消息序号报错，优先检查无 reminder 序号，再查原始序号
-  if (withoutReminder && withoutReminder !== direct) {
-    candidates.push(withoutReminder)
-  }
-  if (direct) {
-    candidates.push(direct)
-  }
-
-  for (const msg of candidates) {
-    if (msg.role !== 'user' || !Array.isArray(msg.content)) {
-      continue
-    }
-    if (msg === lastUserMsg) {
-      return { ids: [], isCurrentTurn: true }
-    }
-    // 1. 精确命中 content[M] 或因前置文本块偏移 1 位的 content[M - 1]
-    for (const idx of [blockIndex, blockIndex - 1]) {
-      const block = idx >= 0 ? msg.content[idx] : undefined
-      if (block?.type === 'image' && !rejectedHistoryImageIds.has(block.source.file_id)) {
-        return { ids: [block.source.file_id], isCurrentTurn: false }
-      }
-    }
-    // 2. 按图片在消息内的序号兜底
-    const imageBlocks = msg.content.filter((block) => block.type === 'image')
-    const byImageIdx = imageBlocks[blockIndex]
-    if (
-      byImageIdx?.type === 'image' &&
-      !rejectedHistoryImageIds.has(byImageIdx.source.file_id)
-    ) {
-      return { ids: [byImageIdx.source.file_id], isCurrentTurn: false }
-    }
-  }
-
-  // 3. 若候选历史用户消息本身带图但块序号仍偏移，跳过该历史消息内尚未跳过的图片，保证绝不死循环卡死
-  for (const msg of candidates) {
-    if (msg.role !== 'user' || msg === lastUserMsg || !Array.isArray(msg.content)) {
-      continue
-    }
-    const ids = msg.content
-      .filter((block) => block.type === 'image' && !rejectedHistoryImageIds.has(block.source.file_id))
-      .map((block) => (block.type === 'image' ? block.source.file_id : ''))
-      .filter(Boolean)
-    if (ids.length > 0) {
-      return { ids, isCurrentTurn: false }
-    }
-  }
-
-  return { ids: [], isCurrentTurn: false }
 }
 
 /** 服务端单次请求允许携带的最大图片数；超出时仅在请求中裁剪最早的历史图片，本地记录完整保留。 */
@@ -353,8 +286,9 @@ const stripRejectedImages = (
   if (rejectedIds.size === 0) {
     return messages
   }
+  const current = messages.findLast((message) => message.role === 'user')
   return messages.map((message) => {
-    if (message.role !== 'user' || typeof message.content === 'string') {
+    if (message === current || message.role !== 'user' || typeof message.content === 'string') {
       return message
     }
     const filtered = message.content.filter(
@@ -381,6 +315,7 @@ export type ImportProgress = {
 
 type ChatState = {
   ready: boolean
+  vaultCleanupPending: boolean
   initError: boolean
   /** 历史导入或全部删除期间锁定交互，提交成功前仍展示原有记录。 */
   importingHistory: boolean
@@ -400,6 +335,7 @@ type ChatState = {
 
 export const useChatStore = create<ChatState>(() => ({
   ready: false,
+  vaultCleanupPending: false,
   initError: false,
   importingHistory: false,
   importProgress: null,
@@ -445,9 +381,7 @@ const sameSummary = (a: SessionSummary, b: SessionSummary) =>
   a.pinnedAt === b.pinnedAt
 
 const sessionAccess = new Map<string, number>()
-const unsavedSessions = new Set<string>()
-/** 保存失败时保留原件，重试成功后才释放。 */
-const pendingFiles = new Map<string, db.StoredFile[]>()
+let replacingHistory = false
 const deletingSessions = new Set<string>()
 const deletionTasks = new Set<Promise<boolean>>()
 const streamFlushes = new Map<string, () => void>()
@@ -471,7 +405,8 @@ const trimSessionCache = (limitOverride?: number) => {
       (id) =>
         id !== state.activeId &&
         !Object.hasOwn(state.streaming, id) &&
-        !unsavedSessions.has(id) &&
+        !sessionWrites.has(id) &&
+        !Object.hasOwn(state.compacting, id) &&
         !deletingSessions.has(id)
     )
     .sort((a, b) => (sessionAccess.get(a) ?? 0) - (sessionAccess.get(b) ?? 0))
@@ -544,104 +479,42 @@ const updateReply = (sessionId: string, reply: AssistantMessage) =>
     return { ...session, messages: nextMessages }
   })
 
-const savingSessions = new Set<string>()
-const pendingPersistAgain = new Set<string>()
-const persistRetryTimers = new Map<string, ReturnType<typeof setTimeout>>()
-const persistRetryCounts = new Map<string, number>()
-
-const clearPersistRetry = (sessionId: string) => {
-  const timer = persistRetryTimers.get(sessionId)
-  if (timer !== undefined) {
-    clearTimeout(timer)
-    persistRetryTimers.delete(sessionId)
-  }
-  persistRetryCounts.delete(sessionId)
-}
-
-const persist = (sessionId: string) => {
-  const session = getSession(sessionId)
-  if (!session) {
-    return
-  }
-  unsavedSessions.add(sessionId)
-  if (deletingSessions.has(sessionId)) {
-    return
-  }
-  if (savingSessions.has(sessionId)) {
-    // 已有进行中的大事务写入，合并到本轮结束后再写一次，避免长对话并发写爆内存或事务中止。
-    pendingPersistAgain.add(sessionId)
-    return
-  }
-  savingSessions.add(sessionId)
-  const epoch = historyEpoch
-  const files = pendingFiles.get(sessionId)
-  void db
-    .saveSession(session, files)
-    .then(() => {
-      savingSessions.delete(sessionId)
-      if (epoch !== historyEpoch || !getSession(sessionId)) {
-        pendingPersistAgain.delete(sessionId)
-        clearPersistRetry(sessionId)
-        return
+const sessionWrites = new SessionWrites(
+  db.saveSession,
+  (id) => replacingHistory || deletingSessions.has(id),
+  (id, failed) => {
+    set((state) => {
+      if (!failed && !Object.hasOwn(state.sessionSaveErrors, id)) {
+        return state
       }
-      if (pendingFiles.get(sessionId) === files) {
-        pendingFiles.delete(sessionId)
-      }
-      clearPersistRetry(sessionId)
-      if (pendingPersistAgain.delete(sessionId) || getSession(sessionId) !== session) {
-        persist(sessionId)
-        return
-      }
-      unsavedSessions.delete(sessionId)
-      set((state) => ({
-        sessionSaveErrors: Object.fromEntries(
-          Object.entries(state.sessionSaveErrors).filter(([id]) => id !== sessionId)
-        ),
-      }))
+      return { sessionSaveErrors: failed
+        ? { ...state.sessionSaveErrors, [id]: true }
+        : Object.fromEntries(Object.entries(state.sessionSaveErrors).filter(([key]) => key !== id)) }
+    })
+    if (!failed) {
       trimSessionCache()
-    })
-    .catch((error: unknown) => {
-      savingSessions.delete(sessionId)
-      pendingPersistAgain.delete(sessionId)
-      db.reportStorageError('save session')(error)
-      if (epoch !== historyEpoch || !getSession(sessionId) || deletingSessions.has(sessionId)) {
-        clearPersistRetry(sessionId)
-        return
-      }
-      const attempt = (persistRetryCounts.get(sessionId) ?? 0) + 1
-      if (attempt <= 3) {
-        persistRetryCounts.set(sessionId, attempt)
-        const delay = attempt === 1 ? 1000 : attempt === 2 ? 2500 : 5000
-        const existing = persistRetryTimers.get(sessionId)
-        if (existing !== undefined) {
-          clearTimeout(existing)
-        }
-        persistRetryTimers.set(
-          sessionId,
-          setTimeout(() => {
-            persistRetryTimers.delete(sessionId)
-            if (epoch === historyEpoch && unsavedSessions.has(sessionId)) {
-              persist(sessionId)
-            }
-          }, delay)
-        )
-        return
-      }
-      clearPersistRetry(sessionId)
-      set((state) => ({
-        sessionSaveErrors: { ...state.sessionSaveErrors, [sessionId]: true },
-      }))
-    })
+    }
+  },
+  db.reportStorageError('save session')
+)
+
+const persist = (sessionId: string, files?: db.StoredFile[]) => {
+  const session = getSession(sessionId)
+  if (session) {
+    sessionWrites.enqueue(session, files)
+  }
 }
 
 export const retrySaveSessions = () => {
   if (!get().importingHistory) {
-    unsavedSessions.forEach((id) => {
-      clearPersistRetry(id)
-      persist(id)
-    })
+    sessionWrites.retryAll()
   }
 }
+
+export const pendingSessionSnapshot = (id: string) => sessionWrites.snapshot(id)
+
+/** 与主库同样按全局附件 ID 查找，写入失败或仍在提交的原件也可以预览。 */
+export const loadMessageFile = async (id: string) => sessionWrites.findFile(id) ?? db.loadFile(id)
 
 /** 离开前先合并尚未绘制的增量；切回前台时自动重试未保存成功的会话。 */
 export const bindChatPersistence = () => {
@@ -653,18 +526,10 @@ export const bindChatPersistence = () => {
       flush()
       persist(id)
     }
-    for (const id of unsavedSessions) {
-      if (!streamFlushes.has(id)) {
-        persist(id)
-      }
-    }
+    sessionWrites.retryAll()
     db.flushPendingVaultMirrors()
   }
-  const onResume = () => {
-    if (unsavedSessions.size > 0) {
-      retrySaveSessions()
-    }
-  }
+  const onResume = retrySaveSessions
   const onVisibilityChange = () => {
     if (document.visibilityState === 'hidden') {
       save()
@@ -734,6 +599,13 @@ const settleInterrupted = (session: Session): Session => {
   }
 }
 
+export const retryNativeCleanup = async () => {
+  await db.retryVaultCleanup()
+  const pending = db.hasPendingVaultCleanup()
+  set({ vaultCleanupPending: pending })
+  showToast(pending ? { key: 'vaultCleanupPending', type: 'error' } : { key: 'historyDeleted' })
+}
+
 export const initChat = (): Promise<void> => {
   if (get().ready) {
     return Promise.resolve()
@@ -747,7 +619,7 @@ export const initChat = (): Promise<void> => {
     try {
       const summaries = await db.loadSessionSummaries()
       if (epoch === historyEpoch) {
-        set({ ready: true, sessions: sortSessions(summaries) })
+        set({ ready: true, sessions: sortSessions(summaries), vaultCleanupPending: db.hasPendingVaultCleanup() })
       }
     } catch (error) {
       if (epoch === historyEpoch) {
@@ -789,7 +661,7 @@ const ensureSessionLoaded = (id: string): Promise<void> => {
       if (!stored) {
         throw new Error(`Session ${id} is missing from local storage`)
       }
-      const settled = settleInterrupted(normalizeSession(stored))
+      const settled = refreshCompactionEstimates(settleInterrupted(normalizeSession(stored)))
       // 读取期间可能已在列表重命名，保留最新元数据，不能让旧读取覆盖它。
       const session = sameSummary(settled, summary) ? settled : { ...settled, ...summary }
       touchSession(id)
@@ -817,8 +689,8 @@ const waitForIdle = (sessionId?: string) =>
   new Promise<void>((resolve) => {
     const isIdle = (state: ChatState) =>
       sessionId === undefined
-        ? Object.keys(state.streaming).length === 0
-        : !Object.hasOwn(state.streaming, sessionId)
+        ? Object.keys(state.streaming).length === 0 && Object.keys(state.compacting).length === 0
+        : !Object.hasOwn(state.streaming, sessionId) && !Object.hasOwn(state.compacting, sessionId)
     if (isIdle(get())) {
       resolve()
       return
@@ -839,8 +711,12 @@ export const replaceHistory = async (write: () => Promise<void>): Promise<number
   if (get().importingHistory) {
     throw new Error('History replacement is already in progress')
   }
+  replacingHistory = true
   set({ importingHistory: true })
   try {
+    for (const controller of compactionControllers.values()) {
+      controller.abort()
+    }
     for (const controller of Object.values(get().streaming)) {
       controller.abort()
     }
@@ -850,6 +726,7 @@ export const replaceHistory = async (write: () => Promise<void>): Promise<number
     initTask = undefined
     sessionLoads.clear()
     await waitForIdle()
+    await sessionWrites.waitForWrites()
     await db.clearStaging()
     let summaries: SessionSummary[]
     try {
@@ -860,13 +737,13 @@ export const replaceHistory = async (write: () => Promise<void>): Promise<number
       throw error
     }
     sessionAccess.clear()
-    unsavedSessions.clear()
-    pendingFiles.clear()
+    sessionWrites.discard()
     clearAllDrafts()
     set({
       ready: true,
       initError: false,
       sessions: sortSessions(summaries),
+      vaultCleanupPending: db.hasPendingVaultCleanup(),
       sessionCache: {},
       sessionLoadErrors: {},
       sessionSaveErrors: {},
@@ -874,6 +751,7 @@ export const replaceHistory = async (write: () => Promise<void>): Promise<number
     })
     return summaries.length
   } finally {
+    replacingHistory = false
     set({ importingHistory: false })
     retrySaveSessions()
     const { activeId, ready } = get()
@@ -895,6 +773,9 @@ export const mergeHistory = async (write: () => Promise<void>): Promise<number> 
   }
   set({ importingHistory: true, importProgress: { phase: 'reading', sessions: 0, images: 0 } })
   try {
+    for (const controller of compactionControllers.values()) {
+      controller.abort()
+    }
     for (const controller of Object.values(get().streaming)) {
       controller.abort()
     }
@@ -903,8 +784,9 @@ export const mergeHistory = async (write: () => Promise<void>): Promise<number> 
     initTask = undefined
     sessionLoads.clear()
     await waitForIdle()
+    await sessionWrites.flushForMerge()
     await db.clearStaging()
-    let result: { importedCount: number; summaries: SessionSummary[] }
+    let result: Awaited<ReturnType<typeof db.mergeStaging>>
     try {
       await write()
       const current = get().importProgress
@@ -920,13 +802,17 @@ export const mergeHistory = async (write: () => Promise<void>): Promise<number> 
       await db.clearStaging().catch(db.reportStorageError('clear unfinished history merge'))
       throw error
     }
-    set({
+    // 其他标签页可能已提交同一归档。即使本次全部跳过，当前详情也可能落后于主库。
+    // 本页待写版本已在合并前交齐，草稿独立保存。重新打开当前详情时一并读取最新正文。
+    sessionAccess.clear()
+    set((state) => ({
       ready: true,
       initError: false,
       sessions: sortSessions(result.summaries),
+      activeId: result.summaries.some((summary) => summary.id === state.activeId) ? state.activeId : null,
       sessionCache: {},
       sessionLoadErrors: {},
-    })
+    }))
     return result.importedCount
   } finally {
     set({ importingHistory: false, importProgress: null })
@@ -992,7 +878,8 @@ export const branchSession = async (id: string): Promise<Session | null> => {
     return null
   }
   const epoch = historyEpoch
-  const source = getSession(id) ?? (await db.loadSession(id))
+  const pending = sessionWrites.snapshot(id)
+  const source = getSession(id) ?? pending?.session ?? (await db.loadSession(id))
   if (!source || epoch !== historyEpoch || get().importingHistory || deletingSessions.has(id)) {
     return null
   }
@@ -1001,7 +888,8 @@ export const branchSession = async (id: string): Promise<Session | null> => {
     untitledFallback: translate('untitledChat'),
     branchSuffix: translate('sessionBranchSuffix'),
   })
-  await db.saveSession(branched)
+  // 分支依赖的未落盘原件必须与副本一起提交，否则删除源会话会丢失唯一的 Blob。
+  await db.saveSession(branched, pending?.files)
   if (epoch !== historyEpoch || get().importingHistory) {
     return null
   }
@@ -1138,8 +1026,10 @@ const removeSessionData = async (id: string): Promise<boolean> => {
   deletingSessions.add(id)
   try {
     getStreamController(id)?.abort()
+    stopCompaction(id)
     // 等本会话的流收尾，避免删除之后又被收尾保存写回来。
     await waitForIdle(id)
+    await sessionWrites.waitForWrites(id)
     if (epoch !== historyEpoch) {
       return false
     }
@@ -1149,11 +1039,14 @@ const removeSessionData = async (id: string): Promise<boolean> => {
     }
     sessionLoads.delete(id)
     sessionAccess.delete(id)
-    unsavedSessions.delete(id)
-    pendingFiles.delete(id)
+    sessionWrites.discard(id)
     clearDraft(id)
+    if (db.hasPendingVaultCleanup()) {
+      showToast({ key: 'vaultCleanupPending', type: 'error' })
+    }
     set((state) => ({
       sessions: state.sessions.filter((session) => session.id !== id),
+      vaultCleanupPending: db.hasPendingVaultCleanup(),
       sessionCache: Object.fromEntries(
         Object.entries(state.sessionCache).filter(([key]) => key !== id)
       ),
@@ -1173,11 +1066,7 @@ const removeSessionData = async (id: string): Promise<boolean> => {
     deletingSessions.delete(id)
     // 删除失败时保留会话，并保存停止生成后的最新状态。
     if (getSession(id)) {
-      if (get().importingHistory) {
-        unsavedSessions.add(id)
-      } else {
-        persist(id)
-      }
+      persist(id)
     }
   }
 }
@@ -1192,7 +1081,13 @@ export const sendMessage = (targetSessionId: string | null) => {
   if (get().importingHistory || !get().ready) {
     return false
   }
-  const prepared = prepareDraftMessage(getDraft(targetSessionId), useUploads.getState().tasks)
+  const draft = getDraft(targetSessionId)
+  const validation = validateFiles(draft.attachments.map((item) => item.file), 0)
+  if (validation) {
+    showToast({ ...validation, type: 'error' })
+    return false
+  }
+  const prepared = prepareDraftMessage(draft, useUploads.getState().tasks)
   if (!prepared) {
     return false
   }
@@ -1231,10 +1126,11 @@ export const sendMessage = (targetSessionId: string | null) => {
     id: createId(),
     role: 'user',
     content: text,
-    files: files.map(({ id, serverId, serverIdScope, name, size, isImage, mimeType }) => ({
+    files: files.map(({ id, serverId, serverIdScope, expiresAt, name, size, isImage, mimeType }) => ({
       id,
       serverId,
       ...(serverIdScope ? { serverIdScope } : {}),
+      expiresAt,
       name,
       size,
       isImage,
@@ -1247,15 +1143,10 @@ export const sendMessage = (targetSessionId: string | null) => {
     ...appendBranch(session, history.at(-1)?.id ?? null, [question, reply]),
     updatedAt: now,
   }))
-  if (files.length > 0) {
-    pendingFiles.set(sessionId, [
-      ...(pendingFiles.get(sessionId) ?? []),
-      ...files.map(({ id, blob }) => ({ id, blob })),
-    ])
-  }
-  persist(sessionId)
+  persist(sessionId, files.map(({ id, blob }) => ({ id, blob })))
   clearSentDraft(targetSessionId)
-  void streamReply(sessionId, reply, { history, question })
+  const submittedId = sessionId
+  void streamReply(sessionId, reply, { history, question }, () => restoreUnsentDraft(submittedId, draft))
   return true
 }
 
@@ -1359,6 +1250,8 @@ export const continueReply = (sessionId: string, messageId: string) => {
     status: 'pending',
     stopReason: undefined,
     stopDetails: undefined,
+    usage: undefined,
+    requestContext: undefined,
     error: undefined,
   }
   updateReply(sessionId, reply)
@@ -1396,22 +1289,31 @@ export const retryUpload = (sessionId: string, messageId: string) => {
 type Request = { history: Message[]; question: UserMessage; prefix?: AssistantMessage }
 
 /** 把补传得到的 serverId 与归属渠道写回会话里所有引用同一附件的消息（编辑、重新生成会共用附件） */
-const saveServerIds = (sessionId: string, serverIds: Map<string, string>) => {
-  if (serverIds.size === 0) {
+const saveServerIds = (sessionId: string, serverIds: Map<string, string>, scope: string) => {
+  if (serverIds.size === 0 || scope !== getActiveFileProviderScope() || deletingSessions.has(sessionId)) {
     return
   }
-  const scope = getActiveFileProviderScope()
+  const bindFile = (file: FileAttachment): FileAttachment => {
+    const id = serverIds.get(file.id)
+    if (!id) {
+      return file
+    }
+    const task = useUploads.getState().tasks[file.id]
+    const expiresAt = task?.status === 'done' && task.serverId === id && task.serverIdScope === scope
+      ? task.expiresAt : undefined
+    if (file.serverId === id && file.serverIdScope === scope &&
+      (expiresAt === undefined || expiresAt === file.expiresAt)) {
+      return file
+    }
+    return { ...file, serverId: id, serverIdScope: scope, expiresAt }
+  }
   updateSession(sessionId, (session) => ({
     ...session,
     messages: session.messages.map((message) =>
       message.role === 'user' && message.files.some((file) => serverIds.has(file.id))
         ? {
             ...message,
-            files: message.files.map((file) =>
-              serverIds.has(file.id)
-                ? { ...file, serverId: serverIds.get(file.id) ?? null, serverIdScope: scope }
-                : file
-            ),
+            files: message.files.map(bindFile),
           }
         : message
     ),
@@ -1476,7 +1378,7 @@ const buildGeminiUserTurn = async (
   user: UserMessage,
   textContent: string,
   signal: AbortSignal,
-  budget: { remainingImages: number; remainingBytes: { value: number } },
+  budget: { remainingImages: number; remainingBytes: { value: number }; inlineTextCount: number },
   isHistory: boolean
 ): Promise<{ blocks: InlineDataBlockParam[]; text: string }> => {
   const blocks: InlineDataBlockParam[] = []
@@ -1487,12 +1389,17 @@ const buildGeminiUserTurn = async (
     assertNotAborted(signal)
     if (file.isImage) {
       if (budget.remainingImages <= 0) {
+        if (!isHistory) {
+          throw new AttachmentDeliveryError(file, 'limit')
+        }
         continue
       }
       const block = await buildGeminiInlineBlock(sessionId, file, budget.remainingBytes)
       if (block) {
         blocks.push(block)
         budget.remainingImages -= 1
+      } else if (!isHistory) {
+        throw new AttachmentDeliveryError(file, 'image')
       }
       continue
     }
@@ -1501,6 +1408,7 @@ const buildGeminiUserTurn = async (
       const inlineText = await readInlineTextFile(blob, file.name)
       if (inlineText) {
         inlineTextParts.push(inlineText)
+        budget.inlineTextCount += 1
         continue
       }
     }
@@ -1511,9 +1419,10 @@ const buildGeminiUserTurn = async (
         continue
       }
     }
-    if (isHistory) {
-      skippedNames.push(file.name)
+    if (!isHistory) {
+      throw new AttachmentDeliveryError(file, blob ? 'unsupported' : 'missing')
     }
+    skippedNames.push(file.name)
   }
 
   const combinedTextParts = [...inlineTextParts, ...(textContent ? [textContent] : [])]
@@ -1524,17 +1433,18 @@ const buildGeminiUserTurn = async (
   return { blocks, text: finalText }
 }
 
-const buildGeminiRequestMessages = async (
+export const buildGeminiRequestMessages = async (
   sessionId: string,
   request: Request,
   signal: AbortSignal,
   imageCap: number,
   compactions?: CompactionSpan[]
-): Promise<MessageParam[]> => {
-  const projected = projectContextItems(request.history, compactions)
+): Promise<{ messages: MessageParam[]; inlineTextCount: number }> => {
+  const projected = projectContextItems(request.history, compactions, request.question.files)
   const budget = {
     remainingImages: Math.min(MAX_OPENAI_INLINE_IMAGES, Math.max(0, imageCap)),
     remainingBytes: { value: MAX_GEMINI_INLINE_FILE_BYTES },
+    inlineTextCount: 0,
   }
 
   const currentTurn = await buildGeminiUserTurn(
@@ -1579,7 +1489,7 @@ const buildGeminiRequestMessages = async (
     if (item.type === 'compaction') {
       const [userMem, assistantAck] = toCompactionMessagePair(item.span, item.carriedFiles)
       const built = historyTurnsByItem.get(i)
-      if (built && built.blocks.length > 0) {
+      if (built && (built.blocks.length > 0 || built.text !== userMem.content)) {
         messages.push(
           {
             role: 'user',
@@ -1619,15 +1529,11 @@ const buildGeminiRequestMessages = async (
           ]
         : currentTurn.text,
   })
-  return messages
+  return { messages, inlineTextCount: budget.inlineTextCount }
 }
 
 const loadLocalFileBlob = async (sessionId: string, fileId: string): Promise<Blob | null> => {
-  const inMemory = pendingFiles.get(sessionId)?.find((entry) => entry.id === fileId)
-  if (inMemory) {
-    return inMemory.blob
-  }
-  return (await db.loadFile(fileId)) ?? null
+  return sessionWrites.file(sessionId, fileId) ?? (await db.loadFile(fileId)) ?? null
 }
 
 const readAttachmentTextForCompaction = async (
@@ -1704,7 +1610,7 @@ const buildOpenAIUserTurn = async (
   user: UserMessage,
   textContent: string,
   signal: AbortSignal,
-  imageBudget: { totalRemaining: number; inlineRemaining: number },
+  imageBudget: { totalRemaining: number; inlineRemaining: number; inlineTextCount: number },
   options: { allowFileBlocks: boolean; forceInlineImages: boolean; isHistory: boolean }
 ): Promise<{
   blocks: OpenAIUserBlock[]
@@ -1720,14 +1626,16 @@ const buildOpenAIUserTurn = async (
     assertNotAborted(signal)
     if (file.isImage) {
       if (imageBudget.totalRemaining <= 0) {
+        if (!options.isHistory) {
+          throw new AttachmentDeliveryError(file, 'limit')
+        }
         continue
       }
       if (
         options.allowFileBlocks &&
         !options.forceInlineImages &&
-        isServerIdUsableForCurrentScope(file.serverId, file.serverIdScope) &&
-        file.serverId &&
-        !rejectedHistoryImageIds.has(file.serverId)
+        isServerIdUsableForCurrentScope(file.serverId, file.serverIdScope, file.expiresAt) &&
+        file.serverId
       ) {
         blocks.push({ type: 'file', file_id: file.serverId })
         imageBudget.totalRemaining -= 1
@@ -1735,6 +1643,9 @@ const buildOpenAIUserTurn = async (
         continue
       }
       if (imageBudget.inlineRemaining <= 0) {
+        if (!options.isHistory) {
+          throw new AttachmentDeliveryError(file, 'limit')
+        }
         continue
       }
       const imgBlock = await buildOpenAIImageBlock(sessionId, file)
@@ -1742,6 +1653,8 @@ const buildOpenAIUserTurn = async (
         blocks.push(imgBlock)
         imageBudget.totalRemaining -= 1
         imageBudget.inlineRemaining -= 1
+      } else if (!options.isHistory) {
+        throw new AttachmentDeliveryError(file, 'image')
       }
       continue
     }
@@ -1749,7 +1662,7 @@ const buildOpenAIUserTurn = async (
     // 非图片文档：支持 Files API 且有当前渠道有效 serverId 时直接用 file_id 引用
     if (
       options.allowFileBlocks &&
-      isServerIdUsableForCurrentScope(file.serverId, file.serverIdScope) &&
+      isServerIdUsableForCurrentScope(file.serverId, file.serverIdScope, file.expiresAt) &&
       file.serverId
     ) {
       blocks.push({ type: 'file', file_id: file.serverId })
@@ -1763,12 +1676,14 @@ const buildOpenAIUserTurn = async (
       const inlineText = await readInlineTextFile(blob, file.name)
       if (inlineText) {
         inlineTextParts.push(inlineText)
+        imageBudget.inlineTextCount += 1
         continue
       }
     }
-    if (options.isHistory) {
-      skippedBinaryNames.push(file.name)
+    if (!options.isHistory) {
+      throw new AttachmentDeliveryError(file, blob ? 'unsupported' : 'missing')
     }
+    skippedBinaryNames.push(file.name)
   }
 
   const combinedTextParts = [...inlineTextParts, ...(textContent ? [textContent] : [])]
@@ -1779,21 +1694,22 @@ const buildOpenAIUserTurn = async (
   return { blocks, text: finalText, usedFileBlock }
 }
 
-const buildOpenAIRequestMessages = async (
+export const buildOpenAIRequestMessages = async (
   sessionId: string,
   request: Request,
   signal: AbortSignal,
   imageCap: number,
   compactions?: CompactionSpan[],
   options?: { allowFileBlocks?: boolean; forceInlineImages?: boolean }
-): Promise<{ messages: MessageParam[]; usedFileBlocks: boolean }> => {
+): Promise<{ messages: MessageParam[]; usedFileBlocks: boolean; inlineTextCount: number }> => {
   const allowFileBlocks = options?.allowFileBlocks ?? true
   const forceInlineImages = options?.forceInlineImages ?? false
-  const projected = projectContextItems(request.history, compactions)
+  const projected = projectContextItems(request.history, compactions, request.question.files)
   const totalImageCap = Math.max(0, imageCap)
   const imageBudget = {
     totalRemaining: totalImageCap,
     inlineRemaining: Math.min(MAX_OPENAI_INLINE_IMAGES, totalImageCap),
+    inlineTextCount: 0,
   }
   let usedFileBlocks = false
 
@@ -1902,27 +1818,28 @@ const buildOpenAIRequestMessages = async (
       })
     }
   }
-  return { messages, usedFileBlocks }
+  return { messages, usedFileBlocks, inlineTextCount: imageBudget.inlineTextCount }
 }
 
 /**
  * 附件的服务端 id：归属当前渠道且已有直接用；正在上传的等待同一任务；否则读取本地原件补传。
  * 本地也没有原件（导入的文档附件只有元数据）时返回 null，该附件只展示、不进入请求。
  */
-const ensureServerId = async (apiKey: string, file: FileAttachment): Promise<string | null> => {
-  const currentScope = getActiveFileProviderScope()
-  if (isServerIdUsableForCurrentScope(file.serverId, file.serverIdScope)) {
+const ensureServerId = async (sessionId: string, apiKey: string, file: FileAttachment, currentScope: string): Promise<string | null> => {
+  assertFileScope(currentScope)
+  if (isServerIdUsableForCurrentScope(file.serverId, file.serverIdScope, file.expiresAt)) {
     return file.serverId
   }
   const task = useUploads.getState().tasks[file.id]
   if (
     task?.status === 'done' &&
     task.serverId &&
-    isServerIdUsableForCurrentScope(task.serverId, task.serverIdScope)
+    isServerIdUsableForCurrentScope(task.serverId, task.serverIdScope, task.expiresAt)
   ) {
     return task.serverId
   }
-  const blob = await db.loadFile(file.id)
+  const blob = await loadLocalFileBlob(sessionId, file.id)
+  assertFileScope(currentScope)
   if (!blob) {
     return null
   }
@@ -1931,6 +1848,7 @@ const ensureServerId = async (apiKey: string, file: FileAttachment): Promise<str
     cancelUpload(file.id)
   }
   const uploadedId = await uploadAttachment(apiKey, file.id, blob, file.name, file.isImage)
+  assertFileScope(currentScope)
   return uploadedId || null
 }
 
@@ -1956,11 +1874,61 @@ const refreshRequest = (sessionId: string, request: Request): Request => {
  * - 历史轮次（仅进入上下文的）中没有 serverId 的附件，多为导入的图片：从最新的消息往前逐张补传，
  *   失败静默跳过，该附件不进入本次请求，下次发送时再试。
  */
-const prepareFiles = async (sessionId: string, request: Request, signal: AbortSignal) => {
+const prepareFiles = async (
+  sessionId: string, request: Request, signal: AbortSignal, scope: string, retryIds?: ReadonlySet<string>
+) => {
+  assertFileScope(scope)
   const epoch = historyEpoch
   // 服务端判定 file_id 失效时会清掉会话里的 serverId，先用最新消息替换请求快照，
   // 否则快照里仍是旧 id，补传会直接复用它。
   request = refreshRequest(sessionId, request)
+  // 旧归档有时只带文件名。查询原件的 Blob 元数据，不展开内容，也不把未知大小视作小文档。
+  const missingSize = (file: FileAttachment) => !file.isImage && !(Number.isFinite(file.size) && file.size > 0)
+  const unknown = new Set<string>()
+  for (const [user] of getContextRounds(request.history)) {
+    for (const file of user.files) {
+      if (missingSize(file)) {
+        unknown.add(file.id)
+      }
+    }
+  }
+  for (const file of request.question.files) {
+    if (missingSize(file)) {
+      unknown.add(file.id)
+    }
+  }
+  if (unknown.size) {
+    const sizes = new Map<string, number>()
+    for (const id of unknown) {
+      assertNotAborted(signal)
+      const blob = await loadLocalFileBlob(sessionId, id)
+      if (blob?.size) {
+        sizes.set(id, blob.size)
+      }
+    }
+    assertNotAborted(signal)
+    assertFileScope(scope)
+    if (sizes.size && epoch === historyEpoch) {
+      updateSession(sessionId, (session) => ({
+        ...session,
+        messages: session.messages.map((item) =>
+          item.role === 'user' && item.files.some((file) => sizes.has(file.id) && missingSize(file))
+            ? { ...item, files: item.files.map((file) => missingSize(file) && sizes.has(file.id)
+              ? { ...file, size: sizes.get(file.id) ?? file.size } : file) } : item
+        ),
+      }))
+      request = refreshRequest(sessionId, request)
+    }
+  }
+  for (const file of request.question.files) {
+    if (missingSize(file)) {
+      throw new AttachmentDeliveryError(file, 'missing')
+    }
+    const validation = fileSizeError(file.name, file.isImage, file.size)
+    if (validation) {
+      throw new ApiError('protocol', validation, 413)
+    }
+  }
   if (isGeminiProtocolActive()) {
     // Google Gemini 原生协议通过 inlineData / 纯文本内联发送附件，无需走 /files 上传
     return request
@@ -1974,7 +1942,7 @@ const prepareFiles = async (sessionId: string, request: Request, signal: AbortSi
       (file) => !file.isImage && !canInlineTextFile(file.name, file.size)
     )
     if (unsupportedDoc) {
-      throw new ApiError('http', { key: 'uploadOpenAIFilesUnsupported' }, 404)
+      throw new AttachmentDeliveryError(unsupportedDoc, 'unsupported')
     }
     return request
   }
@@ -1988,16 +1956,18 @@ const prepareFiles = async (sessionId: string, request: Request, signal: AbortSi
   // OpenAI 未知第三方端点：图片保持走通用 base64 image_url，仅文档按需探测 /files
   const questionFilesToUpload = openAIActive
     ? request.question.files.filter((file) =>
-        openAICap === 'unknown' ? !file.isImage : true
+        openAICap === 'unknown' ? !file.isImage || retryIds?.has(file.id) : true
       )
     : request.question.files
 
   const uploads = Promise.allSettled(
     questionFilesToUpload.map(async (file) => {
       try {
-        const serverId = await ensureServerId(apiKey, file)
+        const serverId = await ensureServerId(sessionId, apiKey, file, scope)
         if (serverId) {
           serverIds.set(file.id, serverId)
+        } else if (!openAIActive || retryIds?.has(file.id)) {
+          throw new AttachmentDeliveryError(file, 'missing')
         }
       } catch (error) {
         if (openAIActive && isOpenAIFilesEndpointUnsupportedError(error)) {
@@ -2005,29 +1975,26 @@ const prepareFiles = async (sessionId: string, request: Request, signal: AbortSi
           if (file.isImage || canInlineTextFile(file.name, file.size)) {
             return
           }
-          throw new ApiError(
-            'http',
-            { key: 'uploadOpenAIFilesUnsupported' },
-            error instanceof ApiError ? error.status : undefined
-          )
+          throw new AttachmentDeliveryError(file, 'unsupported')
         }
         throw error
       }
     })
   )
   void uploads.then(() => {
-    if (epoch === historyEpoch) {
-      saveServerIds(sessionId, serverIds)
+    if (epoch === historyEpoch && !get().importingHistory) {
+      saveServerIds(sessionId, serverIds, scope)
     }
   })
   const results = await Promise.race([uploads, aborted])
+  assertFileScope(scope)
   const failed = results.find((result) => result.status === 'rejected')
   if (failed) {
     throw failed.reason
   }
 
   // OpenAI 端点若刚降级为 unsupported 或尚未确认支持 Files API，不盲目补传历史附件
-  if (openAIActive && getOpenAIFileCapability() !== 'deepseek-flat' && getOpenAIFileCapability() !== 'openai-nested') {
+  if (!retryIds && openAIActive && getOpenAIFileCapability() !== 'deepseek-flat' && getOpenAIFileCapability() !== 'openai-nested') {
     const session = getSession(sessionId)
     const resolve = <T extends Message>(message: T): T =>
       (session?.messages.find((m) => m.id === message.id) as T | undefined) ?? message
@@ -2043,8 +2010,13 @@ const prepareFiles = async (sessionId: string, request: Request, signal: AbortSi
     0,
     MAX_REQUEST_IMAGES - request.question.files.filter((file) => file.isImage).length
   )
-  for (const [user] of getContextRounds(request.history).toReversed()) {
-    for (const file of user.files.toReversed()) {
+  const projected = projectContextItems(request.history, getSession(sessionId)?.compactions, request.question.files)
+  for (const item of projected.toReversed()) {
+    const files = item.type === 'round' ? item.user.files : item.carriedFiles ?? []
+    for (const file of files.toReversed()) {
+      if (retryIds && !retryIds.has(file.id)) {
+        continue
+      }
       if (file.isImage) {
         if (imageBudget <= 0) {
           continue
@@ -2052,7 +2024,7 @@ const prepareFiles = async (sessionId: string, request: Request, signal: AbortSi
         imageBudget -= 1
       }
       if (
-        !isServerIdUsableForCurrentScope(file.serverId, file.serverIdScope) &&
+        !isServerIdUsableForCurrentScope(file.serverId, file.serverIdScope, file.expiresAt) &&
         !serverIds.has(file.id) &&
         !pending.has(file.id)
       ) {
@@ -2066,13 +2038,19 @@ const prepareFiles = async (sessionId: string, request: Request, signal: AbortSi
       break
     }
     try {
-      const serverId = await Promise.race([ensureServerId(apiKey, file), aborted])
+      const serverId = await Promise.race([ensureServerId(sessionId, apiKey, file, scope), aborted])
       if (serverId) {
         serverIds.set(file.id, serverId)
-        saveServerIds(sessionId, new Map([[file.id, serverId]]))
+        saveServerIds(sessionId, new Map([[file.id, serverId]]), scope)
+      } else if (retryIds?.has(file.id)) {
+        throw new AttachmentDeliveryError(file, 'missing')
       }
     } catch (error) {
       assertNotAborted(signal)
+      assertFileScope(scope)
+      if (retryIds?.has(file.id)) {
+        throw error
+      }
       // 余额不足（402）或鉴权失效（401）属于账号级硬错误，立即短路终止历史附件补传，
       // 避免几十张历史附件连续空打 /files 402 并把旧渠道 file_id 串发进 /messages 引发 422。
       if (error instanceof ApiError && (error.status === 401 || error.status === 402)) {
@@ -2092,66 +2070,43 @@ const prepareFiles = async (sessionId: string, request: Request, signal: AbortSi
   }
 }
 
-/** 本次请求实际会用到的服务端 file_id */
-const collectServerFileIds = (request: Request): Set<string> => {
-  const ids = new Set<string>()
-  const add = (files: FileAttachment[]) => {
-    for (const file of files) {
-      if (file.serverId && isServerIdUsableForCurrentScope(file.serverId, file.serverIdScope)) {
-        ids.add(file.serverId)
+// 仅清除本次实际投递、且归属本次账号的文件绑定。历史未选中的分支不能引发补传。
+const reuploadInvalidatedFiles = (
+  sessionId: string, messages: MessageParam[], sentFiles: FileAttachment[], scope: string, error: unknown
+): Set<string> | undefined => {
+  if (scope !== getActiveFileProviderScope()) {
+    return
+  }
+  const targets = invalidatedFileIds(messages, error)
+  const affected = new Set(sentFiles.filter((file) =>
+    file.serverIdScope === scope && file.serverId && targets.has(file.serverId)
+  ))
+  if (!affected.size) {
+    return
+  }
+  const localIds = new Set<string>()
+  updateSession(sessionId, (session) => ({
+    ...session,
+    messages: session.messages.map((message) => {
+      if (message.role !== 'user' || !message.files.some((file) => affected.has(file))) {
+        return message
       }
-    }
+      const files = message.files.map((file) => {
+        if (!affected.has(file)) {
+          return file
+        }
+        localIds.add(file.id)
+        return { ...file, serverId: null, serverIdScope: undefined, expiresAt: undefined }
+      })
+      return { ...message, files }
+    }),
+  }))
+  if (!localIds.size) {
+    return
   }
-  add(request.question.files)
-  for (const [user] of getContextRounds(request.history)) {
-    add(user.files)
-  }
-  return ids
-}
-
-/**
- * 服务端判定 file_id 失效时，清掉对应附件的 serverId 并丢弃旧的上传任务，
- * 下一次补齐会重新读取本地原件上传。报错里点名了 file_id 就只重置这些，
- * 没点名（如 invalid file_id）则重置本次请求用到的全部附件。
- */
-const reuploadInvalidatedFiles = (sessionId: string, request: Request, error: unknown): boolean => {
-  if (!(error instanceof ApiError) || !getFileErrorCode(error)) {
-    return false
-  }
-  const mentioned = extractFileIds(error.message)
-  // 重试时原始快照里还是上一轮已被清掉的 serverId，先换成会话里的最新消息
-  const targets =
-    mentioned.length > 0
-      ? new Set(mentioned)
-      : collectServerFileIds(refreshRequest(sessionId, request))
-  const session = getSession(sessionId)
-  if (targets.size === 0 || !session) {
-    return false
-  }
-  const localIds: string[] = []
-  const messages = session.messages.map((message) => {
-    if (message.role !== 'user') {
-      return message
-    }
-    let changed = false
-    const files = message.files.map((file) => {
-      if (!file.serverId || !targets.has(file.serverId)) {
-        return file
-      }
-      localIds.push(file.id)
-      changed = true
-      return { ...file, serverId: null, serverIdScope: undefined }
-    })
-    return changed ? { ...message, files } : message
-  })
-  if (localIds.length === 0) {
-    return false
-  }
-  updateSession(sessionId, (current) => ({ ...current, messages }))
-  // 上传任务里可能还留着同一个失效的 serverId，清掉后 ensureServerId 才会重新上传
   localIds.forEach(cancelUpload)
   persist(sessionId)
-  return true
+  return localIds
 }
 
 /** 重传前的退避等待；停止生成时立即返回，由调用方按已停止收尾 */
@@ -2190,7 +2145,12 @@ const syncStreamKeepAlive = () => {
  * 服务端判定 file_id 失效时重新补传后重发，退避重试且次数有上限，超过则按原始报错收尾。
  * 计费安全：模型 POST 发出后若遇网络异常或切后台断连，绝不静默重发第二次，统一报错由用户主动决定是否重试。
  */
-const streamReply = async (sessionId: string, initial: AssistantMessage, request: Request) => {
+const streamReply = async (
+  sessionId: string, initial: AssistantMessage, request: Request, restoreDraft?: () => void
+) => {
+  const scope = getActiveFileProviderScope()
+  let sentFiles: FileAttachment[] = []
+  let retryIds: Set<string> | undefined
   const controller = new AbortController()
   if (!getSession(sessionId)?.title) {
     titleRequests.add(controller)
@@ -2232,7 +2192,7 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
   try {
     for (let attempt = 0; ; attempt += 1) {
       /** 附件补齐前出错属于上传失败，请求还没有发出 */
-      let preparing = !cachedPrepared
+      let preparing = true
       let receivedContent = false
       let sentOpenAIFileBlocks = false
       let activeOpenAIFileStyle: OpenAIFileBlockStyle = 'deepseek-flat'
@@ -2241,10 +2201,10 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
       let activeResolvedModel = MODEL
       try {
         const prepared: Request =
-          cachedPrepared ?? (await prepareFiles(sessionId, request, controller.signal))
-        const firstPrepared = !cachedPrepared
+          cachedPrepared ?? (await prepareFiles(sessionId, request, controller.signal, scope, retryIds))
+        assertFileScope(scope)
+        const firstPrepared = !cachedPrepared && !retryIds
         cachedPrepared = prepared
-        preparing = false
         // 附件就绪后获取本轮信息；续写沿用原回答快照，重新生成的快照独立保存。
         const latestReminder = prepared.prefix
           ? prepared.prefix.latestReminder
@@ -2320,7 +2280,11 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
         const requestForSend: Request = recalled
           ? { ...prepared, question: requestQuestion }
           : prepared
-        const projectedContext = projectContextItems(prepared.history, sessionCompactions)
+        const projectedContext = projectContextItems(prepared.history, sessionCompactions, prepared.question.files)
+        sentFiles = [
+          ...prepared.question.files,
+          ...projectedContext.flatMap((item) => item.type === 'round' ? item.user.files : item.carriedFiles ?? []),
+        ]
         const projectedHistory: RequestHistoryItem[] = projectedContext.map((item) =>
           item.type === 'compaction'
             ? {
@@ -2339,14 +2303,17 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
         const allowOpenAIFileBlocks =
           openAIMode && !openAIForceInlineFallback && currentOpenAICap !== 'unsupported'
         let messages: MessageParam[]
+        let inlineTextCount = 0
         if (geminiMode) {
-          messages = await buildGeminiRequestMessages(
+          const built = await buildGeminiRequestMessages(
             sessionId,
             requestForSend,
             controller.signal,
             imageCap,
             sessionCompactions
           )
+          messages = built.messages
+          inlineTextCount = built.inlineTextCount
         } else if (openAIMode) {
           const built = await buildOpenAIRequestMessages(
             sessionId,
@@ -2361,6 +2328,7 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
           )
           messages = built.messages
           sentOpenAIFileBlocks = built.usedFileBlocks
+          inlineTextCount = built.inlineTextCount
         } else {
           messages = limitRequestImages(
             stripRejectedImages(
@@ -2372,11 +2340,16 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
                 latestReminder,
                 projectedHistory
               ),
-              rejectedHistoryImageIds
+              rejectedImageIds(latestSession, scope)
             ),
             imageCap
           )
+          assertCurrentFileBlocks(messages, prepared.question.files)
         }
+        assertNotAborted(controller.signal)
+        assertFileScope(scope)
+        const omittedHistoryFiles = Math.max(0, sentFiles.length - countMediaBlocks(messages) - inlineTextCount)
+        reply = { ...reply, omittedHistoryFiles: omittedHistoryFiles || undefined }
         sentMessages = messages
         const configuredModel = useSettings.getState().apiModel.trim()
         const resolvedModel = isUsingDeepSeekAccount()
@@ -2426,6 +2399,22 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
           openAIMode && !openAIDisableThinking && shouldIncludeOpenAIThinking(resolvedModel)
         const activeGeminiSearch = geminiMode && Boolean(initial.search) && !geminiDisableSearch
         const activeGeminiThinking = geminiMode && Boolean(initial.thinking) && !geminiDisableThinking
+        const report = latestSession?.compactionReport
+        const batchId = report && prepared.history.some((item) => item.id === report.endMessageId)
+          ? report.id : undefined
+        const requestContext = {
+          id: createId(), revision: statsFor1M.revision,
+          historyEstimate: statsFor1M.estimatedProjectedTokens, batchId,
+        }
+        reply = { ...reply, requestContext, usage: undefined }
+        recordAppLog('info', 'chat.request', JSON.stringify({
+          event: 'start', request: requestContext.id, batch: batchId,
+          estimatedHistory: requestContext.historyEstimate,
+          currentFiles: prepared.question.files.length,
+          carried: sentFiles.length - omittedHistoryFiles, omittedHistoryFiles,
+          expandedTokens: null,
+        }))
+        preparing = false
         const events = streamMessage(
           getActiveSecret(),
           {
@@ -2448,7 +2437,7 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
         )
         const blockIndexes = new Map<number, number>()
         for await (const event of events) {
-          if (!receivedContent && event.type === 'content_block_start') {
+          if (!receivedContent && (event.type === 'content_block_start' || event.type === 'content_block_delta')) {
             receivedContent = true
             if (openAIMode && sentOpenAIFileBlocks) {
               setOpenAIFileCapability(activeOpenAIFileStyle)
@@ -2487,7 +2476,11 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
           reply = settleReply(reply, 'stopped', Date.now())
           break
         }
-        if (preparing) {
+        if (preparing || error instanceof AttachmentDeliveryError ||
+          (error instanceof ApiError && error.localMessage?.key === 'attachmentScopeChanged')) {
+          if (request.question.files.length && !get().importingHistory) {
+            restoreDraft?.()
+          }
           const status = error instanceof ApiError ? error.status : undefined
           const rawMessage =
             error instanceof Error
@@ -2538,6 +2531,7 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
         // 仍不支持则降级为 image_url / 纯文本内联或给出明确中文引导。
         if (!receivedContent && sentOpenAIFileBlocks && isOpenAIProtocolActive()) {
           if (isOpenAIModelFileUnsupportedError(error) && error instanceof ApiError) {
+            restoreDraft?.()
             reply = settleReply(reply, 'error', Date.now(), {
               kind: error.kind,
               message: error.message,
@@ -2565,6 +2559,7 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
               continue
             }
             if (error instanceof ApiError) {
+              restoreDraft?.()
               reply = settleReply(reply, 'error', Date.now(), {
                 kind: error.kind,
                 message: error.message,
@@ -2591,42 +2586,34 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
           imageCap = reportedImageCap
           continue
         }
-        // 历史消息夹带不支持/已损坏/超尺寸的图片时，兼容 latest_reminder 索引偏移，跳过坏图并重试。
-        const badImage = !receivedContent ? parseUnsupportedImageError(error) : null
+        const badImage = !receivedContent && !isOpenAIProtocolActive() && !isGeminiProtocolActive()
+          ? parseUnsupportedImageError(error) : null
         if (badImage) {
-          const resolved = resolveBadHistoryImageIds(
-            sentMessages,
-            badImage.messageIndex,
-            badImage.blockIndex
-          )
-          if (resolved.ids.length > 0 && skippedBadImages < MAX_SKIPPED_BAD_IMAGES) {
-            let added = 0
-            for (const fileId of resolved.ids) {
-              if (markRejectedHistoryImage(fileId)) {
-                added += 1
-              }
-            }
-            if (added > 0) {
-              skippedBadImages += added
-              continue
-            }
+          const resolved = resolveBadHistoryImageIds(sentMessages, badImage.messageIndex, badImage.blockIndex)
+          const already = rejectedImageIds(getSession(sessionId), scope)
+          const id = resolved.ids[0]
+          if (id && !already.has(id) && skippedBadImages < MAX_SKIPPED_BAD_IMAGES) {
+            updateSession(sessionId, (session) => ({
+              ...session,
+              excludedHistoryImages: [...(session.excludedHistoryImages ?? []), { scope, serverId: id }]
+                .slice(-MAX_STORED_REJECTED_IMAGES),
+            }))
+            skippedBadImages += 1
+            continue
           }
-          if (resolved.isCurrentTurn && error instanceof ApiError) {
-            reply = settleReply(reply, 'error', Date.now(), {
-              kind: error.kind,
-              message: error.message,
-              status: error.status,
-              localMessage: { key: 'replyUnsupportedImage' },
-            })
-            break
+          if (resolved.isCurrentTurn) {
+            restoreDraft?.()
           }
+          reply = settleReply(reply, 'error', Date.now(), {
+            kind: 'protocol', message: '',
+            localMessage: { key: resolved.isCurrentTurn ? 'replyUnsupportedImage' : 'attachmentUnknownImage' },
+          })
+          break
         }
-        // 附件失效：重新补传后重发。收到过内容块（含丢弃的客户端工具）后不自动重发。
-        if (
-          attempt < FILE_RETRY_LIMIT &&
-          !receivedContent &&
-          reuploadInvalidatedFiles(sessionId, request, error)
-        ) {
+        // 收到内容后绝不自动重放。重试集合只包含最终消息的实际引用。
+        retryIds = attempt < FILE_RETRY_LIMIT && !receivedContent
+          ? reuploadInvalidatedFiles(sessionId, sentMessages, sentFiles, scope, error) : undefined
+        if (retryIds) {
           cachedPrepared = null
           await waitForRetry(attempt, controller.signal)
           if (controller.signal.aborted) {
@@ -2657,6 +2644,13 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
       }
     }
   } finally {
+    if (reply.requestContext) {
+      recordAppLog('info', 'chat.request', JSON.stringify({
+        event: 'end', request: reply.requestContext.id,
+        batch: reply.requestContext.batchId, status: reply.status,
+        measuredInput: measuredInputTokens(reply.usage) ?? null,
+      }))
+    }
     titleRequests.delete(controller)
     streamFlushes.delete(sessionId)
     cancelScheduledFlush()
@@ -2726,6 +2720,14 @@ const isCompactionTransientError = (error: unknown): { retryable: boolean; isRat
 }
 
 const describeCompactionError = (error: unknown): { status?: number; message: string } => {
+  if (error instanceof CompactionRejected) {
+    const message = {
+      truncated: 'compactRejectedTruncated', empty: 'compactRejectedEmpty',
+      noGain: 'compactRejectedNoGain', changed: 'compactRejectedChanged',
+      request: 'compactMemoryFailed', cancelled: 'compactMemoryAborted',
+    } as const
+    return { message: translate(message[error.reason]) }
+  }
   if (error instanceof ApiError) {
     if (error.status === 401 || error.status === 402) {
       return {
@@ -2754,10 +2756,10 @@ const describeCompactionError = (error: unknown): { status?: number; message: st
     if (error.kind === 'interrupted') {
       return { message: translate('compactErrorInterrupted') }
     }
-    return { status: error.status, message: error.message || translate('compactMemoryFailed') }
+    return { status: error.status, message: translate('compactMemoryFailed') }
   }
   return {
-    message: error instanceof Error && error.message ? error.message : translate('compactMemoryFailed'),
+    message: translate('compactMemoryFailed'),
   }
 }
 
@@ -2772,7 +2774,7 @@ export const stopCompaction = (sessionId: string): void => {
  * - 命中内置免费整理接口 HTTP 401/402 时立即全局熔断，避免刷爆报错日志；
  * - 命中 HTTP 429 / 5xx / 网络波动时对免费整理请求有限退避重试（绝不重试用户自有付费模型）；
  * - 命中 HTTP 400 / 413 超长单块时自动对半拆分重试；
- * - 传入 purgeDisabled=true 时，仅在首批新记忆实际生成落盘时原子真删除已停用的旧记忆，避免网络失败误删旧记录；
+ * - 确认替换后，仅清理被成功块完全覆盖、且未人工编辑的停用记忆。
  * - 传入 externalSignal 时与当前发送请求的停止按钮联动，停止回复会同步中止整理。
  */
 export const compactSession = async (
@@ -2780,16 +2782,18 @@ export const compactSession = async (
   source: CompactionSource = 'manual',
   externalSignal?: AbortSignal,
   historyOverride?: Message[],
-  purgeDisabled = false
+  purgeDisabled = false,
+  retryOnly = false
 ): Promise<CompactionOutcome> => {
-  if (compactionControllers.has(sessionId) || get().importingHistory) {
+  if (compactionControllers.has(sessionId) || deletingSessions.has(sessionId) || get().importingHistory) {
     return { status: 'busy', succeeded: 0, failed: 0, total: 0 }
   }
   const session = get().sessionCache[sessionId]
   if (!session) {
     return { status: 'empty', succeeded: 0, failed: 0, total: 0 }
   }
-  const visible = historyOverride ?? getVisibleMessages(session)
+  const branch = getVisibleMessages(session)
+  const visible = historyOverride ?? branch
   if (
     source === 'auto' &&
     (!useSettings.getState().autoCompactEnabled ||
@@ -2799,8 +2803,9 @@ export const compactSession = async (
   ) {
     return { status: 'empty', succeeded: 0, failed: 0, total: 0 }
   }
-  const initialTargets =
-    source === 'auto'
+  const initialTargets = retryOnly
+    ? retryCompactionTargets(visible, session)
+    : source === 'auto'
       ? selectAutoCompactionTargets(visible, session.compactions, session.compactionsUpdatedAt)
       : selectBatchCompactionTargets(visible, session.compactions)
   if (initialTargets.length === 0) {
@@ -2823,8 +2828,17 @@ export const compactSession = async (
   let failed = 0
   let total = initialTargets.length
   let circuitBroken = false
+  let sourceChanged = false
   let cooldownUntil = 0
-  let pendingPurgeDisabled = purgeDisabled
+  const batchId = createId()
+  const before = inspectContextStats(visible, session.compactions, session.compactionsUpdatedAt)
+  let expectedSpans = session.compactions
+  const unresolved = new Map<CompactionTarget, CompactionFailure['reason']>(
+    initialTargets.map((target) => [target, 'cancelled'])
+  )
+  recordAppLog('info', 'chat.compaction', JSON.stringify({
+    event: 'start', batch: batchId, source, retryOnly, total, estimatedHistory: before.estimatedProjectedTokens,
+  }))
   const errorBox: { first: { status?: number; message: string } | null } = { first: null }
 
   const updateProgress = () => {
@@ -2840,8 +2854,9 @@ export const compactSession = async (
       let handledBySplit = false
       let chunkSucceeded = false
       let lastError: unknown = null
+      let attempts = 0
 
-      const liveSpans = pendingPurgeDisabled
+      const liveSpans = purgeDisabled
         ? get().sessionCache[sessionId]?.compactions?.filter((item) => !item.disabled)
         : get().sessionCache[sessionId]?.compactions
       const livePrev = rawTarget.strippedPreviousSummaries
@@ -2861,6 +2876,7 @@ export const compactSession = async (
           }
         }
         try {
+          attempts += 1
           const span = await generateCompactionSpan(target, source, controller.signal, (file) =>
             readAttachmentTextForCompaction(sessionId, file)
           )
@@ -2871,12 +2887,26 @@ export const compactSession = async (
           ) {
             return
           }
-          const doPurge = pendingPurgeDisabled
-          pendingPurgeDisabled = false
-          updateSession(sessionId, (current) =>
-            upsertCompactionSpan(current, span, { purgeDisabled: doPurge })
-          )
+          const current = getSession(sessionId)
+          if (!current || !isCurrentCompactionTarget(target, getVisibleMessages(current), branch, current, expectedSpans)) {
+            sourceChanged = true
+            controller.abort()
+            return
+          }
+          const replacedMessageIds = purgeDisabled
+            ? new Set(target.rounds.flatMap(([user, answer]) => [user.id, answer.id])) : undefined
+          updateSession(sessionId, (latest) => {
+            const next = upsertCompactionSpan(latest, span, { replacedMessageIds })
+            expectedSpans = next.compactions
+            return next
+          })
+          unresolved.delete(rawTarget)
           persist(sessionId)
+          recordAppLog('info', 'chat.compaction', JSON.stringify({
+            event: 'accepted', batch: batchId, start: target.startRoundNumber, end: target.endRoundNumber,
+            original: target.originalTokensEstimate, summary: span.summaryTokensEstimate,
+            wrapped: estimateWrappedSummary(span, target), attempts,
+          }))
           succeeded += 1
           chunkSucceeded = true
           break
@@ -2895,12 +2925,9 @@ export const compactSession = async (
             }
             if (!circuitBroken) {
               circuitBroken = true
-              recordAppLog(
-                'error',
-                'chat.compaction',
-                `compaction (${source}) circuit breaker tripped (HTTP ${breakerStatus}) for session ${sessionId}`,
-                error instanceof Error ? error.message : String(error)
-              )
+              recordAppLog('error', 'chat.compaction', JSON.stringify({
+                event: 'halt', batch: batchId, status: breakerStatus,
+              }))
               controller.abort()
             }
             break
@@ -2911,6 +2938,10 @@ export const compactSession = async (
           if (tooLargeStatus !== null) {
             const parts = splitCompactionTarget(target)
             if (parts) {
+              unresolved.delete(rawTarget)
+              for (const part of parts) {
+                unresolved.set(part, 'cancelled')
+              }
               queue.unshift(parts[0], parts[1])
               total += 1
               handledBySplit = true
@@ -2918,11 +2949,10 @@ export const compactSession = async (
               break
             }
             if (!target.strippedPreviousSummaries && target.previousSummaries.length > 0) {
-              queue.unshift({
-                ...target,
-                previousSummaries: [],
-                strippedPreviousSummaries: true,
-              })
+              const stripped = { ...target, previousSummaries: [], strippedPreviousSummaries: true }
+              unresolved.delete(rawTarget)
+              unresolved.set(stripped, 'cancelled')
+              queue.unshift(stripped)
               handledBySplit = true
               break
             }
@@ -2955,12 +2985,12 @@ export const compactSession = async (
         if (!errorBox.first) {
           errorBox.first = info
         }
-        recordAppLog(
-          'error',
-          'chat.compaction',
-          `compaction (${source}) rounds ${target.startRoundNumber}-${target.endRoundNumber} failed for session ${sessionId}`,
-          lastError instanceof Error ? lastError.message : String(lastError)
-        )
+        const reason = lastError instanceof CompactionRejected ? lastError.reason : 'request'
+        unresolved.set(rawTarget, reason)
+        recordAppLog('warn', 'chat.compaction', JSON.stringify({
+          event: 'retained', batch: batchId, start: target.startRoundNumber, end: target.endRoundNumber,
+          reason, status: info.status, attempts,
+        }))
       }
       completed += 1
       if (!controller.signal.aborted) {
@@ -2993,11 +3023,33 @@ export const compactSession = async (
       await Promise.all(Array.from({ length: workerCount }, () => runWorker()))
     }
 
-    const userAborted = controller.signal.aborted && !circuitBroken
+    const userAborted = controller.signal.aborted && !circuitBroken && !sourceChanged
+    const failures: CompactionFailure[] = Array.from(unresolved, ([target, reason]) => ({
+      startMessageId: target.startMessageId,
+      endMessageId: target.endMessageId,
+      reason: reason !== 'cancelled' ? reason : sourceChanged ? 'changed' : circuitBroken ? 'request' : reason,
+    }))
+    const latest = getSession(sessionId)
+    if (latest && !get().importingHistory && !deletingSessions.has(sessionId)) {
+      const after = inspectContextStats(visible, latest.compactions, latest.compactionsUpdatedAt)
+      const report = {
+        id: batchId, before: before.estimatedProjectedTokens, after: after.estimatedProjectedTokens,
+        total, succeeded, failures, endMessageId: visible.at(-1)?.id ?? initialTargets[0].endMessageId,
+      }
+      if (getVisibleMessages(latest).some((message) => message.id === report.endMessageId)) {
+        updateSession(sessionId, (item) => ({ ...item, compactionReport: report }))
+        persist(sessionId)
+      }
+      recordAppLog('info', 'chat.compaction', JSON.stringify({
+        event: 'end', batch: batchId, total, succeeded, retained: failures.length,
+        before: report.before, after: report.after, rawRounds: after.uncompactedCount,
+        coveredRounds: after.totalRounds - after.uncompactedCount, userAborted,
+      }))
+    }
     if (userAborted) {
       return { status: 'aborted', succeeded, failed, total }
     }
-    if (succeeded > 0 && failed === 0 && !circuitBroken) {
+    if (succeeded > 0 && failures.length === 0) {
       return { status: 'success', succeeded, failed: 0, total }
     }
     if (succeeded > 0) {
@@ -3037,6 +3089,9 @@ export const updateCompactionSummary = (
   summary: string,
   title?: string
 ): void => {
+  if (get().importingHistory) {
+    return
+  }
   const cleaned = summary.trim()
   if (!cleaned) {
     return
@@ -3069,12 +3124,18 @@ export const updateCompactionSummary = (
 
 /** 软停用某条剧情记忆折叠（仅标记不使用，不真删除，原对话恢复进入上下文且随时可重新启用） */
 export const deleteCompactionSpan = (sessionId: string, spanId: string): void => {
+  if (get().importingHistory) {
+    return
+  }
   updateSession(sessionId, (session) => disableCompactionSpan(session, spanId))
   persist(sessionId)
 }
 
 /** 软停用单个会话的全部启用记忆块（不真删除、重启不丢失；同时暂停本会话自动压缩） */
 export const clearSessionCompactions = (sessionId: string): number => {
+  if (get().importingHistory) {
+    return 0
+  }
   stopCompaction(sessionId)
   const activeCount =
     get().sessionCache[sessionId]?.compactions?.filter((span) => !span.disabled).length ?? 0
@@ -3088,6 +3149,9 @@ export const clearSessionCompactions = (sessionId: string): number => {
 
 /** 一键重新启用会话内所有被软停用的记忆块（持久保存，跨重启/低端机杀后台依然秒恢复） */
 export const restoreDisabledCompactions = (sessionId: string): number => {
+  if (get().importingHistory) {
+    return 0
+  }
   const disabledCount =
     get().sessionCache[sessionId]?.compactions?.filter((span) => span.disabled).length ?? 0
   if (disabledCount === 0) {
@@ -3121,6 +3185,9 @@ export const startHandoffSession = (sessionId: string): boolean => {
 
 /** 设置当前会话是否开启发送前自动上下文压缩（默认关闭；显式开启时同步打开全局允许开关） */
 export const setSessionAutoCompact = (sessionId: string, enabled: boolean): void => {
+  if (get().importingHistory) {
+    return
+  }
   if (enabled && !useSettings.getState().autoCompactEnabled) {
     setAutoCompactEnabled(true)
   }
@@ -3130,57 +3197,43 @@ export const setSessionAutoCompact = (sessionId: string, enabled: boolean): void
   persist(sessionId)
 }
 
-/** 全局关闭所有会话的自动上下文压缩（含所有未加载进内存的历史会话） */
-export const disableAllAutoCompact = async (): Promise<number> => {
+// 列表级操作也要更新尚未落盘的快照，否则稍后的写入重试会把停用状态撤回。
+const updateAllCompactions = async (update: (session: Session) => Session | null): Promise<number> => {
+  if (get().importingHistory) {
+    return 0
+  }
   setAutoCompactEnabled(false)
   for (const controller of compactionControllers.values()) {
     controller.abort()
   }
+  sessionWrites.transformPending(update)
   set((state) => {
     let changed = false
-    const nextCache: Record<string, Session> = {}
+    const nextCache = { ...state.sessionCache }
     for (const [id, session] of Object.entries(state.sessionCache)) {
-      if (session.autoCompact) {
-        nextCache[id] = { ...session, autoCompact: false }
+      const next = update(session)
+      if (next) {
+        nextCache[id] = next
         changed = true
-      } else {
-        nextCache[id] = session
       }
     }
     return changed ? { sessionCache: nextCache } : state
   })
-  const updatedIds = await db.bulkUpdateSessions((session) =>
-    session.autoCompact ? { ...session, autoCompact: false } : null
-  )
+  const updatedIds = await db.bulkUpdateSessions(update)
   return updatedIds.length
 }
 
-/** 一键停用全部会话的历史压缩记忆并关闭自动压缩（软停用不真删除，原始聊天记录 100% 恢复进入上下文） */
-export const clearAllHistoryCompactions = async (): Promise<number> => {
-  setAutoCompactEnabled(false)
-  for (const controller of compactionControllers.values()) {
-    controller.abort()
-  }
+/** 全局关闭所有会话的自动上下文压缩（含所有未加载进内存的历史会话） */
+export const disableAllAutoCompact = () =>
+  updateAllCompactions((session) => session.autoCompact ? { ...session, autoCompact: false } : null)
+
+/** 停用历史记忆并关闭自动压缩，保留原始聊天记录及可恢复的记忆。 */
+export const clearAllHistoryCompactions = () => {
   const now = Date.now()
-  set((state) => {
-    let changed = false
-    const nextCache: Record<string, Session> = {}
-    for (const [id, session] of Object.entries(state.sessionCache)) {
-      const hasActiveSpans = Boolean(session.compactions?.some((span) => !span.disabled))
-      if (session.autoCompact || hasActiveSpans) {
-        nextCache[id] = disableAllCompactions(session, now)
-        changed = true
-      } else {
-        nextCache[id] = session
-      }
-    }
-    return changed ? { sessionCache: nextCache } : state
+  return updateAllCompactions((session) => {
+    const next = disableAllCompactions(session, now)
+    return next === session ? null : next
   })
-  const updatedIds = await db.bulkUpdateSessions((session) => {
-    const hasActiveSpans = Boolean(session.compactions?.some((span) => !span.disabled))
-    return session.autoCompact || hasActiveSpans ? disableAllCompactions(session, now) : null
-  })
-  return updatedIds.length
 }
 
 export const inspectAllSessionsCompaction = () => db.inspectAllSessionsCompaction()

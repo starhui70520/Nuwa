@@ -176,10 +176,10 @@ export const getActiveOpenAIBaseUrl = (): string => {
  */
 export const getActiveFileProviderScope = (): string => {
   if (isUsingDeepSeekAccount()) {
-    return 'deepseek-account'
+    return `deepseek-account:${shortHash(getActiveSecret())}`
   }
   if (isUsingRankAIFree()) {
-    return `rankai-free:${shortHash(getActiveSecret())}`
+    return `rankai-free:${shortHash(String(useSettings.getState().rcUser?.id))}:${shortHash(getActiveSecret())}`
   }
   const { apiProtocol, apiBaseUrl } = useSettings.getState()
   const baseKey = normalizeCacheKey(apiBaseUrl || DEFAULT_API_ORIGIN)
@@ -190,23 +190,18 @@ export const getActiveFileProviderScope = (): string => {
 /** 判断附件已保存的 serverId 是否归属于当前生效的渠道与账号。 */
 export const isServerIdUsableForCurrentScope = (
   serverId: string | null,
-  serverIdScope?: string
+  serverIdScope?: string,
+  expiresAt?: number
 ): boolean => {
-  if (!serverId) {
+  if (!serverId?.trim() || (expiresAt !== undefined && expiresAt <= Date.now())) {
     return false
   }
   const currentScope = getActiveFileProviderScope()
   if (serverIdScope) {
     return serverIdScope === currentScope
   }
-  // 兼容历史已保存但无 scope 字段的附件：仅在 DeepSeek 官方账号或 DeepSeek 官方地址下直接复用
-  if (isUsingDeepSeekAccount()) {
-    return true
-  }
-  if (isUsingRankAIFree()) {
-    return false
-  }
-  return isDeepSeekOfficialHost(useSettings.getState().apiBaseUrl || DEFAULT_API_ORIGIN)
+  // 无账号绑定的历史 ID 不能跨账号猜测复用，改由本地原件补传。
+  return false
 }
 
 export const getOpenAIFileCapability = (baseUrl = getActiveOpenAIBaseUrl()): OpenAIFileCapability => {
@@ -250,7 +245,7 @@ export const clearOpenAIFileCapability = (baseUrl?: string): void => {
 
 /** 判断 POST /files 错误是否表明该端点本身未实现或不支持 OpenAI Files API */
 export const isOpenAIFilesEndpointUnsupportedError = (error: unknown): boolean => {
-  if (!(error instanceof ApiError)) {
+  if (!(error instanceof ApiError) || error.localMessage || error.status === 413 || getFileErrorCode(error)) {
     return false
   }
   if (error.status === 404 || error.status === 405 || error.status === 501) {

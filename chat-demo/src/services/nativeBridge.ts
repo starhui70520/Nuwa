@@ -4,13 +4,15 @@ export type DeepSeekMigrationPlugin = {
   openExportBrowser: (options?: {
     clearSession?: boolean
     forceReExport?: boolean
-  }) => Promise<{ filePath?: string; fileName?: string } | undefined>
-  consumePendingExport: () => Promise<{
+  }) => Promise<{ filePath?: string; fileName?: string; exportId?: string } | undefined>
+  consumePendingExport: (options?: { excludeExportIds?: string[] }) => Promise<{
     hasPending: boolean
     filePath?: string
     fileName?: string
+    exportId?: string
   }>
-  clearPendingExport: () => Promise<void>
+  clearPendingExport: (options: { filePath: string; exportId?: string }) =>
+    Promise<{ cleared: boolean; hasPending?: boolean } | undefined>
   startPlatformAuth: () => Promise<{ token?: string; accountLabel?: string | null } | undefined>
   consumePendingPlatformAuth: () => Promise<{
     hasPending: boolean
@@ -36,8 +38,8 @@ export type DeepSeekMigrationPlugin = {
   setSystemBarsStyle: (options: { dark: boolean }) => Promise<void>
   setStreamKeepAlive: (options: { active: boolean }) => Promise<void>
   vaultSaveSession: (options: { id: string; json: string }) => Promise<void>
-  vaultDeleteSession: (options: { id: string }) => Promise<void>
-  vaultClearSessions: () => Promise<void>
+  vaultDeleteSession: (options: { id: string }) => Promise<{ deleted: boolean } | undefined>
+  vaultClearSessions: () => Promise<{ deleted: boolean } | undefined>
   vaultListSessionIds: () => Promise<{ ids: string[] }>
   vaultReadSession: (options: { id: string }) => Promise<{ json?: string }>
   getSpeechEngineInfo: () => Promise<{
@@ -149,21 +151,14 @@ export const deleteSessionFromNativeVault = async (id: string): Promise<void> =>
   if (!isNativeAndroid() || !id) {
     return
   }
-  try {
-    await DeepSeekMigration.vaultDeleteSession({ id })
-  } catch {
-    // 忽略低版本壳未实现或 I/O 异常
+  if (!(await DeepSeekMigration.vaultDeleteSession({ id }))?.deleted) {
+    throw new Error('Native vault deletion was not confirmed')
   }
 }
 
 export const clearNativeVaultSessions = async (): Promise<void> => {
-  if (!isNativeAndroid()) {
-    return
-  }
-  try {
-    await DeepSeekMigration.vaultClearSessions()
-  } catch {
-    // 忽略低版本壳未实现或 I/O 异常
+  if (isNativeAndroid() && !(await DeepSeekMigration.vaultClearSessions())?.deleted) {
+    throw new Error('Native vault cleanup was not confirmed')
   }
 }
 

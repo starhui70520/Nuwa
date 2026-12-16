@@ -3,7 +3,6 @@ package com.rankchord.nuwa;
 import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.content.Intent;
-import android.content.SharedPreferences;
 import android.graphics.Color;
 import android.net.Uri;
 import android.os.Bundle;
@@ -479,10 +478,7 @@ public class MigrationWebViewActivity extends Activity {
 
     private void downloadHttpFile(String urlStr, String userAgent, String fileName) {
         final int maxAttempts = 3;
-        File partFile = new File(getFilesDir(), "pending_migration.zip.part");
-        File outFile = new File(getFilesDir(), "pending_migration.zip");
-        //noinspection ResultOfMethodCallIgnored
-        partFile.delete();
+        File partFile = PendingMigrationExports.staging(this);
 
         Exception lastError = null;
         for (int attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -605,19 +601,11 @@ public class MigrationWebViewActivity extends Activity {
                     throw new java.io.IOException("导出包校验不完整");
                 }
 
-                logZipSummary(partFile);
-                if (outFile.exists()) {
-                    //noinspection ResultOfMethodCallIgnored
-                    outFile.delete();
-                }
-                if (!partFile.renameTo(outFile)) {
-                    throw new java.io.IOException("保存导出包失败");
-                }
-                finishWithFile(outFile, fileName);
+                finishWithFile(partFile, fileName);
                 return;
             } catch (Exception e) {
                 lastError = e;
-                Log.e(TAG, "downloadHttpFile attempt " + attempt + " failed: " + e.getMessage(), e);
+                Log.e(TAG, "downloadHttpFile attempt " + attempt + " failed");
                 if (attempt < maxAttempts) {
                     final int nextAttempt = attempt + 1;
                     runOnUiThread(() -> {
@@ -655,29 +643,8 @@ public class MigrationWebViewActivity extends Activity {
         try (java.util.zip.ZipFile zf = new java.util.zip.ZipFile(file)) {
             return zf.size() > 0;
         } catch (Exception e) {
-            Log.e(TAG, "isZipComplete check failed: " + e.getMessage());
+            Log.e(TAG, "ZIP completeness check failed");
             return false;
-        }
-    }
-
-    private static void logZipSummary(File file) {
-        try (java.util.zip.ZipFile zf = new java.util.zip.ZipFile(file)) {
-            java.util.Enumeration<? extends java.util.zip.ZipEntry> entries = zf.entries();
-            StringBuilder sb = new StringBuilder();
-            int total = 0;
-            while (entries.hasMoreElements()) {
-                java.util.zip.ZipEntry e = entries.nextElement();
-                if (total < 6) {
-                    if (total > 0) {
-                        sb.append(", ");
-                    }
-                    sb.append(e.getName()).append("(").append(e.getSize()).append(")");
-                }
-                total++;
-            }
-            Log.d(TAG, "ZIP summary: total=" + total + " first=[" + sb + "]");
-        } catch (Exception e) {
-            Log.e(TAG, "logZipSummary failed: " + e.getMessage());
         }
     }
 
@@ -721,7 +688,7 @@ public class MigrationWebViewActivity extends Activity {
 
         @JavascriptInterface
         public void onStep(String msg) {
-            Log.d(TAG, "AutoExport step: " + msg);
+            Log.d(TAG, "AutoExport step");
         }
 
         @JavascriptInterface
@@ -755,13 +722,13 @@ public class MigrationWebViewActivity extends Activity {
                     );
                     return;
                 }
-                File outFile = new File(getFilesDir(), "pending_migration.zip");
+                File outFile = PendingMigrationExports.staging(MigrationWebViewActivity.this);
                 try (FileOutputStream out = new FileOutputStream(outFile)) {
                     out.write(bytes);
                 }
                 finishWithFile(outFile, fileName);
             } catch (Exception e) {
-                Log.e(TAG, "onBlobDownloaded failed", e);
+                Log.e(TAG, "onBlobDownloaded failed");
                 runOnUiThread(() ->
                     Toast.makeText(MigrationWebViewActivity.this, "解析导出包失败", Toast.LENGTH_LONG).show()
                 );
@@ -776,18 +743,15 @@ public class MigrationWebViewActivity extends Activity {
         }
     }
 
-    private synchronized void finishWithFile(File file, String fileName) {
+    private synchronized void finishWithFile(File part, String fileName) throws java.io.IOException {
         if (completed) {
+            // This attempt lost to another download. It owns only its own staging file.
+            //noinspection ResultOfMethodCallIgnored
+            part.delete();
             return;
         }
+        File file = PendingMigrationExports.publish(this, part, fileName);
         completed = true;
-        // 持久化待导入标记，避免系统回收或重启 MainActivity 时丢失回调
-        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
-        prefs.edit()
-            .putString(KEY_PENDING_PATH, file.getAbsolutePath())
-            .putString(KEY_PENDING_NAME, fileName)
-            .apply();
-
         Intent result = new Intent();
         result.putExtra(EXTRA_FILE_PATH, file.getAbsolutePath());
         result.putExtra(EXTRA_FILE_NAME, fileName);

@@ -230,10 +230,10 @@ export const buildOpenAIChatBody = (
 }
 
 const toStopReason = (finishReason: string | null | undefined): StopReason => {
-  if (finishReason === 'length') {
+  if (finishReason === 'length' || finishReason === 'max_tokens' || finishReason === 'max_output_tokens') {
     return 'max_tokens'
   }
-  if (finishReason === 'content_filter') {
+  if (finishReason === 'content_filter' || finishReason === 'refusal' || finishReason === 'safety') {
     return 'refusal'
   }
   return 'end_turn'
@@ -390,9 +390,11 @@ const parseOpenAIAnnotation = (item: OpenAIAnnotation): OpenAITextAnnotation | n
 export async function* parseOpenAIStream(
   body: ReadableStream<Uint8Array>,
   signal: AbortSignal,
-  createStreamError: (message: string) => Error
+  createStreamError: (message: string) => Error,
+  requireExplicitFinish = false
 ): AsyncGenerator<MessageStreamEvent> {
   let started = false
+  let receivedDone = false
   let blockIndex = 0
   let thinkingIndex: number | null = null
   let textIndex: number | null = null
@@ -471,7 +473,8 @@ export async function* parseOpenAIStream(
   }
 
   for await (const { event: eventName, data } of readServerSentEvents(body, signal)) {
-    if (data === '[DONE]') {
+    if (data.trim() === '[DONE]') {
+      receivedDone = true
       break
     }
     let chunk: OpenAIChunk
@@ -480,6 +483,9 @@ export async function* parseOpenAIStream(
     } catch {
       if (eventName === 'error') {
         throw createStreamError(data)
+      }
+      if (requireExplicitFinish && data.trim()) {
+        throw new Error('Malformed compaction stream')
       }
       continue
     }
@@ -580,6 +586,11 @@ export async function* parseOpenAIStream(
     }
   }
 
+  // 网络正常 EOF 也可能丢失末帧，不能凭已有正文伪造成功结束。压缩还需要明确的完成原因。
+  if (!started || (!finishReason && !receivedDone) ||
+    (requireExplicitFinish && finishReason !== 'stop' && toStopReason(finishReason) === 'end_turn')) {
+    throw new Error('Incomplete OpenAI stream')
+  }
   yield* closeThinking()
   yield* closeText()
 

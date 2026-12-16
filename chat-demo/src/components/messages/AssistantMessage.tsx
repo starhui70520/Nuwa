@@ -4,8 +4,8 @@ import { memo, useEffect } from 'react'
 import { isLowPerfDevice } from '../../app/devicePerf.js'
 import { IconRefreshOutline16, IconWarningOutline16 } from '../base/icons.js'
 import { describeReply } from '../../services/chat/describe.js'
-import { canContinueReply } from '../../services/chat/reply.js'
-import { continueReply, regenerateReply, useChatStore } from '../../services/chat/store.js'
+import { canContinueReply, isUsableReply } from '../../services/chat/reply.js'
+import { continueReply, regenerateReply, restoreExcludedImages, useChatStore } from '../../services/chat/store.js'
 import { prewarmExternalUrls } from '../../services/externalLink.js'
 import { stopReadAloud } from '../../services/speech/readAloud.js'
 import type { AssistantMessage as AssistantMessageType } from '../../services/chat/types.js'
@@ -60,6 +60,9 @@ export const AssistantMessage = memo(function AssistantMessage({
   const copyText = responseText || notice?.text
   const compactProgress = useChatStore((state) =>
     streaming ? state.compacting[sessionId] : undefined
+  )
+  const hasExcludedImages = useChatStore((state) =>
+    Boolean(message.omittedHistoryFiles && state.sessionCache[sessionId]?.excludedHistoryImages?.length)
   )
   const compactingBeforeReply = Boolean(compactProgress) && !answer
   const waiting =
@@ -163,6 +166,26 @@ export const AssistantMessage = memo(function AssistantMessage({
                   {t('topUp')}
                 </a>
               </>
+            ) : null}
+          </span>
+        </div>
+      ) : null}
+      {!streaming && !isUsableReply(message) ? (
+        <div className={styles.notice}>{t('replyNotReplayed')}</div>
+      ) : null}
+      {!streaming && message.omittedHistoryFiles ? (
+        <div className={styles.notice}>
+          <span>
+            {t('historyFilesOmitted', { count: message.omittedHistoryFiles })}
+            {hasExcludedImages ? (
+              <button
+                type="button"
+                className={styles.noticeAction}
+                disabled={busy}
+                onClick={() => restoreExcludedImages(sessionId)}
+              >
+                {t('restoreExcludedImages')}
+              </button>
             ) : null}
           </span>
         </div>

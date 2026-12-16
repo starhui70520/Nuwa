@@ -5,10 +5,11 @@ import { classifyApiError, getUploadErrorInfo, isRetryableApiError } from './api
 import {
   canInlineTextFile,
   getActiveFileProviderScope,
+  getActiveOpenAIBaseUrl,
   isOpenAIFilesEndpointUnsupportedError,
   setOpenAIFileCapability,
 } from './api/openaiFiles.js'
-import type { FilePurpose } from './api/types.js'
+import type { FilePurpose, FileObject } from './api/types.js'
 import { recordAppLog } from './errorLog.js'
 import { isUsingDeepSeekAccount, isUsingRankAIFree, useSettings } from './settings.js'
 import { ACCEPT_FILE_EXTS } from './uploadExts.js'
@@ -44,20 +45,65 @@ export const getUploadPurpose = (name: string, isImage: boolean): FilePurpose | 
   return LAYOUT_RECOGNITION_EXTS.has(getFileExt(name)) ? 'rich_layout_recognition' : 'user_data'
 }
 
-/** 文件允许的最大体积（MB），按上传时的 purpose 区分 */
-const getMaxSizeMB = (file: File) =>
-  getUploadPurpose(file.name, isImage(resolveMimeType(file))) === 'user_data'
-    ? MAX_USER_DATA_SIZE_MB
-    : MAX_SIZE_MB
+export const RANKAI_DOCUMENT_MIB = 50
+export const RANKAI_IMAGE_MIB = 20
+
+export const usesRankAIFilePolicy = (): boolean => {
+  if (isUsingRankAIFree()) {
+    return true
+  }
+  if (isUsingDeepSeekAccount() || useSettings.getState().apiProtocol !== 'openai') {
+    return false
+  }
+  try {
+    const url = new URL(getActiveOpenAIBaseUrl())
+    return url.origin === 'https://api.rankai.rankchord.com' && !url.username && !url.password
+  } catch {
+    return false
+  }
+}
+
+export const fileLimitMiB = (name: string, image: boolean): number => {
+  if (!image && usesRankAIFilePolicy()) {
+    return RANKAI_DOCUMENT_MIB
+  }
+  return getUploadPurpose(name, image) === 'user_data' ? MAX_USER_DATA_SIZE_MB : MAX_SIZE_MB
+}
+
+export const fileSizeError = (
+  name: string,
+  image: boolean,
+  bytes: number,
+  stage: 'source' | 'upload' = 'source'
+): TranslationMessage | null => {
+  // 先允许选取可缩放的原图，再按实际投递给 RankAI 的文件字节数校验。
+  const limit = image && stage === 'upload' && usesRankAIFilePolicy()
+    ? RANKAI_IMAGE_MIB
+    : fileLimitMiB(name, image)
+  return bytes > limit * 1024 * 1024 ? { key: 'uploadMaxMBSize', params: { size: limit } } : null
+}
+
+export const fileExpiry = (raw: FileObject['expires_at']): number | undefined => {
+  if (raw === null || raw === undefined || raw === '') {
+    return undefined
+  }
+  const value = typeof raw === 'number' ? raw : Number(raw)
+  const ms = Number.isFinite(value)
+    ? value < 1e12 ? value * 1000 : value
+    : typeof raw === 'string' ? Date.parse(raw) : NaN
+  return Number.isFinite(ms) && ms > 0 ? ms : undefined
+}
 
 /** 添加前校验：格式 → 大小 → 数量，任一不满足即整批不添加 */
 export const validateFiles = (files: File[], currentCount: number): TranslationMessage | null => {
   if (files.some((file) => !isAcceptedExt(file.name))) {
     return { key: 'uploadUnsupportedFormat' }
   }
-  const oversized = files.find((file) => file.size > getMaxSizeMB(file) * 1024 * 1024)
-  if (oversized) {
-    return { key: 'uploadMaxMBSize', params: { size: getMaxSizeMB(oversized) } }
+  for (const file of files) {
+    const error = fileSizeError(file.name, isImage(resolveMimeType(file)), file.size)
+    if (error) {
+      return error
+    }
   }
   if (currentCount + files.length > MAX_COUNT) {
     return { key: 'uploadMaxFiles', params: { count: MAX_COUNT } }
@@ -70,6 +116,9 @@ export const validateFiles = (files: File[], currentCount: number): TranslationM
  * 服务端原文多为英文且较长，不直接展示。
  */
 export const describeUploadError = (error: unknown): TranslationMessage => {
+  if (error instanceof ApiError && error.localMessage) {
+    return error.localMessage
+  }
   if (classifyApiError(error) === 'serverBusy') {
     return { key: 'uploadServerBusy' }
   }
@@ -309,21 +358,38 @@ const enqueueUpload = (
   file: Blob,
   name: string,
   isImage: boolean,
-  signal: AbortSignal
+  signal: AbortSignal,
+  scope: string
 ) =>
-  new Promise<string>((resolve, reject) => {
+  new Promise<FileObject>((resolve, reject) => {
     queue.push(async () => {
       if (signal.aborted) {
         reject(signal.reason)
         return
       }
       try {
+        const validate = (size: number, stage: 'source' | 'upload') => {
+          if (scope !== getActiveFileProviderScope()) {
+            throw new ApiError('protocol', { key: 'attachmentScopeChanged' })
+          }
+          const error = fileSizeError(name, isImage, size, stage)
+          if (error) {
+            throw new ApiError('protocol', error, 413)
+          }
+        }
+        validate(file.size, 'source')
         const body = isImage
           ? await normalizeImageForUpload(file, name)
           : file instanceof File
             ? file
             : new File([file], name, { type: file.type })
-        resolve((await uploadFile(apiKey, body, getUploadPurpose(body.name, isImage), signal)).id)
+        validate(body.size, 'upload')
+        const uploaded = await uploadFile(apiKey, body, getUploadPurpose(body.name, isImage), signal)
+        validate(body.size, 'upload')
+        if (!uploaded.id?.trim()) {
+          throw new ApiError('protocol', { key: 'uploadFileStatusFailed' })
+        }
+        resolve(uploaded)
       } catch (error) {
         reject(error)
       }
@@ -338,7 +404,7 @@ const enqueueUpload = (
  */
 export type UploadTask =
   | { status: 'uploading' }
-  | { status: 'done'; serverId: string | null; serverIdScope?: string; inlineFallback?: boolean }
+  | { status: 'done'; serverId: string | null; serverIdScope?: string; expiresAt?: number; inlineFallback?: boolean }
   | { status: 'error'; error: TranslationMessage; retryable: boolean }
 
 type UploadState = { tasks: Record<string, UploadTask> }
@@ -352,7 +418,7 @@ const setTask = (id: string, task: UploadTask | null) =>
       : Object.fromEntries(Object.entries(state.tasks).filter(([key]) => key !== id)),
   }))
 
-const pending = new Map<string, { promise: Promise<string>; controller: AbortController }>()
+const pending = new Map<string, { promise: Promise<string>; controller: AbortController; scope: string }>()
 
 const isOpenAIUploadActive = () =>
   isUsingRankAIFree() ||
@@ -367,24 +433,31 @@ export const uploadAttachment = (
   isImage: boolean
 ): Promise<string> => {
   const current = pending.get(id)
-  if (current) {
+  const uploadScope = getActiveFileProviderScope()
+  if (current?.scope === uploadScope && !current.controller.signal.aborted) {
     return current.promise
   }
+  current?.controller.abort()
   const controller = new AbortController()
-  const uploadScope = getActiveFileProviderScope()
   const openAIActive = isOpenAIUploadActive()
   setTask(id, { status: 'uploading' })
-  const promise = enqueueUpload(apiKey, blob, name, isImage, controller.signal)
-    .then((serverId) => {
-      setTask(id, { status: 'done', serverId, serverIdScope: uploadScope })
+  const promise = enqueueUpload(apiKey, blob, name, isImage, controller.signal, uploadScope)
+    .then((uploaded) => {
+      if (controller.signal.aborted) {
+        throw controller.signal.reason
+      }
+      const serverId = uploaded.id
+      setTask(id, { status: 'done', serverId, serverIdScope: uploadScope, expiresAt: fileExpiry(uploaded.expires_at) })
       return serverId
     })
     .catch((error: unknown) => {
       if (controller.signal.aborted) {
-        setTask(id, null)
+        if (pending.get(id)?.controller === controller) {
+          setTask(id, null)
+        }
         throw error
       }
-      if (openAIActive && isOpenAIFilesEndpointUnsupportedError(error)) {
+      if (openAIActive && uploadScope === getActiveFileProviderScope() && isOpenAIFilesEndpointUnsupportedError(error)) {
         setOpenAIFileCapability('unsupported')
         // 图片或 ≤200KB 纯文本/代码文件无缝降级为本地内联模式，不打断用户发送
         if (isImage || canInlineTextFile(name, blob.size)) {
@@ -404,8 +477,7 @@ export const uploadAttachment = (
         throw wrapped
       }
       if (!(error instanceof ApiError)) {
-        const msg = error instanceof Error ? `${error.name}: ${error.message}` : String(error)
-        recordAppLog('error', 'attachment.upload', `Upload failed (${name})`, msg)
+        recordAppLog('error', 'attachment.upload', 'Upload failed')
       }
       setTask(id, {
         status: 'error',
@@ -420,8 +492,12 @@ export const uploadAttachment = (
       }
       throw error
     })
-    .finally(() => pending.delete(id))
-  pending.set(id, { promise, controller })
+    .finally(() => {
+      if (pending.get(id)?.controller === controller) {
+        pending.delete(id)
+      }
+    })
+  pending.set(id, { promise, controller, scope: uploadScope })
   return promise
 }
 

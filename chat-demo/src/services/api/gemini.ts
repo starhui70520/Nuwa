@@ -480,6 +480,9 @@ export async function* parseGeminiStream(
     }
   }
 
+  if (!started || (!finishReason && !blockReason)) {
+    throw new Error('Incomplete Gemini stream')
+  }
   yield* closeThinking()
   yield* closeText()
 

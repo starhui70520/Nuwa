@@ -60,16 +60,16 @@ export type FileErrorCode = 'fileIdMissing' | 'fileDataMissing' | 'invalidFileId
 /** 400 只带 message 文本，按文案前缀区分；顺序无关，互不重叠 */
 const FILE_ERROR_PATTERNS: ReadonlyArray<readonly [FileErrorCode, RegExp]> = [
   ['fileIdMissing', /file_ids? do(?:es)? not exist or (?:are|is) not created under your account/i],
-  ['fileDataMissing', /file data not found for file_id|file_id.*not found/i],
+  ['fileDataMissing', /file data not found for file_id|file_id.*(?:not found|does not exist)|\bfile (?:has )?expired\b|(?:file_id|\bfile[-_ ](?:rk-|api-)?[\w-]+).*\bexpired\b|expired file(?:_| )id/i],
   ['invalidFileId', /(?:\.source)?\.?file_id[:\s]+invalid file_id|invalid file_id/i],
 ]
 
 /**
- * 只识别「附件 file_id 失效」这一类 400 / 422：服务端查不到文件、文件数据丢失、file_id 格式非法。
+ * 只识别「附件 file_id 失效」这一类 400 / 404 / 410 / 422：服务端查不到文件、文件数据丢失、file_id 格式非法。
  * 其余错误（限流、余额、purpose 不合规等）不在这里处理，保持原有失败提示。
  */
 export const getFileErrorCode = (error: unknown): FileErrorCode | null => {
-  if (!(error instanceof ApiError) || (error.status !== 400 && error.status !== 422)) {
+  if (!(error instanceof ApiError) || ![400, 404, 410, 422].includes(error.status ?? 0)) {
     return null
   }
   return FILE_ERROR_PATTERNS.find(([, pattern]) => pattern.test(error.message))?.[0] ?? null
@@ -77,7 +77,7 @@ export const getFileErrorCode = (error: unknown): FileErrorCode | null => {
 
 /** 从报错文案里取出服务端 file_id（兼容 DeepSeek file-api-、RankAI file-rk- 及 OpenAI file-），用于只重置真正失效的附件 */
 export const extractFileIds = (message: string): string[] => [
-  ...new Set(message.match(/file-(?:api|rk)-[\w-]+|\bfile-[a-zA-Z0-9_-]{12,}\b/g) ?? []),
+  ...new Set(message.match(/\bfile-[a-zA-Z0-9_-]+\b/g) ?? []),
 ]
 
 /** 上传失败里能识别出具体原因的情况；其余统一按「上传失败」处理 */

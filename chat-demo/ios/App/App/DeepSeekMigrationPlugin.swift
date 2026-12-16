@@ -200,7 +200,8 @@ public class DeepSeekMigrationPlugin: CAPPlugin, CAPBridgedPlugin {
             vc.modalPresentationStyle = .fullScreen
             vc.onResult = { filePath, fileName in
                 if let filePath {
-                    call.resolve(["filePath": filePath, "fileName": fileName ?? "deepseek_data.zip"])
+                    call.resolve(["filePath": filePath, "fileName": fileName ?? "deepseek_data.zip",
+                                  "exportId": URL(fileURLWithPath: filePath).lastPathComponent])
                 } else {
                     call.resolve()
                 }
@@ -209,28 +210,35 @@ public class DeepSeekMigrationPlugin: CAPPlugin, CAPBridgedPlugin {
         }
     }
 
-    /// 崩溃/重启兜底：读取持久化的待导入标记（对齐 Android SharedPreferences）。
+    /// 查询和清理均在主线程执行，原生回调与 focus 不会跨任务误删。
     @objc func consumePendingExport(_ call: CAPPluginCall) {
-        let defaults = UserDefaults.standard
-        let path = defaults.string(forKey: MigrationWebViewController.keyPendingPath)
-        let name = defaults.string(forKey: MigrationWebViewController.keyPendingName) ?? "deepseek_data.zip"
-        guard let path, FileManager.default.fileExists(atPath: path) else {
-            defaults.removeObject(forKey: MigrationWebViewController.keyPendingPath)
-            defaults.removeObject(forKey: MigrationWebViewController.keyPendingName)
-            call.resolve(["hasPending": false])
-            return
+        DispatchQueue.main.async {
+            do {
+                let excluded = Set(call.getArray("excludeExportIds", String.self) ?? [])
+                guard let file = try PendingMigrationExports.latest(excluding: excluded) else {
+                    call.resolve(["hasPending": false])
+                    return
+                }
+                call.resolve(["hasPending": true, "filePath": file.path,
+                              "fileName": PendingMigrationExports.displayName(file),
+                              "exportId": file.lastPathComponent])
+            } catch {
+                call.reject("PENDING_EXPORT_READ_FAILED")
+            }
         }
-        call.resolve(["hasPending": true, "filePath": path, "fileName": name])
     }
 
     @objc func clearPendingExport(_ call: CAPPluginCall) {
-        let defaults = UserDefaults.standard
-        if let path = defaults.string(forKey: MigrationWebViewController.keyPendingPath) {
-            try? FileManager.default.removeItem(atPath: path)
+        DispatchQueue.main.async {
+            do {
+                let cleared = try PendingMigrationExports.clear(
+                    id: call.getString("exportId"), expectedPath: call.getString("filePath"))
+                let hasPending = try PendingMigrationExports.latest() != nil
+                call.resolve(["cleared": cleared, "hasPending": hasPending])
+            } catch {
+                call.reject("PENDING_EXPORT_CLEANUP_FAILED")
+            }
         }
-        defaults.removeObject(forKey: MigrationWebViewController.keyPendingPath)
-        defaults.removeObject(forKey: MigrationWebViewController.keyPendingName)
-        call.resolve()
     }
 
     @objc func logoutPlatformAuth(_ call: CAPPluginCall) {

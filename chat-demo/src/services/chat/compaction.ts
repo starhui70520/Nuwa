@@ -1,10 +1,11 @@
 import { createId } from '../../utils/id.js'
 import { streamRankAICompaction } from '../api/client.js'
-import type { MessageParam } from '../api/types.js'
+import type { MessageParam, MessageStreamEvent, MessageUsage, StopReason } from '../api/types.js'
 import { RANKAI_MODEL } from '../settings.js'
 import { getContextRounds, getReplyText } from './reply.js'
 import type {
   AssistantMessage,
+  CompactionFailure,
   CompactionSource,
   CompactionSpan,
   FileAttachment,
@@ -152,7 +153,7 @@ const COMPACTION_SYSTEM_PROMPT_GENERAL = `你是一位严谨的对话上下文�
 4. 高信息密度：删去客套寒暄与重复解释，保留目标、已定结论、关键依据与待办事项。
 5. 直接输出整理后的正文，不要输出任何开场白或元解释。`
 
-/** 快速中英文 Token 估算（CJK 字符按 1.5 token、其余按 0.3 token 粗估） */
+/** 快速中英文 Token 估算（CJK 字符按 0.65 token、其余按 0.3 token 粗估） */
 export const estimateTextTokens = (text: string): number => {
   if (!text) {
     return 0
@@ -173,6 +174,15 @@ export const estimateTextTokens = (text: string): number => {
     }
   }
   return Math.max(1, Math.ceil(cjk * 0.65 + other * 0.3))
+}
+
+export const measuredInputTokens = (usage?: MessageUsage): number | undefined => {
+  if (!usage) {
+    return undefined
+  }
+  const total = (usage.input_tokens ?? 0) + (usage.cache_creation_input_tokens ?? 0)
+    + (usage.cache_read_input_tokens ?? 0)
+  return Number.isFinite(total) && total > 0 ? total : undefined
 }
 
 const estimateRoundTokens = ([user, reply]: [UserMessage, AssistantMessage]): number =>
@@ -300,23 +310,44 @@ const attachmentExtLower = (name: string): string => {
 }
 
 const attachmentDedupKey = (file: FileAttachment): string =>
-  `meta:${file.name.trim().toLowerCase()}:${file.size}`
+  file.serverId && file.serverIdScope && (!file.expiresAt || file.expiresAt > Date.now())
+    ? JSON.stringify([file.serverIdScope, file.serverId])
+    : 'local:' + file.id
 
 const isEligibleCarriedDoc = (file: FileAttachment, priority: number): boolean => {
+  if (!Number.isFinite(file.size) || file.size <= 0) {
+    return false
+  }
   const ext = attachmentExtLower(file.name)
   if (PLAIN_TEXT_DOC_EXTS.has(ext)) {
     const limit = priority >= 3 ? MAX_CARRIED_RULE_TEXT_DOC_BYTES : MAX_CARRIED_PLAIN_TEXT_DOC_BYTES
-    return file.size <= 0 || file.size <= limit
+    return file.size <= limit
   }
-  return file.size <= 0 || file.size <= MAX_CARRIED_RICH_DOC_BYTES
+  return file.size <= MAX_CARRIED_RICH_DOC_BYTES
 }
 
 export const selectCarriedAttachmentsBySpan = (
   rounds: [UserMessage, AssistantMessage][],
-  active: ResolvedCompaction[]
+  active: ResolvedCompaction[],
+  currentFiles: FileAttachment[] = []
 ): Map<number, FileAttachment[]> => {
   const result = new Map<number, FileAttachment[]>()
   if (active.length === 0 || rounds.length === 0) {return result}
+  const covered = new Uint8Array(rounds.length)
+  for (const span of active) {
+    covered.fill(1, span.startRoundIndex, span.endRoundIndex + 1)
+  }
+  // 保留本轮明确指定的每个附件，压缩段不再重复携带未压缩轮次或本轮已带的同一原件。
+  const explicitIds = new Set(currentFiles.map((file) => file.id))
+  const explicitKeys = new Set(currentFiles.map(attachmentDedupKey))
+  for (let index = 0; index < rounds.length; index++) {
+    if (!covered[index]) {
+      for (const file of rounds[index][0].files) {
+        explicitIds.add(file.id)
+        explicitKeys.add(attachmentDedupKey(file))
+      }
+    }
+  }
   const dedupedDocs = new Map<string, CarriedAttachmentCandidate>()
   const dedupedImgs = new Map<string, CarriedAttachmentCandidate>()
 
@@ -342,6 +373,7 @@ export const selectCarriedAttachmentsBySpan = (
         const filePriority = RULE_ATTACHMENT_SIGNAL_RE.test(file.name) ? 3 : roundPriority
         if (!file.isImage && !isEligibleCarriedDoc(file, filePriority)) {continue}
         const key = attachmentDedupKey(file)
+        if (explicitIds.has(file.id) || explicitKeys.has(key)) {continue}
         const map = file.isImage ? dedupedImgs : dedupedDocs
         const prev = map.get(key)
         const priority = prev ? Math.max(prev.priority, filePriority) : filePriority
@@ -522,7 +554,8 @@ export const extractPlainTextFromWordXml = (
  */
 export const projectContextItems = (
   history: Message[],
-  compactions?: CompactionSpan[]
+  compactions?: CompactionSpan[],
+  currentFiles: FileAttachment[] = []
 ): ProjectedContextItem[] => {
   const rounds = getContextRounds(history)
   const active = resolveActiveCompactions(rounds, compactions)
@@ -530,7 +563,7 @@ export const projectContextItems = (
     return rounds.map(([user, reply]) => ({ type: 'round', user, reply }))
   }
 
-  const carriedBySpanIdx = selectCarriedAttachmentsBySpan(rounds, active)
+  const carriedBySpanIdx = selectCarriedAttachmentsBySpan(rounds, active, currentFiles)
   const byStart = new Map<number, { resolved: ResolvedCompaction; spanIndex: number }>()
   for (let sIdx = 0; sIdx < active.length; sIdx++) {
     byStart.set(active[sIdx].startRoundIndex, { resolved: active[sIdx], spanIndex: sIdx })
@@ -656,6 +689,36 @@ export const resolveRecentPreviousSummaries = (
   return getRecentPreviousSummaries(active, beforeRoundIndex)
 }
 
+/** 旧估值仅为派生数据，按当前算法修复，不改变文本、人工编辑标记或变更时间。 */
+export const refreshCompactionEstimates = (session: Session): Session => {
+  if (!session.compactions?.length) {
+    return session
+  }
+  let changed = false
+  const compactions = session.compactions.map((span) => {
+    const tokens = estimateTextTokens(span.summary)
+    if (span.summaryTokensEstimate === tokens) {
+      return span
+    }
+    changed = true
+    return { ...span, summaryTokensEstimate: tokens }
+  })
+  return changed ? { ...session, compactions } : session
+}
+
+// 每次请求仅保留固定长度的记忆版本标记，防止长会话在每条回复中重复存储全部摘要 ID。
+// 只用于判断 usage 是否来自当前版本，提交和合并仍严格比较原始记录。
+const compactionRevision = (active: ResolvedCompaction[]): string => {
+  let fingerprint = 2166136261
+  for (const { span } of active) {
+    const key = JSON.stringify([span.id, span.updatedAt, span.startMessageId, span.endMessageId])
+    for (let i = 0; i < key.length; i++) {
+      fingerprint = Math.imul(fingerprint ^ key.charCodeAt(i), 16777619)
+    }
+  }
+  return active.length + '-' + (fingerprint >>> 0).toString(36)
+}
+
 /**
  * 估算当前活跃分支的上下文状态，供 UI 展示或判断是否需要自动压缩。
  */
@@ -673,7 +736,7 @@ export const inspectContextStats = (
   let latestCompactionTime = 0
   let summaryTokens = 0
   for (const item of active) {
-    summaryTokens += item.span.summaryTokensEstimate
+    summaryTokens += estimateTextTokens(item.span.summary)
     if (item.span.updatedAt > latestCompactionTime) {
       latestCompactionTime = item.span.updatedAt
     }
@@ -693,20 +756,22 @@ export const inspectContextStats = (
 
   const estimatedProjectedTokens = summaryTokens + uncompactedTokens
   const compactionCutoff = Math.max(latestCompactionTime, compactionsUpdatedAt ?? 0)
+  const revision = compactionRevision(active)
+  const latestRequest = visibleMessages.findLast((item): item is AssistantMessage =>
+    item.role === 'assistant' && (Boolean(item.requestContext) || Boolean(item.usage))
+  )
+  const lastRequestInput = measuredInputTokens(latestRequest?.usage)
 
   // 只有当最后一次服务端真实 usage 晚于最新一次压缩/还原变更时间，且未明显低于当前投影估算时，
   // 才采用服务端 usage；否则实时采用投影后的 estimatedProjectedTokens，避免还原原文后仍误显旧的低水位。
   let latestUsageInput: number | undefined
   for (let i = rounds.length - 1; i >= 0; i--) {
     const reply = rounds[i][1]
-    const usage = reply.usage
-    const tokens = usage
-      ? (usage.input_tokens || 0) +
-        (usage.cache_creation_input_tokens || 0) +
-        (usage.cache_read_input_tokens || 0)
-      : 0
-    if (tokens > 0) {
-      const newerThanMutation = compactionCutoff === 0 || reply.createdAt > compactionCutoff
+    const tokens = measuredInputTokens(reply.usage)
+    if (tokens !== undefined) {
+      const newerThanMutation = reply.requestContext
+        ? reply.requestContext.revision === revision
+        : compactionCutoff === 0 || reply.createdAt > compactionCutoff
       const consistentWithProjection =
         estimatedProjectedTokens === 0 ||
         tokens >= estimatedProjectedTokens * STALE_USAGE_RATIO_THRESHOLD
@@ -734,6 +799,11 @@ export const inspectContextStats = (
     uncompactedTokens,
     effectiveTokens,
     estimatedProjectedTokens,
+    lastRequestInput,
+    revision,
+    uncoveredEarlier: coveredRoundFlags
+      .subarray(0, (active.at(-1)?.endRoundIndex ?? -1) + 1)
+      .reduce((sum, flag) => sum + (flag ? 0 : 1), 0),
     canManualCompact,
   }
 }
@@ -998,6 +1068,53 @@ export const selectBatchCompactionTargets = (
   return targets
 }
 
+export class CompactionRejected extends Error {
+  constructor(readonly reason: CompactionFailure['reason']) {
+    super(reason)
+    this.name = 'CompactionRejected'
+  }
+}
+
+/** 只为上次失败、仍在当前分支且没有新摘要覆盖的确切区间生成重试计划。 */
+export const retryCompactionTargets = (visible: Message[], session: Session): CompactionTarget[] => {
+  const report = session.compactionReport
+  if (!report?.failures.length || !visible.some((item) => item.id === report.endMessageId)) {
+    return []
+  }
+  const rounds = getContextRounds(visible)
+  const active = resolveActiveCompactions(rounds, session.compactions)
+  const starts = new Map(rounds.map(([user], i) => [user.id, i]))
+  const ends = new Map(rounds.map(([, reply], i) => [reply.id, i]))
+  const retry: CompactionTarget[] = []
+  for (const entry of report.failures) {
+    const start = starts.get(entry.startMessageId)
+    const end = ends.get(entry.endMessageId)
+    if (start === undefined || end === undefined || start >= end ||
+      active.some((range) => range.startRoundIndex <= end && range.endRoundIndex >= start)) {
+      continue
+    }
+    retry.push(buildTarget(rounds.slice(start, end + 1), start, getRecentPreviousSummaries(active, start),
+      end - start + 1, Number.MAX_SAFE_INTEGER, rounds, active))
+  }
+  return retry.sort((a, b) => a.startRoundNumber - b.startRoundNumber)
+}
+
+/** 仅允许本批次的并行提交，不接受分支改变、正文更新或人工编辑后的过时结果。 */
+export const isCurrentCompactionTarget = (
+  target: CompactionTarget, visible: Message[], branch: Message[],
+  current: Session, expectedSpans: CompactionSpan[] | undefined
+): boolean => {
+  if (current.compactions !== expectedSpans || visible.length !== branch.length ||
+    visible.some((item, index) => item.id !== branch[index].id)) {
+    return false
+  }
+  const rounds = getContextRounds(visible)
+  return target.rounds.every(([user, reply], index) => {
+    const live = rounds[target.startRoundNumber - 1 + index]
+    return live?.[0] === user && live[1] === reply
+  })
+}
+
 /** 单块摘要请求命中 HTTP 400 / 413 时，自动对半拆分为两个合规子块，避免单块超窗卡死 */
 export const splitCompactionTarget = (
   target: CompactionTarget
@@ -1223,7 +1340,7 @@ const formatTranscriptForCompaction = (
   return sections.join('\n\n')
 }
 
-const KEYWORDS_LINE_RE = /\n*<!--\s*KEYWORDS:\s*([^\n]+?)\s*-->\s*$/i
+const KEYWORDS_LINE_RE = /\n*<!--\s*KEYWORDS:\s*([^\n]*?)\s*-->\s*$/i
 
 const parseSummaryAndKeywords = (raw: string): { summary: string; keywords: string[] } => {
   const trimmed = raw.trim()
@@ -1236,7 +1353,45 @@ const parseSummaryAndKeywords = (raw: string): { summary: string; keywords: stri
     .split(/[、,，/｜|]+/)
     .map((item) => item.trim())
     .filter((item) => item.length >= 2 && item.length <= 24)
-  return { summary: summary || trimmed, keywords: Array.from(new Set(keywords)) }
+  return { summary, keywords: Array.from(new Set(keywords)) }
+}
+
+export const readCompactionSummary = async (
+  events: AsyncIterable<MessageStreamEvent>,
+  signal: AbortSignal
+) => {
+  let raw = ''
+  let reason: StopReason | undefined
+  let complete = false
+  for await (const event of events) {
+    if (event.type === 'content_block_delta' && event.delta.type === 'text_delta') {
+      raw += event.delta.text
+    } else if (event.type === 'message_delta') {
+      reason = event.delta.stop_reason ?? reason
+    } else if (event.type === 'message_stop') {
+      complete = true
+    }
+  }
+  if (signal.aborted || !complete || reason !== 'end_turn') {
+    throw new CompactionRejected('truncated')
+  }
+  const parsed = parseSummaryAndKeywords(raw)
+  if (!parsed.summary) {
+    throw new CompactionRejected('empty')
+  }
+  return parsed
+}
+
+/** 收益校验包含协议中实际发送的摘要包装、确认回复和与原问答相同的轮次开销。 */
+export const estimateWrappedSummary = (span: CompactionSpan, target: CompactionTarget) => {
+  const carried = selectCarriedAttachmentsBySpan(target.rounds,
+    [{ span, startRoundIndex: 0, endRoundIndex: target.rounds.length - 1 }]).get(0)
+  return toCompactionMessagePair(span, carried).reduce((tokens, message) => {
+    const text = typeof message.content === 'string'
+      ? message.content
+      : message.content.map((block) => block.type === 'text' ? block.text : '').join('')
+    return tokens + estimateTextTokens(text)
+  }, 16)
 }
 
 /** 统一调用内置 RankAI 免费接口生成结构化记忆摘要（关闭深度思考，不消耗用户自有额度） */
@@ -1284,20 +1439,9 @@ export const generateCompactionSpan = async (
     signal
   )
 
-  let rawSummary = ''
-  for await (const event of events) {
-    if (event.type === 'content_block_delta' && event.delta.type === 'text_delta') {
-      rawSummary += event.delta.text
-    }
-  }
-
-  const { summary: cleaned, keywords } = parseSummaryAndKeywords(rawSummary)
-  if (!cleaned) {
-    throw new Error('Compaction model returned empty summary')
-  }
-
+  const { summary: cleaned, keywords } = await readCompactionSummary(events, signal)
   const now = Date.now()
-  return {
+  const span: CompactionSpan = {
     id: createId(),
     startMessageId: target.startMessageId,
     endMessageId: target.endMessageId,
@@ -1312,6 +1456,10 @@ export const generateCompactionSpan = async (
     createdAt: now,
     updatedAt: now,
   }
+  if (estimateWrappedSummary(span, target) >= target.originalTokensEstimate) {
+    throw new CompactionRejected('noGain')
+  }
+  return span
 }
 
 // ---------- V1 纯本地 0 延迟记忆回溯（Zone 4 单轮临时注入） ----------
@@ -1562,10 +1710,12 @@ export const recallRelevantHistory = (
 export const upsertCompactionSpan = (
   session: Session,
   span: CompactionSpan,
-  options?: { purgeDisabled?: boolean }
+  options?: { replacedMessageIds?: ReadonlySet<string> }
 ): Session => {
   const existing = (session.compactions ?? []).filter(
-    (item) => !(options?.purgeDisabled && item.disabled)
+    (item) => !(item.disabled && !item.editedByUser &&
+      options?.replacedMessageIds?.has(item.startMessageId) &&
+      options.replacedMessageIds.has(item.endMessageId))
   )
   const cleanSpan: CompactionSpan = span.disabled ? { ...span, disabled: undefined } : span
   const index = existing.findIndex((item) => item.id === cleanSpan.id)

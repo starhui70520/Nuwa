@@ -24,8 +24,8 @@ import type {
  * 避免把其他渠道的 file-rk-... 误发给 DeepSeek 触发 422 invalid file_id。
  */
 const toFileBlocks = (files: FileAttachment[]): FileBlockParam[] =>
-  files.flatMap(({ serverId, serverIdScope, isImage }) =>
-    serverId && isServerIdUsableForCurrentScope(serverId, serverIdScope)
+  files.flatMap(({ serverId, serverIdScope, expiresAt, isImage }) =>
+    serverId && isServerIdUsableForCurrentScope(serverId, serverIdScope, expiresAt)
       ? [
           {
             type: isImage ? 'image' : 'document',
@@ -317,12 +317,12 @@ export const canContinueReply = (reply: AssistantMessage): boolean => {
  * 已结束或停止且有回答文本的回复才放进上下文；被安全拒绝的轮次不回传。
  * 服务端模板提示不进入上下文。
  */
-const isUsableReply = (message: Message): message is AssistantMessage =>
+export const isUsableReply = (message: Message): message is AssistantMessage =>
   message.role === 'assistant' &&
   (message.status === 'done' || message.status === 'stopped') &&
   message.stopReason !== 'refusal' &&
   !message.blocks.some((block) => block.type === 'text' && block.isTemplate) &&
-  getReplyText(message) !== ''
+  getReplyText(message).trim() !== ''
 
 /** 有文件时用内容块数组：先文件后文本，文件按 Files API 的 file_id 引用 */
 const toUserParam = ({ content, files }: UserMessage): MessageParam => {

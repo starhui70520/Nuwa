@@ -1,0 +1,171 @@
+import test, { before } from 'node:test'
+import assert from 'node:assert/strict'
+import { openDB } from 'idb'
+import { conversation } from './fixtures.mjs'
+
+const db = await import('../src/services/chat/db.ts')
+const { toSessionSummary } = await import('../src/services/chat/types.ts')
+const id = (n) => 'search-' + String(n).padStart(5, '0')
+
+function useLowTier(t) {
+  const doc = globalThis.document
+  globalThis.document = { body: { getAttribute: () => 'low' } }
+  t.after(() => {
+    if (doc === undefined) delete globalThis.document
+    else globalThis.document = doc
+  })
+}
+
+async function populate(count, start = 1) {
+  await db.loadSessionSummaries()
+  const conn = await openDB('chat-demo')
+  const tx = conn.transaction(['sessions', 'sessionSummaries'], 'readwrite')
+  for (let n = start; n <= count; n++) {
+    const item = conversation(id(n), 1)
+    item.messages[0].content = 'question ' + n
+    item.messages[1].blocks = [{ type: 'text', text: 'answer ' + n }]
+    if (n === 41) item.messages[1].blocks[0].isTemplate = true
+    tx.objectStore('sessions').add(item)
+    tx.objectStore('sessionSummaries').add({ ...toSessionSummary(item), fileIds: [] })
+  }
+  await tx.done
+  conn.close()
+}
+
+before(() => populate(2081))
+
+test('paged cold start compares all summary keys in order and repairs a mismatch beyond the first page', async (t) => {
+  const limits = []
+  const read = IDBObjectStore.prototype.getAll
+  t.mock.method(IDBObjectStore.prototype, 'getAll', function (...args) {
+    if (this.name === 'sessionSummaries') limits.push(args[1])
+    return read.apply(this, args)
+  })
+  const first = await db.loadSessionSummaries()
+  assert.equal(first.length, 2081)
+  assert.equal(new Set(first.map((item) => item.id)).size, 2081)
+  assert.ok(limits.length && limits.every((limit) => limit > 0 && limit <= 8192))
+  limits.length = 0
+  useLowTier(t)
+  assert.deepEqual(await db.loadSessionSummaries(), first)
+  assert.ok(limits.length > 1)
+  assert.ok(limits.every((limit) => limit > 0 && limit <= 512))
+  const conn = await openDB('chat-demo')
+  await conn.delete('sessionSummaries', id(2060))
+  await conn.put('sessionSummaries', { ...first.at(-1), id: 'zzz-stale', fileIds: [] })
+  assert.deepEqual(await db.loadSessionSummaries(), first)
+  conn.close()
+})
+
+test('bounded body search reaches page boundaries, skips title hits and templates, and cancels before the next read', async (t) => {
+  const original = IDBObjectStore.prototype.getAll
+  const pages = []
+  let abort
+  t.mock.method(IDBObjectStore.prototype, 'getAll', function (...args) {
+    const request = original.apply(this, args)
+    if (this.name === 'sessions') {
+      pages.push(args[1])
+      if (abort) request.addEventListener('success', () => abort.abort(), { once: true })
+    }
+    return request
+  })
+  const all = await db.searchSessionIdsByContent('  QuEsTiOn  ', undefined, new Set([id(40)]))
+  assert.equal(all.size, 2080)
+  assert.ok(all.has(id(1)) && all.has(id(41)) && all.has(id(2081)) && !all.has(id(40)))
+  assert.ok(pages.length > 1 && pages.every((size) => size > 0 && size <= 40))
+  assert.equal((await db.searchSessionIdsByContent('answer')).has(id(41)), false)
+  assert.deepEqual([...await db.searchSessionIdsByContent('ANSWER 2081')], [id(2081)])
+  assert.equal((await db.searchSessionIdsByContent('missing')).size, 0)
+  pages.length = 0
+  abort = new AbortController()
+  assert.equal((await db.searchSessionIdsByContent('question', abort.signal)).size, 0)
+  assert.equal(pages.length, 1)
+  assert.equal((await db.searchSessionIdsByContent('question', abort.signal)).size, 0)
+  assert.equal(pages.length, 1)
+})
+
+test('small candidate lists reuse the loaded directory and do not read title hits', async (t) => {
+  const summaries = await db.loadSessionSummaries()
+  const skipped = new Set([id(40), id(41)])
+  const calls = []
+  let controller
+  for (const method of ['get', 'getAllKeys', 'getAll']) {
+    const original = IDBObjectStore.prototype[method]
+    t.mock.method(IDBObjectStore.prototype, method, function (...args) {
+      const request = original.apply(this, args)
+      if (this.name === 'sessions') {
+        calls.push([method, args[0]])
+        if (controller) request.addEventListener('success', () => controller.abort(), { once: true })
+      }
+      return request
+    })
+  }
+  const matches = await db.searchSessionIdsByContent('questION', undefined, skipped, summaries)
+  assert.equal(matches.size, summaries.length - skipped.size)
+  assert.ok(matches.has(id(2081)) && !matches.has(id(40)))
+  assert.equal(calls.length, summaries.length - skipped.size)
+  assert.ok(calls.every(([method, key]) => method === 'get' && !skipped.has(key)))
+  calls.length = 0
+  controller = new AbortController()
+  const cancelled = await db.searchSessionIdsByContent('question', controller.signal, skipped, summaries)
+  assert.equal(cancelled.size, 0)
+  assert.ok(calls.length > 0 && calls.length <= 8)
+  calls.length = 0
+  controller = new AbortController()
+  useLowTier(t)
+  const low = await db.searchSessionIdsByContent('question', controller.signal, skipped, summaries)
+  assert.equal(low.size, 0)
+  assert.ok(calls.length > 0 && calls.length <= 8)
+})
+
+test('large searches only preview a verified prefix in sidebar order and cancel before scanning', async (t) => {
+  await populate(4130, 2082)
+  const summaries = await db.loadSessionSummaries()
+  const leading = [id(2), id(4130), id(41), id(7)]
+  const visible = leading.map((key) => summaries.find((s) => s.id === key))
+  const ordered = [...visible, ...summaries.filter((s) => !leading.includes(s.id))]
+  const gets = []
+  let pages = 0
+  const point = IDBObjectStore.prototype.get
+  const bulk = IDBObjectStore.prototype.getAll
+  t.mock.method(IDBObjectStore.prototype, 'get', function (key) {
+    if (this.name === 'sessions') gets.push(key)
+    return point.call(this, key)
+  })
+  t.mock.method(IDBObjectStore.prototype, 'getAll', function (...args) {
+    if (this.name === 'sessions') pages++
+    return bulk.apply(this, args)
+  })
+  const previews = []
+  const results = await db.searchSessionIdsByContent('answer', undefined, new Set(), ordered, {
+    limit: leading.length,
+    show: (rows) => {
+      assert.equal(pages, 0)
+      previews.push(rows)
+    },
+  })
+  assert.deepEqual(gets, leading)
+  assert.equal(results.size, 4129)
+  assert.ok(pages > 1)
+  assert.deepEqual(previews, [[visible[0], visible[1], visible[3]]])
+  assert.deepEqual(ordered.filter((s) => results.has(s.id)).slice(0, 3), previews[0])
+
+  // Key order differs from sidebar order. A later match must never displace an early row.
+  const hidden = { limit: leading.length, show: () => assert.fail('unexpected preview') }
+  const outside = await db.searchSessionIdsByContent('answer 315', undefined, undefined, ordered, hidden)
+  assert.ok(outside.has(id(315)) && outside.has(id(3150)))
+  gets.length = 0
+  const skipped = await db.searchSessionIdsByContent('answer', undefined, new Set([id(2)]), ordered, hidden)
+  assert.ok(!skipped.has(id(2)) && skipped.has(id(7)))
+  assert.deepEqual(gets, [])
+
+  pages = 0
+  const controller = new AbortController()
+  const cancelled = await db.searchSessionIdsByContent('answer', controller.signal, undefined, ordered, {
+    limit: leading.length,
+    show: () => controller.abort(),
+  })
+  assert.ok(controller.signal.aborted)
+  assert.equal(cancelled.size, 0)
+  assert.equal(pages, 0)
+})

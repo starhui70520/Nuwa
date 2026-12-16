@@ -9,7 +9,7 @@ import { getVisibleMessages } from '../../services/chat/branches.js'
 import {
   buildSessionHandoffText,
   inspectContextStats,
-  PROTECTED_TAIL_ROUNDS,
+  retryCompactionTargets,
 } from '../../services/chat/compaction.js'
 import { getContextRounds, getReplyText } from '../../services/chat/reply.js'
 import {
@@ -71,7 +71,7 @@ const getPressureLevel = (pressure: number): ContextPressureLevel => {
 export const getSessionPressureLevel = (session: Session): ContextPressureLevel => {
   const visible = getVisibleMessages(session)
   const base = inspectContextStats(visible, session.compactions, session.compactionsUpdatedAt)
-  const pressure = Math.min(1, base.effectiveTokens / DISPLAY_CONTEXT_WINDOW_TOKENS)
+  const pressure = Math.min(1, base.estimatedProjectedTokens / DISPLAY_CONTEXT_WINDOW_TOKENS)
   return getPressureLevel(pressure)
 }
 
@@ -211,7 +211,7 @@ export const ContextStatus = memo(function ContextStatus({
   const stats = useMemo(() => {
     const visible = getVisibleMessages(session)
     const base = inspectContextStats(visible, session.compactions, session.compactionsUpdatedAt)
-    const pressure = Math.min(1, base.effectiveTokens / DISPLAY_CONTEXT_WINDOW_TOKENS)
+    const pressure = Math.min(1, base.estimatedProjectedTokens / DISPLAY_CONTEXT_WINDOW_TOKENS)
     return {
       ...base,
       pressure,
@@ -250,7 +250,7 @@ export const ContextStatus = memo(function ContextStatus({
         type="button"
         className={styles.trigger}
         aria-label={t('contextStatusModalTitle')}
-        title={t('contextStatusCurrentTokens', { tokens: formatTokens(stats.effectiveTokens) })}
+        title={t('contextStatusCurrentTokens', { tokens: formatTokens(stats.estimatedProjectedTokens) })}
         onClick={() => setOpen(true)}
       >
         <svg
@@ -325,15 +325,18 @@ export const SessionSettingsModal = ({
     }
     const visible = getVisibleMessages(session)
     const base = inspectContextStats(visible, session.compactions, session.compactionsUpdatedAt)
-    const compactedRounds = base.activeCompactions.reduce(
-      (sum, item) => sum + item.span.coveredRounds,
-      0
-    )
-    const pressure = Math.min(1, base.effectiveTokens / DISPLAY_CONTEXT_WINDOW_TOKENS)
+    const compactedRounds = base.totalRounds - base.uncompactedCount
+    const lastReport = session.compactionReport
+    const report = lastReport && visible.some((item) => item.id === lastReport.endMessageId)
+      ? lastReport : undefined
+    const retries = report?.failures.length ? retryCompactionTargets(visible, session) : []
+    const pressure = Math.min(1, base.estimatedProjectedTokens / DISPLAY_CONTEXT_WINDOW_TOKENS)
     return {
       ...base,
       compactedRounds,
       pressure,
+      report,
+      retries,
     }
   }, [session])
 
@@ -347,11 +350,11 @@ export const SessionSettingsModal = ({
           ? styles.barYellow
           : styles.barGreen
 
-  const runManualCompact = (purgeDisabled: boolean) => {
+  const runManualCompact = (purgeDisabled: boolean, retryOnly = false) => {
     if (!session) {
       return
     }
-    void compactSession(session.id, 'manual', undefined, undefined, purgeDisabled).then(
+    void compactSession(session.id, 'manual', undefined, undefined, purgeDisabled, retryOnly).then(
       (outcome) => {
         if (outcome.status === 'busy') {
           return
@@ -476,7 +479,12 @@ export const SessionSettingsModal = ({
         <>
           <div className={styles.overview}>
             <div className={styles.tokenLine}>
-              {t('contextStatusCurrentTokens', { tokens: formatTokens(stats.effectiveTokens) })}
+              {t('contextStatusCurrentTokens', { tokens: formatTokens(stats.estimatedProjectedTokens) })}
+            </div>
+            <div className={styles.subMeta}>
+              {stats.lastRequestInput === undefined
+                ? t('contextStatusInputUnavailable')
+                : t('contextStatusLastInput', { tokens: stats.lastRequestInput.toLocaleString() })}
             </div>
             <div className={styles.barTrack}>
               <div
@@ -488,9 +496,42 @@ export const SessionSettingsModal = ({
               {t('contextStatusBreakdown', {
                 total: stats.totalRounds,
                 compacted: stats.compactedRounds,
-                tail: Math.min(stats.uncompactedCount, PROTECTED_TAIL_ROUNDS),
+                tail: stats.uncompactedCount,
               })}
             </div>
+            {stats.uncoveredEarlier > 0 ? (
+              <div className={styles.subMeta}>
+                {t('contextStatusGaps', { count: stats.uncoveredEarlier })}
+              </div>
+            ) : null}
+            <div className={styles.subMeta}>{t('contextEstimateScope')}</div>
+            {stats.report && !compacting ? (
+              <div className={styles.subMeta}>
+                {t('contextCompactionResult', {
+                  succeeded: stats.report.succeeded, total: stats.report.total,
+                  before: formatTokens(stats.report.before), after: formatTokens(stats.report.after),
+                })}
+              </div>
+            ) : null}
+            {stats.retries.length && !compacting ? (
+              <div className={styles.settingRow}>
+                <div className={styles.settingText}>
+                  <div className={styles.settingDesc}>
+                    {t('compactRetainedRounds', {
+                      rounds: stats.retries.map((range) => `${range.startRoundNumber}–${range.endRoundNumber}`).join(', '),
+                    })}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className={styles.btn}
+                  disabled={streaming || importingHistory}
+                  onClick={() => runManualCompact(false, true)}
+                >
+                  {t('compactRetryRetained')}
+                </button>
+              </div>
+            ) : null}
           </div>
 
           <div className={styles.divider} />

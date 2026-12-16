@@ -1,9 +1,87 @@
 import UIKit
 import WebKit
 
+/// 只有已经完整移入目录的 UUID.zip 才能进入导入队列。所有队列操作在主线程串行执行。
+@MainActor
+enum PendingMigrationExports {
+    private static let defaults = UserDefaults.standard
+    private static let fallbackName = "deepseek_data.zip"
+
+    private static func directory() throws -> URL {
+        let root = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
+                                                appropriateFor: nil, create: true)
+        var dir = root.appendingPathComponent("PendingMigrationExports", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try dir.setResourceValues(values)
+        return dir
+    }
+
+    static func staging() -> URL {
+        FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".part")
+    }
+
+    static func publish(_ file: URL, name: String) throws -> URL {
+        let id = UUID().uuidString + ".zip"
+        let target = try directory().appendingPathComponent(id)
+        try FileManager.default.moveItem(at: file, to: target)
+        defaults.set(name, forKey: "pending.name." + id)
+        return target
+    }
+
+    static func displayName(_ file: URL) -> String {
+        defaults.string(forKey: "pending.name." + file.lastPathComponent) ?? fallbackName
+    }
+
+    private static func validId(_ id: String) -> Bool {
+        id.hasSuffix(".zip") && UUID(uuidString: String(id.dropLast(4))) != nil
+    }
+
+    static func latest(excluding excluded: Set<String> = []) throws -> URL? {
+        let manager = FileManager.default
+        // 旧壳使用临时目录固定路径。迁移时仅接纳该固定文件，绝不按任意偏好路径删除。
+        if let old = defaults.string(forKey: MigrationWebViewController.keyPendingPath),
+           URL(fileURLWithPath: old).lastPathComponent == "pending_migration.zip" {
+            let file = manager.temporaryDirectory.appendingPathComponent("pending_migration.zip")
+            if manager.fileExists(atPath: file.path) {
+                let name = defaults.string(forKey: MigrationWebViewController.keyPendingName) ?? fallbackName
+                _ = try publish(file, name: name)
+                defaults.removeObject(forKey: MigrationWebViewController.keyPendingPath)
+                defaults.removeObject(forKey: MigrationWebViewController.keyPendingName)
+            }
+        }
+        let keys: Set<URLResourceKey> = [.contentModificationDateKey, .isRegularFileKey]
+        let items = try manager.contentsOfDirectory(at: directory(), includingPropertiesForKeys: Array(keys))
+        var chosen: URL?
+        var newest = Date.distantPast
+        for file in items where validId(file.lastPathComponent) && !excluded.contains(file.lastPathComponent) {
+            let values = try file.resourceValues(forKeys: keys)
+            guard values.isRegularFile == true else { continue }
+            let date = values.contentModificationDate ?? Date.distantPast
+            if date >= newest {
+                newest = date
+                chosen = file
+            }
+        }
+        return chosen
+    }
+
+    static func clear(id: String?, expectedPath: String?) throws -> Bool {
+        guard let id, validId(id), let expectedPath else { return false }
+        let target = try directory().appendingPathComponent(id)
+        guard target.path == expectedPath, FileManager.default.fileExists(atPath: target.path) else { return false }
+        let attributes = try target.resourceValues(forKeys: [.isRegularFileKey])
+        guard attributes.isRegularFile == true else { return false }
+        try FileManager.default.removeItem(at: target)
+        defaults.removeObject(forKey: "pending.name." + id)
+        return true
+    }
+}
+
 /// DeepSeek 官方历史一键迁移页，对齐 Android 端 MigrationWebViewActivity。
 /// 内嵌 WKWebView 打开 chat.deepseek.com，登录后自动点击「设置 → 数据管理 → 导出 → 下载」，
-/// 拦截 blob / HTTP 下载落盘为 pending_migration.zip，并把路径写入待导入标记。
+/// 拦截 blob / HTTP 下载，以独立文件加入持久化队列。
 final class MigrationWebViewController: UIViewController, WKNavigationDelegate, WKScriptMessageHandler, WKDownloadDelegate {
     static let prefsName = "dsapp_migration"
     static let keyPendingPath = "pending_path"
@@ -17,6 +95,7 @@ final class MigrationWebViewController: UIViewController, WKNavigationDelegate, 
     private var loginPollTimer: Timer?
     private var completed = false
     private var autoExportTriggered = false
+    private var stagedDownloads: [ObjectIdentifier: URL] = [:]
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -99,6 +178,7 @@ final class MigrationWebViewController: UIViewController, WKNavigationDelegate, 
     }
 
     @objc private func closeTapped() {
+        completed = true
         finish(filePath: nil, fileName: nil)
     }
 
@@ -391,21 +471,22 @@ final class MigrationWebViewController: UIViewController, WKNavigationDelegate, 
     // MARK: - WKDownloadDelegate（HTTP/HTTPS 附件落盘）
 
     func download(_ download: WKDownload, decideDestinationUsing response: URLResponse, suggestedFilename: String) async -> URL? {
-        let dest = FileManager.default.temporaryDirectory.appendingPathComponent("pending_migration.zip")
-        try? FileManager.default.removeItem(at: dest)
-        return dest
+        guard !completed else { return nil }
+        let destination = PendingMigrationExports.staging()
+        stagedDownloads[ObjectIdentifier(download)] = destination
+        return destination
     }
 
     func downloadDidFinish(_ download: WKDownload) {
-        // WKDownload 不暴露目标 URL；decideDestinationUsing 里返回固定路径。
-        let dest = FileManager.default.temporaryDirectory.appendingPathComponent("pending_migration.zip")
-        finishWithFile(dest, fileName: "deepseek_data.zip")
+        guard let staged = stagedDownloads.removeValue(forKey: ObjectIdentifier(download)) else { return }
+        finishWithFile(staged, fileName: "deepseek_data.zip")
     }
 
     func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
-        DispatchQueue.main.async { [weak self] in
-            self?.guideLabel.text = "下载接管失败: \(error.localizedDescription)"
+        if let staged = stagedDownloads.removeValue(forKey: ObjectIdentifier(download)) {
+            try? FileManager.default.removeItem(at: staged)
         }
+        guideLabel.text = "下载接管失败，请重试"
     }
 
     // MARK: - JS 桥回调
@@ -440,9 +521,9 @@ final class MigrationWebViewController: UIViewController, WKNavigationDelegate, 
             let fileName = (body["name"] as? String)?.lowercased().hasSuffix(".zip") == true
                 ? body["name"] as! String
                 : "deepseek_data.zip"
-            let dest = FileManager.default.temporaryDirectory.appendingPathComponent("pending_migration.zip")
+            let dest = PendingMigrationExports.staging()
             do {
-                try data.write(to: dest)
+                try data.write(to: dest, options: .atomic)
                 finishWithFile(dest, fileName: fileName)
             } catch {
                 guideLabel.text = "解析导出包失败"
@@ -457,18 +538,26 @@ final class MigrationWebViewController: UIViewController, WKNavigationDelegate, 
     // MARK: - 收尾（对齐 Android finishWithFile：持久化待导入标记）
 
     private func finishWithFile(_ file: URL, fileName: String) {
-        if completed { return }
-        completed = true
-        UserDefaults.standard.set(file.path, forKey: Self.keyPendingPath)
-        UserDefaults.standard.set(fileName, forKey: Self.keyPendingName)
-        finish(filePath: file.path, fileName: fileName)
+        guard !completed else {
+            try? FileManager.default.removeItem(at: file)
+            return
+        }
+        do {
+            let target = try PendingMigrationExports.publish(file, name: fileName)
+            completed = true
+            finish(filePath: target.path, fileName: fileName)
+        } catch {
+            guideLabel.text = "导出包保存失败，请重试"
+        }
     }
 
     private func finish(filePath: String?, fileName: String?) {
         loginPollTimer?.invalidate()
         loginPollTimer = nil
-        dismiss(animated: true) { [weak self] in
-            self?.onResult?(filePath, fileName)
+        let completion = onResult
+        onResult = nil
+        dismiss(animated: true) {
+            completion?(filePath, fileName)
         }
     }
 

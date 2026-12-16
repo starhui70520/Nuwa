@@ -140,12 +140,12 @@ const buildSessionFromShare = (
         const expectedRole = role === 'USER' ? 'assistant' : 'user'
         for (let p = messages.length - 1; p >= 0; p--) {
           if (messages[p]?.role === expectedRole) {
-            parentId = messages[p]!.id
+            parentId = messages[p].id
             break
           }
         }
         if (!parentId && messages.length > 0) {
-          parentId = messages[messages.length - 1]!.id
+          parentId = messages[messages.length - 1].id
         }
       }
     }

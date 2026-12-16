@@ -57,8 +57,8 @@ export const Sider = ({ mobile = false }: { mobile?: boolean }) => {
   const [now, setNow] = useState(Date.now)
   const [query, setQuery] = useState('')
   const [contentSearch, setContentSearch] = useState<{
-    keyword: string
-    ids: Set<string>
+    titles: SessionSummary[]
+    matches: SessionSummary[] | null
   } | null>(null)
   const [deleting, setDeleting] = useState<SessionSummary | null>(null)
   const [deletePending, setDeletePending] = useState(false)
@@ -69,59 +69,64 @@ export const Sider = ({ mobile = false }: { mobile?: boolean }) => {
   const [batchExportMode, setBatchExportMode] = useState<ExportDestination | null>(null)
   const [renderLimit, setRenderLimit] = useState(getSiderBatchSize)
   const listRef = useRef<HTMLDivElement | null>(null)
-  const sessionsRef = useRef(sessions)
-  sessionsRef.current = sessions
 
   const normalizedQuery = query.trim().toLowerCase()
+  const titleMatches = useMemo(() => {
+    if (!normalizedQuery) {
+      return sessions
+    }
+    const untitled = t('untitledChat')
+    return sessions.filter((session) =>
+      (session.title || untitled).toLowerCase().includes(normalizedQuery)
+    )
+  }, [sessions, normalizedQuery, t])
 
   useEffect(() => {
     setRenderLimit(getSiderBatchSize())
   }, [normalizedQuery])
 
   useEffect(() => {
-    if (!normalizedQuery) {
+    if (!normalizedQuery || titleMatches.length === sessions.length) {
+      setContentSearch(null)
       return
     }
     const controller = new AbortController()
     const debounceMs = isLowPerfDevice() ? 200 : 180
     const timer = setTimeout(() => {
-      const titleMatched = new Set<string>()
-      const untitled = t('untitledChat').toLowerCase()
-      const currentSessions = sessionsRef.current
-      for (let i = 0; i < currentSessions.length; i++) {
-        const s = currentSessions[i]
-        const title = s.title ? s.title.toLowerCase() : untitled
-        if (title.includes(normalizedQuery)) {
-          titleMatched.add(s.id)
+      const titleMatched = new Set(titleMatches.map((session) => session.id))
+      const renderHits = (matches: SessionSummary[]) => {
+        if (!controller.signal.aborted) {
+          setContentSearch({ titles: titleMatches, matches })
         }
       }
-      void searchSessionIdsByContent(normalizedQuery, controller.signal, titleMatched)
+      void searchSessionIdsByContent(normalizedQuery, controller.signal, titleMatched, sessions, {
+        limit: getSiderBatchSize(),
+        show: renderHits,
+      })
         .then((ids) => {
-          if (!controller.signal.aborted) {
-            setContentSearch({ keyword: normalizedQuery, ids })
+          if (controller.signal.aborted) {
+            return
           }
+          const matches = ids.size
+            ? sessions.filter((session) => ids.has(session.id) || titleMatched.has(session.id))
+            : titleMatches
+          renderHits(matches)
         })
         .catch(() => {
-          // 检索中断时保留当前标题匹配结果
+          if (!controller.signal.aborted) {
+            setContentSearch({ titles: titleMatches, matches: null })
+          }
         })
     }, debounceMs)
     return () => {
       clearTimeout(timer)
       controller.abort()
     }
-  }, [normalizedQuery, t])
+  }, [normalizedQuery, sessions, titleMatches])
 
-  const filteredSessions = useMemo(() => {
-    if (!normalizedQuery) {
-      return sessions
-    }
-    const contentIds =
-      contentSearch && contentSearch.keyword === normalizedQuery ? contentSearch.ids : null
-    return sessions.filter((session) => {
-      const title = (session.title || t('untitledChat')).toLowerCase()
-      return title.includes(normalizedQuery) || Boolean(contentIds?.has(session.id))
-    })
-  }, [sessions, normalizedQuery, contentSearch, t])
+  // 关键字或会话目录变化时，上一轮结果立即失效，标题仍可直接显示。
+  const currentSearch = contentSearch?.titles === titleMatches ? contentSearch : null
+  const filteredSessions = currentSearch?.matches ?? titleMatches
 
   const visibleSessions = useMemo(
     () =>
@@ -363,7 +368,13 @@ export const Sider = ({ mobile = false }: { mobile?: boolean }) => {
             </button>
           </div>
         ) : filteredSessions.length === 0 ? (
-          <div className={styles.emptySearch}>{t('siderSearchEmpty')}</div>
+          <div className={styles.emptySearch} role="status">
+            {!currentSearch
+              ? t('siderSearching')
+              : currentSearch.matches
+                ? t('siderSearchEmpty')
+                : t('siderSearchFailed')}
+          </div>
         ) : (
           <div
             ref={listRef}
