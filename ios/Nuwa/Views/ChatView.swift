@@ -1404,6 +1404,17 @@ struct ChatView: View {
             .frame(maxWidth: .infinity)
             .padding(.horizontal, 24)
             .overlay(alignment: .trailing) {
+#if NUWA_STUDIO_LAB
+                // A character title alone cannot identify which conversation opened.
+                // Include the handled query only on the actual target message.
+                if message.role == .assistant {
+                    let jump = message.id == searchBlinkMessageId ? searchBlinkQuery : nil
+                    Text(verbatim: "✓")
+                        .font(.caption)
+                        .accessibilityIdentifier("nuwa.studio.reply")
+                        .accessibilityLabel(Text(verbatim: message.content + " " + (jump ?? "-")))
+                }
+#else
                 // The dense test has only two rows. Merely seeing the reply does not
                 // prove the timeline actually handled the search jump to that row.
                 if chatStore.scaleStartupReport != nil, ScaleHistoryFixture.isDense,
@@ -1414,6 +1425,7 @@ struct ChatView: View {
                         .accessibilityIdentifier("nuwa.scale.jump")
                         .accessibilityLabel(Text(verbatim: query))
                 }
+#endif
             }
         }
     }

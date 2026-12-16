@@ -1,3 +1,4 @@
+#if !NUWA_STUDIO_LAB
 import XCTest
 
 /// Exercises the production catalog, FTS reader and lazy detail loader in a dedicated
@@ -116,3 +117,4 @@ final class ScaleHistoryUITests: XCTestCase {
         }
     }
 }
+#endif

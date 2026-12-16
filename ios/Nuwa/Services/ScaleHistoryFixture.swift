@@ -37,7 +37,12 @@ enum ScaleHistoryFixture {
               args.indices.contains(key + 1),
               let run = UUID(uuidString: args[key + 1])
         else { return nil }
+#if NUWA_STUDIO_LAB
+        guard args.contains("-NUWA_STUDIO_LAB"), !isDense else { return nil }
+        let prefix = "Nuwa-Scale-Studio"
+#else
         let prefix = isDense ? "Nuwa-Scale-Dense" : "Nuwa-Scale"
+#endif
         return FileManager.default.temporaryDirectory
             .appendingPathComponent("\(prefix)-\(run.uuidString)", isDirectory: true)
             .appendingPathComponent("sessions.json")
@@ -57,7 +62,11 @@ enum ScaleHistoryFixture {
             guard !ProcessInfo.processInfo.arguments.contains("-NUWA_SCALE_REOPEN") else {
                 throw CocoaError(.fileReadNoSuchFile)
             }
+#if NUWA_STUDIO_LAB
+            try StudioScaleFixture.seedHistory(at: url)
+#else
             try seed(at: url)
+#endif
             print("[NUWA_SCALE] seed_ms=\(Int((ProcessInfo.processInfo.systemUptime - start) * 1000))")
         }
         phase?("seed")
@@ -113,7 +122,13 @@ enum ScaleHistoryFixture {
 
     private static func verifyCounts(main: URL) throws {
         let index = main.deletingLastPathComponent().appendingPathComponent("nuwa_search_index.sqlite3")
+#if NUWA_STUDIO_LAB
+        let bodies = StudioScaleFixture.fullChats * 2
+        guard try count("SELECT count(*) FROM indexed_sessions WHERE message_count = 2", in: index)
+                == StudioScaleFixture.fullChats else { throw CocoaError(.fileReadCorruptFile) }
+#else
         let bodies = sessionCount / chatStride * messagesPerChat
+#endif
         guard try count("SELECT count(*) FROM session_catalog", in: main) == sessionCount,
               try count("SELECT count(*) FROM sessions", in: main) == sessionCount,
               try count("SELECT count(*) FROM search_docs WHERE role <> 0 AND active = 1", in: index) == bodies
@@ -130,7 +145,11 @@ enum ScaleHistoryFixture {
                       """, in: main) == sessionCount
             else { throw CocoaError(.fileReadCorruptFile) }
         }
+#if NUWA_STUDIO_LAB
+        print("[NUWA_STUDIO_SEED] catalog=\(sessionCount) full_chats=\(StudioScaleFixture.fullChats) indexed_messages=\(bodies)")
+#else
         print("[NUWA_SCALE] catalog=\(sessionCount) full_chats=\(sessionCount / chatStride) indexed_messages=\(bodies)")
+#endif
     }
 
     private static func count(_ sql: String, in url: URL) throws -> Int {

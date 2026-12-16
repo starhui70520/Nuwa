@@ -23,6 +23,9 @@ PROFILES = {
     "baseline": ("testDiskSearchAndColdReopen300kSessions300kMessages", 3_000, 300_000),
     "dense": ("testDenseDiskSearchAndColdReopen300kSessions600kMessages", 300_000, 600_000),
 }
+STUDIO_CASE = "testStudioDrawer300kSessions270kBindings"
+STUDIO_COUNTS = {"catalog": 300000, "bindings": 270000, "ordinary": 30000,
+                 "grouped": 240000, "projects": 32, "first": 7504, "chats": 120}
 BROWSER = re.compile(r"https://console\.(?:developers|cloud)\.google\.com/storage/browser/([a-zA-Z0-9._/:-]+)(?=[\]\s]|$)")
 CONSOLE = re.compile(r"https://console\.firebase\.google\.com/project/[^]\s]+")
 MEASUREMENT = re.compile(
@@ -89,6 +92,56 @@ def verify(cases, scale):
         raise ValueError(f"Incomplete initial launch and process reopen results: {sorted(seen)}")
 
 
+def verify_studio(cases, log):
+    """A single dedicated device case, with numeric counters from both launches."""
+    if len(cases) != 1 or cases[0]["name"] != STUDIO_CASE or not cases[0]["passed"]:
+        raise ValueError("Expected one passing Studio XCUITest")
+    launch = set(STUDIO_COUNTS) | {"ready_ms", "seed_ms", "catalog_ms", "drawer_ms", "read_ms"}
+    page = {"session", "cap", "swipes", "page2_session", "page2_ms", "page3_ms", "open_ms"}
+    schema = {
+        "initial": launch, "reopen": launch, "character": {"session", "open_ms"},
+        "project": page, "ordinary": page,
+        "search": {"title_hits", "body_hits", "session", "jump", "title_ms", "search_ms", "jump_ms"},
+    }
+    results = {}
+    for line in log.splitlines():
+        if "[NUWA_STUDIO] " not in line:
+            continue
+        payload = line.split("[NUWA_STUDIO] ", 1)[1].strip()
+        if not re.fullmatch(r"stage=[a-z]+(?: [a-z0-9_]+=[0-9]{1,10})+", payload):
+            raise ValueError("Invalid Studio measurement format")
+        name, *parts = payload.split()
+        stage = name[6:]
+        data = {key: int(value) for key, value in (part.split("=") for part in parts)}
+        if len(parts) != len(data) or set(data) != schema.get(stage):
+            raise ValueError("Unknown or incomplete Studio measurement")
+        if stage in results and results[stage] != data:
+            raise ValueError("Conflicting Studio measurement")
+        results[stage] = data
+    if set(results) != set(schema):
+        raise ValueError("Missing Studio launch, navigation, pagination or jump")
+    for stage in ("initial", "reopen"):
+        if any(results[stage][k] != v for k, v in STUDIO_COUNTS.items()):
+            raise ValueError("Wrong Studio catalog or binding population")
+    if results["character"]["session"] != 8:
+        raise ValueError("Character route did not select the latest independent conversation")
+    for stage in ("project", "ordinary"):
+        row = results[stage]
+        for key, lower in (("page2_session", 120), ("session", 240)):
+            i = row[key]
+            offset = (i // 320) * 8 + i % 10 if stage == "project" else i // 10
+            valid = ((i // 10) % 32 == 0 and 1 <= i % 10 <= 7) if stage == "project" else i % 10 == 9
+            if not valid or not lower <= offset < lower + 120:
+                raise ValueError("Wrong Studio row or page")
+        if (not 360 <= row["cap"] <= 480 or row["cap"] % 120 or not 2 <= row["swipes"] <= 36
+                or row["page2_ms"] > row["page3_ms"]):
+            raise ValueError("Invalid Studio scroll window or timing")
+    search = results["search"]
+    if (search["title_hits"], search["body_hits"], search["session"], search["jump"]) != (300000, 1, 299990, 1):
+        raise ValueError("Studio search or grouped role jump incomplete")
+    return results
+
+
 def verify_benchmarks(metrics):
     for name in sorted(STRESS):
         if not name.startswith(("test05_", "test06_", "test07_")):
@@ -152,16 +205,19 @@ def job_log(job):
     text = subprocess.check_output(["gh", "api", *flags, uri + "/logs"], timeout=60).decode(errors="replace")
     if len(BROWSER.findall(text)) != 1:
         raise ValueError("Expected one iOS Test Lab location")
-    return tier[1], meta["head_sha"], text
+    category = "studio" if meta["name"].startswith("Tier 1 (Studio 300k)") else tier[1]
+    return category, meta["head_sha"], text
 
 
 def previous_result(job):
     """Recover metrics only for an already-passed device."""
     tier, sha, text = job_log(job)
-    axis = re.search(r"Passed\s+│\s+([A-Za-z0-9_]+)-([0-9.]+)-zh_CN-portrait\s+│\s+10 test cases passed", text)
+    count = r"1 test cases? passed" if tier == "studio" else r"10 test cases passed"
+    axis = re.search(r"Passed\s+│\s+([A-Za-z0-9_]+)-([0-9.]+)-zh_CN-portrait\s+│\s+" + count + r"\b", text)
     if not axis:
-        raise ValueError("Expected one passed ten-case iOS matrix")
-    return ("tier" + tier, "Revalidated " + axis[1] + " / " + axis[2],
+        raise ValueError("Unexpected iOS device result or case count")
+    key = "studio" if tier == "studio" else "tier" + tier
+    return (key, "Revalidated " + axis[1] + " / " + axis[2],
             axis[1], axis[2], 0, text, sha)
 
 
@@ -169,6 +225,8 @@ def diagnostics(xml, log):
     """Expose only fixed categories, known test names and source line numbers."""
     expected = STRESS | {spec[0] for spec in PROFILES.values()}
     cases = parse_cases(xml)
+    if any(c["name"] == STUDIO_CASE for c in cases) or "StudioScaleUITests" in log:
+        expected = {STUDIO_CASE}
     signals = {
         "timeout": r"timed? ?out|timeout exceeded|time limit exceeded",
         "metricEngine": r"MXMMetric|MetricKit|willStartAtEstimatedTime|failed to start measuring",
@@ -198,7 +256,7 @@ def diagnostics(xml, log):
             counters = categories.setdefault(active, {})
             for flag in flags:
                 counters[flag] = counters.get(flag, 0) + 1
-            where = re.search(r"\b(?:StressTests|ScaleHistoryUITests)\.swift:(\d{1,5})\b", line)
+            where = re.search(r"\b(?:StressTests|ScaleHistoryUITests|StudioScaleUITests)\.swift:(\d{1,5})\b", line)
             if where:
                 counters.setdefault("lines", set()).add(int(where[1]))
         if case and case[2] != "started":
@@ -232,10 +290,16 @@ def main():
     error = None
     try:
         xml, log = fetch(text)
-        metrics, scale = parse_log(log)
         cases = parse_cases(xml)
-        verify(cases, scale)
-        verify_benchmarks(metrics)
+        if tier_key == "studio":
+            # Publish numeric fixture evidence only, never UI snapshots from failures.
+            cases = [{**c, "name": STUDIO_CASE if c["name"] == STUDIO_CASE else "unknown",
+                      "failure": "" if c["passed"] else "Failed or skipped"} for c in cases]
+            metrics = verify_studio(cases, log)
+        else:
+            metrics, scale = parse_log(log)
+            verify(cases, scale)
+            verify_benchmarks(metrics)
     except (ValueError, KeyError, ET.ParseError) as exc:
         error = str(exc)
     report = {

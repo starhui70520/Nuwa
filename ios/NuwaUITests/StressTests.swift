@@ -1,3 +1,4 @@
+#if !NUWA_STUDIO_LAB
 import XCTest
 
 /// Extreme real-device XCUITest torture & performance benchmark suite for Nuwa iOS.
@@ -732,3 +733,4 @@ final class StressTests: XCTestCase {
         )
     }
 }
+#endif

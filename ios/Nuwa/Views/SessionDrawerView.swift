@@ -175,6 +175,11 @@ struct SessionDrawerView: View {
         let activeBinding = studioStore.activeBinding(for: activeSessionId)
 
         VStack(spacing: 0) {
+#if NUWA_STUDIO_LAB
+            if isOpen, let drawer {
+                studioWindowProbe(drawer, ordinary: windowed.renderedCount)
+            }
+#endif
             // Top Header: Multi-Select Header OR Full-Capsule Search Bar
             if selectMode {
                 HStack(spacing: 12) {
@@ -833,6 +838,26 @@ struct SessionDrawerView: View {
         }
         .accessibilityIdentifier("nuwa.drawer.characterRow")
     }
+
+#if NUWA_STUDIO_LAB
+    /// Observe the live drawer state. Page growth is driven only by the existing
+    /// onAppear / "Show more" handlers and real gestures in the test runner.
+    private func studioWindowProbe(_ drawer: SessionDrawerSnapshot, ordinary: Int) -> some View {
+        let first = StudioScaleFixture.projectID(0)
+        let count = drawer.projectCount(first)
+        let project = expandedGroupIds.contains(first)
+            ? min(visibleProjectRows[first] ?? Self.initialVisibleRows, count) : 0
+        let grouped = studioStore.creationGroups.reduce(0) { $0 + drawer.projectCount($1.id) }
+        let read = StudioScaleFixture.bindingReadMS.withLock { $0 }
+        let label = "catalog=\(listStore.summaries.count) bindings=\(studioStore.bindingsBySessionId.count) " +
+            "projects=\(studioStore.creationGroups.count) grouped=\(grouped) ordinary=\(drawer.ordinaryCount) " +
+            "first=\(count) chats=\(ordinary) project=\(project) read_ms=\(read)"
+        return Text(verbatim: "·")
+            .font(.caption2)
+            .accessibilityIdentifier("nuwa.studio.window")
+            .accessibilityLabel(Text(verbatim: label))
+    }
+#endif
 
     @ViewBuilder
     private func projectSessions(_ groupId: String, drawer: SessionDrawerSnapshot?) -> some View {

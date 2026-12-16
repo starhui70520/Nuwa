@@ -13,12 +13,16 @@ final class KnowledgeDatabase: @unchecked Sendable {
     private var db: OpaquePointer?
 
     static var defaultDatabaseURL: URL {
+#if NUWA_STUDIO_LAB
+        return StudioScaleFixture.knowledgeURL
+#else
         let fm = FileManager.default
         let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? fm.temporaryDirectory
         let dir = appSupport.appendingPathComponent("Nuwa", isDirectory: true)
         try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir.appendingPathComponent("nuwa_knowledge.sqlite3")
+#endif
     }
 
     init(url: URL = KnowledgeDatabase.defaultDatabaseURL) {
@@ -522,6 +526,35 @@ final class KnowledgeDatabase: @unchecked Sendable {
     }
 
     // MARK: - Session Bindings & Character Invocation Records
+
+#if NUWA_STUDIO_LAB
+    /// Seed one isolated transaction before using the normal binding reader.
+    /// Cold reopen must observe the very same file without repairing or reseeding it.
+    func prepareStudioScaleIfNeeded() throws {
+        guard dbURL == StudioScaleFixture.knowledgeURL else { throw CocoaError(.fileWriteNoPermission) }
+        guard !ProcessInfo.processInfo.arguments.contains("-NUWA_SCALE_REOPEN") else { return }
+        try transaction { tx in
+            let role = StudioScaleFixture.characterID
+            try upsertCharacterLocked(CharacterCard(id: role, name: "Orbit", persona: "Lab"),
+                                      syncMemories: false, tx: tx)
+            for group in 0..<32 {
+                let item = CreationGroup(id: StudioScaleFixture.projectID(group), name: "Shelf \(group)",
+                                         characterIds: [role], updatedAt: 1_730_000_000_000 - Int64(group))
+                try upsertGroupLocked(item, tx: tx)
+            }
+            try tx.run("""
+                WITH RECURSIVE seq(i) AS (VALUES(0) UNION ALL SELECT i + 1 FROM seq WHERE i < 299999)
+                INSERT INTO session_creation_bindings(session_id, mode, group_id, character_id, created_at)
+                SELECT printf('00000000-0000-4000-8000-%012X', i),
+                       CASE WHEN i % 10 IN (0,8) THEN 'character_chat' ELSE 'creation_session' END,
+                       CASE WHEN i % 10 < 8 THEN printf('00000000-0000-4000-A000-%012X', (i / 10) % 32) END,
+                       CASE WHEN i % 10 IN (0,8) THEN ? END, 1730000000000 - i * 1000
+                FROM seq WHERE i % 10 <> 9
+                """, [.text(role)], requireChange: false)
+            guard sqlite3_changes(tx.db) == 270_000 else { throw CocoaError(.fileWriteUnknown) }
+        }
+    }
+#endif
 
     func loadAllSessionBindings() throws -> [String: SessionCreationBinding] {
         lock.lock()

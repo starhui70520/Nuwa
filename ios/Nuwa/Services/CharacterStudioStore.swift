@@ -83,12 +83,14 @@ final class CharacterStudioStore: ObservableObject {
     }
 
     func loadAsync() {
+#if !NUWA_STUDIO_LAB
         if NuwaUITestMode.isStressTestEnabled {
             // Keep clean empty Studio start in stress mode so default 50k session drawer stays above the fold;
             // UI tests can create/verify characters & projects live in-memory without touching disk.
             bindingsAvailable = true
             return
         }
+#endif
         initialLoad = Task { [weak self] in
             guard let self else { return }
             do {
@@ -106,7 +108,16 @@ final class CharacterStudioStore: ObservableObject {
                     self.bindingsAvailable = true
                     self.studioRevision &+= 1
                 }) { db in
+#if NUWA_STUDIO_LAB
+                    try db.prepareStudioScaleIfNeeded()
+                    let start = ProcessInfo.processInfo.systemUptime
+#endif
                     let bindings = try db.loadAllSessionBindings()
+#if NUWA_STUDIO_LAB
+                    StudioScaleFixture.bindingReadMS.withLock {
+                        $0 = Int((ProcessInfo.processInfo.systemUptime - start) * 1000)
+                    }
+#endif
                     return (db.loadAllCharacters(), db.loadAllCreationGroups(),
                             db.loadAllWorldbookEntriesByGroup(), bindings)
                 }

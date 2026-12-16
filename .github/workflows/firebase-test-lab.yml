@@ -18,6 +18,7 @@ on:
           - android-backup
           - android-recovery
           - android-diagnostics
+          - ios-studio
           - ios-recollect
           - ios-diagnostics
       ios_job_id:
@@ -115,6 +116,7 @@ jobs:
           name: ${{ inputs.run_mode }}-${{ inputs.ios_job_id }}
           path: |
             metrics-tier*.json
+            metrics-studio.json
             ios-diagnostics.json
           retention-days: 7
           if-no-files-found: error
@@ -271,7 +273,7 @@ jobs:
           retention-days: 14
 
   build-xcuitest:
-    if: inputs.run_mode == 'staged-downgrade' || inputs.run_mode == 'single-device'
+    if: inputs.run_mode == 'staged-downgrade' || inputs.run_mode == 'single-device' || inputs.run_mode == 'ios-studio'
     name: Build & Package XCUITest Bundle (macos-latest)
     runs-on: macos-latest
     timeout-minutes: 35
@@ -370,6 +372,7 @@ jobs:
       - name: Build real-device XCUITest bundle (build-for-testing)
         shell: bash
         env:
+          STUDIO_LAB: ${{ inputs.run_mode == 'ios-studio' }}
           TEAM_ID: ${{ steps.apple_cert.outputs.team_id }}
           PROFILE_NAME: ${{ steps.apple_cert.outputs.profile_name }}
           BUNDLE_ID: ${{ steps.apple_cert.outputs.bundle_id }}
@@ -378,7 +381,12 @@ jobs:
         run: |
           xcodebuild -version
           rm -rf ./DerivedData
+          test_flags=()
+          if [ "$STUDIO_LAB" = "true" ]; then
+            test_flags+=('SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) NUWA_STUDIO_LAB')
+          fi
           xcodebuild build-for-testing \
+            "${test_flags[@]}" \
             -project ios/Nuwa.xcodeproj \
             -scheme Nuwa \
             -sdk iphoneos \
@@ -494,7 +502,7 @@ jobs:
           echo '```' >> "${GITHUB_STEP_SUMMARY}"
 
   tier1-flagship:
-    name: "Tier 1 (${{ inputs.run_mode == 'single-device' && 'selected device' || 'flagship' }}) · ${{ inputs.device_model || 'iphone16pro' }} / ${{ inputs.os_version || '18.3' }}"
+    name: "Tier 1 (${{ inputs.run_mode == 'ios-studio' && 'Studio 300k' || inputs.run_mode == 'single-device' && 'selected device' || 'flagship' }}) · ${{ inputs.device_model || 'iphone16pro' }} / ${{ inputs.os_version || '18.3' }}"
     needs: build-xcuitest
     runs-on: ubuntu-latest
     timeout-minutes: 70
@@ -537,12 +545,17 @@ jobs:
 
           MODEL_ID="${DEFAULT_MODEL}"
           OS_VERSION="${DEFAULT_VERSION}"
-          if [ "${REQ_MODE}" = "single-device" ]; then
+          if [ "${REQ_MODE}" = "single-device" ] || [ "${REQ_MODE}" = "ios-studio" ]; then
             if [ -n "${INPUT_MODEL}" ]; then MODEL_ID="${INPUT_MODEL}"; fi
             if [ -n "${INPUT_VERSION}" ]; then OS_VERSION="${INPUT_VERSION}"; fi
           fi
 
           if [ "${REQ_MODE}" = 'single-device' ]; then TIER_LABEL="Selected device · ${MODEL_ID} / ${OS_VERSION}"; fi
+          if [ "${REQ_MODE}" = "ios-studio" ]; then
+            [[ "$MODEL_ID" =~ ^iphone[A-Za-z0-9_]+$ && "$OS_VERSION" =~ ^[0-9]+(\.[0-9]+)*$ ]] || exit 2
+            TIER_KEY=studio
+            TIER_LABEL="Studio 300k · ${MODEL_ID} / ${OS_VERSION}"
+          fi
           echo "Running ${TIER_LABEL} -> model=${MODEL_ID}, version=${OS_VERSION}, timeout=${TIMEOUT}"
           set +e
           gcloud firebase test ios run \
@@ -561,8 +574,8 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: metrics-tier1
-          path: metrics-tier1.json
+          name: ${{ inputs.run_mode == 'ios-studio' && 'metrics-studio' || 'metrics-tier1' }}
+          path: ${{ inputs.run_mode == 'ios-studio' && 'metrics-studio.json' || 'metrics-tier1.json' }}
           retention-days: 7
           if-no-files-found: error
 
