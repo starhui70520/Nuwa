@@ -61,7 +61,9 @@ import com.rankchord.nuwa.nativeapp.model.SessionCreationBinding
 import com.rankchord.nuwa.nativeapp.platform.PendingMigrationStore
 import com.rankchord.nuwa.nativeapp.platform.DeepSeekWebSession
 import com.rankchord.nuwa.nativeapp.service.AvatarImageLoader
+import com.rankchord.nuwa.nativeapp.service.HistoryFileReader
 import com.rankchord.nuwa.nativeapp.service.HistoryImportSource
+import com.rankchord.nuwa.nativeapp.service.SharedHistoryReader
 import com.rankchord.nuwa.nativeapp.service.HistoryInputCache
 import com.rankchord.nuwa.nativeapp.service.IncomingDocuments
 import com.rankchord.nuwa.nativeapp.service.HistoryJsonStream
@@ -152,20 +154,6 @@ import java.io.FileOutputStream
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
-
-/** Isolated high-frequency composer draft flow so typing NEVER recomposes ChatScreen, Drawer, or Timeline! */
-@Immutable
-data class ComposerDraftState(
-    val text: String = "",
-    val attachments: List<DraftAttachment> = emptyList(),
-    val pendingReads: Int = 0,
-) {
-    fun canSend(isGenerating: Boolean, importingHistory: Boolean): Boolean =
-        !isGenerating &&
-            !importingHistory && pendingReads == 0 &&
-            attachments.all { it.status == DraftAttachmentStatus.READY } &&
-            (text.trim().isNotEmpty() || attachments.any { it.status == DraftAttachmentStatus.READY })
-}
 
 /** Isolated toast notification flow so transient pills never recompose the main chat tree. */
 @Immutable
@@ -3240,7 +3228,7 @@ class ChatViewModel @JvmOverloads internal constructor(
         }
 
         withContext(Dispatchers.IO) {
-            HistoryImportSource.withFile(file, appContext.cacheDir, attachmentStore, { sessions, files ->
+            HistoryFileReader.withFile(file, appContext.cacheDir, attachmentStore, { sessions, files ->
                 _uiState.update { it.copy(importProgress = ImportProgress("reading", sessions, files)) }
             }) { source ->
                 withContext(Dispatchers.Main.immediate) { commitImportedSessions(source) }
@@ -3255,7 +3243,7 @@ class ChatViewModel @JvmOverloads internal constructor(
         viewModelScope.launch {
             try {
                 prepareHistoryImport()
-                DeepSeekArchiveCodec.withShareInput(rawInput, appContext.cacheDir, attachmentStore, { stage ->
+                SharedHistoryReader.withShareInput(rawInput, appContext.cacheDir, attachmentStore, { stage ->
                     _uiState.update { it.copy(shareImportStage = stage) }
                 }) { source ->
                     withContext(Dispatchers.Main.immediate) { commitImportedSessions(source) }

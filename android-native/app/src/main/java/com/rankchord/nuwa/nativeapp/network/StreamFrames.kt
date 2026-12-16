@@ -46,7 +46,7 @@ internal fun readStreamFrames(stream: InputStream, accept: (event: String, data:
         val raw = data.toString().trim()
         event = ""
         data.setLength(0)
-        if (name == "error") throw ProviderRequests.gatewayError(raw)
+        if (name == "error") throw gatewayError(raw)
         when {
             raw.isEmpty() || raw.equals("ping", true) || raw.equals("keep-alive", true) -> return
             raw == "[DONE]" -> accept(name, null)
@@ -55,7 +55,7 @@ internal fun readStreamFrames(stream: InputStream, accept: (event: String, data:
                 if (obj.optString("type") == "error" || !obj.isNull("error") && obj.opt("error") != false) {
                     // A proxy can echo user input, credentials or internal request diagnostics.
                     // Do not display or persist its raw response. This is not a retryable HTTP rejection.
-                    throw ProviderRequests.gatewayError("")
+                    throw gatewayError("")
                 }
                 accept(name, obj)
             }
@@ -96,6 +96,14 @@ private fun parseStreamFrame(raw: String): JSONObject = try {
     obj
 } catch (_: JSONException) {
     throw damagedFrame()
+}
+
+/** Gateways occasionally send plain status lines as an SSE error. Never echo a raw proxy response. */
+private fun gatewayError(raw: String): AiStreamException {
+    val status = Regex("""^(?:HTTP/\d(?:\.\d)?\s+)?([45]\d{2})\b""", RegexOption.IGNORE_CASE)
+        .find(raw)?.groupValues?.get(1)
+    val message = if (status != null) "流式请求失败（HTTP $status）" else "流式服务返回错误，请稍后重试。"
+    return AiStreamException(message, gatewayStatus = status?.toIntOrNull())
 }
 
 private fun damagedFrame() =

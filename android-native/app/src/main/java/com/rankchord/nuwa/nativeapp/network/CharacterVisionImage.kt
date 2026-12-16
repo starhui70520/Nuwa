@@ -42,7 +42,7 @@ internal class CharacterVisionImage(imageJpeg: ByteArray) {
             !params.searchEnabled && !params.wantsTitle && params.latestReminder == null && params.omitExtendedFor1M)
         require(!params.useAccount || params.protocol == ApiProtocol.ANTHROPIC)
         val usesFiles = params.protocol != ApiProtocol.GEMINI &&
-            (params.useAccount || AiStreamClient.isDeepSeekHost(params.baseUrl) ||
+            (params.useAccount || ProviderEndpoints.isDeepSeekHost(params.baseUrl) ||
                 AttachmentPolicy.isRankAI(params.protocol, params.baseUrl, params.useAccount))
         val attachment = if (usesFiles) {
             val id = upload(fileRequest(params)).trim()
@@ -59,8 +59,8 @@ internal class CharacterVisionImage(imageJpeg: ByteArray) {
     /** DeepSeek account/API and RankAI keep their existing, same-channel file protocol. */
     private fun fileRequest(params: StreamChatParams): Request {
         val openAI = params.protocol == ApiProtocol.OPENAI
-        val url = if (openAI) AiStreamClient.resolveOpenAIEndpoint(params.baseUrl, "files")
-            else AiStreamClient.resolveAnthropicEndpoint(params.baseUrl, params.useAccount, "files")
+        val url = if (openAI) ProviderEndpoints.resolveOpenAIEndpoint(params.baseUrl, "files")
+            else ProviderEndpoints.resolveAnthropicEndpoint(params.baseUrl, params.useAccount, "files")
         val multipart = MultipartBody.Builder().setType(MultipartBody.FORM)
         if (openAI) multipart.addFormDataPart("purpose", "user_data")
         multipart.addFormDataPart("file", file.name, jpeg.toRequestBody(file.mimeType.toMediaType()))

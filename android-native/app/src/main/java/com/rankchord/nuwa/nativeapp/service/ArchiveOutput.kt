@@ -67,7 +67,7 @@ internal object ArchiveOutput {
                 when {
                     item.name == "manifest.json" -> manifests++
                     item.name == "chat_session_index.json" -> indices++
-                    DeepSeekArchiveCodec.isSessionPath(item.name) -> bodies++
+                    ArchiveFormat.isSessionPath(item.name) -> bodies++
                     else -> images++
                 }
                 // Explicitly read up to the entry boundary so the platform checks the

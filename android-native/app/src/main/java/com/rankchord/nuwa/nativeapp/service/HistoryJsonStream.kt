@@ -53,7 +53,7 @@ internal class HistoryJsonStream private constructor(
         return HistoryImportSource(plan.count, note, images) { accept ->
             val timestamps = ArchiveTimestamps()
             val replay = scan(expected = plan) { raw ->
-                accept(DeepSeekArchiveCodec.parseDeepSeekSessionJson(raw, emptyMap(), image, timestamps))
+                accept(ArchiveSessionReader.read(raw, image, timestamps))
             }
             check(replay.count == plan.count && replay.checksum == plan.checksum) {
                 "导入期间文件发生变化，已取消导入"
@@ -148,7 +148,7 @@ internal class HistoryJsonStream private constructor(
     }
 
     private inline fun <T> read(block: (BudgetInput, JsonReader) -> T): T {
-        check(size <= DeepSeekArchiveCodec.MAX_SINGLE_ENTRY_BYTES) { "备份 JSON 文件体积超过安全上限（180 MiB）" }
+        check(size <= ArchiveFormat.MAX_SINGLE_ENTRY_BYTES) { "备份 JSON 文件体积超过安全上限（180 MiB）" }
         return BudgetInput(open()).use { input ->
             val decoder = ArchiveUtf8Reader(input)
             val reader = decoder.buffered()
@@ -176,7 +176,7 @@ internal class HistoryJsonStream private constructor(
         override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
             val n = super.read(buffer, offset, length)
             if (n < 0) ended = true else total += n
-            check(total <= DeepSeekArchiveCodec.MAX_SINGLE_ENTRY_BYTES) { "备份解压体积超过安全上限" }
+            check(total <= ArchiveFormat.MAX_SINGLE_ENTRY_BYTES) { "备份解压体积超过安全上限" }
             if (total - start > recordBudget) throw RecordTooLarge()
             return n
         }
@@ -224,7 +224,7 @@ internal class HistoryJsonStream private constructor(
         /** Inspect the type at the root without allocating the entire chat archive as a String. */
         fun isStudioPackage(file: File): Boolean {
             if (file.length() !in 16L..(24L * 1024 * 1024) ||
-                DeepSeekArchiveCodec.probeArchiveFile(file).format != DetectedArchiveFormat.JSON
+                ArchiveFormat.probeArchiveFile(file).format != DetectedArchiveFormat.JSON
             ) return false
             return try {
                 HistoryJsonStream(file).read { input, json ->

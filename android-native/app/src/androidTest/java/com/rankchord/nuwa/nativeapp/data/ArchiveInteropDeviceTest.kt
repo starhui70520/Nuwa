@@ -4,7 +4,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.rankchord.nuwa.nativeapp.service.AttachmentStore
 import com.rankchord.nuwa.nativeapp.service.DeepSeekArchiveCodec
-import com.rankchord.nuwa.nativeapp.service.HistoryImportSource
+import com.rankchord.nuwa.nativeapp.service.HistoryFileReader
 import java.io.File
 import java.util.UUID
 import java.util.zip.CRC32
@@ -40,7 +40,7 @@ class ArchiveInteropDeviceTest {
     private class Destination(val store: ChatDatabase, val files: AttachmentStore, val root: File) {
         fun load(input: File): ImportedHistory = runBlocking {
             var result: ImportedHistory? = null
-            HistoryImportSource.withFile(input, root, files, { _, _ -> }) { source ->
+            HistoryFileReader.withFile(input, root, files, { _, _ -> }) { source ->
                 result = HistoryImportWriter(store).write(source, null, emptySet(), {}) { it }
             }
             checkNotNull(result)

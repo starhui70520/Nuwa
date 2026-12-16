@@ -23,8 +23,8 @@ internal object IncompleteHistoryZip {
             super.read(buffer, offset, length).also { ended = it == -1 }
     }
 
-    fun recover(source: File, output: File, cache: File, checkActive: () -> Unit): DeepSeekArchiveCodec.ZipLayout {
-        val layout = DeepSeekArchiveCodec.ZipLayoutScan()
+    fun recover(source: File, output: File, cache: File, checkActive: () -> Unit): ArchiveFormat.ZipLayout {
+        val layout = ArchiveFormat.ZipLayoutScan()
         val spill = File.createTempFile("nuwa-recovery-", ".part", cache)
         val buffer = ByteArray(64 * 1024)
         try {
@@ -45,7 +45,7 @@ internal object IncompleteHistoryZip {
                         val keep = !entry.isDirectory && !path.contains("__MACOSX") &&
                             (path.endsWith(".json", ignoreCase = true) || path.contains("_files/"))
                         val limit = if (path.contains("_files/")) 64L * 1024 * 1024
-                            else DeepSeekArchiveCodec.MAX_SINGLE_ENTRY_BYTES
+                            else ArchiveFormat.MAX_SINGLE_ENTRY_BYTES
                         var truncated = false
                         var bytes = 0L
                         var filled = 0

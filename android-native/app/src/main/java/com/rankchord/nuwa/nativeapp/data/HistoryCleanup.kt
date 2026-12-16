@@ -32,18 +32,16 @@ internal data class HistoryCleanup(
     companion object {
         internal const val TABLE = "pending_history_cleanup"
 
-        internal fun hidesSession(chat: ChatDatabase, sessionId: String): Boolean {
-            val db = chat.readableDatabase
-            return db.rawQuery("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", arrayOf(TABLE))
-                .use { it.moveToFirst() } && db.rawQuery(
+        internal fun hidesSession(chat: HistoryReader, sessionId: String): Boolean {
+            val db = chat.getReadableDatabase()
+            return db.hasHistoryTable(TABLE) && db.rawQuery(
                 "SELECT 1 FROM $TABLE WHERE kind='session' AND target=?", arrayOf(sessionId),
             ).use { it.moveToFirst() }
         }
 
-        internal fun pendingCharacters(chat: ChatDatabase): Set<String> {
-            val db = chat.readableDatabase
-            if (!db.rawQuery("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", arrayOf(TABLE))
-                    .use { it.moveToFirst() }) return emptySet()
+        internal fun pendingCharacters(chat: HistoryReader): Set<String> {
+            val db = chat.getReadableDatabase()
+            if (!db.hasHistoryTable(TABLE)) return emptySet()
             return db.rawQuery("SELECT target FROM $TABLE WHERE kind='character'", null).use { cursor ->
                 buildSet { while (cursor.moveToNext()) add(cursor.getString(0)) }
             }
@@ -51,13 +49,12 @@ internal data class HistoryCleanup(
 
         /** Filter a bounded set without decoding the full attachment cleanup backlog. */
         internal fun filterBindings(
-            chat: ChatDatabase,
+            chat: HistoryReader,
             bindings: Map<String, SessionCreationBinding>,
         ): Map<String, SessionCreationBinding> {
             if (bindings.isEmpty()) return bindings
-            val db = chat.readableDatabase
-            if (!db.rawQuery("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", arrayOf(TABLE))
-                    .use { it.moveToFirst() } ||
+            val db = chat.getReadableDatabase()
+            if (!db.hasHistoryTable(TABLE) ||
                 !db.rawQuery("SELECT 1 FROM $TABLE LIMIT 1", null).use { it.moveToFirst() }
             ) return bindings
             val keep = bindings.toMutableMap()
@@ -111,10 +108,9 @@ internal data class HistoryCleanup(
         }
 
         /** Explicit small snapshots for diagnostics. Production recovery always streams from the WAL. */
-        fun pending(chat: ChatDatabase): HistoryCleanup? {
-            val db = chat.readableDatabase
-            if (!db.rawQuery("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", arrayOf(TABLE))
-                    .use { it.moveToFirst() }) return null
+        fun pending(chat: HistoryReader): HistoryCleanup? {
+            val db = chat.getReadableDatabase()
+            if (!db.hasHistoryTable(TABLE)) return null
             val sessions = mutableSetOf<String>()
             val files = mutableSetOf<String>()
             val characters = mutableSetOf<String>()
@@ -134,15 +130,14 @@ internal data class HistoryCleanup(
             return HistoryCleanup(sessions, files, reset, characters)
         }
 
-        fun recover(chat: ChatDatabase, knowledge: KnowledgeDatabase, store: AttachmentStore, index: SearchIndexDatabase) {
-            val reader = chat.readableDatabase
-            if (!reader.rawQuery("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", arrayOf(TABLE))
-                    .use { it.moveToFirst() } ||
+        fun recover(chat: HistoryWriter, knowledge: KnowledgeDatabase, store: AttachmentStore, index: SearchIndexDatabase) {
+            val reader = chat.getReadableDatabase()
+            if (!reader.hasHistoryTable(TABLE) ||
                 !reader.rawQuery("SELECT 1 FROM $TABLE LIMIT 1", null).use { it.moveToFirst() }
             ) return
             // Keep the acknowledged set stable across pages. A failed step leaves every intent
             // available for idempotent replay, including journals created by older app versions.
-            val db = chat.writableDatabase
+            val db = chat.getWritableDatabase()
             db.transaction(exclusive = false) {
                 val kinds = db.rawQuery("SELECT DISTINCT kind FROM $TABLE", null).use { c ->
                     buildSet {
@@ -180,34 +175,5 @@ internal data class HistoryCleanup(
                 db.delete(TABLE, null, null)
             }
         }
-    }
-}
-
-internal const val CLEANUP_PAGE_SIZE = 384
-
-/** All callers supply fixed SQL with a WHERE clause and one indexed, non-null text key. */
-internal fun SQLiteDatabase.cleanupPages(
-    select: String, key: String, args: List<String> = emptyList(),
-): Sequence<List<String>> = sequence {
-    var after: String? = null
-    while (true) {
-        val last = after
-        val seek = if (last == null) "" else " AND $key > ?"
-        val bindings = if (last == null) args else args + last
-        val page = rawQuery("$select$seek ORDER BY $key LIMIT $CLEANUP_PAGE_SIZE", bindings.toTypedArray()).use { c ->
-            buildList { while (c.moveToNext()) add(c.getString(0)) }
-        }
-        if (page.isEmpty()) break
-        yield(page)
-        if (page.size < CLEANUP_PAGE_SIZE) break
-        after = page.last()
-    }
-}
-
-internal fun SQLiteDatabase.existingChatIds(ids: List<String>): Set<String> {
-    if (ids.isEmpty()) return emptySet()
-    val placeholders = ids.joinToString(",") { "?" }
-    return rawQuery("SELECT id FROM sessions WHERE id IN ($placeholders)", ids.toTypedArray()).use { c ->
-        buildSet { while (c.moveToNext()) add(c.getString(0)) }
     }
 }

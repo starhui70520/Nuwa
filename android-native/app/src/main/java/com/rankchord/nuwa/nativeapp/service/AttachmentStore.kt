@@ -561,8 +561,8 @@ class AttachmentStore private constructor(private val appContext: Context, priva
             "(?:[a-f0-9]{24}_[a-f0-9]{8}|[a-f0-9]{64})(?:[.][a-z0-9]{1,16})?" +
                 "|legacy_[a-zA-Z0-9_-]{1,96}[.](?:jpe?g|png|gif|webp|bmp|heic|heif|avif|pdf|txt|json|bin)",
         )
-        const val MAX_SIZE_MB = 64
-        const val MAX_USER_DATA_SIZE_MB = 32
+        const val MAX_SIZE_MB = AttachmentPolicy.MAX_SIZE_MB
+        const val MAX_USER_DATA_SIZE_MB = AttachmentPolicy.MAX_USER_DATA_SIZE_MB
         const val MAX_COUNT = 50
         const val MAX_IMAGE_DIMENSION = 4096
         const val MAX_OPENAI_INLINE_IMAGE_BYTES = 20 * 1024 * 1024
@@ -711,7 +711,6 @@ class AttachmentStore private constructor(private val appContext: Context, priva
         }
 
         private val IMAGE_EXTS = setOf("jpg", "jpeg", "png", "gif", "webp", "heic", "heif", "bmp", "tif", "tiff", "avif")
-        private val LAYOUT_DOC_EXTS = setOf("pdf", "doc", "docx", "ppt", "pptx")
         private val BLOCKED_BINARY_EXTS = setOf(
             "zip", "rar", "7z", "tar", "gz", "tgz", "bz2", "xz", "dmg", "iso", "pkg", "deb", "rpm",
             "exe", "dll", "so", "dylib", "a", "o", "bin", "class", "jar", "war", "apk", "ipa", "hap",
@@ -734,11 +733,8 @@ class AttachmentStore private constructor(private val appContext: Context, priva
             return name.substringAfterLast('.', "").lowercase() in IMAGE_EXTS
         }
 
-        fun uploadPurpose(fileName: String, isImage: Boolean): String? {
-            if (isImage) return null
-            val ext = fileName.substringAfterLast('.', "").lowercase()
-            return if (ext in LAYOUT_DOC_EXTS) "rich_layout_recognition" else "user_data"
-        }
+        fun uploadPurpose(fileName: String, isImage: Boolean): String? =
+            AttachmentPolicy.uploadPurpose(fileName, isImage)
 
         fun sniffImageExtension(bytes: ByteArray): String? {
             if (bytes.size >= 3 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xD8.toByte() && bytes[2] == 0xFF.toByte()) return "jpg"

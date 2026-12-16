@@ -14,17 +14,17 @@ internal object CompactionPrompt {
         if (read == null) return emptyMap()
         val candidates = linkedMapOf<String, Candidate>()
         for ((roundIndex, round) in rounds.withIndex()) {
-            val rules = ContextCompaction.hasRuleSignal(round.question.content)
+            val rules = CompactionAttachmentPolicy.hasRuleSignal(round.question.content)
             for ((fileIndex, file) in round.question.files.withIndex()) {
                 if (file.isImage || file.excludeFromMemory) continue
-                val namedRule = ContextCompaction.hasRuleSignal(file.name)
+                val namedRule = CompactionAttachmentPolicy.hasRuleSignal(file.name)
                 val priority = when {
-                    (rules || namedRule) && ContextCompaction.isOversizedRuleText(file, file.size) -> 3
+                    (rules || namedRule) && CompactionAttachmentPolicy.isOversizedRuleText(file, file.size) -> 3
                     namedRule -> 2
                     rules -> 1
                     else -> 0
                 }
-                val key = ContextCompaction.attachmentDedupKey(file)
+                val key = CompactionAttachmentPolicy.attachmentDedupKey(file)
                 val previous = candidates[key]
                 if (previous == null || priority > previous.priority) {
                     candidates[key] = Candidate(roundIndex to fileIndex, file, priority)
@@ -32,14 +32,14 @@ internal object CompactionPrompt {
             }
         }
         val result = mutableMapOf<Pair<Int, Int>, String>()
-        var remaining = ContextCompaction.MAX_COMPACTION_ATTACHMENT_CHARS_PER_CHUNK
+        var remaining = CompactionAttachmentPolicy.MAX_COMPACTION_ATTACHMENT_CHARS_PER_CHUNK
         var rulesLeft = candidates.values.count { it.priority > 0 }
         for (candidate in candidates.values.sortedByDescending { it.priority }) {
             if (remaining <= 256) break
             // Leave room for the other rule documents, even when none fits as an original.
             val share = if (candidate.priority > 0) remaining / rulesLeft else remaining
             if (candidate.priority > 0) rulesLeft--
-            val cap = minOf(ContextCompaction.MAX_COMPACTION_ATTACHMENT_CHARS_PER_FILE, maxOf(256, share))
+            val cap = minOf(CompactionAttachmentPolicy.MAX_COMPACTION_ATTACHMENT_CHARS_PER_FILE, maxOf(256, share))
             val text = try {
                 read(candidate.file)?.trim()
             } catch (cancel: CancellationException) {

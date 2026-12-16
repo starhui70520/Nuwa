@@ -149,10 +149,10 @@ class AppUpdateService(private val appContext: Context) {
     }
 
     companion object {
-        const val PORTAL_BASE_URL = "https://dl.rankchord.com"
+        const val PORTAL_BASE_URL = AndroidUpdateIntegrity.PORTAL_BASE_URL
         const val PORTAL_RELEASES_URL = "$PORTAL_BASE_URL/api/releases"
 
-        fun normalizeVersion(raw: String): String = raw.trim().removePrefix("v").removePrefix("V")
+        fun normalizeVersion(raw: String): String = AndroidReleaseVersion.normalize(raw)
 
         fun compareVersions(a: String, b: String): Int = AndroidReleaseVersion.compare(a, b)
     }

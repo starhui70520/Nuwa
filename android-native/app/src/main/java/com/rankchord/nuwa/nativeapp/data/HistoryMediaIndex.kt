@@ -13,12 +13,12 @@ import java.io.StringReader
  * marks a body from an older writer which must be resolved before ANY unlink.
  * The cursor is committed with each migration page. No full history decode on open.
  */
-internal class HistoryMediaIndex(private val chat: ChatDatabase) {
+internal class HistoryMediaIndex(private val chat: HistoryWriter) {
     enum class Step { MORE, READY, BLOCKED }
 
     /** Call from the history writer. Return between pages so chat commits can run. */
     fun advance(): Step {
-        val db = chat.writableDatabase
+        val db = chat.getWritableDatabase()
         return db.transaction(exclusive = false) {
             val cursor = db.rawQuery("SELECT last_id FROM media_backfill WHERE singleton=1", null).use {
                 if (!it.moveToFirst()) return@use null
@@ -42,7 +42,7 @@ internal class HistoryMediaIndex(private val chat: ChatDatabase) {
             }
             val id = db.rawQuery("SELECT session_id FROM media_refs WHERE file_name='' LIMIT 1", null)
                 .use { if (it.moveToFirst()) it.getString(0) else null } ?: return@transaction Step.READY
-            val body = chat.readRawSessionJson(id) ?: return@transaction Step.BLOCKED
+            val body = db.readSessionPayload(id) ?: return@transaction Step.BLOCKED
             // Never infer a negative from a partial decode. Do not parse user text as JSON.
             val files = try {
                 readReferences(body)
@@ -61,13 +61,13 @@ internal class HistoryMediaIndex(private val chat: ChatDatabase) {
 
     fun retire(names: Collection<String>) {
         if (names.isEmpty()) return
-        val db = chat.writableDatabase
+        val db = chat.getWritableDatabase()
         db.transaction(exclusive = false) { enqueue(db, names) }
     }
 
     /** A crash after unlink leaves an idempotent ticket, never a lost reference. */
     fun collectPage(store: AttachmentStore, pinned: Set<String>, idle: () -> Boolean): Step {
-        val db = chat.writableDatabase
+        val db = chat.getWritableDatabase()
         return db.transaction(exclusive = false) {
             if (!ready(db) || !idle()) return@transaction Step.BLOCKED
             val page = db.rawQuery("SELECT file_name FROM media_retired ORDER BY file_name LIMIT 64", null)
@@ -81,7 +81,7 @@ internal class HistoryMediaIndex(private val chat: ChatDatabase) {
         }
     }
 
-    fun hasTickets(): Boolean = chat.readableDatabase.rawQuery("SELECT 1 FROM media_retired LIMIT 1", null)
+    fun hasTickets(): Boolean = chat.getReadableDatabase().rawQuery("SELECT 1 FROM media_retired LIMIT 1", null)
         .use { it.moveToFirst() }
 
     companion object {

@@ -10,7 +10,7 @@ import com.rankchord.nuwa.nativeapp.model.FileAttachment
 internal class RequestFallbacks(private val client: AiStreamClient, initialLongContext: Boolean) {
     var longContext = initialLongContext
         private set
-    private var imageCap = AiStreamClient.MAX_REQUEST_IMAGES
+    private var imageCap = DEFAULT_REQUEST_IMAGE_CAP
     private var search: OpenAISearchMode? = null
     private val triedSearch = HashSet<OpenAISearchMode>()
     private var thinking: Boolean? = null
@@ -59,7 +59,7 @@ internal class RequestFallbacks(private val client: AiStreamClient, initialLongC
                 if (inline || sent == null || sent.referencedCount == 0) return false
                 val current = sent.options.files
                 if (current == OpenAIFileStyle.UNSUPPORTED) return false
-                if (current == OpenAIFileStyle.DEEPSEEK_FLAT && !AiStreamClient.isDeepSeekHost(baseUrl)) {
+                if (current == OpenAIFileStyle.DEEPSEEK_FLAT && !ProviderEndpoints.isDeepSeekHost(baseUrl)) {
                     style = OpenAIFileStyle.OPENAI_NESTED
                 } else {
                     client.cacheOpenAIFileStyle(baseUrl, OpenAIFileStyle.UNSUPPORTED)

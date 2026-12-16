@@ -1,11 +1,11 @@
 package com.rankchord.nuwa.nativeapp.network
 
 import com.rankchord.nuwa.nativeapp.model.FileAttachment
+import com.rankchord.nuwa.nativeapp.service.ContextCompaction
+import com.rankchord.nuwa.nativeapp.service.ProjectedContextItem
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.IdentityHashMap
-import com.rankchord.nuwa.nativeapp.service.ContextCompaction
-import com.rankchord.nuwa.nativeapp.service.ProjectedContextItem
 
 /** Coordinates are indexes in the final provider payload, including system and reminder rows. */
 class RequestAttachments internal constructor(
@@ -68,7 +68,11 @@ class RequestAttachments internal constructor(
     }
 
     /** Only kept until JSON construction finishes. The snapshot holds no JSON, text or image bytes. */
-    internal class Builder(private val params: StreamChatParams) {
+    internal class Builder(
+        private val requestedFiles: List<FileAttachment>,
+        private val allowedHistoryImages: Set<HistoryImage>?,
+        private val onAttachmentsBuilt: ((RequestAttachments) -> Unit)?,
+    ) {
         private val blocks = IdentityHashMap<JSONObject, Part>()
         private val textFiles = mutableListOf<Part>()
         private val sources = IdentityHashMap<FileAttachment, HistoryImage>()
@@ -80,11 +84,10 @@ class RequestAttachments internal constructor(
                 is ProjectedContextItem.Round -> item.round.question.let { it.id to it.files }
             }
             if (files.none { it.isImage }) return files
-            val allowed = params.allowedHistoryImages
             return files.mapIndexedNotNull { index, file ->
                 if (!file.isImage) return@mapIndexedNotNull file
                 val source = HistoryImage(owner, item is ProjectedContextItem.Compaction, index, file.id)
-                if (allowed != null && source !in allowed) {
+                if (allowedHistoryImages != null && source !in allowedHistoryImages) {
                     omittedHistory()
                     return@mapIndexedNotNull null
                 }
@@ -137,19 +140,15 @@ class RequestAttachments internal constructor(
                     sent[i to j] = part
                 }
             }
-            val requested = params.question.files.groupingBy { it.id }.eachCount()
+            val requested = requestedFiles.groupingBy { it.id }.eachCount()
             val included = (sent.values + textFiles).filter { it.current }.groupingBy { it.file.id }.eachCount()
             if (requested != included) {
                 throw AiStreamException("本轮有附件无法完整发送，请检查文件、上传状态及当前渠道的附件限制",
                     kind = AiFailureKind.MissingCurrentAttachments)
             }
             val trace = RequestAttachments(sent, textFiles.size, omitted + blocks.size - sent.size, duplicates, options)
-            params.onAttachmentsBuilt?.invoke(trace)
+            onAttachmentsBuilt?.invoke(trace)
             return trace
         }
     }
 }
-
-/** Verification on retry must use the exact same scope rule as request assembly. */
-internal fun FileAttachment.canReferenceFrom(scope: String): Boolean =
-    AiStreamClient.isServerIdUsable(serverId, serverIdScope, scope, isOpenAI = scope.startsWith("openai:"))

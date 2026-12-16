@@ -8,7 +8,6 @@ import com.rankchord.nuwa.nativeapp.model.AppSettings
 import com.rankchord.nuwa.nativeapp.model.AuthMode
 import com.rankchord.nuwa.nativeapp.model.GrantedCreditLot
 import com.rankchord.nuwa.nativeapp.model.NuwaDefaults
-import com.rankchord.nuwa.nativeapp.model.RankChordAccountUser
 import com.rankchord.nuwa.nativeapp.model.SpeechEngine
 import com.rankchord.nuwa.nativeapp.model.ThemeMode
 import com.rankchord.nuwa.nativeapp.model.TtsVoice
@@ -40,7 +39,7 @@ class SettingsPrefs(context: Context) {
         val rcAccessToken = values.getValue("nuwa_rc_access_token")
         val rcRefreshToken = values.getValue("nuwa_rc_refresh_token")
         val rcRankaiApiKey = values.getValue("nuwa_rc_rankai_api_key")
-        val rcUser = decodeUser(profile.getString("nuwa.rcUser", null))
+        val rcUser = AccountProfileCodec.decodeUser(profile.getString("nuwa.rcUser", null))
         val isRcSignedIn = (rcRefreshToken.isNotBlank() || rcAccessToken.isNotBlank()) && !rcUser?.id.isNullOrBlank()
 
         val storedAuthModeRaw = profile.getString("nuwa.authMode", null)
@@ -204,53 +203,6 @@ class SettingsPrefs(context: Context) {
         private const val LEGACY_ORIGIN = "nuwa.legacyWebViewOriginMigratedV1"
         private const val LEGACY_VAULT = "nuwa.legacyVaultMigratedV1"
 
-        fun encodeUser(u: RankChordAccountUser?): String? {
-            if (u == null) return null
-            return JSONObject().apply {
-                put("id", u.id)
-                put("username", u.username)
-                put("can_change_username", u.canChangeUsername)
-                put("nickname", u.nickname)
-                if (u.avatarUrl != null) put("avatar_url", u.avatarUrl)
-                put("primary_email", u.primaryEmail)
-                if (u.gender != null) put("gender", u.gender)
-                if (u.genderCustom != null) put("gender_custom", u.genderCustom)
-                if (u.birthday != null) put("birthday", u.birthday)
-                put("has_password", u.hasPassword)
-                put("mfa_enabled", u.mfaEnabled)
-                put("mfa_email_enabled", u.mfaEmailEnabled)
-                put("totp_enabled", u.totpEnabled)
-                put("status", u.status)
-                if (u.createdAt != null) put("created_at", u.createdAt)
-            }.toString()
-        }
-
-        fun decodeUser(raw: String?): RankChordAccountUser? {
-            if (raw.isNullOrBlank()) return null
-            return runCatching {
-                val o = JSONObject(raw)
-                val id = o.optString("id", "").trim()
-                if (id.isEmpty()) return null
-                RankChordAccountUser(
-                    id = id,
-                    username = o.optString("username", ""),
-                    canChangeUsername = o.optBoolean("can_change_username", false),
-                    nickname = o.optString("nickname", ""),
-                    avatarUrl = o.optNullable("avatar_url"),
-                    primaryEmail = o.optString("primary_email", ""),
-                    gender = o.optNullable("gender"),
-                    genderCustom = o.optNullable("gender_custom"),
-                    birthday = o.optNullable("birthday"),
-                    hasPassword = o.optBoolean("has_password", false),
-                    mfaEnabled = o.optBoolean("mfa_enabled", false),
-                    mfaEmailEnabled = o.optBoolean("mfa_email_enabled", false),
-                    totpEnabled = o.optBoolean("totp_enabled", false),
-                    status = o.optString("status", "active"),
-                    createdAt = o.optNullable("created_at"),
-                )
-            }.getOrNull()
-        }
-
         private fun encodeLocation(loc: UserLocation?): String? {
             if (loc == null) return null
             return JSONObject().apply {
@@ -330,8 +282,5 @@ class SettingsPrefs(context: Context) {
                 )
             }.getOrNull()
         }
-
-        private fun JSONObject.optNullable(key: String): String? =
-            if (!has(key) || isNull(key)) null else optString(key).takeIf { it.isNotEmpty() }
     }
 }

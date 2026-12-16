@@ -12,7 +12,7 @@ import com.rankchord.nuwa.nativeapp.model.ChatSession
 import com.rankchord.nuwa.nativeapp.service.ArchiveSessionIdentity
 import com.rankchord.nuwa.nativeapp.service.AttachmentStore
 import com.rankchord.nuwa.nativeapp.service.DeepSeekArchiveCodec
-import com.rankchord.nuwa.nativeapp.service.HistoryImportSource
+import com.rankchord.nuwa.nativeapp.service.HistoryFileReader
 import java.io.File
 import java.util.BitSet
 import java.util.UUID
@@ -77,7 +77,7 @@ class LargeHistoryRestoreTest {
             var prepared = 0L
             ChatDatabase(app, name).use { chat ->
                 assertEquals(0, chat.prepareCatalog())
-                HistoryImportSource.withFile(archive, app.cacheDir, AttachmentStore(app), { _, _ -> }) { source ->
+                HistoryFileReader.withFile(archive, app.cacheDir, AttachmentStore(app), { _, _ -> }) { source ->
                     assertEquals(size, source.count)
                     if (shape == "legacy") assertTrue(source.note?.contains("索引为空") == true)
                     if (shape == "rescue") assertTrue(source.note?.contains("受损") == true)
@@ -119,7 +119,7 @@ class LargeHistoryRestoreTest {
                     fun sequence() = sql.compileStatement("SELECT max(seq) FROM " + SearchJournal.TABLE)
                         .use { it.simpleQueryForLong() }
                     val before = sequence()
-                    HistoryImportSource.withFile(archive, app.cacheDir, AttachmentStore(app), { _, _ -> }) { source ->
+                    HistoryFileReader.withFile(archive, app.cacheDir, AttachmentStore(app), { _, _ -> }) { source ->
                         HistoryImportWriter(chat).write(source, null, emptySet(), checkCurrent = {}) { result ->
                             assertEquals(size, result.outcome.skippedCount)
                             assertEquals(0, result.outcome.totalChanged)

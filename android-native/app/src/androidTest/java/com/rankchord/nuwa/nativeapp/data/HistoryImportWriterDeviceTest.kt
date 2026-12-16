@@ -6,6 +6,7 @@ import com.rankchord.nuwa.nativeapp.model.ChatMessage
 import com.rankchord.nuwa.nativeapp.model.ChatSession
 import com.rankchord.nuwa.nativeapp.service.ArchiveSessionIdentity
 import com.rankchord.nuwa.nativeapp.service.AttachmentStore
+import com.rankchord.nuwa.nativeapp.service.HistoryFileReader
 import com.rankchord.nuwa.nativeapp.service.HistoryImportSource
 import com.rankchord.nuwa.nativeapp.service.HistoryJsonStream
 import com.rankchord.nuwa.nativeapp.service.DeepSeekArchiveCodec
@@ -194,7 +195,7 @@ class HistoryImportWriterDeviceTest {
 
     private fun fromZip(archive: File, check: () -> Unit = {}): ImportedHistory = runBlocking {
         var result: ImportedHistory? = null
-        HistoryImportSource.withFile(archive, sandbox, images, { _, _ -> }) { result = write(it, check = check) }
+        HistoryFileReader.withFile(archive, sandbox, images, { _, _ -> }) { result = write(it, check = check) }
         checkNotNull(result)
     }
 
@@ -259,7 +260,7 @@ class HistoryImportWriterDeviceTest {
         doc.writeText(rows.dropLast(200))
         val result = runBlocking {
             var imported: ImportedHistory? = null
-            HistoryImportSource.withFile(doc, sandbox, images, { _, _ -> }) { source ->
+            HistoryFileReader.withFile(doc, sandbox, images, { _, _ -> }) { source ->
                 assertTrue(source.note?.contains("不完整") == true)
                 imported = write(source)
             }
@@ -268,7 +269,7 @@ class HistoryImportWriterDeviceTest {
         assertEquals(269, result.outcome.addedCount)
         doc.writeText(rows)
         runBlocking {
-            HistoryImportSource.withFile(doc, sandbox, images, { _, _ -> }) { source ->
+            HistoryFileReader.withFile(doc, sandbox, images, { _, _ -> }) { source ->
                 doc.writeText(rows.replaceFirst("conv-1", "edit-1"))
                 assertTrue(runCatching { write(source) }.isFailure)
             }
@@ -310,7 +311,7 @@ class HistoryImportWriterDeviceTest {
         }
         fun restore(file: File): ImportedHistory = runBlocking {
             var result: ImportedHistory? = null
-            HistoryImportSource.withFile(file, sandbox, images, { _, _ -> }) { input ->
+            HistoryFileReader.withFile(file, sandbox, images, { _, _ -> }) { input ->
                 assertTrue(input.note?.contains("受损") == true)
                 result = write(input)
             }

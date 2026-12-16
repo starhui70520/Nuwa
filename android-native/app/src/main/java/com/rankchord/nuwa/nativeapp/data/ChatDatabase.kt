@@ -3,7 +3,6 @@ package com.rankchord.nuwa.nativeapp.data
 import android.content.ContentValues
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
-import android.database.sqlite.SQLiteDoneException
 import androidx.core.database.sqlite.transaction
 import com.rankchord.nuwa.nativeapp.model.ChatMessage
 import com.rankchord.nuwa.nativeapp.model.ChatSession
@@ -31,7 +30,7 @@ import java.util.UUID
 class ChatDatabase(
     context: Context,
     dbName: String = "nuwa_native_preview.db",
-) : DurableDatabase(context, dbName, 3) {
+) : DurableDatabase(context, dbName, 3), HistoryWriter {
     init {
         setWriteAheadLoggingEnabled(true)
     }
@@ -139,7 +138,7 @@ class ChatDatabase(
                 }
             }
             for (metadata in page) {
-                val raw = readPayloadJsonSafe(db, metadata.id)
+                val raw = db.readSessionPayload(metadata.id)
                 val parsed = raw?.let { runCatching { decodeSession(it, strict = true) }.getOrNull() }
                 upsertCatalogRow(db, parsed?.takeIf { it.id == metadata.id } ?: metadata)
             }
@@ -148,35 +147,8 @@ class ChatDatabase(
         }
     }
 
-    /**
-     * Read one committed revision in one SQL statement. Separate substr queries can
-     * splice successive WAL snapshots when an edit or streaming save interleaves.
-     * A scalar query returns the string directly without a CursorWindow row limit.
-     */
-    private fun readPayloadJsonSafe(db: SQLiteDatabase, id: String, maxChars: Int? = null): String? {
-        // A pending-search probe requests one bounded prefix with a sentinel. Never
-        // decode a truncated record, and never concatenate pieces across snapshots.
-        val sql = if (maxChars == null) "SELECT payload_json FROM sessions WHERE id = ?"
-            else "SELECT substr(payload_json, 1, ?) FROM sessions WHERE id = ?"
-        return db.compileStatement(sql).use { statement ->
-            if (maxChars == null) {
-                statement.bindString(1, id)
-            } else {
-                statement.bindLong(1, maxChars + 1L)
-                statement.bindString(2, id)
-            }
-            try {
-                statement.simpleQueryForString()?.takeIf {
-                    it.isNotEmpty() && (maxChars == null || it.length <= maxChars)
-                }
-            } catch (_: SQLiteDoneException) {
-                null // Missing row. Preserve actual I/O and database errors for the caller.
-            }
-        }
-    }
-
     internal fun pendingSearchSession(id: String): ChatSession? =
-        readPayloadJsonSafe(readableDatabase, id, maxChars = 64 * 1024)?.let { decodeStoredSession(id, it) }
+        readableDatabase.readSessionPayload(id, maxChars = 64 * 1024)?.let { decodeStoredSession(id, it) }
 
     private fun upsertCatalogRow(db: SQLiteDatabase, session: ChatSession) {
         val cv = ContentValues().apply {
@@ -246,7 +218,7 @@ class ChatDatabase(
     }
 
     fun loadSession(id: String): ChatSession? {
-        val raw = readPayloadJsonSafe(readableDatabase, id) ?: return null
+        val raw = readableDatabase.readSessionPayload(id) ?: return null
         return decodeStoredSession(id, raw)
     }
 
@@ -311,7 +283,7 @@ class ChatDatabase(
 
     /** Primary-key lookup for verified search snippets without decoding the session graph. */
     fun readRawSessionJson(id: String): String? =
-        readPayloadJsonSafe(readableDatabase, id)
+        readableDatabase.readSessionPayload(id)
 
     /** Ultra-fast indexed lookup of a session's `updated_at` timestamp without reading `payload_json`. */
     fun getSessionUpdatedAt(id: String): Long? {
@@ -343,7 +315,7 @@ class ChatDatabase(
         val result = ArrayList<ChatSession>(ids.size)
         val db = readableDatabase
         for (id in ids) {
-            val raw = readPayloadJsonSafe(db, id) ?: continue
+            val raw = db.readSessionPayload(id) ?: continue
             runCatching { decodeSession(raw) }.getOrNull()?.let { result.add(it) }
         }
         return result
@@ -498,8 +470,7 @@ class ChatDatabase(
             var summaries = 0
             val affected = stagedIds.toMutableSet()
             val journal = SessionBindingJournal.TABLE
-            val hasJournal = db.rawQuery("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", arrayOf(journal))
-                .use { it.moveToFirst() }
+            val hasJournal = db.hasHistoryTable(journal)
             // A character without chats still needs a durable deletion intent.
             HistoryCleanup.enqueue(db, emptyList(), characterId = characterId)
             for (ids in pages) {
@@ -555,7 +526,7 @@ class ChatDatabase(
         if (missingIds.isNotEmpty()) {
             val wdb = writableDatabase
             for (id in missingIds) {
-                val raw = readPayloadJsonSafe(wdb, id) ?: continue
+                val raw = wdb.readSessionPayload(id) ?: continue
                 val sess = runCatching { decodeSession(raw) }.getOrNull() ?: continue
                 upsertSearchRow(wdb, sess)
             }

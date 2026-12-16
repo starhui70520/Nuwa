@@ -13,10 +13,6 @@ import com.rankchord.nuwa.nativeapp.model.SessionRoleMode
 internal object SessionBindingJournal {
     internal const val TABLE = "pending_session_bindings"
 
-    private fun exists(db: SQLiteDatabase): Boolean =
-        db.rawQuery("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", arrayOf(TABLE))
-            .use { it.moveToFirst() }
-
     fun enqueue(db: SQLiteDatabase, binding: SessionCreationBinding) {
         check(db.inTransaction())
         db.execSQL("CREATE TABLE IF NOT EXISTS $TABLE (session_id TEXT PRIMARY KEY NOT NULL," +
@@ -33,14 +29,14 @@ internal object SessionBindingJournal {
 
     fun discard(db: SQLiteDatabase, ids: Collection<String>, all: Boolean) {
         check(db.inTransaction())
-        if (!exists(db)) return
+        if (!db.hasHistoryTable(TABLE)) return
         if (all) db.delete(TABLE, null, null)
         else for (id in ids) db.delete(TABLE, "session_id = ?", arrayOf(id))
     }
 
-    fun pending(chat: ChatDatabase, requested: Set<String>? = null): Map<String, SessionCreationBinding> {
-        val db = chat.readableDatabase
-        if (requested?.isEmpty() == true || !exists(db)) return emptyMap()
+    fun pending(chat: HistoryReader, requested: Set<String>? = null): Map<String, SessionCreationBinding> {
+        val db = chat.getReadableDatabase()
+        if (requested?.isEmpty() == true || !db.hasHistoryTable(TABLE)) return emptyMap()
         if (requested != null && requested.size > 400) {
             return buildMap { requested.chunked(400).forEach { putAll(pending(chat, it.toSet())) } }
         }
@@ -59,13 +55,13 @@ internal object SessionBindingJournal {
         }
     }
 
-    fun deliver(chat: ChatDatabase, studio: KnowledgeDatabase, binding: SessionCreationBinding) {
+    fun deliver(chat: HistoryWriter, studio: KnowledgeDatabase, binding: SessionCreationBinding) {
         studio.saveSessionBinding(binding)
-        chat.writableDatabase.delete(TABLE, "session_id = ? AND created_at = ?",
+        chat.getWritableDatabase().delete(TABLE, "session_id = ? AND created_at = ?",
             arrayOf(binding.sessionId, binding.createdAt.toString()))
     }
 
-    fun recover(chat: ChatDatabase, studio: KnowledgeDatabase) {
+    fun recover(chat: HistoryWriter, studio: KnowledgeDatabase) {
         for (binding in pending(chat).values) deliver(chat, studio, binding)
     }
 }

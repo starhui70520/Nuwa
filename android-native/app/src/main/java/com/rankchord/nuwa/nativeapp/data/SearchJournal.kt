@@ -7,9 +7,9 @@ import androidx.core.database.sqlite.transaction
  * The queue lives in the primary WAL. A crash between the chat commit and the FTS commit
  * leaves a ticket to replay. Acknowledgements never remove a newer edit to the same ID.
  */
-internal class SearchJournal(private val store: ChatDatabase) {
+internal class SearchJournal(private val store: HistoryWriter) {
     val identity: String
-        get() = store.readableDatabase.compileStatement(
+        get() = store.getReadableDatabase().compileStatement(
             "SELECT uid FROM history_identity WHERE singleton=1",
         ).use { it.simpleQueryForString() }
 
@@ -17,28 +17,28 @@ internal class SearchJournal(private val store: ChatDatabase) {
         val out = HashMap<String, Long>()
         for (batch in ids.asSequence().chunked(PAGE)) {
             val bindings = batch.joinToString(",") { "?" }
-            store.readableDatabase.rawQuery(
+            store.getReadableDatabase().rawQuery(
                 "SELECT session_id,seq FROM $TABLE WHERE session_id IN ($bindings)", batch.toTypedArray(),
             ).use { c -> while (c.moveToNext()) out[c.getString(0)] = c.getLong(1) }
         }
         return out
     }
 
-    fun hasPending(): Boolean = store.readableDatabase.rawQuery(
+    fun hasPending(): Boolean = store.getReadableDatabase().rawQuery(
         "SELECT 1 FROM $TABLE LIMIT 1", null,
     ).use { it.moveToFirst() }
 
     /** For a large restore the sequential catalog scan beats one random fetch per queued ID. */
-    fun hasBacklog(): Boolean = store.readableDatabase.rawQuery(
+    fun hasBacklog(): Boolean = store.getReadableDatabase().rawQuery(
         "SELECT 1 FROM $TABLE LIMIT 1 OFFSET 2048", null,
     ).use { it.moveToFirst() }
 
     /** Newest first. A search must never deserialize an entire import backlog. */
-    fun recent(limit: Int): List<String> = store.readableDatabase.rawQuery(
+    fun recent(limit: Int): List<String> = store.getReadableDatabase().rawQuery(
         "SELECT session_id FROM $TABLE ORDER BY seq DESC LIMIT ?", arrayOf(limit.toString()),
     ).use { cursor -> buildList { while (cursor.moveToNext()) add(cursor.getString(0)) } }
 
-    fun page(after: Long): Map<String, Long> = store.readableDatabase.rawQuery(
+    fun page(after: Long): Map<String, Long> = store.getReadableDatabase().rawQuery(
         "SELECT session_id,seq FROM $TABLE WHERE seq > ? ORDER BY seq LIMIT $PAGE", arrayOf(after.toString()),
     ).use { c -> buildMap { while (c.moveToNext()) put(c.getString(0), c.getLong(1)) } }
 
@@ -46,7 +46,7 @@ internal class SearchJournal(private val store: ChatDatabase) {
     fun enqueueMissing(ids: Collection<String>) {
         for (batch in ids.asSequence().chunked(PAGE)) {
             val bindings = batch.joinToString(",") { "?" }
-            store.writableDatabase.execSQL(
+            store.getWritableDatabase().execSQL(
                 "INSERT OR IGNORE INTO $TABLE(session_id) SELECT id FROM sessions WHERE id IN ($bindings)",
                 batch.toTypedArray(),
             )
@@ -56,7 +56,7 @@ internal class SearchJournal(private val store: ChatDatabase) {
     fun acknowledge(seqs: Collection<Long>) {
         for (batch in seqs.asSequence().chunked(PAGE)) {
             val bindings = batch.joinToString(",") { "?" }
-            store.writableDatabase.execSQL("DELETE FROM $TABLE WHERE seq IN ($bindings)", batch.toTypedArray())
+            store.getWritableDatabase().execSQL("DELETE FROM $TABLE WHERE seq IN ($bindings)", batch.toTypedArray())
         }
     }
 

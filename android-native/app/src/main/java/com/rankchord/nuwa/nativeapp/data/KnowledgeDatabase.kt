@@ -22,6 +22,8 @@ import com.rankchord.nuwa.nativeapp.service.StudioImportPlan
 import com.rankchord.nuwa.nativeapp.service.MemorySlotPolicy
 import org.json.JSONArray
 
+internal class StudioEditConflict : IllegalStateException("记录已被修改，请核对最新内容")
+
 /** SQLite storage for the studio. Content, FTS metadata and roster changes share one transaction. */
 class KnowledgeDatabase(
     context: Context,

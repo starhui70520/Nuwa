@@ -28,7 +28,7 @@ internal class TurnTransport(
     var lastAttachments: RequestAttachments? = null
         private set
 
-    private fun StreamChatParams.scope() = AiStreamClient.providerScope(protocol, baseUrl, secret, useAccount)
+    private fun StreamChatParams.scope() = FileReferenceScope.providerScope(protocol, baseUrl, secret, useAccount)
 
     suspend fun collect(params: StreamChatParams, accept: (StreamEvent) -> Unit): RequestAttachments? {
         check(params.scope() == scope && params.question.id == question.id) { "当前请求已切换，请重新发送" }

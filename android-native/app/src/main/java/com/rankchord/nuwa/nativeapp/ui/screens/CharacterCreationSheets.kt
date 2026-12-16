@@ -132,44 +132,6 @@ private val avatarBitmapCache = object : LinkedHashMap<String, ImageBitmap>(32, 
 }
 
 @Composable
-internal fun NuwaSelectChip(
-    label: String,
-    selected: Boolean,
-    onClick: () -> Unit,
-    leadingIcon: ImageVector? = null,
-    modifier: Modifier = Modifier,
-) {
-    val palette = LocalNuwaPalette.current
-    val contentColor = if (selected) palette.brandText else palette.labelSecondary
-    Row(
-        modifier = modifier
-            .heightIn(min = 32.dp)
-            .nuwaPillSurface(palette = palette, selected = selected, shape = CircleShape)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 11.dp, vertical = 6.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(5.dp),
-    ) {
-        if (leadingIcon != null) {
-            Icon(
-                imageVector = leadingIcon,
-                contentDescription = null,
-                tint = if (selected) palette.brand else palette.labelTertiary,
-                modifier = Modifier.size(14.dp),
-            )
-        }
-        Text(
-            text = label,
-            fontSize = 12.sp,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-            color = contentColor,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
-    }
-}
-
-@Composable
 fun CharacterAvatarBadge(
     name: String,
     preset: CharacterAvatarPreset,

@@ -1,6 +1,6 @@
 package com.rankchord.nuwa.nativeapp.service
 
-import com.rankchord.nuwa.nativeapp.data.SettingsPrefs
+import com.rankchord.nuwa.nativeapp.data.AccountProfileCodec
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import com.rankchord.nuwa.nativeapp.model.ApiProtocol
 import com.rankchord.nuwa.nativeapp.model.AppLocale
@@ -83,7 +83,7 @@ object LegacyWebViewCodec {
             legacyRcExpiresRaw
         }
         val legacyRcSessionId = str("chat-demo:rc-session-id")
-        val legacyRcUser = SettingsPrefs.decodeUser(str("chat-demo:rc-user"))
+        val legacyRcUser = AccountProfileCodec.decodeUser(str("chat-demo:rc-user"))
         val legacyRcRankaiKey = str("chat-demo:rc-rankai-api-key")
         val legacyRcRankaiKeyId = str("chat-demo:rc-rankai-key-id")
         val legacyRcQuotaMode = str("chat-demo:rc-daily-quota-mode")

@@ -22,11 +22,11 @@ internal object MemoryAttachments {
     fun list(session: ChatSession, resolveBytes: (FileAttachment) -> Long? = { null }): List<Option> {
         val (rounds, spans) = covered(session)
         val selected = ContextCompaction.selectCarriedAttachmentsBySpan(rounds, spans, resolveBytes)
-            .values.flatten().associateBy(ContextCompaction::attachmentDedupKey)
+            .values.flatten().associateBy(CompactionAttachmentPolicy::attachmentDedupKey)
         val options = LinkedHashMap<String, Option>()
         for (span in spans) for (index in span.startRoundIndex..span.endRoundIndex) {
             for (file in rounds[index].question.files) {
-                val key = ContextCompaction.attachmentDedupKey(file)
+                val key = CompactionAttachmentPolicy.attachmentDedupKey(file)
                 val chosen = selected[key]
                 if (chosen != null && file !== chosen) continue
                 val size = file.size.takeIf { it > 0L } ?: resolveBytes(file)?.takeIf { it > 0L }
@@ -47,7 +47,7 @@ internal object MemoryAttachments {
         val messages = session.messages.map { message ->
             if (message.id !in targets || message.files.isEmpty()) return@map message
             val files = message.files.map { file ->
-                if (file.excludeFromMemory != excluded && ContextCompaction.attachmentDedupKey(file) == key) {
+                if (file.excludeFromMemory != excluded && CompactionAttachmentPolicy.attachmentDedupKey(file) == key) {
                     changed = true
                     file.copy(excludeFromMemory = excluded)
                 } else file

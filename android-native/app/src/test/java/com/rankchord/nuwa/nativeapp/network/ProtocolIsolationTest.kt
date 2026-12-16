@@ -85,6 +85,55 @@ class ProtocolIsolationTest {
         assertTrue(expired("http://api.deepseek.com").isEmpty())
     }
 
+    @Test fun savedScopesKeepTheUtf8FingerprintAndLegacyReferencesStayOnTheirProtocol() {
+        val base = " https://API.Anthropic.com/anthropic/v1/ "
+        val scope = FileReferenceScope.providerScope(ApiProtocol.ANTHROPIC, base, " 测试-✓ ", false)
+        assertEquals("anthropic:https://api.anthropic.com:cf6ae7b9", scope)
+        assertEquals(scope, AiStreamClient.providerScope(ApiProtocol.ANTHROPIC, base, "测试-✓", false))
+        val account = FileReferenceScope.providerScope(ApiProtocol.ANTHROPIC, base, "测试-✓", true)
+        assertEquals("dsh:https://api.deepseek.com:cf6ae7b9", account)
+
+        val legacy = FileAttachment("legacy", "doc1", null, "notes.txt", 3, false, "text/plain")
+        val openAI = FileReferenceScope.providerScope(ApiProtocol.OPENAI, base, "测试-✓", false)
+        assertTrue(legacy.canReferenceFrom(scope))
+        assertFalse(legacy.canReferenceFrom(openAI))
+        assertFalse(legacy.copy(serverIdScope = scope).canReferenceFrom(account))
+        assertFalse(legacy.copy(serverId = " ").canReferenceFrom(scope))
+        assertFalse(legacy.canReferenceFrom("anthropic:https://offline.invalid/api.anthropic.com:cf6ae7b9"))
+    }
+
+    @Test fun usageRetryRequiresTheOriginalOptionAndAnExplicitBoundedRejection() {
+        val request = params(ApiProtocol.OPENAI)
+        val rejection = "INCLUDE_USAGE is not supported"
+        assertTrue(request.mayRetryWithoutUsage(true, 422, rejection))
+        assertFalse(request.mayRetryWithoutUsage(false, 422, rejection))
+        assertFalse(request.mayRetryWithoutUsage(true, 413, rejection))
+        assertFalse(request.mayRetryWithoutUsage(true, 422, " ".repeat(4096) + rejection))
+        assertFalse(request.copy(sponsoredByteLimitExclusive = 512L).mayRetryWithoutUsage(true, 422, rejection))
+        assertTrue(AiStreamException("", 413).sizeRejected)
+        assertTrue(AiStreamException("", 422, AiFailureKind.Input32kLimit).sizeRejected)
+        assertFalse(AiStreamException("too many tokens", 429, AiFailureKind.Input32kLimit).sizeRejected)
+        assertFalse(AiStreamException("too many tokens", gatewayStatus = 413).sizeRejected)
+    }
+
+    @Test fun openAiUsagePreservesZeroAndFallsBackOnlyForInvalidCachedTokenCounts() {
+        val payload = """
+            data: {"usage":{"prompt_tokens_details":{"cached_tokens":0},"prompt_cache_hit_tokens":17}}
+
+            data: {"usage":{"prompt_tokens_details":{"cached_tokens":-1},"prompt_cache_hit_tokens":"19"}}
+
+            data: {"usage":{"prompt_tokens_details":{"cached_tokens":"bad"},"prompt_cache_hit_tokens":false}}
+
+            data: [DONE]
+
+        """.trimIndent()
+        val usage = mutableListOf<Int?>()
+        OpenAIStreamDecoder.decode(payload.byteInputStream()) {
+            if (it is StreamEvent.Usage) usage.add(it.cachedInputTokens)
+        }
+        assertEquals(listOf(0, 19, null), usage)
+    }
+
     @Test fun explicitProviderSelectionCannotUseSecretsFromAnotherChannel() {
         val managed = AppSettings(
             authMode = AuthMode.RANKAI_FREE, rcUser = RankChordAccountUser("fixture"),
@@ -147,7 +196,7 @@ class ProtocolIsolationTest {
         }
         repeat(2) { client.streamChat(params(ApiProtocol.OPENAI)).collect() }
         assertEquals(listOf(true, false, false), requests)
-        assertFalse(ProviderRequests.rejectsUsage(503, "stream_options not supported"))
-        assertFalse(ProviderRequests.rejectsUsage(400, "client not supported"))
+        assertFalse(InputRejections.rejectsUsage(503, "stream_options not supported"))
+        assertFalse(InputRejections.rejectsUsage(400, "client not supported"))
     }
 }

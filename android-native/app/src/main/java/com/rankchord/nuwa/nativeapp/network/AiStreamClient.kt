@@ -33,7 +33,6 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
-import java.net.URI
 import java.net.URLEncoder
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -379,7 +378,7 @@ class AiStreamClient internal constructor(
         val projected = ContextCompaction.projectContextItems(params.history, params.compactions) { file ->
             attachmentStore?.localFile(file)?.length()
         }
-        val trace = RequestAttachments.Builder(params)
+        val trace = params.attachmentTrace()
         val rawMessages = mutableListOf<JSONObject>()
         var prevReminder: String? = null
         var hasFileBlocks = false
@@ -544,7 +543,7 @@ class AiStreamClient internal constructor(
         val projected = ContextCompaction.projectContextItems(params.history, params.compactions) { file ->
             attachmentStore?.localFile(file)?.length()
         }
-        val trace = RequestAttachments.Builder(params)
+        val trace = params.attachmentTrace()
         data class RawTurn(val role: String, val text: String, val files: List<FileAttachment>, val span: CompactionSpan? = null)
         val rawTurns = mutableListOf<RawTurn>()
         for (item in projected) {
@@ -802,7 +801,7 @@ class AiStreamClient internal constructor(
         val projected = ContextCompaction.projectContextItems(params.history, params.compactions) { file ->
             attachmentStore?.localFile(file)?.length()
         }
-        val trace = RequestAttachments.Builder(params)
+        val trace = params.attachmentTrace()
         data class GTurn(val role: String, val text: String, val files: List<FileAttachment>, val span: CompactionSpan? = null)
         val rawTurns = mutableListOf<GTurn>()
         for (item in projected) {
@@ -1169,114 +1168,41 @@ class AiStreamClient internal constructor(
         }
 
     companion object {
-        const val FILES_BETA_HEADER = "files-api-2025-04-14"
+        const val FILES_BETA_HEADER = ProviderRequests.FILES_BETA_HEADER
         internal fun inlineImageBudgetBytes(): Int =
             (Runtime.getRuntime().maxMemory() / 8).coerceIn(20 * AttachmentPolicy.MIB, 64 * AttachmentPolicy.MIB).toInt()
 
-        const val MAX_REQUEST_IMAGES = 600
+        const val MAX_REQUEST_IMAGES = DEFAULT_REQUEST_IMAGE_CAP
         const val MAX_OPENAI_INLINE_IMAGES = 16
         const val MAX_TOTAL_OPENAI_INLINE_TEXT_CHARS = 320_000
 
-        fun normalizeOrigin(raw: String): String {
-            val clean = raw.trim().trimEnd('/')
-            if (clean.isEmpty()) return NuwaDefaults.DEEPSEEK_ORIGIN
-            return clean.replace(Regex("""/(?:v1|anthropic(?:/v1)?)$""", RegexOption.IGNORE_CASE), "")
-        }
+        // Compatibility entry points for existing callers. Transport internals use the same pure policies.
+        fun normalizeOrigin(raw: String): String = ProviderEndpoints.normalizeOrigin(raw)
 
-        fun resolveAnthropicEndpoint(rawBaseUrl: String, useAccount: Boolean, path: String): String {
-            if (useAccount) return "${NuwaDefaults.DEEPSEEK_ORIGIN}/anthropic/v1/$path"
-            val origin = normalizeOrigin(rawBaseUrl.trim().trimEnd('/').removeSuffix("/v1/messages"))
-            return if (isAnthropicOfficialHost(origin)) {
-                "$origin/v1/$path"
-            } else {
-                "$origin/anthropic/v1/$path"
-            }
-        }
+        fun resolveAnthropicEndpoint(rawBaseUrl: String, useAccount: Boolean, path: String): String =
+            ProviderEndpoints.resolveAnthropicEndpoint(rawBaseUrl, useAccount, path)
 
-        fun resolveOpenAIEndpoint(rawBaseUrl: String, endpoint: String = "chat/completions"): String {
-            val clean = rawBaseUrl.trim().trimEnd('/')
-            if (clean.isEmpty()) return "${NuwaDefaults.DEEPSEEK_ORIGIN}/v1/$endpoint"
-            if (clean.endsWith("/chat/completions")) {
-                return if (endpoint == "chat/completions") clean else clean.removeSuffix("/chat/completions") + "/$endpoint"
-            }
-            val path = runCatching { URI(clean).path?.trimEnd('/').orEmpty() }.getOrDefault("")
-            return if (path.isEmpty()) "$clean/v1/$endpoint" else "$clean/$endpoint"
-        }
+        fun resolveOpenAIEndpoint(rawBaseUrl: String, endpoint: String = "chat/completions"): String =
+            ProviderEndpoints.resolveOpenAIEndpoint(rawBaseUrl, endpoint)
 
-        fun resolveGeminiBaseUrl(raw: String): String {
-            val trimmed = raw.trim().trimEnd('/').ifEmpty { NuwaDefaults.DEFAULT_GEMINI_BASE_URL }
-            val stripped = trimmed
-                .replace(Regex(""":(?:streamGenerateContent|generateContent)$""", RegexOption.IGNORE_CASE), "")
-                .replace(Regex("""/models(?:/[^/]+)?$""", RegexOption.IGNORE_CASE), "")
-                .trimEnd('/')
-            return if (Regex("""/v1(?:beta|alpha)?$""", RegexOption.IGNORE_CASE).containsMatchIn(stripped)) {
-                stripped
-            } else {
-                "$stripped/v1beta"
-            }
-        }
+        fun resolveGeminiBaseUrl(raw: String): String = ProviderEndpoints.resolveGeminiBaseUrl(raw)
 
-        fun resolveGeminiStreamUrl(rawBase: String, rawModel: String): String {
-            val base = resolveGeminiBaseUrl(rawBase)
-            val model = rawModel.trim()
-                .ifEmpty { NuwaDefaults.DEFAULT_GEMINI_MODEL }
-                .replace(Regex("""^models/""", RegexOption.IGNORE_CASE), "")
-            val encoded = URLEncoder.encode(model, "UTF-8").replace("+", "%20")
-            return "$base/models/$encoded:streamGenerateContent?alt=sse"
-        }
+        fun resolveGeminiStreamUrl(rawBase: String, rawModel: String): String =
+            ProviderEndpoints.resolveGeminiStreamUrl(rawBase, rawModel)
 
-        fun fnv1a32Fingerprint(secret: String): String {
-            val trimmed = secret.trim()
-            if (trimmed.isEmpty()) return "none"
-            var hash = 0x811c9dc5u
-            for (b in trimmed.toByteArray(Charsets.UTF_8)) {
-                hash = (hash xor (b.toUInt() and 0xFFu)) * 0x01000193u
-            }
-            return hash.toString(16).padStart(8, '0')
-        }
+        fun fnv1a32Fingerprint(secret: String): String = FileReferenceScope.fnv1a32Fingerprint(secret)
 
-        fun providerScope(protocol: ApiProtocol, baseUrl: String, secret: String, useAccount: Boolean): String {
-            val fp = fnv1a32Fingerprint(secret)
-            return if (useAccount) {
-                "dsh:${NuwaDefaults.DEEPSEEK_ORIGIN}:$fp"
-            } else {
-                "${protocol.key}:${normalizeOrigin(baseUrl).lowercase()}:$fp"
-            }
-        }
+        fun providerScope(protocol: ApiProtocol, baseUrl: String, secret: String, useAccount: Boolean): String =
+            FileReferenceScope.providerScope(protocol, baseUrl, secret, useAccount)
 
-        fun isServerIdUsable(serverId: String?, scope: String?, currentScope: String, isOpenAI: Boolean): Boolean {
-            if (serverId.isNullOrBlank()) return false
-            if (!scope.isNullOrBlank()) return scope == currentScope
-            // Old DeepSeek imports predate channel binding. Do not forward these IDs to relays.
-            val origin = currentScope.substringAfter(':').substringBeforeLast(':')
-            return origin.startsWith("https://", ignoreCase = true) &&
-                (isDeepSeekHost(origin) || (!isOpenAI && isAnthropicOfficialHost(origin)))
-        }
+        fun isServerIdUsable(serverId: String?, scope: String?, currentScope: String, isOpenAI: Boolean): Boolean =
+            FileReferenceScope.isServerIdUsable(serverId, scope, currentScope, isOpenAI)
 
-        private fun hostOf(url: String): String =
-            runCatching { URI(url).host?.lowercase().orEmpty() }.getOrDefault("")
-
-        fun isDeepSeekHost(url: String): Boolean {
-            val h = hostOf(url)
-            return h == "deepseek.com" || h.endsWith(".deepseek.com")
-        }
-
-        fun isRankAIHost(url: String): Boolean {
-            val h = hostOf(url)
-            return h == "rankai.rankchord.com" || h.endsWith(".rankai.rankchord.com")
-        }
-
-        fun isOpenAIOfficialHost(url: String): Boolean {
-            val h = hostOf(url)
-            return h == "api.openai.com" || h.endsWith(".openai.com")
-        }
-
-        fun isAnthropicOfficialHost(url: String): Boolean {
-            val h = hostOf(url)
-            return h == "anthropic.com" || h.endsWith(".anthropic.com")
-        }
-
-        fun isKnownDeepSeekFilesHost(url: String): Boolean = isDeepSeekHost(url) || isRankAIHost(url)
+        fun isDeepSeekHost(url: String): Boolean = ProviderEndpoints.isDeepSeekHost(url)
+        fun isRankAIHost(url: String): Boolean = ProviderEndpoints.isRankAIHost(url)
+        fun isOpenAIOfficialHost(url: String): Boolean = ProviderEndpoints.isOpenAIOfficialHost(url)
+        fun isAnthropicOfficialHost(url: String): Boolean = ProviderEndpoints.isAnthropicOfficialHost(url)
+        fun isKnownDeepSeekFilesHost(url: String): Boolean = ProviderEndpoints.isKnownDeepSeekFilesHost(url)
 
         internal fun isBrokenSocketTransportError(e: Throwable): Boolean {
             val msg = e.message.orEmpty().lowercase()

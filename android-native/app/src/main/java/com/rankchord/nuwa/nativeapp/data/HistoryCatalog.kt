@@ -24,10 +24,10 @@ internal enum class CatalogDirection { FIRST, NEWER, OLDER }
  * both the sort order and the cursor, including for pinned legacy rows without pinned_at.
  */
 internal class HistoryCatalog(
-    private val store: ChatDatabase,
+    private val store: HistoryReader,
     private val ordinaryReader: SQLiteDatabase? = null,
 ) {
-    private val db get() = ordinaryReader ?: store.readableDatabase
+    private val db get() = ordinaryReader ?: store.getReadableDatabase()
 
     fun count(): Int = CatalogCounts.read(db).catalog
 

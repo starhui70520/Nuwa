@@ -6,8 +6,6 @@ import com.rankchord.nuwa.nativeapp.model.SessionCreationBinding
 import com.rankchord.nuwa.nativeapp.model.WorldbookEntry
 import java.util.UUID
 
-internal class StudioEditConflict : IllegalStateException("记录已被修改，请核对最新内容")
-
 internal data class StudioSnapshot(
     val characters: List<CharacterCard>,
     val groups: List<CreationGroup>,
@@ -18,7 +16,7 @@ internal fun KnowledgeDatabase.readStudioSnapshot() =
     StudioSnapshot(loadAllCharacters(), loadAllCreationGroups(), loadAllWorldbookEntriesByGroup())
 
 /** The primary commit already removed these records, even if the secondary WAL is still busy. */
-internal fun KnowledgeDatabase.readStudioDirectory(chat: ChatDatabase): StudioSnapshot {
+internal fun KnowledgeDatabase.readStudioDirectory(chat: HistoryReader): StudioSnapshot {
     val snapshot = readStudioSnapshot()
     val hidden = HistoryCleanup.pendingCharacters(chat)
     if (hidden.isEmpty()) return snapshot
@@ -33,7 +31,7 @@ internal fun KnowledgeDatabase.readStudioDirectory(chat: ChatDatabase): StudioSn
 /** Call on the session writer while creation and branching are paused. */
 internal fun KnowledgeDatabase.deleteSavedGroup(
     groupId: String,
-    chat: ChatDatabase,
+    chat: HistoryReader,
     unsaved: Map<String, SessionCreationBinding>,
 ) = writeTransaction {
     check(unsaved.values.none { it.groupId == groupId } &&

@@ -45,12 +45,12 @@ class ArchiveZipWriterTest {
         assertTrue(cache.listFiles()!!.isEmpty())
         ZipFile(file).use { zip ->
             assertEquals(65_536, zip.size())
-            val layout = runBlocking { DeepSeekArchiveCodec.inspectImportZip(zip) }
+            val layout = runBlocking { ArchiveFormat.inspectImportZip(zip) }
             assertEquals(65_536, layout.sessions)
-            assertEquals(DeepSeekArchiveCodec.inspectZip(zip), layout)
+            assertEquals(ArchiveFormat.inspectZip(zip), layout)
             var checks = 0
             assertThrows(CancellationException::class.java) {
-                DeepSeekArchiveCodec.inspectZip(zip) {
+                ArchiveFormat.inspectZip(zip) {
                     if (++checks == 2) throw CancellationException("cancel directory scan")
                 }
             }
@@ -82,7 +82,7 @@ class ArchiveZipWriterTest {
             assertEquals(count, saved.sessions)
             assertEquals(names.size, saved.files)
             ZipFile(rebuilt).use { zip ->
-                val read = DeepSeekArchiveCodec.inspectZip(zip)
+                val read = ArchiveFormat.inspectZip(zip)
                 assertEquals(read.copy(legacy = null, index = null), saved.copy(legacy = null, index = null))
                 for ((expected, actual) in listOf(read.legacy to saved.legacy, read.index to saved.index)) {
                     assertEquals(expected?.name, actual?.name)

@@ -141,7 +141,7 @@ internal class AccountPreferences(
         "nuwa.dshAccountLabel" to s.dshAccountLabel,
         "nuwa.rcAccessExpiresAt" to s.rcAccessExpiresAtSec,
         "nuwa.rcSessionId" to s.rcSessionId,
-        "nuwa.rcUser" to SettingsPrefs.encodeUser(s.rcUser),
+        "nuwa.rcUser" to AccountProfileCodec.encodeUser(s.rcUser),
         "nuwa.rcRankaiKeyId" to s.rcRankaiKeyId,
         "nuwa.rcDailyQuotaMode" to s.rcDailyQuotaMode,
         "nuwa.rcDeviceId" to s.rcDeviceId,

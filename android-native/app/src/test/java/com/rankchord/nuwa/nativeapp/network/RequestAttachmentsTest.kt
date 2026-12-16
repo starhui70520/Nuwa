@@ -17,6 +17,7 @@ import kotlinx.coroutines.withTimeout
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okio.Buffer
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
@@ -101,6 +102,26 @@ class RequestAttachmentsTest {
         assertNull(capture(params(files = listOf(file("pdf", false))).copy(openAIForceInlineFallback = true)).body)
         assertFalse(AiStreamClient.isServerIdUsable("file", null, "openai:https://deepseek.com.invalid:123", true))
         assertTrue(AiStreamClient.isServerIdUsable("file", null, "dsh:https://api.deepseek.com:123", false))
+    }
+
+    @Test fun repeatedCurrentFilesMustEachBePresentBeforePublishingTheTrace() {
+        val document = file("repeated", image = false)
+        val published = mutableListOf<RequestAttachments>()
+        val request = params(files = listOf(document, document)).copy(onAttachmentsBuilt = { published.add(it) })
+        val incomplete = request.attachmentTrace()
+        incomplete.inlineText(document, current = true)
+        val error = assertThrows(AiStreamException::class.java) { incomplete.finish(JSONArray()) }
+        assertEquals(AiFailureKind.MissingCurrentAttachments, error.kind)
+        assertTrue(published.isEmpty())
+
+        val complete = request.attachmentTrace()
+        complete.inlineText(document, current = true)
+        val part = complete.bind(JSONObject(), document, current = true, reference = true)
+        val messages = JSONArray().put(JSONObject().put("content", JSONArray().put(part)))
+        val trace = complete.finish(messages)
+        assertSame(trace, published.single())
+        assertEquals(1, trace.inlineTextCount)
+        assertEquals(1, trace.referencedCount)
     }
 
     @Test fun historicalCoordinatesMatchActualPartsAfterFilteringAndSystemOrReminderRows() {

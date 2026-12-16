@@ -12,6 +12,8 @@ import com.rankchord.nuwa.nativeapp.model.CharacterInvocationRecord
 import com.rankchord.nuwa.nativeapp.model.ChatMessage
 import com.rankchord.nuwa.nativeapp.model.ChatSession
 import com.rankchord.nuwa.nativeapp.model.FileAttachment
+import com.rankchord.nuwa.nativeapp.model.SessionCreationBinding
+import com.rankchord.nuwa.nativeapp.model.SessionRoleMode
 import com.rankchord.nuwa.nativeapp.service.AttachmentStore
 import com.rankchord.nuwa.nativeapp.service.CharacterAvatarStore
 import com.rankchord.nuwa.nativeapp.service.CharacterCardReader
@@ -88,6 +90,48 @@ class MediaRetentionDeviceTest {
         chat.close()
         drain()
         assertFalse(chat.media.hasTickets())
+    }
+
+    @Test fun historyReadersObserveWriterRollbackAndReopen() {
+        val catalog = chat.catalog
+        val journal = chat.searchJournal
+        val media = chat.media
+        val saved = ChatSession(id = "saved", title = "saved")
+        val staged = ChatSession(id = "staged", title = "staged")
+        val binding = SessionCreationBinding(staged.id, SessionRoleMode.CHARACTER_CHAT, characterId = "actor")
+        chat.saveSession(saved, updateSearchIndex = false)
+        val originalTickets = journal.page(0)
+        assertEquals(setOf(saved.id), originalTickets.keys)
+        assertFalse(media.hasTickets())
+        assertEquals(saved.id, catalog.page().rows.single().id)
+        chat.close()
+
+        val legacyBody = ChatDatabase.encodeSession(session(saved.id, draft()))
+        val db = chat.writableDatabase
+        db.beginTransactionNonExclusive()
+        try {
+            val committed = checkNotNull(chat.commitSession(staged, binding))
+            assertEquals(checkNotNull(committed.ticket), journal.page(0).getValue(staged.id))
+            assertEquals(binding, SessionBindingJournal.pending(chat)[staged.id])
+
+            // Only the current writer can see this legacy attachment before rollback.
+            db.execSQL("UPDATE sessions SET payload_json=? WHERE id=?", arrayOf(legacyBody, saved.id))
+            assertEquals(Step.MORE, media.advance())
+            chat.deleteSession(saved.id)
+            assertTrue(media.hasTickets())
+            assertTrue(HistoryCleanup.hidesSession(chat, saved.id))
+            assertEquals(staged.id, catalog.page().rows.single().id)
+        } finally {
+            db.endTransaction() // Deliberately roll back the entire edit, including both journals.
+        }
+
+        chat.close()
+        assertEquals(saved.id, catalog.page().rows.single().id)
+        assertEquals(originalTickets, journal.page(0))
+        assertTrue(SessionBindingJournal.pending(chat).isEmpty())
+        assertNull(HistoryCleanup.pending(chat))
+        assertFalse(media.hasTickets())
+        assertEquals(Step.READY, media.advance())
     }
 
     @Test fun rollbackDraftPinAndUnflushedWriterCannotLoseMedia() {

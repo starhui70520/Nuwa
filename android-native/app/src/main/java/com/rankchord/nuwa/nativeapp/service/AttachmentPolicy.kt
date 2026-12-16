@@ -9,9 +9,19 @@ import java.net.URI
 
 /** Selection, upload, model expansion and local fallback have different limits. */
 object AttachmentPolicy {
+    const val MAX_SIZE_MB = 64
+    const val MAX_USER_DATA_SIZE_MB = 32
     const val MIB = 1024L * 1024L
     const val RANKAI_DOCUMENT_BYTES = 50 * MIB
     const val RANKAI_VISION_BYTES = 20 * MIB
+
+    private val LAYOUT_DOC_EXTS = setOf("pdf", "doc", "docx", "ppt", "pptx")
+
+    fun uploadPurpose(fileName: String, isImage: Boolean): String? {
+        if (isImage) return null
+        val ext = fileName.substringAfterLast('.', "").lowercase()
+        return if (ext in LAYOUT_DOC_EXTS) "rich_layout_recognition" else "user_data"
+    }
 
     fun isRankAI(protocol: ApiProtocol, baseUrl: String, account: Boolean): Boolean {
         if (account || protocol != ApiProtocol.OPENAI) return false
@@ -24,10 +34,10 @@ object AttachmentPolicy {
         isRankAI(settings.effectiveProtocol, settings.effectiveBaseUrl, settings.isUsingDeepSeekAccount)
 
     fun selectionLimit(name: String, image: Boolean, rankAI: Boolean): Long = when {
-        image -> AttachmentStore.MAX_SIZE_MB * MIB
+        image -> MAX_SIZE_MB * MIB
         rankAI -> RANKAI_DOCUMENT_BYTES
-        AttachmentStore.uploadPurpose(name, false) == "rich_layout_recognition" -> AttachmentStore.MAX_SIZE_MB * MIB
-        else -> AttachmentStore.MAX_USER_DATA_SIZE_MB * MIB
+        uploadPurpose(name, false) == "rich_layout_recognition" -> MAX_SIZE_MB * MIB
+        else -> MAX_USER_DATA_SIZE_MB * MIB
     }
 
     fun requireWithin(bytes: Long, limit: Long) {

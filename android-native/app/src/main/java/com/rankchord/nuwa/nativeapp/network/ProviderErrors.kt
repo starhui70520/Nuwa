@@ -12,22 +12,17 @@ internal fun Response.rejectionBody(): String {
     return body.use { if (it.contentLength() > ERROR_BYTES) "" else it.string() }
 }
 
-private val sizePattern = Regex("context[_ ]length|input too long|too many tokens|maximum context|上下文超限", RegexOption.IGNORE_CASE)
-
 private val imagePosition = Regex("""\bmessages\.(\d+)\.content\.(\d+)(?=[:.\s]|$)""", RegexOption.IGNORE_CASE)
 private val imageFailure = Regex(
     """unsupported image|invalid image|image is too large|image too large|too large to process""",
     RegexOption.IGNORE_CASE,
 )
 
-internal fun sizeRejection(status: Int, kind: AiFailureKind, detail: String): Boolean =
-    status == 413 || ((status == 400 || status == 422) && (kind == AiFailureKind.Input32kLimit || sizePattern.containsMatchIn(detail)))
-
 /** Only explicit input rejections can renegotiate a paid request. Parse provider diagnostics
  * locally and return safe categories. Never commit a reflected request body to history. */
 internal fun classifyHttpError(status: Int, rawBody: String, protocol: ApiProtocol): AiStreamException {
     val rawMsg = if (rawBody.length > ERROR_BYTES) "" else extractRawErrorMessage(rawBody)
-    val inputRejected = status == 400 || status == 422
+    val inputRejected = InputRejections.isParameterError(status)
     if (inputRejected && Regex("""user input too long.*exceeds max 32768 tokens""", RegexOption.IGNORE_CASE).containsMatchIn(rawMsg)) {
         return AiStreamException("当前输入超出 32K 上下文限制", status, AiFailureKind.Input32kLimit)
     }
@@ -83,13 +78,13 @@ internal fun classifyHttpError(status: Int, rawBody: String, protocol: ApiProtoc
         Regex("""You have uploaded an (?:unsupported|invalid) (?:file|image)|The image is too large to process|password-protected|Failed to recognize the file""", RegexOption.IGNORE_CASE).containsMatchIn(rawMsg) -> {
             "文件格式不受支持或无法解析（可能已加密或图片过大）"
         }
-        sizeRejection(status, AiFailureKind.Generic, rawMsg) -> "当前输入超出上下文上限，请缩短输入或压缩后再试"
+        InputRejections.rejectsSize(status, rawMsg) -> "当前输入超出上下文上限，请缩短输入或压缩后再试"
         status == 403 -> "当前账户未获得请求权限（HTTP 403）"
         status == 404 -> "未找到请求的接口或模型（HTTP 404）"
-        status == 400 || status == 422 -> "服务端拒绝了请求参数，请检查模型和附件（HTTP $status）"
+        inputRejected -> "服务端拒绝了请求参数，请检查模型和附件（HTTP $status）"
         else -> "请求失败（HTTP $status）"
     }
-    return AiStreamException(friendly, status, sizeRejected = sizeRejection(status, AiFailureKind.Generic, rawMsg))
+    return AiStreamException(friendly, status, sizeRejected = InputRejections.rejectsSize(status, rawMsg))
 }
 
 private fun extractRawErrorMessage(raw: String): String {

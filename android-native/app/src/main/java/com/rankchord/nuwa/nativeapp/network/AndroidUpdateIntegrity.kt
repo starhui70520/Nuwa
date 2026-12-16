@@ -10,13 +10,14 @@ import java.util.Locale
 
 /** A direct install requires metadata from the same HTTPS release as the update prompt. */
 internal object AndroidUpdateIntegrity {
+    const val PORTAL_BASE_URL = "https://dl.rankchord.com"
     private const val MAX_APK_BYTES = 500L * 1024 * 1024 // Same limit as the Portal upload route.
     private val releaseId = Regex("[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
     private val digestFormat = Regex("[a-fA-F0-9]{64}")
 
     data class Package(val url: String, val version: String, val bytes: Long, val digest: String) {
         fun matches(apkUrl: String, latestVersion: String): Boolean =
-            url == apkUrl && version == AppUpdateService.normalizeVersion(latestVersion)
+            url == apkUrl && version == AndroidReleaseVersion.normalize(latestVersion)
     }
 
     fun packageFor(item: JSONObject, version: String): Package? {
@@ -26,10 +27,10 @@ internal object AndroidUpdateIntegrity {
         val id = (item.opt("id") as? String)?.trim() ?: return null
         val bytes = item.opt("fileSize")?.toString()?.toLongOrNull() ?: return null
         val digest = (item.opt("sha256") as? String)?.trim() ?: return null
-        val itemVersion = (item.opt("version") as? String)?.let { AppUpdateService.normalizeVersion(it) }
+        val itemVersion = (item.opt("version") as? String)?.let { AndroidReleaseVersion.normalize(it) }
         if (itemVersion != version || !releaseId.matches(id)) return null
         if (bytes !in 1L..MAX_APK_BYTES || !digestFormat.matches(digest)) return null
-        val url = AppUpdateService.PORTAL_BASE_URL + "/api/releases/$id/download"
+        val url = PORTAL_BASE_URL + "/api/releases/$id/download"
         return Package(url, version, bytes, digest.lowercase(Locale.ROOT))
     }
 
@@ -88,6 +89,8 @@ internal object AndroidUpdateIntegrity {
 
 /** Numeric release components, SemVer pre-release precedence and ignored build metadata. */
 internal object AndroidReleaseVersion {
+    fun normalize(raw: String): String = raw.trim().removePrefix("v").removePrefix("V")
+
     private val version = Regex(
         """^([0-9]+(?:\.[0-9]+)*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$""",
     )
@@ -95,7 +98,7 @@ internal object AndroidReleaseVersion {
     private data class Value(val numbers: List<String>, val prerelease: List<String>)
 
     private fun parse(raw: String): Value? {
-        val normalized = AppUpdateService.normalizeVersion(raw)
+        val normalized = normalize(raw)
         val match = version.matchEntire(normalized)
             ?: version.matchEntire(compactSuffix.replaceFirst(normalized, "-"))
             ?: return null

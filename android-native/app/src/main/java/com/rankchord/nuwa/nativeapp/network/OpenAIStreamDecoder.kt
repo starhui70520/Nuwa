@@ -9,6 +9,18 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 internal object OpenAIStreamDecoder {
+    private fun openAIUsage(usage: JSONObject): StreamEvent.Usage {
+        val cached = usage.optJSONObject("prompt_tokens_details")?.count("cached_tokens")
+            ?: usage.count("prompt_cache_hit_tokens")
+        return StreamEvent.Usage(usage.count("prompt_tokens"), usage.count("completion_tokens"), cached)
+    }
+
+    private fun JSONObject.count(name: String): Int? {
+        val value = opt(name)
+        if (value !is Number && value !is String) return null
+        return value.toString().toIntOrNull()?.takeIf { it >= 0 }
+    }
+
     fun decode(stream: java.io.InputStream, emit: (StreamEvent) -> Unit) {
         var nextBlockIdx = 0
         var activeThinkingIdx: Int? = null
@@ -178,7 +190,7 @@ internal object OpenAIStreamDecoder {
                 return
             }
             obj.optJSONObject("usage")?.let { u ->
-                emit(ProviderRequests.openAIUsage(u))
+                emit(openAIUsage(u))
             }
             obj.optJSONObject("server_tool_event")?.let {
                 emitToolEventObject(it, forceComplete = it.optString("type").equals("call_completed", ignoreCase = true))

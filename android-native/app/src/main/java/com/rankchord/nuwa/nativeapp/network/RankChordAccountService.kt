@@ -1,7 +1,7 @@
 package com.rankchord.nuwa.nativeapp.network
 
 import android.os.Build
-import com.rankchord.nuwa.nativeapp.data.SettingsPrefs
+import com.rankchord.nuwa.nativeapp.data.AccountProfileCodec
 import com.rankchord.nuwa.nativeapp.model.AppSettings
 import com.rankchord.nuwa.nativeapp.model.NuwaDefaults
 import com.rankchord.nuwa.nativeapp.model.RankChordAccountUser
@@ -223,7 +223,7 @@ class RankChordAccountService {
         if (!force && lastProfileSync?.let { it.first == owner && now - it.second in 0L until 300_000L } == true) return null
         val json = authedRequest("GET", "$ACCOUNT_ORIGIN/api/v1/account/me", null, settingsProvider, onRefreshed, onAuthInvalid)
         val userObj = json.optJSONObject("user") ?: json
-        val user = SettingsPrefs.decodeUser(userObj.toString()) ?: return null
+        val user = AccountProfileCodec.decodeUser(userObj.toString()) ?: return null
         if (user.id != owner || settingsProvider().rcUser?.id != owner) return null
         lastProfileSync = owner to now
         return user
@@ -238,7 +238,7 @@ class RankChordAccountService {
         val body = JSONObject().put("nickname", nickname.trim())
         val json = authedRequest("PATCH", "$ACCOUNT_ORIGIN/api/v1/account/profile", body, settingsProvider, onRefreshed, onAuthInvalid)
         val userObj = json.optJSONObject("user") ?: json
-        return SettingsPrefs.decodeUser(userObj.toString())
+        return AccountProfileCodec.decodeUser(userObj.toString())
             ?: throw RankChordApiException(null, "资料解析失败")
     }
 
@@ -269,7 +269,7 @@ class RankChordAccountService {
                 if (!res.isSuccessful) throw parseApiError(raw, res.code)
                 val obj = JSONObject(raw)
                 val userObj = obj.optJSONObject("user") ?: obj
-                return@withContext SettingsPrefs.decodeUser(userObj.toString())
+                return@withContext AccountProfileCodec.decodeUser(userObj.toString())
                     ?: throw RankChordApiException(null, "头像更新结果解析失败")
             }
         }
@@ -441,7 +441,7 @@ class RankChordAccountService {
         val refresh = o.optString("refresh_token", "").trim()
         val expiresIn = o.optLong("expires_in", 900L)
         val userObj = o.optJSONObject("user") ?: throw RankChordApiException(null, "未返回用户信息")
-        val user = SettingsPrefs.decodeUser(userObj.toString())
+        val user = AccountProfileCodec.decodeUser(userObj.toString())
             ?: throw RankChordApiException(null, "用户信息解析失败")
         return RankChordAuthResult(
             accessToken = access,
