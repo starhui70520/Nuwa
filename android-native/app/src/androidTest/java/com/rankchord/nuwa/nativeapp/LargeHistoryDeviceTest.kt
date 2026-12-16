@@ -12,6 +12,8 @@ import androidx.lifecycle.ViewModelStore
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.rankchord.nuwa.nativeapp.data.ChatDatabase
+import com.rankchord.nuwa.nativeapp.data.HistoryIndexer
+import kotlinx.coroutines.runBlocking
 import com.rankchord.nuwa.nativeapp.data.SearchIndexDatabase
 import com.rankchord.nuwa.nativeapp.data.SettingsPrefs
 import com.rankchord.nuwa.nativeapp.model.ChatMessage
@@ -118,6 +120,8 @@ class LargeHistoryDeviceTest {
         var chatMs = 0L
         var indexMs = 0L
         try {
+            val writer = HistoryIndexer(chat, index) { throw it }
+            runBlocking { writer.backfill(index.writeGeneration, { false }, {}) }
             for (n in 1..size step 200) {
                 val batch = (n..minOf(n + 199, size)).map(::session)
                 messages += batch.sumOf { it.messages.size }
@@ -125,7 +129,8 @@ class LargeHistoryDeviceTest {
                 chat.saveSessionsBatch(batch, updateLegacySearchIndex = false)
                 chatMs += clock - begin
                 val indexStart = clock
-                docs += index.indexSessionsIncremental(batch)
+                val tickets = chat.searchJournal.tickets(batch.map { it.id })
+                docs += writer.indexCommitted(batch, tickets, index.writeGeneration)
                 indexMs += clock - indexStart
                 sampleHeap()
                 val end = n + batch.size - 1
@@ -133,6 +138,8 @@ class LargeHistoryDeviceTest {
                     report("stage=seed rows=$end messages=$messages docs=$docs chatMs=$chatMs indexMs=$indexMs elapsedMs=" + (clock - start))
                 }
             }
+            assertTrue(chat.searchJournal.page(0).isEmpty())
+            assertTrue(index.covers(chat.searchJournal.identity))
             assertEquals(size + messages, docs)
             assertEquals(docs.toLong(), index.getActiveDocCount())
             assertEquals(size.toLong(), chat.readableDatabase.compileStatement("SELECT count(*) FROM sessions").use { it.simpleQueryForLong() })
@@ -146,6 +153,34 @@ class LargeHistoryDeviceTest {
         val bytes = app.getDatabasePath("nuwa_native_preview.db").length() + app.getDatabasePath(SearchIndexDatabase.DB_NAME).length()
         report("stage=seeded sessions=$size messages=$messages docs=$docs bytes=$bytes chatMs=$chatMs indexMs=$indexMs totalMs=" + (clock - start))
         reportMemory("seeded")
+    }
+
+    private fun repair() {
+        ChatDatabase(app).use { chat ->
+            SearchIndexDatabase(app).use { index ->
+                val start = clock
+                assertEquals(size, chat.prepareCatalog())
+                val repaired = chat.reconcileCatalog()
+                val writer = HistoryIndexer(chat, index) { throw it }
+                var last = clock
+                runBlocking {
+                    writer.backfill(index.writeGeneration, { false }) {
+                        if (it || clock - last >= 15_000) {
+                            report("stage=repairing elapsedMs=" + (clock - start))
+                            last = clock
+                        }
+                    }
+                }
+                val elapsed = clock - start
+                assertTrue(index.covers(chat.searchJournal.identity))
+                assertTrue(chat.searchJournal.page(0).isEmpty())
+                assertEquals(size.toLong(), index.readableDatabase.compileStatement(
+                    "SELECT count(*) FROM indexed_sessions WHERE body_updated_at IS NOT NULL",
+                ).use { it.simpleQueryForLong() })
+                assertEquals(size * (if (dense) 3L else 2L), index.getActiveDocCount())
+                report("stage=repaired sessions=$size catalog=$repaired elapsedMs=$elapsed checkMs=" + (clock - start - elapsed))
+            }
+        }
     }
 
     private fun waitFor(note: String, budget: Long = 30_000, ready: () -> Boolean) {
@@ -169,6 +204,7 @@ class LargeHistoryDeviceTest {
         runner.runOnMainSync {
             model = ViewModelProvider(store, ViewModelProvider.AndroidViewModelFactory.getInstance(app))[ChatViewModel::class.java]
         }
+        val initMs = clock - start
         try {
             waitFor("cold history", 90_000) {
                 model.uiState.value.let { it.historyLoaded || it.historyLoadFailed }
@@ -179,8 +215,8 @@ class LargeHistoryDeviceTest {
             assertEquals(size, state.sessionCount)
             assertEquals(size, model.drawerState.value.totalSessionCount)
             val visible = model.drawerState.value.snapshot.visibleSessionCount
-            assertTrue("No rows in the ready drawer", visible > 0)
-            report("stage=cold sessions=$size visible=$visible coldMs=$cold")
+            assertEquals(256, visible)
+            report("stage=cold sessions=$size visible=$visible initMs=$initMs coldMs=$cold")
             reportMemory("cold")
             fun search(query: String, wanted: String? = null): Long {
                 val begin = clock
@@ -240,8 +276,35 @@ class LargeHistoryDeviceTest {
             runner.runOnMainSync { model.updateSearchQuery("") }
             waitFor("restore catalog") { model.drawerState.value.snapshot.visibleSessionCount == visible }
             assertEquals(size, model.uiState.value.sessionCount)
+            fun rowIds() = model.drawerState.value.snapshot.rows
+                .filterIsInstance<DrawerRow.Session>().map { it.summary.id }
+            val first = rowIds()
+            fun turn(older: Boolean?): List<String> {
+                val version = model.drawerState.value.paging.positionVersion
+                val begin = clock
+                runner.runOnMainSync { model.loadHistoryPage(older) }
+                waitFor("catalog navigation") {
+                    val d = model.drawerState.value
+                    !d.paging.loading && d.paging.positionVersion > version &&
+                        d.snapshot.visibleSessionCount == visible
+                }
+                val ids = rowIds()
+                assertEquals(visible, ids.toSet().size)
+                report("stage=page direction=$older visible=$visible ms=" + (clock - begin))
+                return ids
+            }
+            val next = turn(true)
+            assertTrue(first.intersect(next.toSet()).isEmpty())
+            assertEquals(first, turn(false))
+            assertEquals(next, turn(true))
+            assertEquals(first, turn(null))
+            assertEquals(size, model.drawerState.value.totalSessionCount)
             report("stage=integrity sessions=$size titleMs=$titleMs missMs=$missMs checked=$samples latestQuery=true")
             reportMemory("finished")
+            val journal = model.db.searchJournal
+            val firstTicket = journal.page(0).values.firstOrNull() ?: 0L
+            report("stage=indexState covered=" + model.searchIndex.covers(journal.identity) +
+                " firstTicket=$firstTicket backlog=" + journal.hasBacklog())
         } finally {
             runner.runOnMainSync { store.clear() }
         }
@@ -250,7 +313,11 @@ class LargeHistoryDeviceTest {
     @Test
     fun diskHistorySearchAndOpen() {
         assumeTrue("Use a dedicated lab application id", app.packageName == "com.rankchord.nuwa.scalelab")
-        check(phase in setOf("all", "seed", "verify"))
+        check(phase in setOf("all", "seed", "verify", "repair"))
+        if (phase == "repair") {
+            repair()
+            return
+        }
         val manager = app.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
         val info = ActivityManager.MemoryInfo().also { manager.getMemoryInfo(it) }
         val cpu = Runtime.getRuntime().availableProcessors()
@@ -264,5 +331,8 @@ class LargeHistoryDeviceTest {
         }
         if (phase != "verify") seed()
         if (phase != "seed") verify()
+        if (phase == "all" && args.getString("runUi") == "true") {
+            LargeHistoryUiTest().exercise()
+        }
     }
 }

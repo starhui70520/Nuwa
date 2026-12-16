@@ -26,10 +26,13 @@ internal enum class CatalogDirection { FIRST, NEWER, OLDER }
 internal class HistoryCatalog(private val store: ChatDatabase) {
     private val db get() = store.readableDatabase
 
-    fun count(): Int = db.compileStatement("SELECT COUNT(*) FROM session_catalog").use {
-        it.simpleQueryForLong().toInt()
-    }
+    fun count(): Int = CatalogCounts.read(db).catalog
 
+    /**
+     * Seek the two pinned_at ranges separately. A comparison on (is_pinned, COALESCE(...), ...)
+     * only seeks the first column on some Android SQLite versions. A previous-page query would
+     * then read every other unpinned row before returning a single result.
+     */
     fun page(
         anchor: SessionSummary? = null,
         direction: CatalogDirection = CatalogDirection.FIRST,
@@ -38,34 +41,66 @@ internal class HistoryCatalog(private val store: ChatDatabase) {
         require(size in 1..1024)
         require((anchor == null) == (direction == CatalogDirection.FIRST))
         val newer = direction == CatalogDirection.NEWER
-        val order = if (newer) "ASC" else "DESC"
-        val cmp = if (newer) ">" else "<"
-        val args = ArrayList<String>(5)
-        val where = if (anchor == null) "" else {
-            args.add(if (anchor.isPinned) "1" else "0")
-            args.add((anchor.pinnedAt ?: anchor.updatedAt).toString())
-            args.add(anchor.updatedAt.toString())
-            args.add(anchor.id)
-            // rawQuery binds strings. COALESCE has no affinity and needs explicit numeric parameters.
-            "WHERE (is_pinned, COALESCE(pinned_at, updated_at), updated_at, id) $cmp " +
-                "(CAST(? AS INTEGER), CAST(? AS INTEGER), CAST(? AS INTEGER), ?)"
+        val rows = ArrayList<SessionSummary>(size + 1)
+        val firstPinned = anchor?.isPinned ?: true
+        val groups = if (firstPinned == newer) listOf(firstPinned) else listOf(firstPinned, !firstPinned)
+        val order = if (newer) ORDER.reversed() else ORDER
+        for (pinned in groups) {
+            val remaining = size + 1 - rows.size
+            if (remaining == 0) break
+            val key = anchor?.takeIf { it.isPinned == pinned }
+            val matches = ArrayList<SessionSummary>(remaining)
+            seek(matches, pinned, hasPinTime = false, key, newer, remaining)
+            val before = matches.size
+            seek(matches, pinned, hasPinTime = true, key, newer, remaining)
+            if (before > 0 && matches.size > before) matches.sortWith(order)
+            rows.addAll(matches.subList(0, minOf(matches.size, remaining)))
         }
-        args.add((size + 1).toString())
-        val rows = ArrayList<SessionSummary>(size)
-        val more = db.rawQuery(
-            "SELECT $COLUMNS FROM session_catalog $where ORDER BY is_pinned $order, " +
-                "COALESCE(pinned_at, updated_at) $order, updated_at $order, id $order LIMIT ?",
-            args.toTypedArray(),
-        ).use { cursor ->
-            while (rows.size < size && cursor.moveToNext()) rows.add(cursor.summary())
-            cursor.moveToNext()
-        }
+        val more = rows.size > size
+        if (more) rows.removeAt(rows.lastIndex)
         if (newer) rows.reverse()
         return CatalogPage(
             rows = rows,
             hasNewer = if (newer) more else anchor != null,
             hasOlder = if (newer) anchor != null else more,
         )
+    }
+
+    private fun seek(
+        rows: MutableList<SessionSummary>,
+        pinned: Boolean,
+        hasPinTime: Boolean,
+        anchor: SessionSummary?,
+        newer: Boolean,
+        limit: Int,
+    ) {
+        val order = if (newer) "ASC" else "DESC"
+        val cmp = if (newer) ">" else "<"
+        val args = arrayListOf(if (pinned) "1" else "0")
+        val sql = buildString {
+            append("SELECT $COLUMNS FROM session_catalog INDEXED BY idx_catalog_sort WHERE is_pinned = ?")
+            append(if (hasPinTime) " AND pinned_at IS NOT NULL" else " AND pinned_at IS NULL")
+            if (anchor != null) {
+                if (pinned) {
+                    // Both pin groups compare against the same logical tuple, even when the
+                    // anchor has an explicit pin time and a legacy neighbor has only updated_at.
+                    val key = if (hasPinTime) "pinned_at" else "updated_at"
+                    append(" AND ($key, updated_at, id) $cmp (CAST(? AS INTEGER), CAST(? AS INTEGER), ?)")
+                    args.add((anchor.pinnedAt ?: anchor.updatedAt).toString())
+                } else {
+                    append(" AND (updated_at, id) $cmp (CAST(? AS INTEGER), ?)")
+                }
+                args.add(anchor.updatedAt.toString())
+                args.add(anchor.id)
+            }
+            append(" ORDER BY ")
+            if (pinned && hasPinTime) append("pinned_at $order, ")
+            append("updated_at $order, id $order LIMIT ?")
+            args.add(limit.toString())
+        }
+        db.rawQuery(sql, args.toTypedArray()).use { cursor ->
+            while (cursor.moveToNext()) rows.add(cursor.summary())
+        }
     }
 
     fun find(ids: Collection<String>): List<SessionSummary> {
@@ -129,14 +164,24 @@ internal class HistoryCatalog(private val store: ChatDatabase) {
         excluded: Set<String>,
         limit: Int,
         signal: CancellationSignal,
+        pendingOnly: Boolean = false,
     ): List<SessionSummary> {
         if (clauses.isEmpty() || limit <= 0) return emptyList()
         val found = ArrayList<SessionSummary>(limit)
-        val columnFilter = clauses.take(8).joinToString(" AND ") { "instr(lower(title), ?) > 0" }
+        val columnFilter = clauses.take(8).joinToString(" AND ") { term ->
+            if (term.any { it in 'a'..'z' }) "instr(lower(title), ?) > 0" else "instr(title, ?) > 0"
+        }
         val folded = clauses.any { clause -> clause.any { it in '!'..'~' } }
         val match = if (folded) "($columnFilter) OR title GLOB '*[！-～]*'" else columnFilter
-        val sql = "SELECT $COLUMNS FROM session_catalog WHERE $match " +
-            "ORDER BY is_pinned DESC, COALESCE(pinned_at, updated_at) DESC, updated_at DESC, id DESC"
+        // This is a fallback for missing postings, not an ordered index lookup.
+        // A sequential scan avoids one random table read per title on slow flash.
+        val sql = if (pendingOnly) {
+            // Drive lookups from the usually empty queue, even before SQLite has statistics.
+            "SELECT $COLUMNS FROM ${SearchJournal.TABLE} p CROSS JOIN session_catalog c " +
+                "WHERE c.id=p.session_id AND ($match) ORDER BY p.seq DESC"
+        } else {
+            "SELECT $COLUMNS FROM session_catalog NOT INDEXED WHERE $match ORDER BY rowid DESC"
+        }
         db.rawQuery(sql, clauses.take(8).toTypedArray(), signal).use { c ->
             while (found.size < limit && c.moveToNext()) {
                 signal.throwIfCanceled()
@@ -158,12 +203,15 @@ internal class HistoryCatalog(private val store: ChatDatabase) {
         const val PAGE_SIZE = 256
         private const val COLUMNS = "id, title, is_pinned, pinned_at, created_at, updated_at, auto_compact"
 
-        fun ensurePageIndex(db: SQLiteDatabase) {
-            // Additive index only. Existing v3 databases can still be opened by an older app.
-            db.execSQL(
-                "CREATE INDEX IF NOT EXISTS idx_catalog_window ON session_catalog " +
-                    "(is_pinned DESC, COALESCE(pinned_at, updated_at) DESC, updated_at DESC, id DESC)",
-            )
+        val ORDER = Comparator<SessionSummary> { a, b ->
+            val pinned = b.isPinned.compareTo(a.isPinned)
+            if (pinned != 0) return@Comparator pinned
+            if (a.isPinned) {
+                val pinTime = (b.pinnedAt ?: b.updatedAt).compareTo(a.pinnedAt ?: a.updatedAt)
+                if (pinTime != 0) return@Comparator pinTime
+            }
+            val time = b.updatedAt.compareTo(a.updatedAt)
+            if (time != 0) time else b.id.compareTo(a.id)
         }
     }
 }

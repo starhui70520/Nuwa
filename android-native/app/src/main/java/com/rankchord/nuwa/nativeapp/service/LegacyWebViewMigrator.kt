@@ -2,6 +2,7 @@ package com.rankchord.nuwa.nativeapp.service
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.SharedPreferences
 import android.os.Build
 import android.util.Base64
 import android.webkit.JavascriptInterface
@@ -10,10 +11,12 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.core.database.sqlite.transaction
 import com.rankchord.nuwa.nativeapp.data.AppLogLevel
 import com.rankchord.nuwa.nativeapp.data.AppLogStore
 import com.rankchord.nuwa.nativeapp.data.ChatDatabase
 import com.rankchord.nuwa.nativeapp.data.SettingsPrefs
+import com.rankchord.nuwa.nativeapp.model.ChatSession
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -23,6 +26,7 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.EOFException
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -32,6 +36,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.zip.GZIPInputStream
+import java.util.zip.ZipException
 
 data class LegacyMigrationProgress(
     val stage: String, // "checking" | "settings" | "files" | "sessions" | "vault"
@@ -52,6 +57,7 @@ data class LegacyMigrationResult(
     val vaultCorruptSkipped: Int = 0,
     val webViewIncomplete: Boolean = false,
     val error: String? = null,
+    val vaultIncomplete: Boolean = false,
 )
 
 /**
@@ -70,6 +76,75 @@ data class LegacyMigrationResult(
 object LegacyWebViewMigrator {
     private const val MIGRATE_PATH = "/__nuwa_legacy_migrate__.html"
     private const val IDLE_TIMEOUT_MS = 45_000L
+
+    /**
+     * After a complete scan, retry only the records that failed to reach SQLite.
+     * Replaying a successful import could otherwise resurrect a subsequently deleted chat.
+     * No session payloads, credentials or attachment data are kept here.
+     */
+    internal class SessionRetries(
+        private val prefs: SharedPreferences? = null,
+        private val source: String = "",
+    ) {
+        private val previous = prefs?.getStringSet(source, null)
+        private val pending = previous.orEmpty().toMutableSet()
+        private val existingOnly = prefs?.getStringSet("$source.existing", null).orEmpty().toMutableSet()
+
+        val resuming get() = previous != null
+        fun accepts(key: String) = previous?.contains(key) != false
+        fun canInsert(key: String) = key !in existingOnly
+        fun requireExisting(key: String) { existingOnly.add(key) }
+        fun defer(key: String) { pending.add(key) }
+        fun resolved(key: String) {
+            pending.remove(key)
+            existingOnly.remove(key)
+        }
+
+        fun finish(): Boolean {
+            if (prefs != null && (previous != null || pending.isNotEmpty())) {
+                val edit = prefs.edit()
+                if (pending.isEmpty()) edit.remove(source) else edit.putStringSet(source, pending)
+                if (existingOnly.isEmpty()) edit.remove("$source.existing")
+                else edit.putStringSet("$source.existing", existingOnly)
+                if (!edit.commit()) return false
+            }
+            return pending.isEmpty()
+        }
+    }
+
+    private fun sessionRetries(context: Context, source: String) = SessionRetries(
+        context.getSharedPreferences("nuwa_legacy_session_retries", Context.MODE_PRIVATE), source,
+    )
+
+    // The native strict decoder rejects duplicate message IDs. Never commit an unreadable replacement.
+    private fun candidate(raw: String, files: Map<String, String>): ChatSession? {
+        val converted = LegacyWebViewCodec.convertLegacySession(raw, files) ?: return null
+        val ids = hashSetOf<String>()
+        return converted.takeIf { it.messages.all { message -> ids.add(message.id) } }
+    }
+
+    /** Keep the existence check, strict decode, freshness check and write in one WAL transaction. */
+    private fun mergeLegacySession(
+        db: ChatDatabase, candidate: ChatSession, retries: SessionRetries, key: String,
+    ): Boolean =
+        db.writableDatabase.transaction(exclusive = false) {
+            val timestamp = db.getSessionUpdatedAt(candidate.id)
+            val next = if (timestamp == null) {
+                // The user may have explicitly deleted a damaged native chat between attempts.
+                if (!retries.canInsert(key)) return@transaction false
+                candidate
+            } else {
+                // A failed decode does not establish that the native conversation is empty.
+                retries.requireExisting(key)
+                val current = checkNotNull(db.loadSession(candidate.id)) { "Native session unreadable" }
+                if (candidate.updatedAt > maxOf(timestamp, current.updatedAt) &&
+                    candidate.messages.size >= current.messages.size
+                ) candidate else LegacyWebViewCodec.backfillMissingAttachments(current, candidate)
+            } ?: return@transaction false
+            // SearchJournal is populated by the primary write, including an attachment-only repair.
+            db.saveSession(next, updateSearchIndex = false)
+            true
+        }
 
     private fun webViewDefaultDir(context: Context): File {
         val base = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
@@ -209,7 +284,7 @@ object LegacyWebViewMigrator {
         var vaultRescued = 0
         var vaultCorruptSkipped = 0
         var vaultSucceeded = !needVault
-        if (needVault || (needWv && webViewSucceeded && existingByStem.isNotEmpty())) {
+        if (needVault || (hasVault && needWv && webViewSucceeded && existingByStem.isNotEmpty())) {
             onProgress(
                 LegacyMigrationProgress(
                     stage = "vault",
@@ -237,22 +312,23 @@ object LegacyWebViewMigrator {
                     }
                 }
             }
-            vaultOutcome.onSuccess { (rescued, corruptSkipped) ->
-                vaultRescued = rescued
-                vaultCorruptSkipped = corruptSkipped
-                vaultSucceeded = true
-                prefs.setLegacyVaultMigrated(true)
+            vaultOutcome.onSuccess { result ->
+                vaultRescued = result.rescued
+                vaultCorruptSkipped = result.corruptSkipped
+                sessionsFailed.addAndGet(result.deferred)
+                vaultSucceeded = result.complete
             }.onFailure { e ->
                 vaultSucceeded = false
                 logStore.record(AppLogLevel.ERROR, "legacyMigration.vault", e.message ?: "vault sweep failed")
             }
+            prefs.setLegacyVaultMigrated(vaultSucceeded)
         }
 
         val totalSessions = sessionsMigrated.get() + vaultRescued
         // CRITICAL SAFETY RULE: NEVER mark full migration complete if WebView extraction failed/crashed!
         // Vault-only rescue recovers text immediately while keeping WebView eligible to resume on next launch
         // so user credentials & IndexedDB image attachments are never permanently abandoned.
-        val allRequiredDone = (!hasWv || prefs.isLegacyWebViewOriginMigrated()) &&
+        val allRequiredDone = webViewSucceeded && vaultSucceeded && (!hasWv || prefs.isLegacyWebViewOriginMigrated()) &&
             (!hasVault || prefs.isLegacyVaultMigrated())
         if (allRequiredDone) {
             prefs.setLegacyWebViewMigrated(true)
@@ -276,6 +352,7 @@ object LegacyWebViewMigrator {
             vaultCorruptSkipped = vaultCorruptSkipped,
             webViewIncomplete = hasWv && !prefs.isLegacyWebViewOriginMigrated(),
             error = webViewError,
+            vaultIncomplete = !vaultSucceeded,
         )
     }
 
@@ -324,11 +401,13 @@ object LegacyWebViewMigrator {
         private val settingsImportedFlag: AtomicBoolean,
         private val lastActivityMs: AtomicLong,
         private val doneSignal: CompletableDeferred<Pair<Boolean, String?>>,
+        private val retries: SessionRetries = SessionRetries(),
         private val onProgress: (LegacyMigrationProgress) -> Unit,
     ) {
         private val lock = Any()
         private val totalFilesHint = AtomicInteger(0)
         private val totalSessionsHint = AtomicInteger(0)
+        private var sessionsExamined = 0
         private val openFileStreams = HashMap<String, Pair<File, FileOutputStream>>()
         private val failedFileIds = HashSet<String>()
         private val fileMetaMime = HashMap<String, String>()
@@ -346,42 +425,30 @@ object LegacyWebViewMigrator {
             return existing
         }
 
-        private fun persistLegacySession(rawJson: String) {
+        private fun persistLegacySession(key: String, rawJson: String) {
             val lookup = object : AbstractMap<String, String>() {
                 override val entries: Set<Map.Entry<String, String>> get() = emptySet()
                 override fun get(key: String): String? = resolveKnownFileName(key)
             }
-            val converted = LegacyWebViewCodec.convertLegacySession(rawJson, lookup)
+            val converted = candidate(rawJson, lookup)
             if (converted == null) {
                 sessionsFailed.incrementAndGet()
-                return
-            }
-            val existingUpdatedAt = db.getSessionUpdatedAt(converted.id)
-            if (existingUpdatedAt == null) {
-                db.saveSession(converted)
             } else {
-                val existingSession = db.loadSession(converted.id)
-                // NEVER overwrite an existing native session that already has more messages (protects against clock drift
-                // when an earlier incomplete migration resumes on a subsequent launch).
-                val legacyIsStrictlyNewerAndNotShorter = converted.updatedAt > existingUpdatedAt &&
-                    (existingSession == null || converted.messages.size >= existingSession.messages.size)
-                if (legacyIsStrictlyNewerAndNotShorter) {
-                    db.saveSession(converted)
-                } else {
-                    // If an earlier vault-only rescue saved this session without attachments, backfill recovered localFileNames!
-                    val backfilled = existingSession?.let { LegacyWebViewCodec.backfillMissingAttachments(it, converted) }
-                    if (backfilled != null) {
-                        db.saveSession(backfilled)
-                    }
+                try {
+                    if (mergeLegacySession(db, converted, retries, key)) sessionsMigrated.incrementAndGet()
+                    retries.resolved(key)
+                } catch (error: Exception) {
+                    retries.defer(key)
+                    sessionsFailed.incrementAndGet()
+                    logStore.record(AppLogLevel.WARN, "legacyMigration.sess", "Deferred native merge: " + error.javaClass.simpleName)
                 }
             }
-            val done = sessionsMigrated.incrementAndGet()
             onProgress(
                 LegacyMigrationProgress(
                     stage = "sessions",
                     filesDone = filesMigrated.get(),
                     filesTotal = totalFilesHint.get(),
-                    sessionsDone = done,
+                    sessionsDone = ++sessionsExamined,
                     sessionsTotal = totalSessionsHint.get(),
                 )
             )
@@ -403,6 +470,7 @@ object LegacyWebViewMigrator {
         @JavascriptInterface
         fun onLocalStorage(jsonStr: String) {
             touch()
+            if (retries.resuming) return
             synchronized(lock) {
                 runCatching {
                     val obj = JSONObject(jsonStr)
@@ -437,7 +505,7 @@ object LegacyWebViewMigrator {
                     stage = if (filesCount > 0) "files" else "sessions",
                     filesDone = filesMigrated.get(),
                     filesTotal = filesCount.coerceAtLeast(0),
-                    sessionsDone = sessionsMigrated.get(),
+                    sessionsDone = 0,
                     sessionsTotal = sessionsCount.coerceAtLeast(0),
                 )
             )
@@ -578,19 +646,24 @@ object LegacyWebViewMigrator {
                 }
                 filesFailed.incrementAndGet()
             } else {
+                synchronized(lock) { if (retries.accepts(key)) retries.defer(key) }
                 sessionsFailed.incrementAndGet()
             }
             logStore.record(AppLogLevel.WARN, "legacyMigration.$kind", "$key: $msg")
         }
 
         @JavascriptInterface
+        fun wantsSession(key: String): Boolean {
+            touch()
+            return retries.accepts(key)
+        }
+
+        @JavascriptInterface
         fun saveSession(sessionId: String, rawJson: String) {
             touch()
             synchronized(lock) {
-                runCatching { persistLegacySession(rawJson) }.onFailure { e ->
-                    sessionsFailed.incrementAndGet()
-                    logStore.record(AppLogLevel.WARN, "legacyMigration.sess", "saveSession($sessionId): ${e.message}")
-                }
+                if (retries.accepts(sessionId)) persistLegacySession(sessionId, rawJson)
+                else sessionsExamined++
             }
         }
 
@@ -598,6 +671,10 @@ object LegacyWebViewMigrator {
         fun beginSession(sessionId: String, totalLen: Int) {
             touch()
             synchronized(lock) {
+                if (!retries.accepts(sessionId)) {
+                    sessionsExamined++
+                    return
+                }
                 openSessionBuffers[sessionId] = StringBuilder(totalLen.coerceIn(1024, 16_777_216))
             }
         }
@@ -615,17 +692,16 @@ object LegacyWebViewMigrator {
             touch()
             synchronized(lock) {
                 val sb = openSessionBuffers.remove(sessionId) ?: return
-                runCatching { persistLegacySession(sb.toString()) }.onFailure { e ->
-                    sessionsFailed.incrementAndGet()
-                    logStore.record(AppLogLevel.WARN, "legacyMigration.sess", "finishSession($sessionId): ${e.message}")
-                }
+                persistLegacySession(sessionId, sb.toString())
             }
         }
 
         @JavascriptInterface
         fun onOriginDone() {
             touch()
-            doneSignal.complete(true to null)
+            val complete = synchronized(lock) { retries.finish() }
+            if (complete) doneSignal.complete(true to null)
+            else doneSignal.complete(false to "Session migration deferred")
         }
 
         @JavascriptInterface
@@ -669,6 +745,7 @@ object LegacyWebViewMigrator {
             settingsImportedFlag = settingsImportedFlag,
             lastActivityMs = lastActivityMs,
             doneSignal = doneSignal,
+            retries = withContext(Dispatchers.IO) { sessionRetries(context, origin) },
             onProgress = onProgress,
         )
 
@@ -746,6 +823,10 @@ object LegacyWebViewMigrator {
         }
     }
 
+    private data class VaultOutcome(
+        val rescued: Int, val corruptSkipped: Int, val deferred: Int, val complete: Boolean,
+    )
+
     private fun migrateFromSessionVault(
         context: Context,
         db: ChatDatabase,
@@ -753,10 +834,12 @@ object LegacyWebViewMigrator {
         existingByStem: ConcurrentHashMap<String, String>,
         logStore: AppLogStore,
         onProgress: (done: Int, total: Int) -> Unit,
-    ): Pair<Int, Int> {
+    ): VaultOutcome {
         val dir = vaultSessionsDir(context)
-        val gzFiles = dir.listFiles()?.filter { it.isFile && it.name.endsWith(".json.gz") }.orEmpty()
-        if (gzFiles.isEmpty()) return 0 to 0
+        val retries = sessionRetries(context, "vault")
+        val gzFiles = if (!dir.exists()) emptyList() else checkNotNull(dir.listFiles()).filter {
+            it.isFile && it.name.endsWith(".json.gz") && retries.accepts(it.name)
+        }
 
         val lookup = object : AbstractMap<String, String>() {
             override val entries: Set<Map.Entry<String, String>> get() = emptySet()
@@ -769,6 +852,7 @@ object LegacyWebViewMigrator {
 
         var rescued = 0
         var corruptSkipped = 0
+        var deferred = 0
         gzFiles.forEachIndexed { idx, file ->
             runCatching {
                 val rawJson = readGzipUtf8(file)
@@ -777,41 +861,25 @@ object LegacyWebViewMigrator {
                     logStore.record(AppLogLevel.WARN, "legacyMigration.vault", "${file.name}: unreadable or empty gzip")
                     return@runCatching
                 }
-                val converted = LegacyWebViewCodec.convertLegacySession(rawJson, lookup)
+                val converted = candidate(rawJson, lookup)
                 if (converted == null) {
                     corruptSkipped += 1
                     logStore.record(AppLogLevel.WARN, "legacyMigration.vault", "${file.name}: invalid session json")
                     return@runCatching
                 }
-                val existingUpdatedAt = db.getSessionUpdatedAt(converted.id)
-                if (existingUpdatedAt == null) {
-                    db.saveSession(converted)
-                    rescued += 1
-                } else {
-                    val existingSession = db.loadSession(converted.id)
-                    val vaultIsStrictlyNewerAndNotShorter = converted.updatedAt > existingUpdatedAt &&
-                        (existingSession == null || converted.messages.size >= existingSession.messages.size)
-                    if (vaultIsStrictlyNewerAndNotShorter) {
-                        db.saveSession(converted)
-                        rescued += 1
-                    } else {
-                        val backfilled = existingSession?.let { LegacyWebViewCodec.backfillMissingAttachments(it, converted) }
-                        if (backfilled != null) {
-                            db.saveSession(backfilled)
-                            rescued += 1
-                        }
-                    }
-                }
+                if (mergeLegacySession(db, converted, retries, file.name)) rescued++
+                retries.resolved(file.name)
             }.onFailure { e ->
-                corruptSkipped += 1
-                logStore.record(AppLogLevel.WARN, "legacyMigration.vault", "${file.name}: ${e.message}")
+                retries.defer(file.name)
+                deferred++
+                logStore.record(AppLogLevel.WARN, "legacyMigration.vault", "Deferred migration: " + e.javaClass.simpleName)
             }
             onProgress(idx + 1, gzFiles.size)
         }
-        return rescued to corruptSkipped
+        return VaultOutcome(rescued, corruptSkipped, deferred, retries.finish())
     }
 
-    private fun readGzipUtf8(file: File): String? = runCatching {
+    private fun readGzipUtf8(file: File): String? = try {
         FileInputStream(file).use { fis ->
             GZIPInputStream(fis, 8192).use { gz ->
                 val out = ByteArrayOutputStream()
@@ -824,7 +892,11 @@ object LegacyWebViewMigrator {
                 out.toString("UTF-8")
             }
         }
-    }.getOrNull()
+    } catch (_: ZipException) {
+        null
+    } catch (_: EOFException) {
+        null
+    }
 
     private fun sniffExtensionFromHeader(bytes: ByteArray, len: Int): String? {
         if (len >= 3 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xD8.toByte() && bytes[2] == 0xFF.toByte()) return "jpg"
@@ -983,6 +1055,7 @@ object LegacyWebViewMigrator {
               // 4. Stream sessions one by one (chunked if > 400K chars to handle 1,000-round mega sessions!)
               for (let i = 0; i < sessionKeys.length; i++) {
                 const key = String(sessionKeys[i]);
+                if (!bridge.wantsSession(key)) continue;
                 try {
                   const sess = await getOne(db, 'sessions', sessionKeys[i]);
                   if (!sess) continue;

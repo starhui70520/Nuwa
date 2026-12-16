@@ -14,7 +14,9 @@ import com.rankchord.nuwa.nativeapp.data.AppLogLevel
 import com.rankchord.nuwa.nativeapp.data.AppLogStore
 import com.rankchord.nuwa.nativeapp.data.ChatDatabase
 import com.rankchord.nuwa.nativeapp.data.CatalogDirection
+import com.rankchord.nuwa.nativeapp.data.HistoryCatalog
 import com.rankchord.nuwa.nativeapp.data.CatalogPage
+import com.rankchord.nuwa.nativeapp.data.HistoryIndexer
 import com.rankchord.nuwa.nativeapp.data.HistoryMatches
 import com.rankchord.nuwa.nativeapp.data.HistorySearch
 import com.rankchord.nuwa.nativeapp.model.makeUniqueBranchTitle
@@ -182,6 +184,7 @@ data class HistoryPaging(
 @Immutable
 data class DrawerUiState(
     val snapshot: DrawerRowsSnapshot = DrawerRowsSnapshot.EMPTY,
+    val paging: HistoryPaging = HistoryPaging(),
     val activeSessionId: String? = null,
     val searchQuery: String = "",
     val isSearching: Boolean = false,
@@ -219,7 +222,17 @@ data class ChatUiState(
     val downloadingUpdate: Boolean = false,
     val updateDownloadProgress: Float = 0f,
     val switchingUiStyleTarget: UiStyle? = null,
-)
+) {
+    internal fun withoutActiveSession() = copy(
+        activeSessionId = null,
+        activeSession = null,
+        activeTimeline = null,
+        activeSessionLoading = false,
+        activeSessionLoadFailed = false,
+        pendingJumpMessageId = null,
+        pendingJumpQuery = null,
+    )
+}
 
 class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private val appContext = application.applicationContext
@@ -280,8 +293,6 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private var catalogSummaries: List<SessionSummary> = emptyList()
     @Volatile
     private var catalogById: Map<String, SessionSummary> = emptyMap()
-    private val _historyPaging = MutableStateFlow(HistoryPaging())
-    val historyPaging = _historyPaging.asStateFlow()
     private var currentPage = CatalogPage.EMPTY
     private var pageJob: Job? = null
     private var permanentCount = 0
@@ -294,6 +305,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     @Volatile
     private var activeSearchSignal: CancellationSignal? = null
     private var searchBackfillJob: Job? = null
+    private var searchRefreshJob: Job? = null
     private var drawerSnapshotVersion = 0L
     private var drawerRebuildJob: Job? = null
 
@@ -361,14 +373,14 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     ) {
         currentPage = page
         permanentCount = count
-        val before = _historyPaging.value
-        _historyPaging.value = HistoryPaging(
+        val before = _drawerState.value.paging
+        val paging = HistoryPaging(
             newer = page.hasNewer, older = page.hasOlder,
             positionVersion = before.positionVersion + if (moveToTop) 1 else 0,
         )
         val sorted = visibleCatalogRows(page)
         val snapshot = buildDrawerRowsSnapshot(sorted, _uiState.value.settings.locale, version = ++drawerSnapshotVersion)
-        publishCatalogSummaries(sorted, snapshot, activeIdOverride, updateActiveId)
+        publishCatalogSummaries(sorted, snapshot, activeIdOverride, updateActiveId, paging)
     }
 
     private fun visibleCatalogRows(page: CatalogPage): List<SessionSummary> {
@@ -396,7 +408,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         pageJob?.cancel()
         val revision = catalogChange
         val epoch = historyEpoch
-        _historyPaging.update { it.copy(loading = true) }
+        _drawerState.update { it.copy(paging = it.paging.copy(loading = true)) }
         pageJob = viewModelScope.launch {
             try {
                 val page = persistence.runSerializedRead {
@@ -412,7 +424,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 logStore.record(AppLogLevel.ERROR, "history.page", ClientDiagnostics.failure(error))
                 showToast("读取历史记录失败，可重试")
             } finally {
-                if (pageJob == coroutineContext[Job]) _historyPaging.update { it.copy(loading = false) }
+                if (pageJob == coroutineContext[Job]) {
+                    _drawerState.update { it.copy(paging = it.paging.copy(loading = false)) }
+                }
             }
         }
     }
@@ -422,6 +436,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         prebuiltSnapshot: DrawerRowsSnapshot? = null,
         activeIdOverride: String? = null,
         updateActiveId: Boolean = false,
+        paging: HistoryPaging = _drawerState.value.paging,
     ) {
         catalogChange++
         rebuildCatalogIndex(sortedSummaries)
@@ -434,6 +449,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             drawerRebuildJob?.cancel()
             _drawerState.value = curDrawer.copy(
                 snapshot = prebuiltSnapshot,
+                paging = paging,
                 activeSessionId = nextActiveId,
                 totalSessionCount = permanentCount,
             )
@@ -445,6 +461,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             matchedIds = searchMatchedIdsCache,
             locale = _uiState.value.settings.locale,
             activeSessionId = nextActiveId,
+            paging = paging,
             isSearching = curDrawer.isSearching,
         )
     }
@@ -457,6 +474,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         activeSessionId: String? = _drawerState.value.activeSessionId,
         isSearching: Boolean = _drawerState.value.isSearching,
         searchHits: Map<String, SearchHit> = searchHitsCache,
+        paging: HistoryPaging = _drawerState.value.paging,
     ) {
         drawerRebuildJob?.cancel()
         val version = ++drawerSnapshotVersion
@@ -465,6 +483,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             val snap = buildDrawerRowsSnapshot(filtered, locale, version = version)
             _drawerState.value = DrawerUiState(
                 snapshot = snap,
+                paging = paging,
                 activeSessionId = activeSessionId,
                 searchQuery = query,
                 isSearching = isSearching,
@@ -473,8 +492,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             )
             return
         }
-        // Update immediate metadata (searchQuery / activeSessionId / totalSessionCount) synchronously,
-        // and build the grouped rows snapshot off the Main Thread on Dispatchers.Default (<0.3ms).
+        // Build large character/project groups away from the UI. Keep navigation
+        // tied to the previous rows until the replacement snapshot is available.
         _drawerState.update { cur ->
             cur.copy(
                 activeSessionId = activeSessionId,
@@ -492,6 +511,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 _drawerState.update { cur ->
                     cur.copy(
                         snapshot = snap,
+                        paging = paging,
                         totalSessionCount = permanentCount,
                         searchHitsBySessionId = if (query.isBlank()) emptyMap() else searchHits,
                     )
@@ -520,14 +540,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private val persistence = SessionPersistenceCoordinator(
         writerDispatcher = dbWriteDispatcher,
         saveSession = { sess, _ ->
-            // Primary chat DB skips the legacy linear `session_search` write; dedicated `nuwa_search_index.db`
-            // performs O(delta) inverted FTS4 indexing asynchronously with zero WAL lock contention!
             val binding = newBindings[sess.id]
-            db.saveSession(sess, updateSearchIndex = false, binding = binding)
-            // Project only committed data. An I/O retry must not make uncommitted text searchable.
-            if (!sess.hasLoadedMessages || sess.messages.none { it.isStreaming }) {
-                enqueueSearchIndexUpdate(sess)
-            }
+            val committed = db.commitSession(sess, binding)
+            committed?.ticket?.let { enqueueSearchIndexUpdate(committed.session, it) }
             if (binding != null) {
                 SessionBindingJournal.deliver(db, knowledgeDb, binding)
                 newBindings.remove(sess.id, binding)
@@ -560,6 +575,10 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             }
         },
     )
+
+    private val historyIndexer = HistoryIndexer(db, searchIndex) { failure ->
+        logStore.record(AppLogLevel.ERROR, "history.backfill", ClientDiagnostics.failure(failure))
+    }
 
     private val historySearch = HistorySearch(db, searchIndex, persistence::peekLatestSession) { failure ->
         logStore.record(AppLogLevel.ERROR, "history.index", ClientDiagnostics.failure(failure))
@@ -678,9 +697,10 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
             if (migResult != null && migResult.ran) {
                 val skippedTotal = migResult.filesFailed + migResult.sessionsFailed + migResult.vaultCorruptSkipped
+                val incomplete = migResult.webViewIncomplete || migResult.vaultIncomplete
                 val suffix = when {
-                    migResult.webViewIncomplete -> "（旧版数据尚未全部迁移，下次启动将自动续传）"
-                    skippedTotal > 0 -> "（跳过 $skippedTotal 项损坏数据，旧数据已保留）"
+                    incomplete -> "（部分数据暂未迁移，原记录已保留，下次启动重试）"
+                    skippedTotal > 0 -> "（跳过 $skippedTotal 项无法读取的数据，原记录已保留）"
                     else -> ""
                 }
                 val msg = when {
@@ -690,8 +710,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                         "已从旧版升级 ${migResult.sessionsMigrated} 个历史对话$suffix"
                     migResult.settingsImported ->
                         "已自动继承旧版账号与设置$suffix"
-                    migResult.webViewIncomplete ->
-                        "旧版数据迁移中断，下次打开将自动继续恢复"
+                    incomplete -> "部分数据暂未迁移，原记录已保留，下次启动重试"
                     else -> null
                 }
                 if (msg != null) showToast(msg)
@@ -852,6 +871,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                             )
                         }
                     }
+                } catch (cancel: CancellationException) {
+                    throw cancel
                 } catch (e: Exception) {
                     logStore.record(AppLogLevel.ERROR, "chatStore.loadSession", ClientDiagnostics.failure(e))
                     withContext(Dispatchers.Main) {
@@ -892,26 +913,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
         _drawerState.update { if (it.activeSessionId == null) it else it.copy(activeSessionId = null) }
         restoreDraft(NEW_CHAT_DRAFT_KEY)
-        if (alreadyEmpty && !hadPendingRoleBinding) {
-            if (!silentIfAlreadyNew) showToast("已在最新对话中")
-            _uiState.update {
-                it.copy(
-                    activeSessionId = null,
-                    activeSession = null,
-                    activeTimeline = null,
-                )
-            }
-            return
-        }
-        _uiState.update {
-            it.copy(
-                activeSessionId = null,
-                activeSession = null,
-                activeTimeline = null,
-                activeSessionLoading = false,
-                activeSessionLoadFailed = false,
-            )
-        }
+        loadSessionJob?.cancel()
+        _uiState.update { it.withoutActiveSession() }
+        if (alreadyEmpty && !hadPendingRoleBinding && !silentIfAlreadyNew) showToast("已在最新对话中")
     }
 
     // MARK: - Drafts & Attachments
@@ -2836,9 +2840,13 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             change = { db.disableAllCompactions(restoreSpans, excluded, now) },
         ) { count ->
             updateSettings { it.copy(autoCompactEnabled = false) }
-            publishCatalogSummaries(catalogSummaries.map {
-                if (it.id !in excluded && it.autoCompact == true) it.copy(autoCompact = false) else it
-            })
+            fun disabled(row: SessionSummary): SessionSummary =
+                if (row.id !in excluded && row.autoCompact == true) row.copy(autoCompact = false) else row
+            currentPage = currentPage.copy(rows = currentPage.rows.map(::disabled))
+            bindingRows = bindingRows.mapValues { disabled(it.value) }
+            searchRows = searchRows.map(::disabled)
+            catalogById = catalogById.mapValues { disabled(it.value) }
+            publishCatalogSummaries(visibleCatalogRows(currentPage))
             _uiState.update { cur ->
                 val active = cur.activeSession?.let {
                     if (it.id in excluded) it else it.withCompactionOff(restoreSpans, now)
@@ -2918,6 +2926,27 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     // MARK: - Session Management & Drawer Search
 
     fun updateSearchQuery(query: String) {
+        searchRefreshJob?.cancel()
+        runHistorySearch(query, refresh = false)
+    }
+
+    /** Do not cancel a user's in-flight query when a background write finishes.
+     * Coalesce rapid saves, then swap verified snippets without flashing an empty list. */
+    private fun refreshVisibleSearch() {
+        val query = _drawerState.value.searchQuery
+        if (query.isBlank() || deletingHistory) return
+        searchRefreshJob?.cancel()
+        val current = searchJob
+        searchRefreshJob = viewModelScope.launch {
+            delay(120)
+            current?.join()
+            if (!deletingHistory && _drawerState.value.searchQuery == query) {
+                runHistorySearch(query, refresh = true)
+            }
+        }
+    }
+
+    private fun runHistorySearch(query: String, refresh: Boolean) {
         activeSearchSignal?.cancel()
         activeSearchSignal = null
         searchJob?.cancel()
@@ -2936,13 +2965,15 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             )
             return
         }
-        searchMatchedIdsCache = null
-        searchHitsCache = emptyMap()
-        // Immediately filter by title off-main-thread while debouncing inverted FTS4 full-text search
+        if (!refresh) {
+            searchMatchedIdsCache = null
+            searchHitsCache = emptyMap()
+        }
+        // Show matching resident titles until the cross-page full-text search completes.
         scheduleDrawerSnapshotRebuild(
             summaries = catalogSummaries,
             query = query,
-            matchedIds = null,
+            matchedIds = searchMatchedIdsCache,
             locale = locale,
             isSearching = true,
             searchHits = searchHitsCache,
@@ -2950,10 +2981,18 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         val signal = CancellationSignal()
         activeSearchSignal = signal
         searchJob = viewModelScope.launch {
-            delay(120)
+            if (!refresh) delay(120)
             val results = try {
                 withContext(searchQueryDispatcher) {
-                    historySearch.find(trimmed, signal, _uiState.value.activeSession, catalogById)
+                    historySearch.find(trimmed, signal, _uiState.value.activeSession, catalogById) { first ->
+                        // This callback runs before a legacy title scan. A delayed callback
+                        // cannot replace the final result, a new query or a deletion.
+                        viewModelScope.launch {
+                            if (activeSearchSignal === signal && !signal.isCanceled && _drawerState.value.isSearching) {
+                                publishSearch(first, searching = true)
+                            }
+                        }
+                    }
                 }
             } catch (cancel: CancellationException) {
                 throw cancel
@@ -2965,32 +3004,37 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 HistoryMatches()
             }
             if (signal.isCanceled || _drawerState.value.searchQuery.trim() != trimmed) return@launch
-            searchRows = results.rows
-            rebuildCatalogIndex(catalogSummaries)
-            searchMatchedIdsCache = results.hits.keys
-            searchHitsCache = results.hits
-            scheduleDrawerSnapshotRebuild(
-                summaries = catalogSummaries,
-                query = _drawerState.value.searchQuery,
-                matchedIds = results.hits.keys,
-                locale = _uiState.value.settings.locale,
-                isSearching = false,
-                searchHits = results.hits,
-            )
+            activeSearchSignal = null
+            publishSearch(results, searching = false)
         }
     }
 
-    private fun enqueueSearchIndexUpdate(session: ChatSession) {
+    private fun publishSearch(results: HistoryMatches, searching: Boolean) {
+        searchRows = results.rows
+        rebuildCatalogIndex(catalogSummaries)
+        searchMatchedIdsCache = results.hits.keys
+        searchHitsCache = results.hits
+        scheduleDrawerSnapshotRebuild(
+            summaries = catalogSummaries,
+            query = _drawerState.value.searchQuery,
+            matchedIds = results.hits.keys,
+            locale = _uiState.value.settings.locale,
+            isSearching = searching,
+            searchHits = results.hits,
+        )
+    }
+
+    private fun enqueueSearchIndexUpdate(session: ChatSession, ticket: Long) {
         val generation = searchIndex.writeGeneration
         viewModelScope.launch(searchWriteDispatcher) {
             try {
-                // A metadata-only write must preserve the last complete body. Backfill
-                // will recheck it on the next launch if the stored timestamp changed.
-                searchIndex.indexSessionIncremental(session, generation)
+                historyIndexer.indexCommitted(listOf(session), mapOf(session.id to ticket), generation)
+                if (_drawerState.value.searchQuery.isNotBlank()) {
+                    viewModelScope.launch { if (generation == searchIndex.writeGeneration) refreshVisibleSearch() }
+                }
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
-                historySearch.invalidate()
                 logStore.record(AppLogLevel.ERROR, "history.index", ClientDiagnostics.failure(error))
             }
         }
@@ -2998,36 +3042,48 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun triggerSearchIndexBackfill(changed: Set<String> = emptySet()) {
         searchBackfillJob?.cancel()
-        historySearch.invalidate()
-        val generation = searchIndex.writeGeneration
         searchBackfillJob = viewModelScope.launch(searchWriteDispatcher) {
             try {
                 if (changed.isNotEmpty()) searchIndex.invalidateSessionBodies(changed)
+                // Invalidating an import also invalidates previously scheduled writers.
+                val generation = searchIndex.writeGeneration
                 delay(600L)
-                if (db.reconcileCatalog()) {
-                    val count = db.catalog.count()
-                    val page = db.catalog.page()
-                    withContext(Dispatchers.Main) {
-                        if (generation == searchIndex.writeGeneration && !persistence.hasPendingOrFailedWrites()) {
-                            acceptPage(page, count)
-                        }
-                    }
-                }
-                historySearch.backfill(
+                val covered = searchIndex.covers(db.searchJournal.identity)
+                if (!covered) checkCatalogIntegrity(generation)
+                historyIndexer.backfill(
                     generation, busy = { _uiState.value.isGenerating },
                     onProgress = { complete ->
                         viewModelScope.launch {
                             val drawer = _drawerState.value
                             if (generation == searchIndex.writeGeneration && drawer.searchQuery.isNotBlank() &&
                                 (complete || !drawer.isSearching && drawer.searchHitsBySessionId.isEmpty())
-                            ) updateSearchQuery(drawer.searchQuery)
+                            ) refreshVisibleSearch()
                         }
                     },
                 )
+                // Count mismatches are fixed by prepareCatalog. Defer the more expensive
+                // equal-count audit until after a user's first search and page navigation.
+                if (covered) {
+                    delay(30_000)
+                    while (_drawerState.value.isSearching || _uiState.value.isGenerating) delay(1_000)
+                    checkCatalogIntegrity(generation)
+                }
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (e: Exception) {
                 logStore.record(AppLogLevel.ERROR, "history.backfill", ClientDiagnostics.failure(e))
+            }
+        }
+    }
+
+    private suspend fun checkCatalogIntegrity(generation: Long) {
+        if (!db.reconcileCatalog()) return
+        val count = db.catalog.count()
+        val page = db.catalog.page()
+        withContext(Dispatchers.Main) {
+            if (generation == searchIndex.writeGeneration && !persistence.hasPendingOrFailedWrites()) {
+                acceptPage(page, count)
+                _uiState.update { it.copy(sessionCount = count) }
             }
         }
     }
@@ -3055,6 +3111,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             },
         ) { changed ->
             if (changed.isEmpty()) return@editCatalog
+            catalogById = catalogById.mapValues { (id, row) -> changed[id] ?: row }
             bindingRows = bindingRows.mapValues { (id, row) -> changed[id] ?: row }
             searchRows = searchRows.map { changed[it.id] ?: it }
             currentPage = currentPage.copy(rows = sortSummaries(currentPage.rows.map { changed[it.id] ?: it }))
@@ -3148,10 +3205,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         if (clearAll || streamingSessionId in ids) stopGenerating()
-        if (clearAll || _uiState.value.activeSessionId in ids) {
-            speechService.stopSpeaking()
-            loadSessionJob?.cancel()
-        }
+        if (clearAll || _uiState.value.activeSessionId in ids) speechService.stopSpeaking()
         deletingHistory = true
         historyEpoch++
         val targets = if (clearAll) compactionJobs.keys + autoExtractionJobs.keys else ids
@@ -3160,22 +3214,24 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             autoExtractionJobs.remove(id)?.cancel()
         }
         searchBackfillJob?.cancel()
+        searchRefreshJob?.cancel()
         pageJob?.cancel()
         activeSearchSignal?.cancel()
         searchJob?.cancel()
         deleteJob = viewModelScope.launch {
             try {
-                val cleanup = persistence.runSerializedMutation {
+                val (cleanup, removed) = persistence.runSerializedMutation {
+                    var deleted = 0
                     if (clearAll) {
                         db.clearAll(knowledgeDb.historySessionIds(), attachmentStore.storedFileNames())
                         persistence.markAllDeleted()
                         newBindings.clear()
                     } else {
-                        db.deleteSessions(ids, characterId)
+                        deleted = db.deleteSessions(ids, characterId)
                         persistence.markDeleted(ids)
                         ids.forEach { newBindings.remove(it) }
                     }
-                    runCatching { recoverHistoryCleanup() }
+                    runCatching { recoverHistoryCleanup() } to deleted
                 }
                 contextDiagnostics.forget(if (clearAll) null else ids)
                 // The catalog reflects the committed primary transaction, even when a
@@ -3198,14 +3254,17 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 searchMatchedIdsCache = null
                 searchHitsCache = emptyMap()
+                // Keep a pending load alive until deletion commits. A rolled back delete
+                // must still finish loading its original conversation.
                 val clearedActive = clearAll || _uiState.value.activeSessionId in ids
+                if (clearedActive) loadSessionJob?.cancel()
                 searchRows = emptyList()
                 bindingRows = if (clearAll) emptyMap() else bindingRows - ids
                 catalogById = if (clearAll) emptyMap() else catalogById - ids
                 currentPage = if (clearAll) CatalogPage.EMPTY else currentPage.copy(
                     rows = currentPage.rows.filterNot { it.id in ids },
                 )
-                permanentCount = if (clearAll) 0 else (permanentCount - ids.size).coerceAtLeast(0)
+                permanentCount = if (clearAll) 0 else (permanentCount - removed).coerceAtLeast(0)
                 val droppedPending = characterId != null &&
                     _creationStudioState.value.pendingNewSessionBinding?.characterId == characterId
                 if (characterId != null) {
@@ -3222,11 +3281,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     updateActiveId = clearedActive,
                 )
                 _uiState.update { cur ->
-                    cur.copy(
+                    val next = if (clearedActive) cur.withoutActiveSession() else cur
+                    next.copy(
                         sessionCount = permanentCount,
-                        activeSessionId = if (clearedActive) null else cur.activeSessionId,
-                        activeSession = if (clearedActive) null else cur.activeSession,
-                        activeTimeline = if (clearedActive) null else cur.activeTimeline,
                         compactingProgress = if (clearAll) emptyMap() else cur.compactingProgress - ids,
                     )
                 }
@@ -3574,6 +3631,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 output = fos,
                 sessions = targets.asIterable(),
                 attachmentStore = attachmentStore,
+                cacheDirectory = appContext.cacheDir,
                 loadSession = { s ->
                     if (s.hasLoadedMessages) s
                     else (persistence.peekLatestSession(s.id)?.applyMetadataFrom(s)
@@ -3612,7 +3670,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             val name = DeepSeekArchiveCodec.singleSessionFileName(subset.title)
             val f = File(dir, name)
             writeFileAtomically(f) { fos ->
-                DeepSeekArchiveCodec.exportSessionsToZipStream(fos, listOf(subset), attachmentStore)
+                DeepSeekArchiveCodec.exportSessionsToZipStream(
+                    fos, listOf(subset), attachmentStore, cacheDirectory = appContext.cacheDir,
+                )
             }
             if (!DeepSeekArchiveCodec.verifyZipArchiveIntegrity(f)) {
                 runCatching { f.delete() }
@@ -4068,23 +4128,36 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         } else null
 
         val summary = updated.toSummary()
-        val exists = updated.id in catalogById
+        val previous = catalogById[updated.id]
+        val exists = previous != null
         val inserted = insertIfNew && !exists
+        val page = currentPage
+        val moved = previous != null && compareSummariesDesc(summary, previous) != 0
+        val refresh = (page.hasOlder || page.hasNewer) && (
+            inserted && page.hasNewer || moved && (
+                page.hasNewer || previous?.isPinned != summary.isPinned ||
+                    (previous?.updatedAt ?: 0L) > summary.updatedAt
+            )
+        )
         if (inserted) permanentCount++
+        if (previous?.title != summary.title && searchHitsCache[updated.id]?.matchedTitle == true) {
+            searchHitsCache = searchHitsCache - updated.id
+            searchMatchedIdsCache = searchMatchedIdsCache?.minus(updated.id)
+        }
         if (exists || insertIfNew || isTargetActive) {
             if (updated.id in bindingRows || newBindings.containsKey(updated.id)) bindingRows = bindingRows + (updated.id to summary)
             if (searchRows.isNotEmpty()) searchRows = searchRows.map { if (it.id == updated.id) summary else it }
             val current = currentPage
             val rows = upsertSummarySorted(current.rows, summary)
-            val pageSize = com.rankchord.nuwa.nativeapp.data.HistoryCatalog.PAGE_SIZE
+            val pageSize = HistoryCatalog.PAGE_SIZE
             currentPage = current.copy(
                 rows = if (rows.size > pageSize) rows.take(pageSize) else rows,
                 hasOlder = current.hasOlder || rows.size > pageSize,
             )
             catalogById = catalogById + (summary.id to summary)
-            _historyPaging.update { it.copy(older = currentPage.hasOlder) }
             publishCatalogSummaries(
                 sortedSummaries = visibleCatalogRows(currentPage),
+                paging = _drawerState.value.paging.copy(older = currentPage.hasOlder),
                 activeIdOverride = if (makeActive) updated.id else _drawerState.value.activeSessionId,
                 updateActiveId = makeActive,
             )
@@ -4100,6 +4173,12 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
         val nextSeq = scheduleSessionPersist(if (metadataOnly) summary.toMetadataSession() else updated)
+        if (refresh) {
+            val change = catalogChange
+            viewModelScope.launch {
+                if (persistence.confirmStored(updated.id) && catalogChange == change) loadHistoryPage(null)
+            }
+        }
         if (updated.id == streamingSessionId) {
             val aid = activeStreamAssistantId
             if (aid != null && updated.messages.any { it.id == aid && it.status.isLive }) {
@@ -4153,16 +4232,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         val activeTimeline: ActiveTimeline?,
     )
 
-    private fun compareSummariesDesc(a: SessionSummary, b: SessionSummary): Int {
-        if (a.isPinned != b.isPinned) return if (a.isPinned) -1 else 1
-        if (a.isPinned) {
-            val pa = a.pinnedAt ?: a.updatedAt
-            val pb = b.pinnedAt ?: b.updatedAt
-            if (pa != pb) return pb.compareTo(pa)
-        }
-        val byTime = b.updatedAt.compareTo(a.updatedAt)
-        return if (byTime != 0) byTime else b.id.compareTo(a.id)
-    }
+    private fun compareSummariesDesc(a: SessionSummary, b: SessionSummary): Int =
+        HistoryCatalog.ORDER.compare(a, b)
 
     private fun sortSummaries(list: List<SessionSummary>): List<SessionSummary> =
         list.sortedWith(::compareSummariesDesc)

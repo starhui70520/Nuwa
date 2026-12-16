@@ -131,6 +131,27 @@ class SearchPagingRegressionTest {
     }
 
     @Test
+    fun aHiddenAnswerIsNotAJumpTargetUntilItsBranchIsSelectedAgain() {
+        fun branch(answer: String) = chat("branch").copy(
+            rootMessageId = "q",
+            messages = listOf(
+                ChatMessage(id = "q", role = "user", content = "问题", selectedChildId = answer),
+                ChatMessage(id = "first", role = "assistant", parentId = "q", content = "霜降"),
+                ChatMessage(id = "second", role = "assistant", parentId = "q", content = "春分"),
+            ),
+        )
+        for (selected in listOf("first", "second", "first")) {
+            val current = branch(selected)
+            index.indexSessionIncremental(current)
+            val raw = ChatDatabase.encodeSession(current)
+            val visible = if (selected == "first") "霜降" else "春分"
+            val hidden = if (selected == "first") "春分" else "霜降"
+            assertEquals(selected, index.search(visible, { raw }, { null }).single().messageId)
+            assertTrue(index.search(hidden, { raw }, { null }).isEmpty())
+        }
+    }
+
+    @Test
     fun v1PostingsStayVisibleWhileOldAndTitleOnlyBodiesAwaitBackfill() {
         val session = chat("old", "DeepSeek")
         val raw = ChatDatabase.encodeSession(session)

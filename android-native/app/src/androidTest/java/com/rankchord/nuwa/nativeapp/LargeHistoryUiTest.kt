@@ -136,11 +136,11 @@ class LargeHistoryUiTest {
 
     private fun page(zh: String, en: String, newer: Boolean): List<String> {
         val button = drawerButton(zh, en)
-        val version = model.historyPaging.value.positionVersion
+        val version = model.drawerState.value.paging.positionVersion
         val start = clock
         click(button)
         await("page $en") {
-            val current = model.historyPaging.value
+            val current = model.drawerState.value.paging
             current.positionVersion > version && !current.loading && current.newer == newer &&
                 ids().size == PAGE_SIZE
         }
@@ -161,22 +161,31 @@ class LargeHistoryUiTest {
         check(field.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
             "Could not set drawer query"
         }
-        await("search result $expectedId") {
+        await("first verified result $expectedId") {
+            val d = model.drawerState.value
+            d.searchQuery == query && expectedId in d.searchHitsBySessionId
+        }
+        val resultMs = clock - start
+        fun rendered() = visible("rendered hit $expectedId") {
+            !it.isEditable && it.text?.contains(expectedText) == true &&
+                (!wide || it.bounds().centerX() < screen.widthPixels * 0.35f)
+        }
+        val first = rendered()
+        val firstVisibleMs = clock - start
+        val incomplete = model.drawerState.value.isSearching
+        await("complete search result $expectedId") {
             val d = model.drawerState.value
             d.searchQuery == query && !d.isSearching && expectedId in d.searchHitsBySessionId
         }
-        val resultMs = clock - start
         val hits = model.drawerState.value.searchHitsBySessionId
         assertEquals(setOf(expectedId), hits.keys)
         assertEquals(listOf(expectedId), ids())
         val hit = hits.getValue(expectedId)
         assertEquals(query == TITLE, hit.matchedTitle)
         assertEquals(query, hit.snippetText.substring(hit.highlightStart, hit.highlightEnd))
-        val node = visible("rendered hit $expectedId") {
-            !it.isEditable && it.text?.contains(expectedText) == true &&
-                (!wide || it.bounds().centerX() < screen.widthPixels * 0.35f)
-        }
-        report("stage=uiSearch target=$expectedId resultMs=$resultMs visibleMs=" + (clock - start))
+        val node = if (incomplete) rendered() else first
+        report("stage=uiSearch target=$expectedId resultMs=$resultMs firstVisibleMs=$firstVisibleMs visibleMs=" +
+            (clock - start))
         return node
     }
 
@@ -185,6 +194,13 @@ class LargeHistoryUiTest {
         val args = InstrumentationRegistry.getArguments()
         assumeTrue("Requires isolated scale lab and explicit UI phase",
             app.packageName == LAB && args.getString("phase") == "ui")
+        exercise()
+    }
+
+    /** Firebase also runs this against the just-closed fixture within one instrumentation. */
+    internal fun exercise() {
+        val args = InstrumentationRegistry.getArguments()
+        check(app.packageName == LAB)
         check(app.packageManager.checkPermission(Manifest.permission.INTERNET, LAB) == PackageManager.PERMISSION_DENIED)
         val size = args.getString("sessions")?.toInt() ?: 300_000
         val shape = args.getString("shape") ?: "archive"
@@ -214,7 +230,7 @@ class LargeHistoryUiTest {
             assertEquals(PAGE_SIZE, first.toSet().size)
             assertTrue(first.all { it.startsWith("scale-") })
             assertTrue("scale-1" !in first && "scale-41" !in first)
-            assertTrue(model.historyPaging.value.older && !model.historyPaging.value.newer)
+            assertTrue(model.drawerState.value.paging.older && !model.drawerState.value.paging.newer)
             val menu = if (wide) null else visible("open drawer") {
                 it.contentDescription?.contains("打开边栏") == true
             }

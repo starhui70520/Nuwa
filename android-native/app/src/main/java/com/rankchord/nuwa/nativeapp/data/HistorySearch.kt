@@ -5,10 +5,6 @@ import android.os.OperationCanceledException
 import com.rankchord.nuwa.nativeapp.model.ChatSession
 import com.rankchord.nuwa.nativeapp.model.SessionSummary
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.yield
 
 /** A verified hit and its drawer metadata must be published together, even outside the current page. */
 internal data class HistoryMatches(
@@ -23,36 +19,32 @@ internal class HistorySearch(
     private val pending: (String) -> ChatSession?,
     private val onFailure: (Exception) -> Unit,
 ) {
-    @Volatile
-    private var backfillComplete = false
-
-    fun invalidate() {
-        backfillComplete = false
-    }
-
     fun find(
         query: String,
         signal: CancellationSignal,
         active: ChatSession?,
         resident: Map<String, SessionSummary>,
+        onIndexed: ((HistoryMatches) -> Unit)? = null,
     ): HistoryMatches {
         val parsed = SearchTokenizer.parseQuery(query) ?: return HistoryMatches()
         val hits = linkedMapOf<String, SearchHit>()
         val limit = SearchIndexDatabase.DEFAULT_SEARCH_LIMIT
         val live = active?.takeIf { it.hasLoadedMessages }
-        if (live != null) findLive(live, parsed)?.let { hits[live.id] = it }
-        var failed = false
+        if (live != null) findLive(live, parsed, signal)?.let { hits[live.id] = it }
+        var covered = false
         try {
             val indexed = index.search(
                 rawQuery = query,
                 loadRawSessionJson = { id ->
-                    pending(id)?.takeIf { it.hasLoadedMessages }?.let { ChatDatabase.encodeSession(it) }
-                        ?: store.readRawSessionJson(id)
+                    val session = pending(id)?.takeIf { it.hasLoadedMessages }
+                    if (session == null) store.readRawSessionJson(id)
+                    else ChatDatabase.encodeSession(session.copy(messages = session.visibleMessages()))
                 },
                 loadSessionTitle = { id -> resident[id]?.title ?: store.catalog.find(listOf(id)).firstOrNull()?.title },
                 limit = limit,
                 cancellationSignal = signal,
             )
+            covered = parsed.ftsMatchExpr.isNotEmpty() && index.covers(store.searchJournal.identity)
             for (hit in indexed) {
                 if (signal.isCanceled) return HistoryMatches()
                 if (hit.sessionId != live?.id) hits.putIfAbsent(hit.sessionId, hit)
@@ -63,7 +55,6 @@ internal class HistorySearch(
         } catch (cancel: OperationCanceledException) {
             return HistoryMatches()
         } catch (failure: Exception) {
-            failed = true
             onFailure(failure)
         }
         if (signal.isCanceled) return HistoryMatches()
@@ -83,23 +74,33 @@ internal class HistorySearch(
             )
             rows[row.id] = row
         }
-        // A just-renamed row can precede a committed FTS update. The resident set is a page, not the catalog.
+        // A just-renamed row can precede a committed FTS update. Check the resident page first.
         for (row in resident.values) {
             if (signal.isCanceled) return HistoryMatches()
             title(row)
             if (hits.size >= limit) break
         }
-        if (hits.size < limit && (!backfillComplete || failed || parsed.ftsMatchExpr.isEmpty())) {
-            val candidates = store.catalog.matchingTitles(parsed.clauses, hits.keys, limit - hits.size, signal)
+        if (hits.size < limit) {
+            val fast = covered && !store.searchJournal.hasBacklog()
+            // While a legacy database is being checked, publish already verified hits.
+            // Copy both maps before the ongoing fallback can mutate the results.
+            if (!fast && hits.isNotEmpty()) {
+                onIndexed?.invoke(HistoryMatches(hits.toMap(), hits.keys.mapNotNull { rows[it] }))
+            }
+            val candidates = store.catalog.matchingTitles(
+                parsed.clauses, hits.keys, limit - hits.size, signal, pendingOnly = fast,
+            )
             for (row in candidates) title(resident[row.id] ?: row)
         }
         return HistoryMatches(hits, hits.keys.mapNotNull { rows[it] })
     }
 
-    private fun findLive(session: ChatSession, parsed: ParsedSearchQuery): SearchHit? {
+    private fun findLive(session: ChatSession, parsed: ParsedSearchQuery, signal: CancellationSignal): SearchHit? {
+        signal.throwIfCanceled()
         val visible = session.visibleMessages()
         var round = visible.count { it.role == "user" }
         for (i in visible.indices.reversed()) {
+            signal.throwIfCanceled()
             val m = visible[i]
             val body = m.fullTextContent
             val thinking = m.fullThinkingContent
@@ -118,95 +119,5 @@ internal class HistorySearch(
             session.id, null, 0, SearchIndexDatabase.ROLE_TITLE, session.updatedAt,
             title.text, title.highlightStart, title.highlightEnd, true,
         )
-    }
-
-    /**
-     * Never hold every timestamp, payload or hit in memory. Advance by immutable ID even when
-     * clocks tie. Failed rows remain eligible for a later pass. Only committed data enters FTS.
-     */
-    suspend fun backfill(
-        generation: Long,
-        busy: () -> Boolean,
-        onProgress: (Boolean) -> Unit,
-    ) {
-        var after: String? = null
-        var failed = false
-        var wrote = false
-        var lastRefresh = android.os.SystemClock.elapsedRealtime()
-        val batch = ArrayList<ChatSession>(24)
-        var characters = 0L
-        var messages = 0
-        suspend fun flush() {
-            currentCoroutineContext().ensureActive()
-            if (batch.isEmpty()) return
-            if (generation != index.writeGeneration) throw CancellationException("Search index changed")
-            try {
-                index.indexSessionsIncremental(batch, generation)
-                wrote = true
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                // Isolate a failing record. Never turn an aborted transaction into a completed watermark.
-                if (!failed) onFailure(e)
-                failed = true
-                for (session in batch) {
-                    currentCoroutineContext().ensureActive()
-                    try {
-                        index.indexSessionIncremental(session, generation)
-                        wrote = true
-                    } catch (cancel: CancellationException) {
-                        throw cancel
-                    } catch (_: Exception) {
-                        // Leave its watermark untouched for the next startup.
-                    }
-                }
-            }
-            batch.clear()
-            characters = 0
-            messages = 0
-            val now = android.os.SystemClock.elapsedRealtime()
-            if (wrote && now - lastRefresh > 3_000) {
-                onProgress(false)
-                lastRefresh = now
-            }
-            yield()
-        }
-        while (true) {
-            currentCoroutineContext().ensureActive()
-            if (index.writeGeneration != generation) return
-            val page = store.catalog.timestamps(after)
-            if (page.isEmpty()) break
-            val indexed = index.getIndexedSessionTimestamps(page.map { it.first })
-            for ((id, timestamp) in page) {
-                if (indexed[id] == timestamp) continue
-                currentCoroutineContext().ensureActive()
-                while (busy()) delay(500)
-                val full = try {
-                    store.loadSession(id)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    if (!failed) onFailure(e)
-                    null
-                }
-                if (full == null) {
-                    failed = true
-                    continue
-                }
-                val length = full.messages.sumOf { it.content.length.toLong() + it.reasoning.length } + full.title.length
-                if (characters + length > 256 * 1024 || messages + full.messages.size > 512) flush()
-                batch.add(full)
-                characters += length
-                messages += full.messages.size
-                if (batch.size == 24 || characters >= 256 * 1024 || messages >= 512) flush()
-            }
-            flush()
-            after = page.last().first
-            yield()
-        }
-        if (generation == index.writeGeneration) {
-            backfillComplete = !failed
-            if (wrote || failed) onProgress(true)
-        }
     }
 }

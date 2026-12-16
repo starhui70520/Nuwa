@@ -1289,10 +1289,9 @@ private fun SessionDrawerHost(
     modifier: Modifier = Modifier,
 ) {
     val drawer by viewModel.drawerState.collectAsState()
-    val paging by viewModel.historyPaging.collectAsState()
     SessionDrawer(
         snapshot = drawer.snapshot,
-        paging = paging,
+        paging = drawer.paging,
         onPage = viewModel::loadHistoryPage,
         totalSessionCount = drawer.totalSessionCount,
         activeSessionId = drawer.activeSessionId,

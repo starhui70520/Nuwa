@@ -50,10 +50,14 @@ class ChatDatabase(
     }
 
     internal val catalog = HistoryCatalog(this)
+    internal val searchJournal = SearchJournal(this)
 
     override fun onOpen(db: SQLiteDatabase) {
         super.onOpen(db)
-        if (!db.isReadOnly) HistoryCatalog.ensurePageIndex(db)
+        if (!db.isReadOnly) {
+            CatalogCounts.install(db)
+            SearchJournal.install(db)
+        }
     }
 
     override fun onCreate(db: SQLiteDatabase) {
@@ -109,7 +113,7 @@ class ChatDatabase(
             )
             """.trimIndent()
         )
-        db.execSQL("CREATE INDEX IF NOT EXISTS idx_catalog_sort ON session_catalog (is_pinned DESC, pinned_at DESC, updated_at DESC)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_catalog_sort ON session_catalog (is_pinned DESC, pinned_at DESC, updated_at DESC, id DESC)")
     }
 
     /** Rebuild only missing rows. An unreadable payload remains visible for recovery or deletion. */
@@ -211,12 +215,10 @@ class ChatDatabase(
 
     /** Check the small table indexes first. Repair of legacy gaps is bounded even at migration scale. */
     internal fun prepareCatalog(): Int {
-        val db = readableDatabase
-        val counts = db.rawQuery(
-            "SELECT (SELECT count(*) FROM sessions), (SELECT count(*) FROM session_catalog)", null,
-        ).use { c -> check(c.moveToFirst()); c.getInt(0) to c.getInt(1) }
-        if (counts.first != counts.second) reconcileCatalog()
-        return if (counts.first == counts.second) counts.first else catalog.count()
+        val counts = CatalogCounts.read(readableDatabase)
+        if (counts.sessions == counts.catalog) return counts.sessions
+        reconcileCatalog()
+        return catalog.count()
     }
 
     /** Also handles equal-count corruption (an orphan and a missing row at the same time). */
@@ -343,20 +345,29 @@ class ChatDatabase(
     fun saveSession(
         session: ChatSession, updateSearchIndex: Boolean = true, binding: SessionCreationBinding? = null,
     ) {
+        val committed = commitSession(session, binding, forSearch = false) ?: return
+        // The legacy cache is optional. Its failure must not roll back a committed chat.
+        if (updateSearchIndex) runCatching { upsertSearchRow(writableDatabase, committed.session) }
+    }
+
+    internal data class CommittedSession(val session: ChatSession, val ticket: Long?)
+
+    /** Capture the exact decoded body and ticket in the same transaction as the edit. */
+    internal fun commitSession(
+        session: ChatSession, binding: SessionCreationBinding?, forSearch: Boolean = true,
+    ): CommittedSession? {
         val db = writableDatabase
-        val committed = db.transaction(exclusive = false) {
+        return db.transaction(exclusive = false) {
             val stored = saveSingleSessionInTx(db, session)
             if (binding != null) {
                 check(binding.sessionId == stored?.id)
                 SessionBindingJournal.enqueue(db, binding)
             }
-            stored
-        }
-        // Decouple derived `session_search` index from primary commit so:
-        // 1) Mid-stream checkpoints skip multi-MB lowercase index rebuilds;
-        // 2) A memory spike or search-index error can NEVER roll back committed conversation data!
-        if (updateSearchIndex && committed != null) {
-            runCatching { upsertSearchRow(db, committed) }
+            if (stored == null) return@transaction null
+            val ticket = if (forSearch && stored.messages.none { it.isStreaming }) {
+                searchJournal.tickets(listOf(stored.id))[stored.id]
+            } else null
+            CommittedSession(stored, ticket)
         }
     }
 
@@ -400,25 +411,34 @@ class ChatDatabase(
 
     fun deleteSession(id: String) = deleteSessions(setOf(id))
 
-    fun deleteSessions(ids: Set<String>, characterId: String? = null) {
-        if (ids.isEmpty() && characterId == null) return
+    fun deleteSessions(ids: Set<String>, characterId: String? = null): Int {
+        if (ids.isEmpty() && characterId == null) return 0
         val db = writableDatabase
-        db.transaction(exclusive = false) {
+        return db.transaction(exclusive = false) {
+            val before = CatalogCounts.cached(db)
+            var deleted = 0
+            var summaries = 0
             SessionBindingJournal.discard(db, ids, all = false)
             HistoryCleanup.enqueue(db, ids, characterId = characterId)
             for (id in ids) {
-                db.delete("sessions", "id = ?", arrayOf(id))
-                db.delete("session_catalog", "id = ?", arrayOf(id))
+                deleted += db.delete("sessions", "id = ?", arrayOf(id))
+                summaries += db.delete("session_catalog", "id = ?", arrayOf(id))
                 db.delete("session_search", "id = ?", arrayOf(id))
             }
+            if (deleted > 0 || summaries > 0) before?.recordDelete(db, deleted, summaries)
+            deleted
         }
     }
 
-    fun clearAll(studioSessionIds: Set<String> = emptySet(), storedFileNames: Set<String> = emptySet()) {
+    /** A complete studio inventory includes orphans. Callers without one fall back to all chat IDs. */
+    fun clearAll(studioSessionIds: Set<String>? = null, storedFileNames: Set<String> = emptySet()) {
         val db = writableDatabase
         db.transaction(exclusive = false) {
             SessionBindingJournal.discard(db, emptyList(), all = true)
-            HistoryCleanup.enqueue(db, studioSessionIds, storedFileNames, clear = true)
+            HistoryCleanup.enqueue(
+                db, studioSessionIds.orEmpty(), storedFileNames, clear = true,
+                includeAllChatIds = studioSessionIds == null,
+            )
             db.delete("sessions", null, null)
             db.delete("session_catalog", null, null)
             db.delete("session_search", null, null)

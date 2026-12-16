@@ -515,9 +515,11 @@ class KnowledgeDatabase(
         if (sessionIds.isEmpty()) return
         val db = writableDatabase
         db.transaction(exclusive = false) {
-            for (sid in sessionIds) {
-                db.delete("session_creation_bindings", "session_id = ?", arrayOf(sid))
-                db.delete("message_character_calls", "session_id = ?", arrayOf(sid))
+            for (batch in sessionIds.asSequence().chunked(400)) {
+                val where = "session_id IN (" + batch.joinToString(",") { "?" } + ")"
+                val args = batch.toTypedArray()
+                db.delete("session_creation_bindings", where, args)
+                db.delete("message_character_calls", where, args)
             }
         }
     }

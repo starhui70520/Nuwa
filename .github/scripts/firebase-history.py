@@ -12,7 +12,34 @@ import xml.etree.ElementTree as ET
 
 CASE = "diskHistorySearchAndOpen"
 TEST = "com.rankchord.nuwa.nativeapp.LargeHistoryDeviceTest"
-STAGES = {"device", "seeded", "cold", "rare", "hot", "detail", "integrity", "finished"}
+STAGES = {
+    "device", "seeded", "cold", "rare", "hot", "detail", "integrity", "finished",
+    "uiCold", "uiDrawer", "uiSearch", "uiPage", "uiJump",
+}
+
+
+def matrix(mode):
+    if mode == "android-scale":
+        devices = [
+            ("shiba", "34", "Pixel 8", "archive"),
+            ("a03sutfn", "33", "Galaxy A03s", "archive"),
+            ("a10", "29", "Galaxy A10", "archive"),
+            ("shiba", "34", "Pixel 8", "pairs"),
+            ("aruba", "30", "moto e20", "pairs"),
+            ("a10", "29", "Galaxy A10", "pairs"),
+        ]
+    elif mode == "android-compat":
+        devices = [
+            ("TECNO-BF6", "31", "TECNO POP 7", "archive"),
+            ("F01L", "27", "F-01L", "archive"),
+            ("SH-01L", "28", "AQUOS sense2", "archive"),
+        ]
+    else:
+        raise ValueError("Unknown Android history mode")
+    return [dict(id=i, api=api, name=n, shape=s) for i, api, n, s in devices]
+
+
+
 BROWSER = re.compile(r"https://console\.(?:developers|cloud)\.google\.com/storage/browser/([a-z0-9._/-]+)", re.I)
 
 
@@ -88,13 +115,31 @@ def validate(records, passed):
     results = {}
     for row in records:
         results.setdefault(row["stage"], {}).update(row)
+    shape = os.environ["SHAPE"]
+    if shape not in ("pairs", "archive"):
+        raise ValueError("Unknown data shape")
+    dense = shape == "pairs"
     required = {
-        "device": {"phase": "all", "sessions": "300000", "shape": "archive"},
-        "seeded": {"sessions": "300000", "messages": "300000", "docs": "600000"},
+        "device": {"phase": "all", "sessions": "300000", "shape": shape, "sdk": os.environ["DEVICE_API"]},
+        "seeded": {"sessions": "300000", "messages": "600000" if dense else "300000",
+                   "docs": "900000" if dense else "600000"},
         "cold": {"sessions": "300000", "visible": "256"},
-        "integrity": {"sessions": "300000", "latestQuery": "true", "checked": "12"},
-        **{stage: {"n": "12"} for stage in ("rare", "hot", "detail")},
+        "integrity": {"sessions": "300000", "latestQuery": "true", "checked": "24"},
+        "uiCold": {"sessions": "300000", "shape": shape},
+        "uiJump": {"messages": "2" if dense else "100", "target": "a1-1" if dense else "a1-50"},
+        **{stage: {"n": "24"} for stage in ("rare", "hot", "detail")},
     }
+    for stage, keys in (("uiPage", {"Next", "Previous", "Latest"}), ("uiSearch", {"scale-41", "scale-1"})):
+        values = {r.get("action", r.get("target")) for r in records if r["stage"] == stage}
+        if values != keys:
+            raise RuntimeError(f"Unexpected {stage} coverage: {values}")
+    for stage in ("rare", "hot", "detail"):
+        median, p95, maximum = (int(results[stage][k]) for k in ("p50Ms", "p95Ms", "maxMs"))
+        if not 0 <= median <= p95 <= maximum:
+            raise RuntimeError(f"Invalid percentiles for {stage}")
+    for row in records:
+        if row["stage"] in {"uiDrawer", "uiSearch", "uiPage", "uiJump"} and int(row["visibleMs"]) < 0:
+            raise RuntimeError("Missing UI timing")
     for stage, values in required.items():
         for key, expected in values.items():
             if results[stage].get(key) != expected:
@@ -120,4 +165,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:] == ["--matrix"]:
+        print("devices=" + json.dumps(matrix(os.environ["MODE"]), separators=(",", ":")))
+    else:
+        main()

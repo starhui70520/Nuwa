@@ -19,6 +19,10 @@ class SearchIndexDatabase(
     dbName: String = DB_NAME,
 ) : SQLiteOpenHelper(context.applicationContext, dbName, null, DB_VERSION) {
 
+    // SQLiteOpenHelper guards connection access with its own monitor. Holding that
+    // monitor while tokenizing a large batch would block independent WAL readers.
+    private val writeLock = Any()
+
     override fun onConfigure(db: SQLiteDatabase) {
         super.onConfigure(db)
         runCatching { db.enableWriteAheadLogging() }
@@ -27,6 +31,25 @@ class SearchIndexDatabase(
             db.rawQuery("PRAGMA synchronous = NORMAL", null).close()
             db.rawQuery("PRAGMA temp_store = MEMORY", null).close()
             db.rawQuery("PRAGMA cache_size = -8000", null).close()
+        }
+    }
+
+    override fun onOpen(db: SQLiteDatabase) {
+        super.onOpen(db)
+        if (!db.isReadOnly) db.execSQL(
+            "CREATE TABLE IF NOT EXISTS history_coverage(" +
+                "singleton INTEGER PRIMARY KEY CHECK(singleton=1), uid TEXT NOT NULL)",
+        )
+    }
+
+    /** A rebuilt FTS file must never inherit a completion flag from the primary file. */
+    internal fun covers(uid: String): Boolean = readableDatabase.rawQuery(
+        "SELECT 1 FROM history_coverage WHERE singleton=1 AND uid=?", arrayOf(uid),
+    ).use { it.moveToFirst() }
+
+    internal fun markCovered(uid: String, expectedGeneration: Long): Unit = synchronized(writeLock) {
+        if (expectedGeneration == writeGeneration) {
+            writableDatabase.execSQL("INSERT OR REPLACE INTO history_coverage VALUES(1, ?)", arrayOf(uid))
         }
     }
 
@@ -113,11 +136,10 @@ class SearchIndexDatabase(
      * rolls back its documents, postings and completion timestamps together.
      * No primary database reads are needed while holding this write lock.
      */
-    @Synchronized
     fun indexSessionsIncremental(
         sessions: Collection<ChatSession>,
         expectedGeneration: Long = writeGeneration,
-    ): Int {
+    ): Int = synchronized(writeLock) {
         if (sessions.isEmpty() || expectedGeneration != writeGeneration) return 0
         val db = writableDatabase
         db.beginTransactionNonExclusive()
@@ -252,8 +274,7 @@ class SearchIndexDatabase(
         }
     }
 
-    @Synchronized
-    fun markSessionsDeleted(sessionIds: Collection<String>) {
+    fun markSessionsDeleted(sessionIds: Collection<String>): Unit = synchronized(writeLock) {
         if (sessionIds.isEmpty()) return
         writeGeneration++
         val db = writableDatabase
@@ -278,12 +299,12 @@ class SearchIndexDatabase(
         }
     }
 
-    @Synchronized
-    fun clearAll() {
+    fun clearAll(): Unit = synchronized(writeLock) {
         writeGeneration++
         val db = writableDatabase
         db.beginTransactionNonExclusive()
         try {
+            db.execSQL("DELETE FROM history_coverage")
             db.execSQL("DELETE FROM indexed_sessions")
             db.execSQL("DELETE FROM search_docs")
             db.execSQL("DROP TABLE IF EXISTS search_fts")
@@ -307,8 +328,7 @@ class SearchIndexDatabase(
      * An import can change a body without increasing its timestamp. Reject
      * in-flight snapshots and force just those sessions through backfill.
      */
-    @Synchronized
-    fun invalidateSessionBodies(ids: Collection<String>) {
+    fun invalidateSessionBodies(ids: Collection<String>): Unit = synchronized(writeLock) {
         if (ids.isEmpty()) return
         writeGeneration++
         val db = writableDatabase
@@ -403,7 +423,8 @@ class SearchIndexDatabase(
                         SELECT f.docid, d.session_id, d.message_id, d.round_num, d.role, d.updated_at
                         FROM search_fts f
                         INNER JOIN search_docs d ON d.doc_id = f.docid
-                        WHERE search_fts MATCH ? AND f.docid < ? AND d.active = 1 $skip
+                        WHERE search_fts MATCH ? AND f.docid < ? AND d.active = 1
+                            AND (d.round_num > 0 OR d.role = '$ROLE_TITLE') $skip
                         ORDER BY f.docid DESC LIMIT ?
                         """.trimIndent(),
                         args.toTypedArray(),
@@ -507,11 +528,10 @@ class SearchIndexDatabase(
     /**
      * Batch-inserts pre-built documents inside a single transaction (used by initial backfill & scale tests).
      */
-    @Synchronized
     internal fun bulkInsertDocuments(
         docs: Sequence<BulkIndexDoc>,
         batchSize: Int = 1_000,
-    ): Int {
+    ): Int = synchronized(writeLock) {
         val db = writableDatabase
         var total = 0
         var inBatch = 0

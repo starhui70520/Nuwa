@@ -31,12 +31,14 @@ internal data class HistoryCleanup(
 
         fun enqueue(
             db: SQLiteDatabase, ids: Collection<String>, files: Collection<String> = emptyList(),
-            clear: Boolean = false, characterId: String? = null,
+            clear: Boolean = false, characterId: String? = null, includeAllChatIds: Boolean = false,
         ) {
             check(db.inTransaction())
             db.execSQL("CREATE TABLE IF NOT EXISTS $TABLE (kind TEXT NOT NULL, target TEXT NOT NULL, PRIMARY KEY(kind,target))")
             if (clear) {
-                db.execSQL("INSERT OR IGNORE INTO $TABLE SELECT 'session',id FROM sessions")
+                // Studio IDs already include bindings and character calls. Avoid creating
+                // hundreds of thousands of redundant tasks for ordinary chats.
+                if (includeAllChatIds) db.execSQL("INSERT OR IGNORE INTO $TABLE SELECT 'session',id FROM sessions")
                 db.execSQL("INSERT OR IGNORE INTO $TABLE VALUES('index','reset')")
             }
             db.compileStatement("INSERT OR IGNORE INTO $TABLE(kind,target) VALUES(?,?)").use { insert ->

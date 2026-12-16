@@ -5,6 +5,8 @@ import com.rankchord.nuwa.nativeapp.data.ChatDatabase
 import com.rankchord.nuwa.nativeapp.model.ChatMessage
 import com.rankchord.nuwa.nativeapp.model.ChatSession
 import com.rankchord.nuwa.nativeapp.model.CompactionSpan
+import org.json.JSONArray
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -12,8 +14,15 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.io.IOException
+import java.io.OutputStream
 import java.util.UUID
+import java.util.concurrent.CancellationException
+import java.util.concurrent.CyclicBarrier
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
 
 class ArchiveMergeSafetyTest {
@@ -50,6 +59,127 @@ class ArchiveMergeSafetyTest {
 
     private fun projection(session: ChatSession) =
         ContextCompaction.projectContextItems(session.visibleMessages(), session.compactions)
+
+    private fun ZipFile.readJson(name: String): String =
+        getInputStream(getEntry(name)).bufferedReader(Charsets.UTF_8).use { it.readText() }
+
+    @Test
+    fun streamedIndexMatchesSuccessfulEntriesFromASinglePass() {
+        val cache = temp.newFolder()
+        val archive = temp.newFile()
+        val rejected = setOf(0, 503, 1023)
+        var loaded = 0
+        val messages = round(1)
+        val source = (0 until 1024).asSequence().map { i ->
+            ChatSession(id = UUID(0, i.toLong()).toString(), title = if (i == 1) "" else "第${i}行\n\"记忆\"",
+                isPinned = i % 2 == 0, messages = messages, createdAt = 0L, updatedAt = 1L)
+        }.constrainOnce().asIterable()
+        val report = archive.outputStream().use { output ->
+            DeepSeekArchiveCodec.exportSessionsToZipStream(output, source, cacheDirectory = cache) { session ->
+                val position = loaded++
+                if (position in rejected) error("unreadable row")
+                session
+            }
+        }
+        assertEquals(1024, loaded)
+        assertEquals(1021, report.exportedSessions)
+        assertEquals(3, report.skippedSessions)
+        assertTrue(cache.listFiles()!!.isEmpty())
+        ZipFile(archive).use { zip ->
+            val names = zip.entries().asSequence().map { it.name }.toList()
+            assertEquals("manifest.json", names.first())
+            assertEquals(3, JSONObject(zip.readJson(names.first())).getInt("export_format_version"))
+            assertEquals("chat_session_index.json", names.last())
+            val index = JSONArray(zip.readJson(names.last()))
+            assertEquals(report.exportedSessions, index.length())
+            assertEquals(index.length() + 2, names.size)
+            (0 until 1024).filterNot { it in rejected }.forEachIndexed { row, i ->
+                val entry = index.getJSONObject(row)
+                val id = UUID(0, i.toLong()).toString()
+                assertEquals("chat_sessions/$id.json", names[row + 1])
+                assertEquals(id, entry.getString("id"))
+                if (i == 1) assertTrue(entry.isNull("title")) else assertEquals("第${i}行\n\"记忆\"", entry.getString("title"))
+                assertEquals(i % 2 == 0, entry.getBoolean("pinned"))
+                assertEquals(2, entry.getInt("message_count"))
+                assertEquals("1970-01-01T00:00:00.000Z", entry.getString("inserted_at"))
+                assertEquals("1970-01-01T00:00:00.001Z", entry.getString("updated_at"))
+            }
+        }
+    }
+
+    @Test
+    fun exportCleansPrivateCacheAndPropagatesCancellationAndOutputFailure() {
+        val cache = temp.newFolder()
+        val cancelled = runCatching {
+            temp.newFile().outputStream().use { output ->
+                DeepSeekArchiveCodec.exportSessionsToZipStream(output, listOf(localSession()), cacheDirectory = cache) {
+                    assertTrue(cache.listFiles()!!.isNotEmpty())
+                    throw CancellationException("cancelled")
+                }
+            }
+        }
+        assertTrue(cancelled.exceptionOrNull() is CancellationException)
+        assertTrue(cache.listFiles()!!.isEmpty())
+        val failingOutput = object : OutputStream() {
+            override fun write(b: Int) = throw IOException("out of space")
+        }
+        val failed = runCatching {
+            DeepSeekArchiveCodec.exportSessionsToZipStream(failingOutput,
+                (1..120).asSequence().map { ChatSession() }.asIterable(), cacheDirectory = cache)
+        }
+        assertTrue(failed.exceptionOrNull() is IOException)
+        assertTrue(cache.listFiles()!!.isEmpty())
+    }
+
+    @Test
+    fun concurrentExportsKeepTheirIndexesSeparate() {
+        val cache = temp.newFolder()
+        val barrier = CyclicBarrier(2)
+        val pool = Executors.newFixedThreadPool(2)
+        val archives = listOf(temp.newFile(), temp.newFile())
+        try {
+            val tasks = archives.mapIndexed { i, archive ->
+                pool.submit<ArchiveExportSummary> {
+                    archive.outputStream().use { output ->
+                        DeepSeekArchiveCodec.exportSessionsToZipStream(output,
+                            listOf(ChatSession(title = "archive-$i")), cacheDirectory = cache) {
+                            barrier.await(30, TimeUnit.SECONDS)
+                            it
+                        }
+                    }
+                }
+            }
+            tasks.forEachIndexed { i, task ->
+                assertEquals(1, task.get(45, TimeUnit.SECONDS).exportedSessions)
+                ZipFile(archives[i]).use { zip ->
+                    val index = JSONArray(zip.readJson("chat_session_index.json"))
+                    assertEquals(1, index.length())
+                    assertEquals("archive-$i", index.getJSONObject(0).getString("title"))
+                }
+            }
+        } finally {
+            pool.shutdownNow()
+        }
+        assertTrue(cache.listFiles()!!.isEmpty())
+    }
+
+    @Test
+    fun probeFindsSplitHeadersWithoutReadingPastOneMiB() {
+        val file = temp.newFile()
+        val header = byteArrayOf(0x50, 0x4b, 0x03, 0x04)
+        for (offset in listOf(1, 508, 509, 510, 511, 512, 33275, 1048572)) {
+            file.writeBytes(ByteArray(offset) + header)
+            val probe = DeepSeekArchiveCodec.probeArchiveFile(file)
+            assertEquals(DetectedArchiveFormat.ZIP_WITH_PREAMBLE, probe.format)
+            assertEquals(offset.toLong(), probe.zipStartOffset)
+        }
+        file.writeBytes(ByteArray(1048573) + header)
+        assertEquals(DetectedArchiveFormat.UNKNOWN, DeepSeekArchiveCodec.probeArchiveFile(file).format)
+        file.writeBytes(header)
+        assertEquals(DetectedArchiveFormat.ZIP, DeepSeekArchiveCodec.probeArchiveFile(file).format)
+        file.writeText("[{}]")
+        assertEquals(DetectedArchiveFormat.JSON, DeepSeekArchiveCodec.probeArchiveFile(file).format)
+    }
 
     @Test
     fun zipSkipsOnlySessionWithDuplicateRawMessageIds() {
