@@ -1,17 +1,32 @@
 package com.rankchord.nuwa.nativeapp.network
 
 import com.rankchord.nuwa.nativeapp.model.ApiProtocol
+import okhttp3.Response
 import org.json.JSONObject
+
+private const val ERROR_BYTES = 64 * 1024
+
+/** Never treat the first half of an oversized rejection as an unambiguous instruction to retry. */
+internal fun Response.rejectionBody(): String {
+    val body = peekBody(ERROR_BYTES + 1L)
+    return body.use { if (it.contentLength() > ERROR_BYTES) "" else it.string() }
+}
 
 private val sizePattern = Regex("context[_ ]length|input too long|too many tokens|maximum context|上下文超限", RegexOption.IGNORE_CASE)
 
+private val imagePosition = Regex("""\bmessages\.(\d+)\.content\.(\d+)(?=[:.\s]|$)""", RegexOption.IGNORE_CASE)
+private val imageFailure = Regex(
+    """unsupported image|invalid image|image is too large|image too large|too large to process""",
+    RegexOption.IGNORE_CASE,
+)
+
 internal fun sizeRejection(status: Int, kind: AiFailureKind, detail: String): Boolean =
-    status == 413 || (status == 400 && (kind == AiFailureKind.Input32kLimit || sizePattern.containsMatchIn(detail)))
+    status == 413 || ((status == 400 || status == 422) && (kind == AiFailureKind.Input32kLimit || sizePattern.containsMatchIn(detail)))
 
 /** Only explicit input rejections can renegotiate a paid request. Parse provider diagnostics
  * locally and return safe categories. Never commit a reflected request body to history. */
 internal fun classifyHttpError(status: Int, rawBody: String, protocol: ApiProtocol): AiStreamException {
-    val rawMsg = extractRawErrorMessage(rawBody.take(64 * 1024))
+    val rawMsg = if (rawBody.length > ERROR_BYTES) "" else extractRawErrorMessage(rawBody)
     val inputRejected = status == 400 || status == 422
     if (inputRejected && Regex("""user input too long.*exceeds max 32768 tokens""", RegexOption.IGNORE_CASE).containsMatchIn(rawMsg)) {
         return AiStreamException("当前输入超出 32K 上下文限制", status, AiFailureKind.Input32kLimit)
@@ -20,15 +35,15 @@ internal fun classifyHttpError(status: Int, rawBody: String, protocol: ApiProtoc
         val cap = m.groupValues[1].toIntOrNull()
         if (cap != null && cap >= 0) return AiStreamException("本次请求的图片数量超过渠道上限", status, AiFailureKind.TooManyImages(cap))
     }
-    if (status == 400) {
-        Regex("""messages\.(\d+)\.content\.(\d+):.*(?:unsupported image|invalid image|image is too large|too large to process)""", RegexOption.IGNORE_CASE)
-            .find(rawMsg)?.let { m ->
-                val mi = m.groupValues[1].toIntOrNull()
-                val bi = m.groupValues[2].toIntOrNull()
-                if (mi != null && bi != null) {
-                    return AiStreamException("当前渠道无法识别其中一张图片", status, AiFailureKind.UnsupportedImage(mi, bi))
-                }
-            }
+    if (inputRejected && imageFailure.containsMatchIn(rawMsg)) {
+        val point = imagePosition.findAll(rawMsg).singleOrNull()
+            ?.takeUnless { imagePosition.findAll(rawBody).drop(1).any() }
+        val mi = point?.groupValues?.get(1)?.toIntOrNull()
+        val bi = point?.groupValues?.get(2)?.toIntOrNull()
+        if (mi != null && bi != null) {
+            return AiStreamException("当前渠道无法识别其中一张图片", status, AiFailureKind.UnsupportedImage(mi, bi))
+        }
+        return AiStreamException("渠道未明确指出异常图片，请检查本轮附件", status)
     }
     if (inputRejected) {
         if (Regex("""file_ids? do(?:es)? not exist or (?:are|is) not created under your account|file data not found for file_id|(?:\.source)?\.?file_id[:\s]+invalid file_id|invalid file_id""", RegexOption.IGNORE_CASE)
@@ -87,5 +102,5 @@ private fun extractRawErrorMessage(raw: String): String {
             ?: obj.optString("message").takeIf { it.isNotBlank() }
             ?: obj.optString("error").takeIf { it.isNotBlank() }
             ?: trimmed
-    }.getOrDefault(trimmed.take(400))
+    }.getOrDefault(if (trimmed.startsWith("{") || trimmed.startsWith("[")) "" else trimmed)
 }

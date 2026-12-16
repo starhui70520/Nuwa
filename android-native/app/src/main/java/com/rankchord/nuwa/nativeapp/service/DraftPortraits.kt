@@ -14,6 +14,12 @@ internal class DraftPortraits(private val release: (Set<String>) -> Unit) {
         if (selected != null) paths.remove(selected)
     }
 
+    /** Transfer only a new portrait. Restore it on rollback, even after its sheet closes. */
+    fun holdForCommit(selected: String?): (Boolean) -> Unit {
+        if (selected == null || !paths.remove(selected)) return {}
+        return { saved -> if (!saved) track(selected) }
+    }
+
     fun close() {
         if (!open) return
         open = false

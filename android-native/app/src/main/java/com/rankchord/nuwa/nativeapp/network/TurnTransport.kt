@@ -22,6 +22,9 @@ internal class TurnTransport(
     private val scope = initial.scope()
     private var history = initial.history
     private var question = initial.question
+    /** Events include non-text tool and usage frames, which can already mean paid work. */
+    var hasReceivedEvent: Boolean = false
+        private set
     var lastAttachments: RequestAttachments? = null
         private set
 
@@ -45,6 +48,7 @@ internal class TurnTransport(
                 stream(request).collect { event ->
                     // A tool call or usage event may already incur cost, even before visible text.
                     received = true
+                    hasReceivedEvent = true
                     accept(event)
                 }
                 return lastAttachments
@@ -53,7 +57,7 @@ internal class TurnTransport(
                         error.kind, received, params.baseUrl, params.model, scope, lastAttachments,
                         refresh = { expired, count ->
                             val refreshed = refresh(scope, expired, count)
-                            if (refreshed == null || refreshed.second.id != question.id) {
+                            if (refreshed == null || !fullyRefreshed(expired, refreshed.first, refreshed.second)) {
                                 false
                             } else {
                                 history = refreshed.first
@@ -68,5 +72,31 @@ internal class TurnTransport(
             }
         }
         error("请求协商次数已达上限")
+    }
+
+    // A partial upload may be worth saving locally. It is not permission to post the
+    // unchanged/rejected reference again, or to switch branches during recovery.
+    private fun fullyRefreshed(
+        expired: Set<FileAttachment>, nextHistory: List<ChatMessage>, nextQuestion: ChatMessage,
+    ): Boolean {
+        if (question.id != nextQuestion.id || history.size != nextHistory.size) return false
+        val revoked = expired.mapTo(HashSet()) { it.serverId }
+        val remaining = expired.toMutableSet()
+
+        fun verify(old: ChatMessage, next: ChatMessage): Boolean {
+            if (old.id != next.id || old.files.size != next.files.size) return false
+            for ((index, file) in old.files.withIndex()) {
+                if (file !in expired) continue
+                val replacement = next.files[index]
+                if (replacement.serverId in revoked || !replacement.canReferenceFrom(scope) ||
+                    replacement.copy(serverId = file.serverId, serverIdScope = file.serverIdScope) != file
+                ) return false
+                remaining.remove(file)
+            }
+            return true
+        }
+
+        return verify(question, nextQuestion) && history.indices.all { verify(history[it], nextHistory[it]) } &&
+            remaining.isEmpty()
     }
 }

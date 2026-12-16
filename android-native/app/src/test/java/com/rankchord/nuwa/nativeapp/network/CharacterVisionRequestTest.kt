@@ -232,7 +232,7 @@ class CharacterVisionRequestTest {
             }
             assertEquals(0, err.httpStatus)
             assertEquals(status, err.gatewayStatus)
-            assertFalse(CompactionResponse().shouldRetry(err, 0))
+            assertTrue(CompactionResponse.shouldPause(err))
             assertFalse(CompactionResponse.isSizeError(err))
         }
     }

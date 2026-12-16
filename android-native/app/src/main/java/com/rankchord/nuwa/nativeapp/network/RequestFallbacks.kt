@@ -17,12 +17,12 @@ internal class RequestFallbacks(private val client: AiStreamClient, initialLongC
     private var style: OpenAIFileStyle? = null
     private var inline = false
     private var refreshCount = 0
-    private val rejected = linkedSetOf<String>()
+    private var allowedHistory: Set<RequestAttachments.HistoryImage>? = null
 
     fun applyTo(params: StreamChatParams) = params.copy(
         omitExtendedFor1M = longContext,
         imageCap = minOf(imageCap, params.imageCap),
-        rejectedImageIds = params.rejectedImageIds + rejected,
+        allowedHistoryImages = allowedHistory ?: params.allowedHistoryImages,
         openAISearchModeOverride = search ?: params.openAISearchModeOverride,
         openAIIncludeThinkingOverride = thinking ?: params.openAIIncludeThinkingOverride,
         openAIFileStyleOverride = style ?: params.openAIFileStyleOverride,
@@ -43,7 +43,7 @@ internal class RequestFallbacks(private val client: AiStreamClient, initialLongC
         if (received) return false
         when (kind) {
             AiFailureKind.OpenAISearchRejected -> {
-                val current = search ?: client.openAISearchModeFor(baseUrl, model)
+                val current = sent?.options?.search ?: return false
                 if (current == OpenAISearchMode.NONE || !triedSearch.add(current)) return false
                 val next = client.nextOpenAISearchFallback(baseUrl, current, triedSearch)
                 if (next == current || next in triedSearch) return false
@@ -51,13 +51,14 @@ internal class RequestFallbacks(private val client: AiStreamClient, initialLongC
                 search = next
             }
             AiFailureKind.OpenAIThinkingRejected -> {
-                if (thinking == false) return false
+                if (thinking == false || sent?.options?.thinking != true) return false
                 client.markOpenAIThinkingUnsupported(baseUrl)
                 thinking = false
             }
             AiFailureKind.OpenAIFileBlockRejected -> {
-                val current = style ?: client.openAIFileStyleFor(baseUrl)
-                if (inline) return false
+                if (inline || sent == null || sent.referencedCount == 0) return false
+                val current = sent.options.files
+                if (current == OpenAIFileStyle.UNSUPPORTED) return false
                 if (current == OpenAIFileStyle.DEEPSEEK_FLAT && !AiStreamClient.isDeepSeekHost(baseUrl)) {
                     style = OpenAIFileStyle.OPENAI_NESTED
                 } else {
@@ -66,17 +67,22 @@ internal class RequestFallbacks(private val client: AiStreamClient, initialLongC
                 }
             }
             AiFailureKind.Input32kLimit -> {
-                if (longContext) return false
+                if (longContext || sent?.options?.extended != true) return false
                 longContext = true
                 onLongContext()
             }
             is AiFailureKind.TooManyImages -> {
-                if (kind.reportedCap !in 0 until imageCap) return false
+                if (sent == null || kind.reportedCap !in sent.currentImages until minOf(imageCap, sent.imageCount)) {
+                    return false
+                }
+                allowedHistory = remaining(sent, allowedHistory)
                 imageCap = kind.reportedCap
             }
             is AiFailureKind.UnsupportedImage -> {
-                val exact = sent?.historicalImage(kind.messageIndex, kind.blockIndex) ?: return false
-                if (rejected.size >= 60 || !rejected.add(exact)) return false
+                val exact = sent?.rejectedSource(kind.messageIndex, kind.blockIndex) ?: return false
+                if (allowedHistory?.contains(exact) == false) return false
+                // Do not use the freed slot to introduce an older, previously unsent image.
+                allowedHistory = remaining(sent, allowedHistory) - exact
                 onOmittedImage()
             }
             is AiFailureKind.InvalidatedFiles -> {
@@ -88,6 +94,10 @@ internal class RequestFallbacks(private val client: AiStreamClient, initialLongC
         }
         return true
     }
+
+    private fun remaining(
+        sent: RequestAttachments, allowed: Set<RequestAttachments.HistoryImage>?,
+    ) = sent.includedHistory().apply { if (allowed != null) retainAll(allowed) }
 
     companion object {
         const val MAX_ATTEMPTS = 80

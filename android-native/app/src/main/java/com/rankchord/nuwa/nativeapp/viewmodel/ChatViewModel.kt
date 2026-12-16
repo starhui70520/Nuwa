@@ -6,7 +6,8 @@ import android.net.Uri
 import android.os.CancellationSignal
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import com.rankchord.nuwa.nativeapp.service.CharacterCardImportOutcome
-import com.rankchord.nuwa.nativeapp.service.CharacterCardReader
+import com.rankchord.nuwa.nativeapp.service.CharacterImportTask
+import com.rankchord.nuwa.nativeapp.service.deliverPortrait
 import androidx.compose.runtime.Immutable
 import androidx.core.content.FileProvider
 import androidx.core.database.sqlite.transaction
@@ -134,6 +135,7 @@ import com.rankchord.nuwa.nativeapp.data.readStudioDirectory
 import com.rankchord.nuwa.nativeapp.data.deleteSavedGroup
 import com.rankchord.nuwa.nativeapp.data.readStudioSnapshot
 import com.rankchord.nuwa.nativeapp.data.saveCharacterWithLore
+import com.rankchord.nuwa.nativeapp.data.StudioEditConflict
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -307,6 +309,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private var historyEpoch = 0L
     internal val memoryApproval = MemoryApproval()
     private val backgroundSessions = BackgroundSessions()
+    private val summaryGate = AutomaticSummaryGate()
     private val autoExtractionJobs = mutableMapOf<String, Job>()
     private var manualExtractionJob: Job? = null
     private var manualExtractionSource: String? = null
@@ -1744,14 +1747,15 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     if (stats.shouldAutoCompact && sessionId !in _uiState.value.compactingProgress) {
                         val completed = coroutineScope {
                             // Stop the summary without aborting the user's pending reply.
+                            var committed = false
                             val job = launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
-                                runCompactionInternal(sessionId, isAuto = true, purgeDisabled = false, settings = settings)
+                                committed = runCompactionInternal(sessionId, isAuto = true, purgeDisabled = false, settings = settings)
                             }
                             compactionJobs[sessionId] = job
                             try {
                                 job.start()
                                 job.join()
-                                !job.isCancelled
+                                committed && !job.isCancelled
                             } finally {
                                 if (compactionJobs[sessionId] === job) compactionJobs.remove(sessionId)
                             }
@@ -1900,6 +1904,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                                         group = boundGroup,
                                         cast = cast,
                                         groupLore = groupLore,
+                                        recoverDraft = ::recoverRejectedDraft,
                                     )
                                     return@launch
                                 } else {
@@ -2052,8 +2057,6 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     val current = loadedSessionById(sessionId)?.messages?.firstOrNull { it.id == assistantId }
                     if (current?.status?.isLive == true) {
                         val partial = _liveReply.value?.takeIf { it.id == assistantId } ?: draft
-                        if ((e as? AiStreamException)?.kind == AiFailureKind.MissingCurrentAttachments &&
-                            partial.fullTextContent.isBlank()) recoverRejectedDraft()
                         logStore.record(AppLogLevel.ERROR, "chatStore.turn", ClientDiagnostics.failure(e))
                         commitLiveReply(sessionId, partial.copy(
                             status = ReplyStatus.ERROR,
@@ -2382,20 +2385,21 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     private suspend fun runCompactionInternal(
         sessionId: String, isAuto: Boolean, purgeDisabled: Boolean, settings: AppSettings = _uiState.value.settings,
-    ) {
-        val session = loadedSessionById(sessionId) ?: return
+    ): Boolean {
+        val session = loadedSessionById(sessionId) ?: return false
         val visible = session.visibleMessages()
         val existingCompactions = if (purgeDisabled) session.compactions?.filterNot { it.disabled == true } else session.compactions
         val targets = ContextCompaction.selectBatchCompactionTargets(visible, existingCompactions, isAuto, session.compactionsUpdatedAt)
         val locale = settings.locale
         if (targets.isEmpty()) {
             if (!isAuto) showToast(L10n.t("compactMemoryEmpty", locale))
-            return
+            return false
         }
 
         val before = resolvedContextStats(session)
         val runId = UUID.randomUUID().toString().take(8)
         val approvedScope = MemoryAccess.scope(settings)
+        if (isAuto && summaryGate.blocked(sessionId, approvedScope, targets)) return false
         val summarizer = SponsoredSummarizer(aiClient, attachmentStore)
         val batch = CompactionBatch(
             initial = session,
@@ -2433,12 +2437,15 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             val ok = batch.accepted
             val finalTotal = batch.total
             val stored = ok == 0 || persistence.confirmStored(sessionId)
+            val complete = batch.completeAndStored(stored)
+            if (complete) summaryGate.committed(sessionId, approvedScope, targets)
+            else batch.firstRejectedReply?.let { summaryGate.pause(sessionId, approvedScope, it) }
             val after = loadedSessionById(sessionId)?.let {
                 resolvedContextStats(it)
             }
-            logStore.record(if (stored && ok == finalTotal) AppLogLevel.INFO else AppLogLevel.WARN, "compaction.batch",
+            logStore.record(if (complete) AppLogLevel.INFO else AppLogLevel.WARN, "compaction.batch",
                 "run=$runId auto=$isAuto accepted=$ok stored=$stored total=$finalTotal failed=${batch.failed} " +
-                    "skipped=${batch.skipped} beforeText=${before.estimatedProjectedTokens} " +
+                    "skipped=${batch.skipped} paused=${batch.paused} beforeText=${before.estimatedProjectedTokens} " +
                     "afterText=${after?.estimatedProjectedTokens} raw=${after?.uncompactedRounds} " +
                     "docs=${after?.carriedDocs} images=${after?.carriedImages} " +
                     "tail=${after?.recentOriginalRounds} gaps=${after?.uncoveredRoundRanges?.size} " +
@@ -2448,6 +2455,14 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             if (!stored) {
                 showToast(if (locale == AppLocale.EN_US) "Summary not saved yet. Retrying local storage."
                     else "摘要尚未保存，正在重试写入。请检查设备存储空间")
+            } else if (batch.paused || isAuto && !complete) {
+                val reason = batch.lastError?.takeIf { it.startsWith("HTTP ") }
+                val cause = reason?.let { " ($it)" }.orEmpty()
+                showToast(if (locale == AppLocale.EN_US) {
+                    "Summary paused$cause. $ok/$finalTotal saved. ${batch.failed} failed, ${batch.skipped} pending. Retry in Memory."
+                } else {
+                    "整理已暂停$cause。已保存 $ok/$finalTotal 段，失败 ${batch.failed} 段，待处理 ${batch.skipped} 段。原文已保留，可在记忆管理中重试。"
+                })
             } else if (!isAuto) {
                 when {
                     ok == finalTotal -> showToast(L10n.t("compactMemorySuccess", locale))
@@ -2464,7 +2479,11 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
             }
+            return complete
         } catch (e: CancellationException) {
+            if (compactionJobs[sessionId] == null && loadedSessionById(sessionId) != null) {
+                batch.firstRejectedReply?.let { summaryGate.pause(sessionId, approvedScope, it) }
+            }
             logStore.record(AppLogLevel.INFO, "compaction.cancel", "run=$runId accepted=${batch.accepted} total=${batch.total}")
             throw e
         } finally {
@@ -2573,6 +2592,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         if (enabled && !_uiState.value.settings.autoCompactEnabled) {
             updateSettings { it.copy(autoCompactEnabled = true) }
         }
+        if (enabled) summaryGate.forget(sessionId)
         commitSessionUpdate(session.copy(autoCompact = enabled))
         val locale = _uiState.value.settings.locale
         showToast(L10n.t(if (enabled) "contextStatusAutoCompactOnToast" else "contextStatusAutoCompactOffToast", locale))
@@ -3083,6 +3103,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     sessionsRequiring1M.clear()
                     streamingSessions.clear()
                 backgroundSessions.clear()
+                summaryGate.clear()
                     manuallyRenamedSessions.clear()
                     prefs.saveRejectedHistoryImageIds(emptyList())
                 } else for (id in ids) {
@@ -3094,6 +3115,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     sessionsRequiring1M.remove(id)
                     streamingSessions.remove(id)
                 backgroundSessions.forget(id)
+                summaryGate.forget(id)
                     manuallyRenamedSessions.remove(id)
                 }
                 searchMatchedIdsCache = null
@@ -4348,19 +4370,35 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
 
     private fun <T> editStudio(
-        operation: String, change: KnowledgeDatabase.() -> T, publish: (T) -> Unit,
+        operation: String,
+        change: KnowledgeDatabase.() -> T,
+        complete: (Boolean) -> Unit = {},
+        publish: (T) -> Unit,
     ) {
-        if (historyMutationBusy()) return
+        if (historyMutationBusy()) {
+            complete(false)
+            return
+        }
         viewModelScope.launch {
-            try {
-                val result = writeStudio(change)
-                publish(result)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                logStore.record(AppLogLevel.ERROR, "studio.$operation", ClientDiagnostics.failure(e))
-                showToast("角色或项目修改未保存，请检查存储后重试")
-            }
+            commitStudioEdit(
+                transaction = { writeStudio(change) },
+                publish = publish,
+                failed = { error, committed ->
+                    logStore.record(AppLogLevel.ERROR, "studio.$operation", ClientDiagnostics.failure(error))
+                    if (committed) {
+                        showToast("修改已保存，正在重新读取角色和项目")
+                        loadCreationStudioStateAsync()
+                    } else {
+                        if (error is StudioEditConflict) {
+                            showToast("这条记录已被修改或删除，草稿已保留，请先复制修改再重新打开核对")
+                            loadCreationStudioStateAsync()
+                        } else {
+                            showToast("角色或项目修改未保存，请检查存储后重试")
+                        }
+                    }
+                },
+                complete = complete,
+            )
         }
     }
 
@@ -4369,12 +4407,13 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         attachToGroupId: String? = null,
         embeddedWorldbook: List<WorldbookEntry> = emptyList(),
         embeddedWorldbookName: String = "",
+        complete: (Boolean) -> Unit,
     ) {
         val previousAvatar = _creationStudioState.value.characters.firstOrNull { it.id == card.id }?.avatarUri
         val updated = card.copy(updatedAt = System.currentTimeMillis())
         editStudio("saveCard", {
             saveCharacterWithLore(updated, attachToGroupId, embeddedWorldbook, embeddedWorldbookName)
-        }) { (chars, groups, loreMap) ->
+        }, complete) { (chars, groups, loreMap) ->
             _creationStudioState.update {
                 it.copy(characters = chars, creationGroups = groups, worldbookByGroupId = loreMap)
             }
@@ -4398,19 +4437,21 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         deleteHistory(linked, clearAll = false, characterId = characterId)
     }
 
-    fun importCharacterAvatar(uri: Uri, onSavedPath: (String) -> Unit) {
-        viewModelScope.launch(Dispatchers.IO) {
+    fun importCharacterAvatar(uri: Uri, onSavedPath: (String?) -> Unit) {
+        viewModelScope.launch {
             try {
-                val bytes = appContext.contentResolver.openInputStream(uri)?.use { StudioInput.readBytes(it) }
-                    ?: throw IllegalStateException("无法读取头像图片")
-                val path = characterAvatars.save(bytes)
-                withContext(Dispatchers.Main) {
-                    onSavedPath(path)
-                }
-            } catch (e: Exception) {
-                withContext(Dispatchers.Main) {
-                    showToast(e.message ?: "导入角色头像失败")
-                }
+                deliverPortrait(characterAvatars::save, ::discardCharacterPortraits, { save ->
+                    withContext(Dispatchers.IO) {
+                        val stream = checkNotNull(appContext.contentResolver.openInputStream(uri))
+                        save(stream.use { StudioInput.readBytes(it) })
+                    }
+                }, onSavedPath)
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (failure: Exception) {
+                logStore.record(AppLogLevel.WARN, "studio.avatar", ClientDiagnostics.failure(failure))
+                onSavedPath(null)
+                showToast("导入头像失败，请检查图片格式和大小")
             }
         }
     }
@@ -4422,8 +4463,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private var characterImportJob: Job? = null
 
     fun cancelCharacterImport() {
-        characterImportJob?.cancel()
+        val previous = characterImportJob
         characterImportJob = null
+        previous?.cancel()
     }
 
     fun importCharacterCardFromUri(
@@ -4431,60 +4473,39 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         onProgress: (String) -> Unit,
         onResult: (CharacterCardImportOutcome) -> Unit,
     ) {
-        characterImportJob?.cancel()
+        cancelCharacterImport()
         val request = accounts.beginChatRequest()
         val selected = request.settings
-        characterImportJob = viewModelScope.launch {
+        val job = viewModelScope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
+            val owner = coroutineContext[Job]
             try {
                 request.bind()
-                onProgress("正在本地解析角色卡…")
-                val reader = CharacterCardReader(characterAvatars::save) {
-                    CharacterAvatarStore.visionJpeg(it, CharacterCreationService.MAX_VISION_JPEG_BYTES)
-                }
-                val card = withContext(Dispatchers.IO) {
-                    appContext.contentResolver.openInputStream(uri)?.use(reader::read)
-                        ?: error("无法读取所选文件")
-                }
-                when (card) {
-                    is CharacterCardReader.Result.Local -> onResult(card.outcome)
-                    is CharacterCardReader.Result.Image -> {
-                        if (!selected.hasActiveCredential) {
-                            onResult(CharacterCardImportOutcome.Failure("使用识图前请登录账号或配置当前渠道。"))
-                            return@launch
-                        }
-                        val host = selected.effectiveBaseUrl.toHttpUrlOrNull()?.host ?: error("无效的渠道地址")
-                        val decision = kotlinx.coroutines.CompletableDeferred<Boolean>()
-                        onResult(CharacterCardImportOutcome.AskVision(host) { decision.complete(it) })
-                        if (kotlinx.coroutines.withTimeoutOrNull(120_000L) { decision.await() } != true) {
-                            onResult(CharacterCardImportOutcome.Failure("已取消识图，图片未发送。"))
-                            return@launch
-                        }
-                        onProgress("正在使用当前模型提取角色设定…")
+                CharacterImportTask(
+                    open = { appContext.contentResolver.openInputStream(uri) },
+                    save = characterAvatars::save,
+                    discard = ::discardCharacterPortraits,
+                    prepareImage = {
+                        CharacterAvatarStore.visionJpeg(it, CharacterCreationService.MAX_VISION_JPEG_BYTES)
+                    },
+                    visionHost = if (selected.hasActiveCredential) {
+                        selected.effectiveBaseUrl.toHttpUrlOrNull()?.host
+                    } else null,
+                    recognize = { jpeg ->
                         val authorized = managedAccess.chatSettings(selected, request.rank)
-                        fun requireCurrent() {
-                            if (!request.isCurrent()) {
-                                throw CancellationException("模型渠道已变更")
-                            }
+                        request.bind()
+                        withContext(Dispatchers.IO) {
+                            CharacterCreationService.extractCharacterCardFromImage(aiClient, authorized, jpeg)
                         }
-                        requireCurrent()
-                        val draft = withContext(Dispatchers.IO) {
-                            CharacterCreationService.extractCharacterCardFromImage(aiClient, authorized, card.jpeg)
-                        }
-                        if (draft == null) {
-                            onResult(CharacterCardImportOutcome.Failure("未能从图片识别出角色设定，请检查图片内容。"))
-                            return@launch
-                        }
-                        val avatar = withContext(Dispatchers.IO) {
-                            runCatching { characterAvatars.save(card.jpeg) }.getOrNull()
-                        }
-                        requireCurrent()
-                        onResult(CharacterCardImportOutcome.Success(draft, null, avatar))
-                    }
-                }
+                    },
+                    current = { characterImportJob === owner && request.isCurrent() },
+                ).run(onProgress, onResult)
             } catch (cancel: CancellationException) {
-                onResult(CharacterCardImportOutcome.Failure("导入已取消，请检查账号和当前模型。"))
+                if (characterImportJob === owner) {
+                    onResult(CharacterCardImportOutcome.Failure("导入已取消，请检查账号和当前模型。"))
+                }
                 throw cancel
             } catch (failure: Exception) {
+                if (characterImportJob !== owner) return@launch
                 logStore.record(AppLogLevel.WARN, "studio.cardImport", ClientDiagnostics.failure(failure))
                 val code = (failure as? AiStreamException)?.httpStatus?.takeIf { it in 400..599 }
                 val hint = when (code) {
@@ -4495,19 +4516,25 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     else -> "导入失败，请检查文件格式、大小或当前渠道的识图能力"
                 }
                 onResult(CharacterCardImportOutcome.Failure(hint + (code?.let { "（HTTP $it）" } ?: "")))
+            } finally {
+                if (characterImportJob === owner) characterImportJob = null
             }
         }
+        characterImportJob = job
+        job.start()
     }
 
-    fun saveCharacterMemory(memory: CharacterMemoryEntry) {
+    fun saveCharacterMemory(
+        memory: CharacterMemoryEntry, original: CharacterMemoryEntry?, complete: (Boolean) -> Unit,
+    ) {
         val updated = memory.copy(updatedAt = System.currentTimeMillis())
-        editStudio("saveMemory", { upsertCharacterMemory(updated); loadAllCharacters() }) { chars ->
+        editStudio("saveMemory", { saveMemoryEdit(updated, original); loadAllCharacters() }, complete) { chars ->
             _creationStudioState.update { it.copy(characters = chars) }
         }
     }
 
-    fun deleteCharacterMemory(memoryId: String) {
-        editStudio("deleteMemory", { this.deleteCharacterMemory(memoryId); loadAllCharacters() }) { chars ->
+    fun deleteCharacterMemory(memoryId: String, characterId: String) {
+        editStudio("deleteMemory", { this.deleteCharacterMemory(memoryId, characterId); loadAllCharacters() }) { chars ->
             _creationStudioState.update { it.copy(characters = chars) }
         }
     }
@@ -4617,9 +4644,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         job.start()
     }
 
-    fun saveCreationGroup(group: CreationGroup) {
+    fun saveCreationGroup(group: CreationGroup, complete: (Boolean) -> Unit) {
         val updated = group.copy(updatedAt = System.currentTimeMillis())
-        editStudio("saveGroup", { upsertCreationGroup(updated); loadAllCreationGroups() }) { groups ->
+        editStudio("saveGroup", { upsertCreationGroup(updated); loadAllCreationGroups() }, complete) { groups ->
             _creationStudioState.update { it.copy(creationGroups = groups) }
             showToast("创作分组「${updated.name}」已保存")
         }
@@ -4661,19 +4688,21 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun saveWorldbookEntry(entry: WorldbookEntry) {
+    fun saveWorldbookEntry(
+        entry: WorldbookEntry, original: WorldbookEntry?, complete: (Boolean) -> Unit,
+    ) {
         val updated = entry.copy(updatedAt = System.currentTimeMillis())
         editStudio("saveLore", {
-            upsertWorldbookEntry(updated)
+            saveLoreEdit(updated, original)
             loadAllWorldbookEntriesByGroup() to loadAllCreationGroups()
-        }) { (loreMap, groups) ->
+        }, complete) { (loreMap, groups) ->
             _creationStudioState.update { it.copy(worldbookByGroupId = loreMap, creationGroups = groups) }
             showToast("世界书词条「${updated.title}」已保存")
         }
     }
 
-    fun deleteWorldbookEntry(entryId: String) {
-        editStudio("deleteLore", { this.deleteWorldbookEntry(entryId); loadAllWorldbookEntriesByGroup() }) { loreMap ->
+    fun deleteWorldbookEntry(entryId: String, groupId: String) {
+        editStudio("deleteLore", { this.deleteWorldbookEntry(entryId, groupId); loadAllWorldbookEntriesByGroup() }) { loreMap ->
             _creationStudioState.update { it.copy(worldbookByGroupId = loreMap) }
         }
     }
@@ -4820,6 +4849,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         group: CreationGroup,
         cast: List<CharacterCard>,
         groupLore: List<WorldbookEntry>,
+        recoverDraft: () -> Unit,
     ) {
         val protocol = settings.effectiveProtocol
         val baseUrl = settings.effectiveBaseUrl
@@ -4921,7 +4951,15 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             return cast.filter { it.id in currentIds }.mapNotNull { snap.characterById(it.id) }
         }
 
-        runStage(pass1Params, refreshedFor1M, "director")
+        try {
+            runStage(pass1Params, refreshedFor1M, "director")
+        } catch (error: AiStreamException) {
+            // Only the initial planning request can return an unconsumed draft.
+            if (!transport.hasReceivedEvent && DraftRecovery.shouldRestore(error.kind, transport.lastAttachments)) {
+                recoverDraft()
+            }
+            throw error
+        }
         val plan = reply.finishPlan(currentCast())
         if (plan.calls.isEmpty()) return finish()
         if (plan.omitted > 0) {

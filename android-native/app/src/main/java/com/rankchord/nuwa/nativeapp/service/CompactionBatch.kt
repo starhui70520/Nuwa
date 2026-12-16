@@ -33,9 +33,16 @@ internal class CompactionBatch(
         private set
     var done = 0
         private set
+    var firstRejectedReply: String? = null
+        private set
+
+    fun completeAndStored(stored: Boolean) = stored && !paused && accepted > 0 && accepted == total
+
     var accepted = 0
         private set
     var lastError: String? = null
+        private set
+    var paused = false
         private set
     val failed get() = done - accepted
     val skipped get() = total - done
@@ -60,7 +67,7 @@ internal class CompactionBatch(
                 val workers = if (targets.size <= 3) 1 else ContextCompaction.BATCH_COMPACT_CONCURRENCY
                 repeat(minOf(workers, queue.size)) {
                     launch {
-                        while (queue.isNotEmpty()) {
+                        while (!paused && queue.isNotEmpty()) {
                             currentCoroutineContext().ensureActive()
                             process(queue.removeFirst())
                         }
@@ -75,16 +82,18 @@ internal class CompactionBatch(
 
     private suspend fun process(initial: CompactionTarget) {
         val pending = ArrayDeque(listOf(initial))
-        while (pending.isNotEmpty()) {
+        while (!paused && pending.isNotEmpty()) {
             currentCoroutineContext().ensureActive()
             val target = pending.removeFirst()
             val range = "${target.startRoundIndex + 1}-${target.endRoundIndex + 1}"
+            var suppliedPrevious = false
             try {
                 val latest = guard.requireCurrent(current(), target)
                 val previous = if (target.strippedPreviousSummaries) emptyList() else {
                     ContextCompaction.recentPreviousSummariesForMessages(visible, latest.compactions, target.startRoundIndex)
                         .ifEmpty { target.previousSummaries }
                 }
+                suppliedPrevious = previous.isNotEmpty()
                 val request = target.copy(previousSummaries = previous)
                 val response = generate(request)
                 currentCoroutineContext().ensureActive()
@@ -99,13 +108,19 @@ internal class CompactionBatch(
                 record(false, "range=$range result=accepted original=${span.originalTokensEstimate} " +
                     "summary=${span.summaryTokensEstimate} input=${response.inputTokens} output=${response.outputTokens}")
             } catch (cancel: CancellationException) {
+                if (firstRejectedReply == null) firstRejectedReply = target.rounds.first().reply.id
                 throw cancel
             } catch (error: StaleCompaction) {
                 reject(target, range, error.message ?: "会话已变更")
                 throw Halt()
             } catch (error: AiStreamException) {
-                if (CompactionResponse.isSizeError(error)) {
-                    val split = ContextCompaction.splitCompactionTarget(target)
+                if (!paused && CompactionResponse.isSizeError(error)) {
+                    // A child may acquire new file excerpts or preceding summaries. Check the actual
+                    // encoded request against its rejected parent before allowing any network I/O.
+                    val bounded = target.copy(byteLimitExclusive = minOf(
+                        target.byteLimitExclusive, error.rejectedBytes ?: Long.MAX_VALUE,
+                    ))
+                    val split = ContextCompaction.splitCompactionTarget(bounded)
                     if (split != null) {
                         record(false, "range=$range result=split status=${error.httpStatus}")
                         total++
@@ -114,24 +129,33 @@ internal class CompactionBatch(
                         pending.addFirst(split.first)
                         continue
                     }
-                    if (!target.strippedPreviousSummaries && (target.previousSummaries.isNotEmpty() ||
-                            current()?.compactions.orEmpty().isNotEmpty())) {
-                        pending.addFirst(target.copy(previousSummaries = emptyList(), strippedPreviousSummaries = true))
+                    if (!target.strippedPreviousSummaries && suppliedPrevious) {
+                        pending.addFirst(bounded.copy(previousSummaries = emptyList(), strippedPreviousSummaries = true))
                         continue
                     }
                 }
-                val status = error.httpStatus.takeIf { it in 100..599 }
+                // Let already dispatched peers finish and validate. Never start the next paid
+                // range after a quota rejection, a transport failure or an ambiguous gateway result.
+                val status = error.httpStatus.takeIf { it in 100..599 } ?: error.gatewayStatus
+                if (CompactionResponse.shouldPause(error)) pause(status?.let { "HTTP $it" } ?: "接口未完成")
                 reject(target, range, status?.let { "HTTP $it" } ?: "接口未完成", status)
                 if (status == 401 || status == 402 || status == 403) throw Halt()
             } catch (error: Exception) {
+                if (error is java.io.IOException) pause("网络中断")
                 reject(target, range, if (error is IllegalStateException) "摘要未通过校验，已保留原文" else "未完成整理")
             }
         }
     }
 
+    private fun pause(reason: String) {
+        if (!paused) lastError = reason
+        paused = true
+    }
+
     private fun reject(target: CompactionTarget, range: String, reason: String, status: Int? = null) {
         done++
-        lastError = reason
+        if (firstRejectedReply == null) firstRejectedReply = target.rounds.first().reply.id
+        if (!paused) lastError = reason
         report()
         record(true, "range=$range result=failed original=${target.originalTokensEstimate}" +
             (status?.let { " status=$it" } ?: ""))

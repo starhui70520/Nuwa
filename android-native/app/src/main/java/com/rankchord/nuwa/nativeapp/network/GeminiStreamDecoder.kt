@@ -73,6 +73,7 @@ internal object GeminiStreamDecoder {
             }
             val fin = cand.optNullable("finishReason")
             if (fin != null) {
+                stream.expectResponseEnd(definitive = false)
                 finished = true
                 val mapped = when (fin) {
                     "SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII", "IMAGE_SAFETY" -> "refusal"

@@ -10,6 +10,7 @@ internal object AnthropicStreamDecoder {
 
         fun receive(event: String, obj: JSONObject?) {
             if (obj == null) {
+                stream.expectResponseEnd()
                 if (!gotStopReason) emit(StreamEvent.Meta(stopReason = "end_turn"))
                 gotStopReason = true
                 return
@@ -93,6 +94,7 @@ internal object AnthropicStreamDecoder {
                     }
                 }
                 "message_stop" -> {
+                    stream.expectResponseEnd()
                     if (!gotStopReason) {
                         gotStopReason = true
                         emit(StreamEvent.Meta(stopReason = "end_turn"))

@@ -173,6 +173,7 @@ internal object OpenAIStreamDecoder {
 
         fun receive(obj: JSONObject?) {
             if (obj == null) {
+                stream.expectResponseEnd()
                 sawDoneOrFinish = true
                 return
             }
@@ -233,6 +234,7 @@ internal object OpenAIStreamDecoder {
             }
             val finish = choice.optNullable("finish_reason")
             if (finish != null) {
+                stream.expectResponseEnd(definitive = false)
                 sawDoneOrFinish = true
                 emittedFinish = true
                 val mapped = when (finish) {

@@ -1,7 +1,9 @@
 package com.rankchord.nuwa.nativeapp.ui.screens
 
 import com.rankchord.nuwa.nativeapp.service.CharacterCardImportOutcome
+import com.rankchord.nuwa.nativeapp.service.CardDraftFields
 import com.rankchord.nuwa.nativeapp.service.DraftPortraits
+import com.rankchord.nuwa.nativeapp.service.WorldbookDraft
 import android.graphics.BitmapFactory
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -72,7 +74,6 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -112,8 +113,6 @@ import com.rankchord.nuwa.nativeapp.model.CharacterMemoryEntry
 import com.rankchord.nuwa.nativeapp.model.CreationGroup
 import com.rankchord.nuwa.nativeapp.model.CreationStudioUiState
 import com.rankchord.nuwa.nativeapp.model.KnowledgeRetrievalResult
-import com.rankchord.nuwa.nativeapp.model.LoreActivationMode
-import com.rankchord.nuwa.nativeapp.model.LoreVisibilityScope
 import com.rankchord.nuwa.nativeapp.model.SessionCreationBinding
 import com.rankchord.nuwa.nativeapp.model.SessionRoleMode
 import com.rankchord.nuwa.nativeapp.model.SessionSummary
@@ -133,7 +132,7 @@ private val avatarBitmapCache = object : LinkedHashMap<String, ImageBitmap>(32, 
 }
 
 @Composable
-private fun NuwaSelectChip(
+internal fun NuwaSelectChip(
     label: String,
     selected: Boolean,
     onClick: () -> Unit,
@@ -731,9 +730,9 @@ fun CharacterStudioSheet(
     attachToGroupIdOnSave: String?,
     hasActiveSessionMessages: Boolean,
     onDismiss: () -> Unit,
-    onSaveCharacter: (CharacterCard, String?, List<WorldbookEntry>, String) -> Unit,
+    onSaveCharacter: (CharacterCard, String?, List<WorldbookEntry>, String, (Boolean) -> Unit) -> Unit,
     onDeleteCharacter: (String) -> Unit,
-    onImportAvatarUri: (Uri, (String) -> Unit) -> Unit,
+    onImportAvatarUri: (Uri, (String?) -> Unit) -> Unit,
     onCancelCardImport: () -> Unit,
     onDiscardPortraits: (Set<String>) -> Unit,
     onImportCharacterCardUri: (
@@ -741,8 +740,8 @@ fun CharacterStudioSheet(
         (String) -> Unit,
         (CharacterCardImportOutcome) -> Unit,
     ) -> Unit,
-    onSaveMemory: (CharacterMemoryEntry) -> Unit,
-    onDeleteMemory: (String) -> Unit,
+    onSaveMemory: (CharacterMemoryEntry, CharacterMemoryEntry?, (Boolean) -> Unit) -> Unit,
+    onDeleteMemory: (String, String) -> Unit,
     onExtractMemoriesFromSession: (String) -> Unit,
     onStartChatWithCharacter: (String) -> Unit,
 ) {
@@ -1036,6 +1035,7 @@ fun CharacterStudioSheet(
             } else if (liveEditingCard != null) {
                 val isNew = editingCardId == "__new__"
                 val cardId = remember(editingCardId) { if (isNew) UUID.randomUUID().toString() else liveEditingCard.id }
+                val submission = rememberStudioSubmission(cardId)
                 var name by remember(cardId) { mutableStateOf(liveEditingCard.name) }
                 var aliasesRaw by remember(cardId) { mutableStateOf(liveEditingCard.aliases.joinToString("、")) }
                 var avatarPreset by remember(cardId) { mutableStateOf(liveEditingCard.avatarPreset) }
@@ -1098,6 +1098,9 @@ fun CharacterStudioSheet(
                     )
                 }
                 var cardImportRunning by remember(cardId) { mutableStateOf(false) }
+                var photoPending by remember(cardId) { mutableStateOf(false) }
+                var photoChoice by remember(cardId) { mutableIntStateOf(0) }
+                fun currentFields() = CardDraftFields(name, aliasesRaw, persona, openingGreeting)
                 var cardImportProgress by remember(cardId) { mutableStateOf("") }
                 var cardImportNotice by remember(cardId) { mutableStateOf<String?>(null) }
                 var cardImportError by remember(cardId) { mutableStateOf<String?>(null) }
@@ -1108,6 +1111,8 @@ fun CharacterStudioSheet(
                 var includeImportedLoreOnSave by remember(cardId) { mutableStateOf(true) }
 
                 val triggerCardImport: (Uri) -> Unit = { uri ->
+                    val started = currentFields()
+                    val initialPhoto = photoChoice
                     cardImportRunning = true
                     cardImportProgress = "正在读取并解析角色卡…"
                     cardImportNotice = null
@@ -1126,11 +1131,16 @@ fun CharacterStudioSheet(
                                     draftPortraits.track(outcome.savedAvatarPath)
                                     draftPortraits.track(outcome.candidateAvatarPath)
                                     val d = outcome.draft
-                                    if (d.name.isNotBlank()) name = d.name
-                                    if (d.aliases.isNotEmpty()) aliasesRaw = d.aliases.joinToString("、")
-                                    if (d.persona.isNotBlank()) persona = d.persona
-                                    if (d.openingGreeting.isNotBlank()) openingGreeting = d.openingGreeting
-                                    if (!outcome.savedAvatarPath.isNullOrBlank()) {
+                                    val current = currentFields()
+                                    val merged = current.fillUnchanged(started, d)
+                                    name = merged.name
+                                    aliasesRaw = merged.aliases
+                                    persona = merged.persona
+                                    openingGreeting = merged.greeting
+                                    if (initialPhoto != photoChoice) {
+                                        // A manual portrait selection or removal always wins.
+                                        candidateScreenshotAvatarPath = null
+                                    } else if (!outcome.savedAvatarPath.isNullOrBlank()) {
                                         avatarUri = outcome.savedAvatarPath
                                     } else if (!outcome.candidateAvatarPath.isNullOrBlank()) {
                                         candidateScreenshotAvatarPath = outcome.candidateAvatarPath
@@ -1145,7 +1155,8 @@ fun CharacterStudioSheet(
                                     val loreSuffix = if (d.embeddedWorldbook.isNotEmpty()) {
                                         " · 含 ${d.embeddedWorldbook.size} 条内嵌世界书"
                                     } else ""
-                                    cardImportNotice = "已导入：${d.sourceKind.label}$loreSuffix，可核对微调后点右上角保存"
+                                    val kept = if (current != started || initialPhoto != photoChoice) "，已保留识别期间的手动修改" else ""
+                                    cardImportNotice = "已导入：${d.sourceKind.label}$loreSuffix$kept，请核对后保存"
                                 }
                                 is CharacterCardImportOutcome.Failure -> {
                                     cardImportError = outcome.message
@@ -1165,9 +1176,14 @@ fun CharacterStudioSheet(
 
                 val photoPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
                     if (uri != null) {
+                        val choice = ++photoChoice
+                        photoPending = true
                         onImportAvatarUri(uri) { savedPath ->
                             draftPortraits.track(savedPath)
-                            avatarUri = savedPath
+                            if (choice == photoChoice) {
+                                photoPending = false
+                                if (savedPath != null) avatarUri = savedPath
+                            }
                         }
                     }
                 }
@@ -1238,12 +1254,13 @@ fun CharacterStudioSheet(
                                 )
                             }
                         }
+                        val canSave = name.isNotBlank() && !cardImportRunning && !photoPending
                         Box(
                             modifier = Modifier
                                 .heightIn(min = 34.dp)
                                 .clip(CircleShape)
-                                .background(if (name.trim().isNotEmpty() && !cardImportRunning) palette.brand else palette.controlBorder)
-                                .clickable(enabled = name.trim().isNotEmpty() && !cardImportRunning) {
+                                .background(if (canSave) palette.brand else palette.controlBorder)
+                                .clickable(enabled = canSave) {
                                     val aliases = aliasesRaw.split(Regex("""[、,，/｜|\s]+""")).map { it.trim() }.filter { it.isNotEmpty() }
                                     val built = CharacterCard(
                                         id = cardId,
@@ -1259,9 +1276,14 @@ fun CharacterStudioSheet(
                                         updatedAt = System.currentTimeMillis(),
                                     )
                                     val loreToSave = if (includeImportedLoreOnSave) importedEmbeddedLore else emptyList()
-                                    draftPortraits.handOff(built.avatarUri)
-                                    onSaveCharacter(built, attachToGroupIdOnSave, loreToSave, importedLoreName)
-                                    if (initialEditingCharacter != null || createNewImmediately) dismissSmooth() else editingCardId = null
+                                    submission.submit(
+                                        write = { answer ->
+                                            onSaveCharacter(built, attachToGroupIdOnSave, loreToSave, importedLoreName, answer)
+                                        },
+                                        settle = draftPortraits.holdForCommit(built.avatarUri),
+                                    ) {
+                                        if (initialEditingCharacter != null || createNewImmediately) dismissSmooth() else editingCardId = null
+                                    }
                                 }
                                 .padding(horizontal = 16.dp, vertical = 7.dp),
                             contentAlignment = Alignment.Center,
@@ -1332,7 +1354,11 @@ fun CharacterStudioSheet(
                                 color = palette.labelTertiary,
                                 modifier = Modifier
                                     .clip(CircleShape)
-                                    .clickable { avatarUri = null }
+                                    .clickable {
+                                        photoChoice++
+                                        photoPending = false
+                                        avatarUri = null
+                                    }
                                     .padding(horizontal = 10.dp, vertical = 3.dp),
                             )
                         }
@@ -1370,8 +1396,8 @@ fun CharacterStudioSheet(
                             Row(
                                 modifier = Modifier
                                     .heightIn(min = 34.dp)
-                                    .nuwaPillSurface(palette, selected = !cardImportRunning)
-                                    .clickable(enabled = !cardImportRunning) {
+                                    .nuwaPillSurface(palette, selected = !cardImportRunning && !photoPending)
+                                    .clickable(enabled = !cardImportRunning && !photoPending) {
                                         cardImportPicker.launch(
                                             arrayOf("image/png", "image/jpeg", "image/webp", "image/*", "application/json", "application/octet-stream")
                                         )
@@ -1428,6 +1454,8 @@ fun CharacterStudioSheet(
                                     .clip(CircleShape)
                                     .border(0.75.dp, palette.controlBorder, CircleShape)
                                     .clickable {
+                                        photoChoice++
+                                        photoPending = false
                                         avatarUri = candidateScreenshotAvatarPath
                                         candidateScreenshotAvatarPath = null
                                     }
@@ -1667,13 +1695,16 @@ fun CharacterStudioSheet(
                                                 category = newMemoryCategory,
                                                 isPinned = newMemoryPinned,
                                             )
+                                            fun resetMemory() {
+                                                newMemoryDraft = ""
+                                                newMemoryKeywordsDraft = ""
+                                            }
                                             if (isNew) {
                                                 localNewMemories = listOf(entry) + localNewMemories
+                                                resetMemory()
                                             } else {
-                                                onSaveMemory(entry)
+                                                submission.submit({ answer -> onSaveMemory(entry, null, answer) }) { resetMemory() }
                                             }
-                                            newMemoryDraft = ""
-                                            newMemoryKeywordsDraft = ""
                                         }
                                         .padding(horizontal = 13.dp, vertical = 7.dp),
                                     contentAlignment = Alignment.Center,
@@ -1707,7 +1738,7 @@ fun CharacterStudioSheet(
                                             if (isNew) {
                                                 localNewMemories = localNewMemories.map { if (it.id == mem.id) toggled else it }
                                             } else {
-                                                onSaveMemory(toggled)
+                                                submission.submit({ answer -> onSaveMemory(toggled, mem, answer) })
                                             }
                                         },
                                     ) {
@@ -1750,7 +1781,7 @@ fun CharacterStudioSheet(
                                                 if (isNew) {
                                                     localNewMemories = localNewMemories.filterNot { it.id == mem.id }
                                                 } else {
-                                                    onDeleteMemory(mem.id)
+                                                    onDeleteMemory(mem.id, cardId)
                                                 }
                                             },
                                         )
@@ -1828,10 +1859,12 @@ fun CharacterStudioSheet(
                                     val updated = targetMem.copy(content = editContent.trim(), keywords = kws, category = editCat)
                                     if (isNew) {
                                         localNewMemories = localNewMemories.map { if (it.id == updated.id) updated else it }
+                                        editingMemoryItem = null
                                     } else {
-                                        onSaveMemory(updated)
+                                        submission.submit({ answer -> onSaveMemory(updated, targetMem, answer) }) {
+                                            editingMemoryItem = null
+                                        }
                                     }
-                                    editingMemoryItem = null
                                 },
                             ) { Text("保存") }
                             }
@@ -1856,10 +1889,10 @@ fun CreationGroupWorldbookSheet(
     studioState: CreationStudioUiState,
     initialGroup: CreationGroup?,
     onDismiss: () -> Unit,
-    onSaveGroup: (CreationGroup) -> Unit,
+    onSaveGroup: (CreationGroup, (Boolean) -> Unit) -> Unit,
     onDeleteGroup: (String) -> Unit,
-    onSaveWorldbookEntry: (WorldbookEntry) -> Unit,
-    onDeleteWorldbookEntry: (String) -> Unit,
+    onSaveWorldbookEntry: (WorldbookEntry, WorldbookEntry?, (Boolean) -> Unit) -> Unit,
+    onDeleteWorldbookEntry: (String, String) -> Unit,
     onRequestCreateCharacterForGroup: (String) -> Unit,
     onStartCreationSession: (String) -> Unit,
     onPreviewKnowledge: suspend (groupId: String, query: String, characterId: String?) -> KnowledgeRetrievalResult,
@@ -1876,6 +1909,7 @@ fun CreationGroupWorldbookSheet(
     val isCreatingNewGroup = initialGroup == null
     val groupId = remember(initialGroup) { initialGroup?.id ?: UUID.randomUUID().toString() }
     val liveGroup = studioState.creationGroups.firstOrNull { it.id == groupId } ?: initialGroup
+    val submission = rememberStudioSubmission(groupId)
 
     var groupName by remember(groupId) { mutableStateOf(liveGroup?.name.orEmpty()) }
     var groupDesc by remember(groupId) { mutableStateOf(liveGroup?.description.orEmpty()) }
@@ -1883,10 +1917,20 @@ fun CreationGroupWorldbookSheet(
         mutableStateOf(liveGroup?.characterIds?.toSet() ?: studioState.characters.map { it.id }.toSet())
     }
     var activeTab by remember(isCreatingNewGroup) { mutableIntStateOf(if (isCreatingNewGroup) 0 else 1) }
+    fun saveGroup(then: () -> Unit) {
+        if (groupName.isBlank()) return
+        val group = CreationGroup(
+            id = groupId,
+            name = groupName.trim(),
+            description = groupDesc.trim(),
+            characterIds = selectedCharIds.toList(),
+            createdAt = liveGroup?.createdAt ?: System.currentTimeMillis(),
+        )
+        submission.submit({ answer -> onSaveGroup(group, answer) }, committed = then)
+    }
 
     val entries = studioState.worldbookByGroupId[groupId].orEmpty()
-    var editingLore by remember { mutableStateOf<WorldbookEntry?>(null) }
-    var creatingNewLore by remember { mutableStateOf(false) }
+    var loreDraft by remember(groupId) { mutableStateOf<WorldbookDraft?>(null) }
     var selectedLoreCategory by remember(groupId) { mutableStateOf<String?>(null) }
     var confirmDeleteGroup by remember { mutableStateOf(false) }
     var confirmDeleteLore by remember { mutableStateOf<WorldbookEntry?>(null) }
@@ -1923,9 +1967,8 @@ fun CreationGroupWorldbookSheet(
         topMarginDp = 18.dp,
         scrollPositionPxProvider = { scrollRef.provider() },
         onBackOverride = {
-            if (creatingNewLore || editingLore != null) {
-                creatingNewLore = false
-                editingLore = null
+            if (loreDraft != null) {
+                if (activeTab != 1) activeTab = 1 else loreDraft = null
                 true
             } else {
                 false
@@ -2110,25 +2153,15 @@ fun CreationGroupWorldbookSheet(
                         ) {
                             Text("挂载至本项目的角色卡", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = palette.labelPrimary)
                             Text(
-                                text = "+ 新建角色卡",
+                                text = if (groupName.isBlank()) "先填写项目名称" else "+ 新建角色卡",
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 color = palette.brandText,
                                 modifier = Modifier
                                     .clip(CircleShape)
                                     .background(palette.brand.copy(alpha = 0.14f))
-                                    .clickable {
-                                        if (groupName.trim().isNotEmpty() && liveGroup == null) {
-                                            onSaveGroup(
-                                                CreationGroup(
-                                                    id = groupId,
-                                                    name = groupName.trim(),
-                                                    description = groupDesc.trim(),
-                                                    characterIds = selectedCharIds.toList(),
-                                                )
-                                            )
-                                        }
-                                        onRequestCreateCharacterForGroup(groupId)
+                                    .clickable(enabled = groupName.isNotBlank()) {
+                                        saveGroup { onRequestCreateCharacterForGroup(groupId) }
                                     }
                                     .padding(horizontal = 10.dp, vertical = 4.5.dp),
                             )
@@ -2189,16 +2222,7 @@ fun CreationGroupWorldbookSheet(
                                 .clip(RoundedCornerShape(12.dp))
                                 .background(if (groupName.trim().isNotEmpty()) palette.brand else palette.controlBorder)
                                 .clickable(enabled = groupName.trim().isNotEmpty()) {
-                                    onSaveGroup(
-                                        CreationGroup(
-                                            id = groupId,
-                                            name = groupName.trim(),
-                                            description = groupDesc.trim(),
-                                            characterIds = selectedCharIds.toList(),
-                                            createdAt = liveGroup?.createdAt ?: System.currentTimeMillis(),
-                                        )
-                                    )
-                                    if (isCreatingNewGroup) activeTab = 1
+                                    saveGroup { if (isCreatingNewGroup) activeTab = 1 }
                                 }
                                 .padding(vertical = 12.dp),
                             contentAlignment = Alignment.Center,
@@ -2216,157 +2240,22 @@ fun CreationGroupWorldbookSheet(
 
                 1 -> {
                     // Worldbook Entries Tab
-                    if (creatingNewLore || editingLore != null) {
-                        val base = editingLore
-                        var title by remember(base) { mutableStateOf(base?.title.orEmpty()) }
-                        var category by remember(base) { mutableStateOf(base?.category ?: "设定") }
-                        var keywordsRaw by remember(base) { mutableStateOf(base?.keywords?.joinToString("、").orEmpty()) }
-                        var content by remember(base) { mutableStateOf(base?.content.orEmpty()) }
-                        var activation by remember(base) { mutableStateOf(base?.activationMode ?: LoreActivationMode.KEYWORD) }
-                        var visibility by remember(base) { mutableStateOf(base?.visibilityScope ?: LoreVisibilityScope.ALL_CHARACTERS) }
-                        var allowedChars by remember(base) { mutableStateOf(base?.allowedCharacterIds?.toSet().orEmpty()) }
-                        var priority by remember(base) { mutableIntStateOf(base?.priority ?: 70) }
-                        var enabled by remember(base) { mutableStateOf(base?.enabled ?: true) }
-
-                        val loreEditorScroll = rememberScrollState()
-                        SideEffect { scrollRef.provider = { loreEditorScroll.value } }
-                        Column(
-                            modifier = Modifier.weight(1f).verticalScroll(loreEditorScroll),
-                            verticalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                TextButton(onClick = {
-                                    creatingNewLore = false
-                                    editingLore = null
-                                }) { Text("取消") }
-                                Text(if (base == null) "新增世界书词条" else "编辑世界书词条", fontSize = 15.5.sp, fontWeight = FontWeight.Bold)
-                                TextButton(
-                                    enabled = title.trim().isNotEmpty() && content.trim().isNotEmpty(),
-                                    onClick = {
-                                        val kws = keywordsRaw.split(Regex("""[、,，/｜|\s]+""")).map { it.trim() }.filter { it.isNotEmpty() }
-                                        onSaveWorldbookEntry(
-                                            WorldbookEntry(
-                                                id = base?.id ?: UUID.randomUUID().toString(),
-                                                createdAt = base?.createdAt ?: System.currentTimeMillis(),
-                                                groupId = groupId,
-                                                title = title.trim(),
-                                                category = category.trim().ifEmpty { "设定" },
-                                                content = content.trim(),
-                                                keywords = kws,
-                                                activationMode = activation,
-                                                visibilityScope = visibility,
-                                                allowedCharacterIds = allowedChars.toList(),
-                                                priority = priority,
-                                                enabled = enabled,
-                                            )
-                                        )
-                                        creatingNewLore = false
-                                        editingLore = null
-                                    },
-                                ) { Text("保存词条", fontWeight = FontWeight.Bold) }
-                            }
-
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                OutlinedTextField(
-                                    value = title,
-                                    onValueChange = { title = it },
-                                    label = { Text("词条标题") },
-                                    singleLine = true,
-                                    modifier = Modifier.weight(1.6f),
-                                )
-                                OutlinedTextField(
-                                    value = category,
-                                    onValueChange = { category = it },
-                                    label = { Text("分类") },
-                                    singleLine = true,
-                                    modifier = Modifier.weight(1f),
-                                )
-                            }
-
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                            ) {
-                                Column {
-                                    Text("启用该词条", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = palette.labelPrimary)
-                                    Text("临时关闭后不参与检索，保留设定正文", fontSize = 11.5.sp, color = palette.labelTertiary)
+                    val draft = loreDraft
+                    if (draft != null) {
+                        WorldbookEditor(
+                            draft = draft,
+                            characters = studioState.characters,
+                            registerScroll = { scroll -> scrollRef.provider = { scroll.value } },
+                            update = { loreDraft = it },
+                            cancel = { loreDraft = null },
+                            save = {
+                                submission.submit({ answer ->
+                                    onSaveWorldbookEntry(draft.toEntry(), draft.original, answer)
+                                }) {
+                                    if (loreDraft === draft) loreDraft = null
                                 }
-                                Switch(checked = enabled, onCheckedChange = { enabled = it })
-                            }
-
-                            Text("触发与装载策略", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = palette.labelPrimary)
-                            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                for (mode in LoreActivationMode.entries) {
-                                    NuwaSelectChip(
-                                        label = mode.labelZh,
-                                        selected = activation == mode,
-                                        onClick = { activation = mode },
-                                    )
-                                }
-                            }
-
-                            Text("注入优先级（预算满时优先保留高优先级）", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = palette.labelPrimary)
-                            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                listOf(35 to "低 (35)", 70 to "常规 (70)", 95 to "最高 (95)").forEach { (valP, lbl) ->
-                                    NuwaSelectChip(
-                                        label = lbl,
-                                        selected = (valP == 35 && priority < 55) || (valP == 70 && priority in 55..85) || (valP == 95 && priority > 85),
-                                        onClick = { priority = valP },
-                                    )
-                                }
-                            }
-
-                            if (activation != LoreActivationMode.ALWAYS) {
-                                OutlinedTextField(
-                                    value = keywordsRaw,
-                                    onValueChange = { keywordsRaw = it },
-                                    label = { Text("触发关键词 / 别名（顿号分隔）") },
-                                    placeholder = { Text("例如：核心道具、组织名称、关键地点") },
-                                    singleLine = true,
-                                    modifier = Modifier.fillMaxWidth(),
-                                )
-                            }
-
-                            Text("角色知情权限（信息迷雾隔离）", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = palette.labelPrimary)
-                            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                for (scope in LoreVisibilityScope.entries) {
-                                    NuwaSelectChip(
-                                        label = scope.labelZh,
-                                        selected = visibility == scope,
-                                        onClick = { visibility = scope },
-                                    )
-                                }
-                            }
-
-                            if (visibility == LoreVisibilityScope.SPECIFIC_CHARACTERS) {
-                                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    for (c in studioState.characters) {
-                                        val ok = c.id in allowedChars
-                                        NuwaSelectChip(
-                                            label = c.name,
-                                            selected = ok,
-                                            onClick = { allowedChars = if (ok) allowedChars - c.id else allowedChars + c.id },
-                                        )
-                                    }
-                                }
-                            }
-
-                            OutlinedTextField(
-                                value = content,
-                                onValueChange = { content = it },
-                                label = { Text("世界书设定正文") },
-                                placeholder = { Text("输入该设定的具体规则、背景渊源或隐藏伏笔…") },
-                                minLines = 4,
-                                maxLines = 10,
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                            Spacer(modifier = Modifier.height(24.dp))
-                        }
+                            },
+                        )
                     } else {
                         val categories = remember(entries) { entries.map { it.category }.distinct() }
                         val filteredEntries = remember(entries, selectedLoreCategory) {
@@ -2396,7 +2285,7 @@ fun CreationGroupWorldbookSheet(
                                         .heightIn(min = 32.dp)
                                         .clip(CircleShape)
                                         .background(palette.brand)
-                                        .clickable { creatingNewLore = true }
+                                        .clickable { loreDraft = WorldbookDraft(groupId) }
                                         .padding(horizontal = 12.dp, vertical = 6.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -2451,7 +2340,7 @@ fun CreationGroupWorldbookSheet(
                                         .clip(RoundedCornerShape(16.dp))
                                         .background(palette.cardBg)
                                         .border(0.75.dp, palette.controlBorder, RoundedCornerShape(16.dp))
-                                        .clickable { editingLore = entry }
+                                        .clickable { loreDraft = WorldbookDraft(groupId, entry) }
                                         .padding(14.dp),
                                     verticalArrangement = Arrangement.spacedBy(6.dp),
                                 ) {
@@ -2482,7 +2371,9 @@ fun CreationGroupWorldbookSheet(
                                                 modifier = Modifier
                                                     .clip(CircleShape)
                                                     .background(if (entry.enabled) palette.toggleActiveFill else palette.controlFill)
-                                                    .clickable { onSaveWorldbookEntry(entry.copy(enabled = !entry.enabled)) }
+                                                    .clickable {
+                                                        submission.submit({ answer -> onSaveWorldbookEntry(entry.copy(enabled = !entry.enabled), entry, answer) })
+                                                    }
                                                     .padding(horizontal = 8.dp, vertical = 3.dp),
                                             )
                                             Icon(
@@ -2628,7 +2519,7 @@ fun CreationGroupWorldbookSheet(
             confirmButton = {
                 NuwaProvideFontScale {
                 TextButton(onClick = {
-                    onDeleteWorldbookEntry(targetLore.id)
+                    onDeleteWorldbookEntry(targetLore.id, groupId)
                     confirmDeleteLore = null
                 }) { Text("删除", color = palette.error) }
                 }

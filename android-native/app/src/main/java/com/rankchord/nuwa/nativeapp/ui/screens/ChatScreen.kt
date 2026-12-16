@@ -790,14 +790,7 @@ fun ChatScreen(
                 createCharacterImmediately = false
                 attachCharacterToGroupId = null
             },
-            onSaveCharacter = { card, attachGid, embeddedLore, loreName ->
-                viewModel.saveCharacterCard(
-                    card = card,
-                    attachToGroupId = attachGid,
-                    embeddedWorldbook = embeddedLore,
-                    embeddedWorldbookName = loreName,
-                )
-            },
+            onSaveCharacter = viewModel::saveCharacterCard,
             onDeleteCharacter = { charId ->
                 viewModel.deleteCharacterCard(charId)
             },
@@ -809,12 +802,8 @@ fun ChatScreen(
             onImportCharacterCardUri = { uri, onProgress, onResult ->
                 viewModel.importCharacterCardFromUri(uri, onProgress, onResult)
             },
-            onSaveMemory = { mem ->
-                viewModel.saveCharacterMemory(mem)
-            },
-            onDeleteMemory = { memId ->
-                viewModel.deleteCharacterMemory(memId)
-            },
+            onSaveMemory = viewModel::saveCharacterMemory,
+            onDeleteMemory = viewModel::deleteCharacterMemory,
             onExtractMemoriesFromSession = { charId ->
                 viewModel.extractCharacterMemoriesFromActiveSession(charId)
             },
@@ -838,18 +827,12 @@ fun ChatScreen(
                 showCreationGroupSheet = false
                 editingCreationGroupTarget = null
             },
-            onSaveGroup = { group ->
-                viewModel.saveCreationGroup(group)
-            },
+            onSaveGroup = viewModel::saveCreationGroup,
             onDeleteGroup = { gid ->
                 viewModel.deleteCreationGroup(gid)
             },
-            onSaveWorldbookEntry = { entry ->
-                viewModel.saveWorldbookEntry(entry)
-            },
-            onDeleteWorldbookEntry = { eid ->
-                viewModel.deleteWorldbookEntry(eid)
-            },
+            onSaveWorldbookEntry = viewModel::saveWorldbookEntry,
+            onDeleteWorldbookEntry = viewModel::deleteWorldbookEntry,
             onRequestCreateCharacterForGroup = { gid ->
                 openCharacterStudio(target = null, createImmediately = true, attachGroupId = gid)
             },

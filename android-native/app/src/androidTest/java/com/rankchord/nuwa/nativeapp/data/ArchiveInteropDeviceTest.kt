@@ -61,7 +61,7 @@ class ArchiveInteropDeviceTest {
     }
 
     @Test fun importsAllWritersAndSeparatesPrivateBackupFromShare() {
-        for (writer in listOf("v3", "harmony-full", "ios-full", "web-full")) target {
+        for (writer in listOf("v3", "android-full", "harmony-full", "ios-full", "web-full")) target {
             val backup = asset("$writer.zip")
             assertEquals(writer, 1, load(backup).outcome.addedCount)
             val session = checkNotNull(store.loadSession(sid))

@@ -17,17 +17,16 @@ internal class CompactionResponse {
     var outputTokens: Int? = null
         private set
 
-    private var received = false
-
-    fun shouldRetry(error: AiStreamException, attempt: Int): Boolean =
-        !received && attempt in 0..1 && error.httpStatus == 429
-
     companion object {
-        fun isSizeError(error: AiStreamException) = error.sizeRejected
+        fun isSizeError(error: AiStreamException) = error.sizeRejected &&
+            error.gatewayStatus == null && error.httpStatus in setOf(400, 413, 422)
+
+        fun shouldPause(error: AiStreamException): Boolean =
+            error.httpStatus <= 0 || error.gatewayStatus != null ||
+                error.httpStatus == 408 || error.httpStatus == 429 || error.httpStatus in 500..599
     }
 
     fun accept(event: StreamEvent) {
-        received = true
         when (event) {
             is StreamEvent.BlockStart -> (event.block as? ReplyBlock.Text)?.let {
                 if (it.isTemplate) invalid = true
@@ -46,6 +45,7 @@ internal class CompactionResponse {
     }
 
     fun asSpan(target: CompactionTarget, source: CompactionSource, model: String): CompactionSpan {
+        if (!finished && !invalid) throw AiStreamException("摘要流中断，已保留原文")
         check(finished && !invalid) { "摘要未正常结束，已保留原文" }
         val (body, keywords) = ContextCompaction.extractSummaryAndKeywords(text.toString())
         check(body.isNotBlank() && !body.startsWith("<!-- KEYWORDS:", ignoreCase = true)) {

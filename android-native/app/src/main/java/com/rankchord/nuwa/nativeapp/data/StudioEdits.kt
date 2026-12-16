@@ -6,6 +6,8 @@ import com.rankchord.nuwa.nativeapp.model.SessionCreationBinding
 import com.rankchord.nuwa.nativeapp.model.WorldbookEntry
 import java.util.UUID
 
+internal class StudioEditConflict : IllegalStateException("记录已被修改，请核对最新内容")
+
 internal data class StudioSnapshot(
     val characters: List<CharacterCard>,
     val groups: List<CreationGroup>,

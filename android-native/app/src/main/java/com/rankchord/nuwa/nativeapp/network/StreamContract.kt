@@ -42,6 +42,7 @@ class AiStreamException(
     // A gateway can write a status inside an already accepted stream. Never retry it as an HTTP rejection.
     val gatewayStatus: Int? = null,
     val sizeRejected: Boolean = sizeRejection(httpStatus, kind, message),
+    val rejectedBytes: Long? = null,
 ) : Exception(message)
 
 data class StreamChatParams(
@@ -61,10 +62,20 @@ data class StreamChatParams(
     val latestReminder: String? = null,
     val omitExtendedFor1M: Boolean = false,
     val imageCap: Int = AiStreamClient.MAX_REQUEST_IMAGES,
-    val rejectedImageIds: Set<String> = emptySet(),
+    val allowedHistoryImages: Set<RequestAttachments.HistoryImage>? = null,
     val openAISearchModeOverride: OpenAISearchMode? = null,
     val openAIIncludeThinkingOverride: Boolean? = null,
     val openAIFileStyleOverride: OpenAIFileStyle? = null,
     val openAIForceInlineFallback: Boolean = false,
+    // Non-null only for sponsored summaries. Includes the JSON envelope and escaped text.
+    val sponsoredByteLimitExclusive: Long? = null,
     val onAttachmentsBuilt: ((RequestAttachments) -> Unit)? = null,
-)
+) {
+    internal fun checkWireSize(bytes: Long) {
+        val limit = sponsoredByteLimitExclusive ?: return
+        check(bytes in 1 until limit) { "拆分后的请求未变小，已保留原文" }
+    }
+
+    internal fun mayRetryWithoutUsage(includeUsage: Boolean, status: Int, error: String) =
+        sponsoredByteLimitExclusive == null && includeUsage && ProviderRequests.rejectsUsage(status, error)
+}

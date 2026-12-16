@@ -119,7 +119,7 @@ class RequestAttachmentsTest {
             )
             val result = capture(params(protocol, listOf(current)).copy(
                 history = history, latestReminder = "新时间", openAIFileStyleOverride = style,
-                rejectedImageIds = setOf("skip", "today"),
+                allowedHistoryImages = setOf(RequestAttachments.HistoryImage(history.first().id, false, 2, image.id)),
                 prefixReply = ChatMessage(role = "assistant", content = "partial", status = ReplyStatus.STOPPED),
             ))
             val rows = checkNotNull(result.body) { result.error.toString() }.getJSONArray("messages")
@@ -141,6 +141,68 @@ class RequestAttachmentsTest {
             assertEquals(setOf(image), trace.expiredFiles(setOf("file-good", "file-skip", "file-elsewhere"), scope(protocol)))
             assertTrue(trace.expiredFiles(emptySet(), scope(protocol)).isEmpty())
             assertTrue(trace.expiredFiles(setOf("file-good"), "other").isEmpty())
+        }
+    }
+
+    @Test fun retriesOnlySeeParametersActuallyEncodedOnTheWire() {
+        val plain = capture(params()).trace!!.options
+        assertFalse(plain.thinking || plain.extended)
+        assertEquals(OpenAISearchMode.NONE, plain.search)
+        val active = capture(params().copy(
+            searchEnabled = true,
+            openAISearchModeOverride = OpenAISearchMode.OPENAI_WEB_SEARCH_OPTIONS,
+            openAIIncludeThinkingOverride = true,
+        )).trace!!.options
+        assertTrue(active.thinking)
+        assertEquals(OpenAISearchMode.OPENAI_WEB_SEARCH_OPTIONS, active.search)
+        val anthropic = params(ApiProtocol.ANTHROPIC)
+        assertTrue(capture(anthropic).trace!!.options.extended)
+        assertFalse(capture(anthropic.copy(omitExtendedFor1M = true)).trace!!.options.extended)
+        val doc = file("guide", false, ApiProtocol.ANTHROPIC)
+        assertFalse(capture(params(ApiProtocol.ANTHROPIC, listOf(doc))).trace!!.options.extended)
+    }
+
+    @Test fun rejectionRemovesJustThatOccurrenceWithoutRefillingOlderHistory() {
+        for (protocol in listOf(ApiProtocol.OPENAI, ApiProtocol.ANTHROPIC)) {
+            val photo = file("repeat", protocol = protocol)
+            val older = file("never", protocol = protocol)
+            val rows = listOf(older, photo, photo).flatMapIndexed { i, image ->
+                listOf(
+                    ChatMessage(id = "q$i", role = "user", content = "q$i", files = listOf(image)),
+                    ChatMessage(id = "a$i", role = "assistant", content = "a$i"),
+                )
+            }
+            val before = params(protocol, listOf(photo)).copy(history = rows, imageCap = 3)
+            val first = capture(before)
+            val trace = checkNotNull(first.trace)
+            val position = if (protocol == ApiProtocol.OPENAI) 3 else 2
+            assertEquals("q1", trace.rejectedSource(position, 0)?.ownerId)
+            assertEquals(3, trace.imageCount)
+            val fallback = RequestFallbacks(AiStreamClient(), false)
+            runBlocking {
+                assertTrue(fallback.advance(AiFailureKind.UnsupportedImage(position, 0), false, base, "offline",
+                    scope(protocol), trace, { _, _ -> false }, {}, {}))
+            }
+            val second = capture(fallback.applyTo(before))
+            assertEquals(2, second.trace!!.imageCount)
+            assertEquals(1, second.trace.currentImages)
+            assertEquals(setOf("q2"), second.trace.includedHistory().map { it.ownerId }.toSet())
+            assertFalse(second.body.toString().contains("file-never"))
+            assertEquals(3, capture(before).trace!!.imageCount)
+        }
+    }
+
+    @Test fun ambiguousFailureNeverPointsAtTheFirstOfTwoCoordinates() {
+        val one = "messages.2.content.0: invalid image"
+        for (code in listOf(400, 422)) {
+            val longError = one + " ".repeat(8500) + "messages.8.content.0: invalid image"
+            assertEquals(AiFailureKind.Generic, classifyHttpError(code, longError, ApiProtocol.OPENAI).kind)
+            assertEquals(AiFailureKind.Generic, classifyHttpError(code, one + "a".repeat(65536), ApiProtocol.OPENAI).kind)
+            assertEquals(AiFailureKind.UnsupportedImage(2, 0), classifyHttpError(code, one, ApiProtocol.OPENAI).kind)
+            assertEquals(AiFailureKind.Generic, classifyHttpError(code, "messages.1.content.1: unrelated / $one", ApiProtocol.OPENAI).kind)
+        }
+        for (code in listOf(429, 504)) {
+            assertEquals(AiFailureKind.Generic, classifyHttpError(code, one, ApiProtocol.OPENAI).kind)
         }
     }
 

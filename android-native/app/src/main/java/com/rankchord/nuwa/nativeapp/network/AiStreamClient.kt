@@ -247,7 +247,7 @@ class AiStreamClient internal constructor(
             if ((protocol == ApiProtocol.OPENAI || protocol == ApiProtocol.GEMINI) && (res.code == 404 || res.code == 405)) {
                 return@consumeCancellable
             }
-            val raw = res.peekBody(64 * 1024L).string()
+            val raw = res.rejectionBody()
             val mappedStatus = if (protocol == ApiProtocol.GEMINI && res.code == 400 &&
                 (raw.contains("API_KEY_INVALID", ignoreCase = true) || raw.contains("API key not valid", ignoreCase = true))
             ) 401 else res.code
@@ -292,7 +292,7 @@ class AiStreamClient internal constructor(
             .build()
 
         uploadClient.newCall(req).consumeCancellable { res ->
-            val raw = res.peekBody(64 * 1024L).string()
+            val raw = res.rejectionBody()
             if (!res.isSuccessful) {
                 throw classifyHttpError(res.code, raw, settings.effectiveProtocol)
             }
@@ -398,8 +398,7 @@ class AiStreamClient internal constructor(
             val accepted = ArrayList<FileAttachment>()
             for (file in files.asReversed()) {
                 val duplicate = carried && trace.alreadyRetained(file)
-                if ((!current && file.isImage && file.id in params.rejectedImageIds) ||
-                    !isServerIdUsable(file.serverId, file.serverIdScope, currentScope, isOpenAI = false) ||
+                if (!isServerIdUsable(file.serverId, file.serverIdScope, currentScope, isOpenAI = false) ||
                     (file.isImage && imageSlots == 0) || duplicate) {
                     if (!current) trace.omittedHistory(duplicate)
                     continue
@@ -413,8 +412,8 @@ class AiStreamClient internal constructor(
         val currentFiles = referenceParts(params.question.files, current = true, carried = false)
         val selected = projected.asReversed().map { item ->
             when (item) {
-                is ProjectedContextItem.Compaction -> referenceParts(item.carriedFiles, current = false, carried = true)
-                is ProjectedContextItem.Round -> referenceParts(item.round.question.files, current = false, carried = false)
+                is ProjectedContextItem.Compaction -> referenceParts(trace.historyFiles(item), current = false, carried = true)
+                is ProjectedContextItem.Round -> referenceParts(trace.historyFiles(item), current = false, carried = false)
             }
         }.asReversed()
         for ((index, item) in projected.withIndex()) {
@@ -468,7 +467,6 @@ class AiStreamClient internal constructor(
 
         val msgArray = JSONArray()
         rawMessages.forEach { msgArray.put(it) }
-        trace.finish(msgArray)
 
         val systemText = params.systemPrompt.trim().ifEmpty {
             if (isDeepSeekTarget) NuwaDefaults.DEFAULT_SYSTEM_PROMPT else ""
@@ -503,6 +501,7 @@ class AiStreamClient internal constructor(
             }
         }
 
+        trace.finish(msgArray, options = RequestAttachments.Options(extended = isDeepSeekTarget && body.has("tools")))
         val req = Request.Builder()
             .url(url)
             .header("Content-Type", "application/json")
@@ -515,13 +514,13 @@ class AiStreamClient internal constructor(
 
         executeStreamWithPreHeaderRecovery(req, owner) { res ->
             if (!res.isSuccessful) {
-                throw classifyHttpError(res.code, res.peekBody(64 * 1024L).string(), ApiProtocol.ANTHROPIC)
+                throw classifyHttpError(res.code, res.rejectionBody(), ApiProtocol.ANTHROPIC)
             }
             val ct = res.header("Content-Type").orEmpty().lowercase()
             if (!ct.contains("text/event-stream")) {
                 throw AiStreamException("服务端没有返回流式回复。")
             }
-            val stream = res.body?.byteStream() ?: throw AiStreamException("服务端未返回有效流")
+            val stream = res.body?.source()?.let { ResponseEventStream(it) } ?: throw AiStreamException("服务端未返回有效流")
             parseAnthropicSse(stream, params.wantsTitle, emit)
         }
     }
@@ -552,7 +551,7 @@ class AiStreamClient internal constructor(
             when (item) {
                 is ProjectedContextItem.Compaction -> {
                     val (uText, aText) = ContextCompaction.toCompactionMessagePair(item.span, item.carriedFiles)
-                    rawTurns.add(RawTurn("user", uText, item.carriedFiles, item.span))
+                    rawTurns.add(RawTurn("user", uText, trace.historyFiles(item), item.span))
                     rawTurns.add(RawTurn("assistant", aText, emptyList()))
                 }
                 is ProjectedContextItem.Round -> {
@@ -561,7 +560,7 @@ class AiStreamClient internal constructor(
                     val qText = if (!r.recalledMemory?.blockText.isNullOrBlank()) {
                         if (q.content.isBlank()) r.recalledMemory!!.blockText!! else "${r.recalledMemory!!.blockText}\n\n${q.content}"
                     } else q.content
-                    rawTurns.add(RawTurn("user", qText, q.files))
+                    rawTurns.add(RawTurn("user", qText, trace.historyFiles(item)))
                     rawTurns.add(RawTurn("assistant", r.fullTextContent, emptyList()))
                 }
             }
@@ -598,9 +597,8 @@ class AiStreamClient internal constructor(
             val extraText = StringBuilder()
             val included = mutableListOf<FileAttachment>()
             for (f in turn.files) {
-                val rejected = !current && f.isImage && f.id in params.rejectedImageIds
                 val duplicate = turn.span != null && trace.alreadyRetained(f)
-                if (rejected || duplicate || (f.isImage && totalImgBudget <= 0)) {
+                if (duplicate || (f.isImage && totalImgBudget <= 0)) {
                     if (!current) trace.omittedHistory(duplicate)
                     continue
                 }
@@ -669,7 +667,6 @@ class AiStreamClient internal constructor(
             msgArray.put(JSONObject().put("role", rawTurns[idx].role).put("content", builtTurnContents[idx] ?: rawTurns[idx].text))
         }
 
-        trace.finish(msgArray)
         val body = JSONObject().apply {
             put("model", params.model)
             put("messages", msgArray)
@@ -695,6 +692,11 @@ class AiStreamClient internal constructor(
             }
         }
 
+        trace.finish(msgArray, options = RequestAttachments.Options(
+            search = if (params.searchEnabled) searchMode else OpenAISearchMode.NONE,
+            thinking = body.has("thinking"),
+            files = if (allowFileBlocks) fileStyle else OpenAIFileStyle.UNSUPPORTED,
+        ))
         val cacheKey = "$url#${params.model}"
         var includeUsage = (usageUnsupportedUntil[cacheKey] ?: 0L) <= System.currentTimeMillis()
         if (includeUsage) body.put("stream_options", JSONObject().put("include_usage", true))
@@ -707,21 +709,28 @@ class AiStreamClient internal constructor(
                 .post(body.toString().toRequestBody(jsonMediaType))
                 .build()
 
+            val bytes = checkNotNull(req.body).contentLength()
+            params.checkWireSize(bytes)
             var retryWithoutUsage = false
             executeStreamWithPreHeaderRecovery(req, owner) { res ->
                 if (!res.isSuccessful) {
-                    val error = res.peekBody(64 * 1024L).string()
-                    if (includeUsage && ProviderRequests.rejectsUsage(res.code, error)) {
+                    val error = res.rejectionBody()
+                    if (params.mayRetryWithoutUsage(includeUsage, res.code, error)) {
                         retryWithoutUsage = true
                         return@executeStreamWithPreHeaderRecovery
                     }
-                    throw classifyHttpError(res.code, error, ApiProtocol.OPENAI)
+                    val failure = classifyHttpError(res.code, error, ApiProtocol.OPENAI)
+                    if (params.sponsoredByteLimitExclusive != null && failure.sizeRejected) {
+                        throw AiStreamException(failure.message.orEmpty(), res.code, failure.kind,
+                            sizeRejected = true, rejectedBytes = bytes)
+                    }
+                    throw failure
                 }
                 val ct = res.header("Content-Type").orEmpty().lowercase()
                 if (ct.contains("application/json")) {
-                    throw classifyHttpError(res.code, res.peekBody(64 * 1024L).string(), ApiProtocol.OPENAI)
+                    throw classifyHttpError(res.code, res.rejectionBody(), ApiProtocol.OPENAI)
                 }
-                val stream = res.body?.byteStream() ?: throw AiStreamException("服务端未返回有效流")
+                val stream = res.body?.source()?.let { ResponseEventStream(it) } ?: throw AiStreamException("服务端未返回有效流")
                 parseOpenAISse(stream, emit)
             }
             if (!retryWithoutUsage) return
@@ -757,7 +766,7 @@ class AiStreamClient internal constructor(
             var shouldContinueAttempt = false
             executeStreamWithPreHeaderRecovery(req, owner) { res ->
                 if (!res.isSuccessful) {
-                    val raw = res.peekBody(64 * 1024L).string()
+                    val raw = res.rejectionBody()
                     if (attempt < 2) {
                         if (includeThinking && (res.code == 400 || res.code == 422) &&
                             Regex("thinkingConfig|includeThoughts|thinking_config|include_thoughts|thinking is not supported|thought summaries", RegexOption.IGNORE_CASE).containsMatchIn(raw)
@@ -777,7 +786,7 @@ class AiStreamClient internal constructor(
                     }
                     throw classifyHttpError(res.code, raw, ApiProtocol.GEMINI)
                 }
-                val stream = res.body?.byteStream() ?: throw AiStreamException("服务端未返回有效流")
+                val stream = res.body?.source()?.let { ResponseEventStream(it) } ?: throw AiStreamException("服务端未返回有效流")
                 parseGeminiSse(stream, emit)
             }
             if (!shouldContinueAttempt) return
@@ -800,7 +809,7 @@ class AiStreamClient internal constructor(
             when (item) {
                 is ProjectedContextItem.Compaction -> {
                     val (u, a) = ContextCompaction.toCompactionMessagePair(item.span, item.carriedFiles)
-                    rawTurns.add(GTurn("user", u, item.carriedFiles, item.span))
+                    rawTurns.add(GTurn("user", u, trace.historyFiles(item), item.span))
                     rawTurns.add(GTurn("model", a, emptyList()))
                 }
                 is ProjectedContextItem.Round -> {
@@ -809,7 +818,7 @@ class AiStreamClient internal constructor(
                     val qText = if (!r.recalledMemory?.blockText.isNullOrBlank()) {
                         if (q.content.isBlank()) r.recalledMemory!!.blockText!! else "${r.recalledMemory!!.blockText}\n\n${q.content}"
                     } else q.content
-                    rawTurns.add(GTurn("user", qText, q.files))
+                    rawTurns.add(GTurn("user", qText, trace.historyFiles(item)))
                     rawTurns.add(GTurn("model", r.fullTextContent, emptyList()))
                 }
             }
@@ -840,7 +849,7 @@ class AiStreamClient internal constructor(
                 val length = attachmentStore?.localFile(f)?.length() ?: 0L
                 val duplicate = t.span != null && trace.alreadyRetained(f)
                 if (length <= 0L || duplicate ||
-                    (f.isImage && (remImgs <= 0 || (!current && f.id in params.rejectedImageIds)))) {
+                    (f.isImage && remImgs <= 0)) {
                     if (!current) trace.omittedHistory(duplicate)
                     continue
                 }

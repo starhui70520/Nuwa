@@ -54,9 +54,55 @@ class StudioTransactionDeviceTest {
         }
     }
 
+    @Test fun editingAWorldbookRequiresItsOriginalSnapshotEvenAtTheSameTimestamp() {
+        val group = CreationGroup(id = "project", name = "项目")
+        val draft = WorldbookEntry(id = "draft", groupId = group.id, title = "first", content = "cedar")
+        KnowledgeDatabase(context, name).use { studio ->
+            studio.upsertCreationGroup(group)
+            studio.saveLoreEdit(draft, null)
+            val newer = draft.copy(content = "birch")
+            studio.saveLoreEdit(newer, draft)
+            assertThrows(StudioEditConflict::class.java) { studio.saveLoreEdit(draft, null) }
+            assertThrows(StudioEditConflict::class.java) { studio.saveLoreEdit(draft.copy(title = "other"), draft) }
+            assertEquals(listOf(newer), studio.loadAllWorldbookEntriesByGroup()[group.id])
+            studio.deleteWorldbookEntry(newer.id, group.id)
+            assertThrows(StudioEditConflict::class.java) { studio.saveLoreEdit(draft, newer) }
+        }
+        KnowledgeDatabase(context, name).use { reopened ->
+            assertTrue(reopened.loadAllWorldbookEntriesByGroup().isEmpty())
+        }
+    }
+
+    @Test fun staleLoreEditCannotReassignAnIdOrProduceOrphans() {
+        val one = CreationGroup(id = "one", name = "one")
+        val two = CreationGroup(id = "two", name = "two", updatedAt = 12L)
+        val entry = WorldbookEntry(groupId = one.id, id = "same", title = "original", content = "pine tree")
+        KnowledgeDatabase(context, name).use { studio ->
+            studio.upsertCreationGroup(one)
+            studio.upsertCreationGroup(two)
+            studio.upsertWorldbookEntry(entry)
+            assertThrows(IllegalStateException::class.java) {
+                studio.deleteWorldbookEntry(entry.id, two.id)
+            }
+            assertThrows(IllegalStateException::class.java) {
+                studio.upsertWorldbookEntry(entry.copy(groupId = two.id, content = "wrong owner"))
+            }
+            assertThrows(IllegalStateException::class.java) {
+                studio.upsertWorldbookEntry(entry.copy(groupId = "missing", id = "unbound"))
+            }
+        }
+        KnowledgeDatabase(context, name).use { reopened ->
+            assertEquals(two, reopened.loadAllCreationGroups().single { it.id == two.id })
+            assertEquals(mapOf(one.id to listOf(entry)), reopened.loadAllWorldbookEntriesByGroup())
+            assertEquals(setOf(entry.id), reopened.queryFtsCandidates("pine", setOf(one.id), null).first)
+            assertTrue(reopened.queryFtsCandidates("wrong", setOf(two.id), null).first.isEmpty())
+        }
+    }
+
     @Test fun ownerIsCheckedBeforeTheFtsBudget() {
         KnowledgeDatabase(context, name).use { studio ->
             studio.writeTransaction {
+                for (id in listOf("one", "two", "unrelated")) upsertCreationGroup(CreationGroup(id = id, name = id))
                 val seed = WorldbookEntry(groupId = "one", id = "first", title = "A", content = "pine forest")
                 upsertWorldbookEntry(seed)
                 upsertWorldbookEntry(seed.copy(groupId = "two", id = "second"))

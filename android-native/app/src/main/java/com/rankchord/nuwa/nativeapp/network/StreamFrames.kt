@@ -3,10 +3,38 @@ package com.rankchord.nuwa.nativeapp.network
 import org.json.JSONException
 import org.json.JSONObject
 import org.json.JSONTokener
-import java.io.BufferedReader
 import java.io.InputStream
 import java.io.InputStreamReader
 import java.nio.charset.CharacterCodingException
+
+// Cap both a single line and the concatenation of multiline data before building JSON.
+internal const val MAX_FRAME_CHARS = 4 * 1024 * 1024
+
+private inline fun InputStream.forEachStreamLine(consume: (String) -> Unit) {
+    InputStreamReader(this, Charsets.UTF_8.newDecoder()).use { reader ->
+        val chars = CharArray(8192)
+        val line = StringBuilder()
+        var cr = false
+        while (true) {
+            val count = reader.read(chars)
+            if (count == -1) break
+            var start = 0
+            for (i in 0 until count) {
+                val c = chars[i]
+                if (c == '\n' || c == '\r') {
+                    if (line.length + i - start > MAX_FRAME_CHARS) throw damagedFrame()
+                    if (c != '\n' || !cr) consume(line.append(chars, start, i - start).toString())
+                    line.setLength(0)
+                    start = i + 1
+                }
+                cr = c == '\r'
+            }
+            if (line.length + count - start > MAX_FRAME_CHARS) throw damagedFrame()
+            line.append(chars, start, count - start)
+        }
+        if (line.isNotEmpty()) consume(line.toString())
+    }
+}
 
 /** All protocols use the same wire framing, including a final frame without a blank line.
  * The decoder for each provider still owns the meaning of its completion marker. */
@@ -34,30 +62,28 @@ internal fun readStreamFrames(stream: InputStream, accept: (event: String, data:
         }
     }
     try {
-        BufferedReader(InputStreamReader(stream, Charsets.UTF_8.newDecoder())).use { reader ->
-            var first = true
-            while (true) {
-                val rawLine = reader.readLine() ?: break
-                val line = if (first) rawLine.removePrefix("\uFEFF") else rawLine
-                first = false
-                when {
-                    line.isEmpty() -> flush()
-                    line.startsWith("event:") -> event = line.substring(6).trim()
-                    line.startsWith("data:") -> {
-                        val payload = line.substring(5).removePrefix(" ")
-                        if (payload.trim() == "[DONE]") {
-                            // Some gateways append this line to the last JSON without a separator.
-                            flush()
-                            accept("", null)
-                        } else {
-                            if (data.isNotEmpty()) data.append('\n')
-                            data.append(payload)
-                        }
+        var first = true
+        stream.forEachStreamLine { rawLine ->
+            val line = if (first) rawLine.removePrefix("\uFEFF") else rawLine
+            first = false
+            when {
+                line.isEmpty() -> flush()
+                line.startsWith("event:") -> event = line.substring(6).trim()
+                line.startsWith("data:") -> {
+                    val payload = line.substring(5).removePrefix(" ")
+                    if (payload.trim() == "[DONE]") {
+                        // Some gateways append this line to the last JSON without a separator.
+                        flush()
+                        accept("", null)
+                    } else {
+                        if (data.isNotEmpty()) data.append('\n')
+                        if (data.length + payload.length > MAX_FRAME_CHARS) throw damagedFrame()
+                        data.append(payload)
                     }
                 }
             }
-            flush()
         }
+        flush()
     } catch (_: CharacterCodingException) {
         throw damagedFrame()
     }

@@ -41,13 +41,13 @@ class CompactionSafetyTest {
     private fun summary(t: CompactionTarget, len: Int = 1538) =
         response("摘".repeat(len)).asSpan(t, CompactionSource.MANUAL, "synthetic")
 
-    @Test fun retryOnlyUnstartedRateLimitsAndSplitOnlyForSizeErrors() {
-        val limit = AiStreamException("rate limit", 429)
-        val fresh = CompactionResponse()
-        assertTrue(fresh.shouldRetry(limit, 0))
-        assertFalse(fresh.shouldRetry(limit, 2))
-        assertFalse(fresh.shouldRetry(AiStreamException("gateway timeout", 504), 0))
-        assertFalse(response("半段", null).shouldRetry(limit, 0))
+    @Test fun pauseOnTransientFailuresAndSplitOnlyForExplicitSizeRejection() {
+        for (code in listOf(408, 429, 500, 504)) {
+            val error = AiStreamException("context_length_exceeded", code)
+            assertTrue(CompactionResponse.shouldPause(error))
+            assertFalse(CompactionResponse.isSizeError(error))
+        }
+        assertTrue(CompactionResponse.isSizeError(AiStreamException("context_length_exceeded", 422)))
         assertFalse(CompactionResponse.isSizeError(AiStreamException("bad model", 400)))
         assertTrue(CompactionResponse.isSizeError(AiStreamException("context_length_exceeded", 400)))
         assertTrue(CompactionResponse.isSizeError(AiStreamException("payload", 413)))

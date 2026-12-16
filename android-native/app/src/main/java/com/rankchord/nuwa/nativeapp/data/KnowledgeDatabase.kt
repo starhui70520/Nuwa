@@ -274,6 +274,31 @@ class KnowledgeDatabase(
         }
     }
 
+    /** Compare the exact draft base before slot normalization can replace another memory. */
+    internal fun saveMemoryEdit(memory: CharacterMemoryEntry, original: CharacterMemoryEntry?) = writeTransaction {
+        val current = readMemories(writableDatabase, memory.characterId)[memory.characterId]
+            ?.firstOrNull { it.id == memory.id }
+        if (current != original || original?.let { it.characterId != memory.characterId || it.id != memory.id } == true) {
+            throw StudioEditConflict()
+        }
+        if (current != null && memory.isPinned != current.isPinned &&
+            memory.copy(isPinned = current.isPinned, updatedAt = current.updatedAt) == current
+        ) {
+            // Pinning has no effect on slot replacement or full-text indexing.
+            val db = writableDatabase
+            val cv = ContentValues().apply {
+                put("is_pinned", if (memory.isPinned) 1 else 0)
+                put("updated_at", memory.updatedAt)
+            }
+            check(db.update("character_memories", cv, "id = ? AND character_id = ?",
+                arrayOf(memory.id, memory.characterId)) == 1)
+            check(db.update("characters", ContentValues().apply { put("updated_at", memory.updatedAt) },
+                "id = ?", arrayOf(memory.characterId)) == 1)
+        } else {
+            upsertCharacterMemory(memory)
+        }
+    }
+
     fun upsertCharacterMemory(memory: CharacterMemoryEntry) {
         val db = writableDatabase
         db.transaction(exclusive = false) {
@@ -336,10 +361,12 @@ class KnowledgeDatabase(
         )
     }
 
-    fun deleteCharacterMemory(memoryId: String) {
+    fun deleteCharacterMemory(memoryId: String, characterId: String) {
         val db = writableDatabase
         db.transaction(exclusive = false) {
-            db.delete("character_memories", "id = ?", arrayOf(memoryId))
+            check(db.delete("character_memories", "id = ? AND character_id = ?", arrayOf(memoryId, characterId)) == 1) {
+                "记忆已移除或角色不符"
+            }
             deactivateEntityInTx(db, KIND_MEMORY, memoryId)
         }
     }
@@ -414,11 +441,14 @@ class KnowledgeDatabase(
         }
     }
 
-    fun loadAllWorldbookEntriesByGroup(): Map<String, List<WorldbookEntry>> {
+    fun loadAllWorldbookEntriesByGroup(): Map<String, List<WorldbookEntry>> = readLore(null)
+
+    private fun readLore(entryId: String?): Map<String, List<WorldbookEntry>> {
         val map = LinkedHashMap<String, MutableList<WorldbookEntry>>()
+        val filter = if (entryId == null) "" else " WHERE id = ?"
         readableDatabase.rawQuery(
-            "SELECT id, group_id, title, category, content, keywords_json, activation_mode, visibility_scope, allowed_character_ids_json, priority, enabled, created_at, updated_at FROM worldbook_entries ORDER BY priority DESC, updated_at DESC",
-            null,
+            "SELECT id, group_id, title, category, content, keywords_json, activation_mode, visibility_scope, allowed_character_ids_json, priority, enabled, created_at, updated_at FROM worldbook_entries$filter ORDER BY priority DESC, updated_at DESC",
+            entryId?.let { arrayOf(it) },
         ).use { c ->
             while (c.moveToNext()) {
                 val gid = c.getString(1) ?: continue
@@ -444,15 +474,30 @@ class KnowledgeDatabase(
         return map
     }
 
+    internal fun saveLoreEdit(entry: WorldbookEntry, original: WorldbookEntry?) = writeTransaction {
+        val current = readLore(entry.id).values.firstOrNull()?.firstOrNull()
+        if (current != original || (current != null && current.groupId != entry.groupId)) throw StudioEditConflict()
+        upsertWorldbookEntry(entry)
+    }
+
     fun upsertWorldbookEntry(entry: WorldbookEntry) {
         val db = writableDatabase
         db.transaction(exclusive = false) {
+            val changed = db.update(
+                "creation_groups", ContentValues().apply { put("updated_at", System.currentTimeMillis()) },
+                "id = ?", arrayOf(entry.groupId),
+            )
+            check(changed == 1) { "项目已不存在" }
             upsertWorldbookInTx(db, entry)
-            db.execSQL("UPDATE creation_groups SET updated_at = ? WHERE id = ?", arrayOf<Any>(System.currentTimeMillis(), entry.groupId))
         }
     }
 
     private fun upsertWorldbookInTx(db: SQLiteDatabase, entry: WorldbookEntry) {
+        val foreign = db.rawQuery(
+            "SELECT 1 FROM worldbook_entries WHERE id = ? AND group_id != ?",
+            arrayOf(entry.id, entry.groupId),
+        ).use { it.moveToFirst() }
+        check(!foreign) { "词条归属不一致" }
         val cv = ContentValues().apply {
             put("id", entry.id)
             put("group_id", entry.groupId)
@@ -482,10 +527,12 @@ class KnowledgeDatabase(
         }
     }
 
-    fun deleteWorldbookEntry(entryId: String) {
+    fun deleteWorldbookEntry(entryId: String, groupId: String) {
         val db = writableDatabase
         db.transaction(exclusive = false) {
-            db.delete("worldbook_entries", "id = ?", arrayOf(entryId))
+            check(db.delete("worldbook_entries", "id = ? AND group_id = ?", arrayOf(entryId, groupId)) == 1) {
+                "词条已移除或项目不符"
+            }
             deactivateEntityInTx(db, KIND_LORE, entryId)
         }
     }

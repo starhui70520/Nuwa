@@ -34,6 +34,7 @@ data class CompactionTarget(
     val originalTokensEstimate: Int,
     val previousSummaries: List<CompactionSpan>,
     val strippedPreviousSummaries: Boolean = false,
+    val byteLimitExclusive: Long = Long.MAX_VALUE,
 )
 
 data class ContextStats(
@@ -522,6 +523,7 @@ object ContextCompaction {
             originalTokensEstimate = leftRounds.sumOf { estimateRoundTokens(it) },
             previousSummaries = target.previousSummaries,
             strippedPreviousSummaries = target.strippedPreviousSummaries,
+            byteLimitExclusive = target.byteLimitExclusive,
         )
         val right = CompactionTarget(
             startRoundIndex = rightStart,
@@ -532,6 +534,7 @@ object ContextCompaction {
             originalTokensEstimate = rightRounds.sumOf { estimateRoundTokens(it) },
             previousSummaries = target.previousSummaries,
             strippedPreviousSummaries = target.strippedPreviousSummaries,
+            byteLimitExclusive = target.byteLimitExclusive,
         )
         return left to right
     }

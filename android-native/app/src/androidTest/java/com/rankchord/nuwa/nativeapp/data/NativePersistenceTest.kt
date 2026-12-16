@@ -118,6 +118,32 @@ class NativePersistenceTest {
         }
     }
 
+    @Test fun anOlderMemoryEditorCannotUndoNewerSlotOwnersOrOverwritePinnedText() {
+        val initial = CharacterMemoryEntry(id = "old", characterId = "c", slotKey = "颜色", content = "蓝色")
+        KnowledgeDatabase(context, studioName).use { db ->
+            db.upsertCharacter(CharacterCard(id = "c", name = "测试", persona = "测试", memories = listOf(initial)))
+            val old = db.loadAllCharacters().single().memories.single()
+            val newer = old.copy(id = "new", content = "绿色")
+            db.upsertCharacterMemory(newer)
+            assertThrows(StudioEditConflict::class.java) {
+                db.saveMemoryEdit(old.copy(keywords = listOf("旧草稿")), old)
+            }
+            val current = db.loadAllCharacters().single().memories.single()
+            assertEquals(newer.id, current.id)
+            val pinned = current.copy(isPinned = true, updatedAt = current.updatedAt + 1)
+            db.saveMemoryEdit(pinned, current)
+            assertThrows(StudioEditConflict::class.java) {
+                db.saveMemoryEdit(current.copy(content = "过期内容"), current)
+            }
+            assertEquals(pinned, db.loadAllCharacters().single().memories.single())
+        }
+        KnowledgeDatabase(context, studioName).use { reopened ->
+            val latest = reopened.loadAllCharacters().single().memories.single()
+            assertEquals("绿色", latest.content)
+            assertTrue(latest.isPinned)
+        }
+    }
+
     @Test fun memoryGroupRollsBackAndRefusesStaleSnapshot() {
         KnowledgeDatabase(context, studioName).use { studio ->
             val a = CharacterMemoryEntry(id = "a", characterId = "c", category = "状态", slotKey = "颜色", content = "蓝色")
@@ -407,7 +433,10 @@ class NativePersistenceTest {
         KnowledgeDatabase(context, studioName).use { db ->
             db.saveCharacterWithLore(form, null, emptyList(), "")
             db.upsertCharacterMemory(old.copy(content = "新版"))
-            db.deleteCharacterMemory(deleted.id)
+            assertThrows(IllegalStateException::class.java) {
+                db.deleteCharacterMemory(old.id, "stale-owner")
+            }
+            db.deleteCharacterMemory(deleted.id, form.id)
             db.upsertCharacterMemory(old.copy(id = "n", content = "新增"))
             db.saveCharacterWithLore(form.copy(name = "新名字"), null, emptyList(), "")
         }
