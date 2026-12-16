@@ -64,6 +64,58 @@ class ArchiveMergeSafetyTest {
         getInputStream(getEntry(name)).bufferedReader(Charsets.UTF_8).use { it.readText() }
 
     @Test
+    fun forkIsScopedToItsSourceAndProtectedAgainstRenamesAndEdits() {
+        val firstId = "38d3aa65-d078-4a98-96c7-d40788dc3b87"
+        val first = ChatSession(
+            id = firstId, title = "same",
+            messages = listOf(
+                ChatMessage(id = "q", role = "user", content = "分叉👋"),
+                ChatMessage(id = "a", parentId = "q", role = "assistant", content = "reply"),
+            ),
+        ).normalizedTree()
+        val second = first.copy(id = "0901c9fd-b962-4773-8d33-a6bfdb0c72df")
+        val incoming = listOf(first, second)
+        val local = incoming.map { session -> session.copy(messages = session.messages.map { it.copy(content = "原文") }) }
+        val old = first.copy(id = "old-id", title = "D分支·same").metadataOnly()
+        val result = DeepSeekArchiveCodec.mergeSessions(incoming, local + old) { error("unrelated record read") }
+        assertEquals(2, result.outcome.branchedCount)
+        val branch = result.mergedSessions[3]
+        assertEquals("e5bcce51-57aa-8e4e-b501-1e605b102450", branch.id)
+        assertEquals(branch.id, ArchiveSessionIdentity.branch(first.copy(messages = first.messages.reversed()), 0))
+        assertEquals(5, result.mergedSessions.map { it.id }.distinct().size)
+        val renamed = result.mergedSessions.map { it.copy(title = "renamed") }
+        val again = DeepSeekArchiveCodec.mergeSessions(incoming, renamed) { error("unrelated record read") }
+        assertEquals(2, again.outcome.skippedCount)
+        assertTrue(again.changedIds.isEmpty())
+        val occupied = renamed.map { if (it.id == branch.id) local.first().copy(id = it.id) else it }
+        val repaired = DeepSeekArchiveCodec.mergeSessions(incoming, occupied) { error("unrelated record read") }
+        assertEquals(1, repaired.outcome.branchedCount)
+        assertEquals(occupied[3], repaired.mergedSessions[3])
+        assertEquals(0, DeepSeekArchiveCodec.mergeSessions(incoming, repaired.mergedSessions) { it }.outcome.totalChanged)
+    }
+
+    @Test
+    fun archiveSignatureKeepsUnsignedPaddedHexForEveryUtf16CodeUnit() {
+        val random = java.util.Random(1969)
+        repeat(128) {
+            val seed = Integer.toHexString(random.nextInt())
+            val text = "✅汉字👋" + random.nextLong()
+            var a = 0x811c9dc5.toInt()
+            var b = 0x01000193
+            for ((i, c) in "$seed>$text".withIndex()) {
+                a = (a xor c.code) * 0x01000193
+                b = (b xor (c.code + when {
+                    i < seed.length -> 17
+                    i > seed.length -> 31
+                    else -> 0
+                })) * 0x85ebca6b.toInt()
+            }
+            assertEquals(java.lang.String.format(java.util.Locale.US, "%08x%08x", a, b),
+                DeepSeekArchiveCodec.hashStep(seed, text))
+        }
+    }
+
+    @Test
     fun streamedIndexMatchesSuccessfulEntriesFromASinglePass() {
         val cache = temp.newFolder()
         val archive = temp.newFile()

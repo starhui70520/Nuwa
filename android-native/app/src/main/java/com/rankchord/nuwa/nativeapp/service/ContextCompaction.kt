@@ -4,6 +4,7 @@ import com.rankchord.nuwa.nativeapp.model.ChatMessage
 import com.rankchord.nuwa.nativeapp.model.CompactionSpan
 import com.rankchord.nuwa.nativeapp.model.FileAttachment
 import com.rankchord.nuwa.nativeapp.model.ReplyStatus
+import java.lang.ref.WeakReference
 import java.util.Locale
 import kotlin.math.ceil
 import kotlin.math.floor
@@ -159,18 +160,19 @@ object ContextCompaction {
         return out
     }
 
-    // 4,096-entry LRU so even 1,000-2,000 round sessions enjoy ~99.9% cache hit rate (<300KB RAM total)
-    private val tokenEstimateCache = object : LinkedHashMap<String, Int>(512, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Int>?): Boolean = size > 4096
+    // A String hash is only a lookup hint. Confirm equality without pinning old
+    // conversation content in the process after the user leaves a long chat.
+    private class TokenEstimate(val text: WeakReference<String>, val tokens: Int)
+    private val tokenEstimateCache = object : LinkedHashMap<Int, TokenEstimate>(512, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, TokenEstimate>?): Boolean = size > 4096
     }
 
     fun estimateTextTokens(text: String): Int {
         if (text.isEmpty()) return 0
-        val cacheKey = if (text.length >= 64) "${text.length}:${text.hashCode()}:${text[0]}:${text[text.length - 1]}" else null
+        val cacheKey = if (text.length >= 64) text.hashCode() else null
         if (cacheKey != null) {
-            synchronized(tokenEstimateCache) {
-                tokenEstimateCache[cacheKey]?.let { return it }
-            }
+            val entry = synchronized(tokenEstimateCache) { tokenEstimateCache[cacheKey] }
+            if (entry != null && entry.text.get() == text) return entry.tokens
         }
         var cjk = 0
         var other = 0
@@ -186,7 +188,7 @@ object ContextCompaction {
         val est = max(1, ceil(cjk * 0.65 + other * 0.3).toInt())
         if (cacheKey != null) {
             synchronized(tokenEstimateCache) {
-                tokenEstimateCache[cacheKey] = est
+                tokenEstimateCache[cacheKey] = TokenEstimate(WeakReference(text), est)
             }
         }
         return est

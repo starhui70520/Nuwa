@@ -11,6 +11,18 @@ import com.rankchord.nuwa.nativeapp.service.ContextCompaction as CC
 
 /** Synthetic fixtures. The server measurements are test inputs, never a live service call. */
 class CompactionSafetyTest {
+    @Test
+    fun equalHashAndLengthDoNotReuseAnotherTextEstimate() {
+        val a = "x" + "\u4dff_".repeat(50) + "x"
+        val b = "x" + "\u4e00@".repeat(50) + "x"
+        assertEquals(a.hashCode(), b.hashCode())
+        assertEquals(a.length, b.length)
+        repeat(3) {
+            assertEquals(31, CC.estimateTextTokens(a))
+            assertEquals(49, CC.estimateTextTokens(b))
+        }
+    }
+
     private fun session(count: Int, usage: Int? = null, length: Int = 1512): ChatSession {
         val text = "甲".repeat(length)
         return ChatSession(messages = (1..count).flatMap { i ->

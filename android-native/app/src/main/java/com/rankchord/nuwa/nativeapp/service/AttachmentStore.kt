@@ -127,6 +127,43 @@ class AttachmentStore private constructor(private val appContext: Context, priva
         return name
     }
 
+    /** Stream full-size archive images to the hidden import directory without allocating a 64 MiB array. */
+    internal fun stageArchiveImage(
+        input: InputStream,
+        hintName: String,
+        size: Long,
+        crc: Long,
+        checkActive: () -> Unit,
+    ): String {
+        check(directory != null)
+        val limit = 64L * 1024 * 1024
+        check(size < 0 || size in 1..limit) { "备份中的附件体积无效，已取消导入" }
+        val tmp = File.createTempFile("image-", ".part", filesDirectory)
+        try {
+            val hash = MessageDigest.getInstance("SHA-256")
+            val checksum = java.util.zip.CRC32()
+            val bytes = FileOutputStream(tmp).use { stream ->
+                val written = AttachmentPolicy.copyBounded(
+                    java.util.zip.CheckedInputStream(input, checksum), DigestOutputStream(stream, hash), limit, checkActive,
+                )
+                stream.fd.sync()
+                written
+            }
+            check(bytes > 0 && (size < 0 || size == bytes) && (crc < 0 || checksum.value == crc)) {
+                "备份中的附件校验失败，已取消导入"
+            }
+            val header = ByteArray(minOf(bytes, 12L).toInt())
+            java.io.DataInputStream(tmp.inputStream()).use { it.readFully(header) }
+            val ext = sniffImageExtension(header) ?: safeExtension(hintName, "image/jpeg")
+            val name = hash.digest().joinToString("") { "%02x".format(it) } + ".$ext"
+            val target = File(filesDirectory, name)
+            if (!target.exists() || target.length() == 0L) publishFile(tmp, target, bytes)
+            return name
+        } finally {
+            if (tmp.exists()) tmp.delete()
+        }
+    }
+
     private fun writeBytesAtomically(target: File, bytes: ByteArray) {
         val parent = target.parentFile ?: filesDirectory
         parent.mkdirs()

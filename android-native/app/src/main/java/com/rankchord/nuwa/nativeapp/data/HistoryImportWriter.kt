@@ -46,9 +46,7 @@ internal class HistoryImportWriter(private val store: ChatDatabase) {
             val merged = DeepSeekArchiveCodec.mergeSessionBatch(
                 incoming = pending,
                 existing = records,
-                previousBranch = { matches ->
-                    store.catalog.findBranch { matches(current(it)) }?.let(::current)
-                },
+                previousBranch = { id -> store.catalog.find(listOf(id)).singleOrNull()?.let(::current) },
                 loadExisting = store.importLoader(records),
             )
             if (merged.changedIds.isNotEmpty()) {

@@ -7,6 +7,8 @@ import com.rankchord.nuwa.nativeapp.model.ChatSession
 import com.rankchord.nuwa.nativeapp.service.ArchiveSessionIdentity
 import com.rankchord.nuwa.nativeapp.service.AttachmentStore
 import com.rankchord.nuwa.nativeapp.service.HistoryImportSource
+import com.rankchord.nuwa.nativeapp.service.HistoryJsonStream
+import com.rankchord.nuwa.nativeapp.service.DeepSeekArchiveCodec
 import java.io.File
 import java.util.UUID
 import java.util.zip.CRC32
@@ -97,6 +99,26 @@ class HistoryImportWriterDeviceTest {
             assertEquals(local.title, reopened.loadSession("local")?.title)
             assertNull(reopened.loadSession("partial-2"))
         }
+    }
+
+    @Test
+    fun identicalDivergencesWithDifferentParentsSurviveBatchingAndRename() {
+        val count = 267
+        val originals = (1..count).map { row("parent-$it", "原始").copy(title = "同题") }
+        val incoming = HistoryImportSource.of(originals.map { row(it.id, "远端").copy(title = it.title) })
+        write(HistoryImportSource.of(originals))
+        val first = write(incoming)
+        assertEquals(count, first.outcome.branchedCount)
+        assertEquals(2 * count, store.catalog.count())
+        val id = checkNotNull(first.outcome.focusSessionId)
+        store.saveSession(checkNotNull(store.loadSession(id)).copy(title = "已重命名"), false)
+        val tickets = store.searchJournal.page(0)
+        val second = write(incoming)
+        assertEquals(count, second.outcome.skippedCount)
+        assertEquals(0, second.outcome.totalChanged)
+        assertEquals(2 * count, store.catalog.count())
+        assertEquals("已重命名", store.loadSession(id)?.title)
+        assertEquals(tickets, store.searchJournal.page(0))
     }
 
     @Test
@@ -192,6 +214,124 @@ class HistoryImportWriterDeviceTest {
         verifyEmpty()
         assertEquals(270, fromZip(zip(index = "[]")).outcome.addedCount)
         assertEquals(270, fromZip(zip(index = index())).outcome.skippedCount)
+    }
+
+    private fun conversations(rows: Int = 270, length: Int = 4100): String {
+        val text = "x".repeat(length) + "世界"
+        return (1..rows).joinToString(",", "[", "]") { i ->
+            """{"id":"conv-$i","title":"nuwa_studio_package_v1","mapping":{"msg":{"message":{"id":1,"role":"USER","fragments":[{"type":"REQUEST","content":"$text"}]}}}}"""
+        }
+    }
+
+    @Test
+    fun largeSingleFileArraysWrappersAndCompressedLegacyFormatsShareTheSameIds() {
+        val array = conversations()
+        val doc = File(sandbox, "wrapped.nuwa")
+        val data = "\ufeff{\"sessions\":$array,\"version\":1}".toByteArray()
+        doc.writeBytes(data)
+        assertFalse(HistoryJsonStream.isStudioPackage(doc))
+        assertEquals(270, DeepSeekArchiveCodec.detectArchiveSessionsCount(doc).first)
+        assertEquals(270, fromZip(doc).outcome.addedCount)
+        val row = checkNotNull(store.loadSession(ArchiveSessionIdentity.fromExternal("conv-270")))
+        assertEquals("x".repeat(4100) + "世界", row.messages.single().fullTextContent)
+        doc.writeText(array)
+        assertEquals(270, fromZip(doc).outcome.skippedCount)
+        java.util.zip.GZIPOutputStream(doc.outputStream()).use { it.write(data) }
+        assertEquals(270, fromZip(doc).outcome.skippedCount)
+        ZipOutputStream(doc.outputStream()).use {
+            it.putNextEntry(ZipEntry("sub/conversations.json"))
+            it.write(data)
+            it.closeEntry()
+        }
+        assertEquals(270, DeepSeekArchiveCodec.detectArchiveSessionsCount(doc).first)
+        assertEquals(270, fromZip(doc).outcome.skippedCount)
+        doc.writeBytes(ByteArray(100) { 32 } + doc.readBytes())
+        assertEquals(270, fromZip(doc).outcome.skippedCount)
+        doc.writeText("""{"version":1,"format":"nuwa_studio_package_v1"}""")
+        assertTrue(HistoryJsonStream.isStudioPackage(doc))
+        assertTrue(sandbox.listFiles().orEmpty().none { it.name.startsWith("nuwa-history-") })
+    }
+
+    @Test
+    fun interruptedArrayKeepsOnlyCompleteObjectsAndAChangedSourceAbortsBeforeCommit() {
+        val doc = File(sandbox, "conversations.json")
+        val rows = conversations()
+        doc.writeText(rows.dropLast(200))
+        val result = runBlocking {
+            var imported: ImportedHistory? = null
+            HistoryImportSource.withFile(doc, sandbox, images, { _, _ -> }) { source ->
+                assertTrue(source.note?.contains("不完整") == true)
+                imported = write(source)
+            }
+            checkNotNull(imported)
+        }
+        assertEquals(269, result.outcome.addedCount)
+        doc.writeText(rows)
+        runBlocking {
+            HistoryImportSource.withFile(doc, sandbox, images, { _, _ -> }) { source ->
+                doc.writeText(rows.replaceFirst("conv-1", "edit-1"))
+                assertTrue(runCatching { write(source) }.isFailure)
+            }
+        }
+        assertEquals(269, store.catalog.count())
+        assertNull(store.loadSession(ArchiveSessionIdentity.fromExternal("edit-1")))
+        assertNull(store.loadSession(ArchiveSessionIdentity.fromExternal("conv-270")))
+        assertEquals(1, fromZip(doc.apply { writeText(rows) }).outcome.addedCount)
+    }
+
+    @Test
+    fun individualLargeObjectsAndArchiveImagesStayWithinPerRowBudgets() {
+        val doc = File(sandbox, "conversations.json")
+        val single = conversations(1, 1_100_000).removeSurrounding("[", "]")
+        doc.writeText(single)
+        assertEquals(1, fromZip(doc).outcome.addedCount)
+        val zip = File(sandbox, "single.zip")
+        ZipOutputStream(zip.outputStream()).use {
+            it.putNextEntry(ZipEntry("chat_sessions/conv-1.json"))
+            it.write(single.toByteArray())
+            it.closeEntry()
+        }
+        assertEquals(1, fromZip(zip).outcome.skippedCount)
+        val bytes = ByteArray(2_000_000) { (it % 127).toByte() }
+        val crc = CRC32().apply { update(bytes) }.value
+        val expected = images.saveImageContentAddressed(bytes, "big.png")
+        File(images.filesDirectory, expected).delete()
+        fun stage(value: Long) = images.stageArchiveImage(bytes.inputStream(), "big.png", bytes.size.toLong(), value) {}
+        assertTrue(runCatching { stage(crc xor 1L) }.isFailure)
+        assertTrue(images.storedFileNames().isEmpty())
+        assertEquals(expected, stage(crc))
+        assertTrue(bytes.contentEquals(File(images.filesDirectory, expected).readBytes()))
+    }
+
+    @Test
+    fun missingDirectoryRecoversVerifiedBodiesAndLegacyArraysWithoutHidingCrcErrors() {
+        fun truncateTail(file: File) {
+            java.io.RandomAccessFile(file, "rw").use { it.setLength(it.length() - 22) }
+        }
+        fun restore(file: File): ImportedHistory = runBlocking {
+            var result: ImportedHistory? = null
+            HistoryImportSource.withFile(file, sandbox, images, { _, _ -> }) { input ->
+                assertTrue(input.note?.contains("受损") == true)
+                result = write(input)
+            }
+            checkNotNull(result)
+        }
+        val invalid = zip(damage = true).also(::truncateTail)
+        assertTrue(runCatching { restore(invalid) }.isFailure)
+        verifyEmpty()
+        val recovered = restore(zip().also(::truncateTail))
+        assertEquals(270, recovered.outcome.addedCount)
+        assertEquals(1, images.storedFileNames().size)
+        val legacy = File(sandbox, "legacy.zip")
+        ZipOutputStream(legacy.outputStream()).use {
+            it.putNextEntry(ZipEntry("conversations.json"))
+            it.write(conversations().toByteArray())
+            it.closeEntry()
+        }
+        truncateTail(legacy)
+        assertEquals(270, restore(legacy).outcome.addedCount)
+        assertEquals(540, store.catalog.count())
+        assertTrue(sandbox.listFiles().orEmpty().none { it.name.startsWith("nuwa-") })
     }
 
     @Test

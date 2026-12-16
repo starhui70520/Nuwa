@@ -35,7 +35,7 @@ class LargeHistoryRestoreTest {
     private val now get() = SystemClock.elapsedRealtime()
     private val size = args.getString("sessions")?.toIntOrNull() ?: 300_000
     private val shape = args.getString("shape") ?: "pairs"
-    private val crossPlatform = shape in setOf("swift", "java", "legacy")
+    private val crossPlatform = shape in setOf("swift", "java", "legacy", "array", "harmony", "rescue")
 
     private fun report(fields: String) {
         Log.i("NuwaScale", "NW_SCALE $fields")
@@ -48,11 +48,10 @@ class LargeHistoryRestoreTest {
         checkRestore()
     }
 
-    internal fun checkRestore() = runBlocking {
+    internal fun checkRestore(archive: File = File(app.filesDir, "scale-roundtrip.zip")) = runBlocking {
         check(app.packageName == "com.rankchord.nuwa.scalelab")
         require(size in 10_000..500_000 && size % 1_000 == 0)
         require(crossPlatform || shape == "archive" || shape == "pairs")
-        val archive = File(app.filesDir, "scale-roundtrip.zip")
         check(archive.isFile)
         app.deleteDatabase(name)
         val start = now
@@ -72,7 +71,8 @@ class LargeHistoryRestoreTest {
             }
         }
         try {
-            assertEquals(size, DeepSeekArchiveCodec.detectArchiveSessionsCount(archive).first)
+            val advertised = DeepSeekArchiveCodec.detectArchiveSessionsCount(archive).first
+            if (shape == "rescue") assertTrue(advertised == null) else assertEquals(size, advertised)
             val detected = now
             var prepared = 0L
             ChatDatabase(app, name).use { chat ->
@@ -80,6 +80,7 @@ class LargeHistoryRestoreTest {
                 HistoryImportSource.withFile(archive, app.cacheDir, AttachmentStore(app), { _, _ -> }) { source ->
                     assertEquals(size, source.count)
                     if (shape == "legacy") assertTrue(source.note?.contains("索引为空") == true)
+                    if (shape == "rescue") assertTrue(source.note?.contains("受损") == true)
                     prepared = now
                     report("stage=restoreReady count=$size shape=$shape ms=" + (prepared - start))
                     var next = prepared + 30_000
@@ -171,6 +172,14 @@ class LargeHistoryRestoreTest {
     }
 
     private fun verifyForeign(session: ChatSession): Int {
+        if (shape == "harmony") {
+            val n = session.title.removePrefix("目录 d-").toInt()
+            check(session.id == ArchiveSessionIdentity.fromExternal("d-$n") && !session.isPinned)
+            val messages = session.visibleMessages()
+            check(messages.size == 2 && messages[1].parentId == messages[0].id)
+            check(messages[0].fullTextContent == "问d-$n" && messages[1].fullTextContent == "答d-$n")
+            return n + 1
+        }
         val n = session.title.substringAfter(' ').toInt()
         check(session.title == (if (shape == "swift") "Swift $n" else "Java $n"))
         check(session.id == UUID(0, n + 1L).toString())

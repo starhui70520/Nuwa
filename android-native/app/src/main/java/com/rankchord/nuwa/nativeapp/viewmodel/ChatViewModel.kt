@@ -61,6 +61,7 @@ import com.rankchord.nuwa.nativeapp.model.ReplyStatus
 import com.rankchord.nuwa.nativeapp.model.ReplyStep
 import com.rankchord.nuwa.nativeapp.model.SessionCreationBinding
 import com.rankchord.nuwa.nativeapp.service.HistoryImportSource
+import com.rankchord.nuwa.nativeapp.service.HistoryJsonStream
 import com.rankchord.nuwa.nativeapp.model.SessionRoleMode
 import com.rankchord.nuwa.nativeapp.model.SessionSummary
 import com.rankchord.nuwa.nativeapp.model.UiStyle
@@ -3338,19 +3339,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             try {
                 prepareHistoryImport()
-                // Fast check: if user picked a Nuwa Studio backup (.nuwa.json / full backup JSON) via Settings -> Data -> Import,
-                // restore characters, memories, projects & worldbooks directly instead of rejecting as non-chat archive!
                 val studioPayload = withContext(Dispatchers.IO) {
-                    if (file.exists() && file.length() in 16L..(24L * 1024L * 1024L)) {
-                        val probe = DeepSeekArchiveCodec.probeArchiveFile(file)
-                        if (probe.format == com.rankchord.nuwa.nativeapp.service.DetectedArchiveFormat.JSON) {
-                            val raw = runCatching { file.readText(Charsets.UTF_8) }.getOrNull().orEmpty()
-                            if (raw.contains(StudioPackageCodec.FORMAT_NUWA_V1) ||
-                                raw.contains(StudioPackageCodec.FORMAT_NUWA_FULL_BACKUP_V1)
-                            ) {
-                                StudioPackageCodec.importProjectOrWorldbookJson(raw)
-                            } else null
-                        } else null
+                    if (HistoryJsonStream.isStudioPackage(file)) {
+                        StudioPackageCodec.importProjectOrWorldbookJson(file.readText(Charsets.UTF_8))
                     } else null
                 }
                 if (studioPayload != null) {

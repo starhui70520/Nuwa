@@ -87,7 +87,7 @@ class ArchiveImportUserException(
 ) : IllegalStateException(userMessage, cause)
 
 object DeepSeekArchiveCodec {
-    private const val MAX_SINGLE_ENTRY_BYTES = 180L * 1024L * 1024L
+    internal const val MAX_SINGLE_ENTRY_BYTES = 180L * 1024L * 1024L
     private const val MAX_REMOTE_ARCHIVE_BYTES = 512L * 1024L * 1024L
     private const val SHARE_BROWSER_USER_AGENT =
         "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
@@ -672,7 +672,10 @@ object DeepSeekArchiveCodec {
         val probe = probeArchiveFile(file)
         if (probe.format == DetectedArchiveFormat.JSON) {
             if (probe.sizeBytes > MAX_SINGLE_ENTRY_BYTES) return null to null
-            val count = runCatching { importFromJsonBytes(file.readBytes()).size }.getOrNull()
+            val count = runCatching {
+                if (probe.sizeBytes >= HistoryJsonStream.STREAM_THRESHOLD) HistoryJsonStream(file).count()
+                else importFromJsonBytes(file.readBytes()).size
+            }.getOrNull()
             return count to null
         }
         if (probe.format != DetectedArchiveFormat.ZIP) {
@@ -682,11 +685,14 @@ object DeepSeekArchiveCodec {
             ZipFile(file).use { zf ->
                 val layout = inspectZip(zf)
                 when {
-                    layout.sessions > 0 || layout.manifest -> layout.sessions to layout.files
+                    layout.sessions > 0 -> layout.sessions to layout.files
+                    layout.legacy != null && (layout.legacy.size >= HistoryJsonStream.STREAM_THRESHOLD ||
+                        layout.legacy.size < 0) -> HistoryJsonStream(zf, layout.legacy).count() to layout.files
                     layout.legacy != null -> {
                         val body = readBoundedBytes(zf, layout.legacy, MAX_SINGLE_ENTRY_BYTES)
                         JSONArray(decodeUtf8NoBom(body)).length() to layout.files
                     }
+                    layout.manifest -> 0 to layout.files
                     else -> null to layout.files
                 }
             }
@@ -1101,7 +1107,7 @@ object DeepSeekArchiveCodec {
     internal fun mergeSessionBatch(
         incoming: List<ChatSession>,
         existing: List<ChatSession>,
-        previousBranch: (matches: (ChatSession) -> Boolean) -> ChatSession?,
+        previousBranch: (id: String) -> ChatSession?,
         loadExisting: (ChatSession) -> ChatSession,
     ): MergeSessionsResult {
         val merged = existing.toMutableList()
@@ -1121,7 +1127,7 @@ object DeepSeekArchiveCodec {
             return loaded
         }
 
-        for (itemRaw in incoming) {
+        incomingLoop@ for (itemRaw in incoming) {
             require(itemRaw.hasLoadedMessages) { "导入记录缺少正文，已取消合并" }
             // Callers can also supply sessions directly. A new row bypasses path matching,
             // so enforce the same identity constraints as a strict database read here.
@@ -1175,21 +1181,26 @@ object DeepSeekArchiveCodec {
                 continue
             }
 
-            // Rule 4: Both diverged -> guard duplicate D分支·, else fork N分支· + D分支·
-            fun matchesBranch(candidate: ChatSession) = candidate.title.startsWith("D分支·") &&
-                messagePathKeys(materialize(candidate)).values.groupingBy { it }.eachCount() == incomingPaths
-            val duplicateBranch = merged.firstOrNull(::matchesBranch) ?: previousBranch {
-                it.id !in existingById && matchesBranch(it)
-            }
-            if (duplicateBranch != null) {
-                skipped += 1
-                if (focusId == null) focusId = duplicateBranch.id
-                continue
+            // Rule 4. Resolve only branches scoped to this source ID. A renamed
+            // branch is still a match. Never overwrite a collision, an edited
+            // branch, or a legacy random-ID chat with a similar title.
+            var attempt = 0
+            var branchId: String
+            while (true) {
+                branchId = ArchiveSessionIdentity.branch(item, attempt++)
+                val candidate = existingById[branchId]?.let { merged[it] } ?: previousBranch(branchId) ?: break
+                check(candidate.id == branchId) { "分支标识与本地正文不匹配" }
+                val paths = messagePathKeys(materialize(candidate)).values.groupingBy { it }.eachCount()
+                if (incomingPaths.all { (key, count) -> (paths[key] ?: 0) >= count }) {
+                    skipped += 1
+                    if (focusId == null) focusId = branchId
+                    continue@incomingLoop
+                }
             }
 
             merged[idx] = local.copy(title = withBranchPrefix(local.title, "N分支·"), hasLoadedMessages = true)
             val incomingBranched = item.copy(
-                id = UUID.randomUUID().toString(),
+                id = branchId,
                 title = withBranchPrefix(item.title, "D分支·"),
                 hasLoadedMessages = true,
             )
@@ -1251,7 +1262,11 @@ object DeepSeekArchiveCodec {
             h1 = (h1 xor c) * 0x01000193u
             h2 = (h2 xor (c + 31u)) * 0x85ebca6bu
         }
-        return String.format(Locale.US, "%08x%08x", h1.toInt(), h2.toInt())
+        // Avoid Formatter and its temporary objects on every node of a large re-import.
+        return buildString(16) {
+            for (shift in 28 downTo 0 step 4) append("0123456789abcdef"[h1.toInt() ushr shift and 15])
+            for (shift in 28 downTo 0 step 4) append("0123456789abcdef"[h2.toInt() ushr shift and 15])
+        }
     }
 
     private fun messageSignature(msg: ChatMessage): String = if (msg.role == "user") {
@@ -1585,7 +1600,7 @@ object DeepSeekArchiveCodec {
         return frags
     }
 
-    private fun parseDeepSeekSessionJson(
+    internal fun parseDeepSeekSessionJson(
         obj: JSONObject,
         savedImageByZipPath: Map<String, String>,
         lookupImage: (String) -> String? = savedImageByZipPath::get,
@@ -1931,8 +1946,11 @@ object DeepSeekArchiveCodec {
         timestamps: ArchiveTimestamps,
         expectedMessages: Int,
     ): ChatSession {
-        val bytes = readBoundedBytes(zip, entry, MAX_SINGLE_ENTRY_BYTES)
-        val raw = JSONObject(decodeUtf8NoBom(bytes))
+        val raw = if (entry.size >= HistoryJsonStream.STREAM_THRESHOLD || entry.size < 0) {
+            HistoryJsonStream(zip, entry).singleObject()
+        } else {
+            JSONObject(decodeUtf8NoBom(readBoundedBytes(zip, entry, MAX_SINGLE_ENTRY_BYTES)))
+        }
         check(raw.optJSONArray("messages") != null || raw.optJSONObject("mapping") != null) {
             "备份中的会话缺少消息列表，已取消导入"
         }
@@ -1956,9 +1974,9 @@ object DeepSeekArchiveCodec {
             return data
         }
         zf.getInputStream(entry).use { ins ->
-            // Tiny two-message sessions dominate large libraries. Avoid a 32 KiB
-            // scratch buffer and a second copy for every small record.
-            if (declared in 0L..1_048_576L) {
+            // A known size needs one exact buffer. Never allocate a large array
+            // from an untrusted directory alone. Large history reads use streaming.
+            if (declared in 0L..minOf(16L * 1024 * 1024, Runtime.getRuntime().maxMemory() / 8)) {
                 val data = ByteArray(declared.toInt())
                 DataInputStream(ins).readFully(data)
                 if (ins.read() != -1) throw ZipException("压缩包记录大小不符")

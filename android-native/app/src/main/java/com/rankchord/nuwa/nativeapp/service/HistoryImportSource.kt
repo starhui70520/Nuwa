@@ -8,6 +8,7 @@ import com.rankchord.nuwa.nativeapp.model.ChatSession
 import java.io.File
 import java.io.IOException
 import java.util.zip.CRC32
+import java.util.zip.GZIPInputStream
 import java.util.zip.CheckedInputStream
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
@@ -46,32 +47,100 @@ internal class HistoryImportSource(
             images: ImportImages,
             onProgress: (Int, Int) -> Unit,
             consume: suspend (HistoryImportSource) -> Unit,
+            unwrapped: Boolean = false,
+            recovered: Boolean = false,
         ) {
             val store = images.staging
             val probe = DeepSeekArchiveCodec.probeArchiveFile(file)
-            if (probe.format == DetectedArchiveFormat.ZIP) {
-                // Small or truncated files retain the existing explicitly reported recovery flow.
-                val opened = try { ZipFile(file) } catch (_: IOException) { null }
-                opened?.use { zip ->
-                    if (zip.size() > 256) {
-                        val layout = DeepSeekArchiveCodec.inspectZip(zip)
-                        if (layout.sessions > 0) {
-                            val context = currentCoroutineContext()
-                            val directory = File.createTempFile("nuwa-zip-directory-", ".db", cache)
-                            try {
-                                SQLiteDatabase.openOrCreateDatabase(directory, null).use { db ->
-                                    val reader = LargeZipReader(zip, layout, db, store)
-                                    reader.prepare { sessions, images ->
+            val context = currentCoroutineContext()
+            if (probe.format == DetectedArchiveFormat.GZIP || probe.format == DetectedArchiveFormat.ZIP_WITH_PREAMBLE) {
+                check(!unwrapped) { "压缩包嵌套过深，请使用标准备份包" }
+                val unpacked = File.createTempFile("nuwa-history-", ".part", cache)
+                try {
+                    file.inputStream().use { input ->
+                        if (probe.format == DetectedArchiveFormat.GZIP) {
+                            GZIPInputStream(input.buffered()).use { gzip ->
+                                unpacked.outputStream().use { out ->
+                                    AttachmentPolicy.copyBounded(gzip, out, DeepSeekArchiveCodec.MAX_SINGLE_ENTRY_BYTES) {
                                         context.ensureActive()
-                                        onProgress(sessions, images)
                                     }
+                                }
+                            }
+                        } else {
+                            input.channel.position(probe.zipStartOffset)
+                            unpacked.outputStream().use { out ->
+                                AttachmentPolicy.copyBounded(input, out, file.length()) { context.ensureActive() }
+                            }
+                        }
+                    }
+                    readFile(unpacked, cache, images, onProgress, consume, unwrapped = true)
+                } finally {
+                    unpacked.delete()
+                }
+                return
+            }
+            if (probe.format == DetectedArchiveFormat.JSON && probe.sizeBytes >= HistoryJsonStream.STREAM_THRESHOLD) {
+                consume(HistoryJsonStream(file).prepare(images) { count ->
+                    context.ensureActive()
+                    onProgress(count, 0)
+                })
+                return
+            }
+            if (probe.format == DetectedArchiveFormat.ZIP) {
+                val opened = try {
+                    ZipFile(file)
+                } catch (failure: IOException) {
+                    if (recovered) throw failure
+                    val rebuilt = File.createTempFile("nuwa-recovered-", ".zip", cache)
+                    try {
+                        IncompleteHistoryZip.recover(file, rebuilt, cache) { context.ensureActive() }
+                        readFile(rebuilt, cache, images, onProgress, consume = { input ->
+                            val note = listOfNotNull("已从受损压缩包恢复，记录可能不完整", input.note).joinToString("，")
+                            consume(HistoryImportSource(input.count, note, images, input.read))
+                        }, unwrapped = true, recovered = true)
+                    } finally {
+                        rebuilt.delete()
+                    }
+                    return
+                }
+                opened.use { zip ->
+                    val layout = DeepSeekArchiveCodec.inspectZip(zip)
+                    val expanded = if (zip.size() > 256) Long.MAX_VALUE else DeepSeekArchiveCodec.files(zip).sumOf {
+                        if (it.size < 0) HistoryJsonStream.STREAM_THRESHOLD
+                        else it.size.coerceAtMost(HistoryJsonStream.STREAM_THRESHOLD)
+                    }
+                    val large = expanded >= HistoryJsonStream.STREAM_THRESHOLD
+                    val multi = layout.sessions > 0 && (large || layout.index != null)
+                    val legacy = if (layout.sessions == 0 && large) {
+                        // Also handle a renamed conversations.json while keeping unrelated manifest files out.
+                        layout.legacy ?: DeepSeekArchiveCodec.files(zip).firstOrNull {
+                            val name = it.name.substringAfterLast('/')
+                            name.endsWith(".json") && name != "manifest.json" && name != "chat_session_index.json" &&
+                                !name.startsWith("yejian") && (it.size < 0 || it.size >= HistoryJsonStream.STREAM_THRESHOLD)
+                        }
+                    } else null
+                    if (multi || legacy != null) {
+                        val directory = File.createTempFile("nuwa-zip-directory-", ".db", cache)
+                        try {
+                            SQLiteDatabase.openOrCreateDatabase(directory, null).use { db ->
+                                val reader = LargeZipReader(zip, layout, db, store)
+                                reader.prepare { sessions, images ->
+                                    context.ensureActive()
+                                    onProgress(sessions, images)
+                                }
+                                if (legacy != null) {
+                                    consume(HistoryJsonStream(zip, legacy).prepare(images, reader::image) { count ->
+                                        context.ensureActive()
+                                        onProgress(count, 0)
+                                    })
+                                } else {
                                     consume(HistoryImportSource(layout.sessions, reader.note, images, reader::read))
                                 }
-                            } finally {
-                                SQLiteDatabase.deleteDatabase(directory)
                             }
-                            return
+                        } finally {
+                            SQLiteDatabase.deleteDatabase(directory)
                         }
+                        return
                     }
                 }
             }
@@ -118,9 +187,11 @@ private class LargeZipReader(
                             sessions++
                         }
                         path.startsWith("chat_sessions/") && path.contains("_files/") -> {
-                            val bytes = DeepSeekArchiveCodec.readBoundedBytes(zip, entry, 64L * 1024 * 1024)
-                            check(bytes.isNotEmpty()) { "备份中的附件为空，已取消导入" }
-                            val local = store.saveImageContentAddressed(bytes, path.substringAfterLast('/'))
+                            val local = zip.getInputStream(entry).use { input ->
+                                store.stageArchiveImage(input, path.substringAfterLast('/'), entry.size, entry.crc) {
+                                    progress(sessions, images)
+                                }
+                            }
                             put.bindString(1, path)
                             put.bindNull(2)
                             put.bindString(3, local)
@@ -135,7 +206,7 @@ private class LargeZipReader(
             }
             // Keyset reads keep each CursorWindow small even for a 300k-entry archive.
             db.execSQL("CREATE UNIQUE INDEX by_original ON entries(original) WHERE original IS NOT NULL")
-            layout.index?.let { verifyIndex(it) { progress(sessions, images) } }
+            if (sessions > 0) layout.index?.let { verifyIndex(it) { progress(sessions, images) } }
         }
         check(sessions == layout.sessions) { "备份目录与会话数量不符，已取消导入" }
         progress(sessions, images)
@@ -195,14 +266,14 @@ private class LargeZipReader(
         }
     }
 
+    fun image(path: String): String = db.rawQuery("SELECT local FROM entries WHERE path=?", arrayOf(path)).use { c ->
+        check(c.moveToFirst() && !c.isNull(0)) { "备份缺少已引用的附件，已取消导入" }
+        c.getString(0)
+    }
+
     fun read(accept: (ChatSession) -> Unit) {
         val timestamps = ArchiveTimestamps()
-        val image: (String) -> String? = { path ->
-            db.rawQuery("SELECT local FROM entries WHERE path=?", arrayOf(path)).use { c ->
-                check(c.moveToFirst() && !c.isNull(0)) { "备份缺少已引用的附件，已取消导入" }
-                c.getString(0)
-            }
-        }
+        val lookup = ::image
         var after = ""
         do {
             var rows = 0
@@ -214,7 +285,7 @@ private class LargeZipReader(
                     after = c.getString(0)
                     val entry = checkNotNull(zip.getEntry(after)) { "备份目录不完整，已取消导入" }
                     val messages = if (c.isNull(2)) -1 else c.getInt(2)
-                    val session = DeepSeekArchiveCodec.readZipSession(zip, entry, image, timestamps, messages)
+                    val session = DeepSeekArchiveCodec.readZipSession(zip, entry, lookup, timestamps, messages)
                     check(session.id == c.getString(1)) { "备份中的会话标识与目录不符，已取消导入" }
                     accept(session)
                     rows++

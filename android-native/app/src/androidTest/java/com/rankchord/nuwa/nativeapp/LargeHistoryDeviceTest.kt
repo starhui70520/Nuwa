@@ -345,7 +345,7 @@ class LargeHistoryDeviceTest {
             verifyNearMiss()
             return
         }
-        check(phase in setOf("all", "seed", "verify", "repair"))
+        check(phase in setOf("all", "seed", "verify", "repair", "recover"))
         if (phase == "repair") {
             repair()
             return
@@ -353,10 +353,24 @@ class LargeHistoryDeviceTest {
         val manager = app.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
         val info = ActivityManager.MemoryInfo().also { manager.getMemoryInfo(it) }
         val cpu = Runtime.getRuntime().availableProcessors()
+        val shape = if (phase == "recover") checkNotNull(args.getString("shape")) else if (dense) "pairs" else "archive"
         report("stage=device model=" + Build.MODEL.replace(' ', '_') + " sdk=" + Build.VERSION.SDK_INT +
             " ramMiB=" + info.totalMem / 1_048_576 + " heapMiB=" + manager.memoryClass +
             " maxHeapMiB=" + Runtime.getRuntime().maxMemory() / 1_048_576 + " lowRam=" + manager.isLowRamDevice +
-            " cores=$cpu sessions=$size shape=" + (if (dense) "pairs" else "archive") + " phase=$phase")
+            " cores=$cpu sessions=$size shape=$shape phase=$phase")
+        if (phase == "recover") {
+            require(shape in setOf("array", "rescue"))
+            val archive = java.io.File.createTempFile("lab-legacy-", ".zip", app.cacheDir)
+            val start = clock
+            try {
+                LegacyHistoryFixture.create(archive, size, shape)
+                report("stage=fixture shape=$shape count=$size bytes=" + archive.length() + " ms=" + (clock - start))
+                LargeHistoryRestoreTest().checkRestore(archive)
+            } finally {
+                archive.delete()
+            }
+            return
+        }
         SettingsPrefs(app).apply {
             setLegacyWebViewMigrated(true)
             setLegacyWebViewOriginMigrated(true)

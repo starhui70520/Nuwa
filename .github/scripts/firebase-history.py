@@ -34,6 +34,13 @@ def matrix(mode):
             ("aruba", "30", "moto e20", "pairs"),
             ("F01L", "27", "F-01L", "archive"),
         ]
+    elif mode == "android-recovery":
+        devices = [
+            ("aruba", "30", "moto e20", "array"),
+            ("aruba", "30", "moto e20", "rescue"),
+            ("F01L", "27", "F-01L", "array"),
+            ("SH-01L", "28", "AQUOS sense2", "rescue"),
+        ]
     elif mode == "android-compat":
         devices = [
             ("RMX3231", "30", "RMX3231", "pairs"),
@@ -140,6 +147,8 @@ def inspect_previous_job(job):
 
 
 def required_stages():
+    if os.environ.get("RECOVERY") == "true":
+        return {"device", "fixture", "restoreReady", "restoreCommitted", "restored", "restoreRepeated"}
     if os.environ.get("ROUND_TRIP") == "true":
         return STAGES | {"exportChecked", "restoreReady", "restoreCommitted", "restored"}
     return STAGES
@@ -191,6 +200,27 @@ def validate(records, passed):
     for row in records:
         results.setdefault(row["stage"], {}).update(row)
     shape = os.environ["SHAPE"]
+    if os.environ.get("RECOVERY") == "true":
+        if shape not in ("array", "rescue"):
+            raise ValueError("Unknown recovery shape")
+        for stage, expected in {
+            "device": {"phase": "recover", "sessions": "300000", "sdk": os.environ["DEVICE_API"]},
+            "fixture": {"count": "300000"},
+            "restoreReady": {"count": "300000"},
+            "restoreCommitted": {},
+            "restored": {"sessions": "300000", "messages": "600000"},
+            "restoreRepeated": {"skipped": "300000", "changes": "0"},
+        }.items():
+            if results[stage].get("shape") != shape or any(results[stage].get(k) != v for k, v in expected.items()):
+                raise RuntimeError(f"Unexpected recovery data in {stage}")
+        for stage, keys in {
+            "fixture": ("bytes", "ms"),
+            "restored": ("prepareMs", "commitMs", "checkMs", "heapHighKiB", "pssKiB"),
+            "restoreRepeated": ("ms",),
+        }.items():
+            if any(int(results[stage][key]) <= 0 for key in keys):
+                raise RuntimeError(f"Missing recovery timings in {stage}")
+        return
     if shape not in ("pairs", "archive"):
         raise ValueError("Unknown data shape")
     dense = shape == "pairs"
