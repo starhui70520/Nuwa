@@ -21,7 +21,7 @@ struct SessionDrawerView: View {
     let onShareSession: (UUID) -> Void
     let onDeleteSession: (UUID) -> Void
     let onDeleteSessions: (Set<UUID>) -> Void
-    let onSearch: (String) async -> [UUID: SearchHit]
+    let onSearch: (String) async -> SessionSearchSnapshot?
     let onClose: () -> Void
     let onOpenSettings: () -> Void
     var onOpenBalance: (() -> Void)? = nil
@@ -38,7 +38,7 @@ struct SessionDrawerView: View {
     @Environment(\.nuwaFontScale) private var fontScale
     @FocusState private var isSearchFocused: Bool
     @State private var searchText = ""
-    @State private var searchResult: (query: String, buckets: [SessionBucket], hits: [UUID: SearchHit], totalCount: Int)?
+    @State private var searchResult: SessionSearchSnapshot?
     @State private var visibleRowLimit = 120
     @State private var selectMode = false
     @State private var selectedIds: Set<UUID> = []
@@ -86,7 +86,7 @@ struct SessionDrawerView: View {
     }
 
     private struct WindowedGroups {
-        let buckets: [SessionBucket]
+        let buckets: [SessionRowBucket]
         let renderedCount: Int
         let totalCount: Int
     }
@@ -100,7 +100,7 @@ struct SessionDrawerView: View {
             return WindowedGroups(buckets: [], renderedCount: 0, totalCount: 0)
         }
         let cap = max(Self.initialVisibleRows, visibleRowLimit)
-        var result: [SessionBucket] = []
+        var result: [SessionRowBucket] = []
         var remaining = cap
         var rendered = 0
         for slice in slices {
@@ -110,7 +110,7 @@ struct SessionDrawerView: View {
             guard upper > lower else { continue }
             if excludedIds.isEmpty {
                 let take = min(remaining, upper - lower)
-                result.append(SessionBucket(kind: slice.kind, sessions: Array(summaries[lower..<(lower + take)])))
+                result.append(SessionRowBucket(kind: slice.kind, sessions: summaries[lower..<(lower + take)]))
                 remaining -= take
                 rendered += take
             } else {
@@ -125,7 +125,7 @@ struct SessionDrawerView: View {
                     }
                 }
                 if !filtered.isEmpty {
-                    result.append(SessionBucket(kind: slice.kind, sessions: filtered))
+                    result.append(SessionRowBucket(kind: slice.kind, sessions: filtered[...]))
                 }
             }
         }
@@ -133,28 +133,20 @@ struct SessionDrawerView: View {
         return WindowedGroups(buckets: result, renderedCount: rendered, totalCount: totalUnbound)
     }
 
-    private func windowedGroups(from sourceBuckets: [SessionBucket], totalCount: Int) -> WindowedGroups {
-        guard !sourceBuckets.isEmpty else {
+    private var currentSearch: SessionSearchSnapshot? {
+        guard isOpen, let result = searchResult, result.query == query,
+              result.revision == listStore.revision else { return nil }
+        return result
+    }
+
+    private func windowedSearchGroups() -> WindowedGroups {
+        guard let result = currentSearch else {
             return WindowedGroups(buckets: [], renderedCount: 0, totalCount: 0)
         }
-        let cap = max(Self.initialVisibleRows, visibleRowLimit)
-        if totalCount <= cap {
-            return WindowedGroups(buckets: sourceBuckets, renderedCount: totalCount, totalCount: totalCount)
-        }
-        var result: [SessionBucket] = []
-        var remaining = cap
-        for bucket in sourceBuckets {
-            if remaining <= 0 { break }
-            if bucket.sessions.count <= remaining {
-                result.append(bucket)
-                remaining -= bucket.sessions.count
-            } else {
-                result.append(SessionBucket(kind: bucket.kind, sessions: Array(bucket.sessions.prefix(remaining))))
-                remaining = 0
-                break
-            }
-        }
-        return WindowedGroups(buckets: result, renderedCount: cap - remaining, totalCount: totalCount)
+        let visible = min(max(Self.initialVisibleRows, visibleRowLimit), result.count)
+        return WindowedGroups(
+            buckets: result.rows(in: 0..<visible), renderedCount: visible, totalCount: result.count
+        )
     }
 
     private func triggerLightHaptic() {
@@ -181,10 +173,7 @@ struct SessionDrawerView: View {
                 summaries: listStore.summaries,
                 excludedIds: boundSessionIds
             )
-            : windowedGroups(
-                from: searchResult?.query == query ? (searchResult?.buckets ?? []) : [],
-                totalCount: searchResult?.query == query ? (searchResult?.totalCount ?? 0) : 0
-            )
+            : windowedSearchGroups()
         let groups = windowed.buckets
         let selection = computeSelectionSnapshot()
         let validSelectedIds = selection.validIds
@@ -272,6 +261,8 @@ struct SessionDrawerView: View {
                                 .contentShape(Circle())
                         }
                         .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.88))
+                        .accessibilityIdentifier("nuwa.drawer.clearSearch")
+                        .accessibilityLabel(loc == .enUS ? "Clear search" : "清空搜索")
                     }
                     if isSearchFocused {
                         Button {
@@ -307,7 +298,7 @@ struct SessionDrawerView: View {
 
             // Middle Scrollable 3-Section Area (strictly clipped ABOVE the solid footer so ZERO bleed can ever occur!)
             ZStack {
-                if isSearchMode && searchResult?.query != query && filteredCharacters.isEmpty && filteredGroups.isEmpty {
+                if isSearchMode && currentSearch == nil && filteredCharacters.isEmpty && filteredGroups.isEmpty {
                     VStack {
                         Spacer()
                         ProgressView().controlSize(.small)
@@ -406,6 +397,7 @@ struct SessionDrawerView: View {
                                         ? (loc == .enUS ? "Search Results" : "搜索结果")
                                         : (loc == .enUS ? "Chats" : "聊天"),
                                     topPadding: selectMode ? 2 : 10,
+                                    resultCount: currentSearch?.count,
                                     addId: "nuwa.drawer.addChatButton",
                                     addLabel: loc == .enUS ? "New chat" : "新建聊天",
                                     onAdd: (selectMode || isSearchMode) ? nil : {
@@ -445,7 +437,7 @@ struct SessionDrawerView: View {
                                                 .padding(.bottom, 3)
                                         }
 
-                                        ForEach(group.sessions) { session in
+                                        ForEach(group) { session in
                                             sessionRow(session, indented: false, showProjectIcon: false)
                                         }
                                     }
@@ -673,28 +665,15 @@ struct SessionDrawerView: View {
         }
         .background(Color.nuwaSidebarFill)
         .task(id: searchInput) {
-            guard isOpen else { return }
-            guard !searchInput.query.isEmpty else {
-                searchResult = nil
-                return
-            }
+            guard !Task.isCancelled else { return }
+            searchResult = nil
+            guard isOpen, !searchInput.query.isEmpty else { return }
             visibleRowLimit = Self.initialVisibleRows
             try? await Task.sleep(nanoseconds: 180_000_000)
             guard !Task.isCancelled else { return }
-            let hits = await onSearch(searchInput.query)
-            guard !Task.isCancelled else { return }
-            let summariesSnapshot = listStore.summaries
-            let grouped = await Task.detached(priority: .userInitiated) { () -> ([SessionBucket], Int) in
-                var matched: [SessionSummaryItem] = []
-                matched.reserveCapacity(min(hits.count, summariesSnapshot.count))
-                for item in summariesSnapshot where hits[item.id] != nil {
-                    matched.append(item)
-                }
-                return (SessionListStore.groupSummaries(matched), matched.count)
-            }.value
-            if !Task.isCancelled {
-                searchResult = (searchInput.query, grouped.0, hits, grouped.1)
-            }
+            let result = await onSearch(searchInput.query)
+            guard !Task.isCancelled, searchInput.listRevision == listStore.revision else { return }
+            searchResult = result
         }
         .nuwaOnChange(of: studioStore.creationGroups.count) { _ in
             if expandedGroupIds.isEmpty, let first = studioStore.creationGroups.first {
@@ -793,14 +772,23 @@ struct SessionDrawerView: View {
     private func sectionHeader(
         title: String,
         topPadding: CGFloat,
+        resultCount: Int? = nil,
         addId: String,
         addLabel: String,
         onAdd: (() -> Void)?
     ) -> some View {
         HStack(alignment: .center) {
-            Text(title)
-                .font(NuwaFont.sectionHeader(fontScale))
-                .foregroundStyle(Color.nuwaLabelTertiary)
+            Group {
+                if let resultCount {
+                    Text(title)
+                        .accessibilityIdentifier("nuwa.drawer.searchCount")
+                        .accessibilityLabel(Text(verbatim: "\(title) \(resultCount)"))
+                } else {
+                    Text(title)
+                }
+            }
+            .font(NuwaFont.sectionHeader(fontScale))
+            .foregroundStyle(Color.nuwaLabelTertiary)
             Spacer()
             if let onAdd {
                 Button(action: onAdd) {
@@ -959,7 +947,7 @@ struct SessionDrawerView: View {
     private func sessionRow(_ session: SessionSummaryItem, indented: Bool, showProjectIcon: Bool) -> some View {
         let isActive = !selectMode && session.id == activeSessionId
         let isSelected = selectedIds.contains(session.id)
-        let hit: SearchHit? = (!query.isEmpty && searchResult?.query == query) ? searchResult?.hits[session.id] : nil
+        let hit = currentSearch?.hit(for: session)
         let bind = studioStore.bindingsBySessionId[session.id.uuidString]
         let charPrefix: String = {
             guard isSearchMode, bind?.mode == .characterChat else { return "" }

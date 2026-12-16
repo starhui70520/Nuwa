@@ -1032,11 +1032,33 @@ final class ChatStore: ObservableObject {
         return Set(hits.keys)
     }
 
-    /// Extreme-scale inverted full-text search:
-    /// 1. Queries isolated `nuwa_search_index.sqlite3` FTS4 (`content=""`, `order=desc`) with C-level `sqlite3_interrupt` cancellation.
-    /// 2. Merges live/in-memory loaded sessions + title matches across unloaded/unindexed sessions.
-    /// Returns `[sessionId: SearchHit]` with highlighted snippet & exact target `messageId` / `roundNum`.
+    /// UI path. Preserve every matching title without building a dictionary
+    /// of snippets for rows that are not visible. Reject stale catalog offsets.
+    func searchDrawer(query: String) async -> SessionSearchSnapshot? {
+        let revision = listStore.revision
+        let summaries = listStore.summaries
+        let bodyHits = await searchSessions(query: query, includeTitles: false)
+        guard !Task.isCancelled, revision == listStore.revision else { return nil }
+        let grouping = Task.detached(priority: .userInitiated) {
+            SessionSearchSnapshot.build(
+                query: query, revision: revision, summaries: summaries, bodyHits: bodyHits
+            )
+        }
+        let result = await withTaskCancellationHandler {
+            await grouping.value
+        } onCancel: {
+            grouping.cancel()
+        }
+        guard !Task.isCancelled, revision == listStore.revision else { return nil }
+        return result
+    }
+
+    /// Full-result API for callers that explicitly need a hit per matching id.
     func searchSessions(query: String) async -> [UUID: SearchHit] {
+        await searchSessions(query: query, includeTitles: true)
+    }
+
+    private func searchSessions(query: String, includeTitles: Bool) async -> [UUID: SearchHit] {
         guard historyLoaded else { return [:] }
         guard let parsed = SearchTokenizer.parseQuery(query) else { return [:] }
 
@@ -1096,18 +1118,11 @@ final class ChatStore: ObservableObject {
                         continue
                     }
                 }
-                if hits[record.id] == nil,
-                   let snip = SearchTokenizer.extractSnippet(record.title, clauses: parsed.clauses, radiusBefore: 24, radiusAfter: 48) {
-                    hits[record.id] = SearchHit(
-                        sessionId: record.id,
-                        messageId: nil,
-                        roundNum: 0,
-                        isTitleHit: true,
-                        snippet: snip.text,
-                        highlightStart: snip.highlightStart,
-                        highlightEnd: snip.highlightEnd,
-                        updatedAt: record.updatedAt.timeIntervalSince1970
-                    )
+                if includeTitles, hits[record.id] == nil,
+                   let titleHit = SessionSearchSnapshot.titleHit(
+                       id: record.id, title: record.title, updatedAt: record.updatedAt, clauses: parsed.clauses
+                   ) {
+                    hits[record.id] = titleHit
                 }
             }
             return hits

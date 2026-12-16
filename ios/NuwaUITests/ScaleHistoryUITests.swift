@@ -25,12 +25,25 @@ final class ScaleHistoryUITests: XCTestCase {
             let field = app.textFields["nuwa.drawer.searchField"]
             XCTAssertTrue(field.waitForExistence(timeout: 10))
             field.tap()
+            let rows = app.buttons.matching(identifier: "nuwa.drawer.sessionRow")
+            field.typeText("Atlas")
+            let titleTyped = ProcessInfo.processInfo.systemUptime
+            let allTitles = app.descendants(matching: .any).matching(identifier: "nuwa.drawer.searchCount")
+                .matching(NSPredicate(format: "label ENDSWITH %@", "300000")).firstMatch
+            XCTAssertTrue(allTitles.waitForExistence(timeout: 18), "The drawer must report every matching title")
+            XCTAssertTrue(rows.firstMatch.waitForExistence(timeout: 5))
+            XCTAssertTrue(rows.firstMatch.label.contains("Atlas"))
+            XCTAssertLessThanOrEqual(rows.count, 120, "Only the first window should be presented initially")
+            let titleFound = ProcessInfo.processInfo.systemUptime
+            let clear = app.buttons["nuwa.drawer.clearSearch"]
+            XCTAssertTrue(clear.waitForExistence(timeout: 5))
+            clear.tap()
+            field.tap()
             // Neither marker occurs in a title or an in-memory session.
             let marker = reopening ? "884219756" : "997534128"
             let title = reopening ? "Atlas 99999" : "Atlas 299999"
             field.typeText(marker)
             let typed = ProcessInfo.processInfo.systemUptime
-            let rows = app.buttons.matching(identifier: "nuwa.drawer.sessionRow")
             let row = rows.matching(NSPredicate(format: "label CONTAINS %@", title)).firstMatch
             XCTAssertTrue(row.waitForExistence(timeout: 18), "Expected disk-only match in \(title)")
             XCTAssertEqual(rows.count, 1, "A unique body marker must resolve to exactly one session")
@@ -44,7 +57,8 @@ final class ScaleHistoryUITests: XCTestCase {
             XCTAssertEqual(app.state, .runningForeground)
             print("[NUWA_SCALE] reopen=\(reopening) catalog=300000 messages=300000 " +
                   "ready_ms=\(Int((ready - start) * 1000)) search_ui_ms=\(Int((found - typed) * 1000)) " +
-                  "open_ui_ms=\(Int((opened - found) * 1000))")
+                  "open_ui_ms=\(Int((opened - found) * 1000)) title_hits=300000 " +
+                  "title_search_ms=\(Int((titleFound - titleTyped) * 1000))")
             app.terminate()
         }
     }

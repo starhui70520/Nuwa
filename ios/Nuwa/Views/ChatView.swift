@@ -193,7 +193,7 @@ struct ChatView: View {
                                 },
                                 onDeleteSession: { chatStore.deleteSession($0) },
                                 onDeleteSessions: { chatStore.deleteSessions($0) },
-                                onSearch: { await chatStore.searchSessions(query: $0) },
+                                onSearch: { await chatStore.searchDrawer(query: $0) },
                                 onClose: { if !wide { closeDrawer() } },
                                 onOpenSettings: { openSettingsFromDrawer(initialPage: .root) },
                                 onOpenBalance: { openSettingsFromDrawer(initialPage: .balance) },
