@@ -164,7 +164,7 @@ class RankChordAccountService {
             return@withLock s.rcAccessToken
         }
         val refresh = s.rcRefreshToken.trim()
-        if (refresh.isEmpty()) return@withLock s.rcAccessToken.takeIf { it.isNotBlank() }
+        if (refresh.isEmpty()) return@withLock s.rcAccessToken.takeIf { !force && it.isNotBlank() && s.rcAccessExpiresAtSec > nowSec }
         withContext(Dispatchers.IO) {
             try {
                 val body = JSONObject().put("refresh_token", refresh)
@@ -315,7 +315,7 @@ class RankChordAccountService {
                     if (res.code in setOf(404, 405, 501)) return@withContext null
                     if (!res.isSuccessful) return@withContext null
                     val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return@withContext null
-                    val apiKey = obj.optString("api_key", "").trim()
+                    val apiKey = (obj.opt("api_key") as? String)?.trim().orEmpty()
                     if (apiKey.isEmpty()) return@withContext null
                     return@withContext ManagedKeyExchangeResult(
                         apiKey = apiKey,

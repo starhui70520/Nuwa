@@ -2,6 +2,7 @@ package com.rankchord.nuwa.nativeapp.service
 
 import androidx.compose.runtime.Immutable
 import com.rankchord.nuwa.nativeapp.model.ApiProtocol
+import com.rankchord.nuwa.nativeapp.network.AiStreamClient
 import com.rankchord.nuwa.nativeapp.model.AppSettings
 import com.rankchord.nuwa.nativeapp.model.ChatMessage
 import com.rankchord.nuwa.nativeapp.model.MessageTokenUsage
@@ -58,6 +59,7 @@ data class ReplyBillingEstimate(
  */
 object ReplyBilling {
     const val SOURCE_RANKAI = "rankai"
+    const val SOURCE_RANKAI_BILLED = "rankai-billed"
     const val SOURCE_DEEPSEEK = "deepseek"
 
     private const val CONTEXT_WINDOW_TOKENS = 1_000_000
@@ -129,12 +131,13 @@ object ReplyBilling {
         if (settings.apiProtocol == ApiProtocol.GEMINI) {
             return false
         }
-        val baseUrl = settings.apiBaseUrl.trim().lowercase(Locale.ROOT)
-        return baseUrl.isEmpty() || baseUrl.contains("deepseek.com")
+        val baseUrl = settings.effectiveBaseUrl
+        return AiStreamClient.isDeepSeekHost(baseUrl) || AiStreamClient.isRankAIHost(baseUrl)
     }
 
     fun resolveBillingSource(settings: AppSettings): String? = when {
-        settings.isUsingRankAIFree -> SOURCE_RANKAI
+        settings.isUsingRankAIFree -> if (settings.rcDailyQuotaMode == "strict_billing") SOURCE_RANKAI_BILLED else SOURCE_RANKAI
+        settings.apiProtocol != ApiProtocol.GEMINI && AiStreamClient.isRankAIHost(settings.effectiveBaseUrl) -> SOURCE_RANKAI_BILLED
         isBillingSupportedSettings(settings) -> SOURCE_DEEPSEEK
         else -> null
     }
@@ -209,6 +212,7 @@ object ReplyBilling {
     fun estimateForMessage(message: ChatMessage, settings: AppSettings): ReplyBillingEstimate? {
         val usage = message.usage ?: return null
         val supported = message.billingSource == SOURCE_RANKAI ||
+            message.billingSource == SOURCE_RANKAI_BILLED ||
             message.billingSource == SOURCE_DEEPSEEK ||
             isBillingSupportedSettings(settings)
         if (!supported) return null

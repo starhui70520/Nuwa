@@ -75,6 +75,7 @@ data class StudioPackagePayload(
     val characters: List<CharacterCard> = emptyList(),
     val worldbook: List<WorldbookEntry> = emptyList(),
     val sourceFormat: String = "nuwa",
+    val targetGroupId: String? = null,
 ) {
     /** A full package can also repeat its leading group in the groups array. First ID wins. */
     internal fun groupsForImport(): Collection<CreationGroup> = buildMap {

@@ -117,6 +117,7 @@ class AiStreamClient internal constructor(
     @JvmOverloads
     constructor(attachmentStore: AttachmentStore? = null) : this(attachmentStore, {
         OkHttpClient.Builder()
+            .followRedirects(false)
             .connectionPool(okhttp3.ConnectionPool(5, 45, TimeUnit.SECONDS))
             .connectTimeout(30, TimeUnit.SECONDS)
             .readTimeout(300, TimeUnit.SECONDS)
@@ -206,6 +207,7 @@ class AiStreamClient internal constructor(
 
     private val uploadClient by lazy {
         OkHttpClient.Builder()
+            .followRedirects(false)
             .connectTimeout(30, TimeUnit.SECONDS)
             .readTimeout(180, TimeUnit.SECONDS)
             .writeTimeout(180, TimeUnit.SECONDS)
@@ -214,6 +216,7 @@ class AiStreamClient internal constructor(
 
     private val quickClient by lazy {
         OkHttpClient.Builder()
+            .followRedirects(false)
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(15, TimeUnit.SECONDS)
             .writeTimeout(15, TimeUnit.SECONDS)
@@ -225,6 +228,7 @@ class AiStreamClient internal constructor(
     private data class TimedCap<T>(val value: T, val expiresAtMs: Long)
     private val openAIFileCapCache = ConcurrentHashMap<String, TimedCap<OpenAIFileStyle>>()
     private val openAISearchCapCache = ConcurrentHashMap<String, TimedCap<OpenAISearchMode>>()
+    private val usageUnsupportedUntil = ConcurrentHashMap<String, Long>()
     private val openAIThinkingUnsupportedCache = ConcurrentHashMap<String, Long>()
 
     fun openAIFileStyleFor(baseUrl: String): OpenAIFileStyle {
@@ -304,23 +308,7 @@ class AiStreamClient internal constructor(
         if (!Regex("""^[\x21-\x7e]+$""").matches(key)) {
             throw AiStreamException("API Key 包含非法字符或空格，请检查后重试")
         }
-        val req = when (protocol) {
-            ApiProtocol.GEMINI -> Request.Builder()
-                .url("${resolveGeminiBaseUrl(baseUrl)}/models?pageSize=1")
-                .header("x-goog-api-key", key)
-                .get()
-                .build()
-            ApiProtocol.OPENAI -> Request.Builder()
-                .url(resolveOpenAIEndpoint(baseUrl, "models"))
-                .header("Authorization", "Bearer $key")
-                .get()
-                .build()
-            ApiProtocol.ANTHROPIC -> Request.Builder()
-                .url("${normalizeOrigin(baseUrl)}/models")
-                .header("Authorization", "Bearer $key")
-                .get()
-                .build()
-        }
+        val req = ProviderRequests.verify(protocol, baseUrl, key)
         quickClient.newCall(req).execute().use { res ->
             if (res.isSuccessful) return@withContext
             if ((protocol == ApiProtocol.OPENAI || protocol == ApiProtocol.GEMINI) && (res.code == 404 || res.code == 405)) {
@@ -342,6 +330,7 @@ class AiStreamClient internal constructor(
         val useAccount = settings.isUsingDeepSeekAccount
         val isOpenAI = !useAccount && settings.effectiveProtocol == ApiProtocol.OPENAI
         val secret = settings.effectiveSecret
+        if (secret.isEmpty()) throw AiStreamException("当前通道尚未获得上传授权")
         val baseUrl = settings.effectiveBaseUrl
         AttachmentPolicy.validateUpload(attachment, file.length(), AttachmentPolicy.isRankAI(settings))
         val purpose = AttachmentStore.uploadPurpose(attachment.name, attachment.isImage)
@@ -353,7 +342,9 @@ class AiStreamClient internal constructor(
             multipart.addFormDataPart("purpose", purpose ?: "user_data")
             multipart.addFormDataPart("file", attachment.name, file.asRequestBody(mediaType))
         } else {
-            if (purpose != null) multipart.addFormDataPart("purpose", purpose)
+            if (purpose != null && (useAccount || !isAnthropicOfficialHost(baseUrl))) {
+                multipart.addFormDataPart("purpose", purpose)
+            }
             multipart.addFormDataPart("file", attachment.name, file.asRequestBody(mediaType))
         }
 
@@ -362,17 +353,8 @@ class AiStreamClient internal constructor(
         } else {
             resolveAnthropicEndpoint(baseUrl, useAccount, "files")
         }
-        val req = Request.Builder()
-            .url(url)
+        val req = ProviderRequests.fileRequest(url, secret, useAccount, isOpenAI)
             .header("Accept", "application/json")
-            .apply {
-                if (isOpenAI) {
-                    header("Authorization", "Bearer $secret")
-                } else {
-                    header("anthropic-beta", FILES_BETA_HEADER)
-                    if (useAccount) header("x-dsh-auth-token", secret) else header("x-api-key", secret)
-                }
-            }
             .post(multipart.build())
             .build()
 
@@ -392,19 +374,11 @@ class AiStreamClient internal constructor(
         val useAccount = settings.isUsingDeepSeekAccount
         val isOpenAI = !useAccount && settings.effectiveProtocol == ApiProtocol.OPENAI
         val secret = settings.effectiveSecret
+        if (secret.isEmpty()) return@withContext
         val baseUrl = settings.effectiveBaseUrl
         val endpoint = if (isOpenAI) resolveOpenAIEndpoint(baseUrl, "files") else resolveAnthropicEndpoint(baseUrl, useAccount, "files")
         val url = "$endpoint/${URLEncoder.encode(fileId, "UTF-8")}"
-        val req = Request.Builder()
-            .url(url)
-            .apply {
-                if (isOpenAI) {
-                    header("Authorization", "Bearer $secret")
-                } else {
-                    header("anthropic-beta", FILES_BETA_HEADER)
-                    if (useAccount) header("x-dsh-auth-token", secret) else header("x-api-key", secret)
-                }
-            }
+        val req = ProviderRequests.fileRequest(url, secret, useAccount, isOpenAI)
             .delete()
             .build()
         runCatching { quickClient.newCall(req).execute().close() }
@@ -521,7 +495,8 @@ class AiStreamClient internal constructor(
         }
 
         maybeAddReminder(params.latestReminder)
-        val (curUserContent, curUsedFile) = buildAnthropicUserContent(currentFiles, params.question.content, trace, true)
+        val currentText = if (isDeepSeekTarget) params.question.content else ProviderRequests.currentText(params)
+        val (curUserContent, curUsedFile) = buildAnthropicUserContent(currentFiles, currentText, trace, true)
         if (curUsedFile) hasFileBlocks = true
         rawMessages.add(JSONObject().put("role", "user").put("content", curUserContent))
 
@@ -574,9 +549,7 @@ class AiStreamClient internal constructor(
             .header("Content-Type", "application/json")
             .header("Accept", "text/event-stream")
             .apply {
-                if (params.useAccount) header("x-dsh-auth-token", params.secret) else header("x-api-key", params.secret)
-                if (!params.useAccount && !isDeepSeekTarget) header("anthropic-version", "2023-06-01")
-                if (hasFileBlocks) header("anthropic-beta", FILES_BETA_HEADER)
+                ProviderRequests.anthropic(this, params.secret, params.useAccount, isAnthropicOfficial, hasFileBlocks)
             }
             .post(body.toString().toRequestBody(jsonMediaType))
             .build()
@@ -625,6 +598,7 @@ class AiStreamClient internal constructor(
                 gotStopReason = true
                 return
             }
+            if (curEvent == "error" && !raw.startsWith("{")) throw ProviderRequests.gatewayError(raw)
             val obj = streamFrame(raw) ?: return
             val type = obj.optString("type", curEvent)
 
@@ -884,7 +858,7 @@ class AiStreamClient internal constructor(
             }
         }
         val currentIndex = rawTurns.size
-        rawTurns.add(RawTurn("user", params.question.content, params.question.files))
+        rawTurns.add(RawTurn("user", ProviderRequests.currentText(params), params.question.files))
         params.prefixReply?.takeIf { it.canContinueReply }?.let { pref ->
             if (pref.fullTextContent.isNotEmpty()) {
                 rawTurns.add(RawTurn("assistant", pref.fullTextContent, emptyList()))
@@ -1008,24 +982,39 @@ class AiStreamClient internal constructor(
             }
         }
 
-        val req = Request.Builder()
-            .url(url)
-            .header("Content-Type", "application/json")
-            .header("Accept", "text/event-stream")
-            .apply { if (params.secret.isNotBlank()) header("Authorization", "Bearer ${params.secret}") }
-            .post(body.toString().toRequestBody(jsonMediaType))
-            .build()
+        val cacheKey = "$url#${params.model}"
+        var includeUsage = (usageUnsupportedUntil[cacheKey] ?: 0L) <= System.currentTimeMillis()
+        if (includeUsage) body.put("stream_options", JSONObject().put("include_usage", true))
+        while (true) {
+            val req = Request.Builder()
+                .url(url)
+                .header("Content-Type", "application/json")
+                .header("Accept", "text/event-stream")
+                .apply { if (params.secret.isNotBlank()) header("Authorization", "Bearer ${params.secret}") }
+                .post(body.toString().toRequestBody(jsonMediaType))
+                .build()
 
-        executeStreamWithPreHeaderRecovery(req, owner) { res ->
-            if (!res.isSuccessful) {
-                throw classifyHttpError(res.code, res.body?.string().orEmpty(), ApiProtocol.OPENAI)
+            var retryWithoutUsage = false
+            executeStreamWithPreHeaderRecovery(req, owner) { res ->
+                if (!res.isSuccessful) {
+                    val error = res.body?.string().orEmpty()
+                    if (includeUsage && ProviderRequests.rejectsUsage(res.code, error)) {
+                        retryWithoutUsage = true
+                        return@executeStreamWithPreHeaderRecovery
+                    }
+                    throw classifyHttpError(res.code, error, ApiProtocol.OPENAI)
+                }
+                val ct = res.header("Content-Type").orEmpty().lowercase()
+                if (ct.contains("application/json")) {
+                    throw classifyHttpError(res.code, res.body?.string().orEmpty(), ApiProtocol.OPENAI)
+                }
+                val stream = res.body?.byteStream() ?: throw AiStreamException("服务端未返回有效流")
+                parseOpenAISse(stream, emit)
             }
-            val ct = res.header("Content-Type").orEmpty().lowercase()
-            if (ct.contains("application/json")) {
-                throw classifyHttpError(res.code, res.body?.string().orEmpty(), ApiProtocol.OPENAI)
-            }
-            val stream = res.body?.byteStream() ?: throw AiStreamException("服务端未返回有效流")
-            parseOpenAISse(stream, emit)
+            if (!retryWithoutUsage) return
+            includeUsage = false
+            body.remove("stream_options")
+            usageUnsupportedUntil[cacheKey] = System.currentTimeMillis() + TimeUnit.HOURS.toMillis(6)
         }
     }
 
@@ -1206,11 +1195,7 @@ class AiStreamClient internal constructor(
                 throw AiStreamException(err.optString("message", "流式接口返回错误"))
             }
             obj.optJSONObject("usage")?.let { u ->
-                val inp = if (u.has("prompt_tokens")) u.optInt("prompt_tokens") else null
-                val out = if (u.has("completion_tokens")) u.optInt("completion_tokens") else null
-                val cached = u.optJSONObject("prompt_tokens_details")?.optInt("cached_tokens", 0)?.takeIf { it > 0 }
-                    ?: u.optInt("prompt_cache_hit_tokens", 0).takeIf { it > 0 }
-                emit(StreamEvent.Usage(inp, out, cached))
+                emit(ProviderRequests.openAIUsage(u))
             }
             obj.optJSONObject("server_tool_event")?.let {
                 emitToolEventObject(it, forceComplete = it.optString("type").equals("call_completed", ignoreCase = true))
@@ -1396,7 +1381,7 @@ class AiStreamClient internal constructor(
             }
         }
         val currentIndex = rawTurns.size
-        rawTurns.add(GTurn("user", params.question.content, params.question.files))
+        rawTurns.add(GTurn("user", ProviderRequests.currentText(params), params.question.files))
         params.prefixReply?.takeIf { it.canContinueReply }?.let { pref ->
             if (pref.fullTextContent.isNotEmpty()) rawTurns.add(GTurn("model", pref.fullTextContent, emptyList()))
         }
@@ -1609,6 +1594,7 @@ class AiStreamClient internal constructor(
             return@withContext null
         }
         val secret = settings.effectiveSecret
+        if (secret.isBlank()) return@withContext null
         val origin = normalizeOrigin(settings.effectiveBaseUrl)
         val preferCny = settings.locale == AppLocale.ZH_CN
 
@@ -1959,8 +1945,8 @@ class AiStreamClient internal constructor(
 
         fun resolveAnthropicEndpoint(rawBaseUrl: String, useAccount: Boolean, path: String): String {
             if (useAccount) return "${NuwaDefaults.DEEPSEEK_ORIGIN}/anthropic/v1/$path"
-            val origin = normalizeOrigin(rawBaseUrl)
-            return if (rawBaseUrl.lowercase().contains("api.anthropic.com")) {
+            val origin = normalizeOrigin(rawBaseUrl.trim().trimEnd('/').removeSuffix("/v1/messages"))
+            return if (isAnthropicOfficialHost(origin)) {
                 "$origin/v1/$path"
             } else {
                 "$origin/anthropic/v1/$path"

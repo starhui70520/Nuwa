@@ -95,7 +95,7 @@ internal class HistoryImportSource(
                     try {
                         val layout = IncompleteHistoryZip.recover(file, rebuilt, cache) { context.ensureActive() }
                         readFile(rebuilt, cache, images, onProgress, consume = { input ->
-                            val note = listOfNotNull("已从受损压缩包恢复，记录可能不完整", input.note).joinToString("，")
+                            val note = listOfNotNull("已从受损压缩包恢复，记录可能不完整，缺失附件仅保留名称和信息", input.note).joinToString("，")
                             consume(HistoryImportSource(input.count, note, images, input.read))
                         }, unwrapped = true, recovered = layout)
                     } finally {
@@ -112,11 +112,11 @@ internal class HistoryImportSource(
                         else it.size.coerceAtMost(HistoryJsonStream.STREAM_THRESHOLD)
                     }
                     val large = expanded >= HistoryJsonStream.STREAM_THRESHOLD
-                    val multi = layout.sessions > 0 && (large || layout.index != null)
+                    val multi = layout.sessions > 0
                     val legacy = if (layout.sessions == 0 && large) {
                         // Also handle a renamed conversations.json while keeping unrelated manifest files out.
                         layout.legacy ?: DeepSeekArchiveCodec.files(zip).firstOrNull {
-                            val name = it.name.substringAfterLast('/')
+                            val name = ArchivePath.normalized(it.name).substringAfterLast('/')
                             name.endsWith(".json") && name != "manifest.json" && name != "chat_session_index.json" &&
                                 !name.startsWith("yejian") && (it.size < 0 || it.size >= HistoryJsonStream.STREAM_THRESHOLD)
                         }
@@ -125,7 +125,7 @@ internal class HistoryImportSource(
                         val directory = File.createTempFile("nuwa-zip-directory-", ".db", cache)
                         try {
                             SQLiteDatabase.openOrCreateDatabase(directory, null).use { db ->
-                                val reader = LargeZipReader(zip, layout, db, store)
+                                val reader = LargeZipReader(zip, layout, db, store, recovering = recovered != null)
                                 reader.prepare { sessions, images ->
                                     context.ensureActive()
                                     onProgress(sessions, images)
@@ -169,6 +169,7 @@ private class LargeZipReader(
     private val layout: DeepSeekArchiveCodec.ZipLayout,
     private val db: SQLiteDatabase,
     private val store: AttachmentStore,
+    private val recovering: Boolean,
 ) {
     var note: String? = null
         private set
@@ -180,7 +181,7 @@ private class LargeZipReader(
         db.transaction {
             db.compileStatement("INSERT INTO entries(path,original,local) VALUES(?, ?, ?)").use { put ->
                 for (entry in DeepSeekArchiveCodec.files(zip)) {
-                    val path = entry.name.trimStart('/').removePrefix(layout.prefix)
+                    val path = ArchivePath.normalized(entry.name).removePrefix(layout.prefix)
                     when {
                         DeepSeekArchiveCodec.isSessionPath(path) -> {
                             put.bindString(1, sessionKey(path.removePrefix("chat_sessions/").removeSuffix(".json")))
@@ -268,9 +269,10 @@ private class LargeZipReader(
         }
     }
 
-    fun image(path: String): String = db.rawQuery("SELECT local FROM entries WHERE path=?", arrayOf(path)).use { c ->
-        check(c.moveToFirst() && !c.isNull(0)) { "备份缺少已引用的附件，已取消导入" }
-        c.getString(0)
+    fun image(path: String): String? = db.rawQuery("SELECT local FROM entries WHERE path=?", arrayOf(path)).use { c ->
+        if (c.moveToFirst() && !c.isNull(0)) return@use c.getString(0)
+        check(recovering) { "备份缺少已引用的附件，已取消导入" }
+        null // The caller identifies the damaged package. Only its complete messages are recoverable.
     }
 
     fun read(accept: (ChatSession) -> Unit) {

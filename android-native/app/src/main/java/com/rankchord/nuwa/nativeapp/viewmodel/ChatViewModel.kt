@@ -61,6 +61,7 @@ import com.rankchord.nuwa.nativeapp.model.SessionCreationBinding
 import com.rankchord.nuwa.nativeapp.platform.PendingMigrationStore
 import com.rankchord.nuwa.nativeapp.service.HistoryImportSource
 import com.rankchord.nuwa.nativeapp.service.HistoryInputCache
+import com.rankchord.nuwa.nativeapp.service.IncomingDocuments
 import com.rankchord.nuwa.nativeapp.service.HistoryJsonStream
 import com.rankchord.nuwa.nativeapp.model.SessionRoleMode
 import com.rankchord.nuwa.nativeapp.model.SessionSummary
@@ -72,6 +73,7 @@ import com.rankchord.nuwa.nativeapp.ui.components.buildDrawerRowsSnapshot
 import com.rankchord.nuwa.nativeapp.ui.components.parseMarkdownBlocksCached
 import com.rankchord.nuwa.nativeapp.network.AiFailureKind
 import com.rankchord.nuwa.nativeapp.network.AiStreamClient
+import com.rankchord.nuwa.nativeapp.network.canReferenceFrom
 import com.rankchord.nuwa.nativeapp.network.AiStreamException
 import com.rankchord.nuwa.nativeapp.network.AppUpdateInfo
 import com.rankchord.nuwa.nativeapp.network.AppUpdateService
@@ -90,17 +92,18 @@ import com.rankchord.nuwa.nativeapp.data.ClientDiagnostics
 import com.rankchord.nuwa.nativeapp.service.DraftAttachmentCheck
 import com.rankchord.nuwa.nativeapp.service.AttachmentPolicy
 import com.rankchord.nuwa.nativeapp.network.RequestAttachments
-import com.rankchord.nuwa.nativeapp.service.CompactionGuard
-import com.rankchord.nuwa.nativeapp.service.CompactionResponse
+import com.rankchord.nuwa.nativeapp.service.CompactionBatch
+import com.rankchord.nuwa.nativeapp.service.SponsoredSummarizer
 import com.rankchord.nuwa.nativeapp.platform.StreamKeepAliveService
 import com.rankchord.nuwa.nativeapp.service.AttachmentStore
 import com.rankchord.nuwa.nativeapp.service.CharacterCreationService
+import com.rankchord.nuwa.nativeapp.service.StudioInput
 import com.rankchord.nuwa.nativeapp.service.StudioPackageCodec
 import com.rankchord.nuwa.nativeapp.service.CompactionProgress
-import com.rankchord.nuwa.nativeapp.service.CompactionTarget
 import com.rankchord.nuwa.nativeapp.service.ContextCompaction
 import com.rankchord.nuwa.nativeapp.service.ContextRound
 import com.rankchord.nuwa.nativeapp.service.ContextStats
+import com.rankchord.nuwa.nativeapp.service.ContextRouting
 import com.rankchord.nuwa.nativeapp.service.ArchiveOutput
 import com.rankchord.nuwa.nativeapp.service.DeepSeekArchiveCodec
 import com.rankchord.nuwa.nativeapp.service.LegacyMigrationProgress
@@ -145,7 +148,6 @@ import java.io.FileOutputStream
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 @Immutable
@@ -294,7 +296,11 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private val newBindings = storage.newBindings
     private var studioBindingsReady = false
     private var historyEpoch = 0L
+    internal val memoryApproval = MemoryApproval()
+    private val backgroundSessions = BackgroundSessions()
     private val autoExtractionJobs = mutableMapOf<String, Job>()
+    private var manualExtractionJob: Job? = null
+    private var manualExtractionSource: String? = null
     private val lastAutoExtractMsgCount = HashMap<String, Int>()
 
     val speechState: StateFlow<SpeechUiState> = speechService.state
@@ -352,6 +358,14 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private var timelineVersionCounter = 1L
     private var activeKeepAliveCount = 0
     internal val accounts = AccountOperations({ _uiState.value.settings }, ::persistSettings)
+    internal val managedAccess = ManagedRankAccess { request, force ->
+        accountService.exchangeManagedRankAIKey(
+            settingsProvider = request::settings,
+            onRefreshed = request::refreshed,
+            onAuthInvalid = request::invalid,
+            force = force,
+        )
+    }
     private var lastAutoUpdateCheckMs = 0L
 
     /** Holds the full ChatSession of an actively streaming session while the user browses another chat or welcome screen. */
@@ -360,6 +374,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private fun loadedSessionById(sessionId: String): ChatSession? =
         _uiState.value.activeSession?.takeIf { it.id == sessionId && it.hasLoadedMessages }
             ?: streamingSessions[sessionId]?.takeIf { it.hasLoadedMessages }
+            ?: backgroundSessions[sessionId]
 
     private fun filterSummariesForDrawer(
         summaries: List<SessionSummary>,
@@ -389,6 +404,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         newBindings.keys.forEach(::retain)
         compactionJobs.keys.forEach(::retain)
         autoExtractionJobs.keys.forEach(::retain)
+        retain(manualExtractionSource)
         for (s in searchRows) index[s.id] = s
         for (s in projects) index[s.id] = s
         for (s in summaries) index[s.id] = s
@@ -778,7 +794,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         if (s.isRankChordSignedIn) {
             val request = accounts.beginRankRequest()
             if (!s.hasPersonalRankAIKey) {
-                exchangeRankAIManagedKey(force = false)
+                warmManagedKey(force = false)
             }
             maybeRunDailyCheckin()
             try {
@@ -880,6 +896,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
         val alreadyLoaded = st.activeSession?.takeIf { it.id == id && it.hasLoadedMessages }
             ?: streamingSessions[id]?.takeIf { it.hasLoadedMessages }
+            ?: backgroundSessions[id]
             ?: persistence.peekLatestSession(id)
         val meta = catalogById[id]
         // A click can outlive its project page or search window. Until we recover the
@@ -1104,16 +1121,13 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun addCameraPhoto(file: File) {
-        readDraftFiles(1) { settings ->
-            try {
-                file.inputStream().use {
-                    listOf(attachmentStore.importStream(it, "camera_${System.currentTimeMillis()}.jpg",
-                        "image/jpeg", file.length(), settings))
-                }
-            } finally {
-                runCatching { file.delete() }
+        val accepted = readDraftFiles(1, onFinished = { file.delete() }) { settings ->
+            file.inputStream().use {
+                listOf(attachmentStore.importStream(it, "camera_${System.currentTimeMillis()}.jpg",
+                    "image/jpeg", file.length(), settings))
             }
         }
+        if (!accepted) file.delete()
     }
 
     fun addCameraPhotoBytes(bytes: ByteArray, fileName: String = "camera_${System.currentTimeMillis()}.jpg") {
@@ -1231,6 +1245,11 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     // MARK: - Branching Chat Actions (Send / Edit / Regenerate / Continue / Select Version)
 
     private fun warnIfOtherSessionGenerating(st: ChatUiState): Boolean {
+        if (st.activeSessionId?.let { compactionJobs[it]?.isActive } == true) {
+            showToast(if (st.settings.locale == AppLocale.EN_US) "Finish or stop the current summary first"
+                else "请等待当前会话压缩完成，或先停止压缩")
+            return true
+        }
         if (!st.isGenerating) return false
         if (st.streamingSessionId != null && st.streamingSessionId != st.activeSessionId) {
             showToast(
@@ -1559,7 +1578,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     fun selectVersion(messageId: String) {
         if (historyMutationBusy() || !requireStudioBindings()) return
         val st = _uiState.value
-        if (st.isGenerating && st.streamingSessionId == st.activeSessionId) return
+        if (st.activeSessionId?.let(::memoryWriteBusy) == true) return
         val session = st.activeSession?.takeIf { it.hasLoadedMessages } ?: return
         if (isCharacterSession(session.id)) return
         val updated = session.selectVersion(messageId)
@@ -1627,7 +1646,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         submittedDraft: ComposerDraftState? = null,
     ) {
         // A settings change while auto-compacting must not redirect a pending request or its files.
-        val settings = _uiState.value.settings
+        val selected = _uiState.value.settings
+        val owner = accounts.beginRankRequest()
         val generation = activeStreamGeneration.incrementAndGet()
         streamJob?.cancel()
         streamingSessionId = sessionId
@@ -1656,7 +1676,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 draftFilesBySession[sessionId] = restored.attachments
                 if (active) {
                     _composerDraft.value = restored
-                    showToast(if (settings.locale == AppLocale.EN_US) "Message and files restored to draft"
+                    showToast(if (selected.locale == AppLocale.EN_US) "Message and files restored to draft"
                         else "本轮附件未发出，已将消息和附件放回草稿")
                 }
             }
@@ -1664,14 +1684,16 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 ?: loadedSessionById(sessionId)?.messages?.firstOrNull { it.id == assistantId }
                 ?: ChatMessage(id = assistantId, role = "assistant", status = ReplyStatus.STREAMING)
             var pendingTitle: String? = null
+            var settings = selected
 
             try {
-                // 1. Auto-compact check:
-                //    - Character conversations ALWAYS have context compaction fixed ON (immutable).
-                //    - Ordinary/Project conversations respect both global & per-session autoCompact settings.
+                settings = managedAccess.chatSettings(selected, owner)
+                if (!settings.hasActiveCredential) throw AiStreamException("请先登录账号或配置 API Key")
+                // Character chats are eligible automatically. Sending excerpts off-channel still requires consent.
                 val curSession = loadedSessionById(sessionId)
                 val isCharSess = isCharacterSession(sessionId)
-                val autoCompactActive = isCharSess || (settings.autoCompactEnabled && curSession?.autoCompact == true)
+                val autoCompactActive = MemoryAccess.allowsSummary(settings) &&
+                    (isCharSess || settings.autoCompactEnabled && curSession?.autoCompact == true)
                 if (prefixReply == null && curSession != null && autoCompactActive) {
                     val stats = ContextCompaction.inspectContextStats(currentHistory, curSession.compactions, curSession.compactionsUpdatedAt)
                     if (stats.shouldAutoCompact && sessionId !in _uiState.value.compactingProgress) {
@@ -1857,23 +1879,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
                 // Proactive 1M context switch (ONLY near the true 32,768 limit when search is disabled & no URLs)
                 // Also release sessionsRequiring1M once compaction shrinks effective context safely below 27K.
-                val refreshedSession = loadedSessionById(sessionId)
-                val statsFor1M = ContextCompaction.inspectContextStats(currentHistory, refreshedSession?.compactions, refreshedSession?.compactionsUpdatedAt)
-                val questionTokensFor1M = ContextCompaction.estimateTextTokens(currentQuestion.content)
-                if (sessionId in sessionsRequiring1M) {
-                    val projectedFor1M = ContextCompaction.projectContextItems(currentHistory, refreshedSession?.compactions)
-                    if (ContextCompaction.shouldRelease1MMode(statsFor1M.effectiveTokens, questionTokensFor1M, projectedFor1M)) {
-                        sessionsRequiring1M.remove(sessionId)
-                    }
-                }
-                var omitExtendedFor1M = !settings.searchEnabled && (sessionId in sessionsRequiring1M)
-                if (!omitExtendedFor1M && !settings.searchEnabled && !Regex("https?://", RegexOption.IGNORE_CASE).containsMatchIn(currentQuestion.content)) {
-                    val totalWithQuestion = statsFor1M.effectiveTokens + questionTokensFor1M
-                    if (totalWithQuestion >= ContextCompaction.PROACTIVE_1M_TOKEN_THRESHOLD) {
-                        omitExtendedFor1M = true
-                        sessionsRequiring1M.add(sessionId)
-                    }
-                }
+                val route = contextRoute(sessionId, currentHistory, currentQuestion, settings.searchEnabled)
+                val statsFor1M = route.stats
+                var omitExtendedFor1M = route.omitExtended
 
                 var imageCap = AiStreamClient.MAX_REQUEST_IMAGES
                 var openAISearchOverride: OpenAISearchMode? = null
@@ -2510,7 +2518,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         val updated = mutableMapOf<FileAttachment, FileAttachment>()
         for (file in sentFiles) {
             if (activeStreamGeneration.get() != generation) return false
-            if (file !in visibleFiles || file.serverIdScope != currentScope) continue
+            if (file !in visibleFiles || !file.canReferenceFrom(currentScope)) continue
             val local = attachmentStore.localFile(file) ?: continue
             try {
                 val id = aiClient.uploadFile(local, file, settings)
@@ -2574,13 +2582,34 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     // MARK: - Context Compaction Actions
 
+    private fun memoryWriteBusy(sessionId: String): Boolean {
+        if (streamingSessionId != sessionId && compactionJobs[sessionId]?.isActive != true &&
+            sessionId !in _uiState.value.compactingProgress
+        ) return false
+        showToast(if (_uiState.value.settings.locale == AppLocale.EN_US) "Wait for the reply or summary to finish"
+            else "请等待当前回复或压缩完成")
+        return true
+    }
+
     fun compactSession(sessionId: String, purgeDisabled: Boolean = false) {
-        if (historyMutationBusy()) return
-        if (sessionId in _uiState.value.compactingProgress || compactionJobs[sessionId]?.isActive == true) return
+        if (historyMutationBusy() || memoryWriteBusy(sessionId)) return
+        val state = _uiState.value
+        if (state.activeSessionId != sessionId) return
+        if (MemoryAccess.allowsSummary(state.settings)) startManualCompaction(sessionId, purgeDisabled)
+        else memoryApproval.request(MemoryApproval.Operation.SUMMARY, sessionId, state.settings) {
+            startManualCompaction(sessionId, purgeDisabled)
+        }
+    }
+
+    private fun startManualCompaction(sessionId: String, purgeDisabled: Boolean) {
+        if (historyMutationBusy() || memoryWriteBusy(sessionId)) return
+        val session = loadedSessionById(sessionId) ?: return
         val job = viewModelScope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
+            val release = backgroundSessions.pin(session)
             try {
                 runCompactionInternal(sessionId, isAuto = false, purgeDisabled = purgeDisabled)
             } finally {
+                release()
                 if (compactionJobs[sessionId] == coroutineContext[Job]) compactionJobs.remove(sessionId)
             }
         }
@@ -2602,163 +2631,63 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         val existingCompactions = if (purgeDisabled) session.compactions?.filterNot { it.disabled == true } else session.compactions
         val targets = ContextCompaction.selectBatchCompactionTargets(visible, existingCompactions, isAuto, session.compactionsUpdatedAt)
         val locale = settings.locale
-        val compactionSecret = settings.rcRankaiApiKey.trim().ifEmpty { NuwaDefaults.RANKAI_FALLBACK_KEY }
         if (targets.isEmpty()) {
             if (!isAuto) showToast(L10n.t("compactMemoryEmpty", locale))
             return
         }
 
-        acquireKeepAlive()
-        val totalCount = AtomicInteger(targets.size)
-        val doneCount = AtomicInteger(0)
-        val succeededCount = AtomicInteger(0)
-        val circuitBroken = AtomicBoolean(false)
-        val guard = CompactionGuard(session, purgeDisabled)
-        val before = ContextCompaction.inspectContextStats(visible, session.compactions, session.compactionsUpdatedAt)
-        val lastError = java.util.concurrent.atomic.AtomicReference<String?>(null)
-        val inputCount = AtomicInteger(0)
-        val outputCount = AtomicInteger(0)
-        val reportedInput = java.util.concurrent.atomic.AtomicLong(0)
-        val reportedOutput = java.util.concurrent.atomic.AtomicLong(0)
-        val failedRanges = java.util.concurrent.ConcurrentLinkedQueue<String>()
+        val before = resolvedContextStats(session)
         val runId = UUID.randomUUID().toString().take(8)
+        val approvedScope = MemoryAccess.scope(settings)
+        val summarizer = SponsoredSummarizer(aiClient, attachmentStore)
+        val batch = CompactionBatch(
+            initial = session,
+            visible = visible,
+            targets = targets,
+            source = if (isAuto) CompactionSource.AUTO else CompactionSource.MANUAL,
+            purgeDisabled = purgeDisabled,
+            current = {
+                val live = _uiState.value.settings
+                if (MemoryAccess.scope(live) != approvedScope || isAuto && !MemoryAccess.allowsSummary(live)) {
+                    throw CancellationException("压缩权限或渠道已变更")
+                }
+                loadedSessionById(sessionId)
+            },
+            publish = { next ->
+                commitSessionUpdate(next)
+                contextDiagnostics.noteBatch(next, runId)
+            },
+            progress = { value ->
+                _uiState.update { it.copy(compactingProgress = it.compactingProgress + (sessionId to value)) }
+            },
+            record = { warning, message ->
+                logStore.record(if (warning) AppLogLevel.WARN else AppLogLevel.INFO,
+                    "compaction.segment", "run=$runId $message")
+            },
+            generate = summarizer::generate,
+        )
         logStore.record(AppLogLevel.INFO, "compaction.start",
             "run=$runId auto=$isAuto total=${targets.size} rounds=${before.totalRounds} " +
                 "beforeText=${before.estimatedProjectedTokens} previousInput=${before.lastMeasuredInputTokens} " +
                 "docs=${before.carriedDocs} images=${before.carriedImages}")
-        fun fail(target: CompactionTarget, reason: String, status: Int? = null) {
-            val range = "${target.startRoundIndex + 1}-${target.endRoundIndex + 1}"
-            lastError.set(reason)
-            failedRanges.add(range)
-            logStore.record(AppLogLevel.WARN, "compaction.segment",
-                "run=$runId range=$range result=failed original=${target.originalTokensEstimate}" +
-                    (status?.takeIf { it in 100..599 }?.let { " status=$it" } ?: ""))
-        }
-
-        _uiState.update { it.copy(compactingProgress = it.compactingProgress + (sessionId to CompactionProgress(0, totalCount.get()))) }
-
-        suspend fun processTargetChain(initialTarget: CompactionTarget) {
-            if (circuitBroken.get()) return
-            val queue = ArrayDeque(listOf(initialTarget))
-            while (queue.isNotEmpty() && !circuitBroken.get()) {
-                val cur = queue.removeFirst()
-                val latestCompactions = withContext(Dispatchers.Main) {
-                    loadedSessionById(sessionId)?.compactions
-                }
-                val livePrev = if (cur.strippedPreviousSummaries) {
-                    emptyList()
-                } else {
-                    ContextCompaction.recentPreviousSummariesForMessages(visible, latestCompactions, cur.startRoundIndex)
-                }
-                val effectiveTarget = if (livePrev == cur.previousSummaries) cur else cur.copy(previousSummaries = livePrev)
-                val sysPrompt = ContextCompaction.compactionSystemPrompt(effectiveTarget.scene)
-                try {
-                    val response = generateCompactionSummaryWithRetries(effectiveTarget.scene, sysPrompt, effectiveTarget, circuitBroken, compactionSecret)
-                    response.inputTokens?.let { inputCount.incrementAndGet(); reportedInput.addAndGet(it.toLong()) }
-                    response.outputTokens?.let { outputCount.incrementAndGet(); reportedOutput.addAndGet(it.toLong()) }
-                    val span = response.asSpan(effectiveTarget,
-                        if (isAuto) CompactionSource.AUTO else CompactionSource.MANUAL,
-                        NuwaDefaults.RANKAI_MODEL,
-                    )
-                    withContext(Dispatchers.Main) {
-                        val latest = loadedSessionById(sessionId)
-                        val next = guard.merge(latest, effectiveTarget, span)
-                        commitSessionUpdate(next)
-                        contextDiagnostics.noteBatch(next, runId)
-                        val done = doneCount.incrementAndGet()
-                        val curTotal = totalCount.get()
-                        succeededCount.incrementAndGet()
-                        _uiState.update { it.copy(compactingProgress = it.compactingProgress + (sessionId to CompactionProgress(done, curTotal))) }
-                    }
-                    logStore.record(AppLogLevel.INFO, "compaction.segment",
-                        "run=$runId range=${effectiveTarget.startRoundIndex + 1}-${effectiveTarget.endRoundIndex + 1} " +
-                            "result=accepted original=${span.originalTokensEstimate} summary=${span.summaryTokensEstimate} " +
-                            "input=${response.inputTokens} output=${response.outputTokens}")
-                } catch (e: AiStreamException) {
-                    if (CompactionResponse.isSizeError(e)) {
-                        val split = ContextCompaction.splitCompactionTarget(effectiveTarget)
-                        if (split != null) {
-                            logStore.record(AppLogLevel.INFO, "compaction.segment",
-                                "run=$runId range=${effectiveTarget.startRoundIndex + 1}-${effectiveTarget.endRoundIndex + 1} " +
-                                    "result=split status=${e.httpStatus}")
-                            val newTotal = totalCount.incrementAndGet()
-                            withContext(Dispatchers.Main) {
-                                _uiState.update { it.copy(compactingProgress = it.compactingProgress + (sessionId to CompactionProgress(doneCount.get(), newTotal))) }
-                            }
-                            queue.addFirst(split.second)
-                            queue.addFirst(split.first)
-                            continue
-                        }
-                        if (!effectiveTarget.strippedPreviousSummaries && effectiveTarget.previousSummaries.isNotEmpty()) {
-                            queue.addFirst(effectiveTarget.copy(previousSummaries = emptyList(), strippedPreviousSummaries = true))
-                            continue
-                        }
-                    }
-                    fail(effectiveTarget, e.httpStatus.takeIf { it > 0 }?.let { "HTTP $it" } ?: "接口未完成", e.httpStatus)
-                    val done = doneCount.incrementAndGet()
-                    val curTotal = totalCount.get()
-                    withContext(Dispatchers.Main) {
-                        _uiState.update { it.copy(compactingProgress = it.compactingProgress + (sessionId to CompactionProgress(done, curTotal))) }
-                    }
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    fail(effectiveTarget, if (e is IllegalStateException) e.message ?: "摘要校验失败" else "未完成整理")
-                    val done = doneCount.incrementAndGet()
-                    val curTotal = totalCount.get()
-                    withContext(Dispatchers.Main) {
-                        _uiState.update { it.copy(compactingProgress = it.compactingProgress + (sessionId to CompactionProgress(done, curTotal))) }
-                    }
-                }
-            }
-        }
-
+        acquireKeepAlive()
         try {
-            if (targets.size <= 3) {
-                // Normal sessions (<= 3 chunks): strictly sequential so every chunk receives the exact preceding summary chain
-                withContext(Dispatchers.IO) {
-                    for (t in targets) {
-                        if (circuitBroken.get()) break
-                        processTargetChain(t)
-                    }
-                }
-            } else {
-                // Large multi-chunk archives (> 3 chunks): summarize opening anchor first (if Round 1..N is uncovered)
-                // so all parallel workers inherit the core persona/style/worldview anchor!
-                val needsOpeningAnchorFirst = targets.first().startRoundIndex == 0
-                val remainingTargets = if (needsOpeningAnchorFirst) {
-                    withContext(Dispatchers.IO) { processTargetChain(targets.first()) }
-                    targets.drop(1)
-                } else targets
-                if (!circuitBroken.get() && remainingTargets.isNotEmpty()) {
-                    val semaphore = Semaphore(ContextCompaction.BATCH_COMPACT_CONCURRENCY)
-                    coroutineScope {
-                        remainingTargets.map { target ->
-                            async(Dispatchers.IO) {
-                                semaphore.withPermit {
-                                    processTargetChain(target)
-                                }
-                            }
-                        }.awaitAll()
-                    }
-                }
-            }
-
-            val ok = succeededCount.get()
-            val finalTotal = totalCount.get()
+            batch.run()
+            val ok = batch.accepted
+            val finalTotal = batch.total
             val stored = ok == 0 || persistence.confirmStored(sessionId)
             val after = loadedSessionById(sessionId)?.let {
-                ContextCompaction.inspectContextStats(it.visibleMessages(), it.compactions, it.compactionsUpdatedAt)
+                resolvedContextStats(it)
             }
             logStore.record(if (stored && ok == finalTotal) AppLogLevel.INFO else AppLogLevel.WARN, "compaction.batch",
-                "run=$runId auto=$isAuto accepted=$ok stored=$stored total=$finalTotal failed=${failedRanges.size} " +
-                    "skipped=${finalTotal - doneCount.get()} beforeText=${before.estimatedProjectedTokens} " +
+                "run=$runId auto=$isAuto accepted=$ok stored=$stored total=$finalTotal failed=${batch.failed} " +
+                    "skipped=${batch.skipped} beforeText=${before.estimatedProjectedTokens} " +
                     "afterText=${after?.estimatedProjectedTokens} raw=${after?.uncompactedRounds} " +
                     "docs=${after?.carriedDocs} images=${after?.carriedImages} " +
                     "tail=${after?.recentOriginalRounds} gaps=${after?.uncoveredRoundRanges?.size} " +
-                    "usageCount=${inputCount.get()} outputCount=${outputCount.get()} " +
-                    "summaryInput=${reportedInput.get().takeIf { inputCount.get() > 0 }} " +
-                    "summaryOutput=${reportedOutput.get().takeIf { outputCount.get() > 0 }}")
+                    "usageCount=${batch.inputCount} outputCount=${batch.outputCount} " +
+                    "summaryInput=${batch.input.takeIf { batch.inputCount > 0 }} " +
+                    "summaryOutput=${batch.output.takeIf { batch.outputCount > 0 }}")
             if (!stored) {
                 showToast(if (locale == AppLocale.EN_US) "Summary not saved yet. Retrying local storage."
                     else "摘要尚未保存，正在重试写入。请检查设备存储空间")
@@ -2769,17 +2698,17 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                         L10n.t("compactMemoryPartial", locale)
                             .replace("{succeeded}", ok.toString())
                             .replace("{total}", finalTotal.toString())
-                            .replace("{reason}", lastError.get() ?: "未完成")
+                            .replace("{reason}", batch.lastError ?: "未完成")
                             .replace("{remaining}", (finalTotal - ok).toString())
                     )
                     else -> showToast(
                         L10n.t("compactMemoryFailedDetail", locale)
-                            .replace("{reason}", lastError.get() ?: "请稍后再试")
+                            .replace("{reason}", batch.lastError ?: "请稍后再试")
                     )
                 }
             }
         } catch (e: CancellationException) {
-            logStore.record(AppLogLevel.INFO, "compaction.cancel", "run=$runId accepted=${succeededCount.get()} total=${totalCount.get()}")
+            logStore.record(AppLogLevel.INFO, "compaction.cancel", "run=$runId accepted=${batch.accepted} total=${batch.total}")
             throw e
         } finally {
             val currentJob = compactionJobs[sessionId]
@@ -2790,52 +2719,34 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private suspend fun generateCompactionSummaryWithRetries(
-        scene: com.rankchord.nuwa.nativeapp.service.CompactionScene,
-        systemPrompt: String,
-        target: CompactionTarget,
-        circuitBroken: AtomicBoolean,
-        compactionSecret: String,
-    ): CompactionResponse {
-        val userPrompt = ContextCompaction.buildCompactionUserPrompt(scene, target) { f ->
-            attachmentStore.readTextForCompaction(f, ContextCompaction.MAX_COMPACTION_ATTACHMENT_CHARS_PER_FILE)
+    private fun attachmentBytes(file: FileAttachment): Long? =
+        runCatching { attachmentStore.localFile(file)?.length() }.getOrNull()
+
+    private suspend fun contextRoute(
+        sessionId: String,
+        history: List<ChatMessage>,
+        question: ChatMessage,
+        search: Boolean,
+    ): ContextRouting.Selection {
+        val session = loadedSessionById(sessionId)
+        val previouslyLong = sessionId in sessionsRequiring1M
+        val selection = withContext(Dispatchers.IO) {
+            ContextRouting.select(history, session, question, previouslyLong, search, ::attachmentBytes)
         }
-        val q = ChatMessage(role = "user", content = userPrompt)
-        for (attempt in 0 until 3) {
-            if (circuitBroken.get()) throw AiStreamException("已停止本批整理")
-            val response = CompactionResponse()
-            try {
-                val params = StreamChatParams(
-                    protocol = ApiProtocol.OPENAI,
-                    baseUrl = NuwaDefaults.RANKAI_BASE_URL,
-                    secret = compactionSecret,
-                    useAccount = false,
-                    model = NuwaDefaults.RANKAI_MODEL,
-                    systemPrompt = systemPrompt,
-                    history = emptyList(),
-                    compactions = null,
-                    question = q,
-                    thinkingEnabled = false,
-                    searchEnabled = false,
-                    wantsTitle = false,
-                    omitExtendedFor1M = true,
-                    imageCap = 0,
-                )
-                aiClient.streamChat(params).collect { response.accept(it) }
-                return response
-            } catch (e: AiStreamException) {
-                if (e.httpStatus == 401 || e.httpStatus == 402) circuitBroken.set(true)
-                // A gateway timeout or partial stream may have already consumed a paid request.
-                if (!response.shouldRetry(e, attempt)) throw e
-                delay(if (attempt == 0) 2500L else 5000L)
-            }
-        }
-        error("整理重试次数已用尽")
+        if (selection.keepLongContext) sessionsRequiring1M.add(sessionId)
+        else sessionsRequiring1M.remove(sessionId)
+        return selection
+    }
+
+    internal suspend fun resolvedContextStats(session: ChatSession): ContextStats = withContext(Dispatchers.IO) {
+        ContextCompaction.inspectContextStats(
+            session.visibleMessages(), session.compactions, session.compactionsUpdatedAt, ::attachmentBytes,
+        )
     }
 
     internal suspend fun memoryAttachmentOptions(session: ChatSession): List<MemoryAttachments.Option> =
         withContext(Dispatchers.IO) {
-            MemoryAttachments.list(session) { attachmentStore.localFile(it)?.length() }
+            MemoryAttachments.list(session, ::attachmentBytes)
         }
 
     internal fun setMemoryAttachmentExcluded(sessionId: String, key: String, excluded: Boolean) {
@@ -2850,7 +2761,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun updateCompactionSummary(sessionId: String, spanId: String, newSummary: String) {
-        if (historyMutationBusy()) return
+        if (historyMutationBusy() || memoryWriteBusy(sessionId)) return
         val session = loadedSessionById(sessionId) ?: return
         val clean = newSummary.trim()
         if (clean.isEmpty()) return
@@ -2870,7 +2781,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun disableCompactionSpan(sessionId: String, spanId: String) {
-        if (historyMutationBusy()) return
+        if (historyMutationBusy() || memoryWriteBusy(sessionId)) return
         if (isCharacterSession(sessionId)) return
         val session = loadedSessionById(sessionId) ?: return
         val (next, changed) = ContextCompaction.disableSpan(spanId, session.compactions)
@@ -2880,7 +2791,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun disableAllCompactions(sessionId: String) {
-        if (historyMutationBusy()) return
+        if (historyMutationBusy() || memoryWriteBusy(sessionId)) return
         if (isCharacterSession(sessionId)) return
         val session = loadedSessionById(sessionId) ?: return
         val (next, count) = ContextCompaction.disableAllSpans(session.compactions)
@@ -2890,17 +2801,16 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun enableDisabledCompactions(sessionId: String) {
-        if (historyMutationBusy()) return
+        if (historyMutationBusy() || memoryWriteBusy(sessionId)) return
         val session = loadedSessionById(sessionId) ?: return
         val (next, count) = ContextCompaction.enableDisabledSpans(session.compactions)
         if (count <= 0) return
-        stopCompaction(sessionId)
         commitSessionUpdate(session.copy(compactions = next, compactionsUpdatedAt = System.currentTimeMillis()))
         showToast(L10n.t("compactMemoryUndoRestoreToast", _uiState.value.settings.locale).replace("{count}", count.toString()))
     }
 
     fun setSessionAutoCompact(sessionId: String, enabled: Boolean) {
-        if (historyMutationBusy()) return
+        if (historyMutationBusy() || memoryWriteBusy(sessionId)) return
         if (isCharacterSession(sessionId) && !enabled) return
         val session = loadedSessionById(sessionId) ?: return
         if (enabled && !_uiState.value.settings.autoCompactEnabled) {
@@ -3336,6 +3246,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         projectHistory.invalidate()
         historyEpoch++
         val watched = if (characterId != null) watchedHistoryIds() + residentIds else emptySet()
+        memoryApproval.reset()
+        if (clearAll || manualExtractionSource in residentIds) manualExtractionJob?.cancel()
         val targets = if (clearAll) compactionJobs.keys + autoExtractionJobs.keys else residentIds
         targets.forEach { id ->
             compactionJobs.remove(id)?.cancel()
@@ -3381,6 +3293,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     lastAutoExtractMsgCount.clear()
                     sessionsRequiring1M.clear()
                     streamingSessions.clear()
+                backgroundSessions.clear()
                     manuallyRenamedSessions.clear()
                     prefs.saveRejectedHistoryImageIds(emptyList())
                 } else for (id in ids) {
@@ -3390,6 +3303,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     lastAutoExtractMsgCount.remove(id)
                     sessionsRequiring1M.remove(id)
                     streamingSessions.remove(id)
+                backgroundSessions.forget(id)
                     manuallyRenamedSessions.remove(id)
                 }
                 searchMatchedIdsCache = null
@@ -3466,7 +3380,6 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     /** Reserve the import before any provider IO. A rejected read keeps its pending input. */
     private fun startHistoryImport(
-        pending: HistoryInputCache.Copy? = null,
         perform: suspend () -> Unit,
     ): Boolean {
         if (historyMutationBusy()) return false
@@ -3496,7 +3409,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             } finally {
                 _uiState.update { it.copy(importingHistory = false, importProgress = null) }
             }
-        }.invokeOnCompletion { pending?.close() }
+        }
         return true
     }
 
@@ -3526,7 +3439,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private suspend fun importHistoryFile(file: File) {
         val studioPayload = withContext(Dispatchers.IO) {
             if (HistoryJsonStream.isStudioPackage(file)) {
-                StudioPackageCodec.importProjectOrWorldbookJson(file.readText(Charsets.UTF_8))
+                StudioPackageCodec.importProjectOrWorldbookJson(file.inputStream().use { StudioInput.readJson(it) })
             } else null
         }
         if (studioPayload != null) {
@@ -3578,84 +3491,68 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private var pendingInput: HistoryInputCache.Copy? = null
+    private var pendingUri: Uri? = null
     private var incomingRead: Job? = null
     private var receivedInitialIntent = false
 
-    /** Activity recreation shares this ViewModel. A new process can still accept the original URI. */
     fun handleIncomingExternalUri(uri: Uri, initial: Boolean = false) {
+        if (!IncomingDocuments.accepts(appContext, uri)) {
+            showToast(if (_uiState.value.settings.locale == AppLocale.EN_US)
+                "Choose this file with the system picker" else "请使用系统文件选择器打开此文件")
+            return
+        }
+        offerIncomingFile(uri, initial)
+    }
+
+    /** Only called after the exported entry has verified the provider grant. */
+    internal fun offerIncomingFile(uri: Uri, initial: Boolean = false) {
         if (initial && receivedInitialIntent) return
         receivedInitialIntent = true
         incomingRead?.cancel()
+        detachPendingInput()
         incomingRead = viewModelScope.launch {
-            var input: HistoryInputCache.Copy? = null
             try {
-                val (name, mime) = withContext(Dispatchers.IO) {
-                    val cr = appContext.contentResolver
-                    val display = cr.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
-                        if (c.moveToFirst()) c.getString(0)?.takeIf { it.isNotBlank() } else null
-                    } ?: uri.lastPathSegment?.substringAfterLast('/') ?: "shared_file"
-                    display to (cr.getType(uri) ?: AttachmentStore.mimeFromExtension(display))
-                }
-                val lower = name.lowercase()
-                if (lower.endsWith(".zip") || lower.endsWith(".json") || lower.endsWith(".nuwa") ||
-                    mime.contains("zip") || mime.contains("json")
-                ) {
-                    val copy = copyHistoryInput(uri)
-                    input = copy
-                    val request = withContext(Dispatchers.IO) {
-                        val (sessions, entries) = DeepSeekArchiveCodec.detectArchiveSessionsCount(copy.file)
-                        IncomingFileRequest(
-                            fileName = name, fileSize = copy.file.length(), mimeType = mime,
-                            detectedBackupSessions = sessions, detectedZipEntryCount = entries,
-                        )
-                    }
-                    val previous = pendingInput
-                    pendingInput = copy
-                    input = null
-                    _uiState.update { it.copy(pendingIncomingFile = request) }
-                    previous?.close()
-                } else {
-                    addAttachmentsFromUris(listOf(uri))
-                    showToast("已添加到当前对话输入框")
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                showToast(e.message ?: "处理外部文件失败")
-            } finally {
-                input?.close()
+                val request = withContext(Dispatchers.IO) { IncomingDocuments.describe(appContext, uri) }
+                pendingUri = uri
+                _uiState.update { it.copy(pendingIncomingFile = request) }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                showToast("无法读取共享文件信息，请从系统文件选择器重试")
             }
         }
     }
 
     private fun detachPendingInput() {
-        pendingInput = null
+        pendingUri = null
         _uiState.update { it.copy(pendingIncomingFile = null) }
     }
 
-    fun dismissPendingIncomingFile() {
-        pendingInput?.close()
-        detachPendingInput()
+    fun dismissPendingIncomingFile(request: IncomingFileRequest? = _uiState.value.pendingIncomingFile) {
+        if (request == _uiState.value.pendingIncomingFile) detachPendingInput()
     }
 
-    fun acceptPendingIncomingAsImport() {
-        val input = pendingInput ?: return
-        if (startHistoryImport(input) { importHistoryFile(input.file) }) detachPendingInput()
+    fun acceptPendingIncomingAsImport(request: IncomingFileRequest? = _uiState.value.pendingIncomingFile) {
+        if (request == null || request != _uiState.value.pendingIncomingFile || !request.archiveCandidate) return
+        val uri = pendingUri ?: return
+        if (startHistoryImport { copyHistoryInput(uri).use { importHistoryFile(it.file) } }) detachPendingInput()
     }
 
-    fun acceptPendingIncomingAsChatAttachment() {
-        if (historyMutationBusy()) return
-        val req = _uiState.value.pendingIncomingFile ?: return
-        val input = pendingInput ?: return
-        val file = input.file
-        val zip = req.fileName.endsWith(".zip", ignoreCase = true) || req.mimeType.contains("zip")
+    fun acceptPendingIncomingAsChatAttachment(request: IncomingFileRequest? = _uiState.value.pendingIncomingFile) {
+        if (historyMutationBusy() || request == null || request != _uiState.value.pendingIncomingFile) return
+        val uri = pendingUri ?: return
+        val zip = request.fileName.endsWith(".zip", true) || request.mimeType.contains("zip", true)
         val draft = _composerDraft.value
         val capacity = if (zip) minOf(15, AttachmentStore.MAX_COUNT - draft.attachments.size - draft.pendingReads) else 1
-        val accepted = readDraftFiles(capacity, onFinished = input::close) { settings ->
-            if (zip) attachmentStore.unpackZipToAttachments(file, maxCount = capacity, settings = settings)
-            else file.inputStream().use {
-                listOf(attachmentStore.importStream(it, req.fileName, req.mimeType, file.length(), settings))
+        val accepted = readDraftFiles(capacity) { settings ->
+            if (zip) {
+                val cache = HistoryInputCache.copyBounded(appContext.cacheDir, 64L * AttachmentPolicy.MIB) {
+                    appContext.contentResolver.openInputStream(uri)
+                }
+                cache.use { attachmentStore.unpackZipToAttachments(it.file, maxCount = capacity, settings = settings) }
+            } else {
+                val input = checkNotNull(appContext.contentResolver.openInputStream(uri)) { "无法读取共享文件" }
+                input.use { listOf(attachmentStore.importStream(it, request.fileName, request.mimeType, request.fileSize, settings)) }
             }
         }
         if (accepted) detachPendingInput()
@@ -3773,7 +3670,10 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    suspend fun exportSessionsToTempZip(sessionIds: Set<String>? = null): Pair<String, File> = withContext(Dispatchers.IO) {
+    suspend fun exportSessionsToTempZip(
+        sessionIds: Set<String>? = null,
+        localBackup: Boolean = false,
+    ): Pair<String, File> = withContext(Dispatchers.IO) {
         val exportContext = kotlin.coroutines.coroutineContext
         val revision = persistence.runSerializedRead {
             check(!persistence.hasPendingOrFailedWrites()) { "仍有未保存的对话，请先完成保存再导出" }
@@ -3797,7 +3697,10 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             DeepSeekArchiveCodec.defaultExportFileName()
         }
         val dir = File(appContext.cacheDir, "exports").apply { mkdirs() }
-        val outFile = File(dir, fileName)
+        val outFile = if (localBackup) {
+            val privateDir = File(appContext.cacheDir, "backups").apply { mkdirs() }
+            File(privateDir, "nuwa-private-${UUID.randomUUID()}.zip")
+        } else File(dir, fileName)
         val summary = ArchiveOutput.publish(outFile, ::checkSource) { fos ->
             val source = db.exportSessions(targets, persistence::peekLatestSession).onEachIndexed { index, _ ->
                 if (index % 128 == 0) checkSource()
@@ -3806,6 +3709,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 output = fos,
                 sessions = source.asIterable(),
                 attachmentStore = attachmentStore,
+                localBackup = localBackup,
                 cacheDirectory = appContext.cacheDir,
             ).also { result ->
                 check(result.exportedSessions + result.skippedSessions == count) { "导出期间对话数量变化，请重试" }
@@ -3903,7 +3807,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         val locale = _uiState.value.settings.locale
         showToast(L10n.t(if (auth.isNewUser) "rcAccountRegisterSuccess" else "rcAccountLoginSuccess", locale))
         viewModelScope.launch {
-            exchangeRankAIManagedKey(force = true)
+            warmManagedKey(force = true)
             maybeRunDailyCheckin()
             refreshBalance(force = true)
         }
@@ -3918,25 +3822,14 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    suspend fun exchangeRankAIManagedKey(force: Boolean): String {
-        val request = accounts.beginRankRequest()
-        val res = accountService.exchangeManagedRankAIKey(
-            settingsProvider = request::settings,
-            onRefreshed = request::refreshed,
-            onAuthInvalid = request::invalid,
-            force = force,
-        )
-        if (res != null) {
-            val accepted = request.updateIfActive {
-                it.copy(
-                    rcRankaiApiKey = res.apiKey,
-                    rcRankaiKeyId = res.keyId,
-                    rcDailyQuotaMode = res.dailyQuotaMode,
-                )
-            }
-            if (accepted) return res.apiKey
+    private suspend fun warmManagedKey(force: Boolean) {
+        try {
+            managedAccess.resolve(accounts.beginRankRequest(), force)
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (_: Exception) {
+            if (force) showToast("暂时无法获取个人账户授权，发送消息时会重试")
         }
-        return request.settings().rcRankaiApiKey.ifBlank { NuwaDefaults.RANKAI_FALLBACK_KEY }
     }
 
     suspend fun maybeRunDailyCheckin(forceToast: Boolean = false): Boolean {
@@ -3950,10 +3843,17 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     ): Boolean {
         val s = request.settings()
         val userId = s.rcUser?.id ?: return false
-        if (!s.hasPersonalRankAIKey) return false
+        if (!s.hasPersonalRankAIKey) {
+            if (forceToast) showToast("当前未获得个人账户授权，请稍后重试")
+            return false
+        }
         val today = RankChordAccountService.beijingDateString()
         if (!forceToast && prefs.getLastCheckinDate(userId) == today) return false
-        val res = accountService.performDailyCheckin(s.rcRankaiApiKey) ?: return false
+        val res = accountService.performDailyCheckin(s.rcRankaiApiKey) ?: run {
+            request.settings()
+            if (forceToast) showToast("无法确认签到结果，请稍后刷新")
+            return false
+        }
         if (s.rcRankaiApiKey != request.settings().rcRankaiApiKey) return false
         if (res.mode.isNotBlank()) {
             if (!request.updateIfActive { it.copy(rcDailyQuotaMode = res.mode) }) return false
@@ -3966,6 +3866,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             showToast(L10n.t("rankaiCheckinGrantedToast", s.locale).replace("{amount}", amt))
             refreshBalance(force = true)
             return true
+        }
+        if (forceToast && !res.granted) {
+            showToast(if (res.alreadyClaimed) "今日已领取过签到赠金" else "未领取赠金，请查看账户状态")
         }
         return res.granted
     }
@@ -4204,11 +4107,26 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun persistSettings(prev: AppSettings, updated: AppSettings, clear: Set<AuthMode>): Boolean {
-        if (!prefs.save(updated, clear = clear)) {
+        val routeChanged = MemoryAccess.scope(prev) != MemoryAccess.scope(updated) ||
+            updated.authMode in clear
+        val summaryChanged = prev.sponsoredSummaryScope != updated.sponsoredSummaryScope
+        val extractionChanged = prev.characterExtractionScope != updated.characterExtractionScope
+        val saved = if (routeChanged) updated.copy(sponsoredSummaryScope = "", characterExtractionScope = "") else updated
+        if (!prefs.save(saved, sync = summaryChanged || extractionChanged, clear = clear)) {
             showToast("未能安全保存账号设置，请检查设备存储后重试")
             return false
         }
-        _uiState.update { it.copy(settings = updated) }
+        _uiState.update { it.copy(settings = saved) }
+        if (routeChanged || summaryChanged || extractionChanged) viewModelScope.launch {
+            memoryApproval.reset()
+            if (routeChanged || summaryChanged && !MemoryAccess.allowsSummary(saved)) {
+                compactionJobs.values.toList().forEach { it.cancel() }
+            }
+            if (routeChanged || extractionChanged && !MemoryAccess.allowsExtraction(saved)) {
+                autoExtractionJobs.values.toList().forEach { it.cancel() }
+                manualExtractionJob?.cancel()
+            }
+        }
         if (prev.locale != updated.locale && catalogSummaries.isNotEmpty()) {
             scheduleDrawerSnapshotRebuild(
                 summaries = catalogSummaries,
@@ -4263,6 +4181,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         makeActive: Boolean = false,
         metadataOnly: Boolean = false,
     ) {
+        backgroundSessions.update(updated)
         if (updated.hasLoadedMessages && (updated.id == streamingSessionId || streamingSessions.containsKey(updated.id))) {
             streamingSessions[updated.id] = updated
         }
@@ -4505,19 +4424,21 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     fun importStudioPackageFromUri(uri: Uri, targetGroupId: String? = null) {
         viewModelScope.launch(Dispatchers.IO) {
-            val raw = runCatching {
-                appContext.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
-            }.getOrNull()
-            if (raw.isNullOrBlank()) {
-                withContext(Dispatchers.Main) { showToast("无法读取所选文件，请确认是有效的 JSON 文件") }
+            val payload = try {
+                val raw = appContext.contentResolver.openInputStream(uri)?.use { StudioInput.readJson(it) }
+                    ?: error("无法读取所选文件")
+                StudioPackageCodec.importProjectOrWorldbookJson(raw, targetGroupId = targetGroupId)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) { showToast("请选择不超过 24 MiB 的有效 UTF-8 JSON 文件") }
                 return@launch
             }
-            val payload = StudioPackageCodec.importProjectOrWorldbookJson(raw, targetGroupId = targetGroupId)
             if (payload == null) {
                 withContext(Dispatchers.Main) { showToast("文件格式不支持（支持 Nuwa 项目包或 SillyTavern 世界书 JSON）") }
                 return@launch
             }
-            val attachGroupId = if (payload.group == null) targetGroupId else null
+            val attachGroupId = targetGroupId
             val importResult = runCatching {
                 writeStudio {
                     importStudioPackage(payload, overrideGroupId = attachGroupId)
@@ -4560,7 +4481,12 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         val card = studio.characterById(charId) ?: return
         if (studio.extractingMemoryCharacterId != null) return
 
-        val msgs = GeneratedTurnGuard.dialogue(loadedSessionById(sessionId)?.visibleMessages().orEmpty())
+        val currentSettings = _uiState.value.settings
+        if (!MemoryAccess.allowsExtraction(currentSettings) ||
+            MemoryAccess.scope(currentSettings) != MemoryAccess.scope(settings)
+        ) return
+        val source = loadedSessionById(sessionId) ?: return
+        val msgs = GeneratedTurnGuard.dialogue(source.visibleMessages())
         val prevCount = lastAutoExtractMsgCount[sessionId] ?: 0
         val shouldRun = if (force) {
             msgs.size >= 4 && msgs.size > prevCount
@@ -4576,6 +4502,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
         val epoch = historyEpoch
         val job = viewModelScope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
+            val release = backgroundSessions.pin(source)
             try {
                 val mutations = withContext(Dispatchers.IO) {
                     CharacterCreationService.extractNewCharacterMemories(
@@ -4606,6 +4533,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             } catch (e: Exception) {
                 logStore.record(AppLogLevel.WARN, "memory.extract", ClientDiagnostics.failure(e))
             } finally {
+                release()
                 if (autoExtractionJobs[sessionId] == coroutineContext[Job]) autoExtractionJobs.remove(sessionId)
             }
         }
@@ -4670,7 +4598,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     fun importCharacterAvatar(uri: Uri, onSavedPath: (String) -> Unit) {
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                val bytes = appContext.contentResolver.openInputStream(uri)?.use { readStreamBounded(it, 24 * 1024 * 1024) }
+                val bytes = appContext.contentResolver.openInputStream(uri)?.use { StudioInput.readBytes(it) }
                     ?: throw IllegalStateException("无法读取头像图片")
                 val path = saveCharacterAvatarBytes(bytes)
                 withContext(Dispatchers.Main) {
@@ -4705,7 +4633,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
                 val mime = cr.getType(uri)?.takeIf { it.isNotBlank() } ?: ""
-                val rawBytes = cr.openInputStream(uri)?.use { readStreamBounded(it, 24 * 1024 * 1024) }
+                val rawBytes = cr.openInputStream(uri)?.use { StudioInput.readBytes(it) }
                     ?: throw IllegalStateException("无法读取所选文件")
                 if (rawBytes.isEmpty()) {
                     throw IllegalStateException("所选文件为空（0 字节）")
@@ -4847,22 +4775,6 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun readStreamBounded(input: java.io.InputStream, maxBytes: Int): ByteArray {
-        val out = java.io.ByteArrayOutputStream()
-        val buf = ByteArray(16_384)
-        var total = 0
-        while (true) {
-            val n = input.read(buf)
-            if (n < 0) break
-            total += n
-            if (total > maxBytes) {
-                throw IllegalStateException("文件体积超过 ${maxBytes / (1024 * 1024)}MB 上限")
-            }
-            out.write(buf, 0, n)
-        }
-        return out.toByteArray()
-    }
-
     private fun isImageMagicOrMime(bytes: ByteArray, fileName: String, mime: String): Boolean {
         if (com.rankchord.nuwa.nativeapp.service.CharacterCardImageCodec.isPngBytes(bytes)) return true
         if (bytes.size >= 3 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xD8.toByte() && bytes[2] == 0xFF.toByte()) return true
@@ -4934,12 +4846,30 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun extractCharacterMemoriesFromActiveSession(characterId: String, transcriptOverride: String? = null) {
+        val state = _uiState.value
+        if (historyMutationBusy() || !state.settings.hasActiveCredential) {
+            showToast("请先配置聊天渠道，或等待历史操作结束")
+            return
+        }
+        if (MemoryAccess.allowsExtraction(state.settings)) startManualExtraction(characterId, transcriptOverride)
+        else memoryApproval.request(MemoryApproval.Operation.EXTRACTION, state.activeSessionId, state.settings) {
+            startManualExtraction(characterId, transcriptOverride)
+        }
+    }
+
+    private fun startManualExtraction(characterId: String, transcriptOverride: String?) {
+        if (historyMutationBusy() || manualExtractionJob?.isActive == true) return
         val studio = _creationStudioState.value
         val card = studio.characterById(characterId) ?: return
         if (studio.extractingMemoryCharacterId != null) return
 
         val activeSession = _uiState.value.activeSession
         val settings = _uiState.value.settings
+        if (!settings.hasActiveCredential || activeSession?.id?.let { autoExtractionJobs[it]?.isActive } == true) {
+            showToast("请等待自动提炼完成，或检查聊天渠道")
+            return
+        }
+        val owner = accounts.beginRankRequest()
         val sourceDialogue = GeneratedTurnGuard.dialogue(activeSession?.visibleMessages().orEmpty())
         val transcript = transcriptOverride?.takeIf { it.isNotBlank() } ?: run {
             val msgs = sourceDialogue
@@ -4954,22 +4884,25 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         _creationStudioState.update { it.copy(extractingMemoryCharacterId = characterId) }
-        viewModelScope.launch(Dispatchers.IO) {
+        manualExtractionSource = activeSession?.id
+        val job = viewModelScope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
+            val release = activeSession?.takeIf { it.hasLoadedMessages }?.let(backgroundSessions::pin)
             try {
-                val extracted = CharacterCreationService.extractNewCharacterMemories(
-                    aiClient = aiClient,
-                    settings = settings,
-                    character = card,
-                    dialogueTranscript = transcript,
-                    sourceSessionId = activeSession?.id,
-                )
+                val authorized = managedAccess.chatSettings(settings, owner)
+                val extracted = withContext(Dispatchers.IO) {
+                    CharacterCreationService.extractNewCharacterMemories(
+                        aiClient = aiClient,
+                        settings = authorized,
+                        character = card,
+                        dialogueTranscript = transcript,
+                        sourceSessionId = activeSession?.id,
+                    )
+                }
                 val existingIds = card.memories.map { it.id }.toHashSet()
                 if (extracted.isNotEmpty()) {
                     if (transcriptOverride.isNullOrBlank() && activeSession != null) {
-                        val stillCurrent = withContext(Dispatchers.Main) {
-                            GeneratedTurnGuard.dialogue(loadedSessionById(activeSession.id)?.visibleMessages().orEmpty())
-                                .takeLast(16) == sourceDialogue.takeLast(16)
-                        }
+                        val stillCurrent = GeneratedTurnGuard.dialogue(loadedSessionById(activeSession.id)?.visibleMessages().orEmpty())
+                            .takeLast(16) == sourceDialogue.takeLast(16)
                         check(stillCurrent) { "会话内容已变化，请重新提炼" }
                     }
                     val chars = writeStudio {
@@ -4999,17 +4932,21 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
             } catch (e: CancellationException) {
-                withContext(Dispatchers.Main) {
-                    _creationStudioState.update { it.copy(extractingMemoryCharacterId = null) }
-                }
                 throw e
             } catch (e: Exception) {
-                withContext(Dispatchers.Main) {
+                logStore.record(AppLogLevel.WARN, "memory.extractManual", ClientDiagnostics.failure(e))
+                showToast("记忆未更新，请检查对话内容、网络或账号配置")
+            } finally {
+                release?.invoke()
+                if (manualExtractionJob === coroutineContext[Job]) {
+                    manualExtractionJob = null
+                    manualExtractionSource = null
                     _creationStudioState.update { it.copy(extractingMemoryCharacterId = null) }
-                    showToast("记忆提炼失败：${e.message ?: "请检查网络或账号配置"}")
                 }
             }
         }
+        manualExtractionJob = job
+        job.start()
     }
 
     fun saveCreationGroup(group: CreationGroup) {
@@ -5246,21 +5183,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         } else qBase
 
         val refreshedFor1M = loadedSessionById(sessionId)
-        val statsDirector1M = ContextCompaction.inspectContextStats(currentHistory, refreshedFor1M?.compactions, refreshedFor1M?.compactionsUpdatedAt)
-        val qPass1Tokens = ContextCompaction.estimateTextTokens(qPass1.content)
-        if (sessionId in sessionsRequiring1M) {
-            val projectedDirector = ContextCompaction.projectContextItems(currentHistory, refreshedFor1M?.compactions)
-            if (ContextCompaction.shouldRelease1MMode(statsDirector1M.effectiveTokens, qPass1Tokens, projectedDirector)) {
-                sessionsRequiring1M.remove(sessionId)
-            }
-        }
-        var omitExtendedFor1M = !settings.searchEnabled && (sessionId in sessionsRequiring1M)
-        if (!omitExtendedFor1M && !settings.searchEnabled && !Regex("https?://", RegexOption.IGNORE_CASE).containsMatchIn(qPass1.content)) {
-            if (statsDirector1M.effectiveTokens + qPass1Tokens >= ContextCompaction.PROACTIVE_1M_TOKEN_THRESHOLD) {
-                omitExtendedFor1M = true
-                sessionsRequiring1M.add(sessionId)
-            }
-        }
+        val route = contextRoute(sessionId, currentHistory, qPass1, settings.searchEnabled)
+        val statsDirector1M = route.stats
+        var omitExtendedFor1M = route.omitExtended
 
         // --- Pass 1: Director Planning / Direct Response / `<call_character>` Emission ---
         val pass1RawText = StringBuilder()
@@ -5589,8 +5514,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     override fun onCleared() {
         incomingRead?.cancel()
-        pendingInput?.close()
-        pendingInput = null
+        pendingUri = null
         pageJob?.cancel()
         activeSearchSignal?.cancel()
         searchBackfillJob?.cancel()

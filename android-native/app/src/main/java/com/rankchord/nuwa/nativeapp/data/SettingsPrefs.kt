@@ -84,6 +84,8 @@ class SettingsPrefs(context: Context) {
             speechEngine = SpeechEngine.fromKey(prefs.getString("nuwa.speechEngine", SpeechEngine.AUTO.key)),
             hapticFeedbackEnabled = prefs.getBoolean("nuwa.hapticFeedbackEnabled", false),
             autoCompactEnabled = prefs.getBoolean("nuwa.autoCompactEnabled", false),
+            sponsoredSummaryScope = prefs.getString("nuwa.sponsoredSummaryScope", null).orEmpty(),
+            characterExtractionScope = prefs.getString("nuwa.characterExtractionScope", null).orEmpty(),
             location = decodeLocation(prefs.getString("nuwa.location", null)),
             locale = AppLocale.fromKey(prefs.getString("nuwa.locale", AppLocale.ZH_CN.key)),
             themeMode = ThemeMode.fromKey(prefs.getString("nuwa.themePreference", ThemeMode.SYSTEM.key)),
@@ -113,6 +115,8 @@ class SettingsPrefs(context: Context) {
             .putString("nuwa.speechEngine", settings.speechEngine.key)
             .putBoolean("nuwa.hapticFeedbackEnabled", settings.hapticFeedbackEnabled)
             .putBoolean("nuwa.autoCompactEnabled", settings.autoCompactEnabled)
+            .putString("nuwa.sponsoredSummaryScope", settings.sponsoredSummaryScope)
+            .putString("nuwa.characterExtractionScope", settings.characterExtractionScope)
             .putString("nuwa.location", encodeLocation(settings.location))
             .putString("nuwa.locale", settings.locale.key)
             .putString("nuwa.themePreference", settings.themeMode.key)

@@ -712,7 +712,7 @@ fun SessionDrawer(
                                 onOpenMenu = { if (!multiSelectMode) menuSessionId = summary.id },
                                 onDismissMenu = { if (menuSessionId == summary.id) menuSessionId = null },
                                 onTogglePin = { menuSessionId = null; onTogglePin(summary.id) },
-                                onBranchSession = { menuSessionId = null; onBranchSession(summary.id) },
+                                onBranchSession = if (charMeta.first) null else ({ menuSessionId = null; onBranchSession(summary.id) }),
                                 onStartMultiSelect = {
                                     menuSessionId = null
                                     multiSelectMode = true
@@ -1543,7 +1543,7 @@ private fun DrawerSessionRow(
     onOpenMenu: () -> Unit,
     onDismissMenu: () -> Unit,
     onTogglePin: () -> Unit,
-    onBranchSession: () -> Unit,
+    onBranchSession: (() -> Unit)?,
     onStartMultiSelect: (() -> Unit)?,
     onRequestRename: () -> Unit,
     onExportSession: () -> Unit,
@@ -1774,13 +1774,15 @@ private fun DrawerSessionRow(
                         thickness = 0.5.dp,
                         color = palette.rowDivider,
                     )
-                    MinimalContextMenuRow(
-                        label = L10n.t("branchSession", locale),
-                        trailingIcon = Icons.AutoMirrored.Rounded.CallSplit,
-                        textColor = palette.labelPrimary,
-                        iconTint = palette.labelSecondary,
-                        onClick = onBranchSession,
-                    )
+                    if (onBranchSession != null) {
+                        MinimalContextMenuRow(
+                            label = L10n.t("branchSession", locale),
+                            trailingIcon = Icons.AutoMirrored.Rounded.CallSplit,
+                            textColor = palette.labelPrimary,
+                            iconTint = palette.labelSecondary,
+                            onClick = onBranchSession,
+                        )
+                    }
                     MinimalContextMenuRow(
                         label = if (locale == AppLocale.EN_US) "Share chat" else "分享对话",
                         trailingIcon = Icons.Outlined.Share,

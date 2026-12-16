@@ -220,7 +220,7 @@ class ContextAndArchiveTest {
         assertEquals("第 1–12 轮剧情记忆", splitPair!!.first.title)
         assertEquals("第 13–24 轮剧情记忆", splitPair.second.title)
         assertEquals(1, splitPair.first.previousSummaries.size)
-        assertTrue(splitPair.second.previousSummaries.isEmpty())
+        assertEquals(splitPair.first.previousSummaries, splitPair.second.previousSummaries)
 
         // D. Zero-newline 3,000-char wall-of-text paragraph recall + empty-blockText dedup safety
         val wallPrefix = "漫长无换行的背景铺垫文字，讲述山川地理与市井风貌，没有任何换行符。".repeat(70) // ~2,100 chars

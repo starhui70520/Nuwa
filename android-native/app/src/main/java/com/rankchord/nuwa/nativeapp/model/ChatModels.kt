@@ -814,9 +814,12 @@ data class IncomingFileRequest(
     val fileName: String,
     val fileSize: Long,
     val mimeType: String,
-    val detectedBackupSessions: Int? = null,
-    val detectedZipEntryCount: Int? = null,
-)
+    val requestId: String = UUID.randomUUID().toString(),
+) {
+    val archiveCandidate: Boolean
+        get() = fileName.substringAfterLast('.', "").lowercase() in setOf("zip", "json", "nuwa") ||
+            mimeType.contains("zip", true) || mimeType.contains("json", true)
+}
 
 @Immutable
 data class AppSettings(
@@ -858,6 +861,8 @@ data class AppSettings(
     val pullUpNewChatEnabled: Boolean = true,
     val cachedBalance: AccountBalance? = null,
     val legacyFreeNoticeDismissed: Boolean = false,
+    val sponsoredSummaryScope: String = "",
+    val characterExtractionScope: String = "",
 ) {
     val isClassicUi: Boolean
         get() = uiStyle == UiStyle.CLASSIC
@@ -875,7 +880,7 @@ data class AppSettings(
         get() = authMode == AuthMode.RANKAI_FREE && isRankChordSignedIn
 
     val hasActiveCredential: Boolean
-        get() = isUsingRankAIFree || isUsingDeepSeekAccount || apiKey.isNotBlank()
+        get() = isUsingRankAIFree || isUsingDeepSeekAccount || (authMode == AuthMode.API_KEY && apiKey.isNotBlank())
 
     val shouldShowLegacyFreeUpgrade: Boolean
         get() = authMode == AuthMode.RANKAI_FREE && !isRankChordSignedIn && !legacyFreeNoticeDismissed
@@ -901,10 +906,10 @@ data class AppSettings(
         }
 
     val effectiveSecret: String
-        get() = when {
-            isUsingDeepSeekAccount -> dshToken.trim()
-            isUsingRankAIFree -> rcRankaiApiKey.trim().ifEmpty { NuwaDefaults.RANKAI_FALLBACK_KEY }
-            else -> apiKey.trim()
+        get() = when (authMode) {
+            AuthMode.DEEPSEEK_ACCOUNT -> dshToken.trim()
+            AuthMode.RANKAI_FREE -> if (hasPersonalRankAIKey) rcRankaiApiKey.trim() else ""
+            AuthMode.API_KEY -> apiKey.trim()
         }
 
     fun effectiveModel(thinking: Boolean = thinkingEnabled): String {

@@ -18,6 +18,7 @@ on:
           - android-compat
           - android-backup
           - android-recovery
+          - android-regression
           - android-diagnostics
           - ios-studio
           - ios-recollect
@@ -154,7 +155,7 @@ jobs:
           retention-days: 14
 
   android-scale-build:
-    if: inputs.run_mode == 'android-scale' || inputs.run_mode == 'android-profile' || inputs.run_mode == 'android-scroll' || inputs.run_mode == 'android-compat' || inputs.run_mode == 'android-backup' || inputs.run_mode == 'android-recovery'
+    if: inputs.run_mode == 'android-scale' || inputs.run_mode == 'android-profile' || inputs.run_mode == 'android-scroll' || inputs.run_mode == 'android-compat' || inputs.run_mode == 'android-backup' || inputs.run_mode == 'android-recovery' || inputs.run_mode == 'android-regression'
     name: Build and test isolated Android history fixture
     outputs:
       devices: ${{ steps.matrix.outputs.devices }}
@@ -209,7 +210,7 @@ jobs:
           retention-days: 1
 
   android-scale:
-    if: inputs.run_mode == 'android-scale' || inputs.run_mode == 'android-profile' || inputs.run_mode == 'android-scroll' || inputs.run_mode == 'android-compat' || inputs.run_mode == 'android-backup' || inputs.run_mode == 'android-recovery'
+    if: inputs.run_mode == 'android-scale' || inputs.run_mode == 'android-profile' || inputs.run_mode == 'android-scroll' || inputs.run_mode == 'android-compat' || inputs.run_mode == 'android-backup' || inputs.run_mode == 'android-recovery' || inputs.run_mode == 'android-regression'
     needs: android-scale-build
     runs-on: ubuntu-latest
     # Hardware queues on the 2 GB tier have exceeded 70 min before device execution starts.
@@ -218,7 +219,7 @@ jobs:
       fail-fast: false
       matrix:
         include: ${{ fromJSON(needs.android-scale-build.outputs.devices) }}
-    name: 'Android 300k / ${{ matrix.name }} / API ${{ matrix.api }} / ${{ matrix.shape }}'
+    name: 'Android / ${{ matrix.name }} / API ${{ matrix.api }} / ${{ matrix.shape }}'
     env:
       LAB_MODE: ${{ inputs.run_mode }}
       SHAPE: ${{ matrix.shape }}
@@ -247,7 +248,21 @@ jobs:
       - uses: google-github-actions/setup-gcloud@v2
         with:
           project_id: nuwa-app
+      - name: Verify functional database and backup transactions on hardware
+        if: inputs.run_mode == 'android-regression'
+        shell: bash
+        run: |
+          set -euo pipefail
+          rc=0
+          gcloud firebase test android run --no-record-video --project nuwa-app --type instrumentation \
+            --app packages/app.apk --test packages/tests.apk \
+            --test-targets "package com.rankchord.nuwa.nativeapp.data" \
+            --device "model=$DEVICE_ID,version=$DEVICE_API,locale=zh_CN,orientation=portrait" \
+            --timeout=12m --results-dir="$RESULT_DIR" 2>&1 | tee "$RUNNER_TEMP/android-ftl.log" || rc=$?
+          python3 .github/scripts/firebase-regression.py "$RUNNER_TEMP/android-ftl.log"
+          exit "$rc"
       - name: Exercise production storage, search, page navigation and visible jumps on hardware
+        if: inputs.run_mode != 'android-regression'
         id: device_run
         shell: bash
         run: |
@@ -269,7 +284,7 @@ jobs:
             --device "model=$DEVICE_ID,version=$DEVICE_API,locale=zh_CN,orientation=portrait" \
             --timeout="$LAB_TIMEOUT" --results-dir="$RESULT_DIR" 2>&1 | tee "$RUNNER_TEMP/android-ftl.log"
       - name: Require real test execution, full row counts and all measurements
-        if: '!cancelled()'
+        if: "!cancelled() && inputs.run_mode != 'android-regression'"
         env:
           LAB_OUTCOME: ${{ steps.device_run.outcome }}
         run: python3 .github/scripts/firebase-history.py "$RUNNER_TEMP/android-ftl.log"

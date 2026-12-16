@@ -3,6 +3,9 @@ package com.rankchord.nuwa.nativeapp.service
 import java.io.EOFException
 import java.io.File
 import java.io.FileOutputStream
+import java.io.FilterInputStream
+import java.io.InputStream
+import java.util.zip.ZipException
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 
@@ -12,12 +15,21 @@ import java.util.zip.ZipInputStream
  * format can recover a prefix of an unfinished member. Never suppress write errors.
  */
 internal object IncompleteHistoryZip {
+    private class TruncationProbe(input: InputStream) : FilterInputStream(input) {
+        var ended = false
+            private set
+        override fun read(): Int = super.read().also { ended = it == -1 }
+        override fun read(buffer: ByteArray, offset: Int, length: Int): Int =
+            super.read(buffer, offset, length).also { ended = it == -1 }
+    }
+
     fun recover(source: File, output: File, cache: File, checkActive: () -> Unit): DeepSeekArchiveCodec.ZipLayout {
         val layout = DeepSeekArchiveCodec.ZipLayoutScan()
         val spill = File.createTempFile("nuwa-recovery-", ".part", cache)
         val buffer = ByteArray(64 * 1024)
         try {
-            ZipInputStream(source.inputStream().buffered(buffer.size)).use { input ->
+            val probe = TruncationProbe(source.inputStream().buffered(buffer.size))
+            ZipInputStream(probe).use { input ->
                 ArchiveZipWriter.writeTo(output.outputStream(), cache) { archive ->
                     var recovered = 0
                     while (true) {
@@ -27,7 +39,7 @@ internal object IncompleteHistoryZip {
                         } catch (_: EOFException) {
                             break // Missing next local header, previous entries were closed.
                         }
-                        val path = entry.name.trimStart('/')
+                        val path = ArchivePath.normalized(entry.name)
                         val basename = path.substringAfterLast('/')
                         val legacy = basename == "conversations.json"
                         val keep = !entry.isDirectory && !path.contains("__MACOSX") &&
@@ -43,6 +55,14 @@ internal object IncompleteHistoryZip {
                                 checkActive()
                                 val n = try {
                                     input.read(buffer, filled, buffer.size - filled)
+                                } catch (failure: ZipException) {
+                                    // Some runtimes report an incomplete STORED entry as ZipException.
+                                    // CRC errors, invalid data, cancellation and output failures stay fatal.
+                                    if (!probe.ended || entry.method != ZipEntry.STORED ||
+                                        bytes >= entry.size || failure.message?.contains("EOF", true) != true
+                                    ) throw failure
+                                    truncated = true
+                                    break
                                 } catch (_: EOFException) {
                                     truncated = true
                                     break

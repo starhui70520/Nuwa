@@ -49,7 +49,12 @@ def original_mode(log, device):
 
 
 def matrix(mode):
-    if mode == "android-scale":
+    if mode == "android-regression":
+        devices = [
+            ("shiba", "34", "Pixel 8", "transactions"),
+            ("a10", "29", "Galaxy A10", "transactions"),
+        ]
+    elif mode == "android-scale":
         devices = [
             ("shiba", "34", "Pixel 8", "archive"),
             ("a03sutfn", "33", "Galaxy A03s", "archive"),

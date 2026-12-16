@@ -34,7 +34,7 @@ class RequestAttachments internal constructor(
     fun expiredFiles(ids: Set<String>, scope: String): Set<FileAttachment> {
         if (ids.isEmpty()) return emptySet()
         return sent.values.asSequence().filter { it.reference }
-            .map { it.file }.filter { it.serverIdScope == scope && it.serverId in ids }.toSet()
+            .map { it.file }.filter { it.serverId in ids && it.canReferenceFrom(scope) }.toSet()
     }
 
     /** Only kept until JSON construction finishes. The snapshot holds no JSON, text or image bytes. */
@@ -92,3 +92,7 @@ class RequestAttachments internal constructor(
         }
     }
 }
+
+/** Verification on retry must use the exact same scope rule as request assembly. */
+internal fun FileAttachment.canReferenceFrom(scope: String): Boolean =
+    AiStreamClient.isServerIdUsable(serverId, serverIdScope, scope, isOpenAI = scope.startsWith("openai:"))

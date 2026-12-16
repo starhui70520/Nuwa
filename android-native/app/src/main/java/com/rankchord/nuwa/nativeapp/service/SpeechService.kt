@@ -105,7 +105,7 @@ class SpeechService(private val appContext: Context) {
 
     private fun preferCloud(settings: AppSettings): Boolean {
         val manualKey = settings.apiKey.trim()
-        if (manualKey.isEmpty() || settings.isUsingDeepSeekAccount || settings.isUsingRankAIFree) return false
+        if (manualKey.isEmpty() || settings.authMode != com.rankchord.nuwa.nativeapp.model.AuthMode.API_KEY) return false
         return when (settings.speechEngine) {
             SpeechEngine.CLOUD -> true
             SpeechEngine.NATIVE -> false

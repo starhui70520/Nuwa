@@ -74,6 +74,7 @@ fun ExportActionSheet(
     onShare: () -> Unit,
     onSave: () -> Unit,
     onDismiss: () -> Unit,
+    onLocalBackup: (() -> Unit)? = null,
 ) {
     val palette = LocalNuwaPalette.current
     ModalBottomSheet(
@@ -109,6 +110,18 @@ fun ExportActionSheet(
                 enabled = busyMode == null,
                 onClick = onSave,
             )
+            if (onLocalBackup != null) {
+                val english = locale == AppLocale.EN_US
+                ActionOptionCard(
+                    icon = Icons.Rounded.CreateNewFolder,
+                    title = if (english) "Save with documents and summaries" else "另存为含文档和记忆的备份",
+                    description = if (english) "Includes available local originals and summaries. Keep this ZIP private."
+                        else "包含本地可用的文档原件和压缩摘要，请妥善保管。常规分享不含这些内容。",
+                    busy = busyMode == "backup",
+                    enabled = busyMode == null,
+                    onClick = onLocalBackup,
+                )
+            }
 
             Box(
                 modifier = Modifier
@@ -130,12 +143,14 @@ fun ExportActionSheet(
 @Composable
 fun IncomingFileActionSheet(
     request: IncomingFileRequest,
+    locale: AppLocale,
     onAttachToChat: () -> Unit,
     onImportHistory: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     val palette = LocalNuwaPalette.current
-    val likelyImport = request.detectedBackupSessions != null
+    val english = locale == AppLocale.EN_US
+    val likelyImport = request.archiveCandidate
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
@@ -167,26 +182,25 @@ fun IncomingFileActionSheet(
                 }
                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(request.fileName, fontSize = 15.5.sp, fontWeight = FontWeight.SemiBold, color = palette.labelPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    val detail = when {
-                        request.detectedBackupSessions != null -> "检测到 Nuwa / DeepSeek 对话备份（${request.detectedBackupSessions} 个会话）"
-                        request.detectedZipEntryCount != null -> "压缩包（含 ${request.detectedZipEntryCount} 个文件）"
-                        else -> AttachmentStore.formatFileSize(request.fileSize)
-                    }
-                    Text("${AttachmentStore.formatFileSize(request.fileSize)} · $detail", fontSize = 12.5.sp, color = palette.labelSecondary)
+                    val size = if (request.fileSize < 0) {
+                        if (english) "Unknown size" else "大小未知"
+                    } else AttachmentStore.formatFileSize(request.fileSize)
+                    Text(size, fontSize = 12.5.sp, color = palette.labelSecondary)
                 }
             }
 
-            ActionOptionCard(
+            if (likelyImport) ActionOptionCard(
                 icon = Icons.Rounded.History,
-                title = "导入历史对话",
-                description = "增量合并到 Nuwa 历史记录，不覆盖现有本地对话",
+                title = if (english) "Import chat history" else "导入历史对话",
+                description = if (english) "Read the file and merge local history" else "读取文件并增量合并到本机历史记录",
                 emphasized = likelyImport,
                 onClick = onImportHistory,
             )
             ActionOptionCard(
                 icon = Icons.AutoMirrored.Rounded.Chat,
-                title = "添加到当前对话",
-                description = "作为附件（或自动解包文档）发送到当前对话输入框",
+                title = if (english) "Add to current chat" else "添加到当前对话",
+                description = if (english) "Add to draft. Files may be unpacked and uploaded to your selected provider immediately."
+                else "添加到草稿，压缩包可能自动解包。附件可能立即上传至当前模型渠道。",
                 emphasized = !likelyImport,
                 onClick = onAttachToChat,
             )
@@ -200,7 +214,7 @@ fun IncomingFileActionSheet(
                     .padding(horizontal = 12.dp, vertical = 10.dp),
                 contentAlignment = Alignment.Center,
             ) {
-                Text("取消", fontSize = 15.sp, color = palette.labelSecondary, maxLines = 1)
+                Text(if (english) "Cancel" else "取消", fontSize = 15.sp, color = palette.labelSecondary, maxLines = 1)
             }
         }
         }

@@ -91,4 +91,18 @@ class HistoryInputCacheTest {
         assertTrue(closed)
         assertEquals(0, inputs.list()?.size)
     }
+
+    @Test fun streamingBudgetStopsAtTheFirstExcessByteAndRollsBack() = kotlinx.coroutines.runBlocking {
+        val input = object : java.io.ByteArrayInputStream(ByteArray(8000)) {
+            override fun available() = 0
+            fun consumed() = pos
+        }
+        val error = runCatching { HistoryInputCache.copyBounded(cache.root, 1024) { input } }.exceptionOrNull()
+        org.junit.Assert.assertTrue(error is IllegalStateException)
+        org.junit.Assert.assertEquals(1025, input.consumed())
+        org.junit.Assert.assertTrue(File(cache.root, "imports").listFiles().orEmpty().isEmpty())
+        HistoryInputCache.copyBounded(cache.root, 1024) { ByteArray(1024).inputStream() }.use {
+            org.junit.Assert.assertEquals(1024L, it.file.length())
+        }
+    }
 }

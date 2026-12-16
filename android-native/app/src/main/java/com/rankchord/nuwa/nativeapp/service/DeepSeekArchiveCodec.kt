@@ -2,13 +2,9 @@ package com.rankchord.nuwa.nativeapp.service
 
 import com.rankchord.nuwa.nativeapp.model.ChatMessage
 import com.rankchord.nuwa.nativeapp.model.ChatSession
-import com.rankchord.nuwa.nativeapp.model.FileAttachment
 import com.rankchord.nuwa.nativeapp.model.ReplyBlock
 import com.rankchord.nuwa.nativeapp.model.ReplyStatus
-import com.rankchord.nuwa.nativeapp.model.ServerToolUseInfo
 import com.rankchord.nuwa.nativeapp.model.SessionImportOutcome
-import com.rankchord.nuwa.nativeapp.model.WebFetchResultInfo
-import com.rankchord.nuwa.nativeapp.model.WebSearchResultItem
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -133,13 +129,14 @@ object DeepSeekArchiveCodec {
         sessions: Iterable<ChatSession>,
         attachmentStore: AttachmentStore? = null,
         cacheDirectory: File? = null,
+        localBackup: Boolean = false,
         loadSession: (ChatSession) -> ChatSession = { it },
     ): ArchiveExportSummary {
         return ArchiveZipWriter.writeTo(output, cacheDirectory) { zos ->
             writeZipEntry(zos, "manifest.json", JSONObject().put("export_format_version", 3).toString(2).toByteArray(Charsets.UTF_8))
             ExportSpool(cacheDirectory).use { index ->
                 attachmentStore?.let { ExportSpool(cacheDirectory) }.use { images ->
-                    writeArchive(zos, sessions, attachmentStore, loadSession, index, images)
+                    writeArchive(zos, sessions, attachmentStore, loadSession, index, images, localBackup)
                 }
             }
         }
@@ -168,6 +165,7 @@ object DeepSeekArchiveCodec {
         loadSession: (ChatSession) -> ChatSession,
         index: ExportSpool,
         images: ExportSpool?,
+        localBackup: Boolean,
     ): ArchiveExportSummary {
         var exportedSessions = 0
         var skippedSessions = 0
@@ -185,10 +183,11 @@ object DeepSeekArchiveCodec {
                     val entry = try {
                         val session = loadSession(record).durableSnapshot().normalizedTree()
                         check(session.hasLoadedMessages && session.id == record.id) { "对话正文未读取，已跳过" }
-                        encodeArchiveSession(session, attachmentStore, timestamp)
+                        encodeArchiveSession(session, attachmentStore, timestamp, localBackup)
                     } catch (e: CancellationException) {
                         throw e
-                    } catch (_: Exception) {
+                    } catch (failure: Exception) {
+                        if (localBackup) throw failure
                         skippedSessions++
                         continue
                     }
@@ -215,7 +214,10 @@ object DeepSeekArchiveCodec {
         if (images != null && imageCount > 0) {
             DataInputStream(images.input()).use { paths ->
                 repeat(imageCount) {
-                    if (writeArchiveImage(zos, paths.readUTF(), File(paths.readUTF()))) exportedAttachments++
+                    check(writeArchiveAttachment(zos, paths.readUTF(), File(paths.readUTF()))) {
+                        "导出期间附件已失效，请检查文件后重试"
+                    }
+                    exportedAttachments++
                 }
             }
         }
@@ -231,8 +233,10 @@ object DeepSeekArchiveCodec {
 
     private fun encodeArchiveSession(
         session: ChatSession, attachmentStore: AttachmentStore?, timestamp: SimpleDateFormat,
+        localBackup: Boolean,
     ): ArchiveSessionEntry {
         val sidLower = session.id.lowercase()
+        require(ArchivePath.normalized(sidLower) == sidLower && !sidLower.contains('/'))
         val insertedIso = timestamp.format(Date(session.createdAt))
         val updatedIso = if (session.updatedAt == session.createdAt) insertedIso else timestamp.format(Date(session.updatedAt))
         fun formatIso(ms: Long) = when (ms) {
@@ -255,11 +259,10 @@ object DeepSeekArchiveCodec {
                     val filesArr = JSONArray()
                     for (f in msg.files) {
                         var exportPath: Any = JSONObject.NULL
-                        if (f.isImage && attachmentStore != null) {
+                        if ((f.isImage || localBackup) && attachmentStore != null) {
                             val local = runCatching { attachmentStore.localFile(f) }.getOrNull()
                             if (local != null && local.exists() && local.isFile && local.length() > 0L) {
-                                val safeName = "${f.id}_${f.name}".replace('/', '_')
-                                val zipPath = "chat_sessions/${sidLower}_files/$safeName"
+                                val zipPath = ArchivePath.exportFile(sidLower, f.id, f.name, sessionImageRefs.keys)
                                 exportPath = zipPath
                                 sessionImageRefs[zipPath] = local
                             }
@@ -317,6 +320,7 @@ object DeepSeekArchiveCodec {
             put("updated_at", updatedIso)
             put("current_message_id", currentId)
             put("messages", exportedMsgs)
+            if (localBackup) ArchiveMemoryMetadata.write(this, session, numIdById)
         }
         val entryBytes = sessionObj.toString().toByteArray(Charsets.UTF_8)
         val indexRow = JSONObject().apply {
@@ -330,7 +334,7 @@ object DeepSeekArchiveCodec {
         return ArchiveSessionEntry("chat_sessions/$sidLower.json", entryBytes, indexRow, sessionImageRefs)
     }
 
-    private fun writeArchiveImage(zos: ArchiveZipWriter, zipPath: String, file: File): Boolean {
+    private fun writeArchiveAttachment(zos: ArchiveZipWriter, zipPath: String, file: File): Boolean {
         if (!file.exists() || !file.isFile) {
             return false
         }
@@ -725,16 +729,18 @@ object DeepSeekArchiveCodec {
         onProgress: ((Int, Int) -> Unit)? = null,
         zipStartOffset: Long = 0L,
     ): ArchiveImportReport {
+        var hasDirectory = false
         val primary = if (zipStartOffset == 0L) {
             runCatching {
                 ZipFile(file).use { zf ->
+                    hasDirectory = true
                     val scan = ZipLayoutScan()
                     val allEntries = files(zf).onEach(scan::add).toList()
                     val byPath = LinkedHashMap<String, ZipEntry>()
                     val prefix = scan.result().prefix
                     for (e in allEntries) {
-                        val p = e.name.trimStart('/').removePrefix(prefix)
-                        if (p.isNotEmpty()) byPath[p] = e
+                        val p = ArchivePath.normalized(e.name).removePrefix(prefix)
+                        check(byPath.put(p, e) == null) { "压缩包含重名文件，已取消导入" }
                     }
 
                     // 1. Extract embedded images first into content-addressed local files
@@ -759,7 +765,7 @@ object DeepSeekArchiveCodec {
                     }
 
                     // 2. DeepSeek/Nuwa v3 chat_sessions/*.json
-                    val sessionPaths = byPath.keys.filter { it.startsWith("chat_sessions/") && it.endsWith(".json") }.sorted()
+                    val sessionPaths = byPath.keys.filter(::isSessionPath).sorted()
                     if (sessionPaths.isNotEmpty()) {
                         val out = mutableListOf<ChatSession>()
                         var skippedSessions = 0
@@ -795,7 +801,7 @@ object DeepSeekArchiveCodec {
 
                     // 4. Fallback: any single JSON file inside zip
                     for ((path, entry) in byPath) {
-                        if (path.endsWith(".json") && path != "manifest.json" && path != "chat_session_index.json" && !path.startsWith("yejian")) {
+                        if (!path.contains("_files/") && path.endsWith(".json") && path != "manifest.json" && path != "chat_session_index.json" && !path.startsWith("yejian")) {
                             val bytes = runCatching { readBoundedBytes(zf, entry, MAX_SINGLE_ENTRY_BYTES) }.getOrNull() ?: continue
                             val (sessions, skipped, salvagedJson) = runCatching { importFromJsonBytesWithSalvage(bytes, savedImageByZipPath) }
                                 .getOrDefault(Triple(emptyList<ChatSession>(), 0, false))
@@ -812,6 +818,8 @@ object DeepSeekArchiveCodec {
             Result.failure(ZipException("zip preamble offset=$zipStartOffset"))
         }
         primary.onSuccess { return it }
+        // A duplicate path, cancellation or rejected record is not a missing directory.
+        if (hasDirectory) throw checkNotNull(primary.exceptionOrNull())
 
         // Sequential ZipInputStream salvage fallback when the ZIP central directory / tail is truncated,
         // has >64KB trailing garbage (e.g. overwritten file), or carries a preamble prefix!
@@ -863,9 +871,9 @@ object DeepSeekArchiveCodec {
             BufferedInputStream(fis, 32 * 1024).use { rawIn ->
                 ZipInputStream(rawIn).use { zis ->
                     while (true) {
-                        val entry = runCatching { zis.nextEntry }.getOrNull() ?: break
+                        val entry = try { zis.nextEntry } catch (_: java.io.EOFException) { null } ?: break
                         if (entry.isDirectory || entry.name.contains("__MACOSX") || entry.name.endsWith(".DS_Store")) continue
-                        val normalized = entry.name.replace('\\', '/').trimStart('/')
+                        val normalized = ArchivePath.normalized(entry.name)
                         // Preserve already-inflated bytes even if EOFException / ZipException strikes mid-entry
                         // (crucial for recovering 99% of a truncated single-file DeepSeek conversations.json!).
                         val out = ByteArrayOutputStream()
@@ -883,7 +891,12 @@ object DeepSeekArchiveCodec {
                                 }
                                 out.write(buf, 0, n)
                             }
-                        } catch (_: Exception) {
+                        } catch (_: java.io.EOFException) {
+                            entryTruncated = true
+                        } catch (error: ZipException) {
+                            if (entry.method != ZipEntry.STORED || total >= entry.size ||
+                                error.message?.contains("EOF", ignoreCase = true) != true
+                            ) throw error
                             entryTruncated = true
                         }
                         val bytes = out.toByteArray()
@@ -1037,7 +1050,7 @@ object DeepSeekArchiveCodec {
             }
             if (obj.has("messages") || obj.has("mapping")) {
                 val single = parseDeepSeekSessionJson(obj, savedImageByZipPath)
-                if (single.messages.isNotEmpty() || obj.optString("title").isNotBlank()) {
+                if (single.messages.isNotEmpty() || obj.textOr("title").isNotBlank()) {
                     return@runCatching Triple(listOf(single), 0, false)
                 }
             }
@@ -1124,219 +1137,12 @@ object DeepSeekArchiveCodec {
         existing: List<ChatSession>,
         previousBranch: (id: String) -> ChatSession?,
         loadExisting: (ChatSession) -> ChatSession,
-    ): MergeSessionsResult {
-        val merged = existing.toMutableList()
-        val existingById = HashMap<String, Int>(existing.size * 2)
-        existing.forEachIndexed { idx, s -> existingById[s.id] = idx }
+    ): MergeSessionsResult = ArchiveTreeMerge.mergeSessionBatch(incoming, existing, previousBranch, loadExisting)
 
-        var added = 0
-        var updated = 0
-        var skipped = 0
-        var branched = 0
-        var focusId: String? = null
-        val changed = LinkedHashSet<String>()
+    fun buildSessionPathSignatures(session: ChatSession): Set<String> =
+        ArchiveTreeMerge.buildSessionPathSignatures(session)
 
-        fun materialize(s: ChatSession): ChatSession {
-            val loaded = if (s.hasLoadedMessages) s else loadExisting(s)
-            check(loaded.hasLoadedMessages && loaded.id == s.id) { "本地对话正文读取失败，已取消合并，原记录未改动" }
-            return loaded
-        }
-
-        incomingLoop@ for (itemRaw in incoming) {
-            require(itemRaw.hasLoadedMessages) { "导入记录缺少正文，已取消合并" }
-            // Callers can also supply sessions directly. A new row bypasses path matching,
-            // so enforce the same identity constraints as a strict database read here.
-            require(itemRaw.id.isNotBlank()) { "对话标识为空，已取消合并" }
-            val messageIds = HashSet<String>(itemRaw.messages.size)
-            require(itemRaw.messages.all { it.id.isNotBlank() && messageIds.add(it.id) }) {
-                "存在空白或重复消息标识，已取消合并"
-            }
-            val item = itemRaw.normalizedTree()
-            val idx = existingById[item.id]
-            if (idx == null) {
-                existingById[item.id] = merged.size
-                merged.add(item)
-                added += 1
-                focusId = item.id
-                changed.add(item.id)
-                continue
-            }
-
-            val local = materialize(merged[idx]).normalizedTree()
-            val localKeys = messagePathKeys(local)
-            val incomingKeys = messagePathKeys(item)
-            val localPaths = localKeys.values.groupingBy { it }.eachCount()
-            val incomingPaths = incomingKeys.values.groupingBy { it }.eachCount()
-            val localHasExtra = localPaths.any { (k, count) -> count > (incomingPaths[k] ?: 0) }
-            val incomingHasExtra = incomingPaths.any { (k, count) -> count > (localPaths[k] ?: 0) }
-
-            if (!incomingHasExtra) {
-                // Rules 1 & 2: Local identical or strictly ahead -> skip without overwriting
-                skipped += 1
-                if (focusId == null) focusId = local.id
-                continue
-            }
-
-            val extended = if (!localHasExtra) extendLocalTree(local, item, localKeys, incomingKeys) else null
-            if (extended != null) {
-                // Reuse local nodes, including IDs referenced by summaries, usage and local file bindings.
-                val nextTitle = item.title.trim().ifEmpty { local.title }
-                val nextPinned = local.isPinned || item.isPinned
-                val nextPinnedAt = if (nextPinned) (local.pinnedAt ?: item.pinnedAt ?: item.updatedAt) else null
-                merged[idx] = extended.copy(
-                    title = nextTitle,
-                    updatedAt = maxOf(local.updatedAt, item.updatedAt),
-                    isPinned = nextPinned,
-                    pinnedAt = nextPinnedAt,
-                    hasLoadedMessages = true,
-                )
-                updated += 1
-                focusId = local.id
-                changed.add(local.id)
-                continue
-            }
-
-            // Rule 4. Resolve only branches scoped to this source ID. A renamed
-            // branch is still a match. Never overwrite a collision, an edited
-            // branch, or a legacy random-ID chat with a similar title.
-            var attempt = 0
-            var branchId: String
-            while (true) {
-                branchId = ArchiveSessionIdentity.branch(item, attempt++)
-                val candidate = existingById[branchId]?.let { merged[it] } ?: previousBranch(branchId) ?: break
-                check(candidate.id == branchId) { "分支标识与本地正文不匹配" }
-                val paths = messagePathKeys(materialize(candidate)).values.groupingBy { it }.eachCount()
-                if (incomingPaths.all { (key, count) -> (paths[key] ?: 0) >= count }) {
-                    skipped += 1
-                    if (focusId == null) focusId = branchId
-                    continue@incomingLoop
-                }
-            }
-
-            merged[idx] = local.copy(title = withBranchPrefix(local.title, "N分支·"), hasLoadedMessages = true)
-            val incomingBranched = item.copy(
-                id = branchId,
-                title = withBranchPrefix(item.title, "D分支·"),
-                hasLoadedMessages = true,
-            )
-            existingById[incomingBranched.id] = merged.size
-            merged.add(incomingBranched)
-            branched += 1
-            focusId = incomingBranched.id
-            changed.add(local.id)
-            changed.add(incomingBranched.id)
-        }
-
-        return MergeSessionsResult(
-            mergedSessions = merged,
-            changedIds = changed,
-            outcome = SessionImportOutcome(added, updated, skipped, branched, focusId),
-        )
-    }
-
-    fun buildSessionPathSignatures(session: ChatSession): Set<String> = messagePathKeys(session).values.toHashSet()
-
-    private fun messagePathKeys(session: ChatSession): Map<String, String> {
-        val norm = session.normalizedTree()
-        val byId = HashMap<String, ChatMessage>(norm.messages.size * 2)
-        for (m in norm.messages) if (m.id !in byId) byId[m.id] = m
-        val memo = HashMap<String, String>(norm.messages.size * 2)
-
-        for (start in norm.messages) {
-            if (start.id in memo) continue
-            val chain = mutableListOf<ChatMessage>()
-            val visiting = HashSet<String>()
-            var cur: ChatMessage? = start
-            while (cur != null && cur.id !in memo && visiting.add(cur.id)) {
-                chain.add(cur)
-                cur = cur.parentId?.let { byId[it] }
-            }
-            var parentSig = cur?.let { memo[it.id] } ?: "ROOT"
-            for (node in chain.asReversed()) {
-                val sig = hashStep(parentSig, messageSignature(node))
-                memo[node.id] = sig
-                parentSig = sig
-            }
-        }
-        require(memo.size == norm.messages.size) { "存在重复消息标识，已取消合并" }
-        return memo
-    }
-
-    internal fun hashStep(seed: String, text: String): String {
-        var h1 = 0x811c9dc5u
-        var h2 = 0x01000193u
-        for (ch in seed) {
-            val c = ch.code.toUInt()
-            h1 = (h1 xor c) * 0x01000193u
-            h2 = (h2 xor (c + 17u)) * 0x85ebca6bu
-        }
-        h1 = (h1 xor 0x3eu) * 0x01000193u
-        h2 = (h2 xor 0x3eu) * 0x85ebca6bu
-        for (ch in text) {
-            val c = ch.code.toUInt()
-            h1 = (h1 xor c) * 0x01000193u
-            h2 = (h2 xor (c + 31u)) * 0x85ebca6bu
-        }
-        // Avoid Formatter and its temporary objects on every node of a large re-import.
-        return buildString(16) {
-            for (shift in 28 downTo 0 step 4) append("0123456789abcdef"[h1.toInt() ushr shift and 15])
-            for (shift in 28 downTo 0 step 4) append("0123456789abcdef"[h2.toInt() ushr shift and 15])
-        }
-    }
-
-    private fun messageSignature(msg: ChatMessage): String = if (msg.role == "user") {
-        val files = msg.files.joinToString(",") { "${it.name.length}:${it.name}:${it.size}" }
-        "U:${msg.content.length}:${msg.content}|$files"
-    } else {
-        val joined = msg.blocks.filterIsInstance<ReplyBlock.Text>().joinToString("\n") { it.text }.ifEmpty { msg.content }
-        "${msg.role}:$joined"
-    }
-
-    private fun withBranchPrefix(title: String, prefix: String): String {
-        val clean = title.trim()
-            .removePrefix("N分支·")
-            .removePrefix("D分支·")
-            .trim()
-            .ifEmpty { "未命名对话" }
-        return "$prefix$clean"
-    }
-
-    // ZIP v3 assigns numeric IDs. Matching a filename globally can silently attach a file
-    // from a different turn. Only extend a tree with an unambiguous, parent-preserving map.
-    private fun extendLocalTree(
-        local: ChatSession, incoming: ChatSession,
-        localKeys: Map<String, String>, incomingKeys: Map<String, String>,
-    ): ChatSession? {
-        val candidates = incoming.messages.groupBy { incomingKeys.getValue(it.id) }
-        val retained = HashMap<String, ChatMessage>()
-        for (old in local.messages) {
-            val matches = candidates[localKeys.getValue(old.id)] ?: return null
-            val match = matches.singleOrNull() ?: matches.singleOrNull { it.id == old.id } ?: return null
-            if (messageSignature(match) != messageSignature(old) || retained.put(match.id, old) != null) return null
-        }
-        val reserved = localKeys.keys.toMutableSet()
-        val remap = incoming.messages.associate { node ->
-            val id = retained[node.id]?.id ?: if (reserved.add(node.id)) node.id else UUID.randomUUID().toString()
-            node.id to id
-        }
-        val messages = incoming.messages.map { node ->
-            val old = retained[node.id]
-            val parent = node.parentId?.let { remap[it] ?: return null }
-            if (old != null && old.parentId != parent) return null
-            val source = old ?: node
-            val files = if (old == null) node.files else old.files.mapIndexed { index, file ->
-                val restored = node.files[index]
-                if (file.localFileName == null && restored.localFileName != null && file.id == restored.id)
-                    file.copy(localFileName = restored.localFileName, mimeType = restored.mimeType)
-                else file
-            }
-            source.copy(
-                id = remap.getValue(node.id), parentId = parent,
-                selectedChildId = node.selectedChildId?.let { remap[it] ?: return null }, files = files,
-            )
-        }
-        return local.copy(rootMessageId = incoming.rootMessageId?.let(remap::get), messages = messages)
-    }
+    internal fun hashStep(seed: String, text: String) = ArchiveTreeMerge.hashStep(seed, text)
 
     // MARK: - Share Link & Direct ZIP URL Importer
 
@@ -1456,7 +1262,7 @@ object DeepSeekArchiveCodec {
                 val root = JSONObject(res.body?.string().orEmpty())
                 val data = root.optJSONObject("data")
                 if (root.optInt("code", -1) != 0 || data == null || data.optInt("biz_code", -1) != 0) {
-                    throw IllegalStateException(data?.optString("biz_msg")?.takeIf { it.isNotBlank() } ?: "分享链接已失效或无法访问")
+                    throw IllegalStateException(data?.textOr("biz_msg")?.takeIf { it.isNotBlank() } ?: "分享链接已失效或无法访问")
                 }
                 val biz = data.optJSONObject("biz_data") ?: throw IllegalStateException("分享数据为空")
                 val session = parseDeepSeekSessionJson(biz, emptyMap())
@@ -1620,283 +1426,7 @@ object DeepSeekArchiveCodec {
         savedImageByZipPath: Map<String, String>,
         lookupImage: (String) -> String? = savedImageByZipPath::get,
         timestamps: ArchiveTimestamps = ArchiveTimestamps(),
-    ): ChatSession {
-        val rawId = if (obj.isNull("id")) "" else obj.optString("id", "").trim()
-        val sessionId = ArchiveSessionIdentity.fromExternal(rawId)
-        val title = if (obj.isNull("title")) "" else obj.optString("title", "")
-        val pinned = obj.optBoolean("pinned", false)
-        val createdAt = timestamps.parse(obj.opt("inserted_at") ?: obj.opt("created_at")) ?: System.currentTimeMillis()
-        val updatedAt = timestamps.parse(obj.opt("updated_at")) ?: createdAt
-        val pinnedAt = if (pinned) timestamps.parse(obj.opt("pinned_at")) ?: updatedAt else null
-
-        // Support both `messages` array AND DeepSeek `mapping` object
-        val rawMsgs = mutableListOf<JSONObject>()
-        obj.optJSONArray("messages")?.let { arr ->
-            for (i in 0 until arr.length()) arr.optJSONObject(i)?.let { rawMsgs.add(it) }
-        }
-        if (rawMsgs.isEmpty()) {
-            obj.optJSONObject("mapping")?.let { mapping ->
-                val keys = mapping.keys()
-                while (keys.hasNext()) {
-                    val k = keys.next()
-                    val node = mapping.optJSONObject(k) ?: continue
-                    val msgObj = node.optJSONObject("message") ?: continue
-                    val combined = JSONObject(msgObj.toString())
-                    if (!combined.has("id")) combined.put("id", k)
-                    if (!combined.has("parent_id") && !node.isNull("parent")) combined.put("parent_id", node.opt("parent"))
-                    rawMsgs.add(combined)
-                }
-            }
-        }
-
-        // Sort by numeric id when possible
-        rawMsgs.sortBy { it.optInt("id", it.optInt("message_id", Int.MAX_VALUE)) }
-
-        fun JSONObject.optRawIdKey(): String? {
-            val idVal = if (isNull("id")) null else opt("id")
-            val msgIdVal = if (isNull("message_id")) null else opt("message_id")
-            return (idVal ?: msgIdVal)?.toString()?.takeIf { it.isNotBlank() }
-        }
-
-        val uuidByRawKey = HashMap<String, String>(rawMsgs.size * 2)
-        for (m in rawMsgs) {
-            val rawKey = m.optRawIdKey() ?: continue
-            // Missing legacy IDs get independent UUIDs below. Reused IDs make parent
-            // references ambiguous, so let the archive reader skip this session only.
-            require(rawKey !in uuidByRawKey) { "对话含重复消息标识" }
-            uuidByRawKey[rawKey] = UUID.randomUUID().toString()
-        }
-
-        val parsedMsgs = mutableListOf<ChatMessage>()
-        val parentKeyByUuid = HashMap<String, String?>()
-
-        for (m in rawMsgs) {
-            val rawKey = m.optRawIdKey()
-            val uuid = rawKey?.let { uuidByRawKey[it] } ?: UUID.randomUUID().toString()
-            val roleRaw = m.optString("role", "").uppercase()
-            val frags = m.optJSONArray("fragments")
-            val isUser = if (roleRaw.isNotEmpty()) roleRaw == "USER" else {
-                frags != null && (0 until frags.length()).any { frags.optJSONObject(it)?.optString("type") == "REQUEST" }
-            }
-            val targetParentRole = if (isUser) "assistant" else "user"
-            val rawParent = if (m.isNull("parent_id")) null else m.opt("parent_id")?.toString()?.takeIf { it.isNotBlank() && it != "0" }
-            val parentUuid = if (rawParent != null) {
-                uuidByRawKey[rawParent]
-                    ?: parsedMsgs.lastOrNull { it.role == targetParentRole }?.id
-                    ?: parsedMsgs.lastOrNull()?.id
-            } else null
-            parentKeyByUuid[uuid] = parentUuid
-
-            val msgTs = timestamps.parse(m.opt("inserted_at") ?: m.opt("created_at")) ?: createdAt
-
-            if (isUser) {
-                val textParts = mutableListOf<String>()
-                val files = mutableListOf<FileAttachment>()
-                if (frags != null) {
-                    for (i in 0 until frags.length()) {
-                        val f = frags.optJSONObject(i) ?: continue
-                        when (f.optString("type").uppercase()) {
-                            "REQUEST" -> f.optString("content", "").takeIf { it.isNotEmpty() }?.let { textParts.add(it) }
-                            "FILE" -> {
-                                val farr = f.optJSONArray("files") ?: JSONArray()
-                                for (j in 0 until farr.length()) {
-                                    val fo = farr.optJSONObject(j) ?: continue
-                                    val fname = fo.optString("file_name", fo.optString("name", "file"))
-                                    val exportPath = if (fo.isNull("export_path")) null else fo.optString("export_path", "").takeIf { it.isNotBlank() }
-                                    val localName = exportPath?.let(lookupImage)
-                                    val isImg = fo.optBoolean("is_image", AttachmentStore.isImageFile(fname, ""))
-                                    files.add(
-                                        FileAttachment(
-                                            id = fo.optString("id", UUID.randomUUID().toString()),
-                                            name = fname,
-                                            size = fo.optLong("file_size", 0L),
-                                            isImage = isImg,
-                                            mimeType = AttachmentStore.mimeFromExtension(fname),
-                                            localFileName = localName,
-                                            excludeFromMemory = fo.optBoolean("nuwa_exclude_from_memory", false),
-                                        )
-                                    )
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    m.optString("content", "").takeIf { it.isNotEmpty() }?.let { textParts.add(it) }
-                }
-                parsedMsgs.add(
-                    ChatMessage(
-                        id = uuid,
-                        parentId = parentUuid,
-                        role = "user",
-                        content = textParts.joinToString("\n"),
-                        files = files,
-                        status = ReplyStatus.DONE,
-                        createdAt = msgTs,
-                    )
-                )
-            } else {
-                val statusRaw = m.optString("status", "FINISHED").uppercase()
-                val (status, stopReason) = when (statusRaw) {
-                    "CONTENT_FILTER" -> ReplyStatus.DONE to "refusal"
-                    "FAILED", "CONTEXT_LENGTH_EXCEEDED", "TIMEOUT" -> ReplyStatus.ERROR to null
-                    "INCOMPLETE", "WIP" -> ReplyStatus.STOPPED to null
-                    else -> ReplyStatus.DONE to "end_turn"
-                }
-                val blocks = mutableListOf<ReplyBlock>()
-                val contentBuf = StringBuilder()
-                val thinkBuf = StringBuilder()
-                var totalThinkSec: Double? = null
-                val hasDeepTool = frags != null && (0 until frags.length()).any {
-                    val t = frags.optJSONObject(it)?.optString("type")?.uppercase()
-                    t == "TOOL_OPEN" || t == "TOOL_FIND"
-                }
-
-                if (frags != null) {
-                    for (i in 0 until frags.length()) {
-                        val f = frags.optJSONObject(i) ?: continue
-                        when (f.optString("type").uppercase()) {
-                            "THINK" -> {
-                                val txt = f.optString("content", "")
-                                val secs = if (f.has("elapsed_secs") && !f.isNull("elapsed_secs")) f.optDouble("elapsed_secs").takeIf { !it.isNaN() } else null
-                                if (secs != null) totalThinkSec = (totalThinkSec ?: 0.0) + secs
-                                if (txt.isNotEmpty()) {
-                                    if (thinkBuf.isNotEmpty()) thinkBuf.append("\n")
-                                    thinkBuf.append(txt)
-                                    blocks.add(ReplyBlock.Thinking(text = txt, elapsedSeconds = secs))
-                                }
-                            }
-                            "RESPONSE", "TEMPLATE_RESPONSE" -> {
-                                val txt = f.optString("content", "")
-                                val isTpl = f.optString("type").equals("TEMPLATE_RESPONSE", true)
-                                if (txt.isNotEmpty()) {
-                                    contentBuf.append(txt)
-                                    blocks.add(ReplyBlock.Text(text = txt, isTemplate = isTpl))
-                                }
-                            }
-                            "TOOL_SEARCH" -> {
-                                val tid = "imp_search_$i"
-                                val qArr = f.optJSONArray("queries") ?: JSONArray()
-                                val queries = List(qArr.length()) { qArr.optString(it) }.filter { it.isNotBlank() }
-                                val kind = if (hasDeepTool) "deep_search" else "search"
-                                blocks.add(ReplyBlock.ServerToolUse(info = ServerToolUseInfo(tid, "deepseek_web_search", kind, "search", queries)))
-                                val rArr = f.optJSONArray("results") ?: JSONArray()
-                                val items = List(rArr.length()) { j ->
-                                    rArr.optJSONObject(j)?.let { r ->
-                                        val u = r.optString("url", "").trim()
-                                        if (u.isEmpty()) null else WebSearchResultItem(
-                                            url = u,
-                                            title = r.optString("title", u).ifBlank { u },
-                                            snippet = if (r.isNull("snippet")) null else r.optString("snippet"),
-                                            siteName = if (r.isNull("site_name")) null else r.optString("site_name"),
-                                            siteIcon = if (r.isNull("site_icon")) null else r.optString("site_icon"),
-                                            pageAge = if (r.isNull("published_at")) null else r.optString("published_at"),
-                                        )
-                                    }
-                                }.filterNotNull()
-                                val err = if (f.optString("status").equals("FAILED", true)) "failed" else null
-                                blocks.add(ReplyBlock.WebSearchResult(toolUseId = tid, kind = kind, items = items, errorCode = err))
-                            }
-                            "TOOL_OPEN" -> {
-                                val tid = "imp_open_$i"
-                                val u = if (f.isNull("url")) null else f.optString("url")
-                                blocks.add(ReplyBlock.ServerToolUse(info = ServerToolUseInfo(tid, "deepseek_web_search", "deep_search", "open_page", url = u)))
-                                val err = if (f.optString("status").equals("FAILED", true)) "failed" else null
-                                blocks.add(
-                                    ReplyBlock.WebFetchResult(
-                                        toolUseId = tid,
-                                        kind = "open_page",
-                                        result = WebFetchResultInfo(
-                                            url = u,
-                                            title = if (f.isNull("title")) null else f.optString("title"),
-                                            publishedAt = if (f.isNull("published_at")) null else f.optString("published_at"),
-                                            errorCode = err,
-                                        ),
-                                    )
-                                )
-                            }
-                            "TOOL_FIND" -> {
-                                val tid = "imp_find_$i"
-                                val pat = f.optString("pattern", "")
-                                blocks.add(ReplyBlock.ServerToolUse(info = ServerToolUseInfo(tid, "deepseek_web_search", "deep_search", "find_in_page", pattern = pat)))
-                                val err = if (f.optString("status").equals("FAILED", true)) "failed" else null
-                                blocks.add(ReplyBlock.WebFetchResult(toolUseId = tid, kind = "find_in_page", result = WebFetchResultInfo(errorCode = err)))
-                            }
-                            "READ_LINK" -> {
-                                val rArr = f.optJSONArray("results") ?: JSONArray()
-                                for (j in 0 until rArr.length()) {
-                                    val r = rArr.optJSONObject(j) ?: continue
-                                    val tid = "imp_rl_${i}_$j"
-                                    val u = if (r.isNull("url")) null else r.optString("url")
-                                    blocks.add(ReplyBlock.ServerToolUse(info = ServerToolUseInfo(tid, "deepseek_read_url", "read_link", "read_link", url = u)))
-                                    blocks.add(
-                                        ReplyBlock.WebFetchResult(
-                                            toolUseId = tid,
-                                            kind = "read_link",
-                                            signature = if (r.isNull("signature")) null else r.optString("signature"),
-                                            result = WebFetchResultInfo(url = u, title = if (r.isNull("title")) null else r.optString("title")),
-                                        )
-                                    )
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    m.optString("content", "").let { contentBuf.append(it) }
-                    m.optString("reasoning_content", "").let { thinkBuf.append(it) }
-                }
-
-                parsedMsgs.add(
-                    ChatMessage(
-                        id = uuid,
-                        parentId = parentUuid,
-                        role = "assistant",
-                        content = contentBuf.toString(),
-                        reasoning = thinkBuf.toString(),
-                        thinkingSeconds = totalThinkSec,
-                        blocks = blocks,
-                        status = status,
-                        stopReason = stopReason,
-                        thinkingEnabled = m.optBoolean("thinking_enabled", thinkBuf.isNotEmpty()),
-                        searchEnabled = m.optBoolean("search_enabled", false),
-                        prefixEnabled = false,
-                        createdAt = msgTs,
-                    )
-                )
-            }
-        }
-
-        // Link active branch from current_message_id back to root
-        val curRaw = obj.opt("current_message_id")?.toString()
-        val curUuid = curRaw?.let { uuidByRawKey[it] } ?: parsedMsgs.lastOrNull()?.id
-        val selectedChildByParent = HashMap<String, String>()
-        var rootId: String? = null
-        var walk = curUuid
-        val visited = HashSet<String>()
-        while (walk != null && visited.add(walk)) {
-            val parent = parentKeyByUuid[walk]
-            if (parent == null) {
-                rootId = walk
-                break
-            }
-            selectedChildByParent[parent] = walk
-            walk = parent
-        }
-        val finalMsgs = parsedMsgs.map { m ->
-            selectedChildByParent[m.id]?.let { m.copy(selectedChildId = it) } ?: m
-        }
-
-        return ChatSession(
-            id = sessionId,
-            title = title,
-            rootMessageId = rootId ?: finalMsgs.firstOrNull()?.id,
-            messages = finalMsgs,
-            createdAt = createdAt,
-            updatedAt = updatedAt,
-            isPinned = pinned,
-            pinnedAt = pinnedAt,
-            hasLoadedMessages = true,
-        ).normalizedTree()
-    }
+    ): ChatSession = ArchiveSessionReader.read(obj, lookupImage, timestamps)
 
     internal data class ZipLayout(
         val prefix: String,
@@ -1908,7 +1438,7 @@ object DeepSeekArchiveCodec {
     )
 
     private fun isArchiveFile(entry: ZipEntry) =
-        !entry.isDirectory && !entry.name.contains("__MACOSX") && !entry.name.endsWith(".DS_Store")
+        !entry.isDirectory && !entry.name.endsWith('\\') && !entry.name.contains("__MACOSX") && !entry.name.endsWith(".DS_Store")
 
     internal fun files(zip: ZipFile): Sequence<ZipEntry> = zip.entries().asSequence().filter(::isArchiveFile)
 
@@ -1943,7 +1473,7 @@ object DeepSeekArchiveCodec {
         name.startsWith("chat_sessions/") && isSessionBody(name, 0)
 
     private fun isSessionBody(name: String, offset: Int) =
-        name.endsWith(".json") && name.indexOf("_files/", offset) < 0
+        name.endsWith(".json") && name.indexOf('/', offset + "chat_sessions/".length) < 0
 
     /**
      * Count both possible roots in one pass. A final entry can still disprove a
@@ -1956,8 +1486,7 @@ object DeepSeekArchiveCodec {
         private var files = 0
 
         fun add(entry: ZipEntry) {
-            val path = entry.name
-            val name = if (path.startsWith('/')) path.trimStart('/') else path
+            val name = ArchivePath.normalized(entry.name)
             if (files++ == 0) {
                 val slash = name.indexOf('/')
                 if (slash > 0) nested = Contents(name.substring(0, slash + 1))

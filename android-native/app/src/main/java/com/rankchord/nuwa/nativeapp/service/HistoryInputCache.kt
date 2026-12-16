@@ -45,7 +45,14 @@ internal object HistoryInputCache {
         }
     }
 
-    suspend fun copy(cache: File, open: () -> InputStream?): Copy {
+    private const val MIB = 1024L * 1024
+    internal const val MAX_INPUT_BYTES = 8L * 1024 * MIB
+    private const val RESERVED_BYTES = 128L * MIB
+
+    suspend fun copy(cache: File, open: () -> InputStream?): Copy = copyBounded(cache, MAX_INPUT_BYTES, open)
+
+    internal suspend fun copyBounded(cache: File, limit: Long, open: () -> InputStream?): Copy {
+        require(limit in 1L..MAX_INPUT_BYTES)
         var owned: Copy? = null
         try {
             return withContext(Dispatchers.IO) {
@@ -55,12 +62,21 @@ internal object HistoryInputCache {
                 checkNotNull(open()) { "无法读取所选文件" }.use { input ->
                     result.file.outputStream().use { output ->
                         val buffer = ByteArray(64 * 1024)
+                        val budget = minOf(limit, (cache.usableSpace - RESERVED_BYTES).coerceAtLeast(0))
+                        var total = 0L
+                        var nextCheck = 0L
                         while (true) {
                             context.ensureActive()
-                            val n = input.read(buffer)
+                            val n = input.read(buffer, 0, minOf(budget - total + 1L, buffer.size.toLong()).toInt())
                             if (n == -1) break
                             check(n > 0) { "无法继续读取导入文件" }
+                            check(total + n <= budget) { "导入文件过大或可用空间不足，已停止读取" }
+                            if (total >= nextCheck) {
+                                check(cache.usableSpace >= RESERVED_BYTES + n) { "导入空间不足，已停止读取" }
+                                nextCheck = total + 4 * MIB
+                            }
                             output.write(buffer, 0, n)
+                            total += n
                         }
                     }
                 }

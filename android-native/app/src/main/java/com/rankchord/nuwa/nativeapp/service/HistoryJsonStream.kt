@@ -7,7 +7,6 @@ import com.rankchord.nuwa.nativeapp.model.ChatSession
 import java.io.EOFException
 import java.io.File
 import java.io.InputStream
-import java.io.InputStreamReader
 import java.util.zip.CRC32
 import java.util.zip.CheckedInputStream
 import java.util.zip.ZipEntry
@@ -33,6 +32,7 @@ internal class HistoryJsonStream private constructor(
         var skipped: Int = 0,
         var single: Boolean = false,
         var truncated: Boolean = false,
+        var oversized: Boolean = false,
         var checksum: Long = 0,
     )
 
@@ -46,7 +46,8 @@ internal class HistoryJsonStream private constructor(
         val plan = scan(progress)
         check(plan.count > 0) { "未发现可导入的对话" }
         val note = buildList {
-            if (plan.truncated) add("文件尾部不完整，仅恢复完整对话")
+            if (plan.oversized) add("遇到超出本机内存限制的记录，仅恢复此前完整对话")
+            else if (plan.truncated) add("文件尾部不完整，仅恢复完整对话")
             if (plan.skipped > 0) add("跳过 ${plan.skipped} 条无法识别的记录")
         }.joinToString("，").ifEmpty { null }
         return HistoryImportSource(plan.count, note, images) { accept ->
@@ -86,7 +87,10 @@ internal class HistoryJsonStream private constructor(
                 if (accept == null) json.skipValue() else accept(BodyReader().read(json) as JSONObject)
                 plan.count++
                 if (plan.count % 256 == 0) progress(plan.count)
-                if (expected?.truncated == true && plan.count == expected.count) return
+                if (expected?.truncated == true && plan.count == expected.count) {
+                    plan.truncated = true
+                    return
+                }
             }
             json.endArray()
         }
@@ -127,6 +131,10 @@ internal class HistoryJsonStream private constructor(
             if (expected?.truncated != true) {
                 check(json.peek() == JsonToken.END_DOCUMENT) { "备份尾部有多余内容" }
             }
+        } catch (failure: RecordTooLarge) {
+            if (expected != null || plan.count == 0) throw failure
+            plan.truncated = true
+            plan.oversized = true
         } catch (failure: java.io.IOException) {
             // Recovery is allowed only during the read-only pass and only at EOF.
             // A database, cancellation, decoder or stream error must abort the transaction.
@@ -142,12 +150,19 @@ internal class HistoryJsonStream private constructor(
     private inline fun <T> read(block: (BudgetInput, JsonReader) -> T): T {
         check(size <= DeepSeekArchiveCodec.MAX_SINGLE_ENTRY_BYTES) { "备份 JSON 文件体积超过安全上限（180 MiB）" }
         return BudgetInput(open()).use { input ->
-            val reader = InputStreamReader(input, Charsets.UTF_8.newDecoder()).buffered()
+            val decoder = ArchiveUtf8Reader(input)
+            val reader = decoder.buffered()
             reader.mark(1)
             if (reader.read() != 0xfeff) reader.reset()
-            JsonReader(reader).use { json -> block(input, json) }
+            JsonReader(reader).use { json ->
+                val result = block(input, json)
+                check(!decoder.incomplete || result is Plan && result.truncated) { "备份中包含不完整字符" }
+                result
+            }
         }
     }
+
+    private class RecordTooLarge : IllegalStateException("单条对话过大，请在内存更充足的设备上导入")
 
     /** Bound a single unbroken JSON string even on a small heap. */
     private inner class BudgetInput(input: InputStream) : CheckedInputStream(input, CRC32()) {
@@ -162,13 +177,17 @@ internal class HistoryJsonStream private constructor(
             val n = super.read(buffer, offset, length)
             if (n < 0) ended = true else total += n
             check(total <= DeepSeekArchiveCodec.MAX_SINGLE_ENTRY_BYTES) { "备份解压体积超过安全上限" }
-            check(total - start <= recordBudget) { "单条对话过大，请在内存更充足的设备上导入" }
+            if (total - start > recordBudget) throw RecordTooLarge()
             return n
         }
 
         fun verify(): Long {
             val rest = ByteArray(8192)
-            while (!ended) read(rest, 0, rest.size)
+            while (!ended) {
+                // The remaining bytes are only checksummed, never materialized as a record.
+                beginRecord()
+                read(rest, 0, rest.size)
+            }
             check((size < 0 || size == total) && (crc < 0 || crc == checksum.value)) {
                 "备份 JSON 文件校验失败，已取消导入"
             }

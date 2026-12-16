@@ -126,6 +126,8 @@ enum class StatementRange(val key: String, val zhLabel: String, val enLabel: Str
 class RankAIBalanceService {
     private val client by lazy {
         OkHttpClient.Builder()
+            .followRedirects(false)
+            .retryOnConnectionFailure(false)
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(25, TimeUnit.SECONDS)
             .writeTimeout(25, TimeUnit.SECONDS)
@@ -134,6 +136,8 @@ class RankAIBalanceService {
 
     private val pdfClient by lazy {
         OkHttpClient.Builder()
+            .followRedirects(false)
+            .retryOnConnectionFailure(false)
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(45, TimeUnit.SECONDS)
             .writeTimeout(25, TimeUnit.SECONDS)
@@ -383,7 +387,8 @@ class RankAIBalanceService {
                 if (!res.isSuccessful) {
                     val msg = runCatching {
                         val o = JSONObject(raw)
-                        o.optJSONObject("error")?.optString("message") ?: o.optString("message")
+                        (o.optJSONObject("error")?.opt("message") as? String)?.takeIf { it.isNotBlank() }
+                            ?: o.opt("message") as? String
                     }.getOrNull()?.takeIf { it.isNotBlank() }
                     throw IllegalStateException(msg ?: "请求失败（HTTP ${res.code}）")
                 }

@@ -235,32 +235,32 @@ object CharacterCardImageCodec {
 
         return runCatching {
             val root = JSONObject(cleaned)
-            val spec = root.optString("spec", "").trim().lowercase()
+            val spec = root.textOr("spec", "").trim().lowercase()
             val dataObj = root.optJSONObject("data") ?: root
 
-            val name = dataObj.optString("name", "").trim().ifEmpty { root.optString("name", "").trim() }
+            val name = dataObj.textOr("name", "").trim().ifEmpty { root.textOr("name", "").trim() }
             if (name.isEmpty()) return null
 
-            val description = dataObj.optString("description", "").trim().ifEmpty { root.optString("description", "").trim() }
-            val personality = dataObj.optString("personality", "").trim().ifEmpty { root.optString("personality", "").trim() }
-            val scenario = dataObj.optString("scenario", "").trim().ifEmpty { root.optString("scenario", "").trim() }
-            val firstMes = dataObj.optString("first_mes", "").trim()
-                .ifEmpty { dataObj.optString("openingGreeting", "").trim() }
-                .ifEmpty { root.optString("first_mes", "").trim() }
-            val mesExample = dataObj.optString("mes_example", "").trim().ifEmpty { root.optString("mes_example", "").trim() }
-            val systemPrompt = cleanTemplatePlaceholders(dataObj.optString("system_prompt", ""))
-            val postHistory = cleanTemplatePlaceholders(dataObj.optString("post_history_instructions", ""))
-            val creatorNotes = dataObj.optString("creator_notes", "").trim()
-            val nuwaPersona = dataObj.optString("persona", "").trim()
+            val description = dataObj.textOr("description", "").trim().ifEmpty { root.textOr("description", "").trim() }
+            val personality = dataObj.textOr("personality", "").trim().ifEmpty { root.textOr("personality", "").trim() }
+            val scenario = dataObj.textOr("scenario", "").trim().ifEmpty { root.textOr("scenario", "").trim() }
+            val firstMes = dataObj.textOr("first_mes", "").trim()
+                .ifEmpty { dataObj.textOr("openingGreeting", "").trim() }
+                .ifEmpty { root.textOr("first_mes", "").trim() }
+            val mesExample = dataObj.textOr("mes_example", "").trim().ifEmpty { root.textOr("mes_example", "").trim() }
+            val systemPrompt = cleanTemplatePlaceholders(dataObj.textOr("system_prompt", ""))
+            val postHistory = cleanTemplatePlaceholders(dataObj.textOr("post_history_instructions", ""))
+            val creatorNotes = dataObj.textOr("creator_notes", "").trim()
+            val nuwaPersona = dataObj.textOr("persona", "").trim()
 
             // Many high-quality Chinese V2/V3 cards store key behavior PList / identity anchors in `extensions.depth_prompt.prompt`
             val depthPrompt = dataObj.optJSONObject("extensions")
                 ?.optJSONObject("depth_prompt")
-                ?.optString("prompt", "")
+                ?.textOr("prompt", "")
                 ?.let { cleanTemplatePlaceholders(it) }
                 .orEmpty()
 
-            val nickname = dataObj.optString("nickname", "").trim()
+            val nickname = dataObj.textOr("nickname", "").trim()
             val explicitAliases = readStringList(dataObj.optJSONArray("aliases"))
             val rawTags = readStringList(dataObj.optJSONArray("tags"))
             val filteredTagAliases = rawTags
@@ -314,7 +314,7 @@ object CharacterCardImageCodec {
 
             // Parse optional embedded `character_book` (V2 & V3 standard)
             val bookObj = dataObj.optJSONObject("character_book")
-            val worldbookName = bookObj?.optString("name", "")?.trim().orEmpty()
+            val worldbookName = bookObj?.textOr("name", "")?.trim().orEmpty()
                 .ifEmpty { "${name} · 角色世界书" }
             val embeddedLore = if (bookObj != null && bookObj.has("entries")) {
                 parseEmbeddedCharacterBook(bookObj.get("entries"), System.currentTimeMillis())
@@ -357,7 +357,7 @@ object CharacterCardImageCodec {
         return runCatching {
             val obj = JSONObject(jsonSlice)
             if (obj.optBoolean("unreadable", false)) return null
-            val name = obj.optString("name", obj.optString("角色名", obj.optString("角色名称", ""))).trim()
+            val name = obj.textOr("name", obj.textOr("角色名", obj.textOr("角色名称", ""))).trim()
             val aliasesRaw = obj.opt("aliases") ?: obj.opt("别名")
             val aliases = when (aliasesRaw) {
                 is JSONArray -> readStringList(aliasesRaw)
@@ -365,17 +365,17 @@ object CharacterCardImageCodec {
                 else -> emptyList()
             }.filter { !it.equals(name, ignoreCase = true) }.distinct().take(6)
 
-            val personaMain = obj.optString("persona", obj.optString("设定", obj.optString("角色设定", ""))).trim()
+            val personaMain = obj.textOr("persona", obj.textOr("设定", obj.textOr("角色设定", ""))).trim()
             val descFallback = listOf(
-                obj.optString("description", "").trim(),
-                obj.optString("personality", "").trim(),
-                obj.optString("scenario", "").trim(),
+                obj.textOr("description", "").trim(),
+                obj.textOr("personality", "").trim(),
+                obj.textOr("scenario", "").trim(),
             ).filter { it.isNotEmpty() }.joinToString("\n\n")
             val persona = personaMain.ifEmpty { descFallback }
 
-            val greeting = obj.optString(
+            val greeting = obj.textOr(
                 "openingGreeting",
-                obj.optString("opening_greeting", obj.optString("first_mes", obj.optString("开场白", "")))
+                obj.textOr("opening_greeting", obj.textOr("first_mes", obj.textOr("开场白", "")))
             ).trim()
 
             if (name.isEmpty() && persona.isEmpty()) return null
@@ -522,9 +522,9 @@ object CharacterCardImageCodec {
             }
         }
         for ((idx, obj) in items.withIndex()) {
-            val content = obj.optString("content", "").trim()
+            val content = obj.textOr("content", "").trim()
             if (content.isEmpty()) continue
-            val title = obj.optString("comment", obj.optString("name", "")).trim()
+            val title = obj.textOr("comment", obj.textOr("name", "")).trim()
                 .ifEmpty { "内嵌设定 ${idx + 1}" }
             val kws = (readStringList(obj.optJSONArray("keys")) +
                 readStringList(obj.optJSONArray("key")) +
@@ -580,7 +580,7 @@ object CharacterCardImageCodec {
         if (arr == null) return emptyList()
         val out = ArrayList<String>(arr.length())
         for (i in 0 until arr.length()) {
-            val s = arr.optString(i, "").trim()
+            val s = arr.textOr(i, "").trim()
             if (s.isNotEmpty()) out.add(s)
         }
         return out

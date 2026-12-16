@@ -69,6 +69,8 @@ internal class CompactionResponse {
     }
 }
 
+internal class StaleCompaction(message: String) : IllegalStateException(message)
+
 /** Optimistic comparison against the exact source and all previous commits in this batch.
  * Called on the UI dispatcher, so two concurrent model calls cannot publish over one another.
  */
@@ -77,17 +79,30 @@ internal class CompactionGuard(initial: ChatSession, private val purgeDisabled: 
     private var expected = initial.compactions.orEmpty()
     private val disabledAtStart = expected.filter { it.disabled == true }.mapTo(HashSet()) { it.id }
 
-    fun merge(latest: ChatSession?, target: CompactionTarget, span: CompactionSpan): ChatSession {
-        check(latest != null && latest.id == sessionId && latest.hasLoadedMessages) { "会话已切换，已保留原文" }
-        check(latest.compactions.orEmpty() == expected) { "记忆已被修改，已保留原文" }
+    fun requireCurrent(latest: ChatSession?, target: CompactionTarget): ChatSession {
+        if (latest == null || latest.id != sessionId || !latest.hasLoadedMessages)
+            throw StaleCompaction("会话已切换，已保留原文")
+        if (latest.compactions.orEmpty() != expected)
+            throw StaleCompaction("记忆已被修改，已保留原文")
         val rounds = ContextCompaction.contextRounds(latest.visibleMessages())
         val start = target.startRoundIndex
         val end = target.endRoundIndex
-        check(start >= 0 && end in start until rounds.size && rounds.subList(start, end + 1) == target.rounds &&
-            span.startMessageId == rounds[start].question.id && span.endMessageId == rounds[end].reply.id
-        ) { "原文已变更，已放弃过期摘要" }
+        if (start < 0 || end !in start until rounds.size || rounds.subList(start, end + 1) != target.rounds)
+            throw StaleCompaction("原文已变更，已放弃过期摘要")
+        return latest
+    }
+
+    fun merge(latest: ChatSession?, target: CompactionTarget, span: CompactionSpan): ChatSession {
+        val session = requireCurrent(latest, target)
+        val rounds = ContextCompaction.contextRounds(session.visibleMessages())
+        val start = target.startRoundIndex
+        val end = target.endRoundIndex
+        check(span.startMessageId == rounds[start].question.id && span.endMessageId == rounds[end].reply.id) {
+            "摘要与原文不匹配，已保留原文"
+        }
         val before = ContextCompaction.resolveActiveCompactions(rounds, expected)
-        check(before.none { it.startRoundIndex <= end && it.endRoundIndex >= start }) { "该段已被整理" }
+        if (before.any { it.startRoundIndex <= end && it.endRoundIndex >= start })
+            throw StaleCompaction("该段已被整理")
         val next = expected + span
         val active = ContextCompaction.resolveActiveCompactions(rounds, next)
         val index = active.indexOfFirst { it.span.id == span.id }
@@ -109,9 +124,9 @@ internal class CompactionGuard(initial: ChatSession, private val purgeDisabled: 
                 first <= last && (first..last).all { covered[it] }
             }
         } else next
-        return latest.copy(
+        return session.copy(
             compactions = expected,
-            compactionsUpdatedAt = maxOf(System.currentTimeMillis(), (latest.compactionsUpdatedAt ?: 0L) + 1L),
+            compactionsUpdatedAt = maxOf(System.currentTimeMillis(), (session.compactionsUpdatedAt ?: 0L) + 1L),
         )
     }
 }

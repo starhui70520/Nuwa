@@ -685,51 +685,26 @@ object CharacterCreationService {
             ${dialogueTranscript.takeLast(8_000)}
         """.trimIndent()
 
-        val rawJson = try {
-            val rankSecret = settings.rcRankaiApiKey.trim().ifEmpty { NuwaDefaults.RANKAI_FALLBACK_KEY }
-            collectSingleShotText(
-                aiClient = aiClient,
-                params = StreamChatParams(
-                    protocol = ApiProtocol.OPENAI,
-                    baseUrl = NuwaDefaults.RANKAI_BASE_URL,
-                    secret = rankSecret,
-                    useAccount = false,
-                    model = NuwaDefaults.RANKAI_MODEL,
-                    systemPrompt = systemPrompt,
-                    history = emptyList(),
-                    compactions = null,
-                    question = ChatMessage(role = "user", content = userPrompt),
-                    thinkingEnabled = false,
-                    searchEnabled = false,
-                    wantsTitle = false,
-                    omitExtendedFor1M = true,
-                    imageCap = 0,
-                )
+        if (!settings.hasActiveCredential || settings.effectiveSecret.isBlank()) return emptyList()
+        val rawJson = collectSingleShotText(
+            aiClient = aiClient,
+            params = StreamChatParams(
+                protocol = settings.effectiveProtocol,
+                baseUrl = settings.effectiveBaseUrl,
+                secret = settings.effectiveSecret,
+                useAccount = settings.isUsingDeepSeekAccount,
+                model = settings.effectiveModel(thinking = false),
+                systemPrompt = systemPrompt,
+                history = emptyList(),
+                compactions = null,
+                question = ChatMessage(role = "user", content = userPrompt),
+                thinkingEnabled = false,
+                searchEnabled = false,
+                wantsTitle = false,
+                omitExtendedFor1M = true,
+                imageCap = 0,
             )
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            if (!settings.hasActiveCredential) return emptyList()
-            collectSingleShotText(
-                aiClient = aiClient,
-                params = StreamChatParams(
-                    protocol = settings.effectiveProtocol,
-                    baseUrl = settings.effectiveBaseUrl,
-                    secret = settings.effectiveSecret,
-                    useAccount = settings.isUsingDeepSeekAccount,
-                    model = settings.effectiveModel(thinking = false),
-                    systemPrompt = systemPrompt,
-                    history = emptyList(),
-                    compactions = null,
-                    question = ChatMessage(role = "user", content = userPrompt),
-                    thinkingEnabled = false,
-                    searchEnabled = false,
-                    wantsTitle = false,
-                    omitExtendedFor1M = true,
-                    imageCap = 0,
-                )
-            )
-        }
+        )
 
         return parseMemoryMutationsJson(
             raw = rawJson,

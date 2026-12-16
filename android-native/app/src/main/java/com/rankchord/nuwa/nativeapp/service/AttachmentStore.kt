@@ -278,53 +278,11 @@ class AttachmentStore private constructor(private val appContext: Context, priva
         val ext = attachment.name.substringAfterLast('.', "").lowercase()
         val isKnownTextExt = ext.isNotEmpty() && ext in INLINE_TEXT_EXTS
         val safeCap = maxBytes.coerceIn(4_096L, MAX_INLINE_TEXT_FILE_BYTES).toInt()
-        // Never call file.readBytes() on multi-MB novel files! Stream-read only bounded slices.
-        val probeLen = minOf(fileLen, 4096L).toInt()
-        val probeBytes = ByteArray(probeLen)
-        val probeRead = runCatching {
-            FileInputStream(file).use { it.read(probeBytes) }
-        }.getOrDefault(-1)
-        if (probeRead <= 0) return null
-        for (i in 0 until probeRead) {
-            if (probeBytes[i] == 0.toByte()) return null
-        }
-        if (!isKnownTextExt && fileLen > safeCap) return null
-
-        val safeName = attachment.name.replace("\"", "'")
-        if (fileLen <= safeCap) {
-            val allBytes = runCatching {
-                FileInputStream(file).use { fis ->
-                    val buf = ByteArray(fileLen.toInt())
-                    var off = 0
-                    while (off < buf.size) {
-                        val n = fis.read(buf, off, buf.size - off)
-                        if (n <= 0) break
-                        off += n
-                    }
-                    if (off == buf.size) buf else buf.copyOf(off)
-                }
-            }.getOrNull() ?: return null
-            val text = runCatching { String(allBytes, Charsets.UTF_8) }.getOrNull() ?: return null
-            return "<attached_file name=\"$safeName\">\n$text\n</attached_file>"
-        }
-
-        // Giant novel / log text file (> maxBytes): safely extract head (70%) + tail (30%) without OOM
-        val headCap = (safeCap * 7) / 10
-        val tailCap = safeCap - headCap
-        val excerpt = runCatching {
-            java.io.RandomAccessFile(file, "r").use { raf ->
-                val headBuf = ByteArray(headCap)
-                val headN = raf.read(headBuf).coerceAtLeast(0)
-                val tailBuf = ByteArray(tailCap)
-                raf.seek((fileLen - tailCap).coerceAtLeast(0L))
-                val tailN = raf.read(tailBuf).coerceAtLeast(0)
-                val headStr = String(headBuf, 0, headN, Charsets.UTF_8)
-                val tailStr = String(tailBuf, 0, tailN, Charsets.UTF_8)
-                val sizeLabel = formatFileSize(fileLen)
-                "$headStr\n\n...[文件体积较大（共 $sizeLabel），中间部分已省略以确保流畅]...\n\n$tailStr"
-            }
-        }.getOrNull() ?: return null
-        return "<attached_file name=\"$safeName\" truncated=\"true\" total_bytes=\"$fileLen\">\n$excerpt\n</attached_file>"
+        val text = DocumentExcerpt.read(file, safeCap, safeCap, isKnownTextExt) ?: return null
+        val safeName = attachment.name.replace("&", "&amp;").replace("<", "&lt;")
+            .replace(">", "&gt;").replace("\"", "&quot;")
+        val extra = if (fileLen > safeCap) " truncated=\"true\" total_bytes=\"$fileLen\"" else ""
+        return "<attached_file name=\"$safeName\"$extra>\n$text\n</attached_file>"
     }
 
     /**
@@ -346,48 +304,7 @@ class AttachmentStore private constructor(private val appContext: Context, priva
         }
         val isKnownTextExt = ext.isNotEmpty() && ext in INLINE_TEXT_EXTS
         val byteCap = (maxChars.toLong() * 4L).coerceIn(4_096L, 64L * 1024L).toInt()
-        val probeLen = minOf(fileLen, 4_096L).toInt()
-        val probeBytes = ByteArray(probeLen)
-        val probeRead = runCatching {
-            FileInputStream(file).use { it.read(probeBytes) }
-        }.getOrDefault(-1)
-        if (probeRead <= 0) return null
-        for (i in 0 until probeRead) {
-            if (probeBytes[i] == 0.toByte()) return null
-        }
-        if (!isKnownTextExt && fileLen > byteCap) return null
-
-        val rawText = if (fileLen <= byteCap) {
-            runCatching {
-                FileInputStream(file).use { fis ->
-                    val buf = ByteArray(fileLen.toInt())
-                    var off = 0
-                    while (off < buf.size) {
-                        val n = fis.read(buf, off, buf.size - off)
-                        if (n <= 0) break
-                        off += n
-                    }
-                    String(buf, 0, off, Charsets.UTF_8)
-                }
-            }.getOrNull()
-        } else {
-            val headBytes = (byteCap * 7) / 10
-            val tailBytes = byteCap - headBytes
-            runCatching {
-                java.io.RandomAccessFile(file, "r").use { raf ->
-                    val headBuf = ByteArray(headBytes)
-                    val headN = raf.read(headBuf).coerceAtLeast(0)
-                    val tailBuf = ByteArray(tailBytes)
-                    raf.seek((fileLen - tailBytes).coerceAtLeast(0L))
-                    val tailN = raf.read(tailBuf).coerceAtLeast(0)
-                    val headStr = String(headBuf, 0, headN, Charsets.UTF_8)
-                    val tailStr = String(tailBuf, 0, tailN, Charsets.UTF_8)
-                    "$headStr\n...[中间内容已省略，原文件共 ${formatFileSize(fileLen)}]...\n$tailStr"
-                }
-            }.getOrNull()
-        }?.trim() ?: return null
-        if (rawText.isEmpty()) return null
-        return if (rawText.length <= maxChars) rawText else rawText.take(maxChars) + "\n...[已截断]"
+        return DocumentExcerpt.read(file, byteCap, maxChars, isKnownTextExt)
     }
 
     fun readImageAsDataUrl(attachment: FileAttachment, maxBytes: Int = MAX_OPENAI_INLINE_IMAGE_BYTES): String? {
@@ -671,7 +588,9 @@ class AttachmentStore private constructor(private val appContext: Context, priva
                 }
             }.getOrNull() ?: return null
             if (xmlBytes.isEmpty()) return null
-            return extractPlainTextFromWordXml(String(xmlBytes, Charsets.UTF_8), maxChars)
+            val text = extractPlainTextFromWordXml(String(xmlBytes, Charsets.UTF_8), MAX_DOCX_XML_BYTES)
+                ?: return null
+            return DocumentExcerpt.fit(text, maxChars)
         }
 
         internal fun extractPlainTextFromWordXml(xml: String, maxChars: Int = MAX_COMPACTION_EXTRACT_CHARS): String? {

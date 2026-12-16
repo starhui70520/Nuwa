@@ -54,6 +54,9 @@ data class ContextStats(
     val uncoveredRoundRanges: List<IntRange> = emptyList(),
     val carriedDocs: Int = 0,
     val carriedImages: Int = 0,
+    val omittedDocuments: Int = 0,
+    val omittedImages: Int = 0,
+    val oversizedRuleDocuments: Int = 0,
 )
 
 sealed class ProjectedContextItem {
@@ -121,7 +124,7 @@ object ContextCompaction {
     )
 
     private val CREATIVE_SCENE_REGEX = Regex(
-        """角色扮演|扮演|人设|世界观|小说|剧情|伏笔|口癖|第一章|第一卷|章节|主控|设定|修仙|穿越|重生|「[^」]{2,}」|『[^』]{2,}』|(?:他|她)[^。\n]{0,12}(?:说道|低声|轻笑|皱眉|冷声|问道)"""
+        """角色扮演|扮演|人设|世界观|小说|剧情|伏笔|口癖|第一章|第一卷|章节|主控|设定|修仙|穿越|重生|旁白|内心独白|叙事视角|续写|文学创作|散文|独白|对手戏|以.{1,12}的口吻|情感陪伴|陪我说说话|抱抱我|别离开我|陪在我身边|「[^」]{2,}」|『[^』]{2,}』|(?:他|她)[^。\n]{0,12}(?:说道|低声|轻笑|皱眉|冷声|问道)"""
     )
     private val KEYWORDS_TAIL_REGEX = Regex("""\n*<!--\s*KEYWORDS:\s*([^\n]+?)\s*-->\s*$""", RegexOption.IGNORE_CASE)
     private val RECALL_INTENT_REGEX = Regex(
@@ -306,6 +309,7 @@ object ContextCompaction {
         visibleMessages: List<ChatMessage>,
         compactions: List<CompactionSpan>?,
         compactionsUpdatedAt: Long?,
+        resolveMissingSize: ((FileAttachment) -> Long?)? = null,
     ): ContextStats {
         val rounds = contextRounds(visibleMessages)
         val active = resolveActiveCompactions(rounds, compactions)
@@ -369,7 +373,8 @@ object ContextCompaction {
         // second pass. Those six turns are still recent, not failures from the prior pass.
         val olderRanges = uncoveredRanges(rounds.size, coveredFlags, PROTECTED_TAIL_ROUNDS)
         val olderOriginalRounds = olderRanges.sumOf { (start, end) -> end - start + 1 }
-        val carried = selectCarriedAttachmentsBySpan(rounds, active).values.flatten()
+        val inventory = MemoryInventory()
+        val carried = retainedFiles(rounds, active, resolveMissingSize, inventory).values.flatten()
         val canManual = manualRanges.any { (s, e) -> (e - s + 1) >= MANUAL_MIN_COMPACTABLE_ROUNDS }
 
         val autoRanges = uncoveredRanges(rounds.size, coveredFlags, PROTECTED_TAIL_ROUNDS)
@@ -406,6 +411,9 @@ object ContextCompaction {
             uncoveredRoundRanges = olderRanges.map { (start, end) -> (start + 1)..(end + 1) },
             carriedDocs = carried.count { !it.isImage },
             carriedImages = carried.count { it.isImage },
+            omittedDocuments = inventory.docs.size - carried.count { !it.isImage },
+            omittedImages = inventory.images.size - carried.count { it.isImage },
+            oversizedRuleDocuments = inventory.largeRules.size,
         )
     }
 
@@ -478,7 +486,20 @@ object ContextCompaction {
                 }
                 // Avoid stranding a 1-round orphan at tail of range
                 val remaining = rangeEnd - end
-                if (remaining == 1 && (end - cursor + 1) > MANUAL_MIN_COMPACTABLE_ROUNDS) {
+                if (!isAuto && remaining in 1..5 && end - cursor + 1 >= 8) {
+                    // Borrow from the preceding range only while both ranges remain within the
+                    // current limits. The protected recent turns are never part of this range.
+                    var rightTokens = (end + 1..rangeEnd).sumOf { estimateRoundTokens(rounds[it]) }
+                    val desired = (rangeEnd - cursor + 1) / 2
+                    while (rangeEnd - end < desired && end - cursor + 1 > MANUAL_MIN_COMPACTABLE_ROUNDS) {
+                        val moved = estimateRoundTokens(rounds[end])
+                        if (rightTokens.toLong() + moved > maxTokens) break
+                        rightTokens += moved
+                        tokens -= moved
+                        end--
+                    }
+                }
+                if (rangeEnd - end == 1 && (end - cursor + 1) > MANUAL_MIN_COMPACTABLE_ROUNDS) {
                     tokens -= estimateRoundTokens(rounds[end])
                     end -= 1
                 }
@@ -531,6 +552,7 @@ object ContextCompaction {
             title = makeSpanTitle(target.scene, target.startRoundIndex + 1, leftEnd + 1),
             originalTokensEstimate = leftRounds.sumOf { estimateRoundTokens(it) },
             previousSummaries = target.previousSummaries,
+            strippedPreviousSummaries = target.strippedPreviousSummaries,
         )
         val right = CompactionTarget(
             startRoundIndex = rightStart,
@@ -539,7 +561,8 @@ object ContextCompaction {
             scene = target.scene,
             title = makeSpanTitle(target.scene, rightStart + 1, target.endRoundIndex + 1),
             originalTokensEstimate = rightRounds.sumOf { estimateRoundTokens(it) },
-            previousSummaries = emptyList(),
+            previousSummaries = target.previousSummaries,
+            strippedPreviousSummaries = target.strippedPreviousSummaries,
         )
         return left to right
     }
@@ -556,7 +579,7 @@ object ContextCompaction {
         你是一位专业的小说编辑与剧情档案员，擅长为长篇写作与角色扮演整理高保真、低幻觉的记忆档案。
         你必须严格遵守以下规则：
         1. 忠实原文：严禁编造、脑补对话中未发生的事件、台词或心理活动。
-        2. 保留专有名词：所有人名、昵称、地名、组织、招式、道具、特定称呼与角色口癖必须原样保留。
+        2. 保留专有名词：所有人名、昵称、地名、组织、招式、道具、特定称呼与角色口癖必须原样保留。未明确的性别或关系保持未知，不根据名字猜测代词。
         3. 硬性规则零损耗：用户提出的任何格式规范、对话排版、环境/心理描写要求、字数或次数限制、人称视角、写作禁忌及附件中的规则，无论出现在开篇还是对话中途，必须逐条原样保留，严禁省略、合并或模糊概括。
         4. 增量不重复（硬性规则除外）：若提供了既有记忆，剧情与状态仅总结本次新增片段，不要重复抄写未变化剧情；但本段出现或重申的任何格式、篇幅、禁忌等硬性写作约束仍须完整保留。
         5. 直接输出记忆档案正文，不要输出任何开场白或元解释。
@@ -596,7 +619,7 @@ object ContextCompaction {
                         val extracted = runCatching { attachmentTextResolver(f) }.getOrNull()?.trim().orEmpty()
                         if (extracted.isNotEmpty()) {
                             val cap = min(MAX_COMPACTION_ATTACHMENT_CHARS_PER_FILE, remainingAttachmentBudget)
-                            val clamped = if (extracted.length <= cap) extracted else extracted.take(cap) + "\n...[已截断]"
+                            val clamped = DocumentExcerpt.fit(extracted, cap)
                             remainingAttachmentBudget = (remainingAttachmentBudget - clamped.length).coerceAtLeast(0)
                             add("【附带文档：《${f.name}》内容】\n$clamped")
                             continue
@@ -628,7 +651,7 @@ object ContextCompaction {
                 "（仅记录本段新增或变更的设定）"
             }
             """
-            请按以下结构输出整理后的记忆档案（无内容的条目可省略）：
+            只输出本段有依据的内容。明确规定的硬性约束保留原文，风格偏好用简短原句或例句记录语气，不要把示例和临时情节升级为永久指令。未提出硬性约束时省略第 0 节。
             ### 0. 硬性格式、篇幅与写作约束（逐条原样保留对话及附件中的对话格式、环境描写、字数/次数限制、视角与禁忌，无论首段或中途补发均禁止省略或改写）
             - ...
             ### 1. 核心设定与人设锚点$anchorHint
@@ -718,6 +741,12 @@ object ContextCompaction {
         return bytes <= MAX_CARRIED_RICH_DOC_BYTES
     }
 
+    private class MemoryInventory {
+        val docs = hashSetOf<String>()
+        val images = hashSetOf<String>()
+        val largeRules = hashSetOf<String>()
+    }
+
     /**
      * Deterministically selects bounded rule/reference attachments (files + images) from active
      * compacted spans. Keep selection independent of the tail. Suppress repeated references
@@ -727,6 +756,13 @@ object ContextCompaction {
         rounds: List<ContextRound>,
         active: List<ResolvedCompactionSpan>,
         resolveMissingSize: ((FileAttachment) -> Long?)? = null,
+    ): Map<Int, List<FileAttachment>> = retainedFiles(rounds, active, resolveMissingSize, null)
+
+    private fun retainedFiles(
+        rounds: List<ContextRound>,
+        active: List<ResolvedCompactionSpan>,
+        resolveMissingSize: ((FileAttachment) -> Long?)?,
+        inventory: MemoryInventory?,
     ): Map<Int, List<FileAttachment>> {
         if (active.isEmpty() || rounds.isEmpty()) return emptyMap()
         val dedupedDocs = LinkedHashMap<String, CarriedAttachmentCandidate>()
@@ -750,11 +786,17 @@ object ContextCompaction {
                     val f = files[fIdx]
                     if (f.excludeFromMemory) continue
                     val filePriority = if (RULE_ATTACHMENT_SIGNAL_REGEX.containsMatchIn(f.name)) 3 else roundPriority
-                    if (!f.isImage) {
+                    val key = attachmentDedupKey(f)
+                    if (f.isImage) {
+                        inventory?.images?.add(key)
+                    } else {
+                        inventory?.docs?.add(key)
                         val size = f.size.takeIf { it > 0L } ?: resolveMissingSize?.invoke(f) ?: continue
+                        if (filePriority >= 3 && size > MAX_CARRIED_RULE_TEXT_DOC_BYTES &&
+                            f.name.substringAfterLast('.', "").lowercase(Locale.ROOT) in PLAIN_TEXT_DOC_EXTS
+                        ) inventory?.largeRules?.add(key)
                         if (!isEligibleCarriedDoc(f, filePriority, size)) continue
                     }
-                    val key = attachmentDedupKey(f)
                     val map = if (f.isImage) dedupedImgs else dedupedDocs
                     val prev = map[key]
                     val mergedPriority = if (prev != null) max(prev.priority, filePriority) else filePriority
@@ -776,7 +818,16 @@ object ContextCompaction {
             .thenByDescending { it.roundIndex }
             .thenByDescending { it.fileOrder }
         val chosenDocs = dedupedDocs.values.sortedWith(rankComparator).take(MAX_CARRIED_COMPACTION_DOCS)
-        val chosenImgs = dedupedImgs.values.sortedWith(rankComparator).take(MAX_CARRIED_COMPACTION_IMAGES)
+        val images = dedupedImgs.values.sortedWith(rankComparator)
+        // Reserve one slot for an opening instruction when later images tie its priority.
+        // Duplicates still use their latest source. Casual photos cannot displace a rule.
+        val opening = images.filter { it.roundIndex < 3 && it.priority >= 2 }
+            .minWithOrNull(compareByDescending<CarriedAttachmentCandidate> { it.priority }
+                .thenBy { it.roundIndex }.thenBy { it.fileOrder })
+        val chosenImgs = images.take(MAX_CARRIED_COMPACTION_IMAGES).toMutableList()
+        if (opening != null && opening !in chosenImgs && opening.priority >= chosenImgs.last().priority) {
+            chosenImgs[chosenImgs.lastIndex] = opening
+        }
 
         val buckets = HashMap<Int, MutableList<CarriedAttachmentCandidate>>()
         for (c in chosenDocs) buckets.getOrPut(c.spanIndex) { mutableListOf() }.add(c)
@@ -795,13 +846,17 @@ object ContextCompaction {
         questionTokens: Int,
         projectedItems: List<ProjectedContextItem>,
     ): Boolean {
-        if (effectiveTokens + questionTokens >= PROACTIVE_1M_RELEASE_TOKEN_THRESHOLD) return false
+        if (effectiveTokens.toLong() + questionTokens >= PROACTIVE_1M_RELEASE_TOKEN_THRESHOLD) return false
         for (item in projectedItems) {
-            if (item is ProjectedContextItem.Compaction) {
-                if (item.carriedFiles.any { !it.isImage && it.size > MAX_CARRIED_PLAIN_TEXT_DOC_BYTES }) {
-                    return false
-                }
+            val files = when (item) {
+                is ProjectedContextItem.Compaction -> item.carriedFiles
+                is ProjectedContextItem.Round -> item.round.question.files
             }
+            // Encoded or compressed size cannot bound the extracted text of a rich document.
+            if (files.any { file ->
+                !file.isImage && (file.size !in 1L..MAX_CARRIED_PLAIN_TEXT_DOC_BYTES ||
+                    file.name.substringAfterLast('.', "").lowercase(Locale.ROOT) !in PLAIN_TEXT_DOC_EXTS)
+            }) return false
         }
         return true
     }
@@ -973,9 +1028,12 @@ object ContextCompaction {
 
         val coveredIndices = mutableListOf<Pair<Int, CompactionSpan>>()
         val coveredSet = HashSet<Int>()
-        val allKeywords = HashSet<String>()
+        val allKeywords = LinkedHashSet<String>()
         for (a in active) {
-            a.span.keywords.orEmpty().forEach { allKeywords.add(it.lowercase()) }
+            a.span.keywords.orEmpty().take(32).forEach {
+                val word = it.trim().lowercase()
+                if (word.length in 2..24 && word !in RECALL_STOP_WORDS) allKeywords.add(word)
+            }
             for (i in a.startRoundIndex..a.endRoundIndex) {
                 if (coveredSet.add(i)) {
                     coveredIndices.add(i to a.span)
@@ -998,7 +1056,7 @@ object ContextCompaction {
         }
         val tailLower = tailTextBuilder.toString().lowercase()
 
-        val terms = extractRecallTerms(query)
+        val terms = extractRecallTerms(query, allKeywords)
         if (terms.isEmpty()) return null
         val hasIntent = RECALL_INTENT_REGEX.containsMatchIn(query)
         val hitIndexKeyword = terms.any { it in allKeywords && it !in tailLower }
@@ -1071,9 +1129,26 @@ object ContextCompaction {
         return "$head\n$tail"
     }
 
-    private fun extractRecallTerms(rawQuery: String): List<String> {
+    private fun extractRecallTerms(rawQuery: String, keywords: Set<String>): List<String> {
         val query = sampleQueryForRecall(rawQuery)
+        val lower = query.lowercase()
         val out = LinkedHashSet<String>()
+        // Match complete indexed phrases before n-gram expansion consumes the term budget.
+        fun Char.wordPart() = this in 'a'..'z' || this in '0'..'9' || this == '_'
+        for (phrase in keywords) {
+            if (out.size >= MAX_RECALL_TERMS) break
+            var at = lower.indexOf(phrase)
+            while (at >= 0) {
+                val end = at + phrase.length
+                if ((!phrase.first().wordPart() || at == 0 || !lower[at - 1].wordPart()) &&
+                    (!phrase.last().wordPart() || end == lower.length || !lower[end].wordPart())
+                ) {
+                    out.add(phrase)
+                    break
+                }
+                at = lower.indexOf(phrase, at + 1)
+            }
+        }
         for (m in QUOTED_TERM_REGEX.findAll(query)) {
             if (out.size >= MAX_RECALL_TERMS) break
             val inner = m.groupValues[1].trim().lowercase()

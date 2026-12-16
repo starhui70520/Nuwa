@@ -50,6 +50,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -162,8 +163,8 @@ class MainActivity : ComponentActivity() {
             var pendingExportSheet by remember { mutableStateOf<Pair<Set<String>?, String>?>(null) }
             var pendingStudioExportSheet by remember { mutableStateOf(false) }
             var exportBusyMode by remember { mutableStateOf<String?>(null) }
-            var pendingSaveSourceFile by remember { mutableStateOf<File?>(null) }
-            var pendingCameraFile by remember { mutableStateOf<File?>(null) }
+            var pendingSaveName by rememberSaveable { mutableStateOf<String?>(null) }
+            var pendingCameraName by rememberSaveable { mutableStateOf<String?>(null) }
 
             // Activity Result Launchers
             val deepSeekAuthLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
@@ -202,20 +203,45 @@ class MainActivity : ComponentActivity() {
             }
 
             val createDocLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("*/*")) { uri ->
-                val src = pendingSaveSourceFile
-                pendingSaveSourceFile = null
-                if (uri != null && src != null) {
+                val privateBackup = pendingSaveName?.matches(Regex("""nuwa-private-[0-9a-f-]{36}\.zip""")) == true
+                val folder = File(cacheDir, if (privateBackup) "backups" else "exports")
+                val src = pendingSaveName?.let { File(folder, File(it).name) }
+                pendingSaveName = null
+                if (uri == null) {
+                    if (privateBackup) src?.delete()
+                } else if (src?.isFile == true) {
                     viewModel.copyFileToUri(src, uri) { ok ->
+                        if (privateBackup) src.delete()
                         viewModel.showToast(if (ok) "已保存到本机" else "保存失败，请重试")
                     }
+                } else {
+                    viewModel.showToast("导出暂存文件已失效，请重新导出")
                 }
             }
 
             val cameraLauncher = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { ok ->
-                val file = pendingCameraFile
-                pendingCameraFile = null
-                if (ok && file != null && file.exists()) {
+                val file = pendingCameraName?.let { File(File(cacheDir, "camera"), File(it).name) }
+                pendingCameraName = null
+                if (ok && file != null && file.isFile && file.length() > 0) {
                     viewModel.addCameraPhoto(file)
+                } else {
+                    file?.delete()
+                }
+            }
+
+            fun takeCameraPhoto() {
+                val dir = File(cacheDir, "camera")
+                var created: File? = null
+                try {
+                    check(dir.isDirectory || dir.mkdirs())
+                    val file = File.createTempFile("cap_", ".jpg", dir)
+                    created = file
+                    pendingCameraName = file.name
+                    cameraLauncher.launch(FileProvider.getUriForFile(this, "${packageName}.fileprovider", file))
+                } catch (_: Exception) {
+                    created?.delete()
+                    pendingCameraName = null
+                    viewModel.showToast("无法打开相机，请检查权限和可用空间")
                 }
             }
 
@@ -236,11 +262,7 @@ class MainActivity : ComponentActivity() {
 
             val cameraPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
                 if (granted) {
-                    val dir = File(cacheDir, "camera").apply { mkdirs() }
-                    val file = File(dir, "cap_${System.currentTimeMillis()}.jpg")
-                    pendingCameraFile = file
-                    val uri = FileProvider.getUriForFile(this, "${packageName}.fileprovider", file)
-                    cameraLauncher.launch(uri)
+                    takeCameraPhoto()
                 } else {
                     viewModel.showToast("需要相机权限才能拍照")
                 }
@@ -270,7 +292,7 @@ class MainActivity : ComponentActivity() {
                 val dir = File(cacheDir, "exports").apply { mkdirs() }
                 val f = File(dir, name)
                 f.writeBytes(bytes)
-                pendingSaveSourceFile = f
+                pendingSaveName = f.name
                 createDocLauncher.launch(name)
             }
 
@@ -356,11 +378,7 @@ class MainActivity : ComponentActivity() {
                         },
                         onPickCamera = {
                             if (ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
-                                val dir = File(cacheDir, "camera").apply { mkdirs() }
-                                val file = File(dir, "cap_${System.currentTimeMillis()}.jpg")
-                                pendingCameraFile = file
-                                val uri = FileProvider.getUriForFile(this@MainActivity, "${packageName}.fileprovider", file)
-                                cameraLauncher.launch(uri)
+                                takeCameraPhoto()
                             } else {
                                 cameraPermLauncher.launch(Manifest.permission.CAMERA)
                             }
@@ -507,6 +525,8 @@ class MainActivity : ComponentActivity() {
                     )
                 }
 
+                com.rankchord.nuwa.nativeapp.ui.screens.MemoryPermissionDialog(viewModel)
+
                 if (showSelectiveExport && state.activeSession != null && state.activeTimeline != null) {
                     val rounds = remember(state.activeTimeline) {
                         ContextCompaction.contextRounds(state.activeTimeline!!.messages)
@@ -530,7 +550,7 @@ class MainActivity : ComponentActivity() {
                             scope.launch {
                                 try {
                                     val (name, file) = viewModel.exportSelectedRoundsToTempFile(state.activeSession!!, picked, asMd)
-                                    pendingSaveSourceFile = file
+                                    pendingSaveName = file.name
                                     createDocLauncher.launch(name)
                                 } catch (e: Exception) {
                                     viewModel.showToast(e.message ?: "导出失败")
@@ -575,6 +595,21 @@ class MainActivity : ComponentActivity() {
                 }
 
                 pendingExportSheet?.let { (ids, title) ->
+                    fun saveZip(privateBackup: Boolean) {
+                        exportBusyMode = if (privateBackup) "backup" else "save"
+                        scope.launch {
+                            try {
+                                val (name, file) = viewModel.exportSessionsToTempZip(ids, localBackup = privateBackup)
+                                pendingExportSheet = null
+                                pendingSaveName = file.name
+                                createDocLauncher.launch(name)
+                            } catch (e: Exception) {
+                                viewModel.showToast(e.message ?: "导出失败")
+                            } finally {
+                                exportBusyMode = null
+                            }
+                        }
+                    }
                     ExportActionSheet(
                         title = title,
                         subtitle = if (ids == null) "将所有历史对话导出为标准 DeepSeek/Nuwa v3 ZIP 备份包" else "将所选对话导出为标准 ZIP 备份包",
@@ -595,21 +630,8 @@ class MainActivity : ComponentActivity() {
                                 }
                             }
                         },
-                        onSave = {
-                            exportBusyMode = "save"
-                            scope.launch {
-                                try {
-                                    val (name, file) = viewModel.exportSessionsToTempZip(ids)
-                                    pendingExportSheet = null
-                                    pendingSaveSourceFile = file
-                                    createDocLauncher.launch(name)
-                                } catch (e: Exception) {
-                                    viewModel.showToast(e.message ?: "导出失败")
-                                } finally {
-                                    exportBusyMode = null
-                                }
-                            }
-                        },
+                        onSave = { saveZip(false) },
+                        onLocalBackup = { saveZip(true) },
                         onDismiss = { pendingExportSheet = null },
                     )
                 }
@@ -641,7 +663,7 @@ class MainActivity : ComponentActivity() {
                                 try {
                                     val (name, file) = viewModel.exportAllStudioDataToTempJson()
                                     pendingStudioExportSheet = false
-                                    pendingSaveSourceFile = file
+                                    pendingSaveName = file.name
                                     createDocLauncher.launch(name)
                                 } catch (e: Exception) {
                                     viewModel.showToast(e.message ?: "导出角色与世界书失败")
@@ -657,9 +679,10 @@ class MainActivity : ComponentActivity() {
                 state.pendingIncomingFile?.let { req ->
                     IncomingFileActionSheet(
                         request = req,
-                        onAttachToChat = viewModel::acceptPendingIncomingAsChatAttachment,
-                        onImportHistory = viewModel::acceptPendingIncomingAsImport,
-                        onDismiss = viewModel::dismissPendingIncomingFile,
+                        locale = state.settings.locale,
+                        onAttachToChat = { viewModel.acceptPendingIncomingAsChatAttachment(req) },
+                        onImportHistory = { viewModel.acceptPendingIncomingAsImport(req) },
+                        onDismiss = { viewModel.dismissPendingIncomingFile(req) },
                     )
                 }
 

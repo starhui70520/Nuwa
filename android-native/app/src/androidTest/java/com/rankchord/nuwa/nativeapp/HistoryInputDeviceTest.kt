@@ -15,6 +15,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
+import org.junit.Assert.assertNull
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.File
@@ -47,9 +48,10 @@ class HistoryInputDeviceTest {
         }
         val sessionId = UUID.randomUUID().toString()
         val raw = """[{"id":"$sessionId","title":"导入清理","mapping":{"msg":{"message":{"id":1,"role":"USER","fragments":[{"type":"REQUEST","content":"春山暮雨"}]}}}}]"""
-        val first = File.createTempFile("nuwa-origin-", ".json", app.cacheDir).apply { writeText(raw) }
-        val second = File.createTempFile("nuwa-origin-", ".json", app.cacheDir).apply { writeText(raw) }
-        val invalid = File.createTempFile("nuwa-origin-", ".zip", app.cacheDir).apply { writeText("broken archive") }
+        val exports = File(app.cacheDir, "exports").apply { mkdirs() }
+        val first = File.createTempFile("nuwa-origin-", ".json", exports).apply { writeText(raw) }
+        val second = File.createTempFile("nuwa-origin-", ".json", exports).apply { writeText(raw) }
+        val invalid = File.createTempFile("nuwa-origin-", ".zip", exports).apply { writeText("broken archive") }
         val owner = ViewModelStore()
         lateinit var model: ChatViewModel
         try {
@@ -58,15 +60,27 @@ class HistoryInputDeviceTest {
             }
             waitFor("initial catalog") { model.uiState.value.historyLoaded }
             val count = model.uiState.value.sessionCount
-            runner.runOnMainSync { model.handleIncomingExternalUri(uri(first), initial = true) }
-            waitFor("first provider") { model.uiState.value.pendingIncomingFile?.fileName == first.name }
-            val oldCopy = copies().single()
+            // Actual external ingress rejects a URI referring to the app's own provider.
             runner.runOnMainSync {
-                model.handleIncomingExternalUri(uri(first), initial = true)
-                model.handleIncomingExternalUri(uri(second))
+                model.handleIncomingExternalUri(uri(first))
+                assertNull(model.uiState.value.pendingIncomingFile)
             }
-            waitFor("replace") { model.uiState.value.pendingIncomingFile?.fileName == second.name && !oldCopy.exists() }
-            val pending = copies().single()
+            // Use our test FileProvider to exercise metadata and the trusted handoff locally.
+            runner.runOnMainSync { model.offerIncomingFile(uri(first), initial = true) }
+            waitFor("first provider") { model.uiState.value.pendingIncomingFile?.fileName == first.name }
+            val old = model.uiState.value.pendingIncomingFile!!
+            assertTrue(copies().isEmpty())
+            runner.runOnMainSync {
+                model.offerIncomingFile(uri(first), initial = true)
+                model.offerIncomingFile(uri(second))
+            }
+            waitFor("replace") { model.uiState.value.pendingIncomingFile?.fileName == second.name && copies().isEmpty() }
+            val pending = model.uiState.value.pendingIncomingFile!!
+            runner.runOnMainSync {
+                model.acceptPendingIncomingAsImport(old)
+                assertEquals(pending, model.uiState.value.pendingIncomingFile)
+            }
+            assertTrue(copies().isEmpty())
             runner.runOnMainSync {
                 // create() takes this monitor on the IO dispatcher. Keep the picker in flight
                 // while the second handoff runs, even if the malformed input takes only a
@@ -76,10 +90,10 @@ class HistoryInputDeviceTest {
                     assertTrue("picker did not reserve the import", model.uiState.value.importingHistory)
                     model.acceptPendingIncomingAsImport()
                     assertEquals(second.name, model.uiState.value.pendingIncomingFile?.fileName)
-                    assertTrue(pending.isFile)
+                    assertTrue(copies().isEmpty())
                 }
             }
-            waitFor("failed picker cleanup") { !model.uiState.value.importingHistory && copies() == listOf(pending) }
+            waitFor("failed picker cleanup") { !model.uiState.value.importingHistory && copies().isEmpty() }
             assertEquals(count, model.uiState.value.sessionCount)
             runner.runOnMainSync { model.acceptPendingIncomingAsImport() }
             waitFor("import") {
@@ -90,11 +104,11 @@ class HistoryInputDeviceTest {
             runner.runOnMainSync { model.importFromUri(uri(first)) }
             waitFor("repeat import") { !model.uiState.value.importingHistory && copies().isEmpty() }
             assertEquals(count + 1, model.uiState.value.sessionCount)
-            runner.runOnMainSync { model.handleIncomingExternalUri(uri(first)) }
+            runner.runOnMainSync { model.offerIncomingFile(uri(first)) }
             waitFor("dismissable input") { model.uiState.value.pendingIncomingFile != null }
             runner.runOnMainSync { model.dismissPendingIncomingFile() }
             assertTrue(copies().isEmpty())
-            runner.runOnMainSync { model.handleIncomingExternalUri(uri(second)) }
+            runner.runOnMainSync { model.offerIncomingFile(uri(second)) }
             waitFor("pending on close") { model.uiState.value.pendingIncomingFile != null }
             runner.runOnMainSync { owner.clear() }
             assertTrue(copies().isEmpty())

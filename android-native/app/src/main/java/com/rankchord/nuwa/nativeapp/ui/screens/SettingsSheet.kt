@@ -1,5 +1,6 @@
 package com.rankchord.nuwa.nativeapp.ui.screens
 
+import com.rankchord.nuwa.nativeapp.viewmodel.MemoryAccess
 import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.BackHandler
@@ -778,6 +779,30 @@ fun SettingsScreenDialog(
                                     else viewModel.setGlobalAutoCompact(false)
                                 },
                             )
+                            if (s.hasActiveCredential && !s.isUsingRankAIFree) {
+                                SettingsRowDivider()
+                                SettingsSwitchRow(
+                                    icon = if (classicUi) ClassicWebViewIcons.DocOutline18 else Icons.Rounded.Description,
+                                    title = if (locale == AppLocale.EN_US) "Allow automatic summaries via RankAI" else "允许使用 RankAI 自动压缩",
+                                    subtitle = if (locale == AppLocale.EN_US)
+                                        "Share dialogue, previous summaries and document excerpts from this channel, including character chats. Nuwa pays for summaries."
+                                    else "允许将当前渠道的对话、前序摘要和文档摘录发给 RankAI，包含角色会话。压缩由平台付费。关闭后仍可单次确认。",
+                                    checked = MemoryAccess.allowsSummary(s),
+                                    onCheckedChange = { enabled -> viewModel.updateSettings { MemoryAccess.setSummary(it, enabled) } },
+                                )
+                            }
+                            if (s.hasActiveCredential) {
+                                SettingsRowDivider()
+                                SettingsSwitchRow(
+                                    icon = if (classicUi) ClassicWebViewIcons.DocOutline18 else Icons.Rounded.Description,
+                                    title = if (locale == AppLocale.EN_US) "Extract character memories automatically" else "自动提炼角色记忆",
+                                    subtitle = if (locale == AppLocale.EN_US)
+                                        "Send profile, memories and dialogue to this model. May consume personal balance or quota."
+                                    else "将角色信息、已有记忆和对话片段发送到当前模型，可能消耗个人余额或额度。",
+                                    checked = MemoryAccess.allowsExtraction(s),
+                                    onCheckedChange = { enabled -> viewModel.updateSettings { MemoryAccess.setExtraction(it, enabled) } },
+                                )
+                            }
                         }
 
                         // Group 3: Voice
@@ -1880,7 +1905,7 @@ private fun DataManagementSubpage(
                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                     Text("自动上下文压缩", fontSize = 15.5.sp, fontWeight = FontWeight.Medium, color = palette.labelPrimary)
                     Text(
-                        text = if (state.settings.autoCompactEnabled) "已允许按会话自动压缩（仅开启开关的对话会触发）" else "已全局关闭，所有对话均不会自动压缩记忆",
+                        text = if (state.settings.autoCompactEnabled) "已允许按会话自动压缩（仅开启开关的对话会触发）" else "已关闭普通会话自动压缩，角色会话遵循所属渠道的授权",
                         fontSize = 12.5.sp,
                         color = palette.labelTertiary,
                     )
