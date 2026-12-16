@@ -1,0 +1,14 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+    <uses-permission android:name="android.permission.INTERNET" tools:node="remove" />
+    <application
+        android:allowBackup="false"
+        android:largeHeap="false"
+        tools:replace="android:allowBackup,android:largeHeap">
+        <!-- Only the offline debug lab variant can interrupt this secondary process. -->
+        <service
+            android:name=".data.ImportRecoveryProcess"
+            android:exported="false"
+            android:process=":recovery_lab" />
+    </application>
+</manifest>

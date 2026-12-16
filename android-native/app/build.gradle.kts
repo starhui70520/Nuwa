@@ -31,8 +31,10 @@ android {
     // Both the instrumentation target and its minified cold-start build stay
     // offline, without largeHeap, backups or access to release signing keys.
     if (scaleLab) {
-        for (variant in listOf("debug", "release")) {
-            sourceSets.getByName(variant).manifest.srcFile("src/scaleLab/AndroidManifest.xml")
+        sourceSets.getByName("release").manifest.srcFile("src/scaleLab/AndroidManifest.xml")
+        sourceSets.getByName("debug").apply {
+            manifest.srcFile("src/scaleLab/debug/AndroidManifest.xml")
+            java.srcDir("src/scaleLab/debug/java")
         }
     }
 
