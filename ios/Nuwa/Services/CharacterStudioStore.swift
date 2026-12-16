@@ -19,6 +19,52 @@ final class CharacterStudioStore: ObservableObject {
     let knowledgeDb: KnowledgeDatabase
     private let ioQueue = DispatchQueue(label: "com.rankchord.nuwa.studio.io", qos: .userInitiated)
     private var lastAutoExtractMsgCount: [String: Int] = [:]
+    var onWriteFailure: ((String) -> Void)?
+    private var removedSessionIds = Set<String>()
+    private typealias BindingSnapshot = (
+        characters: [CharacterCard], groups: [CreationGroup], worldbook: [String: [WorldbookEntry]],
+        bindings: [String: SessionCreationBinding]
+    )
+    private var initialLoad: Task<Void, Never>?
+    private(set) var bindingsAvailable = false
+
+    /// The serial queue decides commit order. Only publish successful writes, in that order.
+    private func submit(
+        _ write: @escaping @Sendable (KnowledgeDatabase) throws -> Void,
+        onCommit: @escaping @MainActor () -> Void
+    ) {
+        guard !NuwaUITestMode.isStressTestEnabled else { onCommit(); return }
+        let db = knowledgeDb
+        ioQueue.async { [weak self] in
+            let result = Result { try write(db) }
+            DispatchQueue.main.async { [weak self] in
+                switch result {
+                case .success: onCommit()
+                case .failure(let error as KnowledgeDatabase.ExtractionSourceChanged):
+                    self?.onWriteFailure?(error.localizedDescription)
+                case .failure: self?.onWriteFailure?("创作数据未保存，请检查存储空间后重试")
+                }
+            }
+        }
+    }
+
+    private func onDatabase<T: Sendable>(
+        publishing: (@MainActor (T) -> Void)? = nil,
+        _ operation: @escaping @Sendable (KnowledgeDatabase) throws -> T
+    ) async throws -> T {
+        let db = knowledgeDb
+        return try await withCheckedThrowingContinuation { continuation in
+            ioQueue.async {
+                let result = Result { try operation(db) }
+                // Publish in queue order before resuming the caller. Otherwise a subsequent
+                // successful edit could be overwritten by a delayed snapshot continuation.
+                DispatchQueue.main.async {
+                    if case .success(let value) = result { publishing?(value) }
+                    continuation.resume(with: result)
+                }
+            }
+        }
+    }
 
     nonisolated static var avatarsDirectory: URL {
         let fm = FileManager.default
@@ -37,23 +83,34 @@ final class CharacterStudioStore: ObservableObject {
         if NuwaUITestMode.isStressTestEnabled {
             // Keep clean empty Studio start in stress mode so default 50k session drawer stays above the fold;
             // UI tests can create/verify characters & projects live in-memory without touching disk.
+            bindingsAvailable = true
             return
         }
-        let db = knowledgeDb
-        ioQueue.async { [weak self] in
-            let chars = db.loadAllCharacters()
-            let groups = db.loadAllCreationGroups()
-            let loreMap = db.loadAllWorldbookEntriesByGroup()
-            let bindings = db.loadAllSessionBindings()
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.characters = chars
-                self.creationGroups = groups
-                self.worldbookByGroupId = loreMap
-                self.bindingsBySessionId = bindings
-                self.studioRevision &+= 1
+        initialLoad = Task { [weak self] in
+            guard let self else { return }
+            do {
+                _ = try await onDatabase(publishing: { [weak self] (snapshot: BindingSnapshot) in
+                    guard let self else { return }
+                    self.characters = snapshot.characters
+                    self.creationGroups = snapshot.groups
+                    self.worldbookByGroupId = snapshot.worldbook
+                    self.bindingsBySessionId = snapshot.bindings.filter { !self.removedSessionIds.contains($0.key) }
+                    self.bindingsAvailable = true
+                    self.studioRevision &+= 1
+                }) { db in
+                    let bindings = try db.loadAllSessionBindings()
+                    return (db.loadAllCharacters(), db.loadAllCreationGroups(),
+                            db.loadAllWorldbookEntriesByGroup(), bindings)
+                }
+            } catch {
+                bindingsAvailable = false
+                onWriteFailure?("创作数据读取失败，请检查存储空间后重试")
             }
         }
+    }
+
+    func waitForInitialLoad() async {
+        await initialLoad?.value
     }
 
     func flushWal() {
@@ -87,6 +144,24 @@ final class CharacterStudioStore: ObservableObject {
         activeBinding(for: sessionId)?.mode == .characterChat
     }
 
+    func cast(for group: CreationGroup) -> [CharacterCard] {
+        // An explicitly limited roster with missing cards must not expand to the entire library.
+        group.characterIds.isEmpty ? characters : group.characterIds.compactMap { characterById($0) }
+    }
+
+    /// An empty result from a failed read must never downgrade a project to plain chat.
+    func canResolveRole(for sessionId: UUID?) -> Bool {
+        guard bindingsAvailable else { return sessionId == nil && pendingNewSessionBinding == nil }
+        guard let role = activeBinding(for: sessionId) else { return true }
+        switch role.mode {
+        case .creationSession:
+            return groupById(role.groupId) != nil
+        case .characterChat:
+            return characterById(role.characterId) != nil
+                && ((role.groupId ?? "").isEmpty || groupById(role.groupId) != nil)
+        }
+    }
+
     func existingCharacterSessionId(for characterId: String, catalog: [SessionSummaryItem]) -> UUID? {
         let validById = Dictionary(uniqueKeysWithValues: catalog.map { ($0.id.uuidString, $0) })
         let candidates = bindingsBySessionId.values.filter {
@@ -100,16 +175,28 @@ final class CharacterStudioStore: ObservableObject {
         return best.flatMap { UUID(uuidString: $0.sessionId) }
     }
 
-    func bindNewSession(_ sessionId: UUID, from pending: SessionCreationBinding) {
-        var bound = pending
+    /// A branch inherits its role and visibility, never the source's per-message invocation log.
+    /// Do not consume the unrelated new-chat selection when creating a branch.
+    func persistBinding(_ sessionId: UUID, from source: SessionCreationBinding) async throws -> SessionCreationBinding {
+        var bound = source
         bound.sessionId = sessionId.uuidString
         bound.createdAt = Int64(Date().timeIntervalSince1970 * 1000)
-        bindingsBySessionId[bound.sessionId] = bound
-        pendingNewSessionBinding = nil
+        let snapshot = bound
+        if !NuwaUITestMode.isStressTestEnabled {
+            try await onDatabase { try $0.saveSessionBinding(snapshot) }
+        }
+        return bound
+    }
+
+    func publishBinding(_ binding: SessionCreationBinding, consumePending: Bool) {
+        removedSessionIds.remove(binding.sessionId)
+        bindingsBySessionId[binding.sessionId] = binding
+        if consumePending { pendingNewSessionBinding = nil }
         studioRevision &+= 1
-        guard !NuwaUITestMode.isStressTestEnabled else { return }
-        let db = knowledgeDb
-        ioQueue.async { db.saveSessionBinding(bound) }
+    }
+
+    func discardUnusedBinding(_ binding: SessionCreationBinding) {
+        submit({ try $0.deleteSessionBindings([binding.sessionId]) }, onCommit: {})
     }
 
     func setPendingCharacterChat(characterId: String) {
@@ -147,7 +234,7 @@ final class CharacterStudioStore: ObservableObject {
             let map = db.loadCharacterCalls(sessionId: sid)
             guard !map.isEmpty else { return }
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, !self.removedSessionIds.contains(sid) else { return }
                 for (msgId, records) in map {
                     self.invocationsByMessageId[msgId] = records
                 }
@@ -156,24 +243,48 @@ final class CharacterStudioStore: ObservableObject {
     }
 
     func publishInvocations(messageId: String, records: [CharacterInvocationRecord], persist: CharacterInvocationRecord? = nil) {
+        if let sid = persist?.sessionId ?? records.first?.sessionId, removedSessionIds.contains(sid) { return }
         invocationsByMessageId[messageId] = records
-        if let persist, !NuwaUITestMode.isStressTestEnabled {
-            let db = knowledgeDb
-            ioQueue.async { db.upsertCharacterCall(persist) }
+        if let persist { submit({ try $0.upsertCharacterCall(persist) }, onCommit: {}) }
+    }
+
+    func stopInvocations(for messageId: UUID) {
+        let key = messageId.uuidString
+        guard var records = invocationsByMessageId[key] else { return }
+        for index in records.indices where records[index].status == .streaming {
+            records[index].status = .error
+            records[index].characterReply = "已停止角色调用"
+            publishInvocations(messageId: key, records: records, persist: records[index])
         }
     }
 
-    func handleSessionDeleted(_ sessionId: UUID) {
-        let sid = sessionId.uuidString
-        bindingsBySessionId.removeValue(forKey: sid)
-        lastAutoExtractMsgCount.removeValue(forKey: sid)
+    func forgetSessions(_ ids: Set<UUID>) {
+        let keys = Set(ids.map(\.uuidString))
+        removedSessionIds.formUnion(keys)
+        bindingsBySessionId = bindingsBySessionId.filter { !keys.contains($0.key) }
+        lastAutoExtractMsgCount = lastAutoExtractMsgCount.filter { !keys.contains($0.key) }
         invocationsByMessageId = invocationsByMessageId.filter { _, list in
-            list.first?.sessionId != sid
+            !list.contains { keys.contains($0.sessionId) }
         }
         studioRevision &+= 1
-        guard !NuwaUITestMode.isStressTestEnabled else { return }
-        let db = knowledgeDb
-        ioQueue.async { db.deleteSessionBinding(sessionId: sid) }
+    }
+
+    /// Ordered after queued invocation writes, including writes pending when a session was deleted.
+    func removePersistedSessions(_ ids: Set<UUID>, clearAll: Bool = false) async throws {
+        guard !NuwaUITestMode.isStressTestEnabled, clearAll || !ids.isEmpty else { return }
+        let keys = Set(ids.map(\.uuidString))
+        if clearAll {
+            removedSessionIds.formUnion(bindingsBySessionId.keys)
+            bindingsBySessionId.removeAll()
+            invocationsByMessageId.removeAll()
+            lastAutoExtractMsgCount.removeAll()
+            studioRevision &+= 1
+        }
+        try await onDatabase { try $0.deleteSessionBindings(keys, clearAll: clearAll) }
+    }
+
+    func allowImportedSessions(_ ids: Set<UUID>) {
+        removedSessionIds.subtract(ids.map(\.uuidString))
     }
 
     // MARK: - Character CRUD
@@ -184,14 +295,14 @@ final class CharacterStudioStore: ObservableObject {
         embeddedWorldbook: [WorldbookEntry] = [],
         embeddedWorldbookName: String = "",
         onToast: ((String) -> Void)? = nil
-    ) {
+    ) async throws {
+        await waitForInitialLoad()
         var updated = card
         updated.updatedAt = Int64(Date().timeIntervalSince1970 * 1000)
-
-        if let idx = characters.firstIndex(where: { $0.id == updated.id }) {
-            characters[idx] = updated
-        } else {
-            characters.insert(updated, at: 0)
+        // Existing memories are edited independently. Their pending database writes
+        // may already be ahead of the form snapshot captured on the main actor.
+        if let existing = characterById(card.id) {
+            updated.memories = NuwaUITestMode.isStressTestEnabled ? existing.memories : []
         }
 
         var groupToSave: CreationGroup?
@@ -200,7 +311,6 @@ final class CharacterStudioStore: ObservableObject {
             if !g.characterIds.contains(updated.id) {
                 g.characterIds.append(updated.id)
                 g.updatedAt = updated.updatedAt
-                creationGroups[gIdx] = g
                 groupToSave = g
             }
         }
@@ -224,7 +334,6 @@ final class CharacterStudioStore: ObservableObject {
                     createdAt: updated.updatedAt,
                     updatedAt: updated.updatedAt
                 )
-                creationGroups.insert(grp, at: 0)
                 newLoreGroup = grp
                 targetGid = gid
             }
@@ -233,24 +342,13 @@ final class CharacterStudioStore: ObservableObject {
                 e.groupId = targetGid
                 return e
             }
-            worldbookByGroupId[targetGid, default: []].append(contentsOf: loreToSave)
         }
 
-        studioRevision &+= 1
-        let hasNewMemories = !updated.memories.isEmpty
-        if !NuwaUITestMode.isStressTestEnabled {
-            let db = knowledgeDb
-            let cardSnap = updated
-            let gSnap = groupToSave
-            let nlGroup = newLoreGroup
-            let lSnap = loreToSave
-            ioQueue.async {
-                db.upsertCharacter(cardSnap, syncMemories: hasNewMemories)
-                if let gSnap { db.upsertCreationGroup(gSnap) }
-                if let nlGroup { db.upsertCreationGroup(nlGroup) }
-                for e in lSnap { db.upsertWorldbookEntry(e) }
-            }
-        }
+        try await applyImportedStudioPayload(StudioPackagePayload(
+            groups: [groupToSave, newLoreGroup].compactMap { $0 },
+            characters: [updated],
+            worldbook: loreToSave
+        ))
         if !loreToSave.isEmpty {
             onToast?("已保存角色「\(updated.name)」并导入 \(loreToSave.count) 条内嵌世界书")
         } else {
@@ -263,33 +361,44 @@ final class CharacterStudioStore: ObservableObject {
             .filter { $0.mode == .characterChat && $0.characterId == characterId }
             .compactMap { UUID(uuidString: $0.sessionId) }
 
-        characters.removeAll { $0.id == characterId }
-        for i in creationGroups.indices {
-            creationGroups[i].characterIds.removeAll { $0 == characterId }
-        }
-        bindingsBySessionId = bindingsBySessionId.filter { $0.value.characterId != characterId }
-        if pendingNewSessionBinding?.characterId == characterId {
-            pendingNewSessionBinding = nil
-        }
-        studioRevision &+= 1
-
-        if !NuwaUITestMode.isStressTestEnabled {
-            let db = knowledgeDb
-            ioQueue.async { db.deleteCharacter(characterId: characterId) }
-        }
-        for sid in boundSessionIds {
-            onDeleteBoundSession?(sid)
+        submit({ try $0.deleteCharacter(characterId: characterId) }) { [self] in
+            characters.removeAll { $0.id == characterId }
+            for i in creationGroups.indices { creationGroups[i].characterIds.removeAll { $0 == characterId } }
+            bindingsBySessionId = bindingsBySessionId.filter { $0.value.characterId != characterId }
+            if pendingNewSessionBinding?.characterId == characterId { pendingNewSessionBinding = nil }
+            studioRevision &+= 1
+            for sid in boundSessionIds { onDeleteBoundSession?(sid) }
         }
     }
 
     // MARK: - Memory CRUD & Auto-Extraction
 
-    func saveCharacterMemory(_ memory: CharacterMemoryEntry) {
-        var entry = memory
-        entry.slotKey = CharacterCreationService.normalizeSlotKey(entry.slotKey)
-        if !entry.slotKey.isEmpty { entry.isPinned = false }
-        entry.updatedAt = Int64(Date().timeIntervalSince1970 * 1000)
+    func saveCharacterMemory(_ memory: CharacterMemoryEntry, onCommit: (() -> Void)? = nil) {
+        saveMemories([memory], onCommit: onCommit)
+    }
 
+    private func saveMemories(
+        _ items: [CharacterMemoryEntry],
+        source: KnowledgeDatabase.ExtractionSource? = nil,
+        onCommit: (() -> Void)? = nil
+    ) {
+        let entries = items.map { memory -> CharacterMemoryEntry in
+            var entry = memory
+            entry.content = entry.content.trimmingCharacters(in: .whitespacesAndNewlines)
+            entry.slotKey = CharacterCreationService.normalizeSlotKey(entry.slotKey)
+            if !entry.slotKey.isEmpty { entry.isPinned = false }
+            entry.updatedAt = Int64(Date().timeIntervalSince1970 * 1000)
+            return entry
+        }
+        submit({ try $0.upsertCharacterMemories(entries, source: source) }) { [self] in
+            for entry in entries { applyMemory(entry) }
+            studioRevision &+= 1
+            onCommit?()
+        }
+    }
+
+    private func applyMemory(_ memory: CharacterMemoryEntry) {
+        var entry = memory
         if let cIdx = characters.firstIndex(where: { $0.id == entry.characterId }) {
             var mems = characters[cIdx].memories
             if !entry.slotKey.isEmpty,
@@ -306,21 +415,15 @@ final class CharacterStudioStore: ObservableObject {
                 return $0.updatedAt > $1.updatedAt
             }
         }
-        studioRevision &+= 1
-        guard !NuwaUITestMode.isStressTestEnabled else { return }
-        let db = knowledgeDb
-        let snap = entry
-        ioQueue.async { db.upsertCharacterMemory(snap) }
     }
 
     func deleteCharacterMemory(characterId: String, memoryId: String) {
-        if let cIdx = characters.firstIndex(where: { $0.id == characterId }) {
-            characters[cIdx].memories.removeAll { $0.id == memoryId }
+        submit({ try $0.deleteCharacterMemory(memoryId: memoryId) }) { [self] in
+            if let cIdx = characters.firstIndex(where: { $0.id == characterId }) {
+                characters[cIdx].memories.removeAll { $0.id == memoryId }
+            }
+            studioRevision &+= 1
         }
-        studioRevision &+= 1
-        guard !NuwaUITestMode.isStressTestEnabled else { return }
-        let db = knowledgeDb
-        ioQueue.async { db.deleteCharacterMemory(memoryId: memoryId) }
     }
 
     func extractCharacterMemories(
@@ -331,8 +434,10 @@ final class CharacterStudioStore: ObservableObject {
         onToast: @escaping (String) -> Void
     ) {
         guard extractingMemoryCharacterId == nil,
-              let card = characterById(characterId)
+              let card = characterById(characterId),
+              let sourceSessionId, bindingsAvailable, !removedSessionIds.contains(sourceSessionId)
         else { return }
+        let binding = bindingsBySessionId[sourceSessionId]
         let trimmed = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             onToast("当前会话暂无可提炼的对话内容")
@@ -354,8 +459,14 @@ final class CharacterStudioStore: ObservableObject {
                     if mutations.isEmpty {
                         onToast("近期对话暂无需要新增或变更的关键记忆")
                     } else {
-                        for m in mutations { self.saveCharacterMemory(m) }
-                        onToast("已为「\(card.name)」沉淀/更新 \(mutations.count) 条记忆")
+                        guard !self.removedSessionIds.contains(sourceSessionId),
+                              self.bindingsBySessionId[sourceSessionId] == binding, self.characterById(card.id) == card else {
+                            onToast(KnowledgeDatabase.ExtractionSourceChanged().localizedDescription)
+                            return
+                        }
+                        self.saveMemories(mutations, source: .init(card: card, binding: binding)) {
+                            onToast("已为「\(card.name)」沉淀/更新 \(mutations.count) 条记忆")
+                        }
                     }
                 }
             } catch {
@@ -383,7 +494,7 @@ final class CharacterStudioStore: ObservableObject {
               extractingMemoryCharacterId == nil
         else { return }
 
-        let settled = messages.filter { $0.status == .done && !$0.fullTextContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        let settled = CharacterCreationService.memoryMessages(messages)
         let prevCount = lastAutoExtractMsgCount[sid] ?? 0
         let shouldRun = force
             ? (settled.count >= 4 && settled.count > prevCount)
@@ -406,70 +517,64 @@ final class CharacterStudioStore: ObservableObject {
             ), !mutations.isEmpty else { return }
             await MainActor.run { [weak self] in
                 guard let self else { return }
-                for m in mutations { self.saveCharacterMemory(m) }
-                onToast("已自动为「\(card.name)」沉淀/更新 \(mutations.count) 条记忆")
+                guard self.bindingsBySessionId[sid] == binding, self.characterById(card.id) == card else { return }
+                self.saveMemories(mutations, source: .init(card: card, binding: binding)) {
+                    onToast("已自动为「\(card.name)」沉淀/更新 \(mutations.count) 条记忆")
+                }
             }
         }
     }
 
     // MARK: - Creation Groups & Worldbook CRUD
 
-    func saveCreationGroup(_ group: CreationGroup, onToast: ((String) -> Void)? = nil) {
+    func saveCreationGroup(_ group: CreationGroup, onToast: ((String) -> Void)? = nil, onCommit: (() -> Void)? = nil) {
         var updated = group
         updated.updatedAt = Int64(Date().timeIntervalSince1970 * 1000)
-        if let idx = creationGroups.firstIndex(where: { $0.id == updated.id }) {
-            creationGroups[idx] = updated
-        } else {
-            creationGroups.insert(updated, at: 0)
+        let snapshot = updated
+        submit({ try $0.upsertCreationGroup(snapshot) }) { [self] in
+            if let idx = creationGroups.firstIndex(where: { $0.id == snapshot.id }) {
+                creationGroups[idx] = snapshot
+            } else {
+                creationGroups.insert(snapshot, at: 0)
+            }
+            studioRevision &+= 1
+            onToast?("已保存项目「\(snapshot.name)」")
+            onCommit?()
         }
-        studioRevision &+= 1
-        if !NuwaUITestMode.isStressTestEnabled {
-            let db = knowledgeDb
-            let snap = updated
-            ioQueue.async { db.upsertCreationGroup(snap) }
-        }
-        onToast?("已保存项目「\(updated.name)」")
     }
 
     func deleteCreationGroup(_ groupId: String) {
-        creationGroups.removeAll { $0.id == groupId }
-        worldbookByGroupId.removeValue(forKey: groupId)
-        bindingsBySessionId = bindingsBySessionId.filter { $0.value.groupId != groupId }
-        if pendingNewSessionBinding?.groupId == groupId {
-            pendingNewSessionBinding = nil
+        submit({ try $0.deleteCreationGroup(groupId: groupId) }) { [self] in
+            creationGroups.removeAll { $0.id == groupId }
+            worldbookByGroupId.removeValue(forKey: groupId)
+            bindingsBySessionId = bindingsBySessionId.filter { $0.value.groupId != groupId }
+            if pendingNewSessionBinding?.groupId == groupId { pendingNewSessionBinding = nil }
+            studioRevision &+= 1
         }
-        studioRevision &+= 1
-        guard !NuwaUITestMode.isStressTestEnabled else { return }
-        let db = knowledgeDb
-        ioQueue.async { db.deleteCreationGroup(groupId: groupId) }
     }
 
-    func saveWorldbookEntry(_ entry: WorldbookEntry) {
+    func saveWorldbookEntry(_ entry: WorldbookEntry, onCommit: (() -> Void)? = nil) {
         var updated = entry
         updated.updatedAt = Int64(Date().timeIntervalSince1970 * 1000)
-        var list = worldbookByGroupId[updated.groupId] ?? []
-        if let idx = list.firstIndex(where: { $0.id == updated.id }) {
-            list[idx] = updated
-        } else {
-            list.insert(updated, at: 0)
+        let snapshot = updated
+        submit({ try $0.upsertWorldbookEntry(snapshot) }) { [self] in
+            var list = worldbookByGroupId[snapshot.groupId] ?? []
+            list.removeAll { $0.id == snapshot.id }
+            list.append(snapshot)
+            worldbookByGroupId[snapshot.groupId] = list.sorted {
+                if $0.priority != $1.priority { return $0.priority > $1.priority }
+                return $0.updatedAt > $1.updatedAt
+            }
+            studioRevision &+= 1
+            onCommit?()
         }
-        worldbookByGroupId[updated.groupId] = list.sorted {
-            if $0.priority != $1.priority { return $0.priority > $1.priority }
-            return $0.updatedAt > $1.updatedAt
-        }
-        studioRevision &+= 1
-        guard !NuwaUITestMode.isStressTestEnabled else { return }
-        let db = knowledgeDb
-        let snap = updated
-        ioQueue.async { db.upsertWorldbookEntry(snap) }
     }
 
     func deleteWorldbookEntry(groupId: String, entryId: String) {
-        worldbookByGroupId[groupId]?.removeAll { $0.id == entryId }
-        studioRevision &+= 1
-        guard !NuwaUITestMode.isStressTestEnabled else { return }
-        let db = knowledgeDb
-        ioQueue.async { db.deleteWorldbookEntry(entryId: entryId) }
+        submit({ try $0.deleteWorldbookEntry(entryId: entryId) }) { [self] in
+            worldbookByGroupId[groupId]?.removeAll { $0.id == entryId }
+            studioRevision &+= 1
+        }
     }
 
     func previewLocalKnowledge(groupId: String?, queryText: String, forCharacterId: String?) async -> KnowledgeRetrievalResult {
@@ -589,20 +694,26 @@ final class CharacterStudioStore: ObservableObject {
 
     // MARK: - Studio Package / Full Backup Export & Import
 
-    func importStudioPackageJson(_ rawJson: String, targetGroupId: String? = nil) -> StudioPackagePayload? {
+    func importStudioPackageJson(_ rawJson: String, targetGroupId: String? = nil) async throws -> StudioPackagePayload? {
         guard let payload = StudioPackageCodec.importProjectOrWorldbookJson(rawJson, targetGroupId: targetGroupId) else {
             return nil
         }
-        applyImportedStudioPayload(payload, overrideGroupId: targetGroupId)
+        try await applyImportedStudioPayload(payload, overrideGroupId: targetGroupId)
         return payload
     }
 
-    func applyImportedStudioPayload(_ payload: StudioPackagePayload, overrideGroupId: String? = nil) {
+    func applyImportedStudioPayload(_ payload: StudioPackagePayload, overrideGroupId: String? = nil) async throws {
+        await waitForInitialLoad()
         if !NuwaUITestMode.isStressTestEnabled {
-            knowledgeDb.importStudioPackage(payload, overrideGroupId: overrideGroupId)
-            characters = knowledgeDb.loadAllCharacters()
-            creationGroups = knowledgeDb.loadAllCreationGroups()
-            worldbookByGroupId = knowledgeDb.loadAllWorldbookEntriesByGroup()
+            _ = try await onDatabase(publishing: { [weak self] snapshot in
+                guard let self else { return }
+                (self.characters, self.creationGroups, self.worldbookByGroupId) = snapshot
+                self.studioRevision &+= 1
+            }) { db in
+                try db.importStudioPackage(payload, overrideGroupId: overrideGroupId)
+                return (db.loadAllCharacters(), db.loadAllCreationGroups(), db.loadAllWorldbookEntriesByGroup())
+            }
+            return
         } else {
             for card in payload.characters {
                 if let idx = characters.firstIndex(where: { $0.id == card.id }) {
@@ -611,9 +722,7 @@ final class CharacterStudioStore: ObservableObject {
                     characters.insert(card, at: 0)
                 }
             }
-            var allGroups: [CreationGroup] = []
-            if let g = payload.group { allGroups.append(g) }
-            for g in payload.groups where !allGroups.contains(where: { $0.id == g.id }) { allGroups.append(g) }
+            let allGroups = payload.uniqueGroups
             for g in allGroups {
                 var grp = g
                 if let ov = overrideGroupId, allGroups.count == 1 { grp.id = ov }

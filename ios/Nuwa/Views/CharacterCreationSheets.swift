@@ -319,6 +319,7 @@ struct ActiveCreationComposerStripView: View {
 
 struct CharacterInvocationTimelineView: View {
     let records: [CharacterInvocationRecord]
+    let mayExtractMemory: Bool
     let extractingCharacterId: String?
     let onExtractMemory: (CharacterInvocationRecord) -> Void
 
@@ -381,7 +382,7 @@ struct CharacterInvocationTimelineView: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(.top, 2)
 
-                        if rec.status == .done {
+                        if mayExtractMemory && rec.status == .done {
                             HStack {
                                 Spacer()
                                 let busy = extractingCharacterId == rec.characterId
@@ -513,6 +514,7 @@ struct CharacterStudioSheet: View {
     @State private var showAvatarPicker: Bool = false
     @State private var showCardImporter: Bool = false
     @State private var cardImportRunning: Bool = false
+    @State private var savingCard = false
     @State private var cardImportProgress: String = ""
     @State private var cardImportNotice: String? = nil
     @State private var cardImportError: String? = nil
@@ -545,9 +547,11 @@ struct CharacterStudioSheet: View {
         VStack(spacing: 0) {
             if inEditorMode {
                 editorHeader
+                    .disabled(savingCard)
                 Divider().opacity(0.35)
                 ScrollView {
                     editorContent
+                        .disabled(savingCard)
                         .padding(.horizontal, 16)
                         .padding(.vertical, 14)
                 }
@@ -577,11 +581,12 @@ struct CharacterStudioSheet: View {
             }
         }
         .sheet(isPresented: $showAvatarPicker) {
-            NuwaLegacyPhotoPicker(selectionLimit: 1) { picked in
-                guard let first = picked.first else { return }
-                if let savedPath = CharacterStudioStore.saveAvatarImageData(first.data) {
-                    draftAvatarUri = savedPath
-                }
+            NuwaLegacyPhotoPicker(selectionLimit: 1) {
+                PhotoSelection(receive: { data, _, _ in
+                    if let savedPath = CharacterStudioStore.saveAvatarImageData(data) {
+                        draftAvatarUri = savedPath
+                    }
+                }, failed: { _ in onToast("头像读取失败，请重新选择") }, finish: {})
             }
         }
         .background {
@@ -825,7 +830,7 @@ struct CharacterStudioSheet: View {
 
             let canSave = !draftName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !cardImportRunning
             Button(action: saveDraft) {
-                Text("保存")
+                Text(savingCard ? "保存中" : "保存")
                     .font(NuwaFont.captionMedium(fontScale))
                     .foregroundStyle(.white)
                     .padding(.horizontal, 16)
@@ -1249,7 +1254,13 @@ struct CharacterStudioSheet: View {
         if isCreatingNew {
             localNewMemories.insert(entry, at: 0)
         } else {
-            studioStore.saveCharacterMemory(entry)
+            studioStore.saveCharacterMemory(entry) {
+                if newMemContent.trimmingCharacters(in: .whitespacesAndNewlines) == content {
+                    newMemContent = ""
+                    newMemKeywords = ""
+                }
+            }
+            return
         }
         newMemContent = ""
         newMemKeywords = ""
@@ -1277,7 +1288,8 @@ struct CharacterStudioSheet: View {
 
     private func saveDraft() {
         let cleanName = draftName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanName.isEmpty else { return }
+        guard !cleanName.isEmpty, !savingCard else { return }
+        savingCard = true
         let aliases = draftAliases.components(separatedBy: CharacterSet(charactersIn: "、,，/｜| \n\t"))
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
@@ -1290,23 +1302,30 @@ struct CharacterStudioSheet: View {
             personality: "",
             persona: draftPersona.trimmingCharacters(in: .whitespacesAndNewlines),
             openingGreeting: draftGreeting.trimmingCharacters(in: .whitespacesAndNewlines),
-            memories: displayedMemories,
+            memories: isCreatingNew ? localNewMemories : [],
             createdAt: liveEditingCard?.createdAt ?? Int64(Date().timeIntervalSince1970 * 1000),
             updatedAt: Int64(Date().timeIntervalSince1970 * 1000)
         )
         let loreToSave = includeImportedLoreOnSave ? importedEmbeddedLore : []
-        studioStore.saveCharacter(
-            card,
-            attachToGroupId: attachToGroupIdOnSave,
-            embeddedWorldbook: loreToSave,
-            embeddedWorldbookName: importedLoreName,
-            onToast: onToast
-        )
-        if initialEditingCharacter != nil || createNewImmediately {
-            onDismiss()
-        } else {
-            isCreatingNew = false
-            editingCardId = nil
+        Task { @MainActor in
+            defer { savingCard = false }
+            do {
+                try await studioStore.saveCharacter(
+                    card,
+                    attachToGroupId: attachToGroupIdOnSave,
+                    embeddedWorldbook: loreToSave,
+                    embeddedWorldbookName: importedLoreName,
+                    onToast: onToast
+                )
+                if initialEditingCharacter != nil || createNewImmediately {
+                    onDismiss()
+                } else {
+                    isCreatingNew = false
+                    editingCardId = nil
+                }
+            } catch {
+                onToast("角色未保存，请检查存储空间后重试")
+            }
         }
     }
 }
@@ -1501,7 +1520,8 @@ struct CreationGroupWorldbookSheet: View {
                 Spacer()
                 Button("+ 新建角色卡") {
                     if !groupName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && liveGroup == nil {
-                        saveProject(switchToWorldbook: false)
+                        saveProject(switchToWorldbook: false) { onRequestCreateCharacterForGroup(groupId) }
+                        return
                     }
                     onRequestCreateCharacterForGroup(groupId)
                 }
@@ -1849,7 +1869,7 @@ struct CreationGroupWorldbookSheet: View {
         }
     }
 
-    private func saveProject(switchToWorldbook: Bool) {
+    private func saveProject(switchToWorldbook: Bool, onCommit: (() -> Void)? = nil) {
         let cleanName = groupName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanName.isEmpty else { return }
         let grp = CreationGroup(
@@ -1859,8 +1879,10 @@ struct CreationGroupWorldbookSheet: View {
             characterIds: Array(selectedCharIds),
             createdAt: liveGroup?.createdAt ?? Int64(Date().timeIntervalSince1970 * 1000)
         )
-        studioStore.saveCreationGroup(grp, onToast: onToast)
-        if switchToWorldbook { activeTab = 1 }
+        studioStore.saveCreationGroup(grp, onToast: onToast) {
+            if switchToWorldbook { activeTab = 1 }
+            onCommit?()
+        }
     }
 
     private func prepareLoreEditor(_ base: WorldbookEntry?) {
@@ -1892,27 +1914,37 @@ struct CreationGroupWorldbookSheet: View {
             priority: lorePriority,
             enabled: loreEnabled
         )
-        studioStore.saveWorldbookEntry(entry)
-        creatingNewLore = false
-        editingLore = nil
+        studioStore.saveWorldbookEntry(entry) {
+            creatingNewLore = false
+            editingLore = nil
+        }
     }
 
     private func importJsonFile(_ url: URL) {
         let accessed = url.startAccessingSecurityScopedResource()
         defer { if accessed { url.stopAccessingSecurityScopedResource() } }
         guard let data = try? Data(contentsOf: url),
-              let raw = String(data: data, encoding: .utf8),
-              let payload = studioStore.importStudioPackageJson(raw, targetGroupId: liveGroup?.id)
-        else {
-            onToast("未识别到有效的项目或世界书 JSON")
+              let raw = String(data: data, encoding: .utf8) else {
+            onToast("无法读取项目或世界书文件")
             return
         }
-        if let g = payload.group, liveGroup == nil {
-            groupId = g.id
-            groupName = g.name
-            groupDesc = g.description
-            selectedCharIds = Set(g.characterIds)
+        let target = liveGroup?.id
+        Task { @MainActor in
+            do {
+                guard let payload = try await studioStore.importStudioPackageJson(raw, targetGroupId: target) else {
+                    onToast("未识别到有效的项目或世界书 JSON")
+                    return
+                }
+                if let g = payload.group, liveGroup == nil {
+                    groupId = g.id
+                    groupName = g.name
+                    groupDesc = g.description
+                    selectedCharIds = Set(g.characterIds)
+                }
+                onToast("已导入 \(payload.worldbook.count) 条世界书、\(payload.characters.count) 个角色")
+            } catch {
+                onToast("导入未完成，创作数据未写入，请检查存储空间后重试")
+            }
         }
-        onToast("已导入 \(payload.worldbook.count) 条世界书、\(payload.characters.count) 个角色")
     }
 }

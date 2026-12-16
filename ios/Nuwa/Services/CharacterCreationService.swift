@@ -406,27 +406,10 @@ enum CharacterCreationService {
             imageCap: 0
         )
 
-        var buf = ""
-        for try await ev in AIClient.streamChat(params) {
-            try Task.checkCancellation()
-            switch ev {
-            case .blockStart(_, let block):
-                if case .text(_, let t, _, _) = block, !t.isEmpty {
-                    buf += t
-                    onDelta(buf)
-                }
-            case .textDelta(_, let t):
-                if !t.isEmpty {
-                    buf += t
-                    onDelta(buf)
-                }
-            default:
-                break
-            }
-        }
+        let reply = try await collectSingleShotText(params, onDelta: onDelta)
         let elapsed = max(1, Int64(Date().timeIntervalSince1970 * 1000) - startMs)
         return CharacterDialogueOutcome(
-            replyText: buf.trimmingCharacters(in: .whitespacesAndNewlines),
+            replyText: reply,
             retrieval: retrieval,
             elapsedMs: elapsed
         )
@@ -510,16 +493,12 @@ enum CharacterCreationService {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty, !cast.isEmpty else { return nil }
         let lower = clean.lowercased()
-        if let exact = cast.first(where: { $0.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == lower }) {
-            return exact
+        let exact = cast.filter { $0.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == lower }
+        if !exact.isEmpty { return exact.count == 1 ? exact[0] : nil }
+        let aliases = cast.filter { c in
+            c.aliases.contains { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == lower }
         }
-        if let alias = cast.first(where: { c in c.aliases.contains { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == lower } }) {
-            return alias
-        }
-        return cast.first(where: { c in
-            let cn = c.name.lowercased()
-            return cn.contains(lower) || lower.contains(cn)
-        })
+        return aliases.count == 1 ? aliases[0] : nil
     }
 
     static func extractCharacterCalls(_ rawText: String) -> (preText: String, calls: [ParsedCharacterCall]) {
@@ -557,7 +536,7 @@ enum CharacterCreationService {
 
     static func visibleDirectorStreamPrefix(_ rawStreamed: String) -> String {
         let lower = rawStreamed.lowercased()
-        if let fullIdx = lower.range(of: openTagPrefix) {
+        if let fullIdx = rawStreamed.range(of: openTagPrefix, options: .caseInsensitive) {
             return String(rawStreamed[..<fullIdx.lowerBound]).trimTrailingWhitespace()
         }
         let maxCheck = min(openTagPrefix.count - 1, lower.count)
@@ -572,20 +551,71 @@ enum CharacterCreationService {
         return rawStreamed
     }
 
-    static func shouldCutoverToCharacterExecution(_ rawStreamed: String) -> Bool {
-        let lower = rawStreamed.lowercased()
-        guard let lastClose = lower.range(of: closeTag, options: .backwards) else { return false }
-        let afterClose = String(lower[lastClose.upperBound...])
-        if afterClose.contains("<call_") { return false }
-        let trimmedAfter = afterClose.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmedAfter.hasPrefix("<") {
-            let prefixSample = String(trimmedAfter.prefix(openTagPrefix.count))
-            if openTagPrefix.hasPrefix(prefixSample) { return false }
+    /// Both director passes must consume the full stream. A complete call tag is
+    /// only a display boundary and cannot hide errors or later role calls.
+    @MainActor
+    static func receiveDirectorResponse(
+        _ request: AIClient.StreamParams,
+        onEvent: (AIStreamEvent) throws -> Void
+    ) async throws {
+        var params = request
+        params.requiresStudioFinish = true
+        for try await event in AIClient.streamChat(params) {
+            try Task.checkCancellation()
+            try onEvent(event)
         }
-        return trimmedAfter.count > 18
+        try Task.checkCancellation()
+    }
+
+    /// Parse only after the stream's natural finish.
+    static func completedDirectorPlan(_ text: String) throws -> (preText: String, calls: [ParsedCharacterCall]) {
+        let parsed = extractCharacterCalls(text)
+        let lower = text.lowercased()
+        guard lower.components(separatedBy: openTagPrefix).count - 1 == parsed.calls.count,
+              lower.components(separatedBy: closeTag).count - 1 == parsed.calls.count,
+              !lower.contains("<character_response") else { throw StudioResponseError.invalidCall }
+        if parsed.calls.isEmpty {
+            return (try completedNarrative(text), [])
+        }
+        return parsed
+    }
+
+    static func completedNarrative(_ text: String) throws -> String {
+        let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { throw StudioResponseError.incomplete }
+        let lower = clean.lowercased()
+        guard !lower.contains(openTagPrefix), !lower.contains(closeTag),
+              !lower.contains("<character_response"), !lower.contains("</character_response>"),
+              !lower.contains("<call_") else { throw StudioResponseError.invalidCall }
+        return clean
     }
 
     // MARK: - 4. Dual-Track Character Memory Organizer
+
+    static func isCompletedReplyForMemory(_ reply: ChatMessage) -> Bool {
+        guard reply.role == .assistant, reply.status == .done,
+              !reply.fullTextContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !reply.blocks.contains(where: {
+                  if case .text(_, _, _, true) = $0 { return true }
+                  return false
+              }) else { return false }
+        // Legacy/imported completed replies may predate stop-reason persistence.
+        switch reply.stopReason?.lowercased() {
+        case nil, "end_turn", "stop": return true
+        default: return false
+        }
+    }
+
+    /// Pair before filtering, so an unanswered question cannot be attached to a later answer.
+    static func memoryMessages(_ messages: [ChatMessage]) -> [ChatMessage] {
+        messages.indices.dropLast().flatMap { index -> [ChatMessage] in
+            let question = messages[index], reply = messages[index + 1]
+            guard question.role == .user, question.status == .done,
+                  !question.fullTextContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  isCompletedReplyForMemory(reply) else { return [] }
+            return [question, reply]
+        }
+    }
 
     static func extractNewCharacterMemories(
         config: CharacterLLMConfig,
@@ -702,6 +732,9 @@ enum CharacterCreationService {
                 apiProtocol: config.apiProtocol
             )
             attachment.serverId = serverId
+            attachment.serverIdScope = AIClient.providerScope(
+                apiProtocol: config.apiProtocol, useAccount: config.useAccount, baseUrl: config.baseUrl, secret: config.secret
+            )
         }
 
         let (sys, usr) = CharacterCardImageCodec.buildVisionExtractionPrompts()
@@ -730,20 +763,32 @@ enum CharacterCreationService {
         return CharacterCardImageCodec.parseAiVisionCardJson(raw)
     }
 
-    private static func collectSingleShotText(_ params: AIClient.StreamParams) async throws -> String {
+    static func collectSingleShotText(
+        _ request: AIClient.StreamParams,
+        onDelta: (@Sendable (String) -> Void)? = nil
+    ) async throws -> String {
+        var params = request
+        params.requiresStudioFinish = true
         var out = ""
         for try await ev in AIClient.streamChat(params) {
             try Task.checkCancellation()
             switch ev {
             case .blockStart(_, let block):
-                if case .text(_, let t, _, _) = block, !t.isEmpty { out += t }
+                if case .text(_, let t, _, _) = block, !t.isEmpty {
+                    out += t
+                    onDelta?(out)
+                }
             case .textDelta(_, let t):
                 out += t
+                onDelta?(out)
             default:
                 break
             }
         }
-        return out.trimmingCharacters(in: .whitespacesAndNewlines)
+        try Task.checkCancellation()
+        let reply = out.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !reply.isEmpty else { throw StudioResponseError.incomplete }
+        return reply
     }
 
     static func parseMemoryMutationsJson(

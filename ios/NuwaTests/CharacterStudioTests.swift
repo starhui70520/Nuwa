@@ -21,7 +21,7 @@ final class CharacterStudioTests: XCTestCase {
 
     // MARK: - 1. SQLite KnowledgeDatabase Persistence & Dual-Track Memory Anti-Erosion
 
-    func testKnowledgeDatabaseRoundTripAndDualTrackMemoryAntiErosion() {
+    func testKnowledgeDatabaseRoundTripAndDualTrackMemoryAntiErosion() throws {
         let dbURL = tempDir.appendingPathComponent("test_knowledge.sqlite3")
         let db = KnowledgeDatabase(url: dbURL)
 
@@ -33,7 +33,7 @@ final class CharacterStudioTests: XCTestCase {
             persona: "清冷克制的江湖医者，说话短促克制。",
             openingGreeting: "怎么这么晚才来？"
         )
-        db.upsertCharacter(card)
+        try db.upsertCharacter(card)
 
         let eventMem = CharacterMemoryEntry(
             id: "mem-event-1",
@@ -53,8 +53,8 @@ final class CharacterStudioTests: XCTestCase {
             slotKey: "当前住处",
             isPinned: false
         )
-        db.upsertCharacterMemory(eventMem)
-        db.upsertCharacterMemory(stateMem)
+        try db.upsertCharacterMemory(eventMem)
+        try db.upsertCharacterMemory(stateMem)
 
         // Incoming AI mutation attempts:
         // 1) Illegal `update` trying to overwrite immutable `事件` (#1) -> MUST be blocked by anti-erosion guard!
@@ -78,7 +78,7 @@ final class CharacterStudioTests: XCTestCase {
             sourceSessionId: "sess-1"
         )
         for m in parsed {
-            db.upsertCharacterMemory(m)
+            try db.upsertCharacterMemory(m)
         }
 
         let reloaded = KnowledgeDatabase(url: dbURL).loadAllCharacters()
@@ -95,15 +95,15 @@ final class CharacterStudioTests: XCTestCase {
 
     // MARK: - 2. Information Fog Isolation & 3-Tier Retrieval Stress (<15ms p99 over 200 entries)
 
-    func testInformationFogAndThreeTierRetrievalStress() {
+    func testInformationFogAndThreeTierRetrievalStress() throws {
         let db = KnowledgeDatabase(url: tempDir.appendingPathComponent("fog_test.sqlite3"))
         let charA = CharacterCard(id: "char-a", name: "顾清辞", persona: "冷静谋士")
         let charB = CharacterCard(id: "char-b", name: "陆沉舟", persona: "热血少年")
-        db.upsertCharacter(charA)
-        db.upsertCharacter(charB)
+        try db.upsertCharacter(charA)
+        try db.upsertCharacter(charB)
 
         let group = CreationGroup(id: "grp-1", name: "长安诡事录", description: "盛唐悬疑", characterIds: [charA.id, charB.id])
-        db.upsertCreationGroup(group)
+        try db.upsertCreationGroup(group)
 
         var entries: [WorldbookEntry] = [
             WorldbookEntry(
@@ -154,7 +154,7 @@ final class CharacterStudioTests: XCTestCase {
                 priority: 50
             ))
         }
-        db.upsertWorldbookEntries(entries)
+        try db.upsertWorldbookEntries(entries)
 
         // Character A sees public + specific, NEVER director secret!
         let resA = db.retrieveKnowledge(
@@ -281,7 +281,7 @@ final class CharacterStudioTests: XCTestCase {
         XCTAssertTrue(emptyStream.showTypingIndicator)
         XCTAssertTrue(emptyStream.committedBubbles.isEmpty)
 
-        // Director `<call_character>` extraction & cutover
+        // The director's call stays hidden while later frames are still pending.
         let directorRaw = """
         夜色渐沉，巷口传来脚步声。
         <call_character name="沈听澜">
@@ -289,9 +289,9 @@ final class CharacterStudioTests: XCTestCase {
         <prompt>你听到身后有脚步声逼近，第一反应是什么？</prompt>
         </call_character>
         """
-        XCTAssertFalse(CharacterCreationService.shouldCutoverToCharacterExecution(directorRaw))
         let hallucinatedAfterTag = directorRaw + "\n沈听澜冷冷地回答：这绝不可能，我方才已经查验过现场的每一处细节。"
-        XCTAssertTrue(CharacterCreationService.shouldCutoverToCharacterExecution(hallucinatedAfterTag))
+        XCTAssertEqual(CharacterCreationService.visibleDirectorStreamPrefix(hallucinatedAfterTag), "夜色渐沉，巷口传来脚步声。")
+        XCTAssertEqual(try CharacterCreationService.completedDirectorPlan(hallucinatedAfterTag).calls.count, 1)
         let visiblePrefix = CharacterCreationService.visibleDirectorStreamPrefix(directorRaw)
         XCTAssertEqual(visiblePrefix, "夜色渐沉，巷口传来脚步声。")
         let extracted = CharacterCreationService.extractCharacterCalls(directorRaw)

@@ -418,10 +418,9 @@ struct SettingsView: View {
             Button("取消", role: .cancel) {}
             Button("删除", role: .destructive) {
                 chatStore.deleteAllSessions()
-                chatStore.showToast("删除成功")
             }
         } message: {
-            Text("本地保存的附件及未发送的草稿也将被删除，不会清除您的 API Key。")
+            Text("对话附件、草稿、角色绑定及本次对话的角色调用记录也将删除。角色卡、长期记忆及 API Key 会保留。")
         }
         .alert(
             settings.locale == .zhCN ? "停用全部压缩记忆并还原原文？" : "Disable All Memories & Restore Original Context?",
@@ -1375,7 +1374,6 @@ struct SettingsView: View {
                             showEnableAutoCompactConfirm = true
                         } else {
                             chatStore.disableAllAutoCompact(settings: settings)
-                            chatStore.showToast(loc == .zhCN ? "已全局关闭所有对话的自动压缩" : "Auto compaction disabled for all chats")
                         }
                     }
                 ))

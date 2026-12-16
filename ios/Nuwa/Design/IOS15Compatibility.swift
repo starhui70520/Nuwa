@@ -404,7 +404,7 @@ struct NuwaLegacyPickedImage: Sendable {
 
 struct NuwaLegacyPhotoPicker: UIViewControllerRepresentable {
     let selectionLimit: Int
-    let onPicked: ([NuwaLegacyPickedImage]) -> Void
+    let beginSelection: @MainActor () -> PhotoSelection
     @Environment(\.dismiss) private var dismiss
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
@@ -427,10 +427,10 @@ struct NuwaLegacyPhotoPicker: UIViewControllerRepresentable {
             self.parent = parent
         }
 
-        func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
-            let onPicked = parent.onPicked
+        @MainActor func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
+            let selection = results.isEmpty ? nil : parent.beginSelection()
             parent.dismiss()
-            guard !results.isEmpty else { return }
+            guard let selection else { return }
 
             // Stream and normalize picked photos sequentially from disk representations so 9 selected
             // camera photos never sit simultaneously as uncompressed Data/UIImage buffers in 4GB RAM.
@@ -439,12 +439,12 @@ struct NuwaLegacyPhotoPicker: UIViewControllerRepresentable {
                     let provider = result.itemProvider
                     let suggested = provider.suggestedName ?? "photo_\(Int(Date().timeIntervalSince1970))_\(index)"
                     if let single = await Self.loadSingleNormalizedImage(from: provider, suggested: suggested) {
-                        await MainActor.run {
-                            onPicked([single])
-                        }
-                        await Task.yield()
+                        await selection.receive(single.data, single.fileName, nil)
+                    } else {
+                        await selection.failed(suggested)
                     }
                 }
+                await selection.finish()
             }
         }
 

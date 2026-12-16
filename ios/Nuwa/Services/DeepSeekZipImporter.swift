@@ -150,12 +150,6 @@ enum DeepSeekZipImporter {
         return ArchiveDataProbe(kind: .unknown, sizeBytes: size, magicHex: magicHex, zipStartOffset: 0)
     }
 
-    static func formatDiagnostic(url: URL, probe: ArchiveDataProbe) -> String {
-        let rawExt = url.pathExtension.lowercased()
-        let ext = rawExt.isEmpty ? "(none)" : ".\(rawExt.prefix(12))"
-        return "ext=\(ext) size=\(probe.sizeBytes) type=\(probe.kind.rawValue) magic=\(probe.magicHex)"
-    }
-
     /// Parses direct JSON backups (NuwaBackupArchive, unzipped DeepSeek legacy `conversations.json` array,
     /// single DeepSeek v3 `chat_sessions/<id>.json` object, or truncated JSON arrays) with UTF-8 BOM stripping.
     static func parseDirectJsonData(_ data: Data) -> [ChatSession] {
@@ -242,7 +236,8 @@ enum DeepSeekZipImporter {
     static func extractFilesForChat(
         _ data: Data,
         maxFiles: Int,
-        maxTotalBytes: Int = 64 * 1024 * 1024
+        maxTotalBytes: Int = 64 * 1024 * 1024,
+        policy: AttachmentPolicy = .standard
     ) throws -> ExtractedChatFiles {
         let rawEntries = try readCentralDirectory(from: data)
         let candidateEntries = rawEntries
@@ -278,10 +273,8 @@ enum DeepSeekZipImporter {
             let baseName = (entry.path as NSString).lastPathComponent
             let ext = AttachmentStore.fileExtension(of: baseName)
             let isImgGuess = AttachmentStore.isImageName(baseName)
-            let perFileLimitMB = AttachmentStore.uploadPurpose(fileName: baseName, isImage: isImgGuess) == "user_data"
-                ? AttachmentStore.maxUserDataSizeMB
-                : AttachmentStore.maxSizeMB
-            if entry.uncompressedSize > perFileLimitMB * 1024 * 1024 || totalBytes + entry.uncompressedSize > maxTotalBytes {
+            let perFileLimit = policy.byteLimit(name: baseName, isImage: isImgGuess)
+            if entry.uncompressedSize > perFileLimit || entry.uncompressedSize > maxTotalBytes - totalBytes {
                 skippedOversized += 1
                 continue
             }
@@ -439,7 +432,7 @@ enum DeepSeekZipImporter {
             }
             if entriesByNFCPath.updateValue(entry, forKey: path) != nil, isV3, !salvagedFromTruncated {
                 Task { @MainActor in
-                    AppLogStore.shared.record(.warn, source: "zipImport", message: "Duplicate archive entry \(path); keeping latest")
+                    AppLogStore.shared.record(.warn, source: "zipImport", message: "duplicate_entry kept=latest")
                 }
             }
         }

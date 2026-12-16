@@ -38,6 +38,10 @@ struct ContextStats: Equatable {
     let uncompactedTokens: Int
     let effectiveTokens: Int
     let estimatedProjectedTokens: Int
+    let latestMeasuredInput: Int?
+    let latestSingleRequestInput: Int?
+    let recentUncompactedCount: Int
+    let retryableBlockCount: Int
     let pressure: Double
     let canManualCompact: Bool
 }
@@ -418,7 +422,7 @@ enum ContextCompaction {
             if let startIdx = userIndexById[span.startMessageId],
                let endIdx = replyIndexById[span.endMessageId],
                startIdx <= endIdx {
-                matched.append(ResolvedCompaction(span: span, startRoundIndex: startIdx, endRoundIndex: endIdx))
+                matched.append(ResolvedCompaction(span: withCurrentEstimate(span), startRoundIndex: startIdx, endRoundIndex: endIdx))
             }
         }
         if matched.count <= 1 { return matched }
@@ -462,7 +466,7 @@ enum ContextCompaction {
             if let startIdx = userIndexById[span.startMessageId],
                let endIdx = replyIndexById[span.endMessageId],
                startIdx <= endIdx {
-                disabled.append(ResolvedCompaction(span: span, startRoundIndex: startIdx, endRoundIndex: endIdx))
+                disabled.append(ResolvedCompaction(span: withCurrentEstimate(span), startRoundIndex: startIdx, endRoundIndex: endIdx))
             }
         }
         disabled.sort { lhs, rhs in
@@ -488,7 +492,7 @@ enum ContextCompaction {
         return regex.firstMatch(in: text, options: [], range: range) != nil
     }
 
-    private static func attachmentDedupKey(_ file: FileAttachment) -> String {
+    private static func attachmentDedupKey(_ file: FileAttachment) -> String? {
         if let local = file.localFileName?.trimmingCharacters(in: .whitespacesAndNewlines),
            !local.isEmpty,
            let regex = hashPrefixRegex,
@@ -497,26 +501,46 @@ enum ContextCompaction {
            let r = Range(m.range(at: 1), in: local) {
             return "hash:\(local[r].lowercased())"
         }
-        return "meta:\(file.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()):\(file.size)"
+        if let scope = file.serverIdScope, !scope.isEmpty, let sid = file.serverId, !sid.isEmpty {
+            return "remote:\(scope):\(sid)"
+        }
+        if !file.id.isEmpty { return "local:\(file.id)" }
+        guard let path = file.localFileName, !path.isEmpty else { return nil }
+        return "path:\(path)"
     }
 
     private static func isEligibleCarriedDoc(_ file: FileAttachment, priority: Int) -> Bool {
         let ext = (file.name as NSString).pathExtension.lowercased()
+        let bytes: Int
+        if file.size > 0 {
+            bytes = file.size
+        } else if let url = AttachmentStore.localURL(for: file),
+                  let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize, size > 0 {
+            bytes = size
+        } else {
+            return false
+        }
         if plainTextDocExts.contains(ext) {
             let limit = priority >= 3 ? maxCarriedRuleTextDocBytes : maxCarriedPlainTextDocBytes
-            return file.size <= 0 || file.size <= limit
+            return bytes <= limit
         }
-        return file.size <= 0 || file.size <= maxCarriedRichDocBytes
+        return bytes <= maxCarriedRichDocBytes
     }
 
     /// Deterministically selects bounded rule/reference attachments (files + images) from active
-    /// compacted spans. Depends solely on compacted spans (never on uncompacted tail), preserving
-    /// 100% DeepSeek Prefix Cache immutability across turns while rescuing legacy sessions immediately.
+    /// compacted spans. Keep uncovered user references in their original positions.
     static func selectCarriedAttachmentsBySpan(
         rounds: [(question: ChatMessage, reply: ChatMessage)],
         active: [ResolvedCompaction]
     ) -> [Int: [FileAttachment]] {
         guard !active.isEmpty, !rounds.isEmpty else { return [:] }
+        // An explicit original in the uncovered history wins over a carried copy.
+        var covered = Set<Int>()
+        for span in active { covered.formUnion(span.startRoundIndex...span.endRoundIndex) }
+        var uncoveredFiles = Set<String>()
+        for index in rounds.indices where !covered.contains(index) {
+            uncoveredFiles.formUnion(rounds[index].question.files.compactMap(attachmentDedupKey))
+        }
         var dedupedDocs: [String: CarriedAttachmentCandidate] = [:]
         var dedupedImgs: [String: CarriedAttachmentCandidate] = [:]
 
@@ -542,7 +566,7 @@ enum ContextCompaction {
                 for (fIdx, f) in files.enumerated() {
                     let filePriority = matchesRegex(ruleAttachmentSignalRegex, in: f.name) ? 3 : roundPriority
                     if !f.isImage && !isEligibleCarriedDoc(f, priority: filePriority) { continue }
-                    let key = attachmentDedupKey(f)
+                    guard let key = attachmentDedupKey(f), !uncoveredFiles.contains(key) else { continue }
                     if f.isImage {
                         let merged = max(dedupedImgs[key]?.priority ?? 0, filePriority)
                         dedupedImgs[key] = CarriedAttachmentCandidate(
@@ -722,7 +746,8 @@ enum ContextCompaction {
     static func inspectContextStats(
         visibleMessages: [ChatMessage],
         compactions: [CompactionSpan]?,
-        compactionsUpdatedAt: Date? = nil
+        compactionsUpdatedAt: Date? = nil,
+        retryState: CompactionRetryState? = nil
     ) -> ContextStats {
         let rounds = AIClient.contextRounds(visibleMessages)
         let active = resolveActiveCompactions(rounds: rounds, compactions: compactions)
@@ -735,7 +760,7 @@ enum ContextCompaction {
 
         for item in active {
             summaryTokens += item.span.summaryTokensEstimate
-            compactedRounds += item.span.coveredRounds
+            compactedRounds += item.endRoundIndex - item.startRoundIndex + 1
             let spanTs = item.span.updatedAt.timeIntervalSinceReferenceDate
             if let currentTs = latestCompactionTs {
                 if spanTs > currentTs {
@@ -770,11 +795,21 @@ enum ContextCompaction {
         }
 
         var latestUsageInput: Int?
+        var latestMeasuredInput: Int?
+        var latestSingleRequestInput: Int?
         for i in stride(from: rounds.count - 1, through: 0, by: -1) {
             let reply = rounds[i].reply
-            if let tokens = reply.usage?.inputTokens, tokens > 0 {
+            if let usage = reply.usage, let tokens = usage.measuredInput {
+                if usage.lastRequestInputTokens != nil { latestSingleRequestInput = tokens }
+                if latestMeasuredInput != nil {
+                    if latestSingleRequestInput != nil { break }
+                    continue
+                }
+                latestMeasuredInput = tokens
                 let newerThanMutation: Bool
-                if let cutoff = compactionCutoffTs {
+                if let version = usage.compactionVersion {
+                    newerThanMutation = version == projectionVersion(compactions)
+                } else if let cutoff = compactionCutoffTs {
                     newerThanMutation = reply.createdAt.timeIntervalSinceReferenceDate > cutoff
                 } else {
                     newerThanMutation = true
@@ -784,12 +819,15 @@ enum ContextCompaction {
                 if newerThanMutation && consistentWithProjection {
                     latestUsageInput = tokens
                 }
-                break
+                if latestSingleRequestInput != nil { break }
             }
         }
 
         let effectiveTokens = latestUsageInput ?? estimatedProjectedTokens
-        let pressure = min(1.0, Double(effectiveTokens) / Double(displayContextWindowTokens))
+        // The pressure ring and the on-screen estimate must always use the same source.
+        let pressure = min(1.0, Double(estimatedProjectedTokens) / Double(displayContextWindowTokens))
+        let recent = coveredFlags.suffix(protectedTailRounds).reversed().prefix(while: { !$0 }).count
+        let retryCount = retryState?.eligibleRanges(rounds: rounds, active: active).count ?? 0
 
         let tailKeep = manualTailKeep(for: uncompactedCount)
         let protectedStart = max(0, rounds.count - tailKeep)
@@ -808,6 +846,10 @@ enum ContextCompaction {
             uncompactedTokens: uncompactedTokens,
             effectiveTokens: effectiveTokens,
             estimatedProjectedTokens: estimatedProjectedTokens,
+            latestMeasuredInput: latestMeasuredInput,
+            latestSingleRequestInput: latestSingleRequestInput,
+            recentUncompactedCount: recent,
+            retryableBlockCount: retryCount,
             pressure: pressure,
             canManualCompact: canManualCompact
         )
@@ -1129,7 +1171,7 @@ enum ContextCompaction {
         return capped
     }
 
-    private static func buildTarget(
+    static func buildTarget(
         rawSlice: [(question: ChatMessage, reply: ChatMessage)],
         startOffset: Int,
         previousSummaries: [CompactionSpan],
@@ -1273,7 +1315,7 @@ enum ContextCompaction {
                 keywords.append(item)
             }
         }
-        return (summary.isEmpty ? trimmed : summary, keywords)
+        return (summary, keywords)
     }
 
     // MARK: - V1 Pure-Local Zero-Latency Memory Recall (Nuwa E2 Append-Only Dedup)
@@ -1528,10 +1570,9 @@ enum ContextCompaction {
 
     static func upsertSpan(
         _ span: CompactionSpan,
-        into existing: [CompactionSpan]?,
-        purgeDisabled: Bool = false
+        into existing: [CompactionSpan]?
     ) -> [CompactionSpan] {
-        var list = (existing ?? []).filter { !(purgeDisabled && $0.disabled == true) }
+        var list = existing ?? []
         var cleanSpan = span
         cleanSpan.disabled = nil
         if let idx = list.firstIndex(where: { $0.id == cleanSpan.id }) {

@@ -291,7 +291,7 @@ jobs:
     name: "Tier 1 (Flagship 8GB): iPhone 16 Pro / iOS 18.3"
     needs: build-xcuitest
     runs-on: ubuntu-latest
-    timeout-minutes: 50
+    timeout-minutes: 70
 
     steps:
       - name: Download ios-tests.zip
@@ -354,12 +354,11 @@ jobs:
             GCS_PATH="gs://${GCS_BROWSER_URL#https://console.developers.google.com/storage/browser/}"
             for XML_OBJ in $(gcloud storage ls "${GCS_PATH}**/test_result_*.xml" 2>/dev/null || true); do
               gcloud storage cat "${XML_OBJ}" > "${XML_OUT}" || true
-              cat "${XML_OUT}"
             done
             for LOG_OBJ in $(gcloud storage ls "${GCS_PATH}**/xcodebuild_output.log" 2>/dev/null || true); do
               gcloud storage cat "${LOG_OBJ}" > "${LOG_OUT}" || true
               echo "--- Test Cases & Performance Metrics ---"
-              grep -E "Test Case '|measured \[|Assertion Failure|error: -\[" "${LOG_OUT}" || true
+              grep -E "NUWA_SCALE|Test Case '|measured \[|Assertion Failure|error: -\[" "${LOG_OUT}" || true
             done
           fi
 
@@ -370,7 +369,7 @@ jobs:
           try:
               tree = ET.parse(xml_path)
               for tc in tree.findall(".//testcase"):
-                  fail = tc.find("failure")
+                  fail = next((e for e in tc if e.tag in ("failure", "error", "skipped")), None)
                   cases.append({
                       "name": tc.attrib.get("name", ""),
                       "time": float(tc.attrib.get("time", "0") or 0),
@@ -380,8 +379,10 @@ jobs:
           except Exception:
               pass
           metrics = {}
+          scale = []
           try:
               text = open(log_path, encoding="utf-8", errors="replace").read()
+              scale = [line.split("[NUWA_SCALE]", 1)[1].strip()[:250] for line in text.splitlines() if "[NUWA_SCALE]" in line]
               pat = re.compile(r"Test Case '-\[NuwaUITests\.StressTests ([^\]]+)\]' measured \[([^\]]+)\] average: ([-0-9.]+), relative standard deviation: ([-0-9.]+)%")
               for m in pat.finditer(text):
                   tc_name, metric_name, avg, rsd = m.group(1), m.group(2), float(m.group(3)), float(m.group(4))
@@ -397,9 +398,14 @@ jobs:
               "console_url": console_url,
               "cases": cases,
               "metrics": metrics,
+              "scale": scale,
           }
           with open(f"metrics-{tier_key}.json", "w", encoding="utf-8") as f:
               json.dump(out, f, ensure_ascii=False, indent=2)
+          if len(cases) < 9 or not all(case["passed"] for case in cases) or not any(
+              "testDiskSearchAndColdReopen300kSessions300kMessages" in case["name"] for case in cases
+          ):
+              raise SystemExit("Incomplete or failed XCUITest result. See tier metrics.")
           PY
 
           exit "${FTL_EXIT}"
@@ -415,10 +421,10 @@ jobs:
 
   tier2-downgrade-4gb-ios18:
     name: "Tier 2 (Downgrade 4GB): iPhone SE 3 / iOS 18.4"
-    needs: tier1-flagship
-    if: ${{ (inputs.run_mode || 'staged-downgrade') != 'single-device' }}
+    needs: [build-xcuitest, tier1-flagship]
+    if: "!cancelled() && inputs.run_mode == 'staged-downgrade' && needs.build-xcuitest.result == 'success'"
     runs-on: ubuntu-latest
-    timeout-minutes: 50
+    timeout-minutes: 70
 
     steps:
       - name: Download ios-tests.zip
@@ -446,7 +452,7 @@ jobs:
           OS_VERSION: "18.4"
           TIMEOUT: ${{ inputs.timeout || '30m' }}
         run: |
-          echo "Tier 1 passed! Downgrading to ${TIER_LABEL} (model=${MODEL_ID}, version=${OS_VERSION})"
+          echo "Testing ${TIER_LABEL} (model=${MODEL_ID}, version=${OS_VERSION})"
           set +e
           gcloud firebase test ios run \
             --project nuwa-app \
@@ -467,12 +473,11 @@ jobs:
             GCS_PATH="gs://${GCS_BROWSER_URL#https://console.developers.google.com/storage/browser/}"
             for XML_OBJ in $(gcloud storage ls "${GCS_PATH}**/test_result_*.xml" 2>/dev/null || true); do
               gcloud storage cat "${XML_OBJ}" > "${XML_OUT}" || true
-              cat "${XML_OUT}"
             done
             for LOG_OBJ in $(gcloud storage ls "${GCS_PATH}**/xcodebuild_output.log" 2>/dev/null || true); do
               gcloud storage cat "${LOG_OBJ}" > "${LOG_OUT}" || true
               echo "--- Test Cases & Performance Metrics ---"
-              grep -E "Test Case '|measured \[|Assertion Failure|error: -\[" "${LOG_OUT}" || true
+              grep -E "NUWA_SCALE|Test Case '|measured \[|Assertion Failure|error: -\[" "${LOG_OUT}" || true
             done
           fi
 
@@ -483,7 +488,7 @@ jobs:
           try:
               tree = ET.parse(xml_path)
               for tc in tree.findall(".//testcase"):
-                  fail = tc.find("failure")
+                  fail = next((e for e in tc if e.tag in ("failure", "error", "skipped")), None)
                   cases.append({
                       "name": tc.attrib.get("name", ""),
                       "time": float(tc.attrib.get("time", "0") or 0),
@@ -493,8 +498,10 @@ jobs:
           except Exception:
               pass
           metrics = {}
+          scale = []
           try:
               text = open(log_path, encoding="utf-8", errors="replace").read()
+              scale = [line.split("[NUWA_SCALE]", 1)[1].strip()[:250] for line in text.splitlines() if "[NUWA_SCALE]" in line]
               pat = re.compile(r"Test Case '-\[NuwaUITests\.StressTests ([^\]]+)\]' measured \[([^\]]+)\] average: ([-0-9.]+), relative standard deviation: ([-0-9.]+)%")
               for m in pat.finditer(text):
                   tc_name, metric_name, avg, rsd = m.group(1), m.group(2), float(m.group(3)), float(m.group(4))
@@ -510,9 +517,14 @@ jobs:
               "console_url": console_url,
               "cases": cases,
               "metrics": metrics,
+              "scale": scale,
           }
           with open(f"metrics-{tier_key}.json", "w", encoding="utf-8") as f:
               json.dump(out, f, ensure_ascii=False, indent=2)
+          if len(cases) < 9 or not all(case["passed"] for case in cases) or not any(
+              "testDiskSearchAndColdReopen300kSessions300kMessages" in case["name"] for case in cases
+          ):
+              raise SystemExit("Incomplete or failed XCUITest result. See tier metrics.")
           PY
 
           exit "${FTL_EXIT}"
@@ -528,10 +540,10 @@ jobs:
 
   tier3-extreme-4gb-ios26:
     name: "Tier 3 (Extreme 4GB + iOS 26): iPhone SE 3 / iOS 26.3"
-    needs: tier2-downgrade-4gb-ios18
-    if: ${{ (inputs.run_mode || 'staged-downgrade') != 'single-device' }}
+    needs: [build-xcuitest, tier2-downgrade-4gb-ios18]
+    if: "!cancelled() && inputs.run_mode == 'staged-downgrade' && needs.build-xcuitest.result == 'success'"
     runs-on: ubuntu-latest
-    timeout-minutes: 50
+    timeout-minutes: 70
 
     steps:
       - name: Download ios-tests.zip
@@ -559,7 +571,7 @@ jobs:
           OS_VERSION: "26.3"
           TIMEOUT: ${{ inputs.timeout || '30m' }}
         run: |
-          echo "Tier 2 passed! Downgrading to extreme tier ${TIER_LABEL} (model=${MODEL_ID}, version=${OS_VERSION})"
+          echo "Testing ${TIER_LABEL} (model=${MODEL_ID}, version=${OS_VERSION})"
           set +e
           gcloud firebase test ios run \
             --project nuwa-app \
@@ -580,12 +592,11 @@ jobs:
             GCS_PATH="gs://${GCS_BROWSER_URL#https://console.developers.google.com/storage/browser/}"
             for XML_OBJ in $(gcloud storage ls "${GCS_PATH}**/test_result_*.xml" 2>/dev/null || true); do
               gcloud storage cat "${XML_OBJ}" > "${XML_OUT}" || true
-              cat "${XML_OUT}"
             done
             for LOG_OBJ in $(gcloud storage ls "${GCS_PATH}**/xcodebuild_output.log" 2>/dev/null || true); do
               gcloud storage cat "${LOG_OBJ}" > "${LOG_OUT}" || true
               echo "--- Test Cases & Performance Metrics ---"
-              grep -E "Test Case '|measured \[|Assertion Failure|error: -\[" "${LOG_OUT}" || true
+              grep -E "NUWA_SCALE|Test Case '|measured \[|Assertion Failure|error: -\[" "${LOG_OUT}" || true
             done
           fi
 
@@ -596,7 +607,7 @@ jobs:
           try:
               tree = ET.parse(xml_path)
               for tc in tree.findall(".//testcase"):
-                  fail = tc.find("failure")
+                  fail = next((e for e in tc if e.tag in ("failure", "error", "skipped")), None)
                   cases.append({
                       "name": tc.attrib.get("name", ""),
                       "time": float(tc.attrib.get("time", "0") or 0),
@@ -606,8 +617,10 @@ jobs:
           except Exception:
               pass
           metrics = {}
+          scale = []
           try:
               text = open(log_path, encoding="utf-8", errors="replace").read()
+              scale = [line.split("[NUWA_SCALE]", 1)[1].strip()[:250] for line in text.splitlines() if "[NUWA_SCALE]" in line]
               pat = re.compile(r"Test Case '-\[NuwaUITests\.StressTests ([^\]]+)\]' measured \[([^\]]+)\] average: ([-0-9.]+), relative standard deviation: ([-0-9.]+)%")
               for m in pat.finditer(text):
                   tc_name, metric_name, avg, rsd = m.group(1), m.group(2), float(m.group(3)), float(m.group(4))
@@ -623,9 +636,14 @@ jobs:
               "console_url": console_url,
               "cases": cases,
               "metrics": metrics,
+              "scale": scale,
           }
           with open(f"metrics-{tier_key}.json", "w", encoding="utf-8") as f:
               json.dump(out, f, ensure_ascii=False, indent=2)
+          if len(cases) < 9 or not all(case["passed"] for case in cases) or not any(
+              "testDiskSearchAndColdReopen300kSessions300kMessages" in case["name"] for case in cases
+          ):
+              raise SystemExit("Incomplete or failed XCUITest result. See tier metrics.")
           PY
 
           exit "${FTL_EXIT}"
@@ -662,7 +680,7 @@ jobs:
           files = sorted(glob.glob("tier-metrics/metrics-tier*.json"))
           print("## iOS Progressive Downgrade Extreme Stress Report")
           print("")
-          print("Workload: **1,200 turns (2,400 msgs) + 500 distinct 1600×1200 images + 240 files + 600-turn/150-img secondary session + 50,000 archive sessions**")
+          print("Workload: **1,200 turns (2,400 msgs) + 500 distinct 1600×1200 images + 240 files + 600-turn/150-img secondary session + 50,000 archive sessions**, plus a separate **300,000-row disk catalog and 300,000 messages** reopened in a second process.")
           print("")
           if not files:
               print("_No tier metric artifacts produced._")

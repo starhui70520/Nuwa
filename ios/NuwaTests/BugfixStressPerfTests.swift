@@ -400,6 +400,8 @@ final class BugfixStressPerfTests: XCTestCase {
         XCTAssertTrue(extracted?.contains("规则一：每轮必须包含环境描写 & 心理细节") == true)
         XCTAssertTrue(extracted?.contains("规则二：单次回复不超过 1200 字\t禁止「突然」<硬性>") == true)
 
+        // The first rule document and screenshot have unique hashes. Every other hash is
+        // repeated in the uncovered tail, where it already appears in the outgoing request.
         // 2. Build 200-round heavy RP session with 8 spans + 200 mixed rule/casual files & images
         var msgs: [ChatMessage] = []
         msgs.reserveCapacity(400)
@@ -415,7 +417,7 @@ final class BugfixStressPerfTests: XCTestCase {
                         size: isRuleDoc ? 24_000 : 220_000,
                         isImage: false,
                         mimeType: isRuleDoc ? "application/vnd.openxmlformats-officedocument.wordprocessingml.document" : "text/plain",
-                        localFileName: String(format: "%024x_%08x.dat", (i % 6) + 1, i)
+                        localFileName: String(format: "%024x_%08x.dat", i == 1 ? 80 : (i % 6) + 1, i)
                     )
                 )
             }
@@ -428,7 +430,7 @@ final class BugfixStressPerfTests: XCTestCase {
                         size: 180_000,
                         isImage: true,
                         mimeType: "image/png",
-                        localFileName: String(format: "%024x_%08x.png", (i % 12) + 100, i)
+                        localFileName: String(format: "%024x_%08x.png", i == 16 ? 180 : (i % 12) + 100, i)
                     )
                 )
             }
@@ -481,6 +483,7 @@ final class BugfixStressPerfTests: XCTestCase {
         for item in projected1 {
             if case .compaction(let sp, let carried) = item {
                 for f in carried {
+                    XCTAssertTrue(["doc-1", "img-16"].contains(f.id), "A file already in an original turn should not be carried again")
                     if f.isImage { imgsCount += 1 } else { docsCount += 1 }
                     if f.size >= 220_000 && f.name.hasSuffix(".txt") { hasGiantTxt = true }
                 }

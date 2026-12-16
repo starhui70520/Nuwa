@@ -10,6 +10,7 @@ enum AIStreamEvent {
     case prependToolBlocks([ReplyBlock])
     case messageDelta(stopReason: String?, title: String?)
     case usage(inputTokens: Int?, outputTokens: Int?, cachedInputTokens: Int?)
+    case historyAttachmentsOmitted(Int)
     case disablePrefix
 }
 
@@ -29,6 +30,19 @@ enum OpenAISearchMode: String, Hashable {
     case deepseekTools
     case openaiWebSearchOptions
     case none
+}
+
+enum StudioResponseError: LocalizedError, Sendable {
+    case incomplete, refused, invalidCall, characterUnavailable
+
+    var errorDescription: String? {
+        switch self {
+        case .incomplete: return "创作回复未完整结束，请重试"
+        case .refused: return "模型未提供可用的创作回复，请调整输入后重试"
+        case .invalidCall: return "导演返回的角色调用不完整，请重试"
+        case .characterUnavailable: return "无法确定本轮调用的项目角色，请检查角色名单后重试"
+        }
+    }
 }
 
 enum AIClientError: LocalizedError {
@@ -121,8 +135,8 @@ enum AIClientError: LocalizedError {
             return clean.isEmpty ? "暂不支持解析该图片，请更换 JPG / PNG / WebP 图片后重试。" : clean
         case .tooManyImages(_, let message):
             return AIClientError.httpError(400, message).errorDescription
-        case .invalidatedFiles(_, let message):
-            return AIClientError.httpError(400, message).errorDescription
+        case .invalidatedFiles:
+            return "文件引用已失效，无法安全自动重传，请重新选择附件后再发送。"
         case .decodingError:
             return "解析服务端响应失败。"
         }
@@ -137,11 +151,11 @@ enum AIClientError: LocalizedError {
         return message.range(of: "user input too long.*exceeds max 32768 tokens", options: [.regularExpression, .caseInsensitive]) != nil
     }
 
-    fileprivate func invalidatedFiles(in messages: [[String: Any]]) -> AIClientError? {
+    func invalidatedFiles(in messages: [[String: Any]]) -> AIClientError? {
         guard case .httpError(let code, let message) = self,
-              code == 400 || code == 422,
+              code == 400 || code == 404 || code == 410 || code == 422,
               message.range(
-                of: #"file_ids? do(?:es)? not exist or (?:are|is) not created under your account|file data not found for file_id|(?:\.source)?\.?file_id[:\s]+invalid file_id|invalid file_id"#,
+                of: #"file_ids? do(?:es)? not exist or (?:are|is) not created under your account|file data not found for file_id|(?:\.source)?\.?file_id[:\s]+invalid file_id|invalid file_id|(?:file[_ ]?id|file)\b[^\n]{0,96}\b(?:expired|not found|has expired)\b|file_expired"#,
                 options: [.regularExpression, .caseInsensitive]
               ) != nil
         else { return nil }
@@ -155,12 +169,19 @@ enum AIClientError: LocalizedError {
                 return nil
             }
         })
-        let regex = try? NSRegularExpression(pattern: #"file-(?:api|rk)-[\w-]+|\bfile-[a-zA-Z0-9_-]{12,}\b"#)
+        let regex = try? NSRegularExpression(pattern: #"\bfile-[a-zA-Z0-9_-]+\b"#)
         let range = NSRange(message.startIndex..., in: message)
         let mentioned = Set((regex?.matches(in: message, range: range) ?? []).compactMap {
             Range($0.range, in: message).map { String(message[$0]) }
         })
-        let target = mentioned.isEmpty ? sentIds : sentIds.intersection(mentioned)
+        // A vague failure with several possible IDs cannot authorize a bulk upload.
+        // Never try an ID named by the server unless it was in this exact request.
+        let explicit = mentioned.union(sentIds.filter { id in
+            guard !id.isEmpty else { return false }
+            let escaped = NSRegularExpression.escapedPattern(for: id)
+            return message.range(of: "(?<![A-Za-z0-9_-])\(escaped)(?![A-Za-z0-9_-])", options: .regularExpression) != nil
+        })
+        let target = explicit.isEmpty && sentIds.count == 1 ? sentIds : sentIds.intersection(explicit)
         return target.isEmpty ? nil : .invalidatedFiles(target, message: message)
     }
 
@@ -204,7 +225,7 @@ enum AIClient {
     static let maxRequestImages = 600
 
     /// 专用流式会话：单帧空闲超时 300s（覆盖 450K+ 冷启动 Prefill / 深度思考停顿），单次流总时长上限 3600s。
-    private static let streamSession: URLSession = {
+    @TaskLocal static var streamSession: URLSession = {
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 300
         config.timeoutIntervalForResource = 3600
@@ -216,7 +237,7 @@ enum AIClient {
     private static func openStreamBytes(for request: URLRequest) async throws -> (URLSession.AsyncBytes, URLResponse) {
         do {
             return try await streamSession.bytes(for: request)
-        } catch let urlErr as URLError where urlErr.code == .networkConnectionLost {
+        } catch let urlErr as URLError where urlErr.code == .networkConnectionLost && request.httpBodyStream == nil {
             try await Task.sleep(nanoseconds: 200_000_000)
             try Task.checkCancellation()
             var freshReq = request
@@ -274,7 +295,7 @@ enum AIClient {
 
     static let defaultGeminiBaseUrl = "https://generativelanguage.googleapis.com"
     static let defaultGeminiModel = "gemini-flash-latest"
-    private static let maxGeminiInlineFileBytes = 18 * 1024 * 1024
+    static let maxGeminiInlineFileBytes = 18 * 1024 * 1024
 
     static func resolveGeminiBaseUrl(_ rawBaseUrl: String) -> String {
         var trimmed = rawBaseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -547,14 +568,11 @@ enum AIClient {
         return "\(apiProtocol.rawValue):\(origin):\(fp)"
     }
 
-    static func isServerIdUsable(_ serverId: String?, scope: String?, currentScope: String, isOpenAI: Bool) -> Bool {
-        guard let sid = serverId, !sid.isEmpty else { return false }
-        if let scope, !scope.isEmpty {
-            return scope == currentScope
-        }
-        // 旧版无 scope 的历史附件仅允许在 DeepSeek / Anthropic 原有通道兼容复用，避免泄漏给第三方 OpenAI 网关
-        if !isOpenAI { return true }
-        return currentScope.contains("deepseek.com")
+    static func isServerIdUsable(_ serverId: String?, scope: String?, currentScope: String) -> Bool {
+        // A legacy ID without a provider and credential scope has no known owner.
+        // Prefer the local original. If it is gone, report the missing attachment.
+        guard let sid = serverId, !sid.isEmpty, !currentScope.isEmpty else { return false }
+        return scope == currentScope
     }
 
     static func canInlineTextFile(name: String, size: Int) -> Bool {
@@ -567,9 +585,8 @@ enum AIClient {
         guard !file.isImage,
               canInlineTextFile(name: file.name, size: file.size),
               let url = AttachmentStore.localURL(for: file),
-              let data = try? Data(contentsOf: url),
+              let data = try? AttachmentPolicy.standard.read(url, name: file.name, isImage: false, tighterLimit: maxInlineTextFileBytes),
               !data.isEmpty,
-              data.count <= maxInlineTextFileBytes,
               !data.contains(0),
               let text = String(data: data, encoding: .utf8)
         else { return nil }
@@ -666,11 +683,18 @@ enum AIClient {
             .appendingPathComponent("nuwa_upload_\(UUID().uuidString).multipart")
         defer { try? FileManager.default.removeItem(at: tempMultipartURL) }
 
+        let policy = AttachmentPolicy(baseURL: baseUrl, useAccount: useAccount)
+        let isImage = mimeType.lowercased().hasPrefix("image/") || AttachmentStore.isImageName(fileName)
         let effectivePurpose: String? = isOpenAI ? (purpose ?? "user_data") : purpose
-        let safeMime = mimeType.isEmpty ? "application/octet-stream" : mimeType
+        let safeMime = mimeType.isEmpty || mimeType.rangeOfCharacter(from: .controlCharacters) != nil
+            ? "application/octet-stream" : mimeType
+        let safeName = fileName.components(separatedBy: CharacterSet.controlCharacters.union(CharacterSet(charactersIn: "\"\\")))
+            .joined(separator: "_")
 
         try await Task.detached(priority: .userInitiated) {
-            FileManager.default.createFile(atPath: tempMultipartURL.path, contents: nil)
+            guard FileManager.default.createFile(atPath: tempMultipartURL.path, contents: nil) else {
+                throw CocoaError(.fileWriteUnknown)
+            }
             let writer = try FileHandle(forWritingTo: tempMultipartURL)
             defer { try? writer.close() }
 
@@ -681,13 +705,17 @@ enum AIClient {
                 preamble += "\(effectivePurpose)\r\n"
             }
             preamble += "--\(boundary)\r\n"
-            preamble += "Content-Disposition: form-data; name=\"file\"; filename=\"\(fileName)\"\r\n"
+            preamble += "Content-Disposition: form-data; name=\"file\"; filename=\"\(safeName)\"\r\n"
             preamble += "Content-Type: \(safeMime)\r\n\r\n"
             if let preambleData = preamble.data(using: .utf8) {
                 try writer.write(contentsOf: preambleData)
             }
 
             if let fileURL, FileManager.default.fileExists(atPath: fileURL.path) {
+                var written = 0
+                if let bytes = (try? fileURL.resourceValues(forKeys: [.fileSizeKey]))?.fileSize {
+                    try policy.validate(name: fileName, isImage: isImage, bytes: bytes)
+                }
                 let reader = try FileHandle(forReadingFrom: fileURL)
                 defer { try? reader.close() }
                 while true {
@@ -695,12 +723,16 @@ enum AIClient {
                         guard let chunk = try reader.read(upToCount: 256 * 1024), !chunk.isEmpty else {
                             return false
                         }
+                        written += chunk.count
+                        try policy.validate(name: fileName, isImage: isImage, bytes: written)
                         try writer.write(contentsOf: chunk)
                         return true
                     }
                     if !shouldContinue { break }
                 }
+                try policy.validate(name: fileName, isImage: isImage, bytes: written)
             } else if let fallbackData {
+                try policy.validate(name: fileName, isImage: isImage, bytes: fallbackData.count)
                 try writer.write(contentsOf: fallbackData)
             } else {
                 throw AIClientError.uploadFailed("本地附件文件不存在")
@@ -711,6 +743,7 @@ enum AIClient {
             }
         }.value
 
+        try Task.checkCancellation()
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         // DeepSeek 服务端解析 PDF/Word/PPT 同步耗时最高可达 120s，上传超时放宽至 180s
@@ -736,7 +769,7 @@ enum AIClient {
             if error is CancellationError || (error as? URLError)?.code == .cancelled {
                 throw error
             }
-            await AppLogStore.shared.record(.error, source: "api.upload", message: "POST /files network error", detail: error.localizedDescription)
+            await AppLogStore.shared.record(.error, source: "api.upload", message: ClientDiagnostics.failure(error))
             throw AIClientError.uploadFailed("网络连接异常（\(error.localizedDescription)）")
         }
         guard let http = response as? HTTPURLResponse else {
@@ -744,7 +777,7 @@ enum AIClient {
         }
         guard (200...299).contains(http.statusCode) else {
             let msg = extractErrorMessage(from: respData)
-            await AppLogStore.shared.record(.error, source: "api.upload", message: "POST /files -> HTTP \(http.statusCode)", detail: msg)
+            await AppLogStore.shared.record(.error, source: "api.upload", message: "HTTP \(http.statusCode)")
             throw AIClientError.httpError(http.statusCode, msg)
         }
         if let obj = try? JSONSerialization.jsonObject(with: respData) as? [String: Any],
@@ -977,6 +1010,30 @@ enum AIClient {
         var openAIForceInlineFallback: Bool = false
         var openAISearchMode: OpenAISearchMode = .none
         var openAIIncludeThinking: Bool = false
+        var requiresSummaryFinish: Bool = false
+        var requiresStudioFinish: Bool = false
+
+        /// Inspect the provider's reason before mapping it to the chat UI's stop reasons.
+        func validateFinish(_ reason: String?) throws {
+            if requiresSummaryFinish { try CompactionRejection.requireNormalFinish(reason) }
+            guard requiresStudioFinish else { return }
+            switch reason?.lowercased() {
+            case "stop", "end_turn": return
+            case "refusal", "content_filter", "safety", "recitation", "blocklist", "prohibited_content", "spii", "image_safety":
+                throw StudioResponseError.refused
+            default: throw StudioResponseError.incomplete
+            }
+        }
+
+        func rejectMalformedFrame() throws {
+            if requiresSummaryFinish { throw CompactionRejection.incomplete }
+            if requiresStudioFinish { throw StudioResponseError.incomplete }
+        }
+
+        func rejectTemplateOrRefusal() throws {
+            if requiresSummaryFinish { throw CompactionRejection.invalid }
+            if requiresStudioFinish { throw StudioResponseError.refused }
+        }
     }
 
     /// 所有上下文压缩摘要统一走内置 RankAI 免费接口（显式携带 thinking: disabled，不消耗用户自有额度）。
@@ -1006,31 +1063,49 @@ enum AIClient {
             omitExtendedFor1M: true,
             rejectedFileIds: [],
             imageCap: 0,
-            openAIIncludeThinking: true
+            openAIIncludeThinking: true,
+            requiresSummaryFinish: true
         )
+        return try await collectSummary(streamChat(params))
+    }
+
+    static func collectSummary(_ events: AsyncThrowingStream<AIStreamEvent, Error>) async throws -> String {
         var rawSummary = ""
-        for try await event in streamChat(params) {
+        var endedNormally = false
+        for try await event in events {
             try Task.checkCancellation()
             switch event {
             case .blockStart(_, let block):
-                if case .text(_, let text, _, _) = block, !text.isEmpty {
+                if case .text(_, let text, _, let template) = block {
+                    if template { throw CompactionRejection.invalid }
                     rawSummary += text
                 }
             case .textDelta(_, let text):
                 rawSummary += text
+            case .messageDelta(let reason, _):
+                guard let reason else { continue }
+                try CompactionRejection.requireNormalFinish(reason)
+                endedNormally = true
             default:
                 break
             }
         }
+        try Task.checkCancellation()
+        guard endedNormally else { throw CompactionRejection.incomplete }
         return rawSummary
     }
 
     static func streamChat(_ params: StreamParams) -> AsyncThrowingStream<AIStreamEvent, Error> {
         AsyncThrowingStream { continuation in
             let task = Task {
+                let requestInfo = ClientDiagnostics.request(params)
                 do {
                     guard !params.secret.isEmpty else {
                         throw AIClientError.missingConfiguration
+                    }
+                    let policy = AttachmentPolicy(baseURL: params.baseUrl, useAccount: params.useAccount)
+                    for file in params.question.files where file.size > 0 {
+                        try policy.validateForDelivery(name: file.name, isImage: file.isImage, bytes: file.size)
                     }
                     if !params.useAccount && params.apiProtocol == .gemini {
                         try await streamGemini(params, continuation: continuation)
@@ -1039,11 +1114,12 @@ enum AIClient {
                     } else {
                         try await streamAnthropic(params, continuation: continuation)
                     }
+                    await AppLogStore.shared.record(.info, source: "api.stream", message: requestInfo + " completed")
                     continuation.finish()
                 } catch is CancellationError {
-                    continuation.finish()
+                    continuation.finish(throwing: CancellationError())
                 } catch {
-                    await AppLogStore.shared.record(.error, source: "api.stream", message: error.localizedDescription)
+                    await AppLogStore.shared.record(.error, source: "api.stream", message: requestInfo + " " + ClientDiagnostics.failure(error))
                     continuation.finish(throwing: error)
                 }
             }
@@ -1141,12 +1217,9 @@ enum AIClient {
         }
 
         appendReminder(params.latestReminder)
-        let (qObj, qHasFile) = buildAnthropicUserMessage(
-            params.question,
-            rejectedFileIds: [],
-            currentScope: currentScope
+        let (qObj, qHasFile) = try buildCurrentAnthropicTurn(
+            params.question, currentScope: currentScope, imageCap: params.imageCap
         )
-            ?? (["role": "user", "content": params.question.content], false)
         hasAnyFile = hasAnyFile || qHasFile
         payloadMessages.append(qObj)
 
@@ -1161,12 +1234,19 @@ enum AIClient {
         }
 
         payloadMessages = limitRequestImages(payloadMessages, maxImages: params.imageCap)
-        hasAnyFile = payloadMessages.contains { msg in
-            guard msg["role"] as? String == "user",
-                  let blocks = msg["content"] as? [[String: Any]] else { return false }
-            return blocks.contains { block in
+        let sentCount = payloadMessages.reduce(into: 0) { count, message in
+            guard message["role"] as? String == "user",
+                  let blocks = message["content"] as? [[String: Any]] else { return }
+            for block in blocks {
                 let kind = block["type"] as? String
-                return kind == "image" || kind == "document"
+                if kind == "image" || kind == "document" { count += 1 }
+            }
+        }
+        hasAnyFile = sentCount > 0
+        let omittedHistory = projected.reduce(params.question.files.count - sentCount) { count, item in
+            switch item {
+            case .round(let question, _): return count + question.files.count
+            case .compaction(_, let carried): return count + carried.count
             }
         }
 
@@ -1244,7 +1324,10 @@ enum AIClient {
                     throw AIClientError.unsupportedImage(historyFileIds: resolved.ids, message: errorText)
                 }
                 if resolved.isCurrentTurn {
-                    throw AIClientError.unsupportedImage(historyFileIds: [], message: errorText)
+                    let files = params.question.files
+                    let image = files.indices.contains(blockIndex) && files[blockIndex].isImage
+                        ? files[blockIndex].name : files.filter(\.isImage).map(\.name).joined(separator: "、")
+                    throw AttachmentDeliveryError(fileName: image, reason: "当前渠道无法读取图片，请重新选择")
                 }
             }
             throw error.invalidatedFiles(in: payloadMessages) ?? error
@@ -1253,6 +1336,7 @@ enum AIClient {
             throw AIClientError.streamError("服务端没有返回流式回复。")
         }
 
+        if omittedHistory > 0 { continuation.yield(.historyAttachmentsOmitted(omittedHistory)) }
         var currentEventName = ""
         var sawStopReason = false
         for try await rawLine in bytes.lines {
@@ -1276,15 +1360,17 @@ enum AIClient {
                 if currentEventName == "error" {
                     throw AIClientError.streamError(jsonStr)
                 }
+                try params.rejectMalformedFrame()
                 continue
             }
 
             if let err = obj["error"] as? [String: Any], let msg = err["message"] as? String {
                 throw AIClientError.streamError(msg)
             }
-            if currentEventName == "error" {
+            if currentEventName == "error" || obj["type"] as? String == "error" {
                 throw AIClientError.streamError(jsonStr)
             }
+            if let error = obj["error"], !(error is NSNull) { try params.rejectMalformedFrame() }
 
             let type = obj["type"] as? String ?? ""
             switch type {
@@ -1309,6 +1395,7 @@ enum AIClient {
                       let blockDict = obj["content_block"] as? [String: Any]
                 else { continue }
                 if let parsedBlock = parseAnthropicStartBlock(blockDict) {
+                    if case .text(_, _, _, true) = parsedBlock { try params.rejectTemplateOrRefusal() }
                     continuation.yield(.blockStart(index: idx, block: parsedBlock))
                 } else if (blockDict["type"] as? String) == "tool_use" {
                     continuation.yield(.disablePrefix)
@@ -1369,12 +1456,16 @@ enum AIClient {
                 }
                 if let delta = obj["delta"] as? [String: Any] {
                     let stopReason = delta["stop_reason"] as? String
-                    if let stopReason, !stopReason.isEmpty { sawStopReason = true }
+                    if let stopReason, !stopReason.isEmpty {
+                        try params.validateFinish(stopReason)
+                        sawStopReason = true
+                    }
                     let title = delta["title"] as? String
                     continuation.yield(.messageDelta(stopReason: stopReason, title: title))
                 }
 
             case "message_stop":
+                if !sawStopReason { try params.validateFinish(nil) }
                 return
 
             default:
@@ -1489,39 +1580,6 @@ enum AIClient {
         }
 
         return ([], false)
-    }
-
-    private static func buildAnthropicUserMessage(
-        _ message: ChatMessage,
-        rejectedFileIds: Set<String>,
-        currentScope: String
-    ) -> ([String: Any], Bool)? {
-        let uploadedFiles = message.files.filter { file in
-            guard isServerIdUsable(file.serverId, scope: file.serverIdScope, currentScope: currentScope, isOpenAI: false),
-                  let fid = file.serverId
-            else { return false }
-            return !(file.isImage && rejectedFileIds.contains(fid))
-        }
-        guard !uploadedFiles.isEmpty else {
-            let hasRejectedImage = message.files.contains {
-                guard $0.isImage, let id = $0.serverId else { return false }
-                return rejectedFileIds.contains(id)
-            }
-            guard !message.content.isEmpty || hasRejectedImage else { return nil }
-            let text = message.content.isEmpty ? "[图片]" : message.content
-            return (["role": "user", "content": text], false)
-        }
-        var blocks: [[String: Any]] = uploadedFiles.compactMap { file in
-            guard let fid = file.serverId else { return nil }
-            return [
-                "type": file.isImage ? "image" : "document",
-                "source": ["type": "file", "file_id": fid],
-            ]
-        }
-        if !message.content.isEmpty {
-            blocks.append(["type": "text", "text": message.content])
-        }
-        return (["role": "user", "content": blocks], true)
     }
 
     private static func buildAnthropicAssistantBlocks(
@@ -1689,10 +1747,10 @@ enum AIClient {
         }
     }
 
-    private static var maxOpenAIInlineImages: Int {
+    static var maxOpenAIInlineImages: Int {
         ChatMemoryBudget.isConstrainedDevice ? 8 : 16
     }
-    private static let maxOpenAIInlineImageBytes = 20 * 1024 * 1024
+    static let maxOpenAIInlineImageBytes = 20 * 1024 * 1024
 
     /// Serializes JSON request payloads inside an `autoreleasepool` and streams bodies >512KB from a
     /// temporary file via `httpBodyStream` so multimodal base64 payloads aren't duplicated in URLSession RAM.
@@ -1712,115 +1770,17 @@ enum AIClient {
                 inlineData = encoded
             }
         }
-        if let spill = tempURL, let stream = InputStream(url: spill) {
+        if let spill = tempURL {
+            guard let stream = InputStream(url: spill) else {
+                try? FileManager.default.removeItem(at: spill)
+                throw URLError(.cannotOpenFile)
+            }
             request.httpBodyStream = stream
             request.setValue(String(serializedCount), forHTTPHeaderField: "Content-Length")
             return spill
         }
         request.httpBody = inlineData
         return nil
-    }
-
-    private static func buildOpenAIImagePart(for file: FileAttachment) -> [String: Any]? {
-        guard file.isImage,
-              let url = AttachmentStore.localURL(for: file)
-        else { return nil }
-        return autoreleasepool {
-            guard let rawData = try? Data(contentsOf: url, options: [.mappedIfSafe]),
-                  !rawData.isEmpty
-            else { return nil }
-            let normalized = AttachmentStore.normalizeImageForUpload(data: rawData, fileName: file.name)
-            guard !normalized.data.isEmpty, normalized.data.count <= maxOpenAIInlineImageBytes else {
-                return nil
-            }
-            let mime = normalized.mimeType.isEmpty ? "image/jpeg" : normalized.mimeType
-            let dataUrl = "data:\(mime);base64,\(normalized.data.base64EncodedString())"
-            return [
-                "type": "image_url",
-                "image_url": ["url": dataUrl],
-            ]
-        }
-    }
-
-    private static func makeOpenAIFilePart(fileId: String, style: OpenAIFileBlockStyle) -> [String: Any] {
-        switch style {
-        case .deepseekFlat:
-            return ["type": "file", "file_id": fileId]
-        case .openaiNested:
-            return ["type": "file", "file": ["file_id": fileId]]
-        }
-    }
-
-    private static func buildOpenAIUserTurn(
-        _ message: ChatMessage,
-        isHistory: Bool,
-        currentScope: String,
-        allowFileBlocks: Bool,
-        forceInlineImages: Bool,
-        fileBlockStyle: OpenAIFileBlockStyle,
-        rejectedFileIds: Set<String>,
-        totalImageBudget: inout Int,
-        inlineImageBudget: inout Int
-    ) -> (content: Any?, usedFileBlock: Bool) {
-        var mediaParts: [[String: Any]] = []
-        var inlineTextParts: [String] = []
-        var skippedBinaryNames: [String] = []
-        var usedFileBlock = false
-
-        for file in message.files {
-            if file.isImage {
-                guard totalImageBudget > 0 else { continue }
-                if allowFileBlocks,
-                   !forceInlineImages,
-                   let sid = file.serverId,
-                   isServerIdUsable(sid, scope: file.serverIdScope, currentScope: currentScope, isOpenAI: true),
-                   !rejectedFileIds.contains(sid) {
-                    mediaParts.append(makeOpenAIFilePart(fileId: sid, style: fileBlockStyle))
-                    totalImageBudget -= 1
-                    usedFileBlock = true
-                    continue
-                }
-                guard inlineImageBudget > 0 else { continue }
-                if let part = buildOpenAIImagePart(for: file) {
-                    mediaParts.append(part)
-                    totalImageBudget -= 1
-                    inlineImageBudget -= 1
-                }
-                continue
-            }
-
-            if allowFileBlocks,
-               let sid = file.serverId,
-               isServerIdUsable(sid, scope: file.serverIdScope, currentScope: currentScope, isOpenAI: true) {
-                mediaParts.append(makeOpenAIFilePart(fileId: sid, style: fileBlockStyle))
-                usedFileBlock = true
-                continue
-            }
-
-            if let inlineText = readInlineTextFile(for: file) {
-                inlineTextParts.append(inlineText)
-                continue
-            }
-            if isHistory {
-                skippedBinaryNames.append(file.name)
-            }
-        }
-
-        var textParts = inlineTextParts
-        if !message.content.isEmpty {
-            textParts.append(message.content)
-        }
-        var finalText = textParts.joined(separator: "\n\n")
-        if finalText.isEmpty && mediaParts.isEmpty && !skippedBinaryNames.isEmpty {
-            finalText = skippedBinaryNames.map { "[附件: \($0)]" }.joined(separator: " ")
-        }
-        if mediaParts.isEmpty {
-            return (finalText.isEmpty ? nil : finalText, usedFileBlock)
-        }
-        if !finalText.isEmpty {
-            mediaParts.append(["type": "text", "text": finalText])
-        }
-        return (mediaParts, usedFileBlock)
     }
 
     private static func streamOpenAI(
@@ -1845,26 +1805,27 @@ enum AIClient {
         var inlineImageBudget = min(maxOpenAIInlineImages, totalImageBudget)
         var usedFileBlocks = false
 
-        let currentTurn = buildOpenAIUserTurn(
+        let currentTurn = try buildOpenAIUserTurn(
             params.question,
             isHistory: false,
             currentScope: currentScope,
             allowFileBlocks: allowFileBlocks,
             forceInlineImages: params.openAIForceInlineFallback,
             fileBlockStyle: params.openAIFileBlockStyle,
-            rejectedFileIds: params.rejectedFileIds,
+            rejectedFileIds: [],
             totalImageBudget: &totalImageBudget,
             inlineImageBudget: &inlineImageBudget
         )
         usedFileBlocks = usedFileBlocks || currentTurn.usedFileBlock
 
+        var omittedHistory = 0
         var historyContentByItem: [Int: Any] = [:]
         for idx in stride(from: projected.count - 1, through: 0, by: -1) {
             switch projected[idx] {
             case .compaction(let span, let carriedFiles):
                 guard !carriedFiles.isEmpty else { continue }
                 let pair = ContextCompaction.toCompactionMessagePair(span, carriedFiles: carriedFiles)
-                let built = buildOpenAIUserTurn(
+                let built = try buildOpenAIUserTurn(
                     ChatMessage(role: .user, content: pair.userText, files: carriedFiles),
                     isHistory: true,
                     currentScope: currentScope,
@@ -1873,7 +1834,8 @@ enum AIClient {
                     fileBlockStyle: params.openAIFileBlockStyle,
                     rejectedFileIds: params.rejectedFileIds,
                     totalImageBudget: &totalImageBudget,
-                    inlineImageBudget: &inlineImageBudget
+                    inlineImageBudget: &inlineImageBudget,
+                    onHistoryOmitted: { omittedHistory += $0 }
                 )
                 usedFileBlocks = usedFileBlocks || built.usedFileBlock
                 if let content = built.content {
@@ -1887,7 +1849,7 @@ enum AIClient {
                         ? recalledPrefix
                         : "\(recalledPrefix)\n\n\(effectiveQuestion.content)"
                 }
-                let built = buildOpenAIUserTurn(
+                let built = try buildOpenAIUserTurn(
                     effectiveQuestion,
                     isHistory: true,
                     currentScope: currentScope,
@@ -1896,7 +1858,8 @@ enum AIClient {
                     fileBlockStyle: params.openAIFileBlockStyle,
                     rejectedFileIds: params.rejectedFileIds,
                     totalImageBudget: &totalImageBudget,
-                    inlineImageBudget: &inlineImageBudget
+                    inlineImageBudget: &inlineImageBudget,
+                    onHistoryOmitted: { omittedHistory += $0 }
                 )
                 usedFileBlocks = usedFileBlocks || built.usedFileBlock
                 if let content = built.content {
@@ -1929,9 +1892,8 @@ enum AIClient {
                 payloadMessages.append(["role": "assistant", "content": text])
             }
         }
-        if let currentContent = currentTurn.content {
-            payloadMessages.append(["role": "user", "content": currentContent])
-        }
+        guard let currentContent = currentTurn.content else { throw AIClientError.decodingError }
+        payloadMessages.append(["role": "user", "content": currentContent])
         if let prefix = params.prefixReply, prefix.canContinueReply {
             let text = buildAnthropicAssistantBlocks(prefix, isPrefix: true)
                 .compactMap { $0["text"] as? String }.joined(separator: "\n")
@@ -2006,10 +1968,13 @@ enum AIClient {
             throw AIClientError.streamError("服务端没有返回流式回复。")
         }
 
+        if omittedHistory > 0 { continuation.yield(.historyAttachmentsOmitted(omittedHistory)) }
         var blockIndex = 0
         var thinkingIdx: Int?
         var textIdx: Int?
         var finishReason: String?
+        var sawRefusal = false
+        var errorFrame = false
         var sawDone = false
         var confirmedCapabilities = false
         var emittedAnyText = false
@@ -2249,19 +2214,29 @@ enum AIClient {
         for try await rawLine in bytes.lines {
             try Task.checkCancellation()
             let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.hasPrefix("event:") {
+                errorFrame = line.dropFirst(6).trimmingCharacters(in: .whitespaces) == "error"
+                continue
+            }
             guard line.hasPrefix("data:") else { continue }
             let jsonStr = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
             if jsonStr == "[DONE]" {
+                if errorFrame { try params.rejectMalformedFrame() }
                 sawDone = true
                 break
             }
             guard let data = jsonStr.data(using: .utf8),
                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-            else { continue }
+            else {
+                try params.rejectMalformedFrame()
+                continue
+            }
 
             if let err = obj["error"] as? [String: Any], let msg = err["message"] as? String {
                 throw AIClientError.streamError(msg)
             }
+            if let error = obj["error"], !(error is NSNull) { try params.rejectMalformedFrame() }
+            if errorFrame || obj["type"] as? String == "error" { try params.rejectMalformedFrame() }
             if let usageObj = obj["usage"] as? [String: Any] {
                 let promptTokens = usageObj["prompt_tokens"] as? Int
                 let completionTokens = usageObj["completion_tokens"] as? Int
@@ -2297,8 +2272,15 @@ enum AIClient {
             if let choiceEvent = first["server_tool_event"] as? [String: Any] {
                 emitOpenAIServerToolBlock(choiceEvent, forceComplete: (choiceEvent["type"] as? String)?.lowercased() == "call_completed")
             }
-            if let fr = first["finish_reason"] as? String { finishReason = fr }
+            if let fr = first["finish_reason"] as? String {
+                try params.validateFinish(fr)
+                finishReason = fr
+            }
             guard let delta = first["delta"] as? [String: Any] else { continue }
+            if (delta["refusal"] as? String)?.isEmpty == false || delta["is_template"] as? Bool == true {
+                try params.rejectTemplateOrRefusal()
+                sawRefusal = true
+            }
 
             if let toolCalls = delta["server_tool_calls"] as? [[String: Any]], !toolCalls.isEmpty {
                 for call in toolCalls {
@@ -2363,7 +2345,8 @@ enum AIClient {
             }
         }
 
-        guard sawDone || finishReason != nil else { throw AIClientError.interruptedStream }
+        guard sawDone || finishReason?.isEmpty == false else { throw AIClientError.interruptedStream }
+        try params.validateFinish(finishReason)
         if let thIdx = thinkingIdx { continuation.yield(.blockStop(index: thIdx)) }
         if let tIdx = textIdx { continuation.yield(.blockStop(index: tIdx)) }
         if emittedToolResultIds.isEmpty {
@@ -2392,126 +2375,18 @@ enum AIClient {
         if !deferredToolBlocks.isEmpty {
             continuation.yield(.prependToolBlocks(deferredToolBlocks))
         }
-        let mappedStop = finishReason == "length" ? "max_tokens" : (finishReason == "content_filter" ? "refusal" : "end_turn")
+        let mappedStop: String
+        switch finishReason?.lowercased() {
+        case _ where sawRefusal: mappedStop = "refusal"
+        case "length", "max_tokens", "max_output_tokens": mappedStop = "max_tokens"
+        case "content_filter", "refusal": mappedStop = "refusal"
+        case nil, "stop", "end_turn": mappedStop = "end_turn"
+        default: mappedStop = finishReason ?? "end_turn"
+        }
         continuation.yield(.messageDelta(stopReason: mappedStop, title: nil))
     }
 
     // MARK: - Google Gemini Native Streaming Protocol
-
-    private static func inferGeminiMimeType(mimeType: String, fileName: String) -> String {
-        let trimmed = mimeType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if !trimmed.isEmpty && trimmed != "application/octet-stream" {
-            return trimmed
-        }
-        let ext = (fileName as NSString).pathExtension.lowercased()
-        switch ext {
-        case "pdf": return "application/pdf"
-        case "jpg", "jpeg": return "image/jpeg"
-        case "png": return "image/png"
-        case "webp": return "image/webp"
-        case "gif": return "image/gif"
-        case "heic": return "image/heic"
-        case "heif": return "image/heif"
-        case "mp3": return "audio/mpeg"
-        case "wav": return "audio/wav"
-        case "ogg": return "audio/ogg"
-        case "flac": return "audio/flac"
-        case "aac": return "audio/aac"
-        case "m4a": return "audio/mp4"
-        case "mp4": return "video/mp4"
-        case "mov": return "video/quicktime"
-        case "webm": return "video/webm"
-        case "mpeg", "mpg": return "video/mpeg"
-        default: return "application/octet-stream"
-        }
-    }
-
-    private static func isGeminiNativeBinary(mimeType: String, fileName: String) -> Bool {
-        let mime = inferGeminiMimeType(mimeType: mimeType, fileName: fileName)
-        return mime.hasPrefix("image/")
-            || mime == "application/pdf"
-            || mime.hasPrefix("audio/")
-            || mime.hasPrefix("video/")
-    }
-
-    private static func buildGeminiInlinePart(for file: FileAttachment, remainingBytes: inout Int) -> [String: Any]? {
-        guard let url = AttachmentStore.localURL(for: file) else { return nil }
-        var consumedBytes = 0
-        let part: [String: Any]? = autoreleasepool {
-            guard let rawData = try? Data(contentsOf: url, options: [.mappedIfSafe]),
-                  !rawData.isEmpty
-            else { return nil }
-            let finalData: Data
-            let mime: String
-            if file.isImage {
-                let normalized = AttachmentStore.normalizeImageForUpload(data: rawData, fileName: file.name)
-                finalData = normalized.data
-                mime = inferGeminiMimeType(mimeType: normalized.mimeType, fileName: normalized.fileName)
-            } else {
-                finalData = rawData
-                mime = inferGeminiMimeType(mimeType: file.mimeType, fileName: file.name)
-            }
-            guard !finalData.isEmpty, finalData.count <= remainingBytes else { return nil }
-            consumedBytes = finalData.count
-            return [
-                "inlineData": [
-                    "mimeType": mime,
-                    "data": finalData.base64EncodedString(),
-                ],
-            ]
-        }
-        if part != nil {
-            remainingBytes -= consumedBytes
-        }
-        return part
-    }
-
-    private static func buildGeminiUserParts(
-        _ message: ChatMessage,
-        isHistory: Bool,
-        remainingImages: inout Int,
-        remainingBytes: inout Int
-    ) -> [[String: Any]] {
-        var mediaParts: [[String: Any]] = []
-        var inlineTextParts: [String] = []
-        var skippedNames: [String] = []
-
-        for file in message.files {
-            if file.isImage {
-                guard remainingImages > 0 else { continue }
-                if let part = buildGeminiInlinePart(for: file, remainingBytes: &remainingBytes) {
-                    mediaParts.append(part)
-                    remainingImages -= 1
-                }
-                continue
-            }
-            if let inlineText = readInlineTextFile(for: file) {
-                inlineTextParts.append(inlineText)
-                continue
-            }
-            if isGeminiNativeBinary(mimeType: file.mimeType, fileName: file.name),
-               let part = buildGeminiInlinePart(for: file, remainingBytes: &remainingBytes) {
-                mediaParts.append(part)
-                continue
-            }
-            if isHistory {
-                skippedNames.append(file.name)
-            }
-        }
-
-        var textParts = inlineTextParts
-        if !message.content.isEmpty {
-            textParts.append(message.content)
-        }
-        var finalText = textParts.joined(separator: "\n\n")
-        if finalText.isEmpty && mediaParts.isEmpty && !skippedNames.isEmpty {
-            finalText = skippedNames.map { "[附件: \($0)]" }.joined(separator: " ")
-        }
-        if !finalText.isEmpty {
-            mediaParts.append(["text": finalText])
-        }
-        return mediaParts
-    }
 
     private static func isGeminiThinkingRejected(status: Int, message: String) -> Bool {
         guard status == 400 || status == 422 else { return false }
@@ -2539,13 +2414,13 @@ enum AIClient {
         if let blockReason, !blockReason.isEmpty {
             return "refusal"
         }
-        switch finishReason {
+        switch finishReason?.uppercased() {
         case "MAX_TOKENS":
             return "max_tokens"
         case "SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII", "IMAGE_SAFETY":
             return "refusal"
-        default:
-            return "end_turn"
+        case "STOP", "END_TURN": return "end_turn"
+        default: return finishReason ?? "end_turn"
         }
     }
 
@@ -2561,24 +2436,26 @@ enum AIClient {
         var remainingImages = min(maxOpenAIInlineImages, max(0, params.imageCap))
         var remainingBytes = maxGeminiInlineFileBytes
 
-        let currentParts = buildGeminiUserParts(
+        let currentParts = try buildGeminiUserParts(
             params.question,
             isHistory: false,
             remainingImages: &remainingImages,
             remainingBytes: &remainingBytes
         )
 
+        var omittedHistory = 0
         var historyPartsByItem: [Int: [[String: Any]]] = [:]
         for idx in stride(from: projected.count - 1, through: 0, by: -1) {
             switch projected[idx] {
             case .compaction(let span, let carriedFiles):
                 guard !carriedFiles.isEmpty else { continue }
                 let pair = ContextCompaction.toCompactionMessagePair(span, carriedFiles: carriedFiles)
-                let built = buildGeminiUserParts(
+                let built = try buildGeminiUserParts(
                     ChatMessage(role: .user, content: pair.userText, files: carriedFiles),
                     isHistory: true,
                     remainingImages: &remainingImages,
-                    remainingBytes: &remainingBytes
+                    remainingBytes: &remainingBytes,
+                    onHistoryOmitted: { omittedHistory += $0 }
                 )
                 if !built.isEmpty {
                     historyPartsByItem[idx] = built
@@ -2591,11 +2468,12 @@ enum AIClient {
                         ? recalledPrefix
                         : "\(recalledPrefix)\n\n\(effectiveQuestion.content)"
                 }
-                let built = buildGeminiUserParts(
+                let built = try buildGeminiUserParts(
                     effectiveQuestion,
                     isHistory: true,
                     remainingImages: &remainingImages,
-                    remainingBytes: &remainingBytes
+                    remainingBytes: &remainingBytes,
+                    onHistoryOmitted: { omittedHistory += $0 }
                 )
                 if !built.isEmpty {
                     historyPartsByItem[idx] = built
@@ -2631,6 +2509,7 @@ enum AIClient {
                 }
             }
         }
+        guard !currentParts.isEmpty else { throw AIClientError.decodingError }
         appendTurn(role: "user", parts: currentParts)
 
         let trimmedSystem = params.customSystemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2682,33 +2561,43 @@ enum AIClient {
                 throw AIClientError.streamError("服务端没有返回流式回复。")
             }
 
+            if omittedHistory > 0 { continuation.yield(.historyAttachmentsOmitted(omittedHistory)) }
             var blockIndex = 0
             var thinkingIdx: Int?
             var textIdx: Int?
             var finishReason: String?
             var blockReason: String?
-            var sawAnyChunk = false
             var searchQueries: [String] = []
             var seenQueries = Set<String>()
             var searchResults: [WebSearchResultItem] = []
             var seenUrls = Set<String>()
+            var errorFrame = false
 
             for try await rawLine in bytes.lines {
                 try Task.checkCancellation()
                 let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+                if line.hasPrefix("event:") {
+                    errorFrame = line.dropFirst(6).trimmingCharacters(in: .whitespaces) == "error"
+                    continue
+                }
                 guard line.hasPrefix("data:") else { continue }
                 let jsonStr = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
                 if jsonStr.isEmpty || jsonStr == "[DONE]" { continue }
                 guard let data = jsonStr.data(using: .utf8),
                       let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-                else { continue }
+                else {
+                    try params.rejectMalformedFrame()
+                    continue
+                }
 
                 if let err = obj["error"] as? [String: Any], let msg = err["message"] as? String {
                     throw AIClientError.streamError(msg)
                 }
-                sawAnyChunk = true
+                if let error = obj["error"], !(error is NSNull) { try params.rejectMalformedFrame() }
+                if errorFrame || obj["type"] as? String == "error" { try params.rejectMalformedFrame() }
 
                 if let pf = obj["promptFeedback"] as? [String: Any], let br = pf["blockReason"] as? String {
+                    if !br.isEmpty { try params.rejectTemplateOrRefusal() }
                     blockReason = br
                 }
                 if let usageObj = obj["usageMetadata"] as? [String: Any] {
@@ -2728,6 +2617,7 @@ enum AIClient {
                     continue
                 }
                 if let fr = first["finishReason"] as? String, !fr.isEmpty {
+                    try params.validateFinish(fr)
                     finishReason = fr
                 }
                 if let contentObj = first["content"] as? [String: Any],
@@ -2795,7 +2685,7 @@ enum AIClient {
                 }
             }
 
-            guard sawAnyChunk || finishReason != nil || blockReason != nil else {
+            guard finishReason?.isEmpty == false || blockReason?.isEmpty == false else {
                 throw AIClientError.interruptedStream
             }
             if let thIdx = thinkingIdx { continuation.yield(.blockStop(index: thIdx)) }
@@ -2810,6 +2700,7 @@ enum AIClient {
                     .webSearchResult(id: UUID(), toolUseId: toolId, kind: "search", items: searchResults, errorCode: nil),
                 ]))
             }
+            try params.validateFinish(finishReason)
             let mappedStop = mapGeminiStopReason(finishReason: finishReason, blockReason: blockReason)
             continuation.yield(.messageDelta(stopReason: mappedStop, title: nil))
             return

@@ -24,8 +24,7 @@ struct ChatComposerView: View {
     let onStartHoldVoice: () -> Void
     let onHoldCancelChange: (Bool) -> Void
     let onReleaseHoldVoice: () -> Void
-    let onPickPhotos: ([NuwaLegacyPickedImage]) -> Void
-    let onPickRecentPhoto: (Data, String, String) -> Void
+    let beginPhotoSelection: @MainActor () -> PhotoSelection
     let onPickFiles: () -> Void
     let onRetryAttachment: (String) -> Void
     let onRemoveAttachment: (String) -> Void
@@ -343,10 +342,10 @@ struct ChatComposerView: View {
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
             recentPhotos.purgeThumbnails()
         }
-        .modifier(ComposerPhotoPickerModifier(isPresented: $showPhotoPicker, onPicked: onPickPhotos))
+        .modifier(ComposerPhotoPickerModifier(isPresented: $showPhotoPicker, beginSelection: beginPhotoSelection))
         .fullScreenCover(isPresented: $showCameraPicker) {
             CameraPickerView { captured in
-                onPickPhotos([captured])
+                acceptCameraPhoto(captured)
             }
             .ignoresSafeArea()
         }
@@ -636,10 +635,13 @@ struct ChatComposerView: View {
             }
             if hapticFeedbackEnabled { Self.lightImpact.impactOccurred() }
             pickingPhotoIds.insert(photo.id)
-            Task {
-                defer { pickingPhotoIds.remove(photo.id) }
+            let batch = beginPhotoSelection()
+            Task { @MainActor in
+                defer { batch.finish(); pickingPhotoIds.remove(photo.id) }
                 if let loaded = await recentPhotos.loadFullImageData(assetId: photo.id) {
-                    onPickRecentPhoto(loaded.data, loaded.fileName, photo.id)
+                    await batch.receive(loaded.data, loaded.fileName, photo.id)
+                } else {
+                    batch.failed("最近照片")
                 }
             }
         } label: {
@@ -735,7 +737,15 @@ struct ChatComposerView: View {
         } else {
             autoSendExpectedCount = nil
         }
-        onPickPhotos([NuwaLegacyPickedImage(data: captured.jpegData, fileName: captured.fileName)])
+        acceptCameraPhoto(NuwaLegacyPickedImage(data: captured.jpegData, fileName: captured.fileName))
+    }
+
+    private func acceptCameraPhoto(_ image: NuwaLegacyPickedImage) {
+        let batch = beginPhotoSelection()
+        Task { @MainActor in
+            defer { batch.finish() }
+            await batch.receive(image.data, image.fileName, nil)
+        }
     }
 
     private func checkAutoSendAfterPhotoReady() {
@@ -1280,14 +1290,14 @@ private final class ComposerPressRecognizer: UIGestureRecognizer, UIGestureRecog
 
 private struct ComposerPhotoPickerModifier: ViewModifier {
     @Binding var isPresented: Bool
-    let onPicked: ([NuwaLegacyPickedImage]) -> Void
+    let beginSelection: @MainActor () -> PhotoSelection
 
     func body(content: Content) -> some View {
         if #available(iOS 16.0, *) {
-            content.modifier(ModernPhotoPickerModifier(isPresented: $isPresented, onPicked: onPicked))
+            content.modifier(ModernPhotoPickerModifier(isPresented: $isPresented, beginSelection: beginSelection))
         } else {
             content.sheet(isPresented: $isPresented) {
-                NuwaLegacyPhotoPicker(selectionLimit: 9, onPicked: onPicked)
+                NuwaLegacyPhotoPicker(selectionLimit: 9, beginSelection: beginSelection)
             }
         }
     }
@@ -1296,7 +1306,7 @@ private struct ComposerPhotoPickerModifier: ViewModifier {
 @available(iOS 16.0, *)
 private struct ModernPhotoPickerModifier: ViewModifier {
     @Binding var isPresented: Bool
-    let onPicked: ([NuwaLegacyPickedImage]) -> Void
+    let beginSelection: @MainActor () -> PhotoSelection
     @State private var selectedPhotoItems: [PhotosPickerItem] = []
 
     func body(content: Content) -> some View {
@@ -1310,15 +1320,17 @@ private struct ModernPhotoPickerModifier: ViewModifier {
             .nuwaOnChange(of: selectedPhotoItems) { items in
                 guard !items.isEmpty else { return }
                 let batch = items
+                let selection = beginSelection()
                 selectedPhotoItems = []
-                Task(priority: .userInitiated) {
+                Task(priority: .userInitiated) { @MainActor in
+                    defer { selection.finish() }
                     for (idx, item) in batch.enumerated() {
-                        if let data = try? await item.loadTransferable(type: Data.self) {
-                            let ext = item.supportedContentTypes.first?.preferredFilenameExtension ?? "jpg"
-                            let name = "photo_\(Int(Date().timeIntervalSince1970))_\(idx).\(ext)"
-                            let single = NuwaLegacyPickedImage(data: data, fileName: name)
-                            await MainActor.run { onPicked([single]) }
-                            await Task.yield()
+                        let ext = item.supportedContentTypes.first?.preferredFilenameExtension ?? "jpg"
+                        let name = "photo_\(Int(Date().timeIntervalSince1970))_\(idx).\(ext)"
+                        if let data = try? await item.loadTransferable(type: Data.self), !data.isEmpty {
+                            await selection.receive(data, name, nil)
+                        } else {
+                            selection.failed(name)
                         }
                     }
                 }

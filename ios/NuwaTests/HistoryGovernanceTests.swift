@@ -1,0 +1,347 @@
+import Foundation
+import SQLite3
+import XCTest
+@testable import Nuwa
+
+final class HistoryGovernanceTests: XCTestCase {
+    private var root: URL!
+    private var historyURL: URL { root.appendingPathComponent("sessions.json") }
+
+    override func setUpWithError() throws {
+        root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    }
+
+    override func tearDownWithError() throws {
+        if let root { try? FileManager.default.removeItem(at: root) }
+    }
+
+    private func sql(_ statement: String, at url: URL) throws {
+        var db: OpaquePointer?
+        defer { sqlite3_close(db) }
+        guard sqlite3_open(url.path, &db) == SQLITE_OK,
+              sqlite3_exec(db, statement, nil, nil, nil) == SQLITE_OK else { throw CocoaError(.fileWriteUnknown) }
+    }
+
+    func testStudioStatementFailureRollsBackEntitiesAndIndexThenRetryIsIdempotent() throws {
+        let url = root.appendingPathComponent("studio.db")
+        let db = KnowledgeDatabase(url: url)
+        let card = CharacterCard(id: "character", name: "Test", persona: "sample")
+        let group = CreationGroup(id: "project", name: "Project", characterIds: [card.id])
+        let lore = ["first", "second"].map { WorldbookEntry(id: $0, groupId: group.id, title: $0, content: "content") }
+        let package = StudioPackagePayload(group: group, characters: [card], worldbook: lore)
+        try sql("""
+            CREATE TRIGGER fail_second BEFORE INSERT ON worldbook_entries WHEN NEW.id = 'second'
+            BEGIN SELECT RAISE(ABORT, 'test'); END;
+            """, at: url)
+        XCTAssertThrowsError(try db.importStudioPackage(package))
+        let reopened = KnowledgeDatabase(url: url)
+        XCTAssertTrue(reopened.loadAllCharacters().isEmpty)
+        XCTAssertTrue(reopened.loadAllCreationGroups().isEmpty)
+        XCTAssertTrue(reopened.loadAllWorldbookEntriesByGroup().isEmpty)
+        try sql("DROP TRIGGER fail_second", at: url)
+        try sql("""
+            CREATE TRIGGER fail_index BEFORE INSERT ON knowledge_fts_docs
+            BEGIN SELECT RAISE(ABORT, 'test'); END;
+            """, at: url)
+        XCTAssertThrowsError(try db.importStudioPackage(package))
+        XCTAssertTrue(reopened.loadAllCharacters().isEmpty)
+        try sql("DROP TRIGGER fail_index", at: url)
+        try db.importStudioPackage(package)
+        try db.importStudioPackage(package)
+        XCTAssertEqual(reopened.loadAllCharacters().map(\.id), [card.id])
+        XCTAssertEqual(reopened.loadAllCreationGroups().map(\.id), [group.id])
+        XCTAssertEqual(reopened.loadAllWorldbookEntriesByGroup()[group.id]?.count, 2)
+        let blocked = root.appendingPathComponent("file")
+        try Data([1]).write(to: blocked)
+        XCTAssertThrowsError(try KnowledgeDatabase(url: blocked.appendingPathComponent("studio.db")).importStudioPackage(package))
+    }
+
+    func testDeferredConstraintCommitFailureRollsBack() throws {
+        var raw: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(":memory:", &raw), SQLITE_OK)
+        let db = try XCTUnwrap(raw)
+        defer { sqlite3_close(db) }
+        let tx = KnowledgeWriteTransaction(db: db)
+        try tx.execute("PRAGMA foreign_keys = ON")
+        try tx.execute("CREATE TABLE parent(id INTEGER PRIMARY KEY)")
+        try tx.execute("CREATE TABLE child(id INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED)")
+        XCTAssertThrowsError(try tx.commit { try $0.run("INSERT INTO child VALUES(?)", [.integer(1)]) })
+        XCTAssertNotEqual(sqlite3_get_autocommit(db), 0)
+        try tx.rows("SELECT COUNT(*) FROM child", []) { XCTAssertEqual(sqlite3_column_int($0, 0), 0) }
+    }
+
+    func testHistoryDeletionCommitsBeforeCleaningFilesAndReplaysAfterRestart() throws {
+        let db = ChatHistoryPersistence()
+        _ = try db.load(legacyURL: historyURL)
+        let name = "old.pdf"
+        let file = FileAttachment(name: name, size: 1, isImage: false, localFileName: name)
+        let session = ChatSession(messages: [ChatMessage(role: .user, content: "question", files: [file])])
+        try db.save([session], revisions: [session.id: 1], legacyURL: historyURL)
+        let old = root.appendingPathComponent(name)
+        try Data([1]).write(to: old)
+        let sqlite = root.appendingPathComponent("sessions.sqlite3")
+        try sql("""
+            CREATE TRIGGER fail_manifest BEFORE INSERT ON history_cleanup
+            BEGIN SELECT RAISE(ABORT, 'test'); END;
+            """, at: sqlite)
+        XCTAssertThrowsError(try db.commitDeletion(sessionIDs: [session.id], clearAll: true, localFileNames: [], legacyURL: historyURL))
+        XCTAssertEqual(try ChatHistoryPersistence().load(legacyURL: historyURL).map(\.id), [session.id])
+        XCTAssertTrue(try db.pendingCleanup(legacyURL: historyURL).isEmpty)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: old.path))
+        try sql("DROP TRIGGER fail_manifest", at: sqlite)
+        _ = try db.commitDeletion(sessionIDs: [session.id], clearAll: true, localFileNames: ["../skip", ".", "kept"], legacyURL: historyURL)
+        let fresh = root.appendingPathComponent("new.pdf")
+        try Data([2]).write(to: fresh)
+        let kept = root.appendingPathComponent("kept")
+        try Data([2]).write(to: kept)
+        let restarted = ChatHistoryPersistence()
+        XCTAssertTrue(try restarted.load(legacyURL: historyURL).isEmpty)
+        let job = try XCTUnwrap(restarted.pendingCleanup(legacyURL: historyURL).first)
+        XCTAssertEqual(job.sessionIDs, [session.id])
+        try job.removeFiles(in: root, preserving: ["kept"])
+        try job.removeFiles(in: root, preserving: ["kept"])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: old.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: kept.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fresh.path))
+        try restarted.acknowledgeCleanup(job.id, legacyURL: historyURL)
+        XCTAssertTrue(try restarted.pendingCleanup(legacyURL: historyURL).isEmpty)
+    }
+
+    func testClearAllSkipsCorruptJSONWhileCollectingKnownAttachmentNames() throws {
+        let db = ChatHistoryPersistence()
+        _ = try db.load(legacyURL: historyURL)
+        let file = FileAttachment(name: "valid.jpg", size: 10, isImage: true, localFileName: "valid.jpg")
+        let valid = ChatSession(messages: [ChatMessage(role: .user, content: "valid", files: [file])])
+        let broken = UUID()
+        let malformed = UUID()
+        try db.save([valid], revisions: [valid.id: 1], legacyURL: historyURL)
+        try sql("""
+            INSERT INTO sessions (id, payload) VALUES ('\(broken.uuidString)', CAST('broken' AS BLOB));
+            INSERT INTO sessions (id, payload) VALUES ('\(malformed.uuidString)', CAST('{"messages":["bad",{"files":["bad"]}]}' AS BLOB));
+            """, at: root.appendingPathComponent("sessions.sqlite3"))
+        let work = try db.commitDeletion(sessionIDs: [valid.id], clearAll: true, localFileNames: [], legacyURL: historyURL)
+        XCTAssertEqual(work.sessionIDs, [valid.id, broken, malformed])
+        XCTAssertEqual(work.localFileNames, ["valid.jpg"])
+        XCTAssertTrue(try ChatHistoryPersistence().load(legacyURL: historyURL).isEmpty)
+    }
+
+    func testCommittedDeletionClearsRoleRecordsAndAllowsSearchIndexReuse() throws {
+        let studio = KnowledgeDatabase(url: root.appendingPathComponent("roles.db"))
+        let card = CharacterCard(id: "role", name: "Test", persona: "sample")
+        try studio.upsertCharacter(card)
+        let session = ChatSession(title: "before", messages: [ChatMessage(role: .user, content: "sample")])
+        let sid = session.id.uuidString
+        let role = SessionCreationBinding(sessionId: sid, mode: .creationSession, groupId: "group")
+        try studio.saveSessionBinding(role)
+        try studio.upsertCharacterCall(CharacterInvocationRecord(
+            sessionId: sid, assistantMessageId: "reply", characterId: card.id, characterName: card.name,
+            injectedKnowledge: "knowledge", promptToCharacter: "prompt", characterReply: "answer"
+        ))
+        XCTAssertFalse(studio.loadCharacterCalls(sessionId: sid).isEmpty)
+        try studio.deleteSessionBindings([sid], clearAll: true)
+        XCTAssertTrue(try studio.loadAllSessionBindings().isEmpty)
+        XCTAssertTrue(studio.loadCharacterCalls(sessionId: sid).isEmpty)
+        XCTAssertEqual(studio.loadAllCharacters().count, 1)
+        let index = SearchIndexStore(legacyURL: historyURL)
+        _ = index.indexSessionIncrementalSync(session)
+        XCTAssertNotNil(index.getIndexedTimestampsSync()[session.id])
+        try index.removeCommittedSessions([session.id], clearAll: true)
+        XCTAssertTrue(index.getIndexedTimestampsSync().isEmpty)
+        _ = index.indexSessionIncrementalSync(session)
+        XCTAssertNotNil(index.getIndexedTimestampsSync()[session.id])
+    }
+
+    func testPinAfterCheckpointDoesNotRevertTextOrThinkingAndFinalReplyWins() throws {
+        let db = ChatHistoryPersistence()
+        _ = try db.load(legacyURL: historyURL)
+        let q = ChatMessage(role: .user, content: "question")
+        let placeholder = ChatMessage(parentId: q.id, role: .assistant, content: "", status: .pending)
+        var session = ChatSession(messages: [q, placeholder])
+        var live = placeholder
+        live.status = .streaming
+        live.content = "first"
+        live.reasoning = "thinking"
+        live.blocks = [.thinking(id: UUID(), text: "thinking", signature: nil, startedAt: nil, endedAt: nil, elapsedSeconds: nil)]
+        for step in 1...2 {
+            if step == 2 { session.isPinned = true; live.content += " and second" }
+            let snap = StreamCheckpoint.overlay([session], sessionID: session.id, assistantID: live.id, reply: live)
+            try db.save(snap.sessions, revisions: [session.id: 1], forcedDirtyIDs: snap.checkpointed, legacyURL: historyURL)
+        }
+        let saved = try ChatHistoryPersistence.withSessionLoader(legacyURL: historyURL) { try $0(session.id) }
+        XCTAssertTrue(saved.isPinned)
+        XCTAssertEqual(saved.messages.last?.status, .stopped)
+        XCTAssertEqual(saved.messages.last?.content, live.content)
+        XCTAssertEqual(saved.messages.last?.fullThinkingContent, "thinking")
+        session.messages[1].content = "final"
+        session.messages[1].status = .done
+        let final = StreamCheckpoint.overlay([session], sessionID: session.id, assistantID: live.id, reply: live)
+        XCTAssertTrue(final.checkpointed.isEmpty)
+        try db.save(final.sessions, revisions: [session.id: 1], legacyURL: historyURL)
+        XCTAssertEqual(try ChatHistoryPersistence.withSessionLoader(legacyURL: historyURL) { try $0(session.id) }.messages.last?.content, "final")
+    }
+
+    func testIncrementalImportPreservesAnchorsWithoutBorrowingAnotherAttachment() throws {
+        let original = FileAttachment(id: "first", serverId: "ref", serverIdScope: "scope",
+                                      name: "notes.txt", size: 3, isImage: false, localFileName: "local.txt")
+        let question = ChatMessage(role: .user, content: "same", files: [original])
+        let reply = ChatMessage(role: .assistant, content: "reply")
+        let memory = CompactionSpan(id: UUID(), startMessageId: question.id, endMessageId: reply.id,
+                                    title: "edited", summary: "retain", keywords: [], editedByUser: true,
+                                    source: .manual, coveredRounds: 1, originalTokensEstimate: 99,
+                                    summaryTokensEstimate: 2, model: nil, createdAt: Date(), updatedAt: Date())
+        let local = ChatSession(messages: [question, reply], compactions: [memory])
+        let copy = FileAttachment(id: "first", name: "notes.txt", size: 3, isImage: false)
+        let other = FileAttachment(id: "second", name: "notes.txt", size: 3, isImage: false)
+        let incoming = ChatSession(id: local.id, messages: [
+            ChatMessage(role: .user, content: "same", files: [copy]), ChatMessage(role: .assistant, content: "reply"),
+            ChatMessage(role: .user, content: "new", files: [other]), ChatMessage(role: .assistant, content: "reply")
+        ])
+        guard case .extended(let updated) = SessionTreeMerge.compare(local: local, incoming: incoming) else {
+            return XCTFail("Expected increment")
+        }
+        XCTAssertEqual(updated.messages[0].id, question.id)
+        XCTAssertEqual(updated.messages[1].id, reply.id)
+        XCTAssertEqual(updated.messages[2].parentId, reply.id)
+        XCTAssertEqual(updated.messages[1].selectedChildId, updated.messages[2].id)
+        XCTAssertEqual(updated.messages[0].files[0], original)
+        XCTAssertEqual(updated.messages[2].files[0], other)
+        let history = ChatHistoryPersistence()
+        _ = try history.load(legacyURL: historyURL)
+        try history.save([updated], revisions: [updated.id: 1], legacyURL: historyURL)
+        let reopened = try history.loadSession(updated.id, revision: 1, legacyURL: historyURL)
+        let projected = ContextCompaction.projectContextItems(history: reopened.messages, compactions: reopened.compactions)
+        guard case .compaction(let span, _) = projected.first else { return XCTFail("Lost summary") }
+        XCTAssertEqual(span.summary, "retain")
+        XCTAssertEqual(span.editedByUser, true)
+        guard case .identical = SessionTreeMerge.compare(local: reopened, incoming: incoming) else {
+            return XCTFail("A second import should be a no-op")
+        }
+    }
+
+    func testReplaySkipsANameReusedByAnUnloadedSession() throws {
+        let db = ChatHistoryPersistence()
+        _ = try db.load(legacyURL: historyURL)
+        let name = "shared.pdf"
+        let file = FileAttachment(name: name, size: 1, isImage: false, localFileName: name)
+        let previous = ChatSession(messages: [ChatMessage(role: .user, content: "first", files: [file])])
+        try db.save([previous], revisions: [previous.id: 1], legacyURL: historyURL)
+        _ = try db.commitDeletion(sessionIDs: [previous.id], clearAll: true, localFileNames: [], legacyURL: historyURL)
+        let replacement = ChatSession(messages: [ChatMessage(role: .user, content: "new", files: [file])])
+        try db.save([replacement], revisions: [replacement.id: 2], legacyURL: historyURL)
+        let reopened = ChatHistoryPersistence()
+        _ = try reopened.load(legacyURL: historyURL)
+        let work = try XCTUnwrap(reopened.pendingCleanup(legacyURL: historyURL).first)
+        XCTAssertTrue(work.localFileNames.isEmpty)
+        XCTAssertEqual(try reopened.referencedLocalFiles(legacyURL: historyURL), [name])
+    }
+
+    func testClearingAllMemoryAlsoClearsRetryOnlyRecordsOnDisk() throws {
+        let db = ChatHistoryPersistence()
+        _ = try db.load(legacyURL: historyURL)
+        let messages = [ChatMessage(role: .user, content: "question"), ChatMessage(role: .assistant, content: "answer")]
+        var session = ChatSession(messages: messages)
+        let block = ContextCompaction.buildTarget(rawSlice: AIClient.contextRounds(messages), startOffset: 0, previousSummaries: [])
+        session.compactionRetry = CompactionRetryState([block])
+        try db.save([session], revisions: [session.id: 1], legacyURL: historyURL)
+        XCTAssertEqual(try db.updateAllCompactions(clearSpans: true, legacyURL: historyURL), 1)
+        let reopened = try db.loadSession(session.id, revision: 2, legacyURL: historyURL)
+        XCTAssertNil(reopened.compactionRetry)
+        XCTAssertEqual(reopened.messages.map(\.content), ["question", "answer"])
+    }
+
+    func testSameIDAndFileMetadataCannotOverrideDifferentBytes() throws {
+        let firstName = UUID().uuidString
+        let secondName = UUID().uuidString
+        let firstURL = AttachmentStore.filesDirectory.appendingPathComponent(firstName)
+        let secondURL = AttachmentStore.filesDirectory.appendingPathComponent(secondName)
+        defer {
+            try? FileManager.default.removeItem(at: firstURL)
+            try? FileManager.default.removeItem(at: secondURL)
+        }
+        try Data([1, 2]).write(to: firstURL)
+        try Data([3, 4]).write(to: secondURL)
+        let file = FileAttachment(id: "same", serverId: "file-old", serverIdScope: "scope", name: "notes.txt",
+                                  size: 2, isImage: false, localFileName: firstName)
+        var different = file
+        different.localFileName = secondName
+        let local = ChatSession(messages: [ChatMessage(role: .user, content: "same", files: [file])])
+        let incoming = ChatSession(id: local.id, messages: [
+            ChatMessage(role: .user, content: "same", files: [different]), ChatMessage(role: .assistant, content: "new")
+        ])
+        guard case .divergent = SessionTreeMerge.compare(local: local, incoming: incoming) else {
+            return XCTFail("Mismatched bytes require a separate branch")
+        }
+    }
+
+    func testSearchReturnsOlderConversationBeyondHundredsOfRepeatedPostings() throws {
+        let persistence = ChatHistoryPersistence()
+        _ = try persistence.load(legacyURL: historyURL)
+        var older = ChatSession(title: "远航记录", messages: [ChatMessage(role: .user, content: "珊瑚图谱")])
+        older.ensureTreeNormalized()
+        var burst = ChatSession(title: "重复会话", messages: (0..<625).map {
+            ChatMessage(role: .user, content: "珊瑚图谱编号 \($0)")
+        })
+        burst.ensureTreeNormalized()
+        try persistence.save([older, burst], revisions: [:], legacyURL: historyURL)
+        let index = SearchIndexStore(legacyURL: historyURL)
+        XCTAssertEqual(index.indexSessionIncrementalSync(older), 2)
+        XCTAssertEqual(index.indexSessionIncrementalSync(burst), 626)
+        let hits = index.search(query: "珊瑚图谱", titleBySessionId: [:], cancellation: SearchCancellationToken())
+        XCTAssertEqual(hits.count, 2)
+        XCTAssertEqual(hits[older.id]?.messageId, older.messages.first?.id)
+        XCTAssertEqual(hits[burst.id]?.messageId, burst.messages.last?.id)
+        XCTAssertEqual(hits[burst.id]?.roundNum, 625)
+        let limited = index.search(query: "珊瑚图谱", limitSessions: 1, titleBySessionId: [:], cancellation: SearchCancellationToken())
+        XCTAssertEqual(limited.count, 1)
+        let token = SearchCancellationToken()
+        token.cancel()
+        XCTAssertTrue(index.search(query: "珊瑚图谱", titleBySessionId: [:], cancellation: token).isEmpty)
+    }
+
+    func testTitleSearchPreservesFullWidthAndEarliestHighlight() throws {
+        let source = "雾岛　ＤＥＥＰＳＥＥＫ 珊瑚图谱"
+        let snippet = try XCTUnwrap(SearchTokenizer.extractSnippet(source, clauses: ["图谱", "deepseek"]))
+        let chars = Array(snippet.text)
+        XCTAssertEqual(String(chars[snippet.highlightStart..<snippet.highlightEnd]), "ＤＥＥＰＳＥＥＫ")
+        XCTAssertNil(SearchTokenizer.extractSnippet(source, clauses: ["图谱", "不存在"]))
+    }
+
+    func testIndexBatchRollsBackSearchDocumentsAndRevisionOnSecondFailure() throws {
+        let index = SearchIndexStore(legacyURL: historyURL)
+        let existing = ChatSession(title: "Initial", messages: [ChatMessage(role: .user, content: "old")])
+        XCTAssertEqual(index.indexSessionIncrementalSync(existing), 2)
+        let first = ChatSession(title: "First", messages: [ChatMessage(role: .user, content: "ocean")])
+        let second = ChatSession(title: "Second", messages: [ChatMessage(role: .user, content: "waves")])
+        let url = root.appendingPathComponent("nuwa_search_index.sqlite3")
+        try sql("""
+            CREATE TRIGGER reject_index BEFORE INSERT ON indexed_sessions
+            WHEN NEW.session_id = '\(second.id.uuidString)'
+            BEGIN SELECT RAISE(ABORT, 'index write fault'); END;
+            """, at: url)
+        XCTAssertThrowsError(try index.indexSessionsIncrementalSync([first, second]))
+        XCTAssertEqual(Set(index.getIndexedTimestampsSync().keys), [existing.id])
+        try sql("DROP TRIGGER reject_index", at: url)
+        XCTAssertEqual(try index.indexSessionsIncrementalSync([first, second]), 4)
+        XCTAssertEqual(try index.indexSessionsIncrementalSync([first, second]), 0)
+        XCTAssertEqual(index.getIndexedTimestampsSync().count, 3)
+    }
+
+    func testBackfillReadsOnlyCommittedRowsAndPageTimestampsDoNotAdvanceOnRename() throws {
+        let db = ChatHistoryPersistence()
+        _ = try db.load(legacyURL: historyURL)
+        let date = Date(timeIntervalSince1970: 1_700_000_000)
+        let first = ChatSession(title: "Alpha", messages: [ChatMessage(role: .user, content: "North")], updatedAt: date)
+        let second = ChatSession(title: "Beta", messages: [ChatMessage(role: .user, content: "South")], updatedAt: date)
+        try db.save([first, second], revisions: [:], legacyURL: historyURL)
+        let index = SearchIndexStore(legacyURL: historyURL)
+        let ids = [UUID(), first.id, UUID(), second.id]
+        XCTAssertEqual(try index.backfillSessionsSync(ids[1...3]), 4)
+        XCTAssertEqual(index.getIndexedTimestampsSync(for: [first.id]), [first.id: date.timeIntervalSince1970])
+        XCTAssertTrue(index.getIndexedTimestampsSync(for: []).isEmpty)
+        index.indexSessionTitleOnlyAsync(sessionId: first.id, title: "Renamed", updatedAt: date.timeIntervalSince1970 + 50)
+        XCTAssertEqual(index.getIndexedTimestampsSync(for: [first.id]), [first.id: date.timeIntervalSince1970])
+        let hit = index.search(query: "south", titleBySessionId: [:], cancellation: SearchCancellationToken())
+        XCTAssertEqual(hit[second.id]?.messageId, second.messages.first?.id)
+    }
+}

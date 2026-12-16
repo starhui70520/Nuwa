@@ -445,6 +445,11 @@ struct StudioPackagePayload: Sendable {
     var worldbook: [WorldbookEntry]
     var sourceFormat: String
 
+    var uniqueGroups: [CreationGroup] {
+        var ids = Set<String>()
+        return ([group].compactMap { $0 } + groups).filter { ids.insert($0.id).inserted }
+    }
+
     init(
         group: CreationGroup? = nil,
         groups: [CreationGroup] = [],

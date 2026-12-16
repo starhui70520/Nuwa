@@ -165,6 +165,14 @@ enum AttachmentStore {
         imageExts.contains(fileExtension(of: name))
     }
 
+    static func isRegularChatFile(_ name: String) -> Bool {
+        let ext = fileExtension(of: name)
+        guard !imageExts.contains(ext), !unsupportedBinaryExts.contains(ext) else { return false }
+        if let type = UTType(filenameExtension: ext),
+           type.conforms(to: .movie) || type.conforms(to: .audio) || type.conforms(to: .image) { return false }
+        return true
+    }
+
     static func uploadPurpose(fileName: String, isImage: Bool) -> String? {
         if isImage { return nil }
         return layoutRecognitionExts.contains(fileExtension(of: fileName))
@@ -606,17 +614,6 @@ enum AttachmentStore {
         return truncated ? "\(cleaned)\n...[已截断]" : cleaned
     }
 
-    static func deleteAllLocalFiles() {
-        thumbnailCache.removeAllObjects()
-        let dir = filesDirectory
-        DispatchQueue.global(qos: .utility).async {
-            if let items = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
-                for url in items {
-                    try? FileManager.default.removeItem(at: url)
-                }
-            }
-        }
-    }
 }
 
 struct AttachmentThumbnail<Content: View>: View {

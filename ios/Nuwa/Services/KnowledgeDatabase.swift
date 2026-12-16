@@ -25,7 +25,7 @@ final class KnowledgeDatabase: @unchecked Sendable {
         self.dbURL = url
         lock.lock()
         defer { lock.unlock() }
-        openLocked()
+        try? openLocked()
     }
 
     deinit {
@@ -37,24 +37,45 @@ final class KnowledgeDatabase: @unchecked Sendable {
         lock.unlock()
     }
 
-    private func openLocked() {
+    private func openLocked() throws {
         if db != nil { return }
         let dir = dbURL.deletingLastPathComponent()
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         var handle: OpaquePointer?
         let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX
-        guard sqlite3_open_v2(dbURL.path, &handle, flags, nil) == SQLITE_OK, let handle else {
+        let code = sqlite3_open_v2(dbURL.path, &handle, flags, nil)
+        guard code == SQLITE_OK, let handle else {
             if let handle { sqlite3_close_v2(handle) }
-            return
+            throw KnowledgeWriteError(code: code)
         }
-        db = handle
-        execLocked("PRAGMA journal_mode = WAL")
-        execLocked("PRAGMA synchronous = NORMAL")
-        execLocked("PRAGMA busy_timeout = 5000")
-        createSchemaLocked()
+        do {
+            let tx = KnowledgeWriteTransaction(db: handle)
+            try tx.execute("PRAGMA busy_timeout = 5000")
+            try tx.execute("PRAGMA journal_mode = WAL")
+            try tx.execute("PRAGMA synchronous = NORMAL")
+            try tx.commit { try createSchemaLocked($0) }
+            db = handle
+        } catch {
+            sqlite3_close_v2(handle)
+            throw error
+        }
     }
 
-    private func createSchemaLocked() {
+    func requireAvailable() throws {
+        lock.lock()
+        defer { lock.unlock() }
+        try openLocked()
+    }
+
+    private func transaction(_ body: (KnowledgeWriteTransaction) throws -> Void) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        try openLocked()
+        guard let db else { throw KnowledgeWriteError(code: SQLITE_CANTOPEN) }
+        try KnowledgeWriteTransaction(db: db).commit(body)
+    }
+
+    private func createSchemaLocked(_ tx: KnowledgeWriteTransaction) throws {
         let tables: [String] = [
             """
             CREATE TABLE IF NOT EXISTS characters (
@@ -158,7 +179,7 @@ final class KnowledgeDatabase: @unchecked Sendable {
             )
             """,
         ]
-        for sql in tables { execLocked(sql) }
+        for sql in tables { try tx.execute(sql) }
 
         let indexes: [String] = [
             "CREATE INDEX IF NOT EXISTS idx_char_mem_cid ON character_memories(character_id, updated_at DESC)",
@@ -167,7 +188,7 @@ final class KnowledgeDatabase: @unchecked Sendable {
             "CREATE INDEX IF NOT EXISTS idx_char_calls_session ON message_character_calls(session_id, seq_order ASC)",
             "CREATE INDEX IF NOT EXISTS idx_kfts_entity ON knowledge_fts_docs(doc_kind, entity_id) WHERE active = 1",
         ]
-        for sql in indexes { execLocked(sql) }
+        for sql in indexes { try tx.execute(sql) }
     }
 
     func checkpointWalPassive() {
@@ -179,10 +200,25 @@ final class KnowledgeDatabase: @unchecked Sendable {
 
     // MARK: - Characters & Dual-Track Memories
 
+    private func memoryRow(_ stmt: OpaquePointer) -> CharacterMemoryEntry {
+        CharacterMemoryEntry(
+            id: colText(stmt, 0),
+            characterId: colText(stmt, 1),
+            content: colText(stmt, 2),
+            keywords: Self.decodeStringList(colText(stmt, 3)),
+            category: colText(stmt, 4).nonEmptyFallback(CharacterMemoryEntry.defaultCategory),
+            slotKey: colText(stmt, 5),
+            isPinned: sqlite3_column_int(stmt, 6) != 0,
+            sourceSessionId: colOptText(stmt, 7),
+            createdAt: sqlite3_column_int64(stmt, 8),
+            updatedAt: sqlite3_column_int64(stmt, 9)
+        )
+    }
+
     func loadAllCharacters() -> [CharacterCard] {
         lock.lock()
         defer { lock.unlock() }
-        openLocked()
+        try? openLocked()
         guard let db else { return [] }
 
         var memoriesByChar: [String: [CharacterMemoryEntry]] = [:]
@@ -195,20 +231,8 @@ final class KnowledgeDatabase: @unchecked Sendable {
         if sqlite3_prepare_v2(db, mSql, -1, &mStmt, nil) == SQLITE_OK, let mStmt {
             defer { sqlite3_finalize(mStmt) }
             while sqlite3_step(mStmt) == SQLITE_ROW {
-                let cid = colText(mStmt, 1)
-                let entry = CharacterMemoryEntry(
-                    id: colText(mStmt, 0),
-                    characterId: cid,
-                    content: colText(mStmt, 2),
-                    keywords: Self.decodeStringList(colText(mStmt, 3)),
-                    category: colText(mStmt, 4).nonEmptyFallback(CharacterMemoryEntry.defaultCategory),
-                    slotKey: colText(mStmt, 5),
-                    isPinned: sqlite3_column_int(mStmt, 6) != 0,
-                    sourceSessionId: colOptText(mStmt, 7),
-                    createdAt: sqlite3_column_int64(mStmt, 8),
-                    updatedAt: sqlite3_column_int64(mStmt, 9)
-                )
-                memoriesByChar[cid, default: []].append(entry)
+                let entry = memoryRow(mStmt)
+                memoriesByChar[entry.characterId, default: []].append(entry)
             }
         }
 
@@ -243,158 +267,130 @@ final class KnowledgeDatabase: @unchecked Sendable {
         return result
     }
 
-    func upsertCharacter(_ card: CharacterCard, syncMemories: Bool = false) {
-        lock.lock()
-        defer { lock.unlock() }
-        openLocked()
-        guard let db else { return }
+    func upsertCharacter(_ card: CharacterCard, syncMemories: Bool = false) throws {
+        try transaction { try upsertCharacterLocked(card, syncMemories: syncMemories, tx: $0) }
+    }
 
-        beginTxLocked()
-        defer { commitTxLocked() }
-
-        var stmt: OpaquePointer?
-        let sql = """
+    private func upsertCharacterLocked(_ card: CharacterCard, syncMemories: Bool, tx: KnowledgeWriteTransaction) throws {
+        try tx.run("""
             INSERT OR REPLACE INTO characters
             (id, name, aliases_json, avatar_preset, avatar_uri, personality, persona, opening_greeting, created_at, updated_at)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """
-        if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt {
-            defer { sqlite3_finalize(stmt) }
-            bindText(stmt, 1, card.id)
-            bindText(stmt, 2, card.name.trimmingCharacters(in: .whitespacesAndNewlines))
-            bindText(stmt, 3, Self.encodeStringList(card.aliases))
-            bindText(stmt, 4, card.avatarPreset.rawValue)
-            bindOptText(stmt, 5, card.avatarUri)
-            bindText(stmt, 6, card.personality.trimmingCharacters(in: .whitespacesAndNewlines))
-            bindText(stmt, 7, card.persona.trimmingCharacters(in: .whitespacesAndNewlines))
-            bindText(stmt, 8, card.openingGreeting.trimmingCharacters(in: .whitespacesAndNewlines))
-            sqlite3_bind_int64(stmt, 9, card.createdAt)
-            sqlite3_bind_int64(stmt, 10, card.updatedAt)
-            _ = sqlite3_step(stmt)
-        }
-
+            """, [
+                .text(card.id), .text(card.name.trimmingCharacters(in: .whitespacesAndNewlines)),
+                .text(Self.encodeStringList(card.aliases)), .text(card.avatarPreset.rawValue), .text(card.avatarUri),
+                .text(card.personality.trimmingCharacters(in: .whitespacesAndNewlines)),
+                .text(card.persona.trimmingCharacters(in: .whitespacesAndNewlines)),
+                .text(card.openingGreeting.trimmingCharacters(in: .whitespacesAndNewlines)),
+                .integer(card.createdAt), .integer(card.updatedAt)
+            ], requireChange: true)
         if syncMemories {
-            for mem in card.memories {
-                var copy = mem
-                copy.characterId = card.id
-                upsertMemoryLocked(copy)
+            for var memory in card.memories {
+                memory.characterId = card.id
+                try upsertMemoryLocked(memory, tx: tx)
             }
         }
     }
 
-    func deleteCharacter(characterId: String) {
-        lock.lock()
-        defer { lock.unlock() }
-        openLocked()
-        guard let db else { return }
-
-        beginTxLocked()
-        defer { commitTxLocked() }
-
-        // Remove character & memories & FTS docs
-        runSingleParamLocked("DELETE FROM characters WHERE id = ?", value: characterId)
-        runSingleParamLocked("DELETE FROM character_memories WHERE character_id = ?", value: characterId)
-        runSingleParamLocked("UPDATE knowledge_fts_docs SET active = 0 WHERE doc_kind = 'memory' AND owner_id = ?", value: characterId)
-        runSingleParamLocked("DELETE FROM session_creation_bindings WHERE character_id = ?", value: characterId)
-
-        // Clean orphan references from creation_groups
-        var groupsToUpdate: [(String, [String])] = []
-        var gStmt: OpaquePointer?
-        if sqlite3_prepare_v2(db, "SELECT id, character_ids_json FROM creation_groups", -1, &gStmt, nil) == SQLITE_OK, let gStmt {
-            defer { sqlite3_finalize(gStmt) }
-            while sqlite3_step(gStmt) == SQLITE_ROW {
-                let gid = colText(gStmt, 0)
-                let ids = Self.decodeStringList(colText(gStmt, 1))
+    func deleteCharacter(characterId: String) throws {
+        try transaction { tx in
+            try tx.run("DELETE FROM characters WHERE id = ?", [.text(characterId)])
+            try tx.run("DELETE FROM character_memories WHERE character_id = ?", [.text(characterId)])
+            try tx.run("UPDATE knowledge_fts_docs SET active = 0 WHERE doc_kind = 'memory' AND owner_id = ?", [.text(characterId)])
+            try tx.run("DELETE FROM session_creation_bindings WHERE character_id = ?", [.text(characterId)])
+            var groupsToUpdate: [(String, [String])] = []
+            try tx.rows("SELECT id, character_ids_json FROM creation_groups", []) { stmt in
+                let ids = Self.decodeStringList(colText(stmt, 1))
                 if ids.contains(characterId) {
-                    groupsToUpdate.append((gid, ids.filter { $0 != characterId }))
+                    groupsToUpdate.append((colText(stmt, 0), ids.filter { $0 != characterId }))
                 }
             }
-        }
-        for (gid, newIds) in groupsToUpdate {
-            var uStmt: OpaquePointer?
-            if sqlite3_prepare_v2(db, "UPDATE creation_groups SET character_ids_json = ? WHERE id = ?", -1, &uStmt, nil) == SQLITE_OK, let uStmt {
-                defer { sqlite3_finalize(uStmt) }
-                bindText(uStmt, 1, Self.encodeStringList(newIds))
-                bindText(uStmt, 2, gid)
-                _ = sqlite3_step(uStmt)
+            for (gid, newIds) in groupsToUpdate {
+                try tx.run("UPDATE creation_groups SET character_ids_json = ? WHERE id = ?",
+                           [.text(Self.encodeStringList(newIds)), .text(gid)], requireChange: true)
             }
         }
     }
 
-    func upsertCharacterMemory(_ entry: CharacterMemoryEntry) {
-        lock.lock()
-        defer { lock.unlock() }
-        openLocked()
-        beginTxLocked()
-        defer { commitTxLocked() }
-        upsertMemoryLocked(entry)
+    func upsertCharacterMemory(_ entry: CharacterMemoryEntry) throws {
+        try upsertCharacterMemories([entry])
     }
 
-    private func upsertMemoryLocked(_ rawEntry: CharacterMemoryEntry) {
-        guard let db else { return }
+    struct ExtractionSource: Sendable {
+        let card: CharacterCard
+        let binding: SessionCreationBinding?
+    }
+
+    struct ExtractionSourceChanged: LocalizedError {
+        var errorDescription: String? { "角色、记忆或所属会话已变更，这次提炼结果未写入" }
+    }
+
+    func upsertCharacterMemories(_ entries: [CharacterMemoryEntry], source: ExtractionSource? = nil) throws {
+        try transaction { tx in
+            // Recheck inside the write transaction. A user's pending delete/edit can
+            // already be ahead of extraction on the I/O queue but not yet visible in the UI.
+            if let source {
+                let card = source.card
+                var matches = false
+                try tx.rows("SELECT 1 FROM characters WHERE id = ? AND updated_at = ?",
+                            [.text(card.id), .integer(card.updatedAt)]) { _ in matches = true }
+                guard matches, entries.allSatisfy({ $0.characterId == card.id }) else { throw ExtractionSourceChanged() }
+                if let binding = source.binding {
+                    matches = false
+                    try tx.rows("""
+                        SELECT 1 FROM session_creation_bindings WHERE session_id = ? AND mode = ?
+                            AND group_id IS ? AND character_id IS ? AND created_at = ?
+                        """, [.text(binding.sessionId), .text(binding.mode.rawValue), .text(binding.groupId),
+                              .text(binding.characterId), .integer(binding.createdAt)]) { _ in matches = true }
+                    guard matches else { throw ExtractionSourceChanged() }
+                }
+                var stored: [CharacterMemoryEntry] = []
+                try tx.rows("""
+                    SELECT id, character_id, content, keywords_json, category, slot_key, is_pinned, source_session_id, created_at, updated_at
+                    FROM character_memories WHERE character_id = ? ORDER BY id
+                    """, [.text(card.id)]) { stored.append(memoryRow($0)) }
+                guard stored == card.memories.sorted(by: { $0.id < $1.id }) else { throw ExtractionSourceChanged() }
+            }
+            for entry in entries { try upsertMemoryLocked(entry, tx: tx) }
+        }
+    }
+
+    private func upsertMemoryLocked(_ rawEntry: CharacterMemoryEntry, tx: KnowledgeWriteTransaction) throws {
         var entry = rawEntry
         let normalizedSlot = CharacterCreationService.normalizeSlotKey(entry.slotKey)
         entry.slotKey = normalizedSlot
         if !normalizedSlot.isEmpty {
-            // Slot-keyed mutable states overwrite any existing row with the same canonical slotKey
             var existingId: String?
-            var sStmt: OpaquePointer?
-            let sSql = "SELECT id, slot_key FROM character_memories WHERE character_id = ? AND slot_key != ''"
-            if sqlite3_prepare_v2(db, sSql, -1, &sStmt, nil) == SQLITE_OK, let sStmt {
-                defer { sqlite3_finalize(sStmt) }
-                bindText(sStmt, 1, entry.characterId)
-                while sqlite3_step(sStmt) == SQLITE_ROW {
-                    let rowId = colText(sStmt, 0)
-                    let rowSlot = colText(sStmt, 1)
-                    if CharacterCreationService.slotsMatch(rowSlot, normalizedSlot) {
-                        existingId = rowId
-                        break
-                    }
+            try tx.rows("SELECT id, slot_key FROM character_memories WHERE character_id = ? AND slot_key != ''",
+                        [.text(entry.characterId)]) { stmt in
+                if existingId == nil, CharacterCreationService.slotsMatch(colText(stmt, 1), normalizedSlot) {
+                    existingId = colText(stmt, 0)
                 }
             }
-            if let existingId, existingId != entry.id {
-                entry.id = existingId
-            }
+            if let existingId { entry.id = existingId }
             entry.isPinned = false
         }
-
-        var stmt: OpaquePointer?
-        let sql = """
+        try tx.run("""
             INSERT OR REPLACE INTO character_memories
             (id, character_id, content, keywords_json, category, slot_key, is_pinned, source_session_id, created_at, updated_at)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """
-        if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt {
-            defer { sqlite3_finalize(stmt) }
-            bindText(stmt, 1, entry.id)
-            bindText(stmt, 2, entry.characterId)
-            bindText(stmt, 3, entry.content.trimmingCharacters(in: .whitespacesAndNewlines))
-            bindText(stmt, 4, Self.encodeStringList(entry.keywords))
-            bindText(stmt, 5, entry.category.nonEmptyFallback(CharacterMemoryEntry.defaultCategory))
-            bindText(stmt, 6, entry.slotKey)
-            sqlite3_bind_int(stmt, 7, entry.isPinned ? 1 : 0)
-            bindOptText(stmt, 8, entry.sourceSessionId)
-            sqlite3_bind_int64(stmt, 9, entry.createdAt)
-            sqlite3_bind_int64(stmt, 10, entry.updatedAt)
-            _ = sqlite3_step(stmt)
-        }
-
-        indexFtsDocLocked(
-            kind: Self.kindMemory,
-            entityId: entry.id,
-            ownerId: entry.characterId,
-            rawText: "\(entry.category) \(entry.slotKey) \(entry.keywords.joined(separator: " "))\n\(entry.content)"
+            """, [
+                .text(entry.id), .text(entry.characterId), .text(entry.content.trimmingCharacters(in: .whitespacesAndNewlines)),
+                .text(Self.encodeStringList(entry.keywords)), .text(entry.category.nonEmptyFallback(CharacterMemoryEntry.defaultCategory)),
+                .text(entry.slotKey), .integer(entry.isPinned ? 1 : 0), .text(entry.sourceSessionId),
+                .integer(entry.createdAt), .integer(entry.updatedAt)
+            ], requireChange: true)
+        try indexFtsDocLocked(
+            kind: Self.kindMemory, entityId: entry.id, ownerId: entry.characterId,
+            rawText: "\(entry.category) \(entry.slotKey) \(entry.keywords.joined(separator: " "))\n\(entry.content)", tx: tx
         )
     }
 
-    func deleteCharacterMemory(memoryId: String) {
-        lock.lock()
-        defer { lock.unlock() }
-        openLocked()
-        beginTxLocked()
-        defer { commitTxLocked() }
-        runSingleParamLocked("DELETE FROM character_memories WHERE id = ?", value: memoryId)
-        deactivateFtsDocLocked(kind: Self.kindMemory, entityId: memoryId)
+    func deleteCharacterMemory(memoryId: String) throws {
+        try transaction { tx in
+            try tx.run("DELETE FROM character_memories WHERE id = ?", [.text(memoryId)])
+            try deactivateFtsDocLocked(kind: Self.kindMemory, entityId: memoryId, tx: tx)
+        }
     }
 
     // MARK: - Creation Groups & Worldbook
@@ -402,7 +398,7 @@ final class KnowledgeDatabase: @unchecked Sendable {
     func loadAllCreationGroups() -> [CreationGroup] {
         lock.lock()
         defer { lock.unlock() }
-        openLocked()
+        try? openLocked()
         guard let db else { return [] }
         var out: [CreationGroup] = []
         var stmt: OpaquePointer?
@@ -425,45 +421,35 @@ final class KnowledgeDatabase: @unchecked Sendable {
         return out
     }
 
-    func upsertCreationGroup(_ group: CreationGroup) {
-        lock.lock()
-        defer { lock.unlock() }
-        openLocked()
-        guard let db else { return }
-        var stmt: OpaquePointer?
-        let sql = """
+    func upsertCreationGroup(_ group: CreationGroup) throws {
+        try transaction { try upsertGroupLocked(group, tx: $0) }
+    }
+
+    private func upsertGroupLocked(_ group: CreationGroup, tx: KnowledgeWriteTransaction) throws {
+        try tx.run("""
             INSERT OR REPLACE INTO creation_groups
             (id, name, description, character_ids_json, created_at, updated_at)
             VALUES (?, ?, ?, ?, ?, ?)
-            """
-        if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt {
-            defer { sqlite3_finalize(stmt) }
-            bindText(stmt, 1, group.id)
-            bindText(stmt, 2, group.name.trimmingCharacters(in: .whitespacesAndNewlines))
-            bindText(stmt, 3, group.description.trimmingCharacters(in: .whitespacesAndNewlines))
-            bindText(stmt, 4, Self.encodeStringList(group.characterIds))
-            sqlite3_bind_int64(stmt, 5, group.createdAt)
-            sqlite3_bind_int64(stmt, 6, group.updatedAt)
-            _ = sqlite3_step(stmt)
-        }
+            """, [
+                .text(group.id), .text(group.name.trimmingCharacters(in: .whitespacesAndNewlines)),
+                .text(group.description.trimmingCharacters(in: .whitespacesAndNewlines)),
+                .text(Self.encodeStringList(group.characterIds)), .integer(group.createdAt), .integer(group.updatedAt)
+            ], requireChange: true)
     }
 
-    func deleteCreationGroup(groupId: String) {
-        lock.lock()
-        defer { lock.unlock() }
-        openLocked()
-        beginTxLocked()
-        defer { commitTxLocked() }
-        runSingleParamLocked("DELETE FROM creation_groups WHERE id = ?", value: groupId)
-        runSingleParamLocked("DELETE FROM worldbook_entries WHERE group_id = ?", value: groupId)
-        runSingleParamLocked("UPDATE knowledge_fts_docs SET active = 0 WHERE doc_kind = 'lore' AND owner_id = ?", value: groupId)
-        runSingleParamLocked("DELETE FROM session_creation_bindings WHERE group_id = ?", value: groupId)
+    func deleteCreationGroup(groupId: String) throws {
+        try transaction { tx in
+            try tx.run("DELETE FROM creation_groups WHERE id = ?", [.text(groupId)])
+            try tx.run("DELETE FROM worldbook_entries WHERE group_id = ?", [.text(groupId)])
+            try tx.run("UPDATE knowledge_fts_docs SET active = 0 WHERE doc_kind = 'lore' AND owner_id = ?", [.text(groupId)])
+            try tx.run("DELETE FROM session_creation_bindings WHERE group_id = ?", [.text(groupId)])
+        }
     }
 
     func loadAllWorldbookEntriesByGroup() -> [String: [WorldbookEntry]] {
         lock.lock()
         defer { lock.unlock() }
-        openLocked()
+        try? openLocked()
         guard let db else { return [:] }
         var map: [String: [WorldbookEntry]] = [:]
         var stmt: OpaquePointer?
@@ -498,133 +484,97 @@ final class KnowledgeDatabase: @unchecked Sendable {
         return map
     }
 
-    func upsertWorldbookEntry(_ entry: WorldbookEntry) {
-        lock.lock()
-        defer { lock.unlock() }
-        openLocked()
-        beginTxLocked()
-        defer { commitTxLocked() }
-        upsertWorldbookLocked(entry)
+    func upsertWorldbookEntry(_ entry: WorldbookEntry) throws {
+        try upsertWorldbookEntries([entry])
     }
 
-    func upsertWorldbookEntries(_ entries: [WorldbookEntry]) {
+    func upsertWorldbookEntries(_ entries: [WorldbookEntry]) throws {
         guard !entries.isEmpty else { return }
-        lock.lock()
-        defer { lock.unlock() }
-        openLocked()
-        beginTxLocked()
-        defer { commitTxLocked() }
-        for entry in entries {
-            upsertWorldbookLocked(entry)
+        try transaction { tx in
+            for entry in entries { try upsertWorldbookLocked(entry, tx: tx) }
         }
     }
 
-    private func upsertWorldbookLocked(_ entry: WorldbookEntry) {
-        guard let db else { return }
-        var stmt: OpaquePointer?
-        let sql = """
+    private func upsertWorldbookLocked(_ entry: WorldbookEntry, tx: KnowledgeWriteTransaction) throws {
+        try tx.run("""
             INSERT OR REPLACE INTO worldbook_entries
             (id, group_id, title, category, content, keywords_json, activation_mode, visibility_scope,
              allowed_character_ids_json, priority, enabled, created_at, updated_at)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """
-        if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt {
-            defer { sqlite3_finalize(stmt) }
-            bindText(stmt, 1, entry.id)
-            bindText(stmt, 2, entry.groupId)
-            bindText(stmt, 3, entry.title.trimmingCharacters(in: .whitespacesAndNewlines))
-            bindText(stmt, 4, entry.category.nonEmptyFallback("设定"))
-            bindText(stmt, 5, entry.content.trimmingCharacters(in: .whitespacesAndNewlines))
-            bindText(stmt, 6, Self.encodeStringList(entry.keywords))
-            bindText(stmt, 7, entry.activationMode.rawValue)
-            bindText(stmt, 8, entry.visibilityScope.rawValue)
-            bindText(stmt, 9, Self.encodeStringList(entry.allowedCharacterIds))
-            sqlite3_bind_int(stmt, 10, Int32(entry.priority))
-            sqlite3_bind_int(stmt, 11, entry.enabled ? 1 : 0)
-            sqlite3_bind_int64(stmt, 12, entry.createdAt)
-            sqlite3_bind_int64(stmt, 13, entry.updatedAt)
-            _ = sqlite3_step(stmt)
-        }
-        indexFtsDocLocked(
-            kind: Self.kindLore,
-            entityId: entry.id,
-            ownerId: entry.groupId,
-            rawText: "\(entry.title) \(entry.category) \(entry.keywords.joined(separator: " "))\n\(entry.content)"
+            """, [
+                .text(entry.id), .text(entry.groupId), .text(entry.title.trimmingCharacters(in: .whitespacesAndNewlines)),
+                .text(entry.category.nonEmptyFallback("设定")), .text(entry.content.trimmingCharacters(in: .whitespacesAndNewlines)),
+                .text(Self.encodeStringList(entry.keywords)), .text(entry.activationMode.rawValue), .text(entry.visibilityScope.rawValue),
+                .text(Self.encodeStringList(entry.allowedCharacterIds)), .integer(Int64(entry.priority)), .integer(entry.enabled ? 1 : 0),
+                .integer(entry.createdAt), .integer(entry.updatedAt)
+            ], requireChange: true)
+        try indexFtsDocLocked(
+            kind: Self.kindLore, entityId: entry.id, ownerId: entry.groupId,
+            rawText: "\(entry.title) \(entry.category) \(entry.keywords.joined(separator: " "))\n\(entry.content)", tx: tx
         )
     }
 
-    func deleteWorldbookEntry(entryId: String) {
-        lock.lock()
-        defer { lock.unlock() }
-        openLocked()
-        beginTxLocked()
-        defer { commitTxLocked() }
-        runSingleParamLocked("DELETE FROM worldbook_entries WHERE id = ?", value: entryId)
-        deactivateFtsDocLocked(kind: Self.kindLore, entityId: entryId)
+    func deleteWorldbookEntry(entryId: String) throws {
+        try transaction { tx in
+            try tx.run("DELETE FROM worldbook_entries WHERE id = ?", [.text(entryId)])
+            try deactivateFtsDocLocked(kind: Self.kindLore, entityId: entryId, tx: tx)
+        }
     }
 
     // MARK: - Session Bindings & Character Invocation Records
 
-    func loadAllSessionBindings() -> [String: SessionCreationBinding] {
+    func loadAllSessionBindings() throws -> [String: SessionCreationBinding] {
         lock.lock()
         defer { lock.unlock() }
-        openLocked()
-        guard let db else { return [:] }
+        try openLocked()
+        guard let db else { throw KnowledgeWriteError(code: SQLITE_CANTOPEN) }
         var map: [String: SessionCreationBinding] = [:]
-        var stmt: OpaquePointer?
         let sql = "SELECT session_id, mode, group_id, character_id, created_at FROM session_creation_bindings"
-        if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt {
-            defer { sqlite3_finalize(stmt) }
-            while sqlite3_step(stmt) == SQLITE_ROW {
-                let sid = colText(stmt, 0)
-                map[sid] = SessionCreationBinding(
-                    sessionId: sid,
-                    mode: SessionRoleMode.fromKey(colText(stmt, 1)),
-                    groupId: colOptText(stmt, 2),
-                    characterId: colOptText(stmt, 3),
-                    createdAt: sqlite3_column_int64(stmt, 4)
-                )
-            }
+        try KnowledgeWriteTransaction(db: db).rows(sql, []) { stmt in
+            let sid = colText(stmt, 0)
+            map[sid] = SessionCreationBinding(
+                sessionId: sid,
+                mode: SessionRoleMode.fromKey(colText(stmt, 1)),
+                groupId: colOptText(stmt, 2),
+                characterId: colOptText(stmt, 3),
+                createdAt: sqlite3_column_int64(stmt, 4)
+            )
         }
         return map
     }
 
-    func saveSessionBinding(_ binding: SessionCreationBinding) {
-        lock.lock()
-        defer { lock.unlock() }
-        openLocked()
-        guard let db else { return }
-        var stmt: OpaquePointer?
-        let sql = """
-            INSERT OR REPLACE INTO session_creation_bindings
-            (session_id, mode, group_id, character_id, created_at)
-            VALUES (?, ?, ?, ?, ?)
-            """
-        if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt {
-            defer { sqlite3_finalize(stmt) }
-            bindText(stmt, 1, binding.sessionId)
-            bindText(stmt, 2, binding.mode.rawValue)
-            bindOptText(stmt, 3, binding.groupId)
-            bindOptText(stmt, 4, binding.characterId)
-            sqlite3_bind_int64(stmt, 5, binding.createdAt)
-            _ = sqlite3_step(stmt)
+    func saveSessionBinding(_ binding: SessionCreationBinding) throws {
+        try transaction { tx in
+            try tx.run("""
+                INSERT OR REPLACE INTO session_creation_bindings
+                (session_id, mode, group_id, character_id, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """, [
+                    .text(binding.sessionId), .text(binding.mode.rawValue), .text(binding.groupId),
+                    .text(binding.characterId), .integer(binding.createdAt)
+                ], requireChange: true)
         }
     }
 
-    func deleteSessionBinding(sessionId: String) {
-        lock.lock()
-        defer { lock.unlock() }
-        openLocked()
-        beginTxLocked()
-        defer { commitTxLocked() }
-        runSingleParamLocked("DELETE FROM session_creation_bindings WHERE session_id = ?", value: sessionId)
-        runSingleParamLocked("DELETE FROM message_character_calls WHERE session_id = ?", value: sessionId)
+    func deleteSessionBindings(_ sessionIds: Set<String>, clearAll: Bool = false) throws {
+        guard clearAll || !sessionIds.isEmpty else { return }
+        try transaction { tx in
+            if clearAll {
+                try tx.execute("DELETE FROM session_creation_bindings")
+                try tx.execute("DELETE FROM message_character_calls")
+                return
+            }
+            for id in sessionIds {
+                try tx.run("DELETE FROM session_creation_bindings WHERE session_id = ?", [.text(id)])
+                try tx.run("DELETE FROM message_character_calls WHERE session_id = ?", [.text(id)])
+            }
+        }
     }
 
     func loadCharacterCalls(sessionId: String) -> [String: [CharacterInvocationRecord]] {
         lock.lock()
         defer { lock.unlock() }
-        openLocked()
+        try? openLocked()
         guard let db else { return [:] }
         var map: [String: [CharacterInvocationRecord]] = [:]
         var stmt: OpaquePointer?
@@ -666,114 +616,38 @@ final class KnowledgeDatabase: @unchecked Sendable {
         return map
     }
 
-    func upsertCharacterCall(_ record: CharacterInvocationRecord) {
-        lock.lock()
-        defer { lock.unlock() }
-        openLocked()
-        guard let db else { return }
-        var stmt: OpaquePointer?
-        let sql = """
-            INSERT OR REPLACE INTO message_character_calls
-            (id, session_id, assistant_message_id, character_id, character_name, avatar_preset, avatar_uri,
-             injected_knowledge, prompt_to_character, character_reply, recalled_memories_used,
-             triggered_lore_titles_json, status, elapsed_ms, seq_order, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """
-        if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt {
-            defer { sqlite3_finalize(stmt) }
-            bindText(stmt, 1, record.id)
-            bindText(stmt, 2, record.sessionId)
-            bindText(stmt, 3, record.assistantMessageId)
-            bindText(stmt, 4, record.characterId)
-            bindText(stmt, 5, record.characterName)
-            bindText(stmt, 6, record.avatarPreset.rawValue)
-            bindOptText(stmt, 7, record.avatarUri)
-            bindText(stmt, 8, record.injectedKnowledge)
-            bindText(stmt, 9, record.promptToCharacter)
-            bindText(stmt, 10, record.characterReply)
-            sqlite3_bind_int(stmt, 11, Int32(record.recalledMemoriesUsed))
-            bindText(stmt, 12, Self.encodeStringList(record.triggeredLoreTitles))
-            bindText(stmt, 13, record.status.rawValue)
-            if let ms = record.elapsedMs {
-                sqlite3_bind_int64(stmt, 14, ms)
-            } else {
-                sqlite3_bind_null(stmt, 14)
-            }
-            sqlite3_bind_int(stmt, 15, Int32(record.seqOrder))
-            sqlite3_bind_int64(stmt, 16, record.createdAt)
-            _ = sqlite3_step(stmt)
+    func upsertCharacterCall(_ record: CharacterInvocationRecord) throws {
+        try transaction { tx in
+            try tx.run("""
+                INSERT OR REPLACE INTO message_character_calls
+                (id, session_id, assistant_message_id, character_id, character_name, avatar_preset, avatar_uri,
+                 injected_knowledge, prompt_to_character, character_reply, recalled_memories_used,
+                 triggered_lore_titles_json, status, elapsed_ms, seq_order, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, [
+                    .text(record.id), .text(record.sessionId), .text(record.assistantMessageId),
+                    .text(record.characterId), .text(record.characterName), .text(record.avatarPreset.rawValue),
+                    .text(record.avatarUri), .text(record.injectedKnowledge), .text(record.promptToCharacter),
+                    .text(record.characterReply), .integer(Int64(record.recalledMemoriesUsed)),
+                    .text(Self.encodeStringList(record.triggeredLoreTitles)), .text(record.status.rawValue),
+                    .integer(record.elapsedMs), .integer(Int64(record.seqOrder)), .integer(record.createdAt)
+                ], requireChange: true)
         }
     }
 
-    func importStudioPackage(_ payload: StudioPackagePayload, overrideGroupId: String? = nil) {
-        lock.lock()
-        defer { lock.unlock() }
-        openLocked()
-        guard let db else { return }
-        beginTxLocked()
-        defer { commitTxLocked() }
-
-        for card in payload.characters {
-            var stmt: OpaquePointer?
-            let sql = """
-                INSERT OR REPLACE INTO characters
-                (id, name, aliases_json, avatar_preset, avatar_uri, personality, persona, opening_greeting, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """
-            if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt {
-                defer { sqlite3_finalize(stmt) }
-                bindText(stmt, 1, card.id)
-                bindText(stmt, 2, card.name.trimmingCharacters(in: .whitespacesAndNewlines))
-                bindText(stmt, 3, Self.encodeStringList(card.aliases))
-                bindText(stmt, 4, card.avatarPreset.rawValue)
-                bindOptText(stmt, 5, card.avatarUri)
-                bindText(stmt, 6, card.personality.trimmingCharacters(in: .whitespacesAndNewlines))
-                bindText(stmt, 7, card.persona.trimmingCharacters(in: .whitespacesAndNewlines))
-                bindText(stmt, 8, card.openingGreeting.trimmingCharacters(in: .whitespacesAndNewlines))
-                sqlite3_bind_int64(stmt, 9, card.createdAt)
-                sqlite3_bind_int64(stmt, 10, card.updatedAt)
-                _ = sqlite3_step(stmt)
+    func importStudioPackage(_ payload: StudioPackagePayload, overrideGroupId: String? = nil) throws {
+        try transaction { tx in
+            for card in payload.characters { try upsertCharacterLocked(card, syncMemories: true, tx: tx) }
+            let groups = payload.uniqueGroups
+            for var group in groups {
+                if let overrideGroupId, groups.count == 1 { group.id = overrideGroupId }
+                try upsertGroupLocked(group, tx: tx)
             }
-            for mem in card.memories {
-                var copy = mem
-                copy.characterId = card.id
-                upsertMemoryLocked(copy)
+            let targetId = groups.count <= 1 ? (overrideGroupId ?? groups.first?.id) : nil
+            for var entry in payload.worldbook {
+                if let targetId { entry.groupId = targetId }
+                try upsertWorldbookLocked(entry, tx: tx)
             }
-        }
-
-        var allGroups: [CreationGroup] = []
-        if let g = payload.group { allGroups.append(g) }
-        for g in payload.groups where !allGroups.contains(where: { $0.id == g.id }) {
-            allGroups.append(g)
-        }
-        for grp in allGroups {
-            var finalGroup = grp
-            if let ov = overrideGroupId, allGroups.count == 1 {
-                finalGroup.id = ov
-            }
-            var gStmt: OpaquePointer?
-            let gSql = """
-                INSERT OR REPLACE INTO creation_groups
-                (id, name, description, character_ids_json, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """
-            if sqlite3_prepare_v2(db, gSql, -1, &gStmt, nil) == SQLITE_OK, let gStmt {
-                defer { sqlite3_finalize(gStmt) }
-                bindText(gStmt, 1, finalGroup.id)
-                bindText(gStmt, 2, finalGroup.name.trimmingCharacters(in: .whitespacesAndNewlines))
-                bindText(gStmt, 3, finalGroup.description.trimmingCharacters(in: .whitespacesAndNewlines))
-                bindText(gStmt, 4, Self.encodeStringList(finalGroup.characterIds))
-                sqlite3_bind_int64(gStmt, 5, finalGroup.createdAt)
-                sqlite3_bind_int64(gStmt, 6, finalGroup.updatedAt)
-                _ = sqlite3_step(gStmt)
-            }
-        }
-
-        let singleTargetGid: String? = allGroups.count <= 1 ? (overrideGroupId ?? allGroups.first?.id) : nil
-        for entry in payload.worldbook {
-            var finalEntry = entry
-            if let gid = singleTargetGid { finalEntry.groupId = gid }
-            upsertWorldbookLocked(finalEntry)
         }
     }
 
@@ -965,42 +839,22 @@ final class KnowledgeDatabase: @unchecked Sendable {
 
     // MARK: - FTS4 Helpers (Fault-Isolated)
 
-    private func indexFtsDocLocked(kind: String, entityId: String, ownerId: String, rawText: String) {
-        guard let db else { return }
-        deactivateFtsDocLocked(kind: kind, entityId: entityId)
+    private func indexFtsDocLocked(
+        kind: String, entityId: String, ownerId: String, rawText: String, tx: KnowledgeWriteTransaction
+    ) throws {
+        try deactivateFtsDocLocked(kind: kind, entityId: entityId, tx: tx)
         let tokens = SearchTokenizer.tokenizeForIndex(rawText)
         guard !tokens.isEmpty else { return }
-
-        var dStmt: OpaquePointer?
-        let dSql = "INSERT INTO knowledge_fts_docs (doc_kind, entity_id, owner_id, active) VALUES (?, ?, ?, 1)"
-        guard sqlite3_prepare_v2(db, dSql, -1, &dStmt, nil) == SQLITE_OK, let dStmt else { return }
-        defer { sqlite3_finalize(dStmt) }
-        bindText(dStmt, 1, kind)
-        bindText(dStmt, 2, entityId)
-        bindText(dStmt, 3, ownerId)
-        guard sqlite3_step(dStmt) == SQLITE_DONE else { return }
-        let docId = sqlite3_last_insert_rowid(db)
-
-        var fStmt: OpaquePointer?
-        let fSql = "INSERT INTO knowledge_fts (docid, tokens) VALUES (?, ?)"
-        if sqlite3_prepare_v2(db, fSql, -1, &fStmt, nil) == SQLITE_OK, let fStmt {
-            defer { sqlite3_finalize(fStmt) }
-            sqlite3_bind_int64(fStmt, 1, docId)
-            bindText(fStmt, 2, tokens)
-            _ = sqlite3_step(fStmt)
-        }
+        try tx.run("INSERT INTO knowledge_fts_docs (doc_kind, entity_id, owner_id, active) VALUES (?, ?, ?, 1)",
+                   [.text(kind), .text(entityId), .text(ownerId)], requireChange: true)
+        let docId = sqlite3_last_insert_rowid(tx.db)
+        try tx.run("INSERT INTO knowledge_fts (docid, tokens) VALUES (?, ?)",
+                   [.integer(docId), .text(tokens)], requireChange: true)
     }
 
-    private func deactivateFtsDocLocked(kind: String, entityId: String) {
-        guard let db else { return }
-        var stmt: OpaquePointer?
-        let sql = "UPDATE knowledge_fts_docs SET active = 0 WHERE doc_kind = ? AND entity_id = ? AND active = 1"
-        if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt {
-            defer { sqlite3_finalize(stmt) }
-            bindText(stmt, 1, kind)
-            bindText(stmt, 2, entityId)
-            _ = sqlite3_step(stmt)
-        }
+    private func deactivateFtsDocLocked(kind: String, entityId: String, tx: KnowledgeWriteTransaction) throws {
+        try tx.run("UPDATE knowledge_fts_docs SET active = 0 WHERE doc_kind = ? AND entity_id = ? AND active = 1",
+                   [.text(kind), .text(entityId)])
     }
 
     private func queryFtsCandidates(rawQueryText: String, groupId: String?, characterId: String?) -> (Set<String>, Set<String>) {
@@ -1021,7 +875,7 @@ final class KnowledgeDatabase: @unchecked Sendable {
 
         lock.lock()
         defer { lock.unlock() }
-        openLocked()
+        try? openLocked()
         guard let db else { return ([], []) }
 
         var loreHits = Set<String>()
@@ -1207,40 +1061,9 @@ final class KnowledgeDatabase: @unchecked Sendable {
 
     // MARK: - Low-Level SQLite Helpers
 
-    private func execLocked(_ sql: String) {
-        guard let db else { return }
-        sqlite3_exec(db, sql, nil, nil, nil)
-    }
-
-    private func beginTxLocked() {
-        execLocked("BEGIN IMMEDIATE TRANSACTION")
-    }
-
-    private func commitTxLocked() {
-        execLocked("COMMIT")
-    }
-
-    private func runSingleParamLocked(_ sql: String, value: String) {
-        guard let db else { return }
-        var stmt: OpaquePointer?
-        if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt {
-            defer { sqlite3_finalize(stmt) }
-            bindText(stmt, 1, value)
-            _ = sqlite3_step(stmt)
-        }
-    }
-
     private func bindText(_ stmt: OpaquePointer, _ index: Int32, _ value: String) {
-        value.withCString { cstr in
+        _ = value.withCString { cstr in
             sqlite3_bind_text(stmt, index, cstr, -1, Self.sqliteTransient)
-        }
-    }
-
-    private func bindOptText(_ stmt: OpaquePointer, _ index: Int32, _ value: String?) {
-        if let value {
-            bindText(stmt, index, value)
-        } else {
-            sqlite3_bind_null(stmt, index)
         }
     }
 

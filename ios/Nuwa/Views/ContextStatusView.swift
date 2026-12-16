@@ -130,13 +130,12 @@ struct ContextMemorySheetView: View {
             ?? ContextCompaction.inspectContextStats(
                 visibleMessages: visible,
                 compactions: session?.compactions,
-                compactionsUpdatedAt: session?.compactionsUpdatedAt
+                compactionsUpdatedAt: session?.compactionsUpdatedAt,
+                retryState: session?.compactionRetry
             )
         let autoCompactEnabled = settings.autoCompactEnabled && session?.autoCompact == true
         let compactProgress = resolvedSessionId.flatMap { chatStore.compactingProgress[$0] }
         let compacting = compactProgress != nil
-        let level = ContextPressureLevel(pressure: stats.pressure)
-        let tailKept = min(stats.uncompactedCount, ContextCompaction.protectedTailRounds)
 
         ZStack {
             sheetBg.ignoresSafeArea()
@@ -228,39 +227,7 @@ struct ContextMemorySheetView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background(cardBg, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
 
-                        // Overview Card
-                        VStack(alignment: .leading, spacing: 10) {
-                            Text(
-                                L10n.t("contextStatusCurrentTokens", locale: loc)
-                                    .replacingOccurrences(of: "{tokens}", with: ContextCompaction.formatTokens(stats.effectiveTokens))
-                            )
-                            .font(NuwaFont.bodyMedium(fontScale))
-                            .foregroundStyle(Color.nuwaLabelPrimary)
-
-                            GeometryReader { geo in
-                                ZStack(alignment: .leading) {
-                                    Capsule()
-                                        .fill(Color.primary.opacity(colorScheme == .dark ? 0.12 : 0.08))
-                                    Capsule()
-                                        .fill(level.color)
-                                        .frame(width: max(geo.size.width * 0.04, geo.size.width * CGFloat(stats.pressure)))
-                                        .animation(.easeOut(duration: 0.25), value: stats.pressure)
-                                }
-                            }
-                            .frame(height: 7)
-
-                            Text(
-                                L10n.t("contextStatusBreakdown", locale: loc)
-                                    .replacingOccurrences(of: "{total}", with: String(stats.totalRounds))
-                                    .replacingOccurrences(of: "{compacted}", with: String(stats.compactedRounds))
-                                    .replacingOccurrences(of: "{tail}", with: String(tailKept))
-                            )
-                            .font(NuwaFont.caption(fontScale))
-                            .foregroundStyle(Color.nuwaLabelSecondary)
-                        }
-                        .padding(16)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(cardBg, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        contextOverview(stats, session: session, compacting: compacting)
 
                         // Per-session auto-compact toggle card (default OFF)
                         HStack(spacing: 12) {
@@ -331,7 +298,9 @@ struct ContextMemorySheetView: View {
                                 .disabled(handoffDisabled)
 
                                 Button {
-                                    if let sid = resolvedSessionId, chatStore.startHandoffSession(sid) {
+                                    guard let sid = resolvedSessionId else { return }
+                                    Task { @MainActor in
+                                        guard await chatStore.startHandoffSession(sid) else { return }
                                         dismiss()
                                         chatStore.showToast(L10n.t("handoffNewChatToast", locale: loc))
                                     }
@@ -604,6 +573,81 @@ struct ContextMemorySheetView: View {
         }
     }
 
+    private func contextOverview(_ stats: ContextStats, session: ChatSession?, compacting: Bool) -> some View {
+        let level = ContextPressureLevel(pressure: stats.pressure)
+        let creation = chatStore.studioStore.activeBinding(for: session?.id)?.mode == .creationSession
+        // Old director and writer calls were combined. Only a single request is comparable here.
+        let measured = creation ? stats.latestSingleRequestInput : stats.latestMeasuredInput
+        let unavailable = loc == .enUS ? "Unavailable" : "暂无"
+        let measuredText = measured.map { "\($0) tokens" } ?? unavailable
+        return VStack(alignment: .leading, spacing: 10) {
+            Text(L10n.t("contextStatusCurrentTokens", locale: loc)
+                .replacingOccurrences(of: "{tokens}", with: ContextCompaction.formatTokens(stats.estimatedProjectedTokens)))
+                .font(NuwaFont.bodyMedium(fontScale))
+                .foregroundStyle(Color.nuwaLabelPrimary)
+
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Color.primary.opacity(colorScheme == .dark ? 0.12 : 0.08))
+                    Capsule()
+                        .fill(level.color)
+                        .frame(width: max(geo.size.width * 0.04, geo.size.width * CGFloat(stats.pressure)))
+                        .animation(.easeOut(duration: 0.25), value: stats.pressure)
+                }
+            }
+            .frame(height: 7)
+
+            Text(L10n.t("contextStatusMeasuredInput", locale: loc)
+                .replacingOccurrences(of: "{measured}", with: measuredText))
+                .font(NuwaFont.controlMedium(fontScale))
+                .foregroundStyle(Color.nuwaLabelPrimary)
+            Text(L10n.t("contextStatusEstimateScope", locale: loc))
+                .font(NuwaFont.caption(fontScale))
+                .foregroundStyle(Color.nuwaLabelTertiary)
+                .fixedSize(horizontal: false, vertical: true)
+            Text(L10n.t("contextStatusBreakdown", locale: loc)
+                .replacingOccurrences(of: "{total}", with: String(stats.totalRounds))
+                .replacingOccurrences(of: "{compacted}", with: String(stats.compactedRounds))
+                .replacingOccurrences(of: "{tail}", with: String(stats.recentUncompactedCount))
+                .replacingOccurrences(of: "{earlier}", with: String(stats.uncompactedCount - stats.recentUncompactedCount)))
+                .font(NuwaFont.caption(fontScale))
+                .foregroundStyle(Color.nuwaLabelSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+            if !compacting, stats.retryableBlockCount > 0, let retry = session?.compactionRetry {
+                retryControls(retry, count: stats.retryableBlockCount)
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(cardBg, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+    }
+
+    private func retryControls(_ retry: CompactionRetryState, count: Int) -> some View {
+        let reason = retry.rejection.flatMap(CompactionRejection.init(rawValue:))?.message(english: loc == .enUS)
+            ?? retry.statusCode.map { "HTTP \($0)" }
+            ?? (loc == .enUS ? "Unfinished" : "未完成")
+        return VStack(alignment: .leading, spacing: 8) {
+            Text(L10n.t("compactMemoryPartial", locale: loc)
+                .replacingOccurrences(of: "{succeeded}", with: String(retry.succeeded))
+                .replacingOccurrences(of: "{total}", with: String(retry.total))
+                .replacingOccurrences(of: "{reason}", with: reason))
+                .font(NuwaFont.caption(fontScale))
+                .foregroundStyle(Color.nuwaLabelSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Button {
+                runManualCompact(purgeDisabled: false, retryFailedOnly: true)
+            } label: {
+                Text(L10n.t("compactRetryUnfinished", locale: loc)
+                    .replacingOccurrences(of: "{count}", with: String(count)))
+                    .font(NuwaFont.controlMedium(fontScale))
+                    .foregroundStyle(Color.nuwaBrand)
+            }
+            .buttonStyle(NuwaTactileButtonStyle())
+            .disabled(chatStore.isGenerating || chatStore.importingHistory)
+            .accessibilityIdentifier("nuwa.contextSheet.retryCompaction")
+        }
+    }
+
     private var confirmAlertTitle: String {
         switch activeConfirmAlert {
         case .overwriteDisabled:
@@ -615,14 +659,15 @@ struct ContextMemorySheetView: View {
         }
     }
 
-    private func runManualCompact(purgeDisabled: Bool) {
+    private func runManualCompact(purgeDisabled: Bool, retryFailedOnly: Bool = false) {
         guard let sid = sessionId ?? chatStore.activeSessionId else { return }
         Task {
             let outcome = await chatStore.compactSession(
                 sid,
                 source: .manual,
                 settings: settings,
-                purgeDisabled: purgeDisabled
+                purgeDisabled: purgeDisabled,
+                retryFailedOnly: retryFailedOnly
             )
             switch outcome.status {
             case .busy:

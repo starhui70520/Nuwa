@@ -337,6 +337,30 @@ struct MessageTokenUsage: Codable, Equatable {
     var inputTokens: Int?
     var outputTokens: Int?
     var cachedInputTokens: Int? = nil
+    /// Billing may add several calls. Window usage must come from one response.
+    var lastRequestInputTokens: Int? = nil
+    var containsMultipleCalls: Bool? = nil
+    var compactionVersion: Int64? = nil
+
+    var measuredInput: Int? {
+        let value = lastRequestInputTokens ?? (containsMultipleCalls == true ? nil : inputTokens)
+        return value.flatMap { $0 > 0 ? $0 : nil }
+    }
+
+    static func combined(first: Self?, last: Self) -> Self {
+        func sum(_ a: Int?, _ b: Int?) -> Int? {
+            guard a != nil || b != nil else { return nil }
+            return (a ?? 0) + (b ?? 0)
+        }
+        return Self(
+            inputTokens: sum(first?.inputTokens, last.inputTokens),
+            outputTokens: sum(first?.outputTokens, last.outputTokens),
+            cachedInputTokens: sum(first?.cachedInputTokens, last.cachedInputTokens),
+            lastRequestInputTokens: last.measuredInput ?? first?.measuredInput,
+            containsMultipleCalls: true,
+            compactionVersion: last.compactionVersion ?? first?.compactionVersion
+        )
+    }
 }
 
 enum ReplyStatus: String, Codable {
@@ -375,6 +399,17 @@ struct ChatMessage: Identifiable, Codable, Equatable {
     var billingSource: String?
     var createdAt: Date
     var errorMessage: String?
+
+    func reidentified(as newID: UUID) -> ChatMessage {
+        ChatMessage(
+            id: newID, parentId: parentId, selectedChildId: selectedChildId, role: role,
+            content: content, reasoning: reasoning, thinkingSeconds: thinkingSeconds,
+            files: files, blocks: blocks, status: status, stopReason: stopReason,
+            thinkingEnabled: thinkingEnabled, searchEnabled: searchEnabled, prefixEnabled: prefixEnabled,
+            latestReminder: latestReminder, recalledMemory: recalledMemory, usage: usage, model: model,
+            billingSource: billingSource, createdAt: createdAt, errorMessage: errorMessage
+        )
+    }
 
     var isStreaming: Bool {
         status == .streaming || status == .pending
@@ -527,6 +562,7 @@ struct ChatSession: Identifiable, Codable, Equatable {
     var messages: [ChatMessage]
     var compactions: [CompactionSpan]?
     var compactionsUpdatedAt: Date?
+    var compactionRetry: CompactionRetryState?
     var autoCompact: Bool?
     var createdAt: Date
     var updatedAt: Date
@@ -535,7 +571,7 @@ struct ChatSession: Identifiable, Codable, Equatable {
     private(set) var hasLoadedMessages = true
 
     private enum CodingKeys: String, CodingKey {
-        case id, title, rootMessageId, messages, compactions, compactionsUpdatedAt, autoCompact, createdAt, updatedAt, isPinned, pinnedAt
+        case id, title, rootMessageId, messages, compactions, compactionsUpdatedAt, compactionRetry, autoCompact, createdAt, updatedAt, isPinned, pinnedAt
     }
 
     var metadataOnly: ChatSession {
@@ -543,6 +579,7 @@ struct ChatSession: Identifiable, Codable, Equatable {
         result.messages = []
         result.compactions = nil
         result.compactionsUpdatedAt = nil
+        result.compactionRetry = nil
         result.autoCompact = nil
         result.hasLoadedMessages = false
         return result
@@ -720,29 +757,11 @@ struct ChatSession: Identifiable, Codable, Equatable {
             let newParent = msg.parentId.map { idMap[$0] ?? $0 }
             let newSelectedChild = msg.selectedChildId.map { idMap[$0] ?? $0 }
             let normalizedStatus: ReplyStatus = (msg.status == .pending || msg.status == .streaming) ? .stopped : msg.status
-            return ChatMessage(
-                id: newId,
-                parentId: newParent,
-                selectedChildId: newSelectedChild,
-                role: msg.role,
-                content: msg.content,
-                reasoning: msg.reasoning,
-                thinkingSeconds: msg.thinkingSeconds,
-                files: msg.files,
-                blocks: msg.blocks,
-                status: normalizedStatus,
-                stopReason: msg.stopReason,
-                thinkingEnabled: msg.thinkingEnabled,
-                searchEnabled: msg.searchEnabled,
-                prefixEnabled: msg.prefixEnabled,
-                latestReminder: msg.latestReminder,
-                recalledMemory: msg.recalledMemory,
-                usage: msg.usage,
-                model: msg.model,
-                billingSource: msg.billingSource,
-                createdAt: msg.createdAt,
-                errorMessage: msg.errorMessage
-            )
+            var clone = msg.reidentified(as: newId)
+            clone.parentId = newParent
+            clone.selectedChildId = newSelectedChild
+            clone.status = normalizedStatus
+            return clone
         }
 
         var clonedCompactions: [CompactionSpan]? = nil

@@ -1,0 +1,364 @@
+import Foundation
+import SQLite3
+import XCTest
+@testable import Nuwa
+
+final class StudioGovernanceTests: XCTestCase {
+    func testMemoryExtractionKeepsOnlyAdjacentSuccessfulDialoguePairs() {
+        var turns = [ChatMessage(role: .user, content: "unanswered")]
+        let invalid = [
+            ChatMessage(role: .assistant, content: "failed", status: .error),
+            ChatMessage(role: .assistant, content: "stopped", status: .stopped),
+            ChatMessage(role: .assistant, content: "partial", status: .streaming),
+            ChatMessage(role: .assistant, content: "refused", stopReason: "refusal"),
+            ChatMessage(role: .assistant, content: "truncated", stopReason: "max_tokens"),
+            ChatMessage(role: .assistant, content: "template", blocks: [
+                .text(id: UUID(), text: "template", citations: [], isTemplate: true)
+            ]),
+            ChatMessage(role: .assistant, content: "  \n")
+        ]
+        for reply in invalid {
+            turns += [ChatMessage(role: .user, content: "skip \(reply.content)"), reply]
+        }
+        turns += [
+            ChatMessage(role: .user, content: "failed question", status: .error),
+            ChatMessage(role: .assistant, content: "orphan answer"),
+            ChatMessage(role: .user, content: "question 1"),
+            ChatMessage(role: .assistant, content: "answer 1", stopReason: "end_turn"),
+            ChatMessage(role: .user, content: "question 2"),
+            ChatMessage(role: .assistant, content: "answer 2"),
+            ChatMessage(role: .user, content: "trailing question")
+        ]
+        XCTAssertEqual(CharacterCreationService.memoryMessages(turns).map(\.content),
+                       ["question 1", "answer 1", "question 2", "answer 2"])
+    }
+
+    func testDirectorRejectsIncompleteCallsAmbiguousNamesAndEmptySynthesis() throws {
+        let first = #"<call_character name="A"><prompt>One</prompt></call_character>"#
+        let second = #"<call_character name="B"><prompt>Two</prompt></call_character>"#
+        let plan = try CharacterCreationService.completedDirectorPlan("Intro\n" + first + "\n" + second)
+        XCTAssertEqual(plan.preText, "Intro")
+        XCTAssertEqual(plan.calls.map(\.characterName), ["A", "B"])
+        XCTAssertThrowsError(try CharacterCreationService.completedDirectorPlan(first + "<call_character"))
+        XCTAssertThrowsError(try CharacterCreationService.completedDirectorPlan("<call_character></call_character>"))
+        XCTAssertThrowsError(try CharacterCreationService.completedNarrative("\n  "))
+        XCTAssertThrowsError(try CharacterCreationService.completedNarrative("intro " + second))
+        XCTAssertEqual(try CharacterCreationService.completedNarrative(" finished "), "finished")
+        var a = CharacterCard(name: "Aaron", persona: "A")
+        a.aliases = ["A"]
+        var b = CharacterCard(name: "Betty", persona: "B")
+        b.aliases = ["A"]
+        XCTAssertEqual(CharacterCreationService.matchCharacterInCast("A", cast: [a]), a)
+        XCTAssertNil(CharacterCreationService.matchCharacterInCast("A", cast: [a, b]))
+        XCTAssertNil(CharacterCreationService.matchCharacterInCast("unknown", cast: [a, b]))
+        XCTAssertNil(CharacterCreationService.matchCharacterInCast("Aar", cast: [a]))
+    }
+
+    private func temporaryDatabase() throws -> URL {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        return directory.appendingPathComponent("studio.db")
+    }
+
+    func testExtractionRechecksMemoriesAndBindingInsideTheWriteTransaction() throws {
+        let db = KnowledgeDatabase(url: try temporaryDatabase())
+        let card = CharacterCard(name: "A", persona: "role")
+        let binding = SessionCreationBinding(sessionId: UUID().uuidString, mode: .characterChat, characterId: card.id)
+        try db.upsertCharacter(card)
+        try db.saveSessionBinding(binding)
+        var memory = CharacterMemoryEntry(characterId: card.id, content: "old", slotKey: "relationship")
+        try db.upsertCharacterMemories([memory], source: .init(card: card, binding: binding))
+        let snapshot = try XCTUnwrap(db.loadAllCharacters().first)
+        let source = KnowledgeDatabase.ExtractionSource(card: snapshot, binding: binding)
+        memory.content = "manual edit"
+        try db.upsertCharacterMemory(memory)
+        var extracted = memory
+        extracted.content = "outdated model result"
+        XCTAssertThrowsError(try db.upsertCharacterMemories([extracted], source: source))
+        XCTAssertEqual(db.loadAllCharacters().first?.memories.first?.content, "manual edit")
+        try db.deleteCharacterMemory(memoryId: memory.id)
+        XCTAssertThrowsError(try db.upsertCharacterMemories([extracted], source: source))
+        XCTAssertTrue(try XCTUnwrap(db.loadAllCharacters().first).memories.isEmpty)
+        try db.deleteSessionBindings([binding.sessionId])
+        XCTAssertThrowsError(try db.upsertCharacterMemories([extracted], source: .init(card: card, binding: binding)))
+        XCTAssertTrue(try XCTUnwrap(db.loadAllCharacters().first).memories.isEmpty)
+        // Explicit extraction from an ordinary chat has no studio binding.
+        try db.upsertCharacterMemories([memory], source: .init(card: card, binding: nil))
+        XCTAssertEqual(db.loadAllCharacters().first?.memories.first?.content, "manual edit")
+    }
+
+    private func sql(_ statement: String, at url: URL) throws {
+        var db: OpaquePointer?
+        defer { sqlite3_close(db) }
+        guard sqlite3_open(url.path, &db) == SQLITE_OK,
+              sqlite3_exec(db, statement, nil, nil, nil) == SQLITE_OK else { throw CocoaError(.fileWriteUnknown) }
+    }
+
+    @MainActor
+    func testDerivedSessionInheritsProjectWithoutCopyingInvocationOrConsumingAnotherDraft() async throws {
+        let url = try temporaryDatabase()
+        let db = KnowledgeDatabase(url: url)
+        let sourceId = UUID()
+        let targetId = UUID()
+        let original = SessionCreationBinding(sessionId: sourceId.uuidString, mode: .creationSession, groupId: "group")
+        let card = CharacterCard(id: "character", name: "项目中的角色", persona: "角色的独立设定")
+        let group = CreationGroup(id: "group", name: "测试中的分组", characterIds: [card.id])
+        let pinned = WorldbookEntry(groupId: group.id, title: "固定规则", content: "仅在这个项目中启用",
+                                    activationMode: .always, visibilityScope: .directorOnly)
+        try db.upsertCharacter(card)
+        try db.upsertCreationGroup(group)
+        try db.upsertWorldbookEntry(pinned)
+        try db.saveSessionBinding(original)
+        try db.upsertCharacterCall(CharacterInvocationRecord(
+            sessionId: sourceId.uuidString, assistantMessageId: "reply", characterId: "character", characterName: "test",
+            injectedKnowledge: "sample", promptToCharacter: "prompt", characterReply: "answer"
+        ))
+        let store = CharacterStudioStore(knowledgeDb: db)
+        await store.waitForInitialLoad()
+        XCTAssertTrue(store.bindingsAvailable)
+        var missingCast = group
+        missingCast.characterIds = ["missing"]
+        XCTAssertTrue(store.cast(for: missingCast).isEmpty)
+        missingCast.characterIds = []
+        XCTAssertEqual(store.cast(for: missingCast).map(\.id), [card.id])
+        let stoppedId = UUID()
+        let running = CharacterInvocationRecord(
+            sessionId: sourceId.uuidString, assistantMessageId: stoppedId.uuidString, characterId: card.id, characterName: card.name,
+            injectedKnowledge: "", promptToCharacter: "prompt", characterReply: "partial", status: .streaming
+        )
+        store.publishInvocations(messageId: stoppedId.uuidString, records: [running])
+        store.stopInvocations(for: stoppedId)
+        XCTAssertEqual(store.invocationsByMessageId[stoppedId.uuidString]?.first?.status, .error)
+        store.setPendingCharacterChat(characterId: "another")
+        let pending = store.pendingNewSessionBinding
+        let source = try XCTUnwrap(store.activeBinding(for: sourceId))
+        let derived = try await store.persistBinding(targetId, from: source)
+        XCTAssertNil(store.activeBinding(for: targetId))
+        store.publishBinding(derived, consumePending: false)
+        XCTAssertEqual(store.activeBinding(for: targetId)?.mode, .creationSession)
+        XCTAssertEqual(store.activeBinding(for: targetId)?.groupId, original.groupId)
+        XCTAssertEqual(store.pendingNewSessionBinding, pending)
+        let reopened = KnowledgeDatabase(url: url)
+        XCTAssertEqual(try reopened.loadAllSessionBindings()[targetId.uuidString], derived)
+        XCTAssertTrue(reopened.loadCharacterCalls(sessionId: targetId.uuidString).isEmpty)
+        XCTAssertFalse(reopened.loadCharacterCalls(sessionId: sourceId.uuidString).isEmpty)
+        let restored = CharacterStudioStore(knowledgeDb: reopened)
+        await restored.waitForInitialLoad()
+        let binding = try XCTUnwrap(restored.activeBinding(for: targetId))
+        let project = try XCTUnwrap(restored.groupById(binding.groupId))
+        let cast = project.characterIds.compactMap { restored.characterById($0) }
+        let lore = try XCTUnwrap(restored.worldbookByGroupId[project.id])
+        let director = reopened.retrieveKnowledge(queryText: "继续", groupEntries: lore)
+        let prompt = CharacterCreationService.buildCreationDirectorSystemPrompt(
+            baseSystemPrompt: "", group: project, cast: cast, pinnedDirectorLore: director.pinnedLore
+        )
+        XCTAssertTrue(prompt.contains(group.name))
+        XCTAssertTrue(prompt.contains(card.name))
+        XCTAssertTrue(prompt.contains(pinned.content))
+        let character = reopened.retrieveKnowledge(queryText: "继续", groupEntries: lore, forCharacter: card)
+        XCTAssertTrue(character.pinnedLore.isEmpty)
+        store.forgetSessions([targetId])
+        try await store.removePersistedSessions([targetId])
+        XCTAssertNil(try reopened.loadAllSessionBindings()[targetId.uuidString])
+        XCTAssertNotNil(try reopened.loadAllSessionBindings()[sourceId.uuidString])
+    }
+
+    @MainActor
+    func testFailedBindingAndPackageNeverPublishOrConsumePendingSelection() async throws {
+        let url = try temporaryDatabase()
+        let db = KnowledgeDatabase(url: url)
+        let store = CharacterStudioStore(knowledgeDb: db)
+        await store.waitForInitialLoad()
+        store.setPendingCreationSession(groupId: "group")
+        let pending = try XCTUnwrap(store.pendingNewSessionBinding)
+        let targetId = UUID()
+        try sql("""
+            CREATE TRIGGER fail_bind BEFORE INSERT ON session_creation_bindings
+            BEGIN SELECT RAISE(ABORT, 'test'); END;
+            CREATE TRIGGER fail_lore BEFORE INSERT ON worldbook_entries
+            BEGIN SELECT RAISE(ABORT, 'test'); END;
+            """, at: url)
+        do {
+            _ = try await store.persistBinding(targetId, from: pending)
+            XCTFail("Failed writes must throw")
+        } catch is KnowledgeWriteError {}
+        XCTAssertEqual(store.pendingNewSessionBinding, pending)
+        XCTAssertNil(store.activeBinding(for: targetId))
+        let card = CharacterCard(id: "card", name: "sample", persona: "sample")
+        let lore = WorldbookEntry(id: "item", groupId: "group", title: "sample", content: "sample")
+        var toasted = false
+        do {
+            try await store.saveCharacter(card, embeddedWorldbook: [lore]) { _ in toasted = true }
+            XCTFail("Failed import must throw")
+        } catch is KnowledgeWriteError {}
+        XCTAssertFalse(toasted)
+        XCTAssertTrue(store.characters.isEmpty)
+        XCTAssertTrue(store.creationGroups.isEmpty)
+        XCTAssertTrue(store.worldbookByGroupId.isEmpty)
+        try sql("DROP TRIGGER fail_lore", at: url)
+        try await store.saveCharacter(card, embeddedWorldbook: [lore]) { _ in toasted = true }
+        XCTAssertTrue(toasted)
+        XCTAssertEqual(store.characters.map(\.id), [card.id])
+        XCTAssertEqual(store.creationGroups.count, 1)
+        XCTAssertEqual(store.worldbookByGroupId.values.flatMap { $0 }.map(\.id), [lore.id])
+    }
+
+    @MainActor
+    func testFailedBindingReadIsDistinguishableFromAnOrdinaryConversation() async throws {
+        let url = try temporaryDatabase()
+        let db = KnowledgeDatabase(url: url)
+        try db.requireAvailable()
+        try sql("DROP TABLE session_creation_bindings", at: url)
+        let store = CharacterStudioStore(knowledgeDb: db)
+        await store.waitForInitialLoad()
+        XCTAssertFalse(store.bindingsAvailable)
+        XCTAssertFalse(store.canResolveRole(for: UUID()))
+        XCTAssertTrue(store.canResolveRole(for: nil))
+        XCTAssertThrowsError(try db.loadAllSessionBindings())
+    }
+
+    @MainActor
+    func testSavingAnOlderCardFormCannotRestoreDeletedMemoriesOrUndoNewerEdits() async throws {
+        let url = try temporaryDatabase()
+        let store = CharacterStudioStore(knowledgeDb: KnowledgeDatabase(url: url))
+        await store.waitForInitialLoad()
+        let removed = CharacterMemoryEntry(characterId: "role", content: "removed memory")
+        var updated = CharacterMemoryEntry(characterId: "role", content: "original memory")
+        var form = CharacterCard(id: "role", name: "original", persona: "sample", memories: [removed, updated])
+        try await store.saveCharacter(form)
+        XCTAssertEqual(store.characterById(form.id)?.memories.count, 2)
+        store.deleteCharacterMemory(characterId: form.id, memoryId: removed.id)
+        updated.content = "newer memory"
+        store.saveCharacterMemory(updated)
+        form.name = "renamed"
+        try await store.saveCharacter(form)
+        let reloaded = try XCTUnwrap(KnowledgeDatabase(url: url).loadAllCharacters().first)
+        XCTAssertEqual(reloaded.name, form.name)
+        XCTAssertEqual(reloaded.memories.map(\.id), [updated.id])
+        XCTAssertEqual(reloaded.memories.first?.content, updated.content)
+        XCTAssertEqual(store.characterById(form.id)?.memories, reloaded.memories)
+    }
+
+    @MainActor
+    func testHandoffKeepsTheOtherDraftItsAttachmentAndPendingSelectionIndependent() async throws {
+        let url = try temporaryDatabase()
+        let db = KnowledgeDatabase(url: url)
+        let source = UUID()
+        try db.upsertCreationGroup(CreationGroup(id: "group", name: "Project"))
+        try db.saveSessionBinding(SessionCreationBinding(sessionId: source.uuidString, mode: .creationSession, groupId: "group"))
+        let studio = CharacterStudioStore(knowledgeDb: db)
+        await studio.waitForInitialLoad()
+        studio.setPendingCharacterChat(characterId: "unrelated")
+        let pending = studio.pendingNewSessionBinding
+        let drafts = DraftStore()
+        let file = FileAttachment(name: "unrelated.pdf", size: 4, isImage: false)
+        let before = DraftEntry(text: "keep this", attachments: [DraftAttachment(id: file.id, file: file, status: .done)])
+        drafts.drafts["new"] = before
+        let reading = drafts.beginFileRead(for: nil)
+        let target = try await ChatStore.stageHandoff(text: "handoff", source: source, drafts: drafts, studio: studio) { true }
+        let id = try XCTUnwrap(target?.id)
+        XCTAssertNotEqual(id, source)
+        XCTAssertEqual(drafts.draft(for: id), DraftEntry(text: "handoff"))
+        XCTAssertTrue(drafts.canSend(for: id, isBusy: false))
+        XCTAssertEqual(drafts.draft(for: nil), before)
+        XCTAssertTrue(drafts.isReading(reading))
+        XCTAssertEqual(studio.pendingNewSessionBinding, pending)
+        XCTAssertEqual(try db.loadAllSessionBindings()[id.uuidString]?.groupId, "group")
+        drafts.finishFileRead(reading)
+        try sql("CREATE TRIGGER fail_handoff BEFORE INSERT ON session_creation_bindings BEGIN SELECT RAISE(ABORT, 'test'); END;", at: url)
+        do {
+            _ = try await ChatStore.stageHandoff(text: "other", source: source, drafts: drafts, studio: studio) { true }
+            XCTFail("Binding failure should not publish an unbound handoff")
+        } catch is KnowledgeWriteError {}
+        XCTAssertEqual(drafts.drafts.count, 2)
+        XCTAssertEqual(drafts.draft(for: nil), before)
+        XCTAssertEqual(studio.pendingNewSessionBinding, pending)
+    }
+
+    @MainActor
+    func testPhotoSelectionLocksTheWholeBatchAndMissingPhotosBlockQuickSend() async throws {
+        let drafts = DraftStore()
+        let sid = UUID()
+        drafts.setText("question", for: sid)
+        drafts.setText("another", for: nil)
+        var copies = 0
+        var notices: [String] = []
+        let batch = drafts.beginPhotoSelection(for: sid, onToast: { notices.append($0) }) { _, _, _ in
+            copies += 1
+            return Task { true }
+        }
+        XCTAssertFalse(drafts.canSend(for: sid, isBusy: false))
+        XCTAssertTrue(drafts.canSend(for: nil, isBusy: false))
+        await batch.receive(Data([1]), "one.jpg", nil)
+        XCTAssertFalse(drafts.canSend(for: sid, isBusy: false))
+        batch.failed("missing.jpg")
+        batch.finish()
+        XCTAssertFalse(drafts.hasPendingFiles(for: sid))
+        XCTAssertFalse(drafts.canSend(for: sid, isBusy: false))
+        XCTAssertTrue(notices.first?.contains("missing.jpg") == true)
+        let missing = try XCTUnwrap(drafts.draft(for: sid).attachments.first)
+        drafts.removeAttachment(fileId: missing.id, for: sid)
+        XCTAssertTrue(drafts.canSend(for: sid, isBusy: false))
+        let cancelled = drafts.beginPhotoSelection(for: sid, onToast: { notices.append($0) }) { _, _, _ in
+            copies += 1
+            return Task { true }
+        }
+        drafts.removeDraft(for: sid)
+        await cancelled.receive(Data([2]), "late.jpg", nil)
+        cancelled.failed("removed.jpg")
+        cancelled.finish()
+        XCTAssertEqual(copies, 1)
+        XCTAssertEqual(notices.count, 1)
+        XCTAssertEqual(drafts.draft(for: sid), DraftEntry())
+    }
+
+    @MainActor
+    func testMissingGeminiFileLeavesTextAndAttachmentsAndNeverOverwritesANewerDraft() async throws {
+        let session = UUID()
+        let file = FileAttachment(name: "missing.pdf", size: 13, isImage: false, mimeType: "application/pdf")
+        let original = DraftEntry(text: "question", attachments: [DraftAttachment(id: file.id, file: file, status: .done)])
+        let drafts = DraftStore()
+        drafts.drafts[session.uuidString] = original
+        XCTAssertTrue(drafts.canSend(for: session, isBusy: false))
+        let nonce = UUID().uuidString
+        let context = AttachmentRequestContext(apiProtocol: .gemini, useAccount: false, baseURL: "https://gemini.test.invalid",
+                                               secret: nonce, model: "fixture")
+        do {
+            _ = try await AIClient.prepareDraft(drafts.draft(for: session), context: context, secret: nonce)
+            XCTFail("A missing current attachment must not be silently dropped")
+        } catch let error as AttachmentDeliveryError {
+            XCTAssertEqual(error.fileName, file.name)
+        }
+        XCTAssertEqual(drafts.draft(for: session), original)
+        _ = drafts.consumeDraft(for: session)
+        let pending = drafts.beginFileRead(for: session)
+        drafts.restoreIfUnchanged(original, for: session)
+        XCTAssertEqual(drafts.draft(for: session), DraftEntry())
+        drafts.finishFileRead(pending)
+        drafts.restoreIfUnchanged(original, for: session)
+        XCTAssertEqual(drafts.draft(for: session), original)
+        drafts.setText("newer draft", for: session)
+        drafts.restoreIfUnchanged(original, for: session)
+        XCTAssertEqual(drafts.draft(for: session).text, "newer draft")
+    }
+
+    @MainActor
+    func testQuickSendWaitsForAllProviderReadsOnOnlyTheSelectedDraft() async {
+        let drafts = DraftStore()
+        let target = UUID()
+        drafts.setText("ready", for: target)
+        drafts.setText("another chat", for: nil)
+        let selection = drafts.beginFileRead(for: target)
+        let localCopy = drafts.beginFileRead(for: target)
+        XCTAssertFalse(drafts.canSend(for: target, isBusy: false))
+        XCTAssertTrue(drafts.canSend(for: nil, isBusy: false))
+        drafts.finishFileRead(selection)
+        XCTAssertFalse(drafts.canSend(for: target, isBusy: false))
+        drafts.finishFileRead(localCopy)
+        XCTAssertTrue(drafts.canSend(for: target, isBusy: false))
+        let stale = drafts.beginFileRead(for: target)
+        drafts.invalidateFileReads(for: [target], clearAll: false)
+        XCTAssertFalse(drafts.isReading(stale))
+    }
+}

@@ -742,34 +742,32 @@ struct ChatView: View {
                 regularFileURLs.append(url)
             }
             guard !regularFileURLs.isEmpty else { return }
+            let selection = AttachmentRequestContext(settings: settings)
             // Read picked files sequentially with an upfront size check to prevent concurrent OOM spikes on 4GB devices.
-            Task.detached(priority: .userInitiated) {
-                for url in regularFileURLs {
+            let selectedURLs = regularFileURLs
+            draftStore.readFiles(for: targetSession) { token in
+                for url in selectedURLs {
                     let name = url.lastPathComponent
                     let accessed = url.startAccessingSecurityScopedResource()
                     defer { if accessed { url.stopAccessingSecurityScopedResource() } }
-                    if let fileSize = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize,
-                       fileSize > AttachmentStore.maxFileBytes {
-                        await MainActor.run {
-                            chatStore.showToast("文件过大（上限 64MB）：\(name)")
-                        }
-                        continue
-                    }
-                    let loadedData: Data? = autoreleasepool {
-                        try? Data(contentsOf: url, options: [.mappedIfSafe])
-                    }
-                    if let data = loadedData {
-                        await MainActor.run {
-                            draftStore.addFile(
+                    do {
+                        let data = try selection.policy.read(url, name: name, isImage: AttachmentStore.isImageName(name))
+                        let copy = await MainActor.run { () -> Task<Bool, Never>? in
+                            guard draftStore.isReading(token) else { return nil }
+                            return draftStore.addFile(
                                 data: data,
                                 fileName: name,
                                 isImage: AttachmentStore.isImageName(name),
+                                selectedContext: selection,
                                 for: targetSession,
                                 settings: settings,
                                 onToast: { chatStore.showToast($0) }
                             )
                         }
-                        await Task.yield()
+                        _ = await copy?.value
+                    } catch {
+                        let reason = (error as? AttachmentDeliveryError)?.localizedDescription ?? "无法读取附件，请重新选择"
+                        await MainActor.run { chatStore.showToast(reason) }
                     }
                 }
             }
@@ -1039,8 +1037,7 @@ struct ChatView: View {
             : nil
         let creationCast: [CharacterCard] = {
             guard let grp = creationGroup else { return [] }
-            let pinned = grp.characterIds.compactMap { studioStore.characterById($0) }
-            return pinned.isEmpty ? studioStore.characters : pinned
+            return studioStore.cast(for: grp)
         }()
 
         return VStack(spacing: 4) {
@@ -1561,11 +1558,12 @@ struct ChatView: View {
                 if !charCalls.isEmpty {
                     CharacterInvocationTimelineView(
                         records: charCalls,
+                        mayExtractMemory: CharacterCreationService.isCompletedReplyForMemory(message),
                         extractingCharacterId: studioStore.extractingMemoryCharacterId
                     ) { rec in
                         chatStore.extractCharacterMemoriesFromActiveSession(
                             characterId: rec.characterId,
-                            transcriptOverride: "【情境】\(rec.promptToCharacter)\n【\(rec.characterName)回应】\(rec.characterReply)",
+                            invocation: rec,
                             settings: settings
                         )
                     }
@@ -2807,17 +2805,14 @@ private struct ChatComposerContainer: View {
             },
             onHoldCancelChange: { speech.setHoldCanceling($0) },
             onReleaseHoldVoice: { speech.releaseHoldRecording() },
-            onPickPhotos: { items in handlePickedPhotos(items) },
-            onPickRecentPhoto: { data, fileName, assetId in
-                draftStore.addFile(
-                    data: data,
-                    fileName: fileName,
-                    isImage: true,
-                    sourcePhotoAssetId: assetId,
-                    for: sessionId,
-                    settings: settings,
-                    onToast: onToast
-                )
+            beginPhotoSelection: {
+                let selection = AttachmentRequestContext(settings: settings)
+                return draftStore.beginPhotoSelection(for: sessionId, onToast: onToast) { data, fileName, assetId in
+                    draftStore.addFile(
+                        data: data, fileName: fileName, isImage: true, sourcePhotoAssetId: assetId,
+                        selectedContext: selection, for: sessionId, settings: settings, onToast: onToast
+                    )
+                }
             },
             onPickFiles: onPickFiles,
             onRetryAttachment: { fileId in
@@ -2834,19 +2829,6 @@ private struct ChatComposerContainer: View {
         }
     }
 
-    private func handlePickedPhotos(_ items: [NuwaLegacyPickedImage]) {
-        let targetSession = sessionId
-        for item in items {
-            draftStore.addFile(
-                data: item.data,
-                fileName: item.fileName,
-                isImage: true,
-                for: targetSession,
-                settings: settings,
-                onToast: onToast
-            )
-        }
-    }
 }
 
 // MARK: - Isolated Inline User Message Editor (Zero ChatView / UIHostingConfiguration Rebuilds While Typing!)
