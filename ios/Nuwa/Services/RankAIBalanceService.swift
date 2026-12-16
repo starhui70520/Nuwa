@@ -253,24 +253,14 @@ enum RankAIBalanceService {
 
     // MARK: - Managed Key Authenticated Helper
 
+    @MainActor
     private static func ensureManagedKey(settings: SettingsStore, forceExchange: Bool = false) async throws -> String {
-        let state = await MainActor.run {
-            (
-                signedIn: settings.isRankChordSignedIn,
-                key: settings.rcRankaiApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-            )
-        }
-        guard state.signedIn else {
-            throw RankChordApiError(status: 401, code: "unauthorized", message: "请先登录 RankChord 账号")
-        }
-        if !forceExchange && !state.key.isEmpty {
-            return state.key
-        }
+        let expected = settings.rankChordGeneration
+        try settings.requireAccount(expected)
+        if !forceExchange, settings.hasPersonalRankAIKey { return settings.rcRankaiApiKey }
         let ok = await RankChordAccountService.exchangeManagedRankAIKey(settings: settings, force: true)
-        let fresh = await MainActor.run { settings.rcRankaiApiKey.trimmingCharacters(in: .whitespacesAndNewlines) }
-        if ok && !fresh.isEmpty {
-            return fresh
-        }
+        try settings.requireAccount(expected)
+        if ok, settings.hasPersonalRankAIKey { return settings.rcRankaiApiKey }
         throw RankChordApiError(
             status: 401,
             code: "managed_key_unavailable",
@@ -278,6 +268,7 @@ enum RankAIBalanceService {
         )
     }
 
+    @MainActor
     private static func managedRequest(
         path: String,
         method: String = "GET",
@@ -286,7 +277,9 @@ enum RankAIBalanceService {
         timeout: TimeInterval = 25,
         settings: SettingsStore
     ) async throws -> Data {
+        let expected = settings.rankChordGeneration
         var key = try await ensureManagedKey(settings: settings, forceExchange: false)
+        try settings.requireAccount(expected)
         let urlString = "\(RankChordAccountService.rankAIOrigin)\(path)"
         var merged = headers
         merged["Authorization"] = "Bearer \(key)"
@@ -297,8 +290,10 @@ enum RankAIBalanceService {
             body: body,
             timeout: timeout
         )
+        try settings.requireAccount(expected)
         if status == 401 {
             key = try await ensureManagedKey(settings: settings, forceExchange: true)
+            try settings.requireAccount(expected)
             merged["Authorization"] = "Bearer \(key)"
             (status, data) = try await RankChordAccountService.rawRequest(
                 urlString: urlString,
@@ -308,6 +303,7 @@ enum RankAIBalanceService {
                 timeout: timeout
             )
         }
+        try settings.requireAccount(expected)
         guard (200...299).contains(status) else {
             throw RankChordAccountService.parseApiError(status: status, data: data)
         }
@@ -316,12 +312,15 @@ enum RankAIBalanceService {
 
     // MARK: - Endpoints
 
+    @MainActor
     static func fetchWallet(settings: SettingsStore) async throws -> RankAIWallet {
+        let expected = settings.rankChordGeneration
         let data = try await managedRequest(path: "/v1/user/wallet", settings: settings)
+        try settings.requireAccount(expected)
         let obj = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
         let mode = strValue(obj["billing_mode"], fallback: "unlimited").trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedMode = mode.isEmpty ? "unlimited" : mode
-        await MainActor.run { settings.updateRankChordDailyQuotaMode(resolvedMode) }
+        settings.updateRankChordDailyQuotaMode(resolvedMode)
 
         var lots: [RankAIGiftLot] = []
         if let rawLots = obj["gift_lots"] as? [[String: Any]] {
@@ -355,6 +354,7 @@ enum RankAIBalanceService {
         )
     }
 
+    @MainActor
     static func fetchJournal(settings: SettingsStore) async throws -> [RankAIJournalEntry] {
         let data = try await managedRequest(path: "/v1/user/credits/journal", settings: settings)
         let rawList: [[String: Any]]
@@ -382,6 +382,7 @@ enum RankAIBalanceService {
         }
     }
 
+    @MainActor
     static func fetchInvocations(
         settings: SettingsStore,
         limit: Int = 30,
@@ -443,6 +444,7 @@ enum RankAIBalanceService {
         )
     }
 
+    @MainActor
     static func fetchSubscriptions(settings: SettingsStore) async throws -> [RankAISubscription] {
         let data = try await managedRequest(path: "/v1/user/subscriptions", settings: settings)
         let rawList: [[String: Any]]
@@ -472,7 +474,9 @@ enum RankAIBalanceService {
         }
     }
 
+    @MainActor
     static func redeemSubscription(code: String, settings: SettingsStore) async throws -> RankAIRedeemResult {
+        let expected = settings.rankChordGeneration
         let body = try JSONSerialization.data(withJSONObject: [
             "code": code.trimmingCharacters(in: .whitespacesAndNewlines),
         ])
@@ -484,7 +488,9 @@ enum RankAIBalanceService {
             settings: settings
         )
         let obj = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+        try settings.requireAccount(expected)
         await settings.refreshBalance(force: true)
+        try settings.requireAccount(expected)
         return RankAIRedeemResult(
             subscriptionId: strValue(obj["subscription_id"], fallback: ""),
             replayed: (obj["replayed"] as? Bool) ?? false,
@@ -493,6 +499,7 @@ enum RankAIBalanceService {
         )
     }
 
+    @MainActor
     static func updateSubscriptionSettings(
         planAllowOverage: Bool,
         settings: SettingsStore
@@ -511,6 +518,7 @@ enum RankAIBalanceService {
         return (obj["plan_allow_overage"] as? Bool) ?? planAllowOverage
     }
 
+    @MainActor
     static func fetchModelPrices(settings: SettingsStore) async throws -> [RankAIModelPrice] {
         let data = try await managedRequest(path: "/v1/user/model-prices", settings: settings)
         let rawList: [[String: Any]]
@@ -567,6 +575,7 @@ enum RankAIBalanceService {
         }
     }
 
+    @MainActor
     static func downloadUsageStatementPdf(
         fromISO: String,
         toISO: String,
@@ -591,6 +600,7 @@ enum RankAIBalanceService {
             throw RankChordApiError(status: 500, code: "empty_pdf", message: "未获取到有效的 PDF 用量明细单")
         }
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("rankai-statements", isDirectory: true)
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let target = dir.appendingPathComponent(fileName)
         if FileManager.default.fileExists(atPath: target.path) {

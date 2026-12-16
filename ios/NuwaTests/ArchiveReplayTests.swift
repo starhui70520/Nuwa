@@ -189,4 +189,36 @@ final class ArchiveReplayTests: XCTestCase {
             return XCTFail("An older prefix must not replace the local tree")
         }
     }
+
+    func testArchiveMillisecondsSurviveStagingAndCatalogReopenWithSameSecondOrdering() throws {
+        let base = Date(timeIntervalSince1970: 1_767_323_045)
+        var source = siblings()
+        source.createdAt = base.addingTimeInterval(0.123)
+        source.updatedAt = base.addingTimeInterval(0.987)
+        source.pinnedAt = base.addingTimeInterval(0.456)
+        source.isPinned = true
+        for i in source.messages.indices { source.messages[i].createdAt = base.addingTimeInterval(0.234 + Double(i) / 10) }
+        let zip = try DeepSeekZipExporter.exportSessionsToZip([source])
+        let url = root.appendingPathComponent("precise.json")
+        _ = try restore(zip, at: url)
+        let db = ChatHistoryPersistence()
+        let cold = try XCTUnwrap(db.load(legacyURL: url).first)
+        XCTAssertEqual(cold.updatedAt.timeIntervalSince1970, source.updatedAt.timeIntervalSince1970, accuracy: 0.0001)
+        XCTAssertEqual(cold.createdAt.timeIntervalSince1970, source.createdAt.timeIntervalSince1970, accuracy: 0.0001)
+        XCTAssertEqual(try XCTUnwrap(cold.pinnedAt).timeIntervalSince1970, try XCTUnwrap(source.pinnedAt).timeIntervalSince1970, accuracy: 0.0001)
+        let loaded = try db.loadSession(source.id, revision: 1, legacyURL: url)
+        for i in loaded.messages.indices {
+            XCTAssertEqual(loaded.messages[i].createdAt.timeIntervalSince1970, source.messages[i].createdAt.timeIntervalSince1970, accuracy: 0.0001)
+        }
+        XCTAssertLessThan(loaded.messages[1].createdAt, loaded.messages[2].createdAt)
+        let second = try restore(zip, at: url)
+        XCTAssertEqual(second.count, 1)
+        let encoder = JSONEncoder(), decoder = JSONDecoder()
+        encoder.dateEncodingStrategy = .iso8601
+        decoder.dateDecodingStrategy = .iso8601
+        let old = try decoder.decode(ChatSession.self, from: encoder.encode(HistoryRecord(loaded)))
+        XCTAssertEqual(old.createdAt, base)
+        XCTAssertEqual(try decoder.decode(HistoryRecord.self, from: encoder.encode(old)).session, old)
+        guard case .identical = SessionTreeMerge.compare(local: old, incoming: loaded) else { return XCTFail("Legacy replay duplicated") }
+    }
 }

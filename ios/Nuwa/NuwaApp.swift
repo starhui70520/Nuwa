@@ -6,8 +6,7 @@ enum ChatMemoryBudget {
     static let isConstrainedDevice = ProcessInfo.processInfo.physicalMemory < 5 * 1024 * 1024 * 1024
 }
 
-@main
-struct NuwaApp: App {
+private struct NuwaRootView: View {
     @StateObject private var settings = SettingsStore()
     @StateObject private var chatStore = ChatStore()
     @StateObject private var speech = SpeechService()
@@ -16,101 +15,144 @@ struct NuwaApp: App {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.openURL) private var openURL
 
-    var body: some Scene {
-        WindowGroup {
-            Group {
-                if settings.hasActiveCredential {
-                    ChatView(
-                        chatStore: chatStore,
-                        draftStore: chatStore.draftStore,
-                        listStore: chatStore.listStore,
-                        studioStore: chatStore.studioStore,
-                        settings: settings,
-                        speech: speech
-                    )
-                } else {
-                    OnboardingScreenView(
-                        settings: settings,
-                        chatStore: chatStore
-                    )
-                }
+    var body: some View {
+        Group {
+            if settings.hasActiveCredential {
+                ChatView(
+                    chatStore: chatStore,
+                    draftStore: chatStore.draftStore,
+                    listStore: chatStore.listStore,
+                    studioStore: chatStore.studioStore,
+                    settings: settings,
+                    speech: speech
+                )
+            } else {
+                OnboardingScreenView(
+                    settings: settings,
+                    chatStore: chatStore
+                )
             }
-            .environment(\.nuwaFontScale, settings.effectiveFontScale)
-            .environment(\.nuwaVisualTier, settings.effectiveVisualTier)
-            .tint(Color.nuwaBrand)
-            .background(
-                NuwaWindowStyleApplier(preference: settings.themePreference)
-                    .frame(width: 0, height: 0)
-            )
-            .onAppear {
-                Self.applyWindowUserInterfaceStyle(settings.themePreference)
+        }
+        .environment(\.nuwaFontScale, settings.effectiveFontScale)
+        .environment(\.nuwaVisualTier, settings.effectiveVisualTier)
+        .tint(Color.nuwaBrand)
+        .background(
+            NuwaWindowStyleApplier(preference: settings.themePreference)
+                .frame(width: 0, height: 0)
+        )
+        .onAppear {
+            NuwaApp.applyWindowUserInterfaceStyle(settings.themePreference)
+        }
+        .nuwaOnChange(of: settings.providerGeneration) { _ in
+            speech.cancelRecording()
+            speech.stopSpeaking()
+            chatStore.cancelProviderWork()
+        }
+        .nuwaOnChange(of: settings.allowExternalCompaction) { allowed in
+            if !allowed { chatStore.cancelAllCompactions() }
+        }
+        .nuwaOnChange(of: settings.allowAutomaticCharacterMemory) { allowed in
+            if !allowed { chatStore.studioStore.cancelAutomaticMemoryExtraction() }
+        }
+        .nuwaOnChange(of: settings.themePreference) { nextPref in
+            NuwaApp.applyWindowUserInterfaceStyle(nextPref)
+        }
+        .task {
+            guard !NuwaUITestMode.isStressTestEnabled else { return }
+            updateMonitor.start()
+            ShareSuggestionDonor.donateDefaultSuggestionsIfNeeded()
+            chatStore.consumePendingAppGroupShares(settings: settings)
+            await RankChordAccountService.syncOnActive(settings: settings) { toast in
+                chatStore.showToast(toast)
             }
-            .nuwaOnChange(of: settings.themePreference) { nextPref in
-                Self.applyWindowUserInterfaceStyle(nextPref)
-            }
-            .task {
-                guard !NuwaUITestMode.isStressTestEnabled else { return }
-                updateMonitor.start()
+        }
+        .nuwaOnChange(of: chatStore.historyLoaded) { ready in
+            if ready { chatStore.consumePendingAppGroupShares(settings: settings) }
+        }
+        .nuwaOnChange(of: chatStore.importingHistory) { busy in
+            if !busy { chatStore.consumePendingAppGroupShares(settings: settings) }
+        }
+        .onOpenURL { url in
+            chatStore.handleIncomingURL(url, settings: settings)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+            AttachmentStore.purgeThumbnailCache()
+            MarkdownMessageView.purgeRenderCaches()
+            LatexParser.purgeCache()
+            ContextCompaction.purgeTokenCache()
+            URLCache.shared.removeAllCachedResponses()
+            chatStore.handleMemoryWarning()
+        }
+        .nuwaOnChange(of: scenePhase) { phase in
+            guard !NuwaUITestMode.isStressTestEnabled else { return }
+            if phase == .active {
+                chatStore.handleForegroundActive()
+                updateMonitor.handleForegroundActive()
                 ShareSuggestionDonor.donateDefaultSuggestionsIfNeeded()
                 chatStore.consumePendingAppGroupShares(settings: settings)
-                await RankChordAccountService.syncOnActive(settings: settings) { toast in
-                    chatStore.showToast(toast)
-                }
-            }
-            .onOpenURL { url in
-                chatStore.handleIncomingURL(url, settings: settings)
-            }
-            .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
-                AttachmentStore.purgeThumbnailCache()
-                MarkdownMessageView.purgeRenderCaches()
-                LatexParser.purgeCache()
-                ContextCompaction.purgeTokenCache()
-                URLCache.shared.removeAllCachedResponses()
-                chatStore.handleMemoryWarning()
-            }
-            .nuwaOnChange(of: scenePhase) { phase in
-                guard !NuwaUITestMode.isStressTestEnabled else { return }
-                if phase == .active {
-                    chatStore.handleForegroundActive()
-                    updateMonitor.handleForegroundActive()
-                    ShareSuggestionDonor.donateDefaultSuggestionsIfNeeded()
-                    chatStore.consumePendingAppGroupShares(settings: settings)
-                    Task {
-                        await RankChordAccountService.syncOnActive(settings: settings) { toast in
-                            chatStore.showToast(toast)
-                        }
-                    }
-                } else if phase == .inactive {
-                    chatStore.handleSceneInactive()
-                } else if phase == .background {
-                    chatStore.handleBackground()
-                    updateMonitor.handleBackground()
-                }
-            }
-            .alert(
-                settings.locale == .enUS ? "Update Available" : "发现新版本",
-                isPresented: Binding(
-                    get: { updateMonitor.pendingPrompt != nil },
-                    set: { if !$0 { updateMonitor.dismissPrompt() } }
-                )
-            ) {
-                if let url = updateMonitor.pendingPrompt?.storeUrl {
-                    Button(settings.locale == .enUS ? "Update Now" : "前往更新") {
-                        updateMonitor.dismissPrompt()
-                        openURL(url)
+                Task {
+                    await RankChordAccountService.syncOnActive(settings: settings) { toast in
+                        chatStore.showToast(toast)
                     }
                 }
-                Button(settings.locale == .enUS ? "Later" : "稍后再说", role: .cancel) {
+            } else if phase == .inactive {
+                chatStore.handleSceneInactive()
+            } else if phase == .background {
+                chatStore.handleBackground()
+                updateMonitor.handleBackground()
+            }
+        }
+        .alert(
+            settings.locale == .enUS ? "Update Available" : "发现新版本",
+            isPresented: Binding(
+                get: { updateMonitor.pendingPrompt != nil },
+                set: { if !$0 { updateMonitor.dismissPrompt() } }
+            )
+        ) {
+            if let url = updateMonitor.pendingPrompt?.storeUrl {
+                Button(settings.locale == .enUS ? "Update Now" : "前往更新") {
                     updateMonitor.dismissPrompt()
+                    openURL(url)
                 }
-            } message: {
-                if let info = updateMonitor.pendingPrompt {
-                    let notes = info.releaseNotes.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let summary = settings.locale == .enUS
-                        ? "Version v\(info.latestVersion) is available (current: v\(info.currentVersion))."
-                        : "发现新版本 v\(info.latestVersion)（当前 v\(info.currentVersion)）。"
-                    Text(notes.isEmpty ? summary : "\(summary)\n\(notes)")
-                }
+            }
+            Button(settings.locale == .enUS ? "Later" : "稍后再说", role: .cancel) {
+                updateMonitor.dismissPrompt()
+            }
+        } message: {
+            if let info = updateMonitor.pendingPrompt {
+                let notes = info.releaseNotes.trimmingCharacters(in: .whitespacesAndNewlines)
+                let summary = settings.locale == .enUS
+                    ? "Version v\(info.latestVersion) is available (current: v\(info.currentVersion))."
+                    : "发现新版本 v\(info.latestVersion)（当前 v\(info.currentVersion)）。"
+                Text(notes.isEmpty ? summary : "\(summary)\n\(notes)")
+            }
+        }
+    }
+}
+
+@main
+struct NuwaApp: App {
+    // Hosted unit tests must not instantiate the live stores, start network
+    // work, consume shares or sync a signed-in account. UI tests launch a
+    // separate app process and must retain its normal scene lifecycle.
+    static var isUnitTestHost: Bool {
+        #if DEBUG
+        guard !NuwaUITestMode.isStressTestEnabled else { return false }
+        let environment = ProcessInfo.processInfo.environment
+        return environment["XCTestBundlePath"]?.hasSuffix("NuwaTests.xctest") == true
+            || environment["XCTestConfigurationFilePath"] != nil
+            || NSClassFromString("XCTestCase") != nil
+        #else
+        return false
+        #endif
+    }
+
+    var body: some Scene {
+        WindowGroup {
+            if Self.isUnitTestHost {
+                Color.clear
+            } else {
+                NuwaRootView()
             }
         }
     }

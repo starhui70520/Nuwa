@@ -530,49 +530,6 @@ private enum MarkdownParseCache {
         return (out, hasCitations)
     }
 
-    private struct FenceInfo {
-        let char: Character
-        let count: Int
-        let language: String
-        let singleLineCode: String?
-    }
-
-    /// Detects opening code fences: ```lang, ````lang, ~~~lang, as well as single-line ```lang code ```.
-    private static func parseOpeningFence(_ trimmed: String) -> FenceInfo? {
-        guard let first = trimmed.first, first == "`" || first == "~" else { return nil }
-        let fencePrefix = trimmed.prefix { $0 == first }
-        guard fencePrefix.count >= 3 else { return nil }
-        let rest = String(trimmed.dropFirst(fencePrefix.count))
-        let closingFence = String(repeating: first, count: fencePrefix.count)
-
-        // Single-line fenced block e.g. ```swift print("hi") ```
-        if rest.hasSuffix(closingFence), rest.count > closingFence.count {
-            let inner = String(rest.dropLast(closingFence.count)).trimmingCharacters(in: .whitespaces)
-            if !inner.isEmpty {
-                let parts = inner.split(maxSplits: 1, whereSeparator: { $0.isWhitespace })
-                if parts.count == 2 && parts[0].allSatisfy({ $0.isLetter || $0.isNumber || $0 == "+" || $0 == "#" || $0 == "-" || $0 == "_" }) {
-                    return FenceInfo(char: first, count: fencePrefix.count, language: String(parts[0]), singleLineCode: String(parts[1]))
-                }
-                return FenceInfo(char: first, count: fencePrefix.count, language: "", singleLineCode: inner)
-            }
-        }
-
-        // Standard multi-line opening fence: info string cannot contain backticks for backtick fences
-        if first == "`" && rest.contains("`") {
-            return nil
-        }
-        let info = rest.trimmingCharacters(in: .whitespaces)
-        let lang = info.split(maxSplits: 1, whereSeparator: { $0.isWhitespace }).first.map(String.init) ?? ""
-        return FenceInfo(char: first, count: fencePrefix.count, language: lang, singleLineCode: nil)
-    }
-
-    private static func isClosingFence(_ trimmed: String, char: Character, minCount: Int) -> Bool {
-        guard trimmed.first == char else { return false }
-        let run = trimmed.prefix { $0 == char }
-        guard run.count >= minCount else { return false }
-        return trimmed.dropFirst(run.count).trimmingCharacters(in: .whitespaces).isEmpty
-    }
-
     private static let blockLatexEnvs = [
         "array", "aligned", "align", "align*", "gathered", "gather", "gather*",
         "cases", "dcases", "matrix", "pmatrix", "bmatrix", "Bmatrix", "vmatrix", "Vmatrix", "tabular"
@@ -635,7 +592,7 @@ private enum MarkdownParseCache {
             paraBuf.removeAll(keepingCapacity: true)
         }
 
-        func consumeCodeBlock(fence: FenceInfo, startLine: Int) -> Int {
+        func consumeCodeBlock(fence: MarkdownFence.Info, startLine: Int) -> Int {
             if let single = fence.singleLineCode {
                 result.append(MarkdownBlock(
                     id: nextId,
@@ -651,7 +608,7 @@ private enum MarkdownParseCache {
             while cursor < lines.count {
                 let rawLine = lines[cursor]
                 let candidate = rawLine.trimmingCharacters(in: .whitespaces)
-                if isClosingFence(candidate, char: fence.char, minCount: fence.count) {
+                if MarkdownFence.isClosing(candidate, char: fence.char, minCount: fence.count) {
                     cursor += 1
                     break
                 }
@@ -681,25 +638,17 @@ private enum MarkdownParseCache {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
 
             // 1. Standard fenced code block (``` or ~~~, 3+ chars, including single-line fences)
-            if let fence = parseOpeningFence(trimmed) {
+            if let fence = MarkdownFence.opening(trimmed) {
                 flushParagraph()
                 idx = consumeCodeBlock(fence: fence, startLine: idx)
                 continue
             }
 
-            // 2. Mid-line opening fence without preceding newline (e.g. "示例代码：```python")
-            if let fenceRange = trimmed.range(of: "```"),
-               fenceRange.lowerBound > trimmed.startIndex {
-                let before = String(trimmed[..<fenceRange.lowerBound]).trimmingCharacters(in: .whitespaces)
-                let after = String(trimmed[fenceRange.lowerBound...])
-                if let fence = parseOpeningFence(after) {
-                    if !before.isEmpty && before != "-" && before != "*" && before != "•" && before != ">" {
-                        paraBuf.append(before)
-                    }
-                    flushParagraph()
-                    idx = consumeCodeBlock(fence: fence, startLine: idx)
-                    continue
-                }
+            if let intro = MarkdownFence.afterIntro(trimmed, lines: lines, index: idx) {
+                if !intro.prefix.isEmpty { paraBuf.append(intro.prefix) }
+                flushParagraph()
+                idx = consumeCodeBlock(fence: intro.fence, startLine: idx)
+                continue
             }
 
             // 3. LaTeX / KaTeX block: $$...$$, \[...\], multi-line or standalone \(...\), or bare \begin{array}...\end{array}
@@ -1053,7 +1002,7 @@ struct MarkdownMessageView: View, Equatable {
         if let onTapCitation {
             onTapCitation(index)
         } else if index >= 1 && index <= searchSources.count,
-                  let url = URL(string: searchSources[index - 1].url) {
+                  let url = URL(string: searchSources[index - 1].url), WebLinkPolicy.allows(url) {
             openURL(url)
         }
     }
@@ -1167,7 +1116,7 @@ struct MarkdownMessageView: View, Equatable {
                     HStack(spacing: 6) {
                         ForEach(Array(citations.prefix(8).enumerated()), id: \.offset) { idx, cite in
                             Button {
-                                if let url = URL(string: cite.url) {
+                                if let url = URL(string: cite.url), WebLinkPolicy.allows(url) {
                                     openURL(url)
                                 }
                             } label: {
@@ -1239,7 +1188,7 @@ private struct MarkdownBlockRowView: View, Equatable {
                     lineSpacing: lineSpacing,
                     darkMode: darkMode,
                     onTapCitation: onTapCitation,
-                    onOpenURL: { openURL($0) }
+                    onOpenURL: { if WebLinkPolicy.allows($0) { openURL($0) } }
                 )
             } else {
                 Text(attributed)
@@ -1252,6 +1201,7 @@ private struct MarkdownBlockRowView: View, Equatable {
                             onTapCitation(num)
                             return .handled
                         }
+                        guard WebLinkPolicy.allows(url) else { return .discarded }
                         openURL(url)
                         return .handled
                     })
@@ -1344,6 +1294,7 @@ private struct MarkdownBlockRowView: View, Equatable {
                         onTapCitation(num)
                         return .handled
                     }
+                    guard WebLinkPolicy.allows(url) else { return .discarded }
                     openURL(url)
                     return .handled
                 })
@@ -1574,7 +1525,7 @@ private struct CitationRichTextView: UIViewRepresentable {
             if run.inlinePresentationIntent?.contains(.strikethrough) == true {
                 attrs[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
             }
-            if let link = run.link, link.scheme != "nuwa-citation" {
+            if let link = run.link, WebLinkPolicy.allows(link) {
                 attrs[.link] = link
                 attrs[.foregroundColor] = brandColor
                 attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue

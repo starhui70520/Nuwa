@@ -38,7 +38,11 @@ final class InlineCameraSessionController: NSObject, ObservableObject {
     private var videoDeviceInput: AVCaptureDeviceInput?
     private var isConfigured = false
     private var shouldBeRunning = false
-    private var activePhotoHandler: ((InlineCapturedPhoto?) -> Void)?
+    private var capture = CameraCapture() // sessionQueue only
+    // Presentation, permission and ticket state are main-queue only.
+    private var supportsAutoFlash = false
+    private var permissionRequest = UUID()
+    private var activePhoto: (ticket: UUID, handler: (InlineCapturedPhoto?) -> Void)?
 
     override init() {
         super.init()
@@ -51,6 +55,8 @@ final class InlineCameraSessionController: NSObject, ObservableObject {
     }
 
     func prepareAndStart() {
+        let request = UUID()
+        permissionRequest = request
         guard UIImagePickerController.isSourceTypeAvailable(.camera) else {
             DispatchQueue.main.async {
                 self.permissionState = .unavailable
@@ -72,10 +78,9 @@ final class InlineCameraSessionController: NSObject, ObservableObject {
             AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
                 guard let self else { return }
                 DispatchQueue.main.async {
+                    guard self.permissionRequest == request else { return }
                     self.permissionState = granted ? .authorized : .denied
-                }
-                if granted {
-                    self.startSession()
+                    if granted { self.startSession() }
                 }
             }
         case .denied, .restricted:
@@ -90,11 +95,12 @@ final class InlineCameraSessionController: NSObject, ObservableObject {
     }
 
     func startSession() {
+        let position = cameraPosition
         sessionQueue.async { [weak self] in
             guard let self else { return }
             self.shouldBeRunning = true
             if !self.isConfigured {
-                self.configureSessionLocked(position: self.cameraPosition)
+                self.configureSessionLocked(position: position)
             }
             guard self.isConfigured else { return }
             if !self.session.isRunning {
@@ -104,8 +110,13 @@ final class InlineCameraSessionController: NSObject, ObservableObject {
     }
 
     func stopSession() {
+        permissionRequest = UUID()
+        activePhoto = nil
+        isCapturing = false
+        shutterFlashVisible = false
         sessionQueue.async { [weak self] in
             guard let self else { return }
+            self.capture.cancel()
             self.shouldBeRunning = false
             if self.session.isRunning {
                 self.session.stopRunning()
@@ -135,7 +146,9 @@ final class InlineCameraSessionController: NSObject, ObservableObject {
             self.session.commitConfiguration()
 
             let flashAvail = device.isFlashAvailable && self.photoOutput.supportedFlashModes.contains(.on)
+            let supportsAuto = self.photoOutput.supportedFlashModes.contains(.auto)
             DispatchQueue.main.async {
+                self.supportsAutoFlash = supportsAuto
                 self.cameraPosition = nextPosition
                 self.isFlashSupported = flashAvail
                 if !flashAvail {
@@ -150,13 +163,12 @@ final class InlineCameraSessionController: NSObject, ObservableObject {
             flashMode = .off
             return
         }
-        let supported = photoOutput.supportedFlashModes
         let next: AVCaptureDevice.FlashMode
         switch flashMode {
         case .off:
-            next = supported.contains(.auto) ? .auto : (supported.contains(.on) ? .on : .off)
+            next = supportsAutoFlash ? .auto : .on
         case .auto:
-            next = supported.contains(.on) ? .on : .off
+            next = .on
         case .on:
             next = .off
         @unknown default:
@@ -167,9 +179,12 @@ final class InlineCameraSessionController: NSObject, ObservableObject {
 
     func capturePhoto(completion: @escaping (InlineCapturedPhoto?) -> Void) {
         guard !isCapturing else { return }
+        let ticket = UUID()
+        activePhoto = (ticket, completion)
         isCapturing = true
         shutterFlashVisible = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
+            guard self?.activePhoto?.ticket == ticket else { return }
             self?.shutterFlashVisible = false
         }
 
@@ -178,11 +193,9 @@ final class InlineCameraSessionController: NSObject, ObservableObject {
         let interfaceOrientation = Self.currentInterfaceOrientation()
 
         sessionQueue.async { [weak self] in
-            guard let self, self.session.isRunning else {
-                DispatchQueue.main.async {
-                    self?.isCapturing = false
-                    completion(nil)
-                }
+            guard let self else { return }
+            guard self.shouldBeRunning, self.session.isRunning else {
+                DispatchQueue.main.async { self.finishPhoto(ticket: ticket, photo: nil) }
                 return
             }
 
@@ -197,7 +210,7 @@ final class InlineCameraSessionController: NSObject, ObservableObject {
             if self.photoOutput.supportedFlashModes.contains(requestedFlash) {
                 settings.flashMode = requestedFlash
             }
-            self.activePhotoHandler = completion
+            self.capture.begin(id: settings.uniqueID, ticket: ticket)
             self.photoOutput.capturePhoto(with: settings, delegate: self)
         }
     }
@@ -254,7 +267,9 @@ final class InlineCameraSessionController: NSObject, ObservableObject {
         isConfigured = true
 
         let flashAvail = device.isFlashAvailable && photoOutput.supportedFlashModes.contains(.on)
+        let supportsAuto = photoOutput.supportedFlashModes.contains(.auto)
         DispatchQueue.main.async {
+            self.supportsAutoFlash = supportsAuto
             self.cameraPosition = actualPosition
             self.isFlashSupported = flashAvail
             if !flashAvail {
@@ -333,17 +348,37 @@ extension InlineCameraSessionController: AVCapturePhotoCaptureDelegate {
         didFinishProcessingPhoto photo: AVCapturePhoto,
         error: Error?
     ) {
-        let callback = activePhotoHandler
-        activePhotoHandler = nil
+        let id = photo.resolvedSettings.uniqueID
+        let data = error == nil ? photo.fileDataRepresentation() : nil
+        sessionQueue.async { self.capture.receive(id: id, data: data) }
+    }
 
-        guard error == nil, let rawData = photo.fileDataRepresentation(), !rawData.isEmpty else {
-            DispatchQueue.main.async {
-                self.isCapturing = false
-                callback?(nil)
+    func photoOutput(
+        _ output: AVCapturePhotoOutput,
+        didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings,
+        error: Error?
+    ) {
+        let id = resolvedSettings.uniqueID
+        sessionQueue.async { [weak self] in
+            guard let self, let result = self.capture.finish(id: id, failed: error != nil) else { return }
+            guard let data = result.data, !data.isEmpty else {
+                DispatchQueue.main.async { self.finishPhoto(ticket: result.ticket, photo: nil) }
+                return
             }
-            return
+            self.preparePreview(data, ticket: result.ticket)
         }
+    }
 
+    private func finishPhoto(ticket: UUID, photo: InlineCapturedPhoto?) {
+        guard let pending = activePhoto, pending.ticket == ticket else { return }
+        activePhoto = nil
+        isCapturing = false
+        shutterFlashVisible = false
+        if photo != nil { stopSession() }
+        pending.handler(photo)
+    }
+
+    private func preparePreview(_ rawData: Data, ticket: UUID) {
         let uploadMaxPixel = ChatMemoryBudget.isConstrainedDevice ? 2048 : 2560
         let previewMaxPixel = ChatMemoryBudget.isConstrainedDevice ? 1080 : 1440
 
@@ -388,12 +423,8 @@ extension InlineCameraSessionController: AVCapturePhotoCaptureDelegate {
                 )
             }
 
-            // Pause live capture session while reviewing the frozen photo to save power & RAM.
-            self?.stopSession()
-
-            DispatchQueue.main.async {
-                self?.isCapturing = false
-                callback?(processed)
+            DispatchQueue.main.async { [weak self] in
+                self?.finishPhoto(ticket: ticket, photo: processed)
             }
         }
     }
@@ -528,9 +559,7 @@ struct InlineCameraTrayView: View {
         }
         .nuwaOnChange(of: scenePhase) { newPhase in
             if newPhase == .active {
-                if capturedPhoto == nil && controller.permissionState == .authorized {
-                    controller.startSession()
-                }
+                if capturedPhoto == nil { controller.prepareAndStart() }
             } else {
                 controller.stopSession()
             }

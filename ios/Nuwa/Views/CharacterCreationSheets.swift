@@ -13,12 +13,11 @@ private enum CharacterAvatarCache {
     }()
 
     static func load(path: String?) -> UIImage? {
-        guard let path, !path.isEmpty else { return nil }
-        let key = path as NSString
+        let files = AvatarFiles(directory: CharacterStudioStore.avatarsDirectory)
+        guard let url = files.existingURL(path) else { return nil }
+        let key = url.path as NSString
         if let hit = cache.object(forKey: key) { return hit }
-        guard FileManager.default.fileExists(atPath: path),
-              let img = UIImage(contentsOfFile: path)
-        else { return nil }
+        guard let img = UIImage(contentsOfFile: url.path) else { return nil }
         cache.setObject(img, forKey: key)
         return img
     }
@@ -384,6 +383,9 @@ struct CharacterInvocationTimelineView: View {
 
                         if mayExtractMemory && rec.status == .done {
                             HStack {
+                                Text("使用当前模型，可能计费")
+                                    .font(NuwaFont.badge(fontScale))
+                                    .foregroundStyle(Color.nuwaLabelSecondary)
                                 Spacer()
                                 let busy = extractingCharacterId == rec.characterId
                                 Button {
@@ -502,6 +504,8 @@ struct CharacterStudioSheet: View {
     @State private var draftGreeting: String = ""
     @State private var draftAvatarPreset: CharacterAvatarPreset = .inkSword
     @State private var draftAvatarUri: String? = nil
+    @State private var stagedAvatars: Set<String> = []
+    @State private var avatarDraft = UUID()
     @State private var localNewMemories: [CharacterMemoryEntry] = []
 
     // Quick Add Memory State
@@ -580,12 +584,16 @@ struct CharacterStudioSheet: View {
                 isCreatingNew = true
             }
         }
+        .onDisappear { if !savingCard { discardUncommittedAvatars() } }
         .sheet(isPresented: $showAvatarPicker) {
             NuwaLegacyPhotoPicker(selectionLimit: 1) {
-                PhotoSelection(receive: { data, _, _ in
+                let expected = avatarDraft
+                return PhotoSelection(receive: { data, _, _ in
+                    guard expected == avatarDraft else { return }
                     if let savedPath = CharacterStudioStore.saveAvatarImageData(data) {
+                        stagedAvatars.insert(savedPath)
                         draftAvatarUri = savedPath
-                    }
+                    } else { onToast("头像保存失败，请重新选择") }
                 }, failed: { _ in onToast("头像读取失败，请重新选择") }, finish: {})
             }
         }
@@ -1024,7 +1032,7 @@ struct CharacterStudioSheet: View {
                         Text("角色记忆（\(displayedMemories.count) 条）")
                             .font(NuwaFont.controlMedium(fontScale))
                             .foregroundStyle(Color.nuwaLabelPrimary)
-                        Text("对话中自动沉淀，常驻必带、普通按需唤醒")
+                        Text("使用当前模型提炼近期对话与角色资料，可能产生费用")
                             .font(NuwaFont.badge(fontScale))
                             .foregroundStyle(Color.nuwaLabelSecondary)
                     }
@@ -1166,7 +1174,14 @@ struct CharacterStudioSheet: View {
         }
     }
 
+    private func discardUncommittedAvatars() {
+        avatarDraft = UUID()
+        studioStore.discardStagedAvatars(Array(stagedAvatars))
+        stagedAvatars.removeAll()
+    }
+
     private func resetDraftForNew() {
+        discardUncommittedAvatars()
         draftId = UUID().uuidString
         draftName = ""
         draftAliases = ""
@@ -1179,6 +1194,7 @@ struct CharacterStudioSheet: View {
     }
 
     private func loadCardIntoDraft(_ card: CharacterCard) {
+        discardUncommittedAvatars()
         draftId = card.id
         draftName = card.name
         draftAliases = card.aliases.joined(separator: "、")
@@ -1204,6 +1220,7 @@ struct CharacterStudioSheet: View {
         cardImportRunning = true
         cardImportProgress = "正在读取并解析角色卡…"
         clearImportNotices()
+        let expected = avatarDraft
         studioStore.importCharacterCard(
             from: url,
             settings: settings,
@@ -1213,6 +1230,11 @@ struct CharacterStudioSheet: View {
                 cardImportProgress = ""
                 switch outcome {
                 case .success(let d, let savedAvatar, let candidateAvatar):
+                    guard expected == avatarDraft else {
+                        studioStore.discardStagedAvatars([savedAvatar, candidateAvatar])
+                        return
+                    }
+                    stagedAvatars.formUnion([savedAvatar, candidateAvatar].compactMap { $0 })
                     if !d.name.isEmpty { draftName = d.name }
                     if !d.aliases.isEmpty { draftAliases = d.aliases.joined(separator: "、") }
                     if !d.persona.isEmpty { draftPersona = d.persona }
@@ -1317,6 +1339,7 @@ struct CharacterStudioSheet: View {
                     embeddedWorldbookName: importedLoreName,
                     onToast: onToast
                 )
+                discardUncommittedAvatars()
                 if initialEditingCharacter != nil || createNewImmediately {
                     onDismiss()
                 } else {
@@ -1929,19 +1952,24 @@ struct CreationGroupWorldbookSheet: View {
             return
         }
         let target = liveGroup?.id
+        let previousCast = Set(liveGroup?.characterIds ?? [])
         Task { @MainActor in
             do {
                 guard let payload = try await studioStore.importStudioPackageJson(raw, targetGroupId: target) else {
                     onToast("未识别到有效的项目或世界书 JSON")
                     return
                 }
-                if let g = payload.group, liveGroup == nil {
+                if let g = payload.group, target == nil, liveGroup == nil {
                     groupId = g.id
                     groupName = g.name
                     groupDesc = g.description
                     selectedCharIds = Set(g.characterIds)
+                } else if let g = payload.group, target == liveGroup?.id {
+                    selectedCharIds.formUnion(Set(g.characterIds).subtracting(previousCast))
                 }
                 onToast("已导入 \(payload.worldbook.count) 条世界书、\(payload.characters.count) 个角色")
+            } catch let error as StudioImportError {
+                onToast(error.localizedDescription)
             } catch {
                 onToast("导入未完成，创作数据未写入，请检查存储空间后重试")
             }

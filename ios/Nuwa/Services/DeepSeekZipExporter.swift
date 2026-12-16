@@ -9,12 +9,13 @@ import zlib
 /// - Streaming FileHandle ZIP writer using zlib crc32_z (zero OOM on 4GB devices)
 /// - All fragments exported: REQUEST, FILE (w/ export_path), THINK, RESPONSE, TEMPLATE_RESPONSE,
 ///   TOOL_SEARCH, TOOL_OPEN, TOOL_FIND, READ_LINK
-/// - Embedded local image files written to `chat_sessions/<sessionId>_files/<fileName>`
+/// - Local images and explicitly selected private backup files written to `chat_sessions/<sessionId>_files/<fileName>`
 /// - chat_session_index.json with message_count & pinned flags
 enum DeepSeekZipExporter {
-    private struct PendingImageRef {
+    private struct PendingFileRef {
         let zipPath: String
         let localURL: URL
+        let size: Int
     }
 
     /// The central directory and session index can each span tens of megabytes.
@@ -203,6 +204,7 @@ enum DeepSeekZipExporter {
     static func exportSessionsToZipFile(
         at destinationURL: URL,
         sessions: [ChatSession],
+        includePrivateData: Bool = false,
         loadSession: (ChatSession) throws -> ChatSession = { $0 }
     ) throws {
         let iso = ISO8601DateFormatter()
@@ -217,8 +219,9 @@ enum DeepSeekZipExporter {
         }
         let writer = try StreamingZipWriter(url: tempURL)
         let index = try ScratchStream(beside: tempURL)
-        var imageRefs: [PendingImageRef] = []
-        var addedImagePaths = Set<String>()
+        var fileRefs: [PendingFileRef] = []
+        var addedFilePaths = Set<String>()
+        var remainingBytes = ArchiveAttachments.totalLimit
 
         // 1. manifest.json (must be first entry per checkArchiveFormat in importArchive.ts)
         let manifestObj = ["export_format_version": 3]
@@ -255,20 +258,24 @@ enum DeepSeekZipExporter {
                         if !msg.files.isEmpty {
                             let fileObjs: [[String: Any]] = try msg.files.map { f in
                                 var exportPath: Any = NSNull()
-                                if f.isImage, f.localFileName != nil {
-                                    guard let localURL = AttachmentStore.localURL(for: f)
-                                    else { throw DeepSeekZipError.incompleteBackup }
-                                    let safeName = "\(f.id)_\(f.name)".replacingOccurrences(of: "/", with: "_")
-                                    let zipPath = "chat_sessions/\(sessionIdStr)_files/\(safeName)"
-                                    exportPath = zipPath
-                                    if addedImagePaths.insert(zipPath).inserted {
-                                        imageRefs.append(PendingImageRef(zipPath: zipPath, localURL: localURL))
+                                var exportedSize = f.size
+                                if (f.isImage || includePrivateData), f.localFileName != nil {
+                                    guard let localURL = AttachmentStore.localURL(for: f) else {
+                                        throw DeepSeekZipError.incompleteBackup
                                     }
+                                    let size = try ArchiveAttachments.validateRegularFile(localURL)
+                                    guard size <= remainingBytes else { throw DeepSeekZipError.archiveTooLarge }
+                                    remainingBytes -= size
+                                    let zipPath = ArchiveAttachments.path(for: f, session: sessionIdStr, used: &addedFilePaths)
+                                    exportPath = zipPath
+                                    exportedSize = size
+                                    fileRefs.append(PendingFileRef(zipPath: zipPath, localURL: localURL, size: size))
                                 }
                                 return [
                                     "id": f.id,
                                     "file_name": f.name,
-                                    "file_size": f.size,
+                                    "file_size": exportedSize,
+                                    "nuwa_exclude_from_memory": f.excludeFromMemory == true,
                                     "token_usage": NSNull(),
                                     "inserted_at": msgTimeStr,
                                     "export_path": exportPath,
@@ -326,6 +333,9 @@ enum DeepSeekZipExporter {
                 if let pinnedAt = session.pinnedAt {
                     sessionObj["pinned_at"] = iso.string(from: pinnedAt)
                 }
+                if includePrivateData {
+                    ArchiveMemory.encode(session, numbers: numIdByUUID, into: &sessionObj)
+                }
                 let sData = try JSONSerialization.data(withJSONObject: sessionObj)
                 try writer.writeEntry(path: "chat_sessions/\(sessionIdStr).json", data: sData)
 
@@ -344,11 +354,14 @@ enum DeepSeekZipExporter {
         try index.append(Data("]".utf8))
         try writer.writeIndex(index)
 
-        for ref in imageRefs {
+        for ref in fileRefs {
             try Task.checkCancellation()
             try autoreleasepool {
+                guard try ArchiveAttachments.validateRegularFile(ref.localURL) == ref.size else {
+                    throw DeepSeekZipError.incompleteBackup
+                }
                 let bytes = try Data(contentsOf: ref.localURL, options: .mappedIfSafe)
-                guard !bytes.isEmpty else { throw DeepSeekZipError.incompleteBackup }
+                guard bytes.count == ref.size else { throw DeepSeekZipError.incompleteBackup }
                 try writer.writeEntry(path: ref.zipPath, data: bytes)
             }
         }
@@ -368,25 +381,27 @@ enum DeepSeekZipExporter {
 
     static func exportSessionsToZip(
         _ sessions: [ChatSession],
+        includePrivateData: Bool = false,
         loadSession: (ChatSession) throws -> ChatSession = { $0 }
     ) throws -> Data {
         let tempURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("nuwa-export-\(UUID().uuidString).zip")
         defer { try? FileManager.default.removeItem(at: tempURL) }
-        try exportSessionsToZipFile(at: tempURL, sessions: sessions, loadSession: loadSession)
+        try exportSessionsToZipFile(at: tempURL, sessions: sessions, includePrivateData: includePrivateData, loadSession: loadSession)
         return try Data(contentsOf: tempURL, options: .mappedIfSafe)
     }
 
     static func writeTemporaryZipFile(
         fileName: String,
         sessions: [ChatSession],
+        includePrivateData: Bool = false,
         loadSession: (ChatSession) throws -> ChatSession = { $0 }
     ) throws -> URL {
         let folder = NuwaShareTypes.shareTempRoot.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let url = folder.appendingPathComponent(fileName)
         do {
-            try exportSessionsToZipFile(at: url, sessions: sessions, loadSession: loadSession)
+            try exportSessionsToZipFile(at: url, sessions: sessions, includePrivateData: includePrivateData, loadSession: loadSession)
             return url
         } catch {
             try? FileManager.default.removeItem(at: folder)
@@ -587,11 +602,11 @@ enum DeepSeekZipExporter {
     // MARK: - iCloud Ubiquity Auto-Backup (matches backup.ts)
 
     static func isIcloudAvailable() -> Bool {
-        FileManager.default.ubiquityIdentityToken != nil
+        CloudBackupPolicy.container() != nil
     }
 
     static func writeIcloudSnapshot(zipData: Data) -> Bool {
-        guard let container = FileManager.default.url(forUbiquityContainerIdentifier: nil) else {
+        guard let container = CloudBackupPolicy.container() else {
             return false
         }
         let docs = container.appendingPathComponent("Documents", isDirectory: true)
@@ -612,7 +627,7 @@ enum DeepSeekZipExporter {
         sessions: [ChatSession],
         loadSession: (ChatSession) throws -> ChatSession
     ) -> Bool {
-        guard let container = FileManager.default.url(forUbiquityContainerIdentifier: nil) else {
+        guard let container = CloudBackupPolicy.container() else {
             return false
         }
         let docs = container.appendingPathComponent("Documents", isDirectory: true)
@@ -623,6 +638,8 @@ enum DeepSeekZipExporter {
         defer { try? FileManager.default.removeItem(at: tempURL) }
         do {
             try exportSessionsToZipFile(at: tempURL, sessions: sessions, loadSession: loadSession)
+            try Task.checkCancellation()
+            guard CloudBackupPolicy.container() == container else { return false }
             if FileManager.default.fileExists(atPath: target.path) {
                 _ = try FileManager.default.replaceItemAt(target, withItemAt: tempURL)
             } else {

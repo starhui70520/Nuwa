@@ -81,7 +81,7 @@ final class ArchiveImportStaging {
     func append(_ session: ChatSession) throws -> ChatSession {
         guard session.hasLoadedMessages, positions[session.id] == nil
         else { throw DeepSeekZipError.incompleteBackup }
-        let bytes = try encoder.encode(session)
+        let bytes = try encoder.encode(HistoryRecord(session))
         positions[session.id] = Slice(offset: end, size: bytes.count, checksum: Self.checksum(bytes))
         end += UInt64(bytes.count)
         pending.append(bytes)
@@ -114,7 +114,7 @@ final class ArchiveImportStaging {
     func materialize(_ record: ChatSession) throws -> ChatSession {
         if record.hasLoadedMessages { return record }
         guard let bytes = try payload(for: record.id) else { throw DeepSeekZipError.incompleteBackup }
-        var session = try decoder.decode(ChatSession.self, from: bytes)
+        var session = try decoder.decode(HistoryRecord.self, from: bytes).session
         guard session.id == record.id else { throw DeepSeekZipError.incompleteBackup }
         session.applyMetadata(from: record)
         return session
@@ -133,7 +133,8 @@ final class ArchiveImportStaging {
                 for file in try fm.contentsOfDirectory(at: images, includingPropertiesForKeys: nil) {
                     let target = destination.appendingPathComponent(file.lastPathComponent)
                     if fm.fileExists(atPath: target.path) {
-                        guard fm.contentsEqual(atPath: file.path, andPath: target.path)
+                        guard try ArchiveAttachments.validateRegularFile(target) == ArchiveAttachments.validateRegularFile(file),
+                              fm.contentsEqual(atPath: file.path, andPath: target.path)
                         else { throw DeepSeekZipError.incompleteBackup }
                         continue
                     }

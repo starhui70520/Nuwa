@@ -69,6 +69,13 @@ final class CharacterStudioStore: ObservableObject {
         }
     }
 
+    func discardStagedAvatars(_ values: [String?]) {
+        let candidates = values.compactMap(AvatarFiles.name)
+        guard !candidates.isEmpty, !NuwaUITestMode.isStressTestEnabled else { return }
+        let db = knowledgeDb
+        ioQueue.async { db.reclaimAvatars(releasing: candidates) }
+    }
+
     nonisolated static var avatarsDirectory: URL {
         let fm = FileManager.default
         let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first ?? fm.temporaryDirectory
@@ -113,6 +120,7 @@ final class CharacterStudioStore: ObservableObject {
                     let start = ProcessInfo.processInfo.systemUptime
 #endif
                     let bindings = try db.loadAllSessionBindings()
+                    db.reclaimAvatars()
 #if NUWA_STUDIO_LAB
                     StudioScaleFixture.bindingReadMS.withLock {
                         $0 = Int((ProcessInfo.processInfo.systemUptime - start) * 1000)
@@ -321,6 +329,7 @@ final class CharacterStudioStore: ObservableObject {
     ) async throws {
         await waitForInitialLoad()
         var updated = card
+        if let leaf = AvatarFiles.name(card.avatarUri) { updated.avatarUri = leaf }
         updated.updatedAt = Int64(Date().timeIntervalSince1970 * 1000)
         // Existing memories are edited independently. Their pending database writes
         // may already be ahead of the form snapshot captured on the main actor.
@@ -328,14 +337,8 @@ final class CharacterStudioStore: ObservableObject {
             updated.memories = NuwaUITestMode.isStressTestEnabled ? existing.memories : []
         }
 
-        var groupToSave: CreationGroup?
-        if let gid = attachToGroupId, let gIdx = creationGroups.firstIndex(where: { $0.id == gid }) {
-            var g = creationGroups[gIdx]
-            if !g.characterIds.contains(updated.id) {
-                g.characterIds.append(updated.id)
-                g.updatedAt = updated.updatedAt
-                groupToSave = g
-            }
+        if let groupId = attachToGroupId, !creationGroups.contains(where: { $0.id == groupId }) {
+            throw StudioImportError.missingTarget
         }
 
         var newLoreGroup: CreationGroup?
@@ -367,11 +370,11 @@ final class CharacterStudioStore: ObservableObject {
             }
         }
 
-        try await applyImportedStudioPayload(StudioPackagePayload(
-            groups: [groupToSave, newLoreGroup].compactMap { $0 },
+        _ = try await writeStudioPayload(StudioPackagePayload(
+            groups: [newLoreGroup].compactMap { $0 },
             characters: [updated],
             worldbook: loreToSave
-        ))
+        ), target: attachToGroupId, editing: true)
         if !loreToSave.isEmpty {
             onToast?("已保存角色「\(updated.name)」并导入 \(loreToSave.count) 条内嵌世界书")
         } else {
@@ -449,6 +452,24 @@ final class CharacterStudioStore: ObservableObject {
         }
     }
 
+    private var manualMemoryTask: Task<Void, Never>?
+    private var automaticMemoryTasks: [String: Task<Void, Never>] = [:]
+    private var memoryGeneration = UUID()
+
+    func cancelAutomaticMemoryExtraction() {
+        for task in automaticMemoryTasks.values { task.cancel() }
+        automaticMemoryTasks.removeAll()
+        lastAutoExtractMsgCount.removeAll()
+    }
+
+    func cancelMemoryExtraction() {
+        memoryGeneration = UUID()
+        manualMemoryTask?.cancel()
+        manualMemoryTask = nil
+        extractingMemoryCharacterId = nil
+        cancelAutomaticMemoryExtraction()
+    }
+
     func extractCharacterMemories(
         characterId: String,
         transcript: String,
@@ -468,8 +489,11 @@ final class CharacterStudioStore: ObservableObject {
         }
         extractingMemoryCharacterId = characterId
         let llmConfig = CharacterLLMConfig.from(settings)
-        Task.detached(priority: .utility) { [weak self] in
+        let generation = memoryGeneration
+        let provider = settings.providerGeneration
+        manualMemoryTask = Task.detached(priority: .utility) { [weak self] in
             do {
+                try Task.checkCancellation()
                 let mutations = try await CharacterCreationService.extractNewCharacterMemories(
                     config: llmConfig,
                     character: card,
@@ -477,8 +501,10 @@ final class CharacterStudioStore: ObservableObject {
                     sourceSessionId: sourceSessionId
                 )
                 await MainActor.run { [weak self] in
-                    guard let self else { return }
+                    guard let self, self.memoryGeneration == generation else { return }
                     self.extractingMemoryCharacterId = nil
+                    self.manualMemoryTask = nil
+                    guard provider == settings.providerGeneration, !Task.isCancelled else { return }
                     if mutations.isEmpty {
                         onToast("近期对话暂无需要新增或变更的关键记忆")
                     } else {
@@ -494,7 +520,10 @@ final class CharacterStudioStore: ObservableObject {
                 }
             } catch {
                 await MainActor.run { [weak self] in
-                    self?.extractingMemoryCharacterId = nil
+                    guard let self, self.memoryGeneration == generation else { return }
+                    self.extractingMemoryCharacterId = nil
+                    self.manualMemoryTask = nil
+                    guard provider == settings.providerGeneration, !Task.isCancelled else { return }
                     onToast("记忆提炼失败：\(error.localizedDescription)")
                 }
             }
@@ -508,7 +537,7 @@ final class CharacterStudioStore: ObservableObject {
         force: Bool,
         onToast: @escaping (String) -> Void
     ) {
-        guard !NuwaUITestMode.isStressTestEnabled else { return }
+        guard !NuwaUITestMode.isStressTestEnabled, settings.mayExtractMemoryAutomatically else { return }
         let sid = sessionId.uuidString
         guard let binding = bindingsBySessionId[sid],
               binding.mode == .characterChat,
@@ -531,19 +560,20 @@ final class CharacterStudioStore: ObservableObject {
         }.joined(separator: "\n\n")
 
         let llmConfig = CharacterLLMConfig.from(settings)
-        Task.detached(priority: .background) { [weak self] in
-            guard let mutations = try? await CharacterCreationService.extractNewCharacterMemories(
-                config: llmConfig,
-                character: card,
-                dialogueTranscript: transcript,
-                sourceSessionId: sid
-            ), !mutations.isEmpty else { return }
-            await MainActor.run { [weak self] in
-                guard let self else { return }
-                guard self.bindingsBySessionId[sid] == binding, self.characterById(card.id) == card else { return }
-                self.saveMemories(mutations, source: .init(card: card, binding: binding)) {
-                    onToast("已自动为「\(card.name)」沉淀/更新 \(mutations.count) 条记忆")
-                }
+        let provider = settings.providerGeneration
+        automaticMemoryTasks[sid]?.cancel()
+        automaticMemoryTasks[sid] = Task { @MainActor [weak self] in
+            defer {
+                if !Task.isCancelled { self?.automaticMemoryTasks[sid] = nil }
+            }
+            guard !Task.isCancelled, provider == settings.providerGeneration, settings.mayExtractMemoryAutomatically,
+                  let mutations = try? await CharacterCreationService.extractNewCharacterMemories(
+                    config: llmConfig, character: card, dialogueTranscript: transcript, sourceSessionId: sid
+                  ), !mutations.isEmpty, !Task.isCancelled, let self,
+                  provider == settings.providerGeneration, settings.mayExtractMemoryAutomatically,
+                  self.bindingsBySessionId[sid] == binding, self.characterById(card.id) == card else { return }
+            self.saveMemories(mutations, source: .init(card: card, binding: binding)) {
+                onToast("已自动为「\(card.name)」沉淀/更新 \(mutations.count) 条记忆")
             }
         }
     }
@@ -621,8 +651,6 @@ final class CharacterStudioStore: ObservableObject {
 
     nonisolated static func saveAvatarImageData(_ data: Data) -> String? {
         guard !data.isEmpty else { return nil }
-        let targetName = "avatar_\(UUID().uuidString).jpg"
-        let targetURL = avatarsDirectory.appendingPathComponent(targetName)
         if let img = UIImage(data: data) {
             let maxSide: CGFloat = 512
             let scale = min(1.0, maxSide / max(img.size.width, img.size.height))
@@ -633,12 +661,10 @@ final class CharacterStudioStore: ObservableObject {
                 img.draw(in: CGRect(origin: .zero, size: targetSize))
             }
             if let jpeg = rendered.jpegData(compressionQuality: 0.84) {
-                try? jpeg.write(to: targetURL, options: [.atomic])
-                return targetURL.path
+                return try? AvatarFiles(directory: avatarsDirectory).stageJPEG(jpeg)
             }
         }
-        try? data.write(to: targetURL, options: [.atomic])
-        return targetURL.path
+        return nil
     }
 
     func importCharacterCard(
@@ -700,11 +726,17 @@ final class CharacterStudioStore: ObservableObject {
             await MainActor.run { onProgress("未检测到内嵌卡片，正在使用 AI 识图整理角色设定…") }
             do {
                 let (savedAtt, _) = try AttachmentStore.saveLocally(data: data, originalName: url.lastPathComponent, isImage: true)
-                let candidateAvatar = Self.saveAvatarImageData(data)
+                // This file was created only for the current vision request.
+                defer {
+                    if let temporary = AttachmentStore.localURL(for: savedAtt) {
+                        try? FileManager.default.removeItem(at: temporary)
+                    }
+                }
                 if let draft = try await CharacterCreationService.extractCharacterCardFromImage(
                     config: llmConfig,
                     imageAttachment: savedAtt
                 ) {
+                    let candidateAvatar = Self.saveAvatarImageData(data)
                     await MainActor.run { onComplete(.success(draft: draft, savedAvatarPath: nil, candidateAvatarPath: candidateAvatar)) }
                 } else {
                     await MainActor.run { onComplete(.failure("未从图片中识别出有效的角色人设文字，请换一张清晰截图重试")) }
@@ -721,51 +753,52 @@ final class CharacterStudioStore: ObservableObject {
         guard let payload = StudioPackageCodec.importProjectOrWorldbookJson(rawJson, targetGroupId: targetGroupId) else {
             return nil
         }
-        try await applyImportedStudioPayload(payload, overrideGroupId: targetGroupId)
-        return payload
+        return try await applyImportedStudioPayload(payload, overrideGroupId: targetGroupId)
     }
 
-    func applyImportedStudioPayload(_ payload: StudioPackagePayload, overrideGroupId: String? = nil) async throws {
+    @discardableResult
+    func applyImportedStudioPayload(_ payload: StudioPackagePayload, overrideGroupId: String? = nil) async throws -> StudioPackagePayload {
+        try await writeStudioPayload(payload, target: overrideGroupId, editing: false)
+    }
+
+    private func writeStudioPayload(_ payload: StudioPackagePayload, target: String?, editing: Bool) async throws -> StudioPackagePayload {
         await waitForInitialLoad()
         if !NuwaUITestMode.isStressTestEnabled {
-            _ = try await onDatabase(publishing: { [weak self] snapshot in
+            let result: StudioWriteResult = try await onDatabase(publishing: { [weak self] (result: StudioWriteResult) in
                 guard let self else { return }
-                (self.characters, self.creationGroups, self.worldbookByGroupId) = snapshot
+                self.characters = result.snapshot.characters
+                self.creationGroups = result.snapshot.groups
+                self.worldbookByGroupId = Dictionary(grouping: result.snapshot.worldbook, by: \.groupId)
                 self.studioRevision &+= 1
             }) { db in
-                try db.importStudioPackage(payload, overrideGroupId: overrideGroupId)
-                return (db.loadAllCharacters(), db.loadAllCreationGroups(), db.loadAllWorldbookEntriesByGroup())
+                if editing { return try db.saveCharacterEdit(payload, target: target) }
+                return try db.importStudioPackage(payload, overrideGroupId: target)
             }
-            return
-        } else {
-            for card in payload.characters {
-                if let idx = characters.firstIndex(where: { $0.id == card.id }) {
-                    characters[idx] = card
-                } else {
-                    characters.insert(card, at: 0)
-                }
-            }
-            let allGroups = payload.uniqueGroups
-            for g in allGroups {
-                var grp = g
-                if let ov = overrideGroupId, allGroups.count == 1 { grp.id = ov }
-                if let idx = creationGroups.firstIndex(where: { $0.id == grp.id }) {
-                    creationGroups[idx] = grp
-                } else {
-                    creationGroups.insert(grp, at: 0)
-                }
-            }
-            let singleGid: String? = allGroups.count <= 1 ? (overrideGroupId ?? allGroups.first?.id) : nil
-            for w in payload.worldbook {
-                var entry = w
-                if let gid = singleGid { entry.groupId = gid }
-                var list = worldbookByGroupId[entry.groupId] ?? []
-                list.removeAll { $0.id == entry.id }
-                list.append(entry)
-                worldbookByGroupId[entry.groupId] = list
-            }
+            return result.resolved
         }
+        let local = StudioPackagePayload(groups: creationGroups, characters: characters,
+                                         worldbook: worldbookByGroupId.values.flatMap { $0 })
+        let resolved: StudioPackagePayload
+        let changes: StudioPackagePayload
+        if editing {
+            changes = try StudioImportPlan.localEdit(payload, target: target, local: local)
+            resolved = changes
+        } else {
+            let plan = try StudioImportPlan(payload, target: target, local: local)
+            changes = plan.changes
+            resolved = plan.resolved
+        }
+        for card in changes.characters {
+            if let idx = characters.firstIndex(where: { $0.id == card.id }) { characters[idx] = card }
+            else { characters.insert(card, at: 0) }
+        }
+        for group in changes.groups {
+            if let idx = creationGroups.firstIndex(where: { $0.id == group.id }) { creationGroups[idx] = group }
+            else { creationGroups.insert(group, at: 0) }
+        }
+        for entry in changes.worldbook { worldbookByGroupId[entry.groupId, default: []].append(entry) }
         studioRevision &+= 1
+        return resolved
     }
 
     func exportFullStudioBackupURL() throws -> URL {

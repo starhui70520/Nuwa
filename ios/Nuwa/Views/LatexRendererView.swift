@@ -680,14 +680,14 @@ private struct ParserState {
         case "left", "right", "big", "Big", "bigg", "Bigg", "bigl", "bigr", "Bigl", "Bigr":
             skipHorizontalSpaces()
             guard index < chars.count else { return nil }
-            let delim = chars[index]
-            index += 1
-            if delim == "." { return nil }
-            if delim == "\\" {
-                let dCmd = readCommandName()
-                return .text(Self.symbolMap[dCmd] ?? dCmd)
+            if chars[index] == "\\" {
+                let command = readCommandName()
+                guard !command.isEmpty else { return nil }
+                return .text(Self.symbolMap[command] ?? command)
             }
-            return .text(String(delim))
+            let delimiter = chars[index]
+            index += 1
+            return delimiter == "." ? nil : .text(String(delimiter))
 
         // Style directives that don't produce visible glyphs
         case "displaystyle", "textstyle", "scriptstyle", "scriptscriptstyle", "limits", "nolimits", "notag", "nonumber":
@@ -1077,6 +1077,7 @@ private struct ParserState {
             "checkmark": "✓", "heartsuit": "♡", "spadesuit": "♠", "clubsuit": "♣", "diamondsuit": "♢",
             "ell": "ℓ", "hbar": "ℏ", "Re": "ℜ", "Im": "ℑ", "aleph": "ℵ",
             "mid": "∣", "vert": "|", "Vert": "‖", "langle": "⟨", "rangle": "⟩",
+            "lbrace": "{", "rbrace": "}", "lvert": "|", "rvert": "|", "lVert": "‖", "rVert": "‖",
             "lfloor": "⌊", "rfloor": "⌋", "lceil": "⌈", "rceil": "⌉",
             "sin": "sin", "cos": "cos", "tan": "tan", "cot": "cot", "sec": "sec", "csc": "csc",
             "log": "log", "ln": "ln", "exp": "exp", "lim": "lim", "max": "max", "min": "min",

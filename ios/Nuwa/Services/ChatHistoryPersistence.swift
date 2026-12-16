@@ -56,7 +56,7 @@ final class ChatHistoryPersistence {
         func decode(using decoder: JSONDecoder) -> ChatSession? {
             autoreleasepool {
                 guard let data, let session = SessionCatalogDecoder.decode(data)
-                    ?? (try? decoder.decode(ChatSession.self, from: data).metadataOnly) else { return nil }
+                    ?? (try? decoder.decode(HistoryRecord.self, from: data).session.metadataOnly) else { return nil }
                 // A valid blob under the wrong UUID would hide its own session
                 // and duplicate another row. Recover via the durable payload.
                 if let key, let id = UUID(uuidString: key), id != session.id { return nil }
@@ -326,6 +326,8 @@ final class ChatHistoryPersistence {
                 try db.run("DELETE FROM sessions")
                 try db.run("DELETE FROM session_catalog")
             } else {
+                // Even an unloaded session may be the final owner of a file.
+                work.localFileNames.formUnion(try Self.referencedFiles(db, only: sessionIDs))
                 try write([], removing: Array(sessionIDs), to: db)
             }
             let data = try JSONEncoder().encode(work)
@@ -344,20 +346,38 @@ final class ChatHistoryPersistence {
         return work
     }
 
-    private static func referencedFiles(_ db: Database) throws -> Set<String> {
-        try db.statement("""
+    private static func referencedFiles(_ db: Database, only ids: Set<UUID>? = nil) throws -> Set<String> {
+        if ids?.isEmpty == true { return [] }
+        let filter = ids == nil ? "" : "WHERE s.id = ?"
+        return try db.statement("""
             SELECT DISTINCT CASE WHEN f.type = 'object' THEN json_extract(f.value, '$.localFileName') END
             FROM sessions s,
                  json_each(CASE WHEN json_valid(CAST(s.payload AS TEXT)) THEN CAST(s.payload AS TEXT) ELSE '{}' END, '$.messages') m,
                  json_each(CASE WHEN m.type = 'object' THEN m.value ELSE '{}' END, '$.files') f
+            \(filter)
             """) { stmt in
             var files = Set<String>()
-            while true {
-                let code = sqlite3_step(stmt)
-                if code == SQLITE_DONE { return files }
-                try db.check(code, expecting: SQLITE_ROW)
-                if let text = sqlite3_column_text(stmt, 0) { files.insert(String(cString: text)) }
+            func collect() throws {
+                while true {
+                    let code = sqlite3_step(stmt)
+                    if code == SQLITE_DONE { return }
+                    try db.check(code, expecting: SQLITE_ROW)
+                    if let text = sqlite3_column_text(stmt, 0) {
+                        let bytes = UnsafeBufferPointer(start: text, count: Int(sqlite3_column_bytes(stmt, 0)))
+                        files.insert(String(decoding: bytes, as: UTF8.self))
+                    }
+                }
             }
+            if let ids {
+                for id in ids {
+                    try db.check(sqlite3_reset(stmt))
+                    try db.check(sqlite3_bind_text(stmt, 1, id.uuidString, -1, Self.transient))
+                    try collect()
+                }
+            } else {
+                try collect()
+            }
+            return files
         }
     }
 
@@ -472,7 +492,7 @@ final class ChatHistoryPersistence {
                                 try db.check(sqlite3_step(readStmt), expecting: SQLITE_ROW)
                                 guard let bytes = sqlite3_column_blob(readStmt, 0) else { throw CocoaError(.fileReadCorruptFile) }
                                 let data = Data(bytes: bytes, count: Int(sqlite3_column_bytes(readStmt, 0)))
-                                var session = try decoder.decode(ChatSession.self, from: data)
+                                var session = try decoder.decode(HistoryRecord.self, from: data).session
                                 let res = ContextCompaction.disableAllSpans(in: session.compactions)
                                 if session.autoCompact == true || res.disabledCount > 0 || session.compactionRetry != nil {
                                     session.autoCompact = false
@@ -481,7 +501,7 @@ final class ChatHistoryPersistence {
                                         session.compactions = res.spans
                                         session.compactionsUpdatedAt = now
                                     }
-                                    let encoded = try encoder.encode(session)
+                                    let encoded = try encoder.encode(HistoryRecord(session))
                                     try encoded.withUnsafeBytes { buffer in
                                         defer {
                                             sqlite3_reset(updateStmt)
@@ -584,7 +604,7 @@ final class ChatHistoryPersistence {
                           let bytes = sqlite3_column_blob(stmt, 0)
                     else { return }
                     let data = Data(bytes: bytes, count: Int(sqlite3_column_bytes(stmt, 0)))
-                    guard let session = try? decoder.decode(ChatSession.self, from: data) else { return }
+                    guard let session = try? decoder.decode(HistoryRecord.self, from: data).session else { return }
                     if session.messages.contains(where: {
                         $0.content.localizedCaseInsensitiveContains(query)
                             || $0.reasoning.localizedCaseInsensitiveContains(query)
@@ -640,7 +660,7 @@ final class ChatHistoryPersistence {
                 try db.check(result, expecting: SQLITE_ROW)
                 guard let bytes = sqlite3_column_blob(statement, 0) else { throw CocoaError(.fileReadCorruptFile) }
                 let data = Data(bytes: bytes, count: Int(sqlite3_column_bytes(statement, 0)))
-                return restored(try decoder.decode(ChatSession.self, from: data))
+                return restored(try decoder.decode(HistoryRecord.self, from: data).session)
             }
         }
     }
@@ -674,7 +694,7 @@ final class ChatHistoryPersistence {
                 try autoreleasepool {
                     let data: Data
                     if record.hasLoadedMessages {
-                        data = try encoder.encode(record)
+                        data = try encoder.encode(HistoryRecord(record))
                     } else if let staged = try archivePayload?(record.id) {
                         // Already encoded with the same date strategy and CRC-checked
                         // by the archive reader. The surrounding transaction is unchanged.
@@ -694,7 +714,7 @@ final class ChatHistoryPersistence {
                         }
                         var loaded = original
                         loaded.applyMetadata(from: record)
-                        data = try encoder.encode(loaded)
+                        data = try encoder.encode(HistoryRecord(loaded))
                     }
                     try db.check(sqlite3_bind_text(statement, 1, record.id.uuidString, -1, transient))
                     try data.withUnsafeBytes { buffer in
@@ -713,7 +733,7 @@ final class ChatHistoryPersistence {
             try db.statement("INSERT OR REPLACE INTO session_catalog (id, metadata) VALUES (?, ?)") { statement in
                 for session in changed {
                     try db.check(sqlite3_bind_text(statement, 1, session.id.uuidString, -1, transient))
-                    let data = try encoder.encode(session.metadataOnly)
+                    let data = try encoder.encode(HistoryRecord(session.metadataOnly))
                     try data.withUnsafeBytes { bytes in
                         try db.check(sqlite3_bind_blob64(statement, 2, bytes.baseAddress, UInt64(bytes.count), transient))
                     }

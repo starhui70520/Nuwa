@@ -35,105 +35,11 @@ enum RankChordPasswordLoginOutcome {
     case mfaRequired(RankChordMfaChallenge)
 }
 
-private struct RankChordRefreshResult {
-    let accessToken: String?
-    let invalidated: Bool
-}
-
-private actor RankChordRefreshCoordinator {
-    static let shared = RankChordRefreshCoordinator()
-
-    private var inFlightTask: Task<RankChordRefreshResult, Never>?
-    private var lastExchangeAttemptAt: Date?
-    private var lastProfileSyncAt: Date?
-    private var checkinInFlight = false
-
-    func refresh(
-        settings: SettingsStore,
-        force: Bool
-    ) async -> String? {
-        let snapshot = await MainActor.run {
-            (
-                access: settings.rcAccessToken.trimmingCharacters(in: .whitespacesAndNewlines),
-                refresh: settings.rcRefreshToken.trimmingCharacters(in: .whitespacesAndNewlines),
-                expiresAt: settings.rcAccessExpiresAt
-            )
-        }
-        guard !snapshot.refresh.isEmpty else { return nil }
-        if !force, !snapshot.access.isEmpty, snapshot.expiresAt - Date().timeIntervalSince1970 > 60 {
-            return snapshot.access
-        }
-        if let existing = inFlightTask {
-            return await existing.value.accessToken
-        }
-
-        let refreshToken = snapshot.refresh
-        let task = Task<RankChordRefreshResult, Never> {
-            do {
-                let (status, data) = try await RankChordAccountService.rawRequest(
-                    urlString: "\(SettingsStore.rankChordAccountOrigin)/api/v1/auth/refresh",
-                    method: "POST",
-                    headers: ["Content-Type": "application/json"],
-                    body: try JSONSerialization.data(withJSONObject: ["refresh_token": refreshToken])
-                )
-                if status == 401 {
-                    await MainActor.run { settings.clearRankChordAuthLocal() }
-                    return RankChordRefreshResult(accessToken: nil, invalidated: true)
-                }
-                guard (200...299).contains(status) else {
-                    return RankChordRefreshResult(accessToken: nil, invalidated: false)
-                }
-                let parsed = try RankChordAccountService.decodeAuthPayload(data)
-                await MainActor.run {
-                    settings.updateRankChordTokens(
-                        accessToken: parsed.accessToken,
-                        refreshToken: parsed.refreshToken,
-                        expiresIn: parsed.expiresIn,
-                        sessionId: parsed.sessionId,
-                        user: parsed.user
-                    )
-                }
-                return RankChordRefreshResult(accessToken: parsed.accessToken, invalidated: false)
-            } catch {
-                return RankChordRefreshResult(accessToken: nil, invalidated: false)
-            }
-        }
-        inFlightTask = task
-        let result = await task.value
-        inFlightTask = nil
-        return result.accessToken
-    }
-
-    func canAttemptExchange(force: Bool) -> Bool {
-        if !force, let last = lastExchangeAttemptAt, Date().timeIntervalSince(last) < 60 {
-            return false
-        }
-        lastExchangeAttemptAt = Date()
-        return true
-    }
-
-    func shouldSyncProfile() -> Bool {
-        if let last = lastProfileSyncAt, Date().timeIntervalSince(last) < 300 {
-            return false
-        }
-        lastProfileSyncAt = Date()
-        return true
-    }
-
-    func beginCheckin() -> Bool {
-        guard !checkinInFlight else { return false }
-        checkinInFlight = true
-        return true
-    }
-
-    func endCheckin() {
-        checkinInFlight = false
-    }
-}
-
 enum RankChordAccountService {
     static let rankAIOrigin = "https://api.rankai.rankchord.com"
     private static let checkinPrefix = "rankai_checkin_"
+
+    @TaskLocal static var testTransport: (@Sendable (URLRequest) async throws -> (Int, Data))?
 
     static func rawRequest(
         urlString: String,
@@ -153,6 +59,8 @@ enum RankChordAccountService {
             req.setValue(v, forHTTPHeaderField: k)
         }
         req.httpBody = body
+        try Task.checkCancellation()
+        if let testTransport { return try await testTransport(req) }
         let (data, resp) = try await URLSession.shared.data(for: req)
         guard let http = resp as? HTTPURLResponse else {
             throw RankChordApiError(status: 0, code: "network_error", message: "网络异常，请检查你的网络状况")
@@ -172,7 +80,7 @@ enum RankChordAccountService {
         return RankChordApiError(status: status, code: code, message: message)
     }
 
-    fileprivate static func decodeAuthPayload(_ data: Data) throws -> RankChordAuthOutcome {
+    static func decodeAuthPayload(_ data: Data) throws -> RankChordAuthOutcome {
         guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let access = obj["access_token"] as? String, !access.isEmpty,
               let refresh = obj["refresh_token"] as? String, !refresh.isEmpty,
@@ -222,12 +130,14 @@ enum RankChordAccountService {
         )
     }
 
+    @MainActor
     static func verifyEmailOtp(
         email: String,
         code: String,
         settings: SettingsStore,
         activate: Bool = true
     ) async throws -> RankChordAuthOutcome {
+        let expected = settings.rankChordGeneration
         let devName = await deviceName()
         let body = try JSONSerialization.data(withJSONObject: [
             "email": email.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -244,25 +154,18 @@ enum RankChordAccountService {
         )
         guard (200...299).contains(status) else { throw parseApiError(status: status, data: data) }
         let outcome = try decodeAuthPayload(data)
-        await MainActor.run {
-            settings.applyRankChordAuth(
-                accessToken: outcome.accessToken,
-                refreshToken: outcome.refreshToken,
-                expiresIn: outcome.expiresIn,
-                sessionId: outcome.sessionId,
-                user: outcome.user,
-                activate: activate
-            )
-        }
+        try settings.applyRankChordAuth(outcome, activate: activate, expected: expected)
         return outcome
     }
 
+    @MainActor
     static func loginWithPassword(
         identifier: String,
         password: String,
         settings: SettingsStore,
         activate: Bool = true
     ) async throws -> RankChordPasswordLoginOutcome {
+        let expected = settings.rankChordGeneration
         let devName = await deviceName()
         let body = try JSONSerialization.data(withJSONObject: [
             "identifier": identifier.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -288,16 +191,7 @@ enum RankChordAccountService {
             ))
         }
         let outcome = try decodeAuthPayload(data)
-        await MainActor.run {
-            settings.applyRankChordAuth(
-                accessToken: outcome.accessToken,
-                refreshToken: outcome.refreshToken,
-                expiresIn: outcome.expiresIn,
-                sessionId: outcome.sessionId,
-                user: outcome.user,
-                activate: activate
-            )
-        }
+        try settings.applyRankChordAuth(outcome, activate: activate, expected: expected)
         return .authenticated(outcome)
     }
 
@@ -314,6 +208,7 @@ enum RankChordAccountService {
         return (obj["cooldown_seconds"] as? Int) ?? 60
     }
 
+    @MainActor
     static func verifyMfa(
         mfaToken: String,
         method: String,
@@ -321,6 +216,7 @@ enum RankChordAccountService {
         settings: SettingsStore,
         activate: Bool = true
     ) async throws -> RankChordAuthOutcome {
+        let expected = settings.rankChordGeneration
         let body = try JSONSerialization.data(withJSONObject: [
             "mfa_token": mfaToken,
             "method": method,
@@ -334,21 +230,13 @@ enum RankChordAccountService {
         )
         guard (200...299).contains(status) else { throw parseApiError(status: status, data: data) }
         let outcome = try decodeAuthPayload(data)
-        await MainActor.run {
-            settings.applyRankChordAuth(
-                accessToken: outcome.accessToken,
-                refreshToken: outcome.refreshToken,
-                expiresIn: outcome.expiresIn,
-                sessionId: outcome.sessionId,
-                user: outcome.user,
-                activate: activate
-            )
-        }
+        try settings.applyRankChordAuth(outcome, activate: activate, expected: expected)
         return outcome
     }
 
     // MARK: - Authenticated Account APIs
 
+    @MainActor
     private static func authenticatedRequest(
         path: String,
         method: String = "GET",
@@ -356,21 +244,26 @@ enum RankChordAccountService {
         body: Data? = nil,
         settings: SettingsStore
     ) async throws -> Data {
-        guard var token = await RankChordRefreshCoordinator.shared.refresh(settings: settings, force: false) else {
+        let expected = settings.rankChordGeneration
+        guard var token = await settings.refreshCoordinator.refresh(settings: settings, force: false, expected: expected) else {
             throw RankChordApiError(status: 401, code: "unauthorized", message: "请重新登录 RankChord 账号")
         }
+        try settings.requireAccount(expected)
         let urlString = "\(SettingsStore.rankChordAccountOrigin)\(path)"
         var merged = headers
         merged["Authorization"] = "Bearer \(token)"
         var (status, data) = try await rawRequest(urlString: urlString, method: method, headers: merged, body: body)
+        try settings.requireAccount(expected)
         if status == 401 {
-            guard let refreshed = await RankChordRefreshCoordinator.shared.refresh(settings: settings, force: true) else {
+            guard let refreshed = await settings.refreshCoordinator.refresh(settings: settings, force: true, expected: expected) else {
                 throw RankChordApiError(status: 401, code: "invalid_refresh_token", message: "登录态已过期，请重新登录")
             }
+            try settings.requireAccount(expected)
             token = refreshed
             merged["Authorization"] = "Bearer \(token)"
             (status, data) = try await rawRequest(urlString: urlString, method: method, headers: merged, body: body)
         }
+        try settings.requireAccount(expected)
         guard (200...299).contains(status) else {
             throw parseApiError(status: status, data: data)
         }
@@ -387,15 +280,19 @@ enum RankChordAccountService {
     }
 
     @discardableResult
+    @MainActor
     static func fetchMe(settings: SettingsStore) async throws -> RankChordAccountUser {
+        let expected = settings.rankChordGeneration
         let data = try await authenticatedRequest(path: "/api/v1/account/me", settings: settings)
         let user = try decodeAccountUser(from: data)
-        await MainActor.run { settings.rcUser = user }
+        try settings.updateRankChordUser(user, expected: expected)
         return user
     }
 
     @discardableResult
+    @MainActor
     static func updateProfile(settings: SettingsStore, nickname: String) async throws -> RankChordAccountUser {
+        let expected = settings.rankChordGeneration
         let body = try JSONSerialization.data(withJSONObject: [
             "nickname": nickname.trimmingCharacters(in: .whitespacesAndNewlines),
         ])
@@ -407,12 +304,14 @@ enum RankChordAccountService {
             settings: settings
         )
         let user = try decodeAccountUser(from: data)
-        await MainActor.run { settings.rcUser = user }
+        try settings.updateRankChordUser(user, expected: expected)
         return user
     }
 
     @discardableResult
+    @MainActor
     static func uploadAvatar(settings: SettingsStore, image: UIImage) async throws -> RankChordAccountUser {
+        let expected = settings.rankChordGeneration
         let prepared: Data? = await Task.detached(priority: .userInitiated) {
             autoreleasepool {
                 prepareAvatarJPEG(image)
@@ -421,6 +320,7 @@ enum RankChordAccountService {
         guard let imageData = prepared, imageData.count <= 2 * 1024 * 1024 else {
             throw RankChordApiError(status: 413, code: "avatar_too_large", message: "头像图片不能超过 2 MB")
         }
+        try settings.requireAccount(expected)
         let data = try await authenticatedRequest(
             path: "/api/v1/account/avatar",
             method: "POST",
@@ -429,7 +329,7 @@ enum RankChordAccountService {
             settings: settings
         )
         let user = try decodeAccountUser(from: data)
-        await MainActor.run { settings.rcUser = user }
+        try settings.updateRankChordUser(user, expected: expected)
         return user
     }
 
@@ -460,17 +360,19 @@ enum RankChordAccountService {
     // MARK: - RankAI Managed Key Exchange & Daily Check-in
 
     @discardableResult
+    @MainActor
     static func exchangeManagedRankAIKey(settings: SettingsStore, force: Bool = false) async -> Bool {
-        let signedIn = await MainActor.run { settings.isRankChordSignedIn }
-        guard signedIn else { return false }
-        guard await RankChordRefreshCoordinator.shared.canAttemptExchange(force: force) else {
-            return await MainActor.run { settings.hasPersonalRankAIKey }
-        }
-        guard var token = await RankChordRefreshCoordinator.shared.refresh(settings: settings, force: false) else {
+        await settings.refreshCoordinator.exchange(settings: settings, force: force)
+    }
+
+    @MainActor
+    static func performKeyExchange(settings: SettingsStore, expected: UUID) async -> Bool {
+        guard var token = await settings.refreshCoordinator.refresh(settings: settings, force: false, expected: expected) else {
             return false
         }
         let devName = await deviceName()
-        let deviceId = await MainActor.run { settings.rcDeviceId }
+        guard settings.rankChordGeneration == expected, !Task.isCancelled else { return false }
+        let deviceId = settings.rcDeviceId
         guard let body = try? JSONSerialization.data(withJSONObject: [
             "app_name": "Nuwa",
             "client_id": SettingsStore.rankChordClientId,
@@ -490,7 +392,8 @@ enum RankChordAccountService {
                 body: body
             )
             if status == 401,
-               let refreshed = await RankChordRefreshCoordinator.shared.refresh(settings: settings, force: true) {
+               let refreshed = await settings.refreshCoordinator.refresh(settings: settings, force: true, expected: expected) {
+                try settings.requireAccount(expected)
                 token = refreshed
                 (status, data) = try await rawRequest(
                     urlString: "\(rankAIOrigin)/v1/app/auth/exchange",
@@ -503,7 +406,6 @@ enum RankChordAccountService {
                 )
             }
             if status == 404 || status == 405 || status == 501 {
-                // 后端尚未上线托管 Key 换取端点，静默保持过渡期回退 Key
                 return false
             }
             guard (200...299).contains(status),
@@ -515,9 +417,7 @@ enum RankChordAccountService {
             }
             let keyId = obj["key_id"] as? String
             let mode = obj["app_daily_quota_mode"] as? String
-            await MainActor.run {
-                settings.setRankChordRankAIKey(apiKey: apiKey, keyId: keyId, dailyQuotaMode: mode)
-            }
+            try settings.setRankChordRankAIKey(apiKey: apiKey, keyId: keyId, dailyQuotaMode: mode, expected: expected)
             return true
         } catch {
             return false
@@ -541,15 +441,15 @@ enum RankChordAccountService {
     }
 
     /// 每日首次打开签到（POST /v1/user/checkin）。仅在服务端开启 daily_random 且实际获赠时返回 toast 文案，限时免费期完全静默隐藏。
+    @MainActor
     static func runDailyCheckin(settings: SettingsStore, force: Bool = false) async -> String? {
-        let snapshot = await MainActor.run {
-            (
-                hasPersonal: settings.hasPersonalRankAIKey,
-                userId: settings.rcUser?.id ?? "",
-                apiKey: settings.rcRankaiApiKey.trimmingCharacters(in: .whitespacesAndNewlines),
-                locale: settings.locale
-            )
-        }
+        let expected = settings.rankChordGeneration
+        let snapshot = (
+            hasPersonal: settings.hasPersonalRankAIKey,
+            userId: settings.rcUser?.id ?? "",
+            apiKey: settings.rcRankaiApiKey,
+            locale: settings.locale
+        )
         guard snapshot.hasPersonal, !snapshot.userId.isEmpty, !snapshot.apiKey.isEmpty else {
             return nil
         }
@@ -558,8 +458,8 @@ enum RankChordAccountService {
         if !force, UserDefaults.standard.string(forKey: cacheKey) == cstDate {
             return nil
         }
-        guard await RankChordRefreshCoordinator.shared.beginCheckin() else { return nil }
-        defer { Task { await RankChordRefreshCoordinator.shared.endCheckin() } }
+        guard settings.refreshCoordinator.beginCheckin(expected) else { return nil }
+        defer { settings.refreshCoordinator.endCheckin(expected) }
 
         guard let body = try? JSONSerialization.data(withJSONObject: ["channel": "app"]) else { return nil }
         guard let (status, data) = try? await rawRequest(
@@ -577,7 +477,8 @@ enum RankChordAccountService {
         }
 
         let mode = (obj["mode"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "unlimited"
-        await MainActor.run { settings.updateRankChordDailyQuotaMode(mode) }
+        guard settings.rankChordGeneration == expected, snapshot.apiKey == settings.rcRankaiApiKey, !Task.isCancelled else { return nil }
+        settings.updateRankChordDailyQuotaMode(mode)
 
         let granted = (obj["granted"] as? Bool) ?? false
         let alreadyClaimed = (obj["already_claimed"] as? Bool) ?? (obj["already_checked_in"] as? Bool) ?? false
@@ -600,7 +501,7 @@ enum RankChordAccountService {
             numeric = nil
         }
         await settings.refreshBalance(force: true)
-        guard let amountVal = numeric, amountVal > 0 else { return nil }
+        guard settings.rankChordGeneration == expected, let amountVal = numeric, amountVal > 0 else { return nil }
         let formattedAmount: String
         if amountVal < 0.01 {
             var s = String(format: "%.4f", amountVal)
@@ -615,50 +516,46 @@ enum RankChordAccountService {
     }
 
     /// 登录后 / 冷启动 / 切回前台时的后台静默同步
+    @MainActor
     static func syncOnActive(
         settings: SettingsStore,
         onGiftToast: (@MainActor (String) -> Void)? = nil
     ) async {
-        let signedIn = await MainActor.run { settings.isRankChordSignedIn }
-        guard signedIn else { return }
-        let hasKey = await MainActor.run { settings.hasPersonalRankAIKey }
-        if !hasKey {
+        let expected = settings.rankChordGeneration
+        guard settings.isRankChordSignedIn else { return }
+        if !settings.hasPersonalRankAIKey {
             await exchangeManagedRankAIKey(settings: settings, force: false)
         }
-        if await MainActor.run(body: { settings.hasPersonalRankAIKey }) {
-            if let toast = await runDailyCheckin(settings: settings, force: false), let onGiftToast {
-                await onGiftToast(toast)
-            }
-        }
-        if await RankChordRefreshCoordinator.shared.shouldSyncProfile() {
-            _ = try? await fetchMe(settings: settings)
-        }
+        guard settings.rankChordGeneration == expected, !Task.isCancelled else { return }
+        if settings.hasPersonalRankAIKey, let toast = await runDailyCheckin(settings: settings),
+           settings.rankChordGeneration == expected { onGiftToast?(toast) }
+        guard settings.rankChordGeneration == expected, !Task.isCancelled else { return }
+        if settings.refreshCoordinator.shouldSyncProfile() { _ = try? await fetchMe(settings: settings) }
     }
 
+    @MainActor
     static func postLoginBootstrap(
-        settings: SettingsStore,
+        settings: SettingsStore, expected: UUID,
         onGiftToast: (@MainActor (String) -> Void)? = nil
     ) async {
+        guard settings.rankChordGeneration == expected else { return }
         await exchangeManagedRankAIKey(settings: settings, force: true)
-        if await MainActor.run(body: { settings.hasPersonalRankAIKey }) {
-            if let toast = await runDailyCheckin(settings: settings, force: false), let onGiftToast {
-                await onGiftToast(toast)
-            }
-            await settings.refreshBalance(force: true)
+        guard settings.rankChordGeneration == expected, settings.hasPersonalRankAIKey else { return }
+        if let toast = await runDailyCheckin(settings: settings), settings.rankChordGeneration == expected {
+            onGiftToast?(toast)
         }
+        guard settings.rankChordGeneration == expected else { return }
+        await settings.refreshBalance(force: true)
     }
 
-    static func logout(settings: SettingsStore, allDevices: Bool = false) async {
-        let snapshot = await MainActor.run {
-            let pair = (
-                access: settings.rcAccessToken.trimmingCharacters(in: .whitespacesAndNewlines),
-                refresh: settings.rcRefreshToken.trimmingCharacters(in: .whitespacesAndNewlines),
-                managedKey: settings.rcRankaiApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-            )
-            settings.clearRankChordAuthLocal()
-            return pair
-        }
+    @MainActor
+    static func logout(settings: SettingsStore, allDevices: Bool = false) {
+        let snapshot = settings.rankChord
+        settings.clearRankChordAuthLocal()
+        Task { await revoke(snapshot, allDevices: allDevices) }
+    }
 
+    private static func revoke(_ snapshot: RankChordSession, allDevices: Bool) async {
         if !snapshot.managedKey.isEmpty {
             _ = try? await rawRequest(
                 urlString: "\(rankAIOrigin)/v1/app/auth/revoke",

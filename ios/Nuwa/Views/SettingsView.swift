@@ -103,6 +103,7 @@ struct SettingsView: View {
     @State private var keyVerifyError: String?
 
     @State private var showDeepSeekAuth = false
+    @State private var deepSeekAuthGeneration = UUID()
     @State private var showRankChordAuth = false
     @State private var showRankChordProfile = false
     @State private var migrationOptions: MigrationLaunchOptions?
@@ -113,6 +114,7 @@ struct SettingsView: View {
     @State private var shareImportStage = ""
 
     @State private var showExportSheet = false
+    @State private var checkingCloudBackup = false
     @State private var exportBusyMode: ExportDestination?
     @State private var showStudioExportSheet = false
     @State private var studioExportBusyMode: ExportDestination?
@@ -229,6 +231,7 @@ struct SettingsView: View {
                                 case .root: rootPage
                                 case .account: accountPage
                                 case .balance: RankAIBalanceView(settings: settings, cardBg: cardBg, onToast: { chatStore.showToast($0) })
+                                    .id(settings.rankChordGeneration)
                                 case .data: dataPage
                                 case .location: locationPage
                                 case .changelog: changelogPage
@@ -277,8 +280,12 @@ struct SettingsView: View {
             DeepSeekAuthSheet { token, accountLabel, error in
                 showDeepSeekAuth = false
                 if let token, !token.isEmpty {
-                    settings.signInDeepSeekAccount(token: token, label: accountLabel)
-                    chatStore.showToast("已登录 DeepSeek API 账号")
+                    guard settings.providerGeneration == deepSeekAuthGeneration else { return }
+                    if settings.signInDeepSeekAccount(token: token, label: accountLabel, expected: deepSeekAuthGeneration) {
+                        chatStore.showToast("已登录 DeepSeek API 账号")
+                    } else {
+                        chatStore.showToast("无法保存登录凭据，请重试")
+                    }
                 } else if let error, !error.isEmpty {
                     chatStore.showToast(error)
                 }
@@ -309,37 +316,13 @@ struct SettingsView: View {
             ExportActionSheetView(
                 title: L10n.t("exportHistory", locale: settings.locale),
                 subtitle: settings.locale == .enUS
-                    ? "DeepSeek / Nuwa standard ZIP backup (\(chatStore.sessions.count) chats)"
-                    : "标准 DeepSeek / Nuwa ZIP 归档（共 \(chatStore.sessions.count) 条对话）",
+                    ? "Standard ZIP (\(chatStore.sessions.count) chats). Only complete backups include original documents and summaries."
+                    : "共 \(chatStore.sessions.count) 条对话。仅完整备份包含文档原件和摘要。",
                 locale: settings.locale,
                 busyMode: exportBusyMode,
-                onSelect: { destination in
-                    guard exportBusyMode == nil else { return }
-                    exportBusyMode = destination
-                    Task {
-                        do {
-                            let fileURL = try await chatStore.exportAllSessionsZipURL()
-                            exportBusyMode = nil
-                            showExportSheet = false
-                            ExportPresenter.presentAfterSheetDismissal(fileURL: fileURL, destination: destination) { completed in
-                                if completed {
-                                    chatStore.showToast(
-                                        settings.locale == .enUS ? "Exported chat history ZIP" : "已导出历史对话 ZIP"
-                                    )
-                                }
-                            }
-                        } catch {
-                            exportBusyMode = nil
-                            showExportSheet = false
-                            chatStore.showToast("导出失败：\(error.localizedDescription)")
-                        }
-                    }
-                },
-                onCancel: {
-                    if exportBusyMode == nil {
-                        showExportSheet = false
-                    }
-                }
+                onSelect: { destination in exportHistory(destination, includePrivateData: false) },
+                onCancel: { if exportBusyMode == nil { showExportSheet = false } },
+                onSavePrivateBackup: { exportHistory(.save, includePrivateData: true) }
             )
             .environment(\.nuwaFontScale, fontScale)
         }
@@ -403,16 +386,14 @@ struct SettingsView: View {
                 chatStore.showToast("选择文件失败：\(error.localizedDescription)")
             }
         }
-        .alert("通过 DeepSeek 链接导入", isPresented: $showShareLinkAlert) {
-            TextField("粘贴 DeepSeek 分享链接或官方数据导出 ZIP 链接", text: $shareLinkDraft)
-            Button("取消", role: .cancel) { shareLinkDraft = "" }
-            Button("导入") {
-                let raw = shareLinkDraft
-                shareLinkDraft = ""
-                Task { await runShareLinkImport(raw) }
-            }
-        } message: {
-            Text("支持直接粘贴 DeepSeek 分享链接（含完整分享文案）或官方数据导出 ZIP 下载链接。")
+        .nuwaTextPrompt(
+            "通过 DeepSeek 链接导入", isPresented: $showShareLinkAlert, text: $shareLinkDraft,
+            placeholder: "粘贴 DeepSeek 分享链接或官方数据导出 ZIP 链接",
+            message: "支持直接粘贴 DeepSeek 分享链接（含完整分享文案）或官方数据导出 ZIP 下载链接。",
+            cancel: "取消", confirm: "导入", onCancel: { shareLinkDraft = "" }
+        ) { raw in
+            shareLinkDraft = ""
+            Task { await runShareLinkImport(raw) }
         }
         .alert("删除后，所有对话都将被清空且无法找回", isPresented: $showDeleteAllConfirm) {
             Button("取消", role: .cancel) {}
@@ -455,6 +436,7 @@ struct SettingsView: View {
         ) {
             Button(L10n.t("cancel", locale: settings.locale), role: .cancel) {}
             Button(L10n.t("autoCompactCautionConfirmBtn", locale: settings.locale)) {
+                if !settings.isUsingRankAIFree { settings.allowExternalCompaction = true }
                 settings.autoCompactEnabled = true
                 chatStore.showToast(
                     settings.locale == .zhCN
@@ -674,7 +656,7 @@ struct SettingsView: View {
                 }
             )
         }
-        Text("自动模式在配置 API Key 时优先云端朗读，否则无缝使用 iOS 原生语音服务")
+        Text("自动模式仅在使用 DeepSeek 官方 API Key 时启用云端语音。账号登录时使用 iOS 原生语音。")
             .font(NuwaFont.badge(fontScale))
             .foregroundStyle(Color.nuwaLabelTertiary)
             .padding(.horizontal, 12)
@@ -838,6 +820,7 @@ struct SettingsView: View {
                         Spacer()
                         if settings.dshToken.isEmpty {
                             Button {
+                                deepSeekAuthGeneration = settings.providerGeneration
                                 showDeepSeekAuth = true
                             } label: {
                                 Text("账号登录")
@@ -1158,8 +1141,15 @@ struct SettingsView: View {
                 HStack(spacing: 8) {
                     if !isActive {
                         Button(L10n.t("rankaiFreeEnableButton", locale: loc)) {
-                            if settings.enableRankAIFree() {
-                                chatStore.showToast(L10n.t("rankaiFreeEnabledToast", locale: loc))
+                            let generation = settings.rankChordGeneration
+                            Task {
+                                if !settings.hasPersonalRankAIKey {
+                                    await RankChordAccountService.exchangeManagedRankAIKey(settings: settings, force: true)
+                                }
+                                guard settings.rankChordGeneration == generation else { return }
+                                chatStore.showToast(settings.enableRankAIFree()
+                                    ? L10n.t("rankaiFreeEnabledToast", locale: loc)
+                                    : (loc == .enUS ? "Unable to obtain your personal key. Please retry." : "暂未取得个人密钥，请重试"))
                             }
                         }
                         .font(NuwaFont.captionMedium(fontScale))
@@ -1181,7 +1171,7 @@ struct SettingsView: View {
                     }
 
                     Button(loc == .enUS ? "Out" : "退出") {
-                        Task { await RankChordAccountService.logout(settings: settings) }
+                        RankChordAccountService.logout(settings: settings)
                         chatStore.showToast(L10n.t("rcAccountLogoutSuccess", locale: loc))
                     }
                     .font(NuwaFont.captionMedium(fontScale))
@@ -1329,7 +1319,9 @@ struct SettingsView: View {
                     Text(L10n.t("icloudAutoBackup", locale: loc))
                         .font(NuwaFont.rowTitleMedium(fontScale))
                         .foregroundStyle(Color.nuwaLabelPrimary)
-                    Text("开启后每次进入应用自动将最新 ZIP 快照写入 iCloud Drive")
+                    Text(CloudBackupPolicy.configuredContainer == nil
+                         ? "此版本未配置 iCloud 云盘。可在上方导出历史对话，选择保存完整备份到文件。"
+                         : "进入应用时自动备份，每小时最多一次。标准快照不含文档原件和历史摘要。")
                         .font(NuwaFont.caption(fontScale))
                         .foregroundStyle(Color.nuwaLabelTertiary)
                 }
@@ -1337,15 +1329,30 @@ struct SettingsView: View {
                 Toggle("", isOn: Binding(
                     get: { settings.icloudAutoBackup },
                     set: { next in
-                        if next && !DeepSeekZipExporter.isIcloudAvailable() {
-                            chatStore.showToast("iCloud 暂不可用：请在系统设置登录 iCloud 并开启 iCloud 云盘")
+                        if !next {
+                            settings.icloudAutoBackup = false
+                            chatStore.cancelCloudBackup()
+                            return
                         }
-                        settings.icloudAutoBackup = next
-                        if next { chatStore.maybeAutoBackupToIcloud(settings: settings) }
+                        guard !checkingCloudBackup else { return }
+                        checkingCloudBackup = true
+                        Task { @MainActor in
+                            defer { checkingCloudBackup = false }
+                            let available = await Task.detached(priority: .utility) {
+                                DeepSeekZipExporter.isIcloudAvailable()
+                            }.value
+                            guard available else {
+                                chatStore.showToast("iCloud 容器不可用，请确认账号、云盘和此版本的授权，或保存完整备份到文件。")
+                                return
+                            }
+                            settings.icloudAutoBackup = true
+                            chatStore.maybeAutoBackupToIcloud(settings: settings)
+                        }
                     }
                 ))
                 .labelsHidden()
                 .tint(Color.nuwaBrand)
+                .disabled(checkingCloudBackup || CloudBackupPolicy.configuredContainer == nil)
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
@@ -1353,13 +1360,43 @@ struct SettingsView: View {
         .padding(.top, 8)
 
         groupCard {
+            if !settings.isUsingRankAIFree {
+                Toggle(isOn: $settings.allowExternalCompaction) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(loc == .zhCN ? "允许 RankAI 整理记忆" : "Allow RankAI compaction")
+                            .font(NuwaFont.rowTitleMedium(fontScale))
+                        Text(L10n.t("contextStatusAutoCompactDesc", locale: loc))
+                            .font(NuwaFont.caption(fontScale))
+                            .foregroundStyle(Color.nuwaLabelSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .padding(16)
+                .tint(Color.nuwaBrand)
+                rowDivider
+                Toggle(isOn: $settings.allowAutomaticCharacterMemory) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(loc == .zhCN ? "自动提炼角色记忆" : "Automatic character memory")
+                            .font(NuwaFont.rowTitleMedium(fontScale))
+                        Text(loc == .zhCN
+                             ? "将近期对话和角色资料交给当前模型提炼，可能产生额外费用。切换渠道后需重新授权。"
+                             : "Send recent dialogue and character details to your selected model. Extra charges may apply. Switching providers resets permission.")
+                            .font(NuwaFont.caption(fontScale))
+                            .foregroundStyle(Color.nuwaLabelSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .padding(16)
+                .tint(Color.nuwaBrand)
+                rowDivider
+            }
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(loc == .zhCN ? "自动上下文压缩" : "Auto Context Compaction")
                         .font(NuwaFont.rowTitleMedium(fontScale))
                         .foregroundStyle(Color.nuwaLabelPrimary)
                     Text(
-                        settings.autoCompactEnabled
+                        settings.autoCompactEnabled && settings.mayUseSponsoredCompaction
                             ? (loc == .zhCN ? "已允许按会话自动压缩（仅开启开关的对话会触发）" : "Allowed per session when toggled on")
                             : (loc == .zhCN ? "已全局关闭，所有对话均不会自动压缩记忆" : "Disabled globally across all chats")
                     )
@@ -1368,7 +1405,7 @@ struct SettingsView: View {
                 }
                 Spacer(minLength: 8)
                 Toggle("", isOn: Binding(
-                    get: { settings.autoCompactEnabled },
+                    get: { settings.autoCompactEnabled && settings.mayUseSponsoredCompaction },
                     set: { next in
                         if next {
                             showEnableAutoCompactConfirm = true
@@ -2046,6 +2083,29 @@ struct SettingsView: View {
         .buttonStyle(NuwaTactileButtonStyle())
     }
 
+    private func exportHistory(_ destination: ExportDestination, includePrivateData: Bool) {
+        guard exportBusyMode == nil else { return }
+        exportBusyMode = destination
+        Task {
+            do {
+                let fileURL = try await chatStore.exportAllSessionsZipURL(includePrivateData: includePrivateData && destination == .save)
+                exportBusyMode = nil
+                showExportSheet = false
+                ExportPresenter.presentAfterSheetDismissal(fileURL: fileURL, destination: destination) { completed in
+                    if completed {
+                        chatStore.showToast(
+                            settings.locale == .enUS ? "Exported chat history ZIP" : "已导出历史对话 ZIP"
+                        )
+                    }
+                }
+            } catch {
+                exportBusyMode = nil
+                showExportSheet = false
+                chatStore.showToast("导出失败：\(error.localizedDescription)")
+            }
+        }
+    }
+
     private func launchMigration(clearSession: Bool, forceReExport: Bool) {
         showMigrationChooser = false
         settings.hasUsedOneClickMigration = true
@@ -2063,23 +2123,24 @@ struct SettingsView: View {
     private func verifyAndSaveApiKey() async {
         let trimmed = apiKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        let trimmedBase = apiBaseUrlDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        let effectiveBase = trimmedBase.isEmpty ? "https://api.deepseek.com" : trimmedBase
+        let selectedAPI = apiProtocolDraft
+        let effectiveBase = ProviderRouting.baseURL(apiBaseUrlDraft, api: selectedAPI)
         let trimmedModel = apiModelDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         verifyingKey = true
         keyVerifyError = nil
         defer { verifyingKey = false }
         do {
+            let expected = settings.providerGeneration
             try await AIClient.verifyApiKey(
                 apiKey: trimmed,
-                apiProtocol: apiProtocolDraft,
+                apiProtocol: selectedAPI,
                 baseUrl: effectiveBase
             )
-            settings.apiProtocol = apiProtocolDraft
-            settings.apiBaseUrl = effectiveBase
-            settings.apiModel = trimmedModel
-            settings.apiKey = trimmed
-            settings.authMode = .apiKey
+            guard !Task.isCancelled, settings.providerGeneration == expected,
+                  selectedAPI == apiProtocolDraft, trimmed == apiKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines),
+                  effectiveBase == ProviderRouting.baseURL(apiBaseUrlDraft, api: selectedAPI),
+                  trimmedModel == apiModelDraft.trimmingCharacters(in: .whitespacesAndNewlines) else { return }
+            try settings.installAPIKey(trimmed, api: selectedAPI, baseURL: effectiveBase, model: trimmedModel)
             await settings.refreshBalance(force: true)
             chatStore.showToast("API Key 验证通过并已保存")
         } catch {

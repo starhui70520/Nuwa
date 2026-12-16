@@ -6,6 +6,8 @@ import UIKit.UIGestureRecognizerSubclass
 struct ChatComposerView: View {
     @Binding var text: String
     let attachments: [DraftAttachment]
+    let sessionID: UUID?
+    let providerID: UUID
     @Binding var thinkingEnabled: Bool
     @Binding var searchEnabled: Bool
     @Binding var isAttachmentPanelOpen: Bool
@@ -42,7 +44,7 @@ struct ChatComposerView: View {
     @StateObject private var recentPhotos = RecentPhotosStore()
     @StateObject private var inlineCameraController = InlineCameraSessionController()
     @State private var pendingCapturedPhoto: InlineCapturedPhoto?
-    @State private var autoSendExpectedCount: Int?
+    @State private var autoSend: CameraSendIntent?
     @State private var pickingPhotoIds: Set<String> = []
     @State private var voiceBtnHoldWorkItem: DispatchWorkItem?
     @State private var voiceBtnHolding = false
@@ -330,12 +332,11 @@ struct ChatComposerView: View {
         .nuwaOnChange(of: canSend) { _ in
             checkAutoSendAfterPhotoReady()
         }
-        .nuwaOnChange(of: attachments.count) { _ in
-            checkAutoSendAfterPhotoReady()
-        }
-        .nuwaOnChange(of: attachments.contains(where: { isFailed($0.status) })) { _ in
-            checkAutoSendAfterPhotoReady()
-        }
+        .nuwaOnChange(of: attachments) { _ in checkAutoSendAfterPhotoReady() }
+        .nuwaOnChange(of: text) { _ in checkAutoSendAfterPhotoReady() }
+        .nuwaOnChange(of: sessionID) { _ in cancelCameraSend() }
+        .nuwaOnChange(of: providerID) { _ in cancelCameraSend() }
+        .onDisappear { cancelCameraSend() }
         .nuwaOnChange(of: isGenerating) { _ in
             checkAutoSendAfterPhotoReady()
         }
@@ -732,32 +733,38 @@ struct ChatComposerView: View {
     private func commitCapturedPhoto(_ captured: InlineCapturedPhoto, autoSendAfterReady: Bool) {
         pendingCapturedPhoto = nil
         isInlineCameraOpen = false
-        if autoSendAfterReady {
-            autoSendExpectedCount = attachments.count + 1
-        } else {
-            autoSendExpectedCount = nil
-        }
-        acceptCameraPhoto(NuwaLegacyPickedImage(data: captured.jpegData, fileName: captured.fileName))
+        let identifier = "camera_\(captured.id.uuidString)"
+        autoSend = autoSendAfterReady ? CameraSendIntent(
+            photo: identifier, session: sessionID, provider: providerID,
+            draft: DraftEntry(text: text, attachments: attachments)
+        ) : nil
+        acceptCameraPhoto(NuwaLegacyPickedImage(data: captured.jpegData, fileName: captured.fileName), source: identifier)
     }
 
-    private func acceptCameraPhoto(_ image: NuwaLegacyPickedImage) {
+    private func cancelCameraSend() {
+        autoSend = nil
+        pendingCapturedPhoto = nil
+        isInlineCameraOpen = false
+        inlineCameraController.stopSession()
+    }
+
+    private func acceptCameraPhoto(_ image: NuwaLegacyPickedImage, source: String? = nil) {
         let batch = beginPhotoSelection()
         Task { @MainActor in
             defer { batch.finish() }
-            await batch.receive(image.data, image.fileName, nil)
+            await batch.receive(image.data, image.fileName, source)
         }
     }
 
     private func checkAutoSendAfterPhotoReady() {
-        guard let expected = autoSendExpectedCount else { return }
-        if isGenerating || attachments.contains(where: { isFailed($0.status) }) {
-            autoSendExpectedCount = nil
-            return
-        }
-        if attachments.count >= expected && canSend {
-            autoSendExpectedCount = nil
-            onSend()
-        }
+        guard let intent = autoSend else { return }
+        let action = intent.check(
+            session: sessionID, provider: providerID, current: DraftEntry(text: text, attachments: attachments),
+            canSend: canSend, busy: isGenerating
+        )
+        guard action != .wait else { return }
+        autoSend = nil
+        if action == .send { onSend() }
     }
 
     private func beginHoldVoiceFromComposer() {

@@ -65,6 +65,9 @@ private final class FixtureSSE: URLProtocol {
                         stream = try frame(["choices": [["index": 0, "delta": ["content": call]]]])
                         stream += try frame(["error": ["message": "late error"]])
                     }
+                    if host.hasPrefix("blank.") {
+                        stream = try frame(["choices": [["index": 0, "delta": ["content": echo], "finish_reason": ""]]])
+                    }
                     if host.hasPrefix("empty.") { stream = "" }
                     if host.hasPrefix("late.") { stream += "event: error\n" + (try frame(["code": "late"])) }
                     if host.hasPrefix("refusal.") {
@@ -76,10 +79,18 @@ private final class FixtureSSE: URLProtocol {
                             : host.hasPrefix("filtered.") ? "content_filter" : host.hasPrefix("tool.") ? "tool_calls" : "stop"
                         stream += try frame(["choices": [["index": 0, "delta": [:], "finish_reason": reason]]])
                     }
+                    if host.hasPrefix("blank.") {
+                        stream += try frame(["choices": [["index": 0, "delta": [:], "finish_reason": "   "]]])
+                    }
                     stream += "data: [DONE]\n\n"
                 }
             }
-            guard let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil,
+            let expired = host.hasPrefix("expired.")
+            if expired {
+                stream = "{\"padding\":\"" + String(repeating: "前", count: 1200)
+                    + "\",\n\"error\":{\"message\":\"file_id file-second expired\"}}"
+            }
+            guard let response = HTTPURLResponse(url: url, statusCode: expired ? 410 : 200, httpVersion: nil,
                                                  headerFields: ["Content-Type": "text/event-stream"]) else {
                 throw URLError(.badServerResponse)
             }
@@ -210,6 +221,30 @@ final class AttachmentGovernanceTests: XCTestCase {
             XCTFail("An inline-only retry cannot send a document placeholder")
         } catch let error as AttachmentDeliveryError {
             XCTAssertEqual(error.fileName, good.name)
+        }
+    }
+
+    func testBlankFinishDoesNotStopOrEraseCompletedStreams() async throws {
+        for collector in [Collector.summary, .studio, .director, .chat] {
+            let answer = try await send(.openai, mode: "blank", collector: collector)
+            if collector == .chat { XCTAssertEqual(answer["reason"] as? String, "end_turn") }
+        }
+    }
+
+    func testMultilineErrorFindsExactlyTheExpiredFileBeyondInitialPadding() async throws {
+        let files = ["file-first", "file-second"].map {
+            FileAttachment(serverId: $0, name: "example.pdf", size: 12, isImage: false)
+        }
+        for api in [ApiProtocol.openai, .anthropic] {
+            do {
+                _ = try await send(api, files: files, mode: "expired")
+                XCTFail("Expired file was accepted")
+            } catch AIClientError.invalidatedFiles(let ids, let reason) {
+                XCTAssertEqual(ids, ["file-second"])
+                XCTAssertEqual(reason, "file_id file-second expired")
+            } catch {
+                XCTFail("Expected an isolated file error")
+            }
         }
     }
 

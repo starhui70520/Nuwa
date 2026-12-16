@@ -390,8 +390,9 @@ struct RankChordAuthFormView: View {
             )
             toastHandler?(L10n.t(outcome.isNewUser ? "rcAccountRegisterSuccess" : "rcAccountLoginSuccess", locale: loc))
             onSuccess?()
+            let expected = settings.rankChordGeneration
             Task {
-                await RankChordAccountService.postLoginBootstrap(settings: settings) { giftToast in
+                await RankChordAccountService.postLoginBootstrap(settings: settings, expected: expected) { giftToast in
                     toastHandler?(giftToast)
                 }
             }
@@ -416,8 +417,9 @@ struct RankChordAuthFormView: View {
             case .authenticated:
                 toastHandler?(L10n.t("rcAccountLoginSuccess", locale: loc))
                 onSuccess?()
+                let expected = settings.rankChordGeneration
                 Task {
-                    await RankChordAccountService.postLoginBootstrap(settings: settings) { giftToast in
+                    await RankChordAccountService.postLoginBootstrap(settings: settings, expected: expected) { giftToast in
                         toastHandler?(giftToast)
                     }
                 }
@@ -464,8 +466,9 @@ struct RankChordAuthFormView: View {
             )
             toastHandler?(L10n.t("rcAccountLoginSuccess", locale: loc))
             onSuccess?()
+            let expected = settings.rankChordGeneration
             Task {
-                await RankChordAccountService.postLoginBootstrap(settings: settings) { giftToast in
+                await RankChordAccountService.postLoginBootstrap(settings: settings, expected: expected) { giftToast in
                     toastHandler?(giftToast)
                 }
             }

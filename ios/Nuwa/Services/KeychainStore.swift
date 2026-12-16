@@ -12,15 +12,20 @@ enum KeychainStore {
         }
     }
 
-    private static func writeSync(_ value: String, account: String) {
+    static func saveSynchronously(_ value: String, account: String) -> Bool {
+        ioQueue.sync { writeSync(value, account: account) }
+    }
+
+    @discardableResult
+    private static func writeSync(_ value: String, account: String) -> Bool {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
         ]
         guard !value.isEmpty else {
-            SecItemDelete(query as CFDictionary)
-            return
+            let status = SecItemDelete(query as CFDictionary)
+            return status == errSecSuccess || status == errSecItemNotFound
         }
         let data = Data(value.utf8)
         let updateAttrs: [String: Any] = [
@@ -32,8 +37,9 @@ enum KeychainStore {
             var insert = query
             insert[kSecValueData as String] = data
             insert[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-            SecItemAdd(insert as CFDictionary, nil)
+            return SecItemAdd(insert as CFDictionary, nil) == errSecSuccess
         }
+        return status == errSecSuccess
     }
 
     static func load(account: String) -> String? {

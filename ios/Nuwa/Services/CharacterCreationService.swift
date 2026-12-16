@@ -26,7 +26,6 @@ struct CharacterLLMConfig: Sendable {
     let secret: String
     let useAccount: Bool
     let modelNonThinking: String
-    let rankAISecret: String
 
     @MainActor
     static func from(_ settings: SettingsStore) -> CharacterLLMConfig {
@@ -36,8 +35,17 @@ struct CharacterLLMConfig: Sendable {
             baseUrl: settings.effectiveBaseUrl,
             secret: settings.activeSecret,
             useAccount: settings.isUsingDeepSeekAccount,
-            modelNonThinking: settings.effectiveModel(thinkingEnabled: false),
-            rankAISecret: settings.activeRankAISecret
+            modelNonThinking: settings.effectiveModel(thinkingEnabled: false)
+        )
+    }
+
+    func backgroundRequest(prompt: String, system: String) -> AIClient.StreamParams {
+        AIClient.StreamParams(
+            history: [], compactions: nil, question: ChatMessage(role: .user, content: prompt), prefixReply: nil,
+            useAccount: useAccount, apiProtocol: apiProtocol, baseUrl: baseUrl, secret: secret, model: modelNonThinking,
+            customSystemPrompt: system, thinkingEnabled: false, searchEnabled: false, wantsTitle: false, latestReminder: nil,
+            omitExtendedFor1M: true, rejectedFileIds: [], imageCap: 0,
+            openAIIncludeThinking: AIClient.shouldIncludeOpenAIThinking(for: baseUrl, model: modelNonThinking)
         )
     }
 }
@@ -668,39 +676,8 @@ enum CharacterCreationService {
         \(tailTranscript)
         """
 
-        let rawJson: String
-        do {
-            rawJson = try await AIClient.generateCompactionSummary(
-                promptText: userPrompt,
-                systemPrompt: systemPrompt,
-                secret: config.rankAISecret
-            )
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch {
-            guard config.hasActiveCredential else { return [] }
-            rawJson = try await collectSingleShotText(
-                AIClient.StreamParams(
-                    history: [],
-                    compactions: nil,
-                    question: ChatMessage(role: .user, content: userPrompt),
-                    prefixReply: nil,
-                    useAccount: config.useAccount,
-                    apiProtocol: config.apiProtocol,
-                    baseUrl: config.baseUrl,
-                    secret: config.secret,
-                    model: config.modelNonThinking,
-                    customSystemPrompt: systemPrompt,
-                    thinkingEnabled: false,
-                    searchEnabled: false,
-                    wantsTitle: false,
-                    latestReminder: nil,
-                    omitExtendedFor1M: true,
-                    rejectedFileIds: [],
-                    imageCap: 0
-                )
-            )
-        }
+        guard config.hasActiveCredential else { throw AIClientError.missingConfiguration }
+        let rawJson = try await collectSingleShotText(config.backgroundRequest(prompt: userPrompt, system: systemPrompt))
 
         return parseMemoryMutationsJson(
             rawJson,
@@ -719,22 +696,12 @@ enum CharacterCreationService {
         var attachment = imageAttachment
 
         // Anthropic / DeepSeek Account require uploading via /files first to obtain `serverId`.
-        if (config.useAccount || config.apiProtocol == .anthropic) && (attachment.serverId ?? "").isEmpty,
-           let localURL = AttachmentStore.localURL(for: attachment) {
-            let serverId = try await AIClient.uploadFile(
-                fileURL: localURL,
-                fileName: attachment.name,
-                mimeType: attachment.mimeType,
-                purpose: "vision",
-                secret: config.secret,
-                useAccount: config.useAccount,
-                baseUrl: config.baseUrl,
-                apiProtocol: config.apiProtocol
-            )
-            attachment.serverId = serverId
-            attachment.serverIdScope = AIClient.providerScope(
-                apiProtocol: config.apiProtocol, useAccount: config.useAccount, baseUrl: config.baseUrl, secret: config.secret
-            )
+        let context = AttachmentRequestContext(apiProtocol: config.apiProtocol, useAccount: config.useAccount,
+                                               baseURL: config.baseUrl, secret: config.secret, model: config.modelNonThinking)
+        if (config.useAccount || config.apiProtocol == .anthropic),
+           !AIClient.isServerIdUsable(attachment.serverId, scope: attachment.serverIdScope, currentScope: context.scope) {
+            attachment.serverId = try await AIClient.uploadStoredFile(attachment, context: context, secret: config.secret)
+            attachment.serverIdScope = context.scope
         }
 
         let (sys, usr) = CharacterCardImageCodec.buildVisionExtractionPrompts()

@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       run_mode:
-        description: 'iOS staged or single-device tests, Android 300k, or available devices'
+        description: 'iOS functional regression, device or staged tests, Android 300k, or catalog'
         required: false
         default: 'staged-downgrade'
         type: choice
@@ -22,6 +22,7 @@ on:
           - ios-studio
           - ios-recollect
           - ios-diagnostics
+          - ios-regression
       ios_job_id:
         description: 'Existing iOS job on this branch for metrics recovery or redacted diagnostics'
         type: string
@@ -461,53 +462,32 @@ jobs:
           fi
 
   ios-unit-perf-tests:
-    if: inputs.run_mode == 'staged-downgrade' || inputs.run_mode == 'single-device'
-    name: iOS Unit & Single-Feature Perf Tests (Simulator)
+    if: inputs.run_mode == 'staged-downgrade' || inputs.run_mode == 'single-device' || inputs.run_mode == 'ios-regression'
+    name: iOS simulator tests
     runs-on: macos-latest
     timeout-minutes: 25
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
-      - name: Install XcodeGen & generate Nuwa.xcodeproj
+      - name: Generate Xcode project
         working-directory: ios
+        shell: bash
         run: |
+          set -euo pipefail
           if ! command -v xcodegen >/dev/null 2>&1; then
             brew install xcodegen
           fi
           xcodegen generate
 
-      - name: Run NuwaTests (Durability + v0.3.1 BugfixStressPerfTests)
+      - name: Run XCTest on a fresh simulator
         shell: bash
-        run: |
-          SIM_UDID=$(xcrun simctl list devices available -j | python3 -c "
-          import json, sys
-          data = json.load(sys.stdin).get('devices', {})
-          for rt in sorted(data.keys(), reverse=True):
-              if 'iOS' not in rt:
-                  continue
-              for dev in data[rt]:
-                  if dev.get('isAvailable') and 'iPhone' in dev.get('name', ''):
-                      print(dev['udid'])
-                      sys.exit(0)
-          ")
-          if [ -z "$SIM_UDID" ]; then
-            echo "No available iPhone Simulator found!"
-            xcrun simctl list devices available
-            exit 1
-          fi
-          echo "Using Simulator UDID: ${SIM_UDID}"
-          xcodebuild test \
-            -project ios/Nuwa.xcodeproj \
-            -scheme NuwaTests \
-            -destination "platform=iOS Simulator,id=${SIM_UDID}" \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGNING_ALLOWED=NO 2>&1 | tee "${RUNNER_TEMP}/ios_unit_tests.log"
-          echo "### iOS Unit & Perf Benchmarks" >> "${GITHUB_STEP_SUMMARY}"
-          echo '```text' >> "${GITHUB_STEP_SUMMARY}"
-          grep -E "\[PERF\]|Test Case '-\[NuwaTests\.|Executed [0-9]+ tests" "${RUNNER_TEMP}/ios_unit_tests.log" || true
-          echo '```' >> "${GITHUB_STEP_SUMMARY}"
+        env:
+          RUN_MODE: ${{ inputs.run_mode }}
+        run: bash scripts/ci/ios-simulator-tests.sh
 
   tier1-flagship:
     name: "Tier 1 (${{ inputs.run_mode == 'ios-studio' && 'Studio 300k' || inputs.run_mode == 'single-device' && 'selected device' || 'flagship' }}) · ${{ inputs.device_model || 'iphone16pro' }} / ${{ inputs.os_version || '18.3' }}"

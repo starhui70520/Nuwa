@@ -98,6 +98,7 @@ struct ContextMemorySheetView: View {
         case restoreAll
         case overwriteDisabled
         case enableAutoCompact
+        case manualDisclosure
     }
 
     @Environment(\.dismiss) private var dismiss
@@ -105,6 +106,8 @@ struct ContextMemorySheetView: View {
     @Environment(\.nuwaFontScale) private var fontScale
     @State private var activeConfirmAlert: SheetConfirmAlert? = nil
     @State private var showSelectiveExportSheet = false
+    @State private var pendingManual: (session: UUID, provider: UUID, purge: Bool, retry: Bool)?
+    @State private var autoProvider: UUID?
 
     private var loc: AppLocale { settings.locale }
 
@@ -133,7 +136,7 @@ struct ContextMemorySheetView: View {
                 compactionsUpdatedAt: session?.compactionsUpdatedAt,
                 retryState: session?.compactionRetry
             )
-        let autoCompactEnabled = settings.autoCompactEnabled && session?.autoCompact == true
+        let autoCompactEnabled = settings.shouldAutoCompact(session)
         let compactProgress = resolvedSessionId.flatMap { chatStore.compactingProgress[$0] }
         let compacting = compactProgress != nil
 
@@ -245,6 +248,7 @@ struct ContextMemorySheetView: View {
                                 get: { autoCompactEnabled },
                                 set: { next in
                                     if next {
+                                        autoProvider = settings.providerGeneration
                                         activeConfirmAlert = .enableAutoCompact
                                     } else {
                                         let sid = resolvedSessionId ?? chatStore.ensureActiveSessionForSettings()
@@ -530,8 +534,18 @@ struct ContextMemorySheetView: View {
                 Button(L10n.t("autoCompactCautionConfirmBtn", locale: loc)) {
                     activeConfirmAlert = nil
                     let sid = resolvedSessionId ?? chatStore.ensureActiveSessionForSettings()
+                    guard autoProvider == settings.providerGeneration else { return }
+                    if !settings.isUsingRankAIFree { settings.allowExternalCompaction = true }
                     chatStore.setSessionAutoCompact(sid, enabled: true, settings: settings)
                     chatStore.showToast(L10n.t("contextStatusAutoCompactOnToast", locale: loc))
+                }
+            } else if activeConfirmAlert == .manualDisclosure {
+                Button(loc == .enUS ? "Allow once" : "仅本次允许") {
+                    activeConfirmAlert = nil
+                    guard let pending = pendingManual, pending.provider == settings.providerGeneration,
+                          pending.session == (sessionId ?? chatStore.activeSessionId) else { return }
+                    pendingManual = nil
+                    runManualCompact(purgeDisabled: pending.purge, retryFailedOnly: pending.retry, approval: pending.provider)
                 }
             } else {
                 Button(L10n.t("compactMemoryRestoreAllConfirmBtn", locale: loc), role: .destructive) {
@@ -552,6 +566,8 @@ struct ContextMemorySheetView: View {
                 )
             } else if activeConfirmAlert == .enableAutoCompact {
                 Text(L10n.t("autoCompactCautionDesc", locale: loc))
+            } else if activeConfirmAlert == .manualDisclosure {
+                Text(L10n.t("sponsoredCompactionNotice", locale: loc))
             } else {
                 Text(
                     L10n.t("compactMemoryRestoreAllConfirmDesc", locale: loc)
@@ -654,20 +670,30 @@ struct ContextMemorySheetView: View {
             return L10n.t("compactOverwriteDisabledConfirmTitle", locale: loc)
         case .enableAutoCompact:
             return L10n.t("autoCompactCautionTitle", locale: loc)
+        case .manualDisclosure:
+            return loc == .enUS ? "Send to RankAI for compaction?" : "允许 RankAI 整理本次对话？"
         case .restoreAll, .none:
             return L10n.t("compactMemoryRestoreAllConfirmTitle", locale: loc)
         }
     }
 
-    private func runManualCompact(purgeDisabled: Bool, retryFailedOnly: Bool = false) {
+    private func runManualCompact(purgeDisabled: Bool, retryFailedOnly: Bool = false, approval: UUID? = nil) {
         guard let sid = sessionId ?? chatStore.activeSessionId else { return }
+        let provider = settings.providerGeneration
+        if !settings.mayUseSponsoredCompaction, approval != provider {
+            pendingManual = (sid, provider, purgeDisabled, retryFailedOnly)
+            activeConfirmAlert = .manualDisclosure
+            return
+        }
         Task {
+            guard provider == settings.providerGeneration else { return }
             let outcome = await chatStore.compactSession(
                 sid,
                 source: .manual,
                 settings: settings,
                 purgeDisabled: purgeDisabled,
-                retryFailedOnly: retryFailedOnly
+                retryFailedOnly: retryFailedOnly,
+                manualApproval: approval
             )
             switch outcome.status {
             case .busy:

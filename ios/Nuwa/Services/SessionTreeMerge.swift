@@ -33,6 +33,19 @@ enum SessionTreeMerge {
         }
     }
 
+    private static func mergeFiles(_ old: [FileAttachment], _ new: [FileAttachment], extending: Bool) -> [FileAttachment] {
+        zip(old, new).map { lhs, rhs in
+            var copy = lhs
+            if rhs.localFileName != nil && lhs.localFileName == nil { copy = rhs }
+            if lhs.excludeFromMemory == true || rhs.excludeFromMemory == true { copy.excludeFromMemory = true }
+            if extending {
+                if copy.serverIdScope?.isEmpty != false { copy.serverId = nil }
+                if copy.serverId?.isEmpty != false { copy.serverIdScope = nil }
+            }
+            return copy
+        }
+    }
+
     static func compare(local original: ChatSession, incoming backup: ChatSession) -> Comparison {
         var local = original
         var incoming = backup
@@ -87,6 +100,15 @@ enum SessionTreeMerge {
             }
         }
         if matched.count == incoming.messages.count {
+            // A complete backup may enrich the same or a shorter tree with
+            // missing document bytes or memory settings. Never roll back turns.
+            var updated = local
+            for msg in incoming.messages where !msg.files.isEmpty {
+                guard let i = matched[msg.id] else { return .divergent }
+                updated.messages[i].files = mergeFiles(local.messages[i].files, msg.files, extending: false)
+            }
+            ArchiveMemory.merge(incoming, remap: matched.mapValues { local.messages[$0].id }, into: &updated)
+            if updated != local { return .extended(updated) }
             return matched.count == local.messages.count ? .identical : .localAhead
         }
         guard matched.count == local.messages.count else { return .divergent }
@@ -102,13 +124,7 @@ enum SessionTreeMerge {
             var result: ChatMessage
             if let index = matched[message.id] {
                 result = local.messages[index]
-                result.files = zip(result.files, message.files).map { old, new in
-                    if new.localFileName != nil, old.localFileName == nil { return new }
-                    var copy = old
-                    if copy.serverIdScope?.isEmpty != false { copy.serverId = nil }
-                    if copy.serverId?.isEmpty != false { copy.serverIdScope = nil }
-                    return copy
-                }
+                result.files = mergeFiles(result.files, message.files, extending: true)
             } else if let replacement = remap[message.id], replacement != message.id {
                 result = message.reidentified(as: replacement)
             } else {
@@ -118,6 +134,7 @@ enum SessionTreeMerge {
             result.selectedChildId = message.selectedChildId.flatMap { remap[$0] }
             return result
         }
+        ArchiveMemory.merge(incoming, remap: remap, into: &updated)
         if !incoming.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { updated.title = incoming.title }
         updated.updatedAt = max(local.updatedAt, incoming.updatedAt)
         if local.isPinned || incoming.isPinned {
@@ -134,7 +151,7 @@ enum SessionTreeMerge {
         guard let digest = incoming.messages.first?.archiveEntryDigest, digest.count == 32,
               digest == local.messages.first?.archiveEntryDigest,
               local.messages.count == incoming.messages.count,
-              local.createdAt == incoming.createdAt,
+              sameMetadataDate(local.createdAt, incoming.createdAt),
               local.isPinned == incoming.isPinned,
               sameMetadataDate(local.updatedAt, incoming.updatedAt),
               sameMetadataDate(local.pinnedAt, incoming.pinnedAt) else { return false }
@@ -152,6 +169,10 @@ enum SessionTreeMerge {
                   old.blocks.count == new.blocks.count else { return false }
             var candidate = new.reidentified(as: old.id)
             candidate.archiveEntryDigest = new.archiveEntryDigest
+            // Pre-precision rows used whole seconds. Only the verified digest
+            // path can accept such a loss, never two distinct fractional dates.
+            guard sameMetadataDate(old.createdAt, candidate.createdAt) else { return false }
+            candidate.createdAt = old.createdAt
             candidate.parentId = old.parentId
             candidate.selectedChildId = old.selectedChildId
             candidate.blocks = zip(old.blocks, new.blocks).map { renumber($1, as: $0.id) }

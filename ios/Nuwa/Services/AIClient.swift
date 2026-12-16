@@ -285,7 +285,7 @@ enum AIClient {
         }
         let trimmed = rawBaseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
             .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        if trimmed.lowercased().contains("api.anthropic.com") {
+        if ProviderRouting.isAnthropic(trimmed) {
             let origin = normalizeOrigin(trimmed)
             return URL(string: "\(origin)/v1/\(path)")
         }
@@ -331,31 +331,7 @@ enum AIClient {
     // MARK: - Verify API Key (1:1 client.ts verifyApiKey)
 
     static func verifyApiKey(apiKey: String, apiProtocol: ApiProtocol, baseUrl: String) async throws {
-        let cleanKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanKey.isEmpty else { throw AIClientError.missingConfiguration }
-        guard cleanKey.unicodeScalars.allSatisfy({ $0.value >= 0x21 && $0.value <= 0x7E }) else {
-            throw AIClientError.streamError("API Key 包含无效字符或空格，请仅粘贴纯英文与数字密钥。")
-        }
-        let url: URL?
-        switch apiProtocol {
-        case .gemini:
-            url = resolveGeminiModelsURL(baseUrl)
-        case .openai:
-            url = resolveOpenAIEndpoint(baseUrl, endpoint: "models")
-        case .anthropic:
-            url = URL(string: "\(normalizeOrigin(baseUrl))/models")
-        }
-        guard let targetURL = url else { throw AIClientError.invalidURL }
-
-        var request = URLRequest(url: targetURL)
-        request.httpMethod = "GET"
-        request.timeoutInterval = 15
-        if apiProtocol == .gemini {
-            request.setValue(cleanKey, forHTTPHeaderField: "x-goog-api-key")
-        } else {
-            request.setValue("Bearer \(cleanKey)", forHTTPHeaderField: "Authorization")
-        }
-
+        let request = try ProviderRouting.verificationRequest(key: apiKey, api: apiProtocol, baseURL: baseUrl)
         let (data, response) = try await URLSession.shared.data(for: request)
         guard let http = response as? HTTPURLResponse else {
             throw AIClientError.decodingError
@@ -667,7 +643,9 @@ enum AIClient {
 
         let policy = AttachmentPolicy(baseURL: baseUrl, useAccount: useAccount)
         let isImage = mimeType.lowercased().hasPrefix("image/") || AttachmentStore.isImageName(fileName)
-        let effectivePurpose: String? = isOpenAI ? (purpose ?? "user_data") : purpose
+        let effectivePurpose = ProviderRouting.filePurpose(
+            purpose, openAI: isOpenAI, officialAnthropic: !useAccount && ProviderRouting.isAnthropic(baseUrl), isImage: isImage
+        )
         let safeMime = mimeType.isEmpty || mimeType.rangeOfCharacter(from: .controlCharacters) != nil
             ? "application/octet-stream" : mimeType
         let safeName = fileName.components(separatedBy: CharacterSet.controlCharacters.union(CharacterSet(charactersIn: "\"\\")))
@@ -735,12 +713,7 @@ enum AIClient {
         if isOpenAI {
             request.setValue("Bearer \(secret)", forHTTPHeaderField: "Authorization")
         } else {
-            request.setValue(filesBetaHeader, forHTTPHeaderField: "anthropic-beta")
-            if useAccount {
-                request.setValue(secret, forHTTPHeaderField: "x-dsh-auth-token")
-            } else {
-                request.setValue(secret, forHTTPHeaderField: "x-api-key")
-            }
+            ProviderRouting.authenticateAnthropic(&request, secret: secret, account: useAccount, files: true)
         }
 
         let respData: Data
@@ -1018,36 +991,11 @@ enum AIClient {
         }
     }
 
-    /// 所有上下文压缩摘要统一走内置 RankAI 免费接口（显式携带 thinking: disabled，不消耗用户自有额度）。
     static func generateCompactionSummary(
-        promptText: String,
-        systemPrompt: String,
-        secret: String = SettingsStore.rankAIKey
+        promptText: String, systemPrompt: String, authorization: SponsoredCompaction
     ) async throws -> String {
-        let resolvedSecret = secret.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? SettingsStore.rankAIKey
-            : secret.trimmingCharacters(in: .whitespacesAndNewlines)
-        let params = StreamParams(
-            history: [],
-            compactions: nil,
-            question: ChatMessage(role: .user, content: promptText),
-            prefixReply: nil,
-            useAccount: false,
-            apiProtocol: .openai,
-            baseUrl: SettingsStore.rankAIBaseUrl,
-            secret: resolvedSecret,
-            model: SettingsStore.rankAIModel,
-            customSystemPrompt: systemPrompt,
-            thinkingEnabled: false,
-            searchEnabled: false,
-            wantsTitle: false,
-            latestReminder: nil,
-            omitExtendedFor1M: true,
-            rejectedFileIds: [],
-            imageCap: 0,
-            openAIIncludeThinking: true,
-            requiresSummaryFinish: true
-        )
+        try Task.checkCancellation()
+        let params = authorization.request(prompt: promptText, system: systemPrompt)
         return try await collectSummary(streamChat(params))
     }
 
@@ -1111,7 +1059,7 @@ enum AIClient {
 
     static func contextRounds(_ history: [ChatMessage]) -> [(question: ChatMessage, reply: ChatMessage)] {
         history.indices.dropLast().compactMap { index in
-            let question = history[index]
+            var question = history[index]
             let reply = history[index + 1]
             guard question.role == .user, reply.role == .assistant,
                   reply.status == .done || reply.status == .stopped,
@@ -1121,6 +1069,7 @@ enum AIClient {
                       return false
                   })
             else { return nil }
+            question.files.removeAll { $0.excludeFromMemory == true }
             return (question, reply)
         }
     }
@@ -1272,17 +1221,7 @@ enum AIClient {
         request.timeoutInterval = 300
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
-        if params.useAccount {
-            request.setValue(params.secret, forHTTPHeaderField: "x-dsh-auth-token")
-        } else {
-            request.setValue(params.secret, forHTTPHeaderField: "x-api-key")
-            if !isDeepSeekTarget {
-                request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
-            }
-        }
-        if hasAnyFile {
-            request.setValue(filesBetaHeader, forHTTPHeaderField: "anthropic-beta")
-        }
+        ProviderRouting.authenticateAnthropic(&request, secret: params.secret, account: params.useAccount, files: hasAnyFile)
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
 
         let (bytes, response) = try await openStreamBytes(for: request)
@@ -2254,7 +2193,8 @@ enum AIClient {
             if let choiceEvent = first["server_tool_event"] as? [String: Any] {
                 emitOpenAIServerToolBlock(choiceEvent, forceComplete: (choiceEvent["type"] as? String)?.lowercased() == "call_completed")
             }
-            if let fr = first["finish_reason"] as? String {
+            if let fr = (first["finish_reason"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !fr.isEmpty {
                 try params.validateFinish(fr)
                 finishReason = fr
             }
@@ -2694,12 +2634,13 @@ enum AIClient {
     }
 
     private static func collectErrorText(from bytes: URLSession.AsyncBytes) async throws -> String {
-        var collected = ""
-        for try await line in bytes.lines {
-            collected.append(line)
-            if collected.count > 500 { break }
+        // Stop reading at a byte boundary even if the server never emits a newline.
+        var data = Data()
+        for try await byte in bytes {
+            data.append(byte)
+            if data.count >= 256 * 1024 { break }
         }
-        return extractErrorMessage(from: Data(collected.utf8))
+        return extractErrorMessage(from: data)
     }
 
     private static func extractErrorMessage(from data: Data) -> String {

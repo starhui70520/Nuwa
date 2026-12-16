@@ -246,7 +246,7 @@ final class ShareViewController: UIViewController {
 
     private func cancelAndCleanup() {
         if let folder = stagedFolder {
-            try? FileManager.default.removeItem(at: folder)
+            NuwaShareGroup.removeHandoff(forToken: folder.lastPathComponent)
         }
         extensionContext?.cancelRequest(withError: NSError(domain: "com.rankchord.nuwa.share", code: 0))
     }
@@ -273,7 +273,7 @@ final class ShareViewController: UIViewController {
     private static func extractProviders(_ providers: [NSItemProvider], into folder: URL) async -> ExtractedPayload {
         var fileNames: [String] = []
         var textParts: [String] = []
-        var usedNames = Set<String>()
+        var usedNames: Set<String> = ["handoff.json", ".", ".."]
 
         for provider in providers {
             if let copiedName = await copyFileAttachment(from: provider, into: folder, usedNames: &usedNames) {
@@ -312,11 +312,14 @@ final class ShareViewController: UIViewController {
         ]
 
         // Only handle file/data/image items here; let pure URL/plainText fall through to loadTextOrURL.
-        let isPureWebURL = provider.hasItemConformingToTypeIdentifier(UTType.url.identifier)
-            && !provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier)
-            && !provider.hasItemConformingToTypeIdentifier(UTType.zip.identifier)
-            && !provider.hasItemConformingToTypeIdentifier(UTType.image.identifier)
-            && !provider.hasItemConformingToTypeIdentifier(UTType.data.identifier)
+        // URL and plain text also conform to public.data. Check concrete
+        // representations, or a web link is mistaken for an opaque file.
+        let isPureWebURL = NuwaShareGroup.prefersURL(
+            hasURL: provider.hasItemConformingToTypeIdentifier(UTType.url.identifier),
+            fileURL: provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier),
+            image: provider.hasItemConformingToTypeIdentifier(UTType.image.identifier),
+            archive: provider.hasItemConformingToTypeIdentifier(UTType.zip.identifier)
+        )
         if isPureWebURL {
             return nil
         }
@@ -467,6 +470,8 @@ final class ShareViewController: UIViewController {
                   w > 0, h > 0
             else { return false }
 
+            let png = ext == "png" || (CGImageSourceGetType(source) as String?) == UTType.png.identifier
+            guard !NuwaShareGroup.preserveImageSource(isPNG: png, width: w, height: h) else { return false }
             let isNonWebFormat = ["heic", "heif", "avif", "tif", "tiff", "bmp"].contains(ext)
             let exceedsCap = max(w, h) > 3072
             guard isNonWebFormat || exceedsCap else { return false }
@@ -538,6 +543,7 @@ final class ShareViewController: UIViewController {
             chosen = "shared_file"
         }
         let cleaned = chosen.replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "\\", with: "_").replacingOccurrences(of: "\0", with: "_")
         if !(cleaned as NSString).pathExtension.isEmpty {
             return cleaned
         }

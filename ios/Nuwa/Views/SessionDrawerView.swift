@@ -658,14 +658,14 @@ struct SessionDrawerView: View {
         .nuwaOnChange(of: suppressSearchFocus) { suppressed in
             if suppressed { dismissSearchFocus() }
         }
+        .task(id: isOpen) {
+            guard isOpen else { return }
+            try? await Task.sleep(nanoseconds: 320_000_000)
+            guard !Task.isCancelled else { return }
+            await settings.refreshBalance()
+        }
         .nuwaOnChange(of: isOpen) { open in
-            if open {
-                Task {
-                    try? await Task.sleep(nanoseconds: 320_000_000)
-                    guard !Task.isCancelled else { return }
-                    await settings.refreshBalance()
-                }
-            } else {
+            if !open {
                 dismissSearchFocus()
                 exitSelectMode()
                 visibleProjectRows.removeAll()
@@ -674,18 +674,14 @@ struct SessionDrawerView: View {
                 }
             }
         }
-        .alert(L10n.t("rename", locale: loc), isPresented: Binding(
-            get: { renamingSession != nil },
-            set: { if !$0 { renamingSession = nil } }
-        )) {
-            TextField(L10n.t("untitledChat", locale: loc), text: $renameDraft)
-            Button(L10n.t("cancel", locale: loc), role: .cancel) { renamingSession = nil }
-            Button(L10n.t("confirm", locale: loc)) {
-                if let target = renamingSession {
-                    onRenameSession(target.id, renameDraft)
-                }
-                renamingSession = nil
-            }
+        .nuwaTextPrompt(
+            L10n.t("rename", locale: loc),
+            isPresented: Binding(get: { renamingSession != nil }, set: { if !$0 { renamingSession = nil } }),
+            text: $renameDraft, placeholder: L10n.t("untitledChat", locale: loc),
+            cancel: L10n.t("cancel", locale: loc), confirm: L10n.t("confirm", locale: loc)
+        ) { title in
+            if let target = renamingSession { onRenameSession(target.id, title) }
+            renamingSession = nil
         }
         .alert("永久删除对话", isPresented: Binding(
             get: { deletingSession != nil },

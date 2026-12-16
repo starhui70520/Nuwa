@@ -236,9 +236,6 @@ struct ChatView: View {
                             )
                             .padding(.top, topSafe)
                             .padding(.leading, leadingSafe)
-                            .task {
-                                if wide { await settings.refreshBalance() }
-                            }
                         } surface: {
                             mainSurface(
                                 sidebarShown: showSidebar,
@@ -319,11 +316,13 @@ struct ChatView: View {
                     chatStore.maybeAutoBackupToIcloud(settings: settings)
                     syncProximityShare()
                 } else if phase == .background {
+                    speech.cancelRecording()
                     chatStore.flushPendingSave()
                 }
             }
             .nuwaOnChange(of: chatStore.activeSessionId) { _ in
                 speech.stopSpeaking()
+                speech.cancelRecording()
                 editingMessageId = nil
                 isAttachmentPanelOpen = false
                 isInlineCameraOpen = false
@@ -1067,6 +1066,7 @@ struct ChatView: View {
                     || chatStore.activeSessionIsLoading || chatStore.activeSessionLoadFailed,
                 allowPressEffect: allowComposerPress,
                 onSend: sendMessage,
+                currentSession: { chatStore.activeSessionId },
                 onStop: {
                     speech.stopSpeaking()
                     chatStore.stopGenerating()
@@ -1319,7 +1319,6 @@ struct ChatView: View {
         let charModeKey: String? = isCharacterSession
             ? "\(activeChar?.id ?? "char")_\(activeChar?.updatedAt ?? 0)"
             : nil
-        let invocationsRevision = studioStore.invocationsByMessageId.values.reduce(0) { $0 + $1.count + ($1.last?.characterReply.count ?? 0) }
         return ChatTimeline(
             sessionId: sessionId,
             isAtBottom: $isAtBottom,
@@ -1339,7 +1338,8 @@ struct ChatView: View {
                 searchBlinkMessageID: searchBlinkMessageId,
                 searchBlinkToken: searchBlinkToken,
                 characterModeKey: charModeKey,
-                invocationsRevision: invocationsRevision
+                extractingMemoryCharacterId: studioStore.extractingMemoryCharacterId,
+                invocations: studioStore.invocationsByMessageId
             ),
             topInset: headerHeight,
             bottomInset: composerHeight,
@@ -1447,7 +1447,7 @@ struct ChatView: View {
             let isEditing = !isCharacterSession && editingMessageId == message.id
             VStack(alignment: .trailing, spacing: 6) {
                 if !message.files.isEmpty {
-                    userFilesStrip(message.files)
+                    userFilesStrip(message.files, messageID: message.id, sessionID: chatStore.activeSessionId)
                 }
 
                 if isEditing {
@@ -1863,10 +1863,10 @@ struct ChatView: View {
     }
 
     @ViewBuilder
-    private func userFilesStrip(_ files: [FileAttachment]) -> some View {
+    private func userFilesStrip(_ files: [FileAttachment], messageID: UUID, sessionID: UUID?) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
-                ForEach(Array(files.enumerated()), id: \.offset) { _, file in
+                ForEach(Array(files.enumerated()), id: \.offset) { index, file in
                     AttachmentThumbnail(file: file, pointSize: 72) { image in
                         if let thumb = image {
                             Button {
@@ -1907,6 +1907,29 @@ struct ChatView: View {
                             .padding(.vertical, 8)
                             .background(Color.nuwaBubbleFill, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                         }
+                    }
+                    .overlay(alignment: .topTrailing) {
+                        if file.excludeFromMemory == true {
+                            Image(systemName: "eye.slash.fill")
+                                .font(.caption2)
+                                .foregroundStyle(.white)
+                                .padding(4)
+                                .background(Color.black.opacity(0.65), in: Circle())
+                                .accessibilityLabel(Text(settings.locale == .enUS ? "Excluded from memory" : "已排除出记忆"))
+                        }
+                    }
+                    .contextMenu {
+                        let exclude = file.excludeFromMemory != true
+                        Button {
+                            chatStore.setAttachmentMemoryExcluded(exclude, sessionID: sessionID,
+                                messageID: messageID, fileIndex: index, fileID: file.id)
+                        } label: {
+                            Label(settings.locale == .enUS
+                                ? (exclude ? "Exclude from future memory" : "Include in future memory")
+                                : (exclude ? "从后续历史与压缩中排除" : "允许后续历史与压缩使用"),
+                                systemImage: exclude ? "eye.slash" : "eye")
+                        }
+                        .disabled(chatStore.importingHistory || chatStore.isGenerating || chatStore.draftStore.preparingSend)
                     }
                 }
             }
@@ -2715,8 +2738,7 @@ private struct ChatHeaderView: View {
             }
 
             HStack(spacing: 2) {
-                if !isCharacterSession,
-                   let stats = contextStats,
+                if let stats = contextStats,
                    stats.totalRounds >= 1 || !stats.activeCompactions.isEmpty || compactProgress != nil || autoCompactEnabled {
                     ContextStatusTriggerButton(
                         stats: stats,
@@ -2784,6 +2806,7 @@ private struct ChatComposerContainer: View {
     let isImporting: Bool
     let allowPressEffect: Bool
     let onSend: () -> Void
+    let currentSession: () -> UUID?
     let onStop: () -> Void
     let onPickFiles: () -> Void
     let onRequireCredential: () -> Void
@@ -2801,6 +2824,8 @@ private struct ChatComposerContainer: View {
         ChatComposerView(
             text: textBinding,
             attachments: currentDraft.attachments,
+            sessionID: sessionId,
+            providerID: settings.providerGeneration,
             thinkingEnabled: $settings.thinkingEnabled,
             searchEnabled: $settings.searchEnabled,
             isAttachmentPanelOpen: $isAttachmentPanelOpen,
@@ -2821,16 +2846,12 @@ private struct ChatComposerContainer: View {
                     onRequireCredential()
                     return
                 }
-                let capturedPrefix = draftStore.draft(for: sessionId).text.trimmingCharacters(in: .whitespacesAndNewlines)
-                let targetSession = sessionId
+                let ticket = draftStore.beginVoiceInput(for: sessionId)
+                let provider = settings.providerGeneration
                 speech.startHoldRecording(settings: settings) { transcript in
-                    let clean = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !clean.isEmpty else { return }
-                    let combined = capturedPrefix.isEmpty ? clean : "\(capturedPrefix) \(clean)"
-                    draftStore.setText(combined, for: targetSession)
-                    if draftStore.canSend(for: targetSession, isBusy: isImporting || isGenerating) {
-                        onSend()
-                    }
+                    guard settings.providerGeneration == provider,
+                          draftStore.acceptVoiceInput(transcript, ticket: ticket, activeSession: currentSession()) else { return }
+                    if draftStore.canSend(for: sessionId, isBusy: isImporting || isGenerating) { onSend() }
                 }
             },
             onHoldCancelChange: { speech.setHoldCanceling($0) },

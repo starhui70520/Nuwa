@@ -208,6 +208,8 @@ struct FileAttachment: Identifiable, Codable, Equatable {
     let isImage: Bool
     var mimeType: String
     var localFileName: String?
+    /// Absent on older backups. Current-turn delivery is independent of history consent.
+    var excludeFromMemory: Bool?
 
     init(
         id: String = UUID().uuidString,
@@ -217,7 +219,8 @@ struct FileAttachment: Identifiable, Codable, Equatable {
         size: Int,
         isImage: Bool,
         mimeType: String = "",
-        localFileName: String? = nil
+        localFileName: String? = nil,
+        excludeFromMemory: Bool? = nil
     ) {
         self.id = id
         self.serverId = serverId
@@ -227,6 +230,7 @@ struct FileAttachment: Identifiable, Codable, Equatable {
         self.isImage = isImage
         self.mimeType = mimeType
         self.localFileName = localFileName
+        self.excludeFromMemory = excludeFromMemory
     }
 }
 
@@ -325,6 +329,8 @@ struct CompactionSpan: Identifiable, Codable, Equatable {
     let model: String?
     let createdAt: Date
     var updatedAt: Date
+    var archiveID: String? = nil
+    var archiveCreatedAtMS: Int64? = nil
 }
 
 struct RecalledMemory: Codable, Equatable {
@@ -570,6 +576,9 @@ struct ChatSession: Identifiable, Codable, Equatable {
     var compactionsUpdatedAt: Date?
     var compactionRetry: CompactionRetryState?
     var autoCompact: Bool?
+    // Preserve backup preferences without turning on local automatic processing.
+    var archiveAutoCompact: Bool?
+    var archiveCompactionsUpdatedAtMS: Int64?
     var createdAt: Date
     var updatedAt: Date
     var isPinned: Bool
@@ -577,7 +586,7 @@ struct ChatSession: Identifiable, Codable, Equatable {
     private(set) var hasLoadedMessages = true
 
     private enum CodingKeys: String, CodingKey {
-        case id, title, rootMessageId, messages, compactions, compactionsUpdatedAt, compactionRetry, autoCompact, createdAt, updatedAt, isPinned, pinnedAt
+        case id, title, rootMessageId, messages, compactions, compactionsUpdatedAt, compactionRetry, autoCompact, archiveAutoCompact, archiveCompactionsUpdatedAtMS, createdAt, updatedAt, isPinned, pinnedAt
     }
 
     var metadataOnly: ChatSession {
@@ -587,6 +596,8 @@ struct ChatSession: Identifiable, Codable, Equatable {
         result.compactionsUpdatedAt = nil
         result.compactionRetry = nil
         result.autoCompact = nil
+        result.archiveAutoCompact = nil
+        result.archiveCompactionsUpdatedAtMS = nil
         result.hasLoadedMessages = false
         return result
     }

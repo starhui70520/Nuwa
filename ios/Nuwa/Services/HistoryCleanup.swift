@@ -10,7 +10,16 @@ struct HistoryCleanup: Codable, Sendable {
     /// are untrusted and only regular files immediately inside this directory qualify.
     func removeFiles(in directory: URL, preserving: Set<String>) throws {
         let manager = FileManager.default
-        for name in localFileNames.subtracting(preserving) {
+        let directoryInfo = try? manager.attributesOfItem(atPath: directory.path)
+        guard directoryInfo?[.type] as? FileAttributeType == .typeDirectory else {
+            if manager.fileExists(atPath: directory.path) { throw CocoaError(.fileWriteNoPermission) }
+            return
+        }
+        // APFS is typically case insensitive. Match the basename convention
+        // used by AttachmentStore.localURL for old absolute references too.
+        let keep = Set(preserving.map { ($0 as NSString).lastPathComponent
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
+        for name in localFileNames where !keep.contains(name.lowercased()) {
             guard !name.isEmpty, name != ".", name != "..", !name.contains("/"), !name.contains("\\"),
                   !name.contains("\0") else { continue }
             let url = directory.appendingPathComponent(name)

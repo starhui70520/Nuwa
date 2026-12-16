@@ -16,6 +16,8 @@ struct ExportActionSheetView: View {
     let busyMode: ExportDestination?
     let onSelect: (ExportDestination) -> Void
     let onCancel: () -> Void
+    var onSavePrivateBackup: (() -> Void)? = nil
+    @State private var savingPrivateBackup = false
 
     @Environment(\.nuwaFontScale) private var fontScale
 
@@ -50,6 +52,17 @@ struct ExportActionSheetView: View {
                     subtitle: L10n.t("exportOptionSaveDesc", locale: locale),
                     icon: "folder.badge.plus"
                 )
+                if let onSavePrivateBackup {
+                    optionRow(
+                        mode: .save,
+                        title: locale == .enUS ? "Save complete backup to Files" : "保存完整备份到文件",
+                        subtitle: locale == .enUS
+                            ? "Includes available original documents and memory summaries. Choose a private location."
+                            : "包含可用文档原件和历史摘要，请选择私密位置保存。",
+                        icon: "lock.doc",
+                        action: onSavePrivateBackup
+                    )
+                }
             }
 
             Button(role: .cancel, action: onCancel) {
@@ -66,7 +79,7 @@ struct ExportActionSheetView: View {
         .padding(.horizontal, 20)
         .padding(.top, 14)
         .padding(.bottom, 12)
-        .nuwaPresentationDetents(height: min(400, max(300, 224 + 78 * fontScale)), includeMedium: true)
+        .nuwaPresentationDetents(height: min(400, max(300, 224 + 78 * fontScale)) + (onSavePrivateBackup == nil ? 0 : 100), includeMedium: true)
         .nuwaPresentationDragIndicatorVisible()
     }
 
@@ -75,11 +88,13 @@ struct ExportActionSheetView: View {
         mode: ExportDestination,
         title: String,
         subtitle: String,
-        icon: String
+        icon: String,
+        action: (() -> Void)? = nil
     ) -> some View {
-        let isActive = busyMode == mode
+        let isActive = busyMode == mode && savingPrivateBackup == (action != nil)
         Button {
-            onSelect(mode)
+            savingPrivateBackup = action != nil
+            if let action { action() } else { onSelect(mode) }
         } label: {
             HStack(spacing: 12) {
                 ZStack {

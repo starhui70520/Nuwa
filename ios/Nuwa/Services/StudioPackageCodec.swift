@@ -159,7 +159,8 @@ enum StudioPackageCodec {
             let gid = targetGroupId ?? UUID().uuidString
             let entries = parseFlexibleLoreArray(arr, groupId: gid, now: now)
             guard !entries.isEmpty else { return nil }
-            return StudioPackagePayload(group: nil, groups: [], characters: [], worldbook: entries, sourceFormat: "lore_array")
+            let group = targetGroupId == nil ? CreationGroup(id: gid, name: "导入的世界书项目") : nil
+            return StudioPackagePayload(group: group, worldbook: entries, sourceFormat: "lore_array")
         }
 
         guard let root = parsedAny as? [String: Any] else { return nil }

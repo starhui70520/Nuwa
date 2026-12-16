@@ -25,6 +25,7 @@ struct OnboardingScreenView: View {
     @State private var verifying = false
     @State private var errorText: String?
     @State private var showDeepSeekAuth = false
+    @State private var deepSeekAuthGeneration = UUID()
 
     private let docsURL = URL(string: "https://api-docs.deepseek.com/zh-cn/")!
     private let platformKeysURL = URL(string: "https://platform.deepseek.com/api_keys")!
@@ -99,6 +100,17 @@ struct OnboardingScreenView: View {
                         Spacer(minLength: 20)
 
                         VStack(spacing: 12) {
+                            if settings.isUsingRankAIFree && !settings.hasPersonalRankAIKey {
+                                Text(settings.locale == .enUS ? "Your personal key is unavailable. Retry or choose another provider." : "尚未取得个人密钥，可重试或选择其他渠道。")
+                                    .font(NuwaFont.captionMedium(fontScale))
+                                Button(settings.locale == .enUS ? "Retry" : "重新获取") {
+                                    Task { await RankChordAccountService.exchangeManagedRankAIKey(settings: settings, force: true) }
+                                }
+                                Button(settings.locale == .enUS ? "Sign out" : "退出登录") {
+                                    RankChordAccountService.logout(settings: settings)
+                                    step = .home
+                                }
+                            }
                             if step == .home {
                                 Button {
                                     errorText = nil
@@ -117,6 +129,7 @@ struct OnboardingScreenView: View {
                                 .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.97))
 
                                 Button {
+                                    deepSeekAuthGeneration = settings.providerGeneration
                                     showDeepSeekAuth = true
                                 } label: {
                                     Text("DeepSeek API 账号登录")
@@ -313,8 +326,12 @@ struct OnboardingScreenView: View {
             DeepSeekAuthSheet { token, accountLabel, error in
                 showDeepSeekAuth = false
                 if let token, !token.isEmpty {
-                    settings.signInDeepSeekAccount(token: token, label: accountLabel)
-                    chatStore.showToast("已登录 DeepSeek API 账号")
+                    guard settings.providerGeneration == deepSeekAuthGeneration else { return }
+                    if settings.signInDeepSeekAccount(token: token, label: accountLabel, expected: deepSeekAuthGeneration) {
+                        chatStore.showToast("已登录 DeepSeek API 账号")
+                    } else {
+                        chatStore.showToast("无法保存登录凭据，请重试")
+                    }
                 } else if let error, !error.isEmpty {
                     errorText = error
                 }
@@ -407,16 +424,16 @@ struct OnboardingScreenView: View {
         errorText = nil
         defer { verifying = false }
         do {
-            try await AIClient.verifyApiKey(
-                apiKey: trimmed,
-                apiProtocol: protocolDraft,
-                baseUrl: baseUrlDraft
-            )
-            settings.apiProtocol = protocolDraft
-            settings.apiBaseUrl = baseUrlDraft
-            settings.apiModel = modelDraft
-            settings.apiKey = trimmed
-            settings.authMode = .apiKey
+            let selectedAPI = protocolDraft
+            let base = ProviderRouting.baseURL(baseUrlDraft, api: selectedAPI)
+            let model = modelDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+            let expected = settings.providerGeneration
+            try await AIClient.verifyApiKey(apiKey: trimmed, apiProtocol: selectedAPI, baseUrl: base)
+            guard !Task.isCancelled, settings.providerGeneration == expected,
+                  protocolDraft == selectedAPI, trimmed == keyDraft.trimmingCharacters(in: .whitespacesAndNewlines),
+                  ProviderRouting.baseURL(baseUrlDraft, api: selectedAPI) == base,
+                  model == modelDraft.trimmingCharacters(in: .whitespacesAndNewlines) else { return }
+            try settings.installAPIKey(trimmed, api: selectedAPI, baseURL: base, model: model)
             settings.completeAuthentication()
         } catch {
             errorText = "校验失败：\(error.localizedDescription)"

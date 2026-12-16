@@ -411,12 +411,11 @@ private func webURL(_ value: String?) -> URL? {
     guard let raw = value?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
     let normalized = raw.hasPrefix("//") ? "https:\(raw)" : raw
     let direct = URL(string: normalized) ?? normalized.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed).flatMap(URL.init(string:))
-    guard let url = direct, let scheme = url.scheme?.lowercased(),
-          ["https", "http"].contains(scheme), url.host != nil else { return nil }
+    guard let url = direct, WebLinkPolicy.allows(url) else { return nil }
     return url
 }
 
-private enum NuwaFaviconDecoder {
+enum NuwaFaviconDecoder {
     private static let secondLevelTLDs: Set<String> = [
         "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn", "co.uk", "co.jp", "com.hk", "com.tw", "com.au",
     ]
@@ -516,137 +515,22 @@ private enum NuwaFaviconDecoder {
         return UIImage(cgImage: cg)
     }
 
-    private static func readU16LE(_ bytes: [UInt8], _ offset: Int) -> Int {
-        Int(bytes[offset]) | (Int(bytes[offset + 1]) << 8)
-    }
-
-    private static func readU32LE(_ bytes: [UInt8], _ offset: Int) -> Int {
-        Int(bytes[offset])
-            | (Int(bytes[offset + 1]) << 8)
-            | (Int(bytes[offset + 2]) << 16)
-            | (Int(bytes[offset + 3]) << 24)
-    }
-
-    private static func decodeWindowsICO(data: Data) -> UIImage? {
-        let bytes = [UInt8](data)
-        guard bytes.count >= 22 else { return nil }
-        guard readU16LE(bytes, 0) == 0, readU16LE(bytes, 2) == 1 else { return nil }
-        let count = min(readU16LE(bytes, 4), 32)
-        guard count > 0 else { return nil }
-
-        var bestEntry: (isPng: Bool, w: Int, h: Int, off: Int, size: Int)?
-        var bestScore = Int.min
-        for i in 0..<count {
-            let e = 6 + i * 16
-            guard e + 16 <= bytes.count else { break }
-            let w = bytes[e] == 0 ? 256 : Int(bytes[e])
-            let h = bytes[e + 1] == 0 ? 256 : Int(bytes[e + 1])
-            let bpp = readU16LE(bytes, e + 6)
-            let size = readU32LE(bytes, e + 8)
-            let off = readU32LE(bytes, e + 12)
-            guard size > 0, off >= 6, off + size <= bytes.count else { continue }
-            let isPng = size >= 8 && bytes[off] == 0x89 && bytes[off + 1] == 0x50 && bytes[off + 2] == 0x4E && bytes[off + 3] == 0x47
-            let sizeScore = (w >= 32 && w <= 64) ? (1000 + w) : ((w >= 16 && w <= 128) ? (600 + w) : 200)
-            let score = (isPng ? 2000 : 0) + sizeScore + bpp * 4
-            if score > bestScore {
-                bestScore = score
-                bestEntry = (isPng, w, h, off, size)
-            }
+    static func decodeWindowsICO(data: Data) -> UIImage? {
+        switch WindowsIcon.decode(data) {
+        case .png(let pngData): return UIImage(data: pngData)
+        case .rgba(let width, let height, let pixels):
+            // The buffer contains straight alpha. An immutable CGImage supports it and
+            // retains the provider for the lifetime of the image.
+            guard let provider = CGDataProvider(data: pixels as CFData),
+                  let image = CGImage(
+                    width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
+                    bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
+                    bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.last.rawValue),
+                    provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent
+                  ) else { return nil }
+            return UIImage(cgImage: image)
+        case .none: return nil
         }
-        guard let entry = bestEntry else { return nil }
-        if entry.isPng {
-            let pngData = Data(bytes[entry.off..<(entry.off + entry.size)])
-            return UIImage(data: pngData)
-        }
-        let off = entry.off
-        guard entry.size >= 40, off + 40 <= bytes.count else { return nil }
-        let headerSize = readU32LE(bytes, off)
-        guard headerSize >= 40, off + headerSize <= bytes.count else { return nil }
-        let biW = readU32LE(bytes, off + 4)
-        let biH = readU32LE(bytes, off + 8)
-        let bpp = readU16LE(bytes, off + 14)
-        let comp = readU32LE(bytes, off + 16)
-        let clrUsed = readU32LE(bytes, off + 32)
-        guard comp == 0 else { return nil }
-        let w = biW > 0 ? biW : entry.w
-        let h = biH > 0 ? max(1, biH / 2) : entry.h
-        guard (1...256).contains(w), (1...256).contains(h) else { return nil }
-
-        let paletteCount = bpp <= 8 ? (clrUsed > 0 ? min(clrUsed, 1 << bpp) : (1 << bpp)) : 0
-        let paletteStart = off + headerSize
-        let xorStart = paletteStart + paletteCount * 4
-        let xorStride = ((w * bpp + 31) / 32) * 4
-        let andStart = xorStart + xorStride * h
-        let andStride = ((w + 31) / 32) * 4
-        guard xorStart + xorStride * h <= off + entry.size else { return nil }
-        let hasAnd = andStart + andStride * h <= off + entry.size
-
-        var rgba = [UInt8](repeating: 0, count: w * h * 4)
-        var anyAlphaNonZero = false
-        for y in 0..<h {
-            let srcRow = h - 1 - y
-            let rowOff = xorStart + srcRow * xorStride
-            let andOff = andStart + srcRow * andStride
-            for x in 0..<w {
-                let masked = hasAnd ? (((Int(bytes[andOff + (x >> 3)]) >> (7 - (x & 7))) & 1) != 0) : false
-                var r: UInt8 = 0, g: UInt8 = 0, b: UInt8 = 0, a: UInt8 = 255
-                switch bpp {
-                case 32:
-                    let p = rowOff + x * 4
-                    b = bytes[p]; g = bytes[p + 1]; r = bytes[p + 2]; a = bytes[p + 3]
-                    if a != 0 { anyAlphaNonZero = true }
-                case 24:
-                    let p = rowOff + x * 3
-                    b = bytes[p]; g = bytes[p + 1]; r = bytes[p + 2]; a = masked ? 0 : 255
-                case 8:
-                    let idx = Int(bytes[rowOff + x])
-                    if idx < paletteCount {
-                        let p = paletteStart + idx * 4
-                        b = bytes[p]; g = bytes[p + 1]; r = bytes[p + 2]; a = masked ? 0 : 255
-                    } else { a = 0 }
-                case 4:
-                    let bv = Int(bytes[rowOff + (x >> 1)])
-                    let idx = (x & 1) == 0 ? (bv >> 4) : (bv & 0x0F)
-                    if idx < paletteCount {
-                        let p = paletteStart + idx * 4
-                        b = bytes[p]; g = bytes[p + 1]; r = bytes[p + 2]; a = masked ? 0 : 255
-                    } else { a = 0 }
-                case 1:
-                    let bv = Int(bytes[rowOff + (x >> 3)])
-                    let idx = (bv >> (7 - (x & 7))) & 1
-                    if idx < paletteCount {
-                        let p = paletteStart + idx * 4
-                        b = bytes[p]; g = bytes[p + 1]; r = bytes[p + 2]; a = masked ? 0 : 255
-                    } else { a = 0 }
-                default:
-                    return nil
-                }
-                let dst = (y * w + x) * 4
-                rgba[dst] = r; rgba[dst + 1] = g; rgba[dst + 2] = b; rgba[dst + 3] = a
-            }
-        }
-        if bpp == 32 && !anyAlphaNonZero {
-            for y in 0..<h {
-                let srcRow = h - 1 - y
-                let andOff = andStart + srcRow * andStride
-                for x in 0..<w {
-                    let masked = hasAnd ? (((Int(bytes[andOff + (x >> 3)]) >> (7 - (x & 7))) & 1) != 0) : false
-                    rgba[(y * w + x) * 4 + 3] = masked ? 0 : 255
-                }
-            }
-        }
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
-        let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.last.rawValue)
-        guard let ctx = CGContext(
-            data: &rgba,
-            width: w,
-            height: h,
-            bitsPerComponent: 8,
-            bytesPerRow: w * 4,
-            space: colorSpace,
-            bitmapInfo: bitmapInfo.rawValue
-        ), let cgImage = ctx.makeImage() else { return nil }
-        return UIImage(cgImage: cgImage)
     }
 
     private static func normalizeSize(_ image: UIImage) -> UIImage {

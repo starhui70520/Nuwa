@@ -82,6 +82,31 @@ final class SessionDrawerSnapshotTests: XCTestCase {
         XCTAssertEqual(snapshot.projectRows("project", in: 0..<120).map(\.id), [items[1].id])
     }
 
+    func testDenseBindingsRemainStableAcrossPageBoundariesAndCalendarBuckets() async throws {
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        var items: [SessionSummaryItem] = []
+        var bindings: [String: SessionCreationBinding] = [:]
+        for i in 0..<512 {
+            let id = try XCTUnwrap(UUID(uuidString: String(format: "FACADE00-CAFE-4000-A000-%012X", i)))
+            items.append(SessionSummaryItem(id: id, title: String(i), updatedAt: now.addingTimeInterval(-Double(i) * 3600),
+                                           isPinned: false, pinnedAt: nil))
+            if !i.isMultiple(of: 10) {
+                bindings[id.uuidString] = SessionCreationBinding(sessionId: id.uuidString, mode: .creationSession, groupId: "group")
+            }
+        }
+        let result = await SessionDrawerSnapshot.prepare(
+            revision: revision, summaries: items, slices: SessionListStore.computeBucketSlices(items, now: now), bindings: bindings
+        )
+        let snapshot = try XCTUnwrap(result)
+        let ordinary = items.indices.filter { $0.isMultiple(of: 10) }.map { items[$0].id }
+        let grouped = items.indices.filter { !$0.isMultiple(of: 10) }.map { items[$0].id }
+        XCTAssertEqual(snapshot.ordinaryRows(in: 0..<120).flatMap { $0.map(\.id) }, ordinary)
+        let groupedPages = stride(from: 0, to: grouped.count, by: 120).flatMap {
+            snapshot.projectRows("group", in: $0..<($0 + 120)).map(\.id)
+        }
+        XCTAssertEqual(groupedPages, grouped)
+    }
+
     func testAll300kRowsRemainReachableAcrossOrdinaryAndProjectPages() async throws {
         let count = 300_000
         var items = [SessionSummaryItem]()

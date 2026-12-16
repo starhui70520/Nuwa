@@ -195,6 +195,22 @@ final class KnowledgeDatabase: @unchecked Sendable {
         for sql in indexes { try tx.execute(sql) }
     }
 
+    // The database sits next to character_avatars, including in isolated stores.
+    // If the database is unavailable or a read fails, leave the files untouched.
+    func reclaimAvatars(releasing pending: [String?] = []) {
+        let files = AvatarFiles(directory: dbURL.deletingLastPathComponent()
+            .appendingPathComponent("character_avatars", isDirectory: true))
+        files.relinquish(pending)
+        try? transaction { tx in
+            var references = Set<String>()
+            try tx.rows("""
+                SELECT avatar_uri FROM characters WHERE avatar_uri IS NOT NULL
+                UNION SELECT avatar_uri FROM message_character_calls WHERE avatar_uri IS NOT NULL
+                """, []) { references.insert(colText($0, 0)) }
+            try files.reclaim(references: references)
+        }
+    }
+
     func checkpointWalPassive() {
         lock.lock()
         defer { lock.unlock() }
@@ -222,57 +238,56 @@ final class KnowledgeDatabase: @unchecked Sendable {
     func loadAllCharacters() -> [CharacterCard] {
         lock.lock()
         defer { lock.unlock() }
-        try? openLocked()
-        guard let db else { return [] }
+        do {
+            try openLocked()
+            guard let db else { return [] }
+            return try loadAllCharactersLocked(KnowledgeWriteTransaction(db: db))
+        } catch { return [] }
+    }
+
+    private func loadAllCharactersLocked(_ tx: KnowledgeWriteTransaction) throws -> [CharacterCard] {
 
         var memoriesByChar: [String: [CharacterMemoryEntry]] = [:]
-        var mStmt: OpaquePointer?
         let mSql = """
             SELECT id, character_id, content, keywords_json, category, slot_key, is_pinned, source_session_id, created_at, updated_at
             FROM character_memories
             ORDER BY is_pinned DESC, updated_at DESC
             """
-        if sqlite3_prepare_v2(db, mSql, -1, &mStmt, nil) == SQLITE_OK, let mStmt {
-            defer { sqlite3_finalize(mStmt) }
-            while sqlite3_step(mStmt) == SQLITE_ROW {
-                let entry = memoryRow(mStmt)
-                memoriesByChar[entry.characterId, default: []].append(entry)
-            }
+        try tx.rows(mSql, []) { mStmt in
+            let entry = memoryRow(mStmt)
+            memoriesByChar[entry.characterId, default: []].append(entry)
         }
 
         var result: [CharacterCard] = []
-        var cStmt: OpaquePointer?
         let cSql = """
             SELECT id, name, aliases_json, avatar_preset, avatar_uri, personality, persona, opening_greeting, created_at, updated_at
             FROM characters
             ORDER BY updated_at DESC, created_at DESC
             """
-        if sqlite3_prepare_v2(db, cSql, -1, &cStmt, nil) == SQLITE_OK, let cStmt {
-            defer { sqlite3_finalize(cStmt) }
-            while sqlite3_step(cStmt) == SQLITE_ROW {
-                let cid = colText(cStmt, 0)
-                result.append(
-                    CharacterCard(
-                        id: cid,
-                        name: colText(cStmt, 1),
-                        aliases: Self.decodeStringList(colText(cStmt, 2)),
-                        avatarPreset: CharacterAvatarPreset.fromKey(colText(cStmt, 3)),
-                        avatarUri: colOptText(cStmt, 4),
-                        personality: colText(cStmt, 5),
-                        persona: colText(cStmt, 6),
-                        openingGreeting: colText(cStmt, 7),
-                        memories: memoriesByChar[cid] ?? [],
-                        createdAt: sqlite3_column_int64(cStmt, 8),
-                        updatedAt: sqlite3_column_int64(cStmt, 9)
-                    )
+        try tx.rows(cSql, []) { cStmt in
+            let cid = colText(cStmt, 0)
+            result.append(
+                CharacterCard(
+                    id: cid,
+                    name: colText(cStmt, 1),
+                    aliases: Self.decodeStringList(colText(cStmt, 2)),
+                    avatarPreset: CharacterAvatarPreset.fromKey(colText(cStmt, 3)),
+                    avatarUri: colOptText(cStmt, 4),
+                    personality: colText(cStmt, 5),
+                    persona: colText(cStmt, 6),
+                    openingGreeting: colText(cStmt, 7),
+                    memories: memoriesByChar[cid] ?? [],
+                    createdAt: sqlite3_column_int64(cStmt, 8),
+                    updatedAt: sqlite3_column_int64(cStmt, 9)
                 )
-            }
+            )
         }
         return result
     }
 
     func upsertCharacter(_ card: CharacterCard, syncMemories: Bool = false) throws {
         try transaction { try upsertCharacterLocked(card, syncMemories: syncMemories, tx: $0) }
+        reclaimAvatars()
     }
 
     private func upsertCharacterLocked(_ card: CharacterCard, syncMemories: Bool, tx: KnowledgeWriteTransaction) throws {
@@ -314,6 +329,7 @@ final class KnowledgeDatabase: @unchecked Sendable {
                            [.text(Self.encodeStringList(newIds)), .text(gid)], requireChange: true)
             }
         }
+        reclaimAvatars()
     }
 
     func upsertCharacterMemory(_ entry: CharacterMemoryEntry) throws {
@@ -402,25 +418,27 @@ final class KnowledgeDatabase: @unchecked Sendable {
     func loadAllCreationGroups() -> [CreationGroup] {
         lock.lock()
         defer { lock.unlock() }
-        try? openLocked()
-        guard let db else { return [] }
+        do {
+            try openLocked()
+            guard let db else { return [] }
+            return try loadAllCreationGroupsLocked(KnowledgeWriteTransaction(db: db))
+        } catch { return [] }
+    }
+
+    private func loadAllCreationGroupsLocked(_ tx: KnowledgeWriteTransaction) throws -> [CreationGroup] {
         var out: [CreationGroup] = []
-        var stmt: OpaquePointer?
         let sql = "SELECT id, name, description, character_ids_json, created_at, updated_at FROM creation_groups ORDER BY updated_at DESC, created_at DESC"
-        if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt {
-            defer { sqlite3_finalize(stmt) }
-            while sqlite3_step(stmt) == SQLITE_ROW {
-                out.append(
-                    CreationGroup(
-                        id: colText(stmt, 0),
-                        name: colText(stmt, 1),
-                        description: colText(stmt, 2),
-                        characterIds: Self.decodeStringList(colText(stmt, 3)),
-                        createdAt: sqlite3_column_int64(stmt, 4),
-                        updatedAt: sqlite3_column_int64(stmt, 5)
-                    )
+        try tx.rows(sql, []) { stmt in
+            out.append(
+                CreationGroup(
+                    id: colText(stmt, 0),
+                    name: colText(stmt, 1),
+                    description: colText(stmt, 2),
+                    characterIds: Self.decodeStringList(colText(stmt, 3)),
+                    createdAt: sqlite3_column_int64(stmt, 4),
+                    updatedAt: sqlite3_column_int64(stmt, 5)
                 )
-            }
+            )
         }
         return out
     }
@@ -453,37 +471,39 @@ final class KnowledgeDatabase: @unchecked Sendable {
     func loadAllWorldbookEntriesByGroup() -> [String: [WorldbookEntry]] {
         lock.lock()
         defer { lock.unlock() }
-        try? openLocked()
-        guard let db else { return [:] }
+        do {
+            try openLocked()
+            guard let db else { return [:] }
+            return try loadAllWorldbookEntriesByGroupLocked(KnowledgeWriteTransaction(db: db))
+        } catch { return [:] }
+    }
+
+    private func loadAllWorldbookEntriesByGroupLocked(_ tx: KnowledgeWriteTransaction) throws -> [String: [WorldbookEntry]] {
         var map: [String: [WorldbookEntry]] = [:]
-        var stmt: OpaquePointer?
         let sql = """
             SELECT id, group_id, title, category, content, keywords_json, activation_mode, visibility_scope,
                    allowed_character_ids_json, priority, enabled, created_at, updated_at
             FROM worldbook_entries
             ORDER BY priority DESC, updated_at DESC
             """
-        if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt {
-            defer { sqlite3_finalize(stmt) }
-            while sqlite3_step(stmt) == SQLITE_ROW {
-                let gid = colText(stmt, 1)
-                let entry = WorldbookEntry(
-                    id: colText(stmt, 0),
-                    groupId: gid,
-                    title: colText(stmt, 2),
-                    category: colText(stmt, 3).nonEmptyFallback("设定"),
-                    content: colText(stmt, 4),
-                    keywords: Self.decodeStringList(colText(stmt, 5)),
-                    activationMode: LoreActivationMode.fromKey(colText(stmt, 6)),
-                    visibilityScope: LoreVisibilityScope.fromKey(colText(stmt, 7)),
-                    allowedCharacterIds: Self.decodeStringList(colText(stmt, 8)),
-                    priority: Int(sqlite3_column_int(stmt, 9)),
-                    enabled: sqlite3_column_int(stmt, 10) != 0,
-                    createdAt: sqlite3_column_int64(stmt, 11),
-                    updatedAt: sqlite3_column_int64(stmt, 12)
-                )
-                map[gid, default: []].append(entry)
-            }
+        try tx.rows(sql, []) { stmt in
+            let gid = colText(stmt, 1)
+            let entry = WorldbookEntry(
+                id: colText(stmt, 0),
+                groupId: gid,
+                title: colText(stmt, 2),
+                category: colText(stmt, 3).nonEmptyFallback("设定"),
+                content: colText(stmt, 4),
+                keywords: Self.decodeStringList(colText(stmt, 5)),
+                activationMode: LoreActivationMode.fromKey(colText(stmt, 6)),
+                visibilityScope: LoreVisibilityScope.fromKey(colText(stmt, 7)),
+                allowedCharacterIds: Self.decodeStringList(colText(stmt, 8)),
+                priority: Int(sqlite3_column_int(stmt, 9)),
+                enabled: sqlite3_column_int(stmt, 10) != 0,
+                createdAt: sqlite3_column_int64(stmt, 11),
+                updatedAt: sqlite3_column_int64(stmt, 12)
+            )
+            map[gid, default: []].append(entry)
         }
         return map
     }
@@ -617,6 +637,7 @@ final class KnowledgeDatabase: @unchecked Sendable {
                 try tx.run("DELETE FROM message_character_calls WHERE session_id = ?", [.text(id)])
             }
         }
+        reclaimAvatars()
     }
 
     func loadCharacterCalls(sessionId: String) -> [String: [CharacterInvocationRecord]] {
@@ -683,20 +704,48 @@ final class KnowledgeDatabase: @unchecked Sendable {
         }
     }
 
-    func importStudioPackage(_ payload: StudioPackagePayload, overrideGroupId: String? = nil) throws {
+    private func studioSnapshotLocked(_ tx: KnowledgeWriteTransaction) throws -> StudioPackagePayload {
+        StudioPackagePayload(
+            groups: try loadAllCreationGroupsLocked(tx),
+            characters: try loadAllCharactersLocked(tx),
+            worldbook: try loadAllWorldbookEntriesByGroupLocked(tx).values.flatMap { $0 }
+        )
+    }
+
+    @discardableResult
+    func importStudioPackage(_ payload: StudioPackagePayload, overrideGroupId: String? = nil) throws -> StudioWriteResult {
+        try writeStudioPackage(payload, target: overrideGroupId, editing: false)
+    }
+
+    func saveCharacterEdit(_ payload: StudioPackagePayload, target: String?) throws -> StudioWriteResult {
+        try writeStudioPackage(payload, target: target, editing: true)
+    }
+
+    private func writeStudioPackage(_ payload: StudioPackagePayload, target: String?, editing: Bool) throws -> StudioWriteResult {
+        var result: StudioWriteResult?
         try transaction { tx in
-            for card in payload.characters { try upsertCharacterLocked(card, syncMemories: true, tx: tx) }
-            let groups = payload.uniqueGroups
-            for var group in groups {
-                if let overrideGroupId, groups.count == 1 { group.id = overrideGroupId }
-                try upsertGroupLocked(group, tx: tx)
+            let local = try studioSnapshotLocked(tx)
+            let changes: StudioPackagePayload
+            let resolved: StudioPackagePayload
+            if editing {
+                changes = try StudioImportPlan.localEdit(payload, target: target, local: local)
+                resolved = changes
+            } else {
+                var reserved = Set<String>()
+                try tx.rows("SELECT id FROM character_memories", []) { reserved.insert(colText($0, 0)) }
+                let plan = try StudioImportPlan(payload, target: target, local: local, reservedMemoryIDs: reserved)
+                changes = plan.changes
+                resolved = plan.resolved
             }
-            let targetId = groups.count <= 1 ? (overrideGroupId ?? groups.first?.id) : nil
-            for var entry in payload.worldbook {
-                if let targetId { entry.groupId = targetId }
-                try upsertWorldbookLocked(entry, tx: tx)
-            }
+            for card in changes.characters { try upsertCharacterLocked(card, syncMemories: true, tx: tx) }
+            for group in changes.groups { try upsertGroupLocked(group, tx: tx) }
+            for entry in changes.worldbook { try upsertWorldbookLocked(entry, tx: tx) }
+            // A failed snapshot read must roll back rather than publish an empty library.
+            result = StudioWriteResult(resolved: resolved, snapshot: try studioSnapshotLocked(tx))
         }
+        guard let result else { throw KnowledgeWriteError(code: SQLITE_ABORT) }
+        if editing { reclaimAvatars() }
+        return result
     }
 
     // MARK: - 3-Tier Lightweight Local Knowledge Engine (<2ms, FTS4 + Lorebook + Information Fog)
@@ -809,7 +858,7 @@ final class KnowledgeDatabase: @unchecked Sendable {
             if !remainingLore.isEmpty || !unpinnedMems.isEmpty {
                 ftsCandidates = queryFtsCandidates(
                     rawQueryText: queryText,
-                    groupId: remainingLore.isEmpty ? nil : groupEntries.first?.groupId,
+                    groupIds: Set(remainingLore.map(\.groupId)),
                     characterId: unpinnedMems.isEmpty ? nil : forCharacter?.id
                 )
             } else {
@@ -905,8 +954,8 @@ final class KnowledgeDatabase: @unchecked Sendable {
                    [.text(kind), .text(entityId)])
     }
 
-    private func queryFtsCandidates(rawQueryText: String, groupId: String?, characterId: String?) -> (Set<String>, Set<String>) {
-        guard groupId != nil || characterId != nil else { return ([], []) }
+    func queryFtsCandidates(rawQueryText: String, groupIds: Set<String>, characterId: String?) -> (Set<String>, Set<String>) {
+        guard !groupIds.isEmpty || characterId != nil else { return ([], []) }
         let sample = rawQueryText.count > 300 ? String(rawQueryText.prefix(300)) : rawQueryText
         let tokStr = SearchTokenizer.tokenizeForIndex(sample)
         var ftsTokens: [String] = []
@@ -928,28 +977,28 @@ final class KnowledgeDatabase: @unchecked Sendable {
 
         var loreHits = Set<String>()
         var memHits = Set<String>()
-        var stmt: OpaquePointer?
+        let tx = KnowledgeWriteTransaction(db: db)
         let sql = """
-            SELECT d.doc_kind, d.entity_id, d.owner_id
+            SELECT d.entity_id
             FROM knowledge_fts f
             JOIN knowledge_fts_docs d ON d.doc_id = f.docid
-            WHERE f.tokens MATCH ? AND d.active = 1
+            WHERE f.tokens MATCH ? AND d.active = 1 AND d.doc_kind = ? AND d.owner_id = ?
             LIMIT 96
             """
-        if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt {
-            defer { sqlite3_finalize(stmt) }
-            bindText(stmt, 1, matchExpr)
-            while sqlite3_step(stmt) == SQLITE_ROW {
-                let kind = colText(stmt, 0)
-                let eid = colText(stmt, 1)
-                let oid = colText(stmt, 2)
-                if kind == Self.kindLore && oid == groupId {
-                    loreHits.insert(eid)
-                } else if kind == Self.kindMemory && oid == characterId {
-                    memHits.insert(eid)
+        // Independent candidate windows keep other projects and characters
+        // out of each owner's quota. Scoring still sees the full visible set.
+        do {
+            for groupId in groupIds {
+                try tx.rows(sql, [.text(matchExpr), .text(Self.kindLore), .text(groupId)]) {
+                    loreHits.insert(colText($0, 0))
                 }
             }
-        }
+            if let characterId {
+                try tx.rows(sql, [.text(matchExpr), .text(Self.kindMemory), .text(characterId)]) {
+                    memHits.insert(colText($0, 0))
+                }
+            }
+        } catch { return ([], []) }
         return (loreHits, memHits)
     }
 
@@ -1005,13 +1054,7 @@ final class KnowledgeDatabase: @unchecked Sendable {
     ) -> [(T, Double)] {
         guard !docs.isEmpty, !terms.isEmpty else { return [] }
         let totalN = docs.count
-        let pool: [T]
-        if totalN > 24 && !ftsBoostIds.isEmpty {
-            let narrowed = docs.filter { ftsBoostIds.contains(idOf($0)) }
-            pool = narrowed.isEmpty ? docs : narrowed
-        } else {
-            pool = docs
-        }
+        let pool = docs
         let m = pool.count
         let lowerTexts: [NSString] = pool.map { textOf($0).lowercased() as NSString }
         var scores = [Double](repeating: 0.0, count: m)

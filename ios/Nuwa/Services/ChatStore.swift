@@ -2,331 +2,6 @@ import Foundation
 import SwiftUI
 import UIKit
 
-/// Created synchronously when the picker confirms a batch, before any iCloud
-/// transfer. The callbacks keep the original draft and provider for the batch.
-struct PhotoSelection: Sendable {
-    let receive: @MainActor @Sendable (Data, String, String?) async -> Void
-    let failed: @MainActor @Sendable (String) -> Void
-    let finish: @MainActor @Sendable () -> Void
-}
-
-/// Isolated per-session draft store so typing in the composer NEVER invalidates
-/// ChatView, MessageList, or SessionDrawerView (zero keystroke frame drops!).
-@MainActor
-final class DraftStore: ObservableObject {
-    @Published var drafts: [String: DraftEntry] = [:]
-    @Published var preparingSend = false
-    @Published private var fileReads: [UUID: String] = [:]
-
-    // Reserve the draft synchronously, before a provider read or local copy starts.
-    // Otherwise a quick Send can consume just the text while files are still being read.
-    func readFiles(for sessionId: UUID?, _ operation: @escaping @Sendable (UUID) async -> Void) {
-        let token = beginFileRead(for: sessionId)
-        Task.detached(priority: .userInitiated) {
-            await operation(token)
-            await self.finishFileRead(token)
-        }
-    }
-
-    func beginFileRead(for sessionId: UUID?) -> UUID {
-        let token = UUID()
-        fileReads[token] = key(for: sessionId)
-        return token
-    }
-
-    func isReading(_ token: UUID) -> Bool { fileReads[token] != nil }
-    func finishFileRead(_ token: UUID) { fileReads.removeValue(forKey: token) }
-    func hasPendingFiles(for sessionId: UUID?) -> Bool { fileReads.values.contains(key(for: sessionId)) }
-
-    func beginPhotoSelection(
-        for sessionId: UUID?,
-        onToast: @escaping (String) -> Void,
-        save: @escaping @MainActor (Data, String, String?) -> Task<Bool, Never>?
-    ) -> PhotoSelection {
-        let token = beginFileRead(for: sessionId)
-        let draftKey = key(for: sessionId)
-        let reject: @MainActor @Sendable (String) -> Void = { [self] name in
-            guard isReading(token) else { return }
-            let reason = "照片「\(name)」读取失败，请移除后重新选择"
-            var draft = draft(for: sessionId)
-            if draft.attachments.count < AttachmentStore.maxCount {
-                let file = FileAttachment(name: name, size: 0, isImage: true)
-                draft.attachments.append(DraftAttachment(id: file.id, file: file, status: .failed(reason)))
-                drafts[draftKey] = draft
-            }
-            onToast(reason)
-        }
-        return PhotoSelection(receive: { [self] data, name, assetId in
-            guard isReading(token) else { return }
-            if let assetId, draft(for: sessionId).attachments.contains(where: { $0.sourcePhotoAssetId == assetId }) {
-                return
-            }
-            guard let task = save(data, name, assetId), await task.value else {
-                if let assetId, draft(for: sessionId).attachments.contains(where: { $0.sourcePhotoAssetId == assetId }) {
-                    return
-                }
-                reject(name)
-                return
-            }
-        }, failed: reject, finish: { [self] in finishFileRead(token) })
-    }
-
-    func invalidateFileReads(for ids: Set<UUID>, clearAll: Bool) {
-        let removed = Set(ids.map(\.uuidString))
-        fileReads = fileReads.filter { !clearAll && !removed.contains($0.value) }
-    }
-
-    func restoreIfUnchanged(_ draft: DraftEntry, for sessionId: UUID) {
-        let draftKey = key(for: sessionId)
-        guard !hasPendingFiles(for: sessionId), (drafts[draftKey] ?? DraftEntry()) == DraftEntry() else { return }
-        drafts[draftKey] = draft
-    }
-
-    private func key(for sessionId: UUID?) -> String {
-        sessionId?.uuidString ?? "new"
-    }
-
-    func draft(for sessionId: UUID?) -> DraftEntry {
-        drafts[key(for: sessionId)] ?? DraftEntry()
-    }
-
-    func setText(_ text: String, for sessionId: UUID?) {
-        let k = key(for: sessionId)
-        var entry = drafts[k] ?? DraftEntry()
-        if entry.text == text { return }
-        entry.text = text
-        drafts[k] = entry
-    }
-
-    func canSend(for sessionId: UUID?, isBusy: Bool) -> Bool {
-        guard !isBusy, !preparingSend, !hasPendingFiles(for: sessionId) else { return false }
-        let d = draft(for: sessionId)
-        let hasText = !d.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let hasFiles = !d.attachments.isEmpty
-        guard hasText || hasFiles else { return false }
-        return d.attachments.allSatisfy { $0.status == .done }
-    }
-
-    func consumeDraft(for sessionId: UUID?) -> DraftEntry {
-        let k = key(for: sessionId)
-        let current = drafts[k] ?? DraftEntry()
-        drafts[k] = DraftEntry()
-        return current
-    }
-
-    func removeDraft(for sessionId: UUID?) {
-        let draftKey = key(for: sessionId)
-        fileReads = fileReads.filter { $0.value != draftKey }
-        drafts.removeValue(forKey: draftKey)
-    }
-
-    func clearAll() {
-        fileReads.removeAll()
-        drafts.removeAll()
-    }
-
-    @discardableResult
-    func addFile(
-        data: Data,
-        fileName: String,
-        isImage: Bool,
-        sourcePhotoAssetId: String? = nil,
-        selectedContext: AttachmentRequestContext? = nil,
-        for sessionId: UUID?,
-        settings: SettingsStore,
-        onToast: @escaping (String) -> Void
-    ) -> Task<Bool, Never>? {
-        let k = key(for: sessionId)
-        let entry = drafts[k] ?? DraftEntry()
-        guard entry.attachments.count < AttachmentStore.maxCount else {
-            onToast("上传文件最多支持 \(AttachmentStore.maxCount) 个")
-            return nil
-        }
-        let policy = AttachmentPolicy(settings: settings)
-        do {
-            try policy.validate(name: fileName, isImage: isImage, bytes: data.count)
-        } catch {
-            onToast(error.localizedDescription)
-            return nil
-        }
-
-        let isOpenAIMode = !settings.isUsingDeepSeekAccount && settings.effectiveProtocol == .openai
-        let openAICap = isOpenAIMode ? AIClient.openAIFileCapability(for: settings.effectiveBaseUrl) : .unknown
-        if isOpenAIMode && !isImage && openAICap == .unsupported && !AIClient.canInlineTextFile(name: fileName, size: data.count) {
-            onToast(AIClientError.openAIFilesUnsupported.localizedDescription)
-            return nil
-        }
-
-        let token = beginFileRead(for: sessionId)
-        let expectedContext = selectedContext ?? AttachmentRequestContext(settings: settings)
-        return Task.detached(priority: .userInitiated) {
-            do {
-                let file: FileAttachment = try autoreleasepool {
-                    let (saved, _) = try AttachmentStore.saveLocally(data: data, originalName: fileName, isImage: isImage)
-                    return saved
-                }
-                let added = await MainActor.run { () -> Bool in
-                    guard self.isReading(token) else { return false }
-                    defer { self.finishFileRead(token) }
-                    var current = self.drafts[k] ?? DraftEntry()
-                    guard current.attachments.count < AttachmentStore.maxCount else {
-                        onToast("上传文件最多支持 \(AttachmentStore.maxCount) 个")
-                        return false
-                    }
-                    let activePolicy = AttachmentPolicy(settings: settings)
-                    do { try activePolicy.validateForDelivery(name: file.name, isImage: file.isImage, bytes: file.size) }
-                    catch { onToast(error.localizedDescription); return false }
-                    let isOpenAIMode = !settings.isUsingDeepSeekAccount && settings.effectiveProtocol == .openai
-                    let openAICap = isOpenAIMode ? AIClient.openAIFileCapability(for: settings.effectiveBaseUrl) : .unknown
-                    if let assetId = sourcePhotoAssetId,
-                       current.attachments.contains(where: { $0.sourcePhotoAssetId == assetId }) {
-                        return false
-                    }
-                    guard AttachmentRequestContext(settings: settings) == expectedContext else {
-                        let reason = "当前渠道已改变，请确认后重试上传"
-                        current.attachments.append(DraftAttachment(id: file.id, file: file, status: .failed(reason), sourcePhotoAssetId: sourcePhotoAssetId))
-                        self.drafts[k] = current
-                        onToast(reason)
-                        return true
-                    }
-                    let isGeminiMode = !settings.isUsingDeepSeekAccount && settings.effectiveProtocol == .gemini
-                    // OpenAI / Gemini 模式下本地就绪判断：
-                    // - Gemini 原生协议通过 inlineData / 纯文本直传，不走 /files 上传；
-                    // - OpenAI 已确认不支持 /files 或未知端点的图片走本地内联。
-                    let shouldLocalReady = isGeminiMode || (isOpenAIMode && (
-                        openAICap == .unsupported || (openAICap == .unknown && isImage)
-                    ))
-                    if shouldLocalReady {
-                        current.attachments.append(DraftAttachment(id: file.id, file: file, status: .done, sourcePhotoAssetId: sourcePhotoAssetId))
-                        self.drafts[k] = current
-                    } else {
-                        current.attachments.append(DraftAttachment(id: file.id, file: file, status: .uploading, sourcePhotoAssetId: sourcePhotoAssetId))
-                        self.drafts[k] = current
-                        self.uploadAttachment(fileId: file.id, file: file, draftKey: k, settings: settings, onToast: onToast)
-                    }
-                    return true
-                }
-                if !added, let copy = AttachmentStore.localURL(for: file) {
-                    // Only a just-created UUID copy which was never published.
-                    try? FileManager.default.removeItem(at: copy)
-                }
-                return added
-            } catch {
-                await MainActor.run {
-                    self.finishFileRead(token)
-                    AppLogStore.shared.record(.error, source: "attachment.save", message: ClientDiagnostics.failure(error))
-                    onToast("读取附件失败：\(error.localizedDescription)")
-                }
-                return false
-            }
-        }
-    }
-
-    func retryAttachment(
-        fileId: String,
-        for sessionId: UUID?,
-        settings: SettingsStore,
-        onToast: @escaping (String) -> Void
-    ) {
-        let k = key(for: sessionId)
-        guard var entry = drafts[k],
-              let idx = entry.attachments.firstIndex(where: { $0.id == fileId })
-        else { return }
-        let file = entry.attachments[idx].file
-        do { try AttachmentPolicy(settings: settings).validateForDelivery(name: file.name, isImage: file.isImage, bytes: file.size) }
-        catch { onToast(error.localizedDescription); return }
-        guard let url = AttachmentStore.localURL(for: file), FileManager.default.isReadableFile(atPath: url.path) else {
-            onToast("附件「\(file.name)」原件不可用，请重新选择")
-            return
-        }
-        if !settings.isUsingDeepSeekAccount && settings.effectiveProtocol == .gemini {
-            entry.attachments[idx].status = .done
-            drafts[k] = entry
-            return
-        }
-        let isOpenAIMode = !settings.isUsingDeepSeekAccount && settings.effectiveProtocol == .openai
-        if isOpenAIMode {
-            // 用户手动重试时清空该端点的 unsupported 缓存，便于服务端刚上线 /files 时立即重探
-            if AIClient.openAIFileCapability(for: settings.effectiveBaseUrl) == .unsupported {
-                AIClient.clearOpenAIFileCapability(for: settings.effectiveBaseUrl)
-            }
-        }
-        entry.attachments[idx].status = .uploading
-        drafts[k] = entry
-        uploadAttachment(fileId: fileId, file: file, draftKey: k, settings: settings, onToast: onToast)
-    }
-
-    func removeAttachment(fileId: String, for sessionId: UUID?) {
-        let k = key(for: sessionId)
-        guard var entry = drafts[k] else { return }
-        entry.attachments.removeAll { $0.id == fileId }
-        drafts[k] = entry
-    }
-
-    private func uploadAttachment(
-        fileId: String,
-        file: FileAttachment,
-        draftKey k: String,
-        settings: SettingsStore,
-        onToast: @escaping (String) -> Void
-    ) {
-        let secret = settings.activeSecret
-        let useAccount = settings.isUsingDeepSeekAccount
-        let apiProtocol = settings.effectiveProtocol
-        let isOpenAIMode = !useAccount && apiProtocol == .openai
-        let baseUrl = settings.effectiveBaseUrl
-        let purpose = AttachmentStore.uploadPurpose(fileName: file.name, isImage: file.isImage)
-        let scope = AIClient.providerScope(apiProtocol: apiProtocol, useAccount: useAccount, baseUrl: baseUrl, secret: secret)
-        let localURL = AttachmentStore.localURL(for: file)
-
-        Task {
-            do {
-                let serverId = try await AIClient.uploadFile(
-                    fileURL: localURL,
-                    fileName: file.name,
-                    mimeType: file.mimeType,
-                    purpose: purpose,
-                    secret: secret,
-                    useAccount: useAccount,
-                    baseUrl: baseUrl,
-                    apiProtocol: apiProtocol
-                )
-                guard var entry = drafts[k],
-                      let idx = entry.attachments.firstIndex(where: { $0.id == fileId })
-                else { return }
-                entry.attachments[idx].file.serverId = serverId
-                entry.attachments[idx].file.serverIdScope = scope
-                entry.attachments[idx].status = .done
-                drafts[k] = entry
-            } catch {
-                guard var entry = drafts[k],
-                      let idx = entry.attachments.firstIndex(where: { $0.id == fileId })
-                else { return }
-                if isOpenAIMode && AIClient.isOpenAIFilesEndpointUnsupportedError(error) {
-                    AIClient.setOpenAIFileCapability(.unsupported, for: baseUrl)
-                    if file.isImage || AIClient.canInlineTextFile(name: file.name, size: file.size) {
-                        entry.attachments[idx].file.serverId = nil
-                        entry.attachments[idx].file.serverIdScope = nil
-                        entry.attachments[idx].status = .done
-                        drafts[k] = entry
-                        return
-                    }
-                    let msg = AIClientError.openAIFilesUnsupported.localizedDescription
-                    entry.attachments[idx].status = .failed(msg)
-                    drafts[k] = entry
-                    onToast(msg)
-                    return
-                }
-                entry.attachments[idx].status = .failed(error.localizedDescription)
-                drafts[k] = entry
-                let desc = error.localizedDescription
-                AppLogStore.shared.record(.error, source: "attachment.upload", message: ClientDiagnostics.failure(error))
-                onToast(desc.hasPrefix("附件上传失败") || desc.hasPrefix("上传失败") ? desc : "附件上传失败：\(desc)")
-            }
-        }
-    }
-}
-
 /// Lightweight sidebar metadata (mirrors Android SessionSummary) — NEVER changes during streaming deltas!
 struct SessionSummaryItem: Identifiable, Equatable, Sendable {
     let id: UUID
@@ -628,6 +303,7 @@ final class ChatStore: ObservableObject {
     @Published private(set) var activeSessionId: UUID? {
         didSet {
             guard oldValue != activeSessionId else { return }
+            draftStore.invalidateVoiceInput()
             cachedActiveIndex = nil
             loadActiveSessionIfNeeded()
             if let sid = activeSessionId {
@@ -673,6 +349,7 @@ final class ChatStore: ObservableObject {
     private var materializeLiveReply: (@MainActor () -> ChatMessage)?
     private var pendingHistoryCleanup: [HistoryCleanup] = []
     private var cleaningHistory = false
+    private var discardedDraftFiles = Set<String>()
     private var deletingHistory = false
     private var queuedDeletions = Set<UUID>()
     private var streamingAssistantId: UUID?
@@ -684,6 +361,8 @@ final class ChatStore: ObservableObject {
     private var saveRetryAttempt = 0
     private var walNeedsCheckpoint = false
     private var lastIcloudBackupAt: Date?
+    private var cloudBackupTask: Task<Bool, Never>?
+    private var cloudBackupGeneration = UUID()
     private var manuallyRenamedSessions: Set<UUID> = []
     private var pendingSettingsSessionId: UUID?
     private var sessionsRequiring1M: Set<UUID> = []
@@ -694,6 +373,7 @@ final class ChatStore: ObservableObject {
     private var consumingPendingMigration = false
     private var pendingAutoImports: [IncomingFileRequest] = []
     private var consumedShareTokens = Set<String>()
+    private var processingShareImport = false
     private var committingImport = false
     private var saveDeferredByImport = false
     private var timelineCache: [UUID: ActiveTimeline] = [:]
@@ -725,6 +405,11 @@ final class ChatStore: ObservableObject {
 
     init() {
         studioStore.onWriteFailure = { [weak self] message in self?.showToast(message) }
+        draftStore.onDiscardFiles = { [weak self] names in
+            guard let self, !NuwaUITestMode.isStressTestEnabled else { return }
+            self.discardedDraftFiles.formUnion(names)
+            if self.historyLoaded { Task { await self.retryHistoryCleanup() } }
+        }
         loadRejectedHistoryImages()
         loadAsync()
     }
@@ -791,7 +476,7 @@ final class ChatStore: ObservableObject {
     }
 
     func handleForegroundActive() {
-        if historyLoaded, !pendingHistoryCleanup.isEmpty {
+        if historyLoaded, !pendingHistoryCleanup.isEmpty || !discardedDraftFiles.isEmpty {
             Task { await retryHistoryCleanup() }
         }
         if activeKeepAliveCount > 0 {
@@ -1335,13 +1020,11 @@ final class ChatStore: ObservableObject {
         let draftsBefore = draftStore.drafts
         let targetURL = Self.storageURL
         var names = Set<String>()
-        if clearAll {
-            for session in sessions where session.hasLoadedMessages {
-                for message in session.messages { names.formUnion(message.files.compactMap(\.localFileName)) }
-            }
-            for draft in draftsBefore.values {
-                names.formUnion(draft.attachments.compactMap { $0.file.localFileName })
-            }
+        for session in sessions where session.hasLoadedMessages && (clearAll || ids.contains(session.id)) {
+            for message in session.messages { names.formUnion(message.files.compactMap(\.localFileName)) }
+        }
+        for (key, draft) in draftsBefore where clearAll || UUID(uuidString: key).map(ids.contains) == true {
+            names.formUnion(draft.attachments.compactMap { $0.file.localFileName })
         }
         let localNames = names
         Task { @MainActor in
@@ -1416,28 +1099,44 @@ final class ChatStore: ObservableObject {
         defer { cleaningHistory = false }
         let url = Self.storageURL
         let index = searchIndex
-        while let work = pendingHistoryCleanup.first {
+        while !pendingHistoryCleanup.isEmpty || !discardedDraftFiles.isEmpty {
+            if !discardedDraftFiles.isEmpty {
+                let discarded = discardedDraftFiles
+                discardedDraftFiles.removeAll()
+                do {
+                    let cleanup = try await onPersistenceQueue {
+                        try $0.commitDeletion(sessionIDs: [], clearAll: false, localFileNames: discarded, legacyURL: url)
+                    }
+                    pendingHistoryCleanup.append(cleanup)
+                } catch {
+                    discardedDraftFiles.formUnion(discarded)
+                    showToast("草稿附件待清理，存储恢复后将重试")
+                    return
+                }
+            }
+            guard let work = pendingHistoryCleanup.first else { break }
             let removed = work.sessionIDs.subtracting(sessions.map(\.id))
             let clearAll = work.clearAll && sessions.isEmpty
             var remaining: [String] = []
-            do { try await studioStore.removePersistedSessions(removed, clearAll: clearAll) }
-            catch { remaining.append("角色记录") }
-            do {
-                try await Task.detached(priority: .utility) {
-                    try index.removeCommittedSessions(removed, clearAll: clearAll)
-                }.value
-            } catch { remaining.append("搜索索引") }
-            if !work.localFileNames.isEmpty {
-                var keep = Set(draftStore.drafts.values.flatMap { $0.attachments.compactMap { $0.file.localFileName } })
-                for session in sessions where session.hasLoadedMessages {
-                    for message in session.messages { keep.formUnion(message.files.compactMap(\.localFileName)) }
-                }
+            if clearAll || !removed.isEmpty {
+                do { try await studioStore.removePersistedSessions(removed, clearAll: clearAll) }
+                catch { remaining.append("角色记录") }
                 do {
-                    // A later import can have reused a name while cleanup was pending.
-                    // Include evicted sessions, which only have metadata in memory.
-                    if sessions.contains(where: { !$0.hasLoadedMessages }) {
-                        let persisted = try await onPersistenceQueue { try $0.referencedLocalFiles(legacyURL: url) }
-                        keep.formUnion(persisted)
+                    try await Task.detached(priority: .utility) {
+                        try index.removeCommittedSessions(removed, clearAll: clearAll)
+                    }.value
+                } catch { remaining.append("搜索索引") }
+            }
+            if !work.localFileNames.isEmpty {
+                do {
+                    // A later import, branch, draft or unsaved edit can reuse the
+                    // same file. Read disk first, then snapshot current live state.
+                    var keep = try await onPersistenceQueue { try $0.referencedLocalFiles(legacyURL: url) }
+                    for draft in draftStore.drafts.values {
+                        keep.formUnion(draft.attachments.compactMap { $0.file.localFileName })
+                    }
+                    for session in sessions where session.hasLoadedMessages {
+                        for message in session.messages { keep.formUnion(message.files.compactMap(\.localFileName)) }
                     }
                     let retained = keep
                     try await Task.detached(priority: .utility) {
@@ -1453,7 +1152,8 @@ final class ChatStore: ObservableObject {
                     continue
                 } catch { remaining.append("清理状态") }
             }
-            showToast("对话已删除，\(remaining.joined(separator: "、"))待清理，将在下次打开时重试")
+            let prefix = work.sessionIDs.isEmpty && !work.clearAll ? "" : "对话已删除，"
+            showToast("\(prefix)\(remaining.joined(separator: "、"))待清理，将在下次打开时重试")
             return
         }
     }
@@ -2078,7 +1778,7 @@ final class ChatStore: ObservableObject {
                             let currentSession = sessions.first(where: { $0.id == sessionId })
                             let initialCompactions = currentSession?.compactions
                             let isCharBound = studioStore.bindingsBySessionId[sessionId.uuidString]?.mode == .characterChat
-                            let autoCompactEnabled = isCharBound || (settings.autoCompactEnabled && currentSession?.autoCompact == true)
+                            let autoCompactEnabled = settings.shouldAutoCompact(currentSession)
                             if autoCompactEnabled,
                                ContextCompaction.selectCompactionTarget(
                                    visibleMessages: prepared.history,
@@ -2341,8 +2041,7 @@ final class ChatStore: ObservableObject {
                     var pendingTitle: String?
                     var blockIndexMap: [Int: Int] = [:]
                     var liveBlockTexts: [Int: String] = [:]
-                    var liveContentBuffer = draft.content
-                    var liveReasoningBuffer = draft.reasoning
+                    var liveText = ReplyTextBuffer(content: draft.content, reasoning: draft.reasoning)
                     // Adaptive smooth display buffers: prevent bursty SSE jumps while keeping O(1) append cost.
                     var displayedContentBuffer = draft.content
                     var displayedReasoningBuffer = draft.reasoning
@@ -2352,14 +2051,14 @@ final class ChatStore: ObservableObject {
                     var pendingBlockQueues: [Int: String] = [:]
                     var lastThinkingElapsedUptime: TimeInterval = 0
                     var lastCheckpointUptime = ProcessInfo.processInfo.systemUptime
-                    var lastCheckpointChars = liveContentBuffer.count + liveReasoningBuffer.count
+                    var lastCheckpointChars = liveText.content.count + liveText.reasoning.count
                     var pendingFlush: Task<Void, Never>?
                     defer { pendingFlush?.cancel() }
 
                     @MainActor
                     func materializeDraft() -> ChatMessage {
-                        draft.content = liveContentBuffer
-                        draft.reasoning = liveReasoningBuffer
+                        draft.content = liveText.content
+                        draft.reasoning = liveText.reasoning
                         for (localIdx, bufferedText) in liveBlockTexts where localIdx < draft.blocks.count {
                             switch draft.blocks[localIdx] {
                             case .text(let id, _, let cites, let isTemplate):
@@ -2409,8 +2108,8 @@ final class ChatStore: ObservableObject {
                     func publishDisplayStep(flushAll: Bool = false) {
                         guard generationID == generation else { return }
                         if flushAll {
-                            displayedContentBuffer = liveContentBuffer
-                            displayedReasoningBuffer = liveReasoningBuffer
+                            displayedContentBuffer = liveText.content
+                            displayedReasoningBuffer = liveText.reasoning
                             displayedBlockTexts = liveBlockTexts
                             pendingContentQueue.removeAll(keepingCapacity: false)
                             pendingReasoningQueue.removeAll(keepingCapacity: false)
@@ -2501,11 +2200,14 @@ final class ChatStore: ObservableObject {
                                 let localIdx = draft.blocks.count
                                 blockIndexMap[streamIdx] = localIdx
                                 draft.blocks.append(block)
+                                liveText.begin(block)
                                 switch block {
                                 case .text(_, let initialText, _, _):
+                                    pendingContentQueue += initialText
                                     liveBlockTexts[localIdx] = initialText
                                     displayedBlockTexts[localIdx] = initialText
                                 case .thinking(_, let initialText, _, _, _, _):
+                                    pendingReasoningQueue += initialText
                                     liveBlockTexts[localIdx] = initialText
                                     displayedBlockTexts[localIdx] = initialText
                                 default:
@@ -2562,7 +2264,7 @@ final class ChatStore: ObservableObject {
                                     liveBlockTexts[localIdx, default: ""] += delta
                                     pendingBlockQueues[localIdx, default: ""] += delta
                                 }
-                                liveContentBuffer += delta
+                                liveText.content += delta
                                 pendingContentQueue += delta
 
                             case .thinkingDelta(let streamIdx, let delta):
@@ -2586,7 +2288,7 @@ final class ChatStore: ObservableObject {
                                         )
                                     }
                                 }
-                                liveReasoningBuffer += delta
+                                liveText.reasoning += delta
                                 pendingReasoningQueue += delta
 
                             case .signatureDelta(let streamIdx, let sigDelta):
@@ -2627,7 +2329,7 @@ final class ChatStore: ObservableObject {
                                             elapsedSeconds: elapsed
                                         )
                                         draft.thinkingSeconds = elapsed
-                                        displayedReasoningBuffer = liveReasoningBuffer
+                                        displayedReasoningBuffer = liveText.reasoning
                                         pendingReasoningQueue.removeAll(keepingCapacity: false)
                                         forceImmediateFlush = true
                                     case .text(let id, let existing, let cites, let isTemplate):
@@ -2637,7 +2339,7 @@ final class ChatStore: ObservableObject {
                                             citations: cites,
                                             isTemplate: isTemplate
                                         )
-                                        displayedContentBuffer = liveContentBuffer
+                                        displayedContentBuffer = liveText.content
                                         pendingContentQueue.removeAll(keepingCapacity: false)
                                         forceImmediateFlush = true
                                     default:
@@ -2686,7 +2388,7 @@ final class ChatStore: ObservableObject {
 
                             if receivedContent {
                                 let nowUptime = ProcessInfo.processInfo.systemUptime
-                                let totalChars = liveContentBuffer.count + liveReasoningBuffer.count
+                                let totalChars = liveText.content.count + liveText.reasoning.count
                                 let elapsedCkpt = nowUptime - lastCheckpointUptime
                                 let deltaChars = totalChars - lastCheckpointChars
                                 if elapsedCkpt >= 3.0 || (deltaChars >= 600 && elapsedCkpt >= 1.5) {
@@ -2992,6 +2694,17 @@ final class ChatStore: ObservableObject {
 
     // MARK: - Context Compaction (Auto Pre-Send + Manual Batch Catch-Up + Edit / Restore)
 
+    func cancelAllCompactions() {
+        for id in Array(compactionTasks.keys) { stopCompaction(id) }
+    }
+
+    func cancelProviderWork() {
+        draftStore.invalidateVoiceInput()
+        stopGenerating()
+        cancelAllCompactions()
+        studioStore.cancelMemoryExtraction()
+    }
+
     func stopCompaction(_ sessionId: UUID) {
         compactionTasks[sessionId]?.cancel()
     }
@@ -3070,7 +2783,8 @@ final class ChatStore: ObservableObject {
         settings: SettingsStore,
         historyOverride: [ChatMessage]? = nil,
         purgeDisabled: Bool = false,
-        retryFailedOnly: Bool = false
+        retryFailedOnly: Bool = false,
+        manualApproval: UUID? = nil
     ) async -> CompactionOutcome {
         guard compactionTasks[sessionId] == nil, !importingHistory else {
             return CompactionOutcome(status: .busy)
@@ -3080,9 +2794,9 @@ final class ChatStore: ObservableObject {
         else { return CompactionOutcome(status: .empty) }
 
         let visible = historyOverride ?? session.visibleMessages()
-        if source == .auto,
-           !settings.autoCompactEnabled || session.autoCompact != true {
-            return CompactionOutcome(status: .empty)
+        if source == .auto, !settings.shouldAutoCompact(session) { return CompactionOutcome(status: .empty) }
+        guard let authorization = SponsoredCompaction(settings: settings, source: source, manualApproval: manualApproval) else {
+            return CompactionOutcome(status: .failed, errorMessage: L10n.t("sponsoredCompactionNotice", locale: settings.locale))
         }
         let initialTargets: [CompactionTarget]
         if retryFailedOnly {
@@ -3104,7 +2818,6 @@ final class ChatStore: ObservableObject {
         let initialRevision = sessionRevisions[sessionId]
         let batchID = String(UUID().uuidString.prefix(8))
         let model = SettingsStore.rankAIModel
-        let compactionSecret = settings.activeRankAISecret
         let locale = settings.locale
 
         compactingProgress[sessionId] = CompactionProgress(done: 0, total: initialTargets.count)
@@ -3179,10 +2892,11 @@ final class ChatStore: ObservableObject {
                             for attempt in 0...2 {
                                 if Task.isCancelled { return (frozenTarget, .cancelled) }
                                 do {
+                                    guard await authorization.isAllowed(settings) else { return (frozenTarget, .cancelled) }
                                     let raw = try await AIClient.generateCompactionSummary(
                                         promptText: promptText,
                                         systemPrompt: systemPrompt,
-                                        secret: compactionSecret
+                                        authorization: authorization
                                     )
                                     let span = try ContextCompaction.validateSummary(
                                         raw, target: frozenTarget, source: source, model: model
@@ -3240,6 +2954,12 @@ final class ChatStore: ObservableObject {
 
                 for await (target, result) in group {
                     inFlight = max(0, inFlight - 1)
+                    guard authorization.isAllowed(settings) else {
+                        changedDuringRun = true
+                        circuitBroken = true
+                        group.cancelAll()
+                        continue
+                    }
                     switch result {
                     case .success(let span):
                         if target.startRoundNumber == 1 {
@@ -3380,6 +3100,21 @@ final class ChatStore: ObservableObject {
         } onCancel: {
             workerTask.cancel()
         }
+    }
+
+    func setAttachmentMemoryExcluded(
+        _ excluded: Bool, sessionID: UUID?, messageID: UUID, fileIndex: Int, fileID: String
+    ) {
+        guard let sessionID, activeSessionId == sessionID, !importingHistory, !isGenerating, !draftStore.preparingSend,
+              let s = sessions.firstIndex(where: { $0.id == sessionID }), sessions[s].hasLoadedMessages,
+              let m = sessions[s].messages.firstIndex(where: { $0.id == messageID && $0.role == .user }),
+              sessions[s].messages[m].files.indices.contains(fileIndex),
+              sessions[s].messages[m].files[fileIndex].id == fileID else { return }
+        stopCompaction(sessionID)
+        sessions[s].messages[m].files[fileIndex].excludeFromMemory = excluded ? true : nil
+        bumpSessionRevision(sessionID)
+        scheduleSave(immediate: true)
+        showToast(excluded ? "后续历史和压缩将跳过此附件，已经发送的内容和现有摘要会保留。" : "后续历史和压缩可再次使用此附件。")
     }
 
     func updateCompactionSummary(sessionId: UUID, spanId: UUID, summary: String, title: String? = nil) {
@@ -3806,14 +3541,14 @@ final class ChatStore: ObservableObject {
         }.value
     }
 
-    func exportAllSessionsZipURL() async throws -> URL {
+    func exportAllSessionsZipURL(includePrivateData: Bool = false) async throws -> URL {
         guard historyLoaded else { throw HistoryUnavailable() }
         let snapshot = persistenceSnapshot(sessions).sessions
         let url = Self.storageURL
         let fileName = DeepSeekZipExporter.defaultFileName()
         return try await Task.detached(priority: .userInitiated) {
             try ChatHistoryPersistence.withSessionLoader(legacyURL: url, consistentSnapshot: true) { read in
-                try DeepSeekZipExporter.writeTemporaryZipFile(fileName: fileName, sessions: snapshot) { record in
+                try DeepSeekZipExporter.writeTemporaryZipFile(fileName: fileName, sessions: snapshot, includePrivateData: includePrivateData) { record in
                     guard !record.hasLoadedMessages else { return record }
                     var session = try read(record.id)
                     session.applyMetadata(from: record)
@@ -3873,6 +3608,7 @@ final class ChatStore: ObservableObject {
 
         if let cardDraft = studioPayloadOrCard.1 {
             let avatarPath = cardDraft.avatarImageBytes.flatMap { CharacterStudioStore.saveAvatarImageData($0) }
+            defer { studioStore.discardStagedAvatars([avatarPath]) }
             let card = CharacterCard(
                 name: cardDraft.name,
                 aliases: cardDraft.aliases,
@@ -3984,13 +3720,8 @@ final class ChatStore: ObservableObject {
     /// Share Extension (including Row 1 Siri Share Suggestions) as well as direct `.zip`/`.json`/`.nuwa` file URLs.
     func handleIncomingURL(_ url: URL, settings: SettingsStore) {
         if url.scheme?.lowercased() == NuwaShareGroup.urlScheme {
-            if url.host?.lowercased() == "share",
-               let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
-               let token = components.queryItems?.first(where: { $0.name == "token" })?.value,
-               !token.isEmpty {
+            if let token = NuwaShareGroup.token(from: url) {
                 consumeAppGroupShare(token: token, settings: settings)
-            } else {
-                consumePendingAppGroupShares(settings: settings)
             }
             return
         }
@@ -4000,6 +3731,7 @@ final class ChatStore: ObservableObject {
     }
 
     func consumePendingAppGroupShares(settings: SettingsStore) {
+        guard historyLoaded, !processingShareImport, !importingHistory else { return }
         NuwaShareGroup.cleanupStaleInboxEntries()
         guard let inbox = NuwaShareGroup.shareInboxURL,
               let entries = try? FileManager.default.contentsOfDirectory(
@@ -4014,40 +3746,28 @@ final class ChatStore: ObservableObject {
             return d1.timeIntervalSinceReferenceDate < d2.timeIntervalSinceReferenceDate
         }
         for folder in sorted {
-            let manifestURL = NuwaShareGroup.manifestURL(in: folder)
-            guard FileManager.default.fileExists(atPath: manifestURL.path) else { continue }
+            if processingShareImport { break }
             consumeAppGroupShare(token: folder.lastPathComponent, settings: settings)
         }
     }
 
     private func consumeAppGroupShare(token: String, settings: SettingsStore) {
-        guard !consumedShareTokens.contains(token),
-              let folder = NuwaShareGroup.folderURL(forToken: token)
-        else { return }
-        let manifestURL = NuwaShareGroup.manifestURL(in: folder)
-        guard let data = try? Data(contentsOf: manifestURL),
-              let manifest = try? JSONDecoder().decode(NuwaShareGroup.HandoffManifest.self, from: data)
-        else {
-            try? FileManager.default.removeItem(at: folder)
-            return
-        }
+        guard historyLoaded, !processingShareImport, !importingHistory, !consumedShareTokens.contains(token),
+              let handoff = NuwaShareGroup.handoff(forToken: token) else { return }
+        let manifest = handoff.manifest
+        let fileURLs = handoff.files
         consumedShareTokens.insert(token)
         ShareSuggestionDonor.donateUsage(mode: manifest.mode)
-
-        let fileURLs = manifest.fileNames
-            .map { folder.appendingPathComponent($0) }
-            .filter { FileManager.default.fileExists(atPath: $0.path) }
 
         switch manifest.mode {
         case .import:
             if !fileURLs.isEmpty {
+                processingShareImport = true
                 Task { [weak self] in
-                    defer { try? FileManager.default.removeItem(at: folder) }
                     guard let self else { return }
-                    if !self.historyLoaded {
-                        for _ in 0..<40 where !self.historyLoaded {
-                            try? await Task.sleep(nanoseconds: 100_000_000)
-                        }
+                    defer {
+                        self.processingShareImport = false
+                        self.consumePendingAppGroupShares(settings: settings)
                     }
                     var totalAdded = 0
                     var totalUpdated = 0
@@ -4080,6 +3800,7 @@ final class ChatStore: ObservableObject {
                     )
                     let singleNuwa = fileURLs.count == 1
                         && fileURLs[0].pathExtension.lowercased() == NuwaShareTypes.sessionExtension
+                    if lastError == nil { NuwaShareGroup.removeHandoff(forToken: token) }
                     if combined.importedCount > 0 || lastError == nil {
                         if (singleNuwa || combined.importedCount == 1), let focusId = combined.focusSessionId {
                             self.activeSessionId = focusId
@@ -4090,11 +3811,16 @@ final class ChatStore: ObservableObject {
                     }
                 }
             } else if let text = manifest.text?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
-                try? FileManager.default.removeItem(at: folder)
+                processingShareImport = true
                 Task { [weak self] in
                     guard let self else { return }
+                    defer {
+                        self.processingShareImport = false
+                        self.consumePendingAppGroupShares(settings: settings)
+                    }
                     do {
                         let result = try await self.importFromLink(text)
+                        NuwaShareGroup.removeHandoff(forToken: token)
                         switch result {
                         case .share(let session):
                             self.showToast("已导入「\(session.title)」")
@@ -4106,14 +3832,14 @@ final class ChatStore: ObservableObject {
                     }
                 }
             } else {
-                try? FileManager.default.removeItem(at: folder)
+                NuwaShareGroup.removeHandoff(forToken: handoff.manifest.token)
                 showToast("未找到可导入的对话备份文件")
             }
 
         case .chat:
             shareToChatFocusToken += 1
             guard settings.hasActiveCredential else {
-                try? FileManager.default.removeItem(at: folder)
+                NuwaShareGroup.removeHandoff(forToken: handoff.manifest.token)
                 showToast("请先登录 DeepSeek 账号或配置 API Key 后再添加到对话")
                 return
             }
@@ -4126,7 +3852,7 @@ final class ChatStore: ObservableObject {
                 draftStore.setText(mergedText, for: targetSession)
             }
             guard !fileURLs.isEmpty else {
-                try? FileManager.default.removeItem(at: folder)
+                NuwaShareGroup.removeHandoff(forToken: handoff.manifest.token)
                 if !(manifest.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     showToast("已添加到当前对话")
                 }
@@ -4135,13 +3861,13 @@ final class ChatStore: ObservableObject {
             let currentCount = draftStore.draft(for: targetSession).attachments.count
             let remainingSlots = max(0, AttachmentStore.maxCount - currentCount)
             guard remainingSlots > 0 else {
-                try? FileManager.default.removeItem(at: folder)
+                NuwaShareGroup.removeHandoff(forToken: handoff.manifest.token)
                 showToast("上传文件最多支持 \(AttachmentStore.maxCount) 个")
                 return
             }
             let selection = AttachmentRequestContext(settings: settings)
             draftStore.readFiles(for: targetSession) { [weak self] token in
-                defer { try? FileManager.default.removeItem(at: folder) }
+                defer { NuwaShareGroup.removeHandoff(forToken: handoff.manifest.token) }
                 var added = 0
                 var skipped = 0
                 var hadZip = false
@@ -4180,7 +3906,7 @@ final class ChatStore: ObservableObject {
             if let first = fileURLs.first {
                 handleIncomingFileURL(first)
             }
-            try? FileManager.default.removeItem(at: folder)
+            NuwaShareGroup.removeHandoff(forToken: handoff.manifest.token)
         }
     }
 
@@ -4545,23 +4271,40 @@ final class ChatStore: ObservableObject {
         }
     }
 
+    func cancelCloudBackup() {
+        cloudBackupGeneration = UUID()
+        cloudBackupTask?.cancel()
+        cloudBackupTask = nil
+        lastIcloudBackupAt = nil
+    }
+
     func maybeAutoBackupToIcloud(settings: SettingsStore) {
-        guard settings.icloudAutoBackup, !sessions.isEmpty else { return }
-        if let last = lastIcloudBackupAt, Date().timeIntervalSince(last) < 3600 {
-            return
-        }
-        guard DeepSeekZipExporter.isIcloudAvailable() else { return }
+        guard settings.icloudAutoBackup, !sessions.isEmpty, historyLoaded, cloudBackupTask == nil else { return }
+        if let last = lastIcloudBackupAt, Date().timeIntervalSince(last) < 3600 { return }
         let snapshot = persistenceSnapshot(sessions).sessions
         let url = Self.storageURL
-        lastIcloudBackupAt = Date()
-        Task.detached(priority: .utility) {
-            _ = try? ChatHistoryPersistence.withSessionLoader(legacyURL: url, consistentSnapshot: true) { read in
+        let generation = UUID()
+        cloudBackupGeneration = generation
+        let writer = Task.detached(priority: .utility) {
+            (try? ChatHistoryPersistence.withSessionLoader(legacyURL: url, consistentSnapshot: true) { read in
                 DeepSeekZipExporter.writeIcloudSnapshotFile(sessions: snapshot) { record in
                     guard !record.hasLoadedMessages else { return record }
                     var session = try read(record.id)
                     session.applyMetadata(from: record)
                     return session
                 }
+            }) ?? false
+        }
+        cloudBackupTask = writer
+        Task { @MainActor [weak self] in
+            let success = await writer.value
+            guard let self, self.cloudBackupGeneration == generation else { return }
+            self.cloudBackupTask = nil
+            if success {
+                self.lastIcloudBackupAt = Date()
+            } else if settings.icloudAutoBackup {
+                settings.icloudAutoBackup = false
+                self.showToast("iCloud 快照未写入，已关闭自动备份。请检查云盘和可用空间，或保存本机备份。")
             }
         }
     }
@@ -4766,7 +4509,7 @@ final class ChatStore: ObservableObject {
                 }
 
                 merged[idx].title = Self.withBranchPrefix(existing.title, prefix: "N分支·")
-                let incomingBranched = ChatSession(
+                var incomingBranched = ChatSession(
                     id: branchID,
                     title: Self.withBranchPrefix(item.title, prefix: "D分支·"),
                     rootMessageId: item.rootMessageId,
@@ -4779,6 +4522,8 @@ final class ChatStore: ObservableObject {
                     isPinned: item.isPinned,
                     pinnedAt: item.pinnedAt
                 )
+                incomingBranched.archiveAutoCompact = item.archiveAutoCompact
+                incomingBranched.archiveCompactionsUpdatedAtMS = item.archiveCompactionsUpdatedAtMS
                 existingById[incomingBranched.id] = merged.count
                 merged.append(try staging?.append(incomingBranched) ?? incomingBranched)
                 branchedCount += 1

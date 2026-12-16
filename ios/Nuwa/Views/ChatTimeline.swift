@@ -20,7 +20,8 @@ struct ChatTimelineAppearance: Equatable {
     let searchBlinkMessageID: UUID?
     let searchBlinkToken: Int
     var characterModeKey: String? = nil
-    var invocationsRevision: Int = 0
+    var extractingMemoryCharacterId: String? = nil
+    var invocations: [String: [CharacterInvocationRecord]] = [:]
 }
 
 struct ChatTimeline<Row: View>: View {
@@ -571,7 +572,11 @@ private struct TimelineCollection<Row: View>: UIViewRepresentable {
                 searchBlinkToken: appearance.searchBlinkMessageID == id ? appearance.searchBlinkToken : 0,
                 colorScheme: input.colorScheme,
                 characterModeKey: appearance.characterModeKey,
-                invocationsRevision: appearance.invocationsRevision
+                replyState: TimelineReplyState(
+                    alwaysExpandThinking: appearance.alwaysExpandThinking,
+                    extractingMemoryCharacterId: appearance.extractingMemoryCharacterId,
+                    invocations: appearance.invocations[id.uuidString] ?? []
+                )
             )
             guard cell.key != key else { return false }
             cell.update(key: key, row: input.row(message))
@@ -753,7 +758,7 @@ private struct TimelineCellKey: Equatable {
     let searchBlinkToken: Int
     let colorScheme: ColorScheme
     let characterModeKey: String?
-    let invocationsRevision: Int
+    let replyState: TimelineReplyState
 }
 
 @MainActor

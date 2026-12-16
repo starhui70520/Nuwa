@@ -1,5 +1,6 @@
 import Foundation
 import SwiftUI
+import StoreKit
 
 struct AppUpdateResult: Codable, Equatable {
     let currentVersion: String
@@ -161,7 +162,11 @@ enum AppUpdateService {
     static func checkAppStoreUpdate() async throws -> AppUpdateResult {
         let current = currentVersion
         let build = buildNumber
-        guard let url = URL(string: "https://itunes.apple.com/lookup?bundleId=\(bundleIdentifier)&country=cn") else {
+        let currentStorefront = await Storefront.current
+        let region: String?
+        if #available(iOS 16.0, *) { region = Locale.current.region?.identifier }
+        else { region = Locale.current.regionCode }
+        guard let url = StorefrontLookup.url(bundleID: bundleIdentifier, storefront: currentStorefront?.countryCode, region: region) else {
             return AppUpdateResult(
                 currentVersion: current,
                 buildNumber: build,
@@ -174,7 +179,8 @@ enum AppUpdateService {
 
         var request = URLRequest(url: url)
         request.cachePolicy = .reloadIgnoringLocalCacheData
-        let (data, _) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
 
         struct LookupResponse: Decodable {
             struct Item: Decodable {
@@ -193,7 +199,7 @@ enum AppUpdateService {
                 buildNumber: build,
                 latestVersion: current,
                 hasUpdate: false,
-                releaseNotes: "当前通过 TestFlight 分发测试，可在 TestFlight 中获取最新测试版。",
+                releaseNotes: "当前商店未查到此应用。如使用 TestFlight，请到 TestFlight 检查更新。",
                 storeUrl: URL(string: "itms-beta://")
             )
         }

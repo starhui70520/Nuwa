@@ -253,6 +253,50 @@ final class HistoryGovernanceTests: XCTestCase {
         try tx.rows("SELECT COUNT(*) FROM child", []) { XCTAssertEqual(sqlite3_column_int($0, 0), 0) }
     }
 
+    func testSingleAndBatchRemovalCollectEvictedFilesOnlyAfterCommitAndProtectSharedCopies() throws {
+        let writer = ChatHistoryPersistence()
+        _ = try writer.load(legacyURL: historyURL)
+        func session(_ names: [String]) -> ChatSession {
+            let files = names.map { FileAttachment(name: $0, size: 1, isImage: false, localFileName: $0) }
+            return ChatSession(messages: [ChatMessage(role: .user, content: "q", files: files)])
+        }
+        let a = session(["a.pdf", "shared.pdf"]), b = session(["b.pdf", "shared.pdf"])
+        let c = session(["c.pdf"]), survivor = session(["kept.pdf"])
+        try writer.save([a, b, c, survivor], revisions: [:], legacyURL: historyURL)
+        for name in ["a.pdf", "b.pdf", "c.pdf", "shared.pdf", "kept.pdf", "draft.pdf"] {
+            try Data([1]).write(to: root.appendingPathComponent(name))
+        }
+        let sqlite = root.appendingPathComponent("sessions.sqlite3")
+        try sql("CREATE TRIGGER stop_cleanup BEFORE INSERT ON history_cleanup BEGIN SELECT RAISE(ABORT, 'test'); END;", at: sqlite)
+        XCTAssertThrowsError(try writer.commitDeletion(sessionIDs: [a.id], clearAll: false, localFileNames: [], legacyURL: historyURL))
+        XCTAssertEqual(try ChatHistoryPersistence().load(legacyURL: historyURL).count, 4)
+        try sql("DROP TRIGGER stop_cleanup", at: sqlite)
+        _ = try writer.commitDeletion(sessionIDs: [a.id], clearAll: false, localFileNames: ["draft.pdf"], legacyURL: historyURL)
+        let restart = ChatHistoryPersistence()
+        XCTAssertEqual(try restart.load(legacyURL: historyURL).count, 3)
+        let first = try XCTUnwrap(restart.pendingCleanup(legacyURL: historyURL).first)
+        XCTAssertEqual(first.localFileNames, ["a.pdf", "draft.pdf"])
+        try first.removeFiles(in: root, preserving: ["DRAFT.PDF"])
+        try restart.acknowledgeCleanup(first.id, legacyURL: historyURL)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("a.pdf").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: root.appendingPathComponent("shared.pdf").path))
+        _ = try restart.commitDeletion(sessionIDs: [b.id, c.id], clearAll: false, localFileNames: [], legacyURL: historyURL)
+        _ = try restart.commitDeletion(sessionIDs: [], clearAll: false, localFileNames: ["draft.pdf", "kept.pdf"], legacyURL: historyURL)
+        let reopened = ChatHistoryPersistence()
+        XCTAssertEqual(try reopened.load(legacyURL: historyURL).map(\.id), [survivor.id])
+        let pending = try reopened.pendingCleanup(legacyURL: historyURL)
+        XCTAssertEqual(pending.count, 2)
+        for job in pending {
+            try job.removeFiles(in: root, preserving: [])
+            try job.removeFiles(in: root, preserving: [])
+            try reopened.acknowledgeCleanup(job.id, legacyURL: historyURL)
+        }
+        for name in ["b.pdf", "c.pdf", "shared.pdf", "draft.pdf"] {
+            XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent(name).path))
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: root.appendingPathComponent("kept.pdf").path))
+    }
+
     func testHistoryDeletionCommitsBeforeCleaningFilesAndReplaysAfterRestart() throws {
         let db = ChatHistoryPersistence()
         _ = try db.load(legacyURL: historyURL)

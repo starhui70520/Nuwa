@@ -17,9 +17,7 @@ final class RecentPhotosStore: ObservableObject {
 
     private var assetsById: [String: PHAsset] = [:]
     private var activeRequestIds: [PHImageRequestID] = []
-    private var pendingThumbnails: [String: UIImage] = [:]
-    private var thumbnailFlushScheduled = false
-    private var loadGeneration = 0
+    private var batch = ThumbnailBatch<UIImage>()
 
     private func cancelPendingRequests() {
         guard !activeRequestIds.isEmpty else { return }
@@ -31,47 +29,32 @@ final class RecentPhotosStore: ObservableObject {
     }
 
     func purgeThumbnails() {
-        loadGeneration += 1
+        batch.restart()
         cancelPendingRequests()
-        pendingThumbnails.removeAll(keepingCapacity: false)
-        thumbnailFlushScheduled = false
+        isLoading = false
         thumbnails.removeAll(keepingCapacity: false)
     }
 
     private func enqueueThumbnail(_ image: UIImage, for assetId: String, generation: Int) {
-        guard generation == loadGeneration else { return }
-        pendingThumbnails[assetId] = image
-        guard !thumbnailFlushScheduled else { return }
-        thumbnailFlushScheduled = true
+        guard batch.enqueue(image, id: assetId, generation: generation) else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.035) { [weak self] in
-            guard let self else { return }
-            self.thumbnailFlushScheduled = false
-            guard generation == self.loadGeneration, !self.pendingThumbnails.isEmpty else {
-                self.pendingThumbnails.removeAll(keepingCapacity: false)
-                return
-            }
-            var merged = self.thumbnails
-            for (k, v) in self.pendingThumbnails {
-                merged[k] = v
-            }
-            self.pendingThumbnails.removeAll(keepingCapacity: false)
-            self.thumbnails = merged
+            guard let self, let updates = self.batch.drain(generation: generation) else { return }
+            self.thumbnails.merge(updates) { _, newest in newest }
         }
     }
 
     func loadRecentPhotos(limit: Int = 16) {
-        loadGeneration += 1
+        let gen = batch.restart()
         cancelPendingRequests()
-        pendingThumbnails.removeAll(keepingCapacity: false)
-        let gen = loadGeneration
         isLoading = true
         permissionDenied = false
 
         Task { [self] in
             let status = await requestPhotoPermissionIfNeeded()
-            guard gen == self.loadGeneration else { return }
+            guard gen == self.batch.generation else { return }
             guard status == .authorized || status == .limited else {
                 self.items = []
+                self.thumbnails = [:]
                 self.assetsById = [:]
                 self.permissionDenied = (status == .denied || status == .restricted)
                 self.isLoading = false
@@ -94,12 +77,13 @@ final class RecentPhotosStore: ObservableObject {
                 return list
             }.value
 
-            guard gen == self.loadGeneration else { return }
+            guard gen == self.batch.generation else { return }
             var map: [String: PHAsset] = [:]
             map.reserveCapacity(fetched.count)
             for pair in fetched {
                 map[pair.item.id] = pair.asset
             }
+            self.thumbnails = self.thumbnails.filter { map[$0.key] != nil }
             self.assetsById = map
             self.items = fetched.map(\.item)
             self.isLoading = false

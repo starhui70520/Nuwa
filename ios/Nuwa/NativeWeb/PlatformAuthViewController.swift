@@ -22,6 +22,7 @@ final class PlatformAuthViewController: UIViewController, WKNavigationDelegate {
     private var exchanging = false
     private var completed = false
     private var didReportResult = false
+    private var presentation = AuthPresentation()
     private var didSendCancel = false
     private var authTask: Task<Void, Never>?
 
@@ -167,6 +168,7 @@ final class PlatformAuthViewController: UIViewController, WKNavigationDelegate {
         headerWrap.addSubview(divider)
 
         let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
         let wv = WKWebView(frame: .zero, configuration: config)
         wv.backgroundColor = bgSurface
         wv.navigationDelegate = self
@@ -230,8 +232,13 @@ final class PlatformAuthViewController: UIViewController, WKNavigationDelegate {
                     wv.customUserAgent = cleaned
                 }
             }
-            self.startPkceInit()
+            if self.presentation.ready(prepared: true) { self.startPkceInit() }
         }
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        if !completed, presentation.ready(appeared: true) { startPkceInit() }
     }
 
     override func viewDidDisappear(_ animated: Bool) {
@@ -298,9 +305,9 @@ final class PlatformAuthViewController: UIViewController, WKNavigationDelegate {
         decidePolicyFor navigationAction: WKNavigationAction,
         decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
     ) {
-        guard let urlString = navigationAction.request.url?.absoluteString,
-              let redirect = redirectUri,
-              urlString.hasPrefix(redirect) else {
+        guard let url = navigationAction.request.url, let redirect = redirectUri.flatMap(URL.init(string:)),
+              url.scheme?.lowercased() == redirect.scheme?.lowercased(), url.host?.lowercased() == redirect.host?.lowercased(),
+              url.port == redirect.port, url.path == redirect.path, url.user == nil, url.password == nil else {
             decisionHandler(.allow)
             return
         }
@@ -308,7 +315,13 @@ final class PlatformAuthViewController: UIViewController, WKNavigationDelegate {
         if exchanging || completed {
             return
         }
-        let queryItems = URLComponents(string: urlString)?.queryItems ?? []
+        guard navigationAction.targetFrame?.isMainFrame != false else { return }
+        let queryItems = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        guard queryItems.filter({ $0.name == "state" }).count == 1,
+              queryItems.filter({ $0.name == "code" }).count == 1 else {
+            showToast("授权回调校验失败，请重试")
+            return
+        }
         let query = Dictionary(queryItems.map { ($0.name, $0.value ?? "") }, uniquingKeysWith: { _, latest in latest })
         guard query["state"] == state, let code = query["code"], !code.isEmpty else {
             showToast("授权回调校验失败，请重试")
@@ -459,10 +472,8 @@ final class PlatformAuthViewController: UIViewController, WKNavigationDelegate {
         teardownResources(sendCancelIfNeeded: token == nil)
         let callback = onResult
         onResult = nil
-        dismiss(animated: true) {
-            if shouldNotify {
-                callback?(token, label, error)
-            }
-        }
+        // SwiftUI owns dismissal. Report exactly once even when the sheet is
+        // still appearing or another UIKit transition is already under way.
+        if shouldNotify { callback?(token, label, error) }
     }
 }
