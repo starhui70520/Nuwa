@@ -5,14 +5,12 @@ import android.content.Intent
 import androidx.core.content.FileProvider
 import com.rankchord.nuwa.nativeapp.BuildConfig
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
-import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
-import java.io.FileOutputStream
-import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 
 data class AppUpdateInfo(
@@ -32,15 +30,17 @@ data class ReleaseHistoryItem(
 )
 
 class AppUpdateService(private val appContext: Context) {
+    @Volatile private var approvedPackage: AndroidUpdateIntegrity.Package? = null
+
     private val client by lazy {
-        OkHttpClient.Builder()
+        AndroidUpdateIntegrity.clientBuilder(download = false)
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(25, TimeUnit.SECONDS)
             .build()
     }
 
     private val downloadClient by lazy {
-        OkHttpClient.Builder()
+        AndroidUpdateIntegrity.clientBuilder(download = true)
             .connectTimeout(20, TimeUnit.SECONDS)
             .readTimeout(120, TimeUnit.SECONDS)
             .build()
@@ -50,20 +50,24 @@ class AppUpdateService(private val appContext: Context) {
         val current = normalizeVersion(BuildConfig.VERSION_NAME)
         val root = fetchPortalReleases()
         val latest = root.optJSONObject("latest")?.optJSONObject("android")
+            ?.takeIf { it.optBoolean("published", true) && it.optString("platform", "android") == "android" }
             ?: findFirstAndroidRelease(root.optJSONArray("releases"))
         if (latest == null) {
+            approvedPackage = null
             return@withContext AppUpdateInfo(current, current, false, "", PORTAL_BASE_URL, null)
         }
         val latestVer = normalizeVersion(latest.optString("version", current))
-        val id = latest.optString("id", "").trim()
-        val apkUrl = if (id.isNotEmpty()) "$PORTAL_BASE_URL/api/releases/${URLEncoder.encode(id, "UTF-8")}/download" else null
+        val hasUpdate = compareVersions(latestVer, current) > 0
+        // Older manifests can still link to the Portal. An install needs complete metadata.
+        val approved = if (hasUpdate) AndroidUpdateIntegrity.packageFor(latest, latestVer) else null
+        approvedPackage = approved
         AppUpdateInfo(
             currentVersion = current,
             latestVersion = latestVer,
-            hasUpdate = compareVersions(latestVer, current) > 0,
+            hasUpdate = hasUpdate,
             notes = latest.optString("changelog", "").trim(),
             releaseUrl = PORTAL_BASE_URL,
-            apkUrl = apkUrl,
+            apkUrl = approved?.url,
         )
     }
 
@@ -91,35 +95,35 @@ class AppUpdateService(private val appContext: Context) {
 
     suspend fun downloadAndInstallApk(apkUrl: String, version: String, onProgress: (Float) -> Unit) =
         withContext(Dispatchers.IO) {
-            val req = Request.Builder().url(apkUrl).get().build()
-            val dir = File(appContext.cacheDir, "updates").apply { mkdirs() }
-            val outFile = File(dir, "nuwa-$version.apk")
-            downloadClient.newCall(req).execute().use { res ->
-                if (!res.isSuccessful) throw IllegalStateException("下载安装包失败（HTTP ${res.code}）")
+            val expected = approvedPackage?.takeIf { it.matches(apkUrl, version) }
+                ?: throw IllegalStateException("更新信息已变更，请重新检查更新")
+            val req = Request.Builder().url(expected.url).header("Accept-Encoding", "identity").get().build()
+            val outFile = downloadClient.newCall(req).execute().use { res ->
+                AndroidUpdateIntegrity.checkResponse(
+                    res.code, res.request.url.isHttps, partial = res.header("Content-Range") != null,
+                )
                 val body = res.body ?: throw IllegalStateException("下载响应为空")
-                val total = body.contentLength()
-                var written = 0L
                 body.byteStream().use { input ->
-                    FileOutputStream(outFile).use { output ->
-                        val buf = ByteArray(16 * 1024)
-                        while (true) {
-                            val read = input.read(buf)
-                            if (read <= 0) break
-                            output.write(buf, 0, read)
-                            written += read
-                            if (total > 0) {
-                                onProgress((written.toFloat() / total.toFloat()).coerceIn(0f, 1f))
-                            }
-                        }
-                    }
+                    AndroidUpdateIntegrity.save(
+                        input, body.contentLength(), expected, File(appContext.cacheDir, "updates"),
+                        onProgress, checkActive = { ensureActive() },
+                    )
                 }
             }
-            val uri = FileProvider.getUriForFile(appContext, "${appContext.packageName}.fileprovider", outFile)
-            val intent = Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(uri, "application/vnd.android.package-archive")
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            try {
+                ensureActive()
+                check(approvedPackage == expected) { "更新信息已变更，请重新检查更新" }
+                val uri = FileProvider.getUriForFile(appContext, "${appContext.packageName}.fileprovider", outFile)
+                val intent = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(uri, "application/vnd.android.package-archive")
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                onProgress(1f)
+                appContext.startActivity(intent)
+            } catch (error: Throwable) {
+                outFile.delete()
+                throw error
             }
-            appContext.startActivity(intent)
         }
 
     private fun fetchPortalReleases(): JSONObject {
@@ -130,7 +134,7 @@ class AppUpdateService(private val appContext: Context) {
             .get()
             .build()
         client.newCall(req).execute().use { res ->
-            if (!res.isSuccessful) throw IllegalStateException("更新服务暂不可用（HTTP ${res.code}）")
+            AndroidUpdateIntegrity.checkResponse(res.code, res.request.url.isHttps)
             return JSONObject(res.body?.string().orEmpty())
         }
     }
@@ -150,16 +154,6 @@ class AppUpdateService(private val appContext: Context) {
 
         fun normalizeVersion(raw: String): String = raw.trim().removePrefix("v").removePrefix("V")
 
-        fun compareVersions(a: String, b: String): Int {
-            val pa = normalizeVersion(a).split(Regex("[^0-9]+")).filter { it.isNotEmpty() }.map { it.toIntOrNull() ?: 0 }
-            val pb = normalizeVersion(b).split(Regex("[^0-9]+")).filter { it.isNotEmpty() }.map { it.toIntOrNull() ?: 0 }
-            val len = maxOf(pa.size, pb.size)
-            for (i in 0 until len) {
-                val va = pa.getOrElse(i) { 0 }
-                val vb = pb.getOrElse(i) { 0 }
-                if (va != vb) return va.compareTo(vb)
-            }
-            return 0
-        }
+        fun compareVersions(a: String, b: String): Int = AndroidReleaseVersion.compare(a, b)
     }
 }

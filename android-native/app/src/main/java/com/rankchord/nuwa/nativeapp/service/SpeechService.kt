@@ -34,6 +34,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
@@ -42,12 +43,8 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
 import java.util.Locale
-import java.util.UUID
 import java.util.concurrent.TimeUnit
-import kotlin.math.sqrt
 
 data class SpeechUiState(
     val isRecording: Boolean = false,
@@ -74,14 +71,20 @@ class SpeechService(private val appContext: Context) {
     val state: StateFlow<SpeechUiState> = _state.asStateFlow()
 
     // TTS state
-    private var nativeTts: TextToSpeech? = null
+    private val nativeSpeech = NativeSpeechSession<TextToSpeech>(
+        stopEngine = { engine ->
+            runCatching { engine.setOnUtteranceProgressListener(null) }
+            engine.stop()
+        },
+        releaseEngine = { it.shutdown() },
+    )
     private var cloudTtsJob: Job? = null
     private val playback = SpeechPlayback<AudioTrack> { it.stop() }
 
     // ASR state
-    private var speechRecognizer: SpeechRecognizer? = null
-    private var audioRecord: AudioRecord? = null
-    private var pcmBuffer = ByteArrayOutputStream()
+    private val recognition = RecognitionSession<SpeechRecognizer>()
+    private val microphone = Mutex()
+    private var capture: PcmRecording? = null
     private var recordJob: Job? = null
     private var timerJob: Job? = null
     private var recordingCloudMode = false
@@ -90,7 +93,6 @@ class SpeechService(private val appContext: Context) {
     private var holdFingerDown = false
     private var activeOnTranscript: ((String) -> Unit)? = null
     private var activeOnError: ((String) -> Unit)? = null
-    private var activeSettings: AppSettings? = null
 
     fun detectSystemSpeechEngineLabel(): String {
         val os = OemSpeechHelper.getOsLabel()
@@ -136,7 +138,7 @@ class SpeechService(private val appContext: Context) {
         cloudTtsJob?.cancel()
         cloudTtsJob = null
         playback.stop()
-        runCatching { nativeTts?.stop() }
+        nativeSpeech.stop()
         if (_state.value.speakingMessageId != null) {
             _state.value = _state.value.copy(speakingMessageId = null)
         }
@@ -229,54 +231,71 @@ class SpeechService(private val appContext: Context) {
         val engines = OemSpeechHelper.getRankedTtsEngines(appContext, settings.locale.key)
         val preferredEngine = engines.firstOrNull { !it.isNullOrBlank() }
 
-        fun enqueueUtterance(tts: TextToSpeech) {
-            tts.language = targetLocale
-            OemSpeechHelper.selectBestVoice(tts, targetLocale, settings.ttsVoice.key)
-            tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                override fun onStart(utteranceId: String?) = Unit
-                override fun onDone(utteranceId: String?) {
-                    mainHandler.post {
-                        if (_state.value.speakingMessageId == messageId) {
-                            _state.value = _state.value.copy(speakingMessageId = null)
+        val queue = nativeSpeech.begin(text)
+
+        fun fail(reason: String = "系统朗读失败，请重试") {
+            if (nativeSpeech.current !== queue) return
+            nativeSpeech.shutdown()
+            _state.value = _state.value.copy(speakingMessageId = null)
+            onError(reason)
+        }
+
+        fun enqueue(tts: TextToSpeech) {
+            try {
+                tts.language = targetLocale
+                OemSpeechHelper.selectBestVoice(tts, targetLocale, settings.ttsVoice.key)
+                val listener = object : UtteranceProgressListener() {
+                    override fun onStart(utteranceId: String?) = Unit
+                    override fun onDone(utteranceId: String?) {
+                        mainHandler.post {
+                            if (nativeSpeech.completed(queue, utteranceId) && _state.value.speakingMessageId == messageId) {
+                                runCatching { tts.setOnUtteranceProgressListener(null) }
+                                _state.value = _state.value.copy(speakingMessageId = null)
+                            }
+                        }
+                    }
+
+                    @Deprecated("Deprecated in Java")
+                    override fun onError(utteranceId: String?) {
+                        if (queue.contains(utteranceId)) mainHandler.post { fail() }
+                    }
+
+                    override fun onStop(utteranceId: String?, interrupted: Boolean) {
+                        if (!queue.contains(utteranceId)) return
+                        mainHandler.post {
+                            if (nativeSpeech.current === queue) stopSpeaking()
                         }
                     }
                 }
-                @Deprecated("Deprecated in Java")
-                override fun onError(utteranceId: String?) {
-                    mainHandler.post {
-                        if (_state.value.speakingMessageId == messageId) {
-                            _state.value = _state.value.copy(speakingMessageId = null)
-                        }
-                    }
+                check(tts.setOnUtteranceProgressListener(listener) == TextToSpeech.SUCCESS)
+                queue.chunks.forEachIndexed { index, chunk ->
+                    val mode = if (index == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
+                    check(tts.speak(chunk, mode, null, queue.id(index)) == TextToSpeech.SUCCESS)
                 }
-            })
-            val chunks = text.chunked(1800)
-            chunks.forEachIndexed { idx, chunk ->
-                val mode = if (idx == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
-                val uid = if (idx == chunks.lastIndex) messageId else "${messageId}_$idx"
-                tts.speak(chunk, mode, null, uid)
+            } catch (_: Exception) {
+                fail()
             }
         }
 
-        val existing = nativeTts
-        if (existing != null) {
-            enqueueUtterance(existing)
+        nativeSpeech.ready?.let {
+            enqueue(it)
             return
         }
         val listener = TextToSpeech.OnInitListener { status ->
-            if (!scope.isActive || _state.value.speakingMessageId != messageId) return@OnInitListener
-            val tts = nativeTts
-            if (status == TextToSpeech.SUCCESS && tts != null) {
-                enqueueUtterance(tts)
-            } else {
-                _state.value = _state.value.copy(speakingMessageId = null)
-                onError("未找到可用的系统朗读引擎，请在系统语音设置中启用")
+            // Some OEM engines complete during construction. Defer until the engine is registered.
+            mainHandler.post {
+                if (!scope.isActive || nativeSpeech.current !== queue) return@post
+                val tts = if (status == TextToSpeech.SUCCESS) nativeSpeech.initialized(queue) else null
+                if (tts == null) fail("未找到可用的系统朗读引擎，请在系统语音设置中启用") else enqueue(tts)
             }
         }
-        nativeTts = if (preferredEngine != null) {
-            TextToSpeech(appContext, listener, preferredEngine)
-        } else {
-            TextToSpeech(appContext, listener)
+        try {
+            nativeSpeech.installing(
+                if (preferredEngine != null) TextToSpeech(appContext, listener, preferredEngine)
+                else TextToSpeech(appContext, listener),
+            )
+        } catch (_: Exception) {
+            fail()
         }
     }
 
@@ -290,7 +309,6 @@ class SpeechService(private val appContext: Context) {
     ) {
         if (!scope.isActive || _state.value.isRecording || _state.value.isTranscribing) return
         stopSpeaking()
-        activeSettings = settings
         activeOnTranscript = onTranscript
         activeOnError = onError
         latestPartialText = ""
@@ -309,7 +327,7 @@ class SpeechService(private val appContext: Context) {
         startTimer()
 
         if (recordingCloudMode) {
-            startCloudPcmRecord(onError)
+            startCloudPcmRecord(settings, onTranscript, onError)
         } else {
             startNativeRecognizer(settings, onTranscript, onError)
         }
@@ -339,30 +357,28 @@ class SpeechService(private val appContext: Context) {
         holdFingerDown = false
         if (!_state.value.isRecording) return
         timerJob?.cancel()
+        _state.value = _state.value.copy(isRecording = false, isTranscribing = true, audioLevel = 0f)
         if (recordingCloudMode) {
-            stopCloudRecordAndTranscribe()
-        } else {
-            _state.value = _state.value.copy(isRecording = false, isTranscribing = true, audioLevel = 0f)
-            if (speechRecognizer == null) {
-                val combined = combineHoldTranscript(latestPartialText)
-                _state.value = _state.value.copy(isTranscribing = false, isHoldToTalk = false, isHoldCanceling = false)
-                if (combined.isNotEmpty()) activeOnTranscript?.invoke(combined)
-                else activeOnError?.invoke("未检测到清晰语音")
-                return
-            }
-            runCatching { speechRecognizer?.stopListening() }
-            // Safety timeout in case recognizer never fires onResults
-            scope.launch {
-                delay(2200)
-                if (_state.value.isTranscribing) {
-                    val combined = combineHoldTranscript(latestPartialText)
-                    cleanupRecognizer()
-                    _state.value = _state.value.copy(isTranscribing = false, isHoldToTalk = false, isHoldCanceling = false)
-                    if (combined.isNotEmpty()) activeOnTranscript?.invoke(combined)
-                    else activeOnError?.invoke("未检测到清晰语音")
-                }
-            }
+            capture?.finish()
+            return
         }
+        val recognizer = recognition.current
+        if (recognizer == null) {
+            finishWithPartialTranscript()
+            return
+        }
+        recognition.waitForResults(scope) { finishWithPartialTranscript() }
+        runCatching { recognizer.stopListening() }
+    }
+
+    private fun finishWithPartialTranscript() {
+        val combined = combineHoldTranscript(latestPartialText)
+        val onTranscript = activeOnTranscript
+        val onError = activeOnError
+        cleanupRecognizer()
+        _state.value = _state.value.copy(isTranscribing = false, isHoldToTalk = false, isHoldCanceling = false)
+        if (combined.isNotEmpty()) onTranscript?.invoke(combined)
+        else onError?.invoke("未检测到清晰语音")
     }
 
     fun cancelRecording() {
@@ -370,13 +386,9 @@ class SpeechService(private val appContext: Context) {
         accumulatedHoldText = ""
         latestPartialText = ""
         timerJob?.cancel()
+        capture = null
         recordJob?.cancel()
-        runCatching {
-            audioRecord?.stop()
-            audioRecord?.release()
-        }
-        audioRecord = null
-        pcmBuffer.reset()
+        recordJob = null
         cleanupRecognizer()
         _state.value = _state.value.copy(
             isRecording = false,
@@ -415,83 +427,86 @@ class SpeechService(private val appContext: Context) {
     }
 
     @SuppressLint("MissingPermission")
-    private fun startCloudPcmRecord(onError: (String) -> Unit) {
+    private fun openMicrophone(): PcmSource {
         val sampleRate = 16_000
         val minBuf = AudioRecord.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
-        val rec = runCatching {
-            AudioRecord(
-                MediaRecorder.AudioSource.MIC,
-                sampleRate,
-                AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT,
-                maxOf(minBuf * 2, 4096),
-            )
-        }.getOrNull()
-        if (rec == null || rec.state != AudioRecord.STATE_INITIALIZED) {
-            rec?.release()
-            cancelRecording()
-            onError("无法启动麦克风录音，请确认已授予录音权限")
-            return
+        check(minBuf > 0)
+        val recorder = AudioRecord(
+            MediaRecorder.AudioSource.MIC,
+            sampleRate,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT,
+            maxOf(minBuf * 2, 4096),
+        )
+        return object : PcmSource {
+            override fun start() {
+                check(recorder.state == AudioRecord.STATE_INITIALIZED)
+                recorder.startRecording()
+                check(recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING)
+            }
+            override fun read(samples: ShortArray) =
+                recorder.read(samples, 0, samples.size, AudioRecord.READ_NON_BLOCKING)
+            override fun stop() = recorder.stop()
+            override fun release() = recorder.release()
         }
-        audioRecord = rec
-        pcmBuffer = ByteArrayOutputStream()
-        rec.startRecording()
+    }
+
+    private fun startCloudPcmRecord(
+        settings: AppSettings,
+        onTranscript: (String) -> Unit,
+        onError: (String) -> Unit,
+    ) {
+        val session = PcmRecording()
+        capture = session
         recordJob = scope.launch(Dispatchers.IO) {
-            val shortBuf = ShortArray(1024)
-            while (isActive && _state.value.isRecording) {
-                val read = rec.read(shortBuf, 0, shortBuf.size)
-                if (read > 0) {
-                    var sumSq = 0.0
-                    val bb = ByteBuffer.allocate(read * 2).order(ByteOrder.LITTLE_ENDIAN)
-                    for (i in 0 until read) {
-                        val s = shortBuf[i]
-                        bb.putShort(s)
-                        sumSq += s.toDouble() * s.toDouble()
+            var transcribing = false
+            try {
+                val pcm = session.capture(microphone, ::openMicrophone) { level ->
+                    withContext(Dispatchers.Main) {
+                        if (capture === session && _state.value.isRecording) {
+                            _state.value = _state.value.copy(audioLevel = level)
+                        }
                     }
-                    if (pcmBuffer.size() < 7_800_000) {
-                        pcmBuffer.write(bb.array())
+                }
+                currentCoroutineContext().ensureActive()
+                transcribing = true
+                val text = if (pcm.size >= 1600) uploadAsrWav(buildWav(pcm, 16_000), settings) else null
+                withContext(Dispatchers.Main) {
+                    if (capture !== session) return@withContext
+                    finishCloudRecording()
+                    if (text != null) {
+                        if (text.isNotBlank()) onTranscript(text) else onError("未识别到语音内容")
                     }
-                    val rms = sqrt(sumSq / read) / 16000.0
-                    val level = rms.toFloat().coerceIn(0.08f, 1.0f)
-                    _state.value = _state.value.copy(audioLevel = level)
+                }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (error: Exception) {
+                withContext(Dispatchers.Main) {
+                    if (capture !== session) return@withContext
+                    finishCloudRecording()
+                    onError(
+                        if (transcribing) error.message ?: "云端语音识别失败"
+                        else "无法启动麦克风录音，请确认已授予录音权限",
+                    )
                 }
             }
         }
     }
 
-    private fun stopCloudRecordAndTranscribe() {
-        recordJob?.cancel()
-        runCatching {
-            audioRecord?.stop()
-            audioRecord?.release()
-        }
-        audioRecord = null
-        val pcm = pcmBuffer.toByteArray()
-        pcmBuffer.reset()
-        if (pcm.size < 1600) {
-            _state.value = _state.value.copy(isRecording = false, isTranscribing = false, isHoldToTalk = false, isHoldCanceling = false, audioLevel = 0f)
-            return
-        }
-        val settings = activeSettings ?: return
-        _state.value = _state.value.copy(isRecording = false, isTranscribing = true, audioLevel = 0f)
-        // Cancellation of this recording also owns its upload and any ASR fallback.
-        recordJob = scope.launch(Dispatchers.IO) {
-            try {
-                val wav = buildWav(pcm, 16_000)
-                val text = uploadAsrWav(wav, settings)
-                withContext(Dispatchers.Main) {
-                    _state.value = _state.value.copy(isTranscribing = false, isHoldToTalk = false, isHoldCanceling = false)
-                    if (text.isNotBlank()) activeOnTranscript?.invoke(text) else activeOnError?.invoke("未识别到语音内容")
-                }
-            } catch (cancel: CancellationException) {
-                throw cancel
-            } catch (e: Exception) {
-                withContext(Dispatchers.Main) {
-                    _state.value = _state.value.copy(isTranscribing = false, isHoldToTalk = false, isHoldCanceling = false)
-                    activeOnError?.invoke(e.message ?: "云端语音识别失败")
-                }
-            }
-        }
+    private fun finishCloudRecording() {
+        timerJob?.cancel()
+        capture = null
+        recordJob = null
+        holdFingerDown = false
+        activeOnTranscript = null
+        activeOnError = null
+        _state.value = _state.value.copy(
+            isRecording = false,
+            isTranscribing = false,
+            isHoldToTalk = false,
+            isHoldCanceling = false,
+            audioLevel = 0f,
+        )
     }
 
     private suspend fun uploadAsrWav(wavBytes: ByteArray, settings: AppSettings): String {
@@ -544,28 +559,33 @@ class SpeechService(private val appContext: Context) {
             onError("语音识别初始化失败：${e.message}")
             return
         }
-        speechRecognizer = recognizer
-        recognizer.setRecognitionListener(object : RecognitionListener {
+        recognition.attach(recognizer)
+        fun restart(partial: String): Boolean {
+            val started = runCatching {
+                val intent = OemSpeechHelper.buildRecognizerIntent(appContext, settings.locale.key, OemSpeechHelper.detectBrand())
+                recognizer.startListening(intent)
+            }.isSuccess
+            if (started && partial.isNotEmpty()) accumulatedHoldText = combineHoldTranscript(partial)
+            return started
+        }
+        val listener = object : RecognitionListener {
             override fun onReadyForSpeech(params: Bundle?) = Unit
             override fun onBeginningOfSpeech() = Unit
             override fun onRmsChanged(rmsdB: Float) {
+                if (recognition.current !== recognizer || !_state.value.isRecording) return
                 val norm = ((rmsdB + 2f) / 12f).coerceIn(0.1f, 1.0f)
                 _state.value = _state.value.copy(audioLevel = norm)
             }
             override fun onBufferReceived(buffer: ByteArray?) = Unit
             override fun onEndOfSpeech() = Unit
             override fun onError(error: Int) {
+                if (recognition.current !== recognizer) return
                 val partial = latestPartialText.trim()
                 latestPartialText = ""
                 if (holdFingerDown && _state.value.isHoldToTalk &&
                     (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT)
                 ) {
-                    if (partial.isNotEmpty()) {
-                        accumulatedHoldText = combineHoldTranscript(partial)
-                    }
-                    val restartIntent = OemSpeechHelper.buildRecognizerIntent(appContext, settings.locale.key, OemSpeechHelper.detectBrand())
-                    runCatching { speechRecognizer?.startListening(restartIntent) }
-                    return
+                    if (restart(partial)) return
                 }
                 val combined = combineHoldTranscript(partial)
                 timerJob?.cancel()
@@ -590,19 +610,11 @@ class SpeechService(private val appContext: Context) {
                 }
             }
             override fun onResults(results: Bundle?) {
+                if (recognition.current !== recognizer) return
                 val best = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim()
                     ?: latestPartialText.trim()
                 latestPartialText = ""
-                if (holdFingerDown && _state.value.isHoldToTalk) {
-                    if (best.isNotEmpty()) {
-                        accumulatedHoldText = combineHoldTranscript(best)
-                    }
-                    val restartIntent = OemSpeechHelper.buildRecognizerIntent(appContext, settings.locale.key, OemSpeechHelper.detectBrand())
-                    runCatching { speechRecognizer?.startListening(restartIntent) }.onFailure {
-                        cleanupRecognizer()
-                    }
-                    return
-                }
+                if (holdFingerDown && _state.value.isHoldToTalk && restart(best)) return
                 val combined = combineHoldTranscript(best)
                 timerJob?.cancel()
                 cleanupRecognizer()
@@ -617,29 +629,36 @@ class SpeechService(private val appContext: Context) {
                 else onError("未检测到清晰语音")
             }
             override fun onPartialResults(partialResults: Bundle?) {
+                if (recognition.current !== recognizer) return
                 val p = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim()
                 if (!p.isNullOrEmpty()) latestPartialText = p
             }
             override fun onEvent(eventType: Int, params: Bundle?) = Unit
-        })
-        val intent = OemSpeechHelper.buildRecognizerIntent(appContext, settings.locale.key, OemSpeechHelper.detectBrand())
-        recognizer.startListening(intent)
+        }
+        try {
+            recognizer.setRecognitionListener(listener)
+            val intent = OemSpeechHelper.buildRecognizerIntent(appContext, settings.locale.key, OemSpeechHelper.detectBrand())
+            recognizer.startListening(intent)
+        } catch (_: Exception) {
+            if (recognition.current !== recognizer) return
+            cancelRecording()
+            onError("语音识别初始化失败")
+        }
     }
 
     private fun cleanupRecognizer() {
-        runCatching {
-            speechRecognizer?.cancel()
-            speechRecognizer?.destroy()
-        }
-        speechRecognizer = null
+        activeOnTranscript = null
+        activeOnError = null
+        val owner = recognition.detach() ?: return
+        runCatching { owner.cancel() }
+        runCatching { owner.destroy() }
     }
 
     fun release() {
         scope.cancel()
         cancelRecording()
         stopSpeaking()
-        runCatching { nativeTts?.shutdown() }
-        nativeTts = null
+        nativeSpeech.shutdown()
     }
 
     companion object {

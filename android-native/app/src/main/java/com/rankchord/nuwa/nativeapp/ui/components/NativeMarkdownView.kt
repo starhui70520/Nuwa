@@ -337,7 +337,7 @@ fun splitStreamingMarkdownPrefix(raw: String): Pair<String, String> {
     var inCode = false
     var fenceChar = ' '
     var fenceLen = 0
-    var inDisplayMath = false
+    var displayCloser: String? = null
     var lastSafeSplit = 0
 
     while (i < n) {
@@ -354,7 +354,7 @@ fun splitStreamingMarkdownPrefix(raw: String): Pair<String, String> {
 
         if (s == e) {
             // Blank line: safe split boundary if outside code fence & display math and next line isn't a table row
-            if (!inCode && !inDisplayMath && nextLineStart < n) {
+            if (!inCode && displayCloser == null && nextLineStart < n) {
                 var ns = nextLineStart
                 while (ns < n && (raw[ns] == ' ' || raw[ns] == '\t')) ns += 1
                 if (ns < n && raw[ns] != '|') {
@@ -366,7 +366,7 @@ fun splitStreamingMarkdownPrefix(raw: String): Pair<String, String> {
         }
 
         val firstCh = raw[s]
-        if (!inCode && !inDisplayMath && (firstCh == '`' || firstCh == '~')) {
+        if (!inCode && displayCloser == null && (firstCh == '`' || firstCh == '~')) {
             var count = 0
             while (s + count < e && raw[s + count] == firstCh) count += 1
             if (count >= 3) {
@@ -393,22 +393,7 @@ fun splitStreamingMarkdownPrefix(raw: String): Pair<String, String> {
         }
 
         if (!inCode) {
-            val trimmedLen = e - s
-            if (!inDisplayMath) {
-                if (trimmedLen >= 2 && raw[s] == '$' && raw[s + 1] == '$') {
-                    val closesSameLine = trimmedLen >= 4 && raw[e - 2] == '$' && raw[e - 1] == '$'
-                    if (!closesSameLine) inDisplayMath = true
-                } else if (trimmedLen >= 2 && raw[s] == '\\' && raw[s + 1] == '[') {
-                    val closesSameLine = trimmedLen >= 4 && raw[e - 2] == '\\' && raw[e - 1] == ']'
-                    if (!closesSameLine) inDisplayMath = true
-                }
-            } else {
-                if ((trimmedLen >= 2 && raw[e - 2] == '$' && raw[e - 1] == '$') ||
-                    (trimmedLen >= 2 && raw[e - 2] == '\\' && raw[e - 1] == ']')
-                ) {
-                    inDisplayMath = false
-                }
-            }
+            displayCloser = MarkdownDelimiters.remainingMath(raw, s, e, displayCloser)
         }
 
         i = nextLineStart
@@ -484,7 +469,7 @@ internal fun cleanCitationTags(raw: String): String =
 internal fun parseMarkdownBlocks(rawInput: String): List<NuwaMdBlock> {
     if (rawInput.isEmpty()) return emptyList()
     val cleaned = rawInput.replace("\r\n", "\n").replace('\r', '\n')
-    val lines = cleaned.split('\n')
+    val lines = cleaned.split('\n').toMutableList()
     val result = mutableListOf<NuwaMdBlock>()
     val paraBuf = mutableListOf<String>()
 
@@ -541,37 +526,27 @@ internal fun parseMarkdownBlocks(rawInput: String): List<NuwaMdBlock> {
             }
         }
 
-        // Block math $$...$$ or \[...\]
-        if (trimmed.startsWith("$$") || trimmed.startsWith("\\[")) {
-            val isBracket = trimmed.startsWith("\\[")
-            val openTok = if (isBracket) "\\[" else "$$"
-            val closeTok = if (isBracket) "\\]" else "$$"
-            val rest = trimmed.removePrefix(openTok)
-            if (rest.contains(closeTok) && rest.trim().isNotEmpty()) {
-                flushPara()
-                val formula = rest.substringBefore(closeTok).trim()
-                result.add(NuwaMdBlock.MathBlock(formula))
-                i += 1
-                continue
-            } else {
-                flushPara()
-                val mathBuf = mutableListOf<String>()
-                if (rest.isNotBlank()) mathBuf.add(rest)
-                i += 1
-                while (i < lines.size) {
-                    val cur = lines[i]
-                    if (cur.trim().endsWith(closeTok)) {
-                        val before = cur.trim().removeSuffix(closeTok)
-                        if (before.isNotBlank()) mathBuf.add(before)
-                        i += 1
-                        break
-                    }
-                    mathBuf.add(cur)
-                    i += 1
+        val closer = MarkdownDelimiters.mathCloser(trimmed, 0, trimmed.length)
+        if (closer != null) {
+            flushPara()
+            val mathBuf = mutableListOf<String>()
+            var current = trimmed.substring(2)
+            while (true) {
+                val close = MarkdownDelimiters.mathEnd(current, 0, current.length, closer)
+                if (close >= 0) {
+                    mathBuf.add(current.substring(0, close))
+                    val suffix = current.substring(close + closer.length).trimStart()
+                    // Reparse the part after the delimiter so even an adjacent block survives.
+                    if (suffix.isEmpty()) i++ else lines[i] = suffix
+                    break
                 }
-                result.add(NuwaMdBlock.MathBlock(mathBuf.joinToString("\n").trim()))
-                continue
+                mathBuf.add(current)
+                i++
+                if (i == lines.size) break
+                current = lines[i]
             }
+            result.add(NuwaMdBlock.MathBlock(mathBuf.joinToString("\n").trim()))
+            continue
         }
 
         // Horizontal rule
@@ -582,10 +557,10 @@ internal fun parseMarkdownBlocks(rawInput: String): List<NuwaMdBlock> {
             continue
         }
 
-        // ATX Heading (# to ####)
+        // ATX Heading (# to ######)
         if (trimmed.startsWith("#")) {
             val level = trimmed.takeWhile { it == '#' }.length
-            if (level in 1..4 && trimmed.length > level && trimmed[level] == ' ') {
+            if (level in 1..6 && trimmed.length > level && trimmed[level] in " \t") {
                 flushPara()
                 result.add(NuwaMdBlock.Heading(level, trimmed.substring(level + 1).trim()))
                 i += 1
@@ -747,16 +722,12 @@ internal fun parseInlineParts(text: String): List<InlinePart> {
         if (c == '[') {
             val closeBracket = text.indexOf(']', i + 1)
             if (closeBracket > i + 1 && closeBracket + 1 < n && text[closeBracket + 1] == '(') {
-                val closeParen = text.indexOf(')', closeBracket + 2)
-                if (closeParen > closeBracket + 2) {
-                    val label = text.substring(i + 1, closeBracket)
-                    val url = text.substring(closeBracket + 2, closeParen).trim()
-                    if (url.startsWith("http://") || url.startsWith("https://")) {
-                        flushPlain()
-                        out.add(InlinePart.Link(label, url))
-                        i = closeParen + 1
-                        continue
-                    }
+                val destination = MarkdownDelimiters.link(text, closeBracket + 2)
+                if (destination != null) {
+                    flushPlain()
+                    out.add(InlinePart.Link(text.substring(i + 1, closeBracket), destination.url))
+                    i = destination.next
+                    continue
                 }
             }
         }

@@ -10,6 +10,8 @@ import android.content.pm.ResolveInfo;
 import android.graphics.Color;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import androidx.annotation.NonNull;
 import androidx.browser.customtabs.CustomTabColorSchemeParams;
 import androidx.browser.customtabs.CustomTabsCallback;
@@ -23,11 +25,8 @@ import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collections;
-import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Map;
 import java.util.Set;
 
 /**
@@ -40,44 +39,13 @@ public final class InAppBrowserHelper {
     private static final String ACTION_CUSTOM_TABS_SERVICE =
         "android.support.customtabs.action.CustomTabsService";
 
-    private final Set<String> prewarmedUrls = Collections.synchronizedSet(
-        Collections.newSetFromMap(new LinkedHashMap<String, Boolean>(64, 0.75f, true) {
-            @Override
-            protected boolean removeEldestEntry(Map.Entry<String, Boolean> eldest) {
-                return size() > 64;
-            }
-        })
-    );
-
-    private volatile boolean initialized = false;
-    private volatile boolean mictReady = false;
-    private Object mictHelper = null;
-    private String customTabsPkg = null;
-    private CustomTabsClient customTabsClient = null;
-    private CustomTabsSession customTabsSession = null;
-    private boolean serviceBound = false;
-
-    private final CustomTabsServiceConnection serviceConnection = new CustomTabsServiceConnection() {
-        @Override
-        public void onCustomTabsServiceConnected(@NonNull ComponentName name, @NonNull CustomTabsClient client) {
-            customTabsClient = client;
-            try {
-                client.warmup(0L);
-            } catch (Throwable ignored) {
-            }
-            try {
-                customTabsSession = client.newSession(new CustomTabsCallback());
-            } catch (Throwable ignored) {
-            }
-        }
-
-        @Override
-        public void onServiceDisconnected(ComponentName name) {
-            customTabsClient = null;
-            customTabsSession = null;
-            serviceBound = false;
-        }
-    };
+    private final BrowserWarmup warmup = new BrowserWarmup();
+    private boolean mictInitialized;
+    private volatile boolean mictReady;
+    private volatile Object mictHelper;
+    private volatile String customTabsPkg;
+    private volatile CustomTabsSession customTabsSession;
+    private CustomTabsServiceConnection connection;
 
     private InAppBrowserHelper() {}
 
@@ -86,13 +54,13 @@ public final class InAppBrowserHelper {
     }
 
     public synchronized void init(Context context) {
-        if (initialized || context == null) {
-            return;
+        if (context == null) return;
+        Context app = context.getApplicationContext();
+        if (!mictInitialized) {
+            mictInitialized = true;
+            tryInitXiaomiMict(app);
         }
-        initialized = true;
-        Context appCtx = context.getApplicationContext();
-        tryInitXiaomiMict(appCtx);
-        bindStandardCustomTabs(appCtx);
+        if (connection == null) bindStandardCustomTabs(app);
     }
 
     public String getMode() {
@@ -112,54 +80,49 @@ public final class InAppBrowserHelper {
         return customTabsPkg != null ? customTabsPkg : "";
     }
 
-    public void prepareUrls(Context context, List<String> urls) {
-        if (context == null || urls == null || urls.isEmpty()) {
-            return;
-        }
-        if (!initialized) {
-            init(context);
-        }
-
-        List<String> fresh = new ArrayList<>();
+    public synchronized void prepareUrls(Context context, List<String> urls) {
+        if (context == null || urls == null || urls.isEmpty()) return;
+        init(context);
+        int accepted = 0;
         for (String raw : urls) {
-            if (!isHttpUrl(raw) || prewarmedUrls.contains(raw)) {
-                continue;
-            }
-            prewarmedUrls.add(raw);
-            fresh.add(raw);
-            if (fresh.size() >= 4) {
-                break;
-            }
+            if (isHttpUrl(raw) && warmup.enqueue(raw) && ++accepted == 4) break;
         }
-        if (fresh.isEmpty()) {
-            return;
-        }
+        sendPendingHints(context.getApplicationContext());
+    }
 
+    private synchronized void sendPendingHints(Context app) {
+        List<String> fresh = warmup.batch();
+        if (fresh.isEmpty()) return;
         if (mictHelper != null && mictReady) {
             try {
                 Method prepare = mictHelper.getClass().getMethod("prepare", Context.class, String.class);
                 for (String url : fresh) {
-                    prepare.invoke(mictHelper, context.getApplicationContext(), url);
-                }
-            } catch (Throwable ignored) {
-            }
-        }
-
-        if (customTabsSession != null) {
-            try {
-                Uri primary = Uri.parse(fresh.get(0));
-                List<Bundle> likely = null;
-                if (fresh.size() > 1) {
-                    likely = new ArrayList<>(fresh.size() - 1);
-                    for (int i = 1; i < fresh.size(); i++) {
-                        Bundle bundle = new Bundle();
-                        bundle.putParcelable(CustomTabsService.KEY_URL, Uri.parse(fresh.get(i)));
-                        likely.add(bundle);
+                    Object response = prepare.invoke(mictHelper, app, url);
+                    if (response == null || Boolean.TRUE.equals(response) || Integer.valueOf(0).equals(response)) {
+                        warmup.accepted(url);
                     }
                 }
-                customTabsSession.mayLaunchUrl(primary, null, likely);
-            } catch (Throwable ignored) {
+            } catch (ReflectiveOperationException | RuntimeException ignored) {
+                // Custom Tabs remains available even if the optional SDK refuses a hint.
             }
+        }
+        CustomTabsSession session = customTabsSession;
+        if (session == null) return;
+        try {
+            List<Bundle> likely = null;
+            if (fresh.size() > 1) {
+                likely = new ArrayList<>(fresh.size() - 1);
+                for (int i = 1; i < fresh.size(); i++) {
+                    Bundle bundle = new Bundle();
+                    bundle.putParcelable(CustomTabsService.KEY_URL, Uri.parse(fresh.get(i)));
+                    likely.add(bundle);
+                }
+            }
+            if (session.mayLaunchUrl(Uri.parse(fresh.get(0)), null, likely)) {
+                for (String url : fresh) warmup.accepted(url);
+            }
+        } catch (RuntimeException ignored) {
+            // Do not cache unsuccessful requests.
         }
     }
 
@@ -167,9 +130,7 @@ public final class InAppBrowserHelper {
         if (activity == null || !isHttpUrl(url)) {
             return;
         }
-        if (!initialized) {
-            init(activity.getApplicationContext());
-        }
+        init(activity.getApplicationContext());
 
         int barColor = dark ? Color.parseColor("#151517") : Color.WHITE;
         CustomTabColorSchemeParams colors = new CustomTabColorSchemeParams.Builder()
@@ -237,18 +198,11 @@ public final class InAppBrowserHelper {
                     Object callbackProxy = Proxy.newProxyInstance(
                         helperClass.getClassLoader(),
                         new Class<?>[] { params[1] },
-                        (proxy, cbMethod, args) -> {
-                            boolean ok = true;
-                            if (args != null && args.length > 0) {
-                                if (args[0] instanceof Boolean) {
-                                    ok = (Boolean) args[0];
-                                } else if (args[0] instanceof Integer) {
-                                    ok = ((Integer) args[0]) == 0;
-                                }
-                            }
-                            mictReady = ok;
-                            return null;
-                        }
+                        BrowserWarmup.authCallback(ready -> new Handler(Looper.getMainLooper()).post(() -> {
+                            if (mictHelper != instance) return;
+                            mictReady = ready;
+                            if (ready) sendPendingHints(appCtx);
+                        }))
                     );
                     method.invoke(instance, appCtx, callbackProxy);
                     return;
@@ -283,14 +237,52 @@ public final class InAppBrowserHelper {
     }
 
     private void bindStandardCustomTabs(Context appCtx) {
-        customTabsPkg = resolveBestCustomTabsPackage(appCtx);
-        if (customTabsPkg != null && !customTabsPkg.isEmpty() && !serviceBound) {
-            try {
-                serviceBound = CustomTabsClient.bindCustomTabsService(appCtx, customTabsPkg, serviceConnection);
-            } catch (Throwable ignored) {
-                serviceBound = false;
-            }
+        try {
+            customTabsPkg = resolveBestCustomTabsPackage(appCtx);
+        } catch (RuntimeException unavailable) {
+            customTabsPkg = null;
         }
+        if (customTabsPkg == null || customTabsPkg.isEmpty()) return;
+        CustomTabsServiceConnection next = new CustomTabsServiceConnection() {
+            @Override
+            public void onCustomTabsServiceConnected(@NonNull ComponentName name, @NonNull CustomTabsClient client) {
+                synchronized (InAppBrowserHelper.this) {
+                    if (connection != this) return;
+                    try {
+                        client.warmup(0L);
+                    } catch (RuntimeException ignored) {}
+                    try {
+                        customTabsSession = client.newSession(new CustomTabsCallback());
+                    } catch (RuntimeException unavailable) {
+                        customTabsSession = null;
+                    }
+                    if (customTabsSession == null) disconnect(appCtx, this);
+                    else sendPendingHints(appCtx);
+                }
+            }
+
+            @Override public void onServiceDisconnected(ComponentName name) { disconnect(appCtx, this); }
+            @Override public void onBindingDied(ComponentName name) { disconnect(appCtx, this); }
+            @Override public void onNullBinding(ComponentName name) { disconnect(appCtx, this); }
+        };
+        connection = next;
+        try {
+            if (!CustomTabsClient.bindCustomTabsService(appCtx, customTabsPkg, next)) {
+                connection = null;
+            }
+        } catch (RuntimeException unavailable) {
+            connection = null;
+        }
+    }
+
+    private synchronized void disconnect(Context context, CustomTabsServiceConnection owner) {
+        if (connection != owner) return;
+        connection = null;
+        customTabsSession = null;
+        warmup.disconnected();
+        try {
+            context.unbindService(owner);
+        } catch (RuntimeException ignored) {}
     }
 
     private boolean tryOpenWithMict(Activity activity, Uri uri, CustomTabsIntent customTabsIntent) {

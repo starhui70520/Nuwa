@@ -65,6 +65,7 @@ public class PlatformAuthActivity extends ComponentActivity {
     private static final String PLATFORM_ORIGIN = "https://platform.deepseek.com";
 
     private WebView webView;
+    private CookieManager loginCookies;
     private TextView statusView;
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
     private volatile boolean completed = false;
@@ -77,7 +78,7 @@ public class PlatformAuthActivity extends ComponentActivity {
 
     private boolean resolveDarkTheme() {
         SharedPreferences sp = getSharedPreferences("nuwa_native_settings_v2", MODE_PRIVATE);
-        String mode = sp.getString("nuwa.themeMode", "system");
+        String mode = sp.getString("nuwa.themePreference", "system");
         if ("dark".equals(mode)) return true;
         if ("light".equals(mode)) return false;
         int night = getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK;
@@ -214,6 +215,13 @@ public class PlatformAuthActivity extends ComponentActivity {
         ));
 
         webView = new WebView(this);
+        try {
+            loginCookies = DeepSeekWebSession.attach(webView);
+        } catch (RuntimeException error) {
+            Toast.makeText(this, "无法初始化独立登录环境，请更新系统 WebView 后重试", Toast.LENGTH_LONG).show();
+            finish();
+            return;
+        }
         webView.setBackgroundColor(bgSurface);
         WebView.setWebContentsDebuggingEnabled(com.rankchord.nuwa.nativeapp.BuildConfig.DEBUG);
         WebSettings settings = webView.getSettings();
@@ -221,16 +229,15 @@ public class PlatformAuthActivity extends ComponentActivity {
         settings.setDomStorageEnabled(true);
         settings.setDatabaseEnabled(true);
         settings.setAllowFileAccess(false);
-        settings.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
+        settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
         // 去掉 WebView "; wv" 标记，避免 Google OAuth 等第三方登录被拦截
         String ua = settings.getUserAgentString();
         if (ua != null) {
             settings.setUserAgentString(ua.replace("; wv)", ")").replace("; wv", ""));
         }
 
-        CookieManager cookieManager = CookieManager.getInstance();
-        cookieManager.setAcceptCookie(true);
-        cookieManager.setAcceptThirdPartyCookies(webView, true);
+        loginCookies.setAcceptCookie(true);
+        loginCookies.setAcceptThirdPartyCookies(webView, true);
 
         webView.setWebChromeClient(new WebChromeClient());
         webView.setWebViewClient(new WebViewClient() {
@@ -247,7 +254,7 @@ public class PlatformAuthActivity extends ComponentActivity {
 
             @Override
             public void onPageFinished(WebView view, String url) {
-                CookieManager.getInstance().flush();
+                loginCookies.flush();
             }
         });
 
@@ -278,7 +285,13 @@ public class PlatformAuthActivity extends ComponentActivity {
                 finish();
             }
         });
-        startPkceInit();
+        try {
+            DeepSeekWebSession.clearLogin(() -> {
+                if (!isFinishing() && !isDestroyed()) startPkceInit();
+            });
+        } catch (RuntimeException error) {
+            statusView.setText("登录环境清理失败，请关闭后重试");
+        }
     }
 
     public static String platformWireLocale() {
@@ -414,7 +427,7 @@ public class PlatformAuthActivity extends ComponentActivity {
                     .putExtra(KEY_PENDING_TOKEN, sealed)
                     .putExtra(KEY_PENDING_LABEL, label);
 
-                CookieManager.getInstance().flush();
+                loginCookies.flush();
                 completed = true;
                 setResult(RESULT_OK, result);
                 runOnUiThread(this::finish);

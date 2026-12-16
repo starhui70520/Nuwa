@@ -175,8 +175,6 @@ class MarkdownParserTest {
                 "https://news.example.com/favicon.ico",
                 "https://www.example.com/favicon.ico",
                 "https://example.com/favicon.ico",
-                "https://favicon.im/news.example.com",
-                "https://favicon.im/example.com",
                 "https://news.example.com/favicon.png",
             ),
             urls,
@@ -185,7 +183,6 @@ class MarkdownParserTest {
         assertEquals(
             listOf(
                 "https://www.zhihu.com/favicon.ico",
-                "https://favicon.im/www.zhihu.com",
                 "https://www.zhihu.com/favicon.png",
             ),
             urlsNoSiteIcon,
@@ -228,6 +225,6 @@ class MarkdownParserTest {
         )
         assertTrue(urls.contains("https://baike.baidu.com/favicon.ico"))
         assertTrue(urls.contains("https://www.baidu.com/favicon.ico"))
-        assertTrue(urls.contains("https://favicon.im/baike.baidu.com"))
+        assertTrue(urls.all { "favicon.im" !in it && "2026" !in it })
     }
 }

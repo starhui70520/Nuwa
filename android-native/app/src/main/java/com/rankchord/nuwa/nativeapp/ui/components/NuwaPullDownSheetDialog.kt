@@ -222,14 +222,9 @@ fun NuwaPullDownSheetDialog(
                                 var anchorY = downPos.y
                                 var anchorProgress = sheetDismissProgress.value
 
-                                if (!closing && sheetDismissProgress.value > 0.01f) {
-                                    sheetAnimJob?.cancel()
-                                    dragCaptured = true
-                                    anchorY = downPos.y
-                                    anchorProgress = sheetDismissProgress.value
-                                }
-
-                                var lastChange: PointerInputChange? = null
+                                // Entrance and snap-back use the same offset as dragging. A tap must
+                            // not capture their in-flight progress or trigger dismissal on pointer up.
+                            var lastChange: PointerInputChange? = null
                                 while (true) {
                                     val ev = awaitPointerEvent(PointerEventPass.Initial)
                                     val ch = ev.changes.firstOrNull { it.id == pointerId }
@@ -288,7 +283,7 @@ fun NuwaPullDownSheetDialog(
                                 }
 
                                 val cur = sheetDismissProgress.value
-                                if ((dragCaptured || cur > 0.001f) && !closing) {
+                                if (dragCaptured && !closing) {
                                     lastChange?.consume()
                                     val vy = track.velocityTracker.calculateVelocity().y
                                     val vNorm = (vy / fullHeightPx).coerceIn(-16f, 16f)

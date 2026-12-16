@@ -14,6 +14,7 @@ import android.util.Base64
 import android.util.LruCache
 import com.rankchord.nuwa.nativeapp.model.FileAttachment
 import com.rankchord.nuwa.nativeapp.model.AppSettings
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ensureActive
 import java.io.InputStream
 import java.security.DigestOutputStream
@@ -360,19 +361,50 @@ class AttachmentStore private constructor(private val appContext: Context, priva
     }
 
     suspend fun loadRecentPhotoThumbnail(item: RecentPhotoItem, sizePx: Int = 180): Bitmap? = withContext(Dispatchers.IO) {
+        if (sizePx <= 0) return@withContext null
         val key = "recent_${item.id}@$sizePx"
         thumbCache.get(key)?.let { return@withContext it }
-        val bmp = runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                appContext.contentResolver.loadThumbnail(item.contentUri, android.util.Size(sizePx, sizePx), null)
-            } else {
-                appContext.contentResolver.openInputStream(item.contentUri)?.use { stream ->
-                    BitmapFactory.decodeStream(stream)
+        thumbDecodeSemaphore.withPermit {
+            thumbCache.get(key)?.let { return@withPermit it }
+            val resolver = appContext.contentResolver
+            val bmp = try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    resolver.loadThumbnail(item.contentUri, android.util.Size(sizePx, sizePx), null)
+                } else {
+                    // A MediaStore stream need not support reset. Reopen it for the sampled decode.
+                    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    resolver.openInputStream(item.contentUri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+                    val sample = thumbnailSampleSize(bounds.outWidth, bounds.outHeight, sizePx) ?: return@withPermit null
+                    ensureActive()
+                    val options = BitmapFactory.Options().apply {
+                        inSampleSize = sample
+                        if (bounds.outMimeType == "image/jpeg") inPreferredConfig = Bitmap.Config.RGB_565
+                    }
+                    val raw = resolver.openInputStream(item.contentUri)?.use { BitmapFactory.decodeStream(it, null, options) }
+                        ?: return@withPermit null
+                    val oriented = runCatching {
+                        resolver.openInputStream(item.contentUri)?.use { applyExifOrientation(raw, it) }
+                    }.getOrNull() ?: raw
+                    val longest = max(oriented.width, oriented.height)
+                    if (longest <= sizePx) oriented else {
+                        val scale = sizePx.toFloat() / longest
+                        Bitmap.createScaledBitmap(
+                            oriented,
+                            max(1, (oriented.width * scale).roundToInt()),
+                            max(1, (oriented.height * scale).roundToInt()),
+                            true,
+                        ).also { if (it !== oriented) oriented.recycle() }
+                    }
                 }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                null
             }
-        }.getOrNull()
-        if (bmp != null) thumbCache.put(key, bmp)
-        bmp
+            ensureActive()
+            if (bmp != null) thumbCache.put(key, bmp)
+            bmp
+        }
     }
 
     suspend fun unpackZipToAttachments(zipFile: File, maxCount: Int = 15, settings: AppSettings? = null): List<FileAttachment> = withContext(Dispatchers.IO) {

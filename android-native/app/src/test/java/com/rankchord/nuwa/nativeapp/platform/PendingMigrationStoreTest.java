@@ -60,6 +60,45 @@ public class PendingMigrationStoreTest {
         assertEquals(0, parts.length);
     }
 
+    @Test public void declaredAndUnknownLengthLimitsNeverReplaceThePriorArchive() throws Exception {
+        File saved = publish(archive, archive.length);
+        long reserve = MigrationPolicy.RESERVED_BYTES;
+        store = new PendingMigrationStore(root, file -> marker = file, () -> reserve);
+        assertThrows(IOException.class, store::begin);
+        store = new PendingMigrationStore(root, file -> marker = file, () -> reserve + archive.length - 1L);
+        try (PendingMigrationStore.Download download = store.begin()) {
+            assertThrows(IOException.class, () -> download.httpResponse(200, archive.length, null, null));
+            assertTrue(download.failed());
+        }
+        try (PendingMigrationStore.Download download = store.begin()) {
+            assertThrows(IOException.class, () -> download.beginBlob(archive.length));
+        }
+        try (PendingMigrationStore.Download download = store.begin()) {
+            assertEquals(-1L, download.httpResponse(200, -1, null, null));
+            assertThrows(IOException.class, () -> download.write(archive, archive.length, -1));
+            assertEquals(0L, download.size());
+        }
+        assertPending(saved);
+    }
+
+    @Test public void mismatchedTotalsAndLateCancellationRetainTheSavedSource() throws Exception {
+        File saved = publish(archive, archive.length);
+        String encoded = Base64.getEncoder().encodeToString(archive);
+        try (PendingMigrationStore.Download download = store.begin()) {
+            download.beginBlob(archive.length);
+            assertThrows(IOException.class, () -> download.writeBlob(encoded, archive.length, archive.length + 1));
+            assertThrows(IOException.class, () -> download.publish(archive.length));
+        }
+        try (PendingMigrationStore.Download download = store.begin()) {
+            download.writeBlob(encoded, archive.length, archive.length);
+            java.util.concurrent.atomic.AtomicInteger reads = new java.util.concurrent.atomic.AtomicInteger();
+            assertThrows(InterruptedIOException.class,
+                () -> download.publish(archive.length, () -> reads.incrementAndGet() == 1));
+            assertEquals(2, reads.get());
+        }
+        assertPending(saved);
+    }
+
     @Test public void independentDownloadsAndStaleConfirmationPreserveBothPackages() throws Exception {
         File first, second;
         try (PendingMigrationStore.Download http = store.begin();

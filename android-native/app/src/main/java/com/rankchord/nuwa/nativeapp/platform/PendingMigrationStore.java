@@ -26,7 +26,9 @@ import java.util.HashSet;
 import java.util.Locale;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.function.LongSupplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.zip.ZipEntry;
@@ -41,7 +43,7 @@ public final class PendingMigrationStore {
     static final String KEY_PENDING_PATH = "pending_path";
     static final String KEY_PENDING_NAME = "pending_name";
     static final String DEFAULT_NAME = "deepseek_data.zip";
-    static final int BLOB_BYTES = 256 * 1024;
+    static final int BLOB_BYTES = MigrationPolicy.CHUNK_BYTES;
     private static final Pattern PUBLISHED = Pattern.compile("[0-9]{19}-[a-f0-9-]{36}\\.zip");
     private static final Pattern STAGING = Pattern.compile("download-[0-9]+\\.part");
     private static final Pattern RANGE = Pattern.compile("bytes ([0-9]+)-([0-9]+)/([0-9]+)", Pattern.CASE_INSENSITIVE);
@@ -51,11 +53,17 @@ public final class PendingMigrationStore {
     private final File directory;
     private final File legacy;
     private final Consumer<File> mirror;
+    private final LongSupplier usableSpace;
 
     PendingMigrationStore(File filesDir, Consumer<File> mirror) {
+        this(filesDir, mirror, filesDir::getUsableSpace);
+    }
+
+    PendingMigrationStore(File filesDir, Consumer<File> mirror, LongSupplier usableSpace) {
         directory = new File(filesDir, "pending_migrations");
         legacy = new File(filesDir, "pending_migration.zip");
         this.mirror = mirror;
+        this.usableSpace = usableSpace;
     }
 
     static PendingMigrationStore open(Context context) {
@@ -155,7 +163,7 @@ public final class PendingMigrationStore {
         }
     }
 
-    private File publish(File part) throws IOException {
+    private File publish(File part, BooleanSupplier active) throws IOException {
         synchronized (ACTIVE) {
             File latest = latest();
             long sequence = latest == null || latest.equals(legacy) ? 1L
@@ -163,6 +171,7 @@ public final class PendingMigrationStore {
             String name = String.format(Locale.ROOT, "%019d-%s.zip", sequence, UUID.randomUUID());
             File file = new File(directory, name);
             checkActive();
+            if (!active.getAsBoolean()) throw new InterruptedIOException();
             Files.move(part.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE);
             syncDirectory(directory);
             updateMirror(file);
@@ -281,6 +290,7 @@ public final class PendingMigrationStore {
             ByteBuffer fields = ByteBuffer.wrap(scratch).order(ByteOrder.LITTLE_ENDIAN);
             long[] values = new long[3];
             long payloadEnd = 0;
+            long expandedTotal = 0;
             boolean descriptor = false;
             boolean history = false;
             for (long i = 0; i < count; i++) {
@@ -298,6 +308,8 @@ public final class PendingMigrationStore {
                     && entry.getName().equals(new String(scratch, 0, name, StandardCharsets.UTF_8)));
                 entries.readFully(scratch, 0, extra);
                 readSizesAndOffset(header, fields, values);
+                requireZip(values[0] >= 0 && values[0] <= MigrationPolicy.MAX_BYTES - expandedTotal);
+                expandedTotal += values[0];
                 checkOffset(values[2] - payloadEnd, descriptor);
                 descriptor = (u16(header, 8) & 8) != 0;
                 byte[] localExtra = entry.getExtra();
@@ -334,9 +346,14 @@ public final class PendingMigrationStore {
         private boolean failed;
         private String validator;
         private long httpLength = -1;
+        private long blobLength = -1;
+        private final long budget;
+        private long nextSpaceCheck;
 
         private Download(File part) throws IOException {
             this.part = part;
+            budget = MigrationPolicy.budget(usableSpace.getAsLong());
+            if (budget < 22) throw new IOException("Insufficient migration space");
             out = new FileOutputStream(part);
         }
 
@@ -351,6 +368,7 @@ public final class PendingMigrationStore {
             size = 0;
             validator = null;
             httpLength = -1;
+            nextSpaceCheck = 0;
             failed = false;
         }
 
@@ -360,7 +378,10 @@ public final class PendingMigrationStore {
 
         /** Only append a contiguous final range of the same strong ETag. Otherwise retry from zero. */
         long httpResponse(int code, long length, String range, String tag) throws IOException {
+            requireWritable();
+            if (length < -1 || length > budget) failSize();
             if (code == 200) {
+                if (length != -1 && !MigrationPolicy.validSize(length)) failSize();
                 if (size > 0) restart();
                 validator = tag != null && tag.length() > 1 && tag.startsWith("\"") && tag.endsWith("\"")
                     ? tag : null;
@@ -374,6 +395,7 @@ public final class PendingMigrationStore {
                         long start = Long.parseLong(match.group(1));
                         long end = Long.parseLong(match.group(2));
                         long total = Long.parseLong(match.group(3));
+                        if (total > budget) failSize();
                         if (start == size && total > size && end == total - 1
                             && (httpLength < 0 || httpLength == total) && (length < 0 || length == total - size)) {
                             httpLength = total;
@@ -393,11 +415,27 @@ public final class PendingMigrationStore {
             if (failed || out == null) throw new IOException("Transfer closed");
         }
 
+        private void failSize() throws IOException {
+            failed = true;
+            throw new IOException("Migration transfer exceeds the available budget");
+        }
+
+        void beginBlob(long total) throws IOException {
+            requireWritable();
+            if (!MigrationPolicy.validSize(total) || total > budget || blobLength != -1 || size > 0) failSize();
+            blobLength = total;
+        }
+
         void write(byte[] bytes, int length, long expected) throws IOException {
             requireWritable();
             failed = true;
-            if (length <= 0 || (expected >= 0 && size > expected - length)) {
+            if (length <= 0 || length > bytes.length || expected < -1 || expected > budget ||
+                size > budget - length || (expected >= 0 && size > expected - length)) {
                 throw new IOException("Unexpected transfer length");
+            }
+            if (size >= nextSpaceCheck) {
+                if (MigrationPolicy.budget(usableSpace.getAsLong()) < length) failSize();
+                nextSpaceCheck = size + 4L * 1024 * 1024;
             }
             out.write(bytes, 0, length);
             size += length;
@@ -406,8 +444,9 @@ public final class PendingMigrationStore {
 
         void writeBlob(String encoded, long loaded, long total) throws IOException {
             requireWritable();
+            if (blobLength == -1) beginBlob(total);
             failed = true;
-            if (encoded == null || encoded.length() > ((BLOB_BYTES + 2) / 3) * 4 || total <= 0) {
+            if (encoded == null || blobLength != total || !MigrationPolicy.acceptsChunk(size, loaded, total, encoded.length())) {
                 throw new IOException("Invalid blob chunk");
             }
             byte[] bytes;
@@ -424,16 +463,22 @@ public final class PendingMigrationStore {
         }
 
         File publish(long expected) throws IOException {
+            return publish(expected, () -> true);
+        }
+
+        File publish(long expected, BooleanSupplier active) throws IOException {
             requireWritable();
             failed = true;
-            if (size == 0 || (expected >= 0 && expected != size) || part.length() != size) {
+            if (!active.getAsBoolean()) throw new InterruptedIOException();
+            if (!MigrationPolicy.validSize(size) || (blobLength >= 0 && blobLength != size) ||
+                (expected >= 0 && expected != size) || part.length() != size) {
                 throw new IOException("Incomplete transfer");
             }
             out.getFD().sync();
             out.close();
             out = null;
             verifyZip(part);
-            return PendingMigrationStore.this.publish(part);
+            return PendingMigrationStore.this.publish(part, active);
         }
 
         @Override public void close() throws IOException {

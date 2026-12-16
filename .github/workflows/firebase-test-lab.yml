@@ -19,6 +19,7 @@ on:
           - android-backup
           - android-recovery
           - android-regression
+          - android-simulator
           - android-diagnostics
           - ios-studio
           - ios-recollect
@@ -155,7 +156,7 @@ jobs:
           retention-days: 14
 
   android-scale-build:
-    if: inputs.run_mode == 'android-scale' || inputs.run_mode == 'android-profile' || inputs.run_mode == 'android-scroll' || inputs.run_mode == 'android-compat' || inputs.run_mode == 'android-backup' || inputs.run_mode == 'android-recovery' || inputs.run_mode == 'android-regression'
+    if: inputs.run_mode == 'android-scale' || inputs.run_mode == 'android-profile' || inputs.run_mode == 'android-scroll' || inputs.run_mode == 'android-compat' || inputs.run_mode == 'android-backup' || inputs.run_mode == 'android-recovery' || inputs.run_mode == 'android-regression' || inputs.run_mode == 'android-simulator'
     name: Build and test isolated Android history fixture
     outputs:
       devices: ${{ steps.matrix.outputs.devices }}
@@ -178,6 +179,7 @@ jobs:
         run: python3 .github/scripts/test_firebase_metrics.py
       - name: Select physical devices and history shapes
         id: matrix
+        if: inputs.run_mode != 'android-simulator'
         env:
           MODE: ${{ inputs.run_mode }}
           FOCUS_MODEL: ${{ inputs.device_model }}
@@ -208,6 +210,30 @@ jobs:
           path: packages/*.apk
           if-no-files-found: error
           retention-days: 1
+
+  android-simulator:
+    if: inputs.run_mode == 'android-simulator'
+    needs: android-scale-build
+    name: Android functional recovery / API ${{ matrix.api }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 28
+    strategy:
+      fail-fast: false
+      matrix:
+        api: [27, 29, 35]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: android-scale-build
+          path: packages
+      - name: Verify recovery across process death on a new emulator
+        env:
+          API_LEVEL: ${{ matrix.api }}
+        shell: bash
+        run: bash scripts/ci/android-simulator-tests.sh
 
   android-scale:
     if: inputs.run_mode == 'android-scale' || inputs.run_mode == 'android-profile' || inputs.run_mode == 'android-scroll' || inputs.run_mode == 'android-compat' || inputs.run_mode == 'android-backup' || inputs.run_mode == 'android-recovery' || inputs.run_mode == 'android-regression'

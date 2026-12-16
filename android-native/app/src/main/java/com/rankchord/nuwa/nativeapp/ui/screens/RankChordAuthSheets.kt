@@ -1,9 +1,7 @@
 package com.rankchord.nuwa.nativeapp.ui.screens
 
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
+import com.rankchord.nuwa.nativeapp.service.AvatarImageLoader
 import android.net.Uri
-import android.util.LruCache
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -84,83 +82,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import okhttp3.OkHttpClient
-import okhttp3.Request
-import java.io.File
-import java.security.MessageDigest
-import java.util.concurrent.TimeUnit
-
-private object AvatarImageLoader {
-    private val memCache = LruCache<String, Bitmap>(24)
-    private val httpClient by lazy {
-        OkHttpClient.Builder()
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(20, TimeUnit.SECONDS)
-            .followRedirects(true)
-            .build()
-    }
-
-    fun resolveUrl(raw: String?): String? {
-        val trimmed = raw?.trim().orEmpty()
-        if (trimmed.isEmpty()) return null
-        return when {
-            trimmed.startsWith("http://", true) || trimmed.startsWith("https://", true) -> trimmed
-            trimmed.startsWith("//") -> "https:$trimmed"
-            trimmed.startsWith("/") -> "${RankChordAccountService.ACCOUNT_ORIGIN}$trimmed"
-            else -> "${RankChordAccountService.ACCOUNT_ORIGIN}/$trimmed"
-        }
-    }
-
-    fun peekMemory(url: String): Bitmap? = memCache.get(url)
-
-    fun evictAll(context: android.content.Context) {
-        memCache.evictAll()
-        runCatching { File(context.cacheDir, "avatars").deleteRecursively() }
-    }
-
-    fun trimMemory() {
-        memCache.evictAll()
-    }
-
-    suspend fun load(context: android.content.Context, url: String): Bitmap? = withContext(Dispatchers.IO) {
-        memCache.get(url)?.let { return@withContext it }
-        val cacheDir = File(context.cacheDir, "avatars").apply { mkdirs() }
-        val hash = MessageDigest.getInstance("SHA-256").digest(url.toByteArray()).joinToString("") { "%02x".format(it) }.take(24)
-        val diskFile = File(cacheDir, "$hash.img")
-        if (diskFile.exists() && diskFile.length() > 0L) {
-            decodeAvatar(diskFile.readBytes())?.let { bmp ->
-                memCache.put(url, bmp)
-                return@withContext bmp
-            }
-        }
-        runCatching {
-            val req = Request.Builder()
-                .url(url)
-                .header("User-Agent", RankChordAccountService.USER_AGENT)
-                .get()
-                .build()
-            httpClient.newCall(req).execute().use { res ->
-                if (!res.isSuccessful) return@runCatching null
-                val bytes = res.body?.bytes() ?: return@runCatching null
-                if (bytes.isEmpty() || bytes.size > 8 * 1024 * 1024) return@runCatching null
-                val bmp = decodeAvatar(bytes) ?: return@runCatching null
-                runCatching { diskFile.writeBytes(bytes) }
-                memCache.put(url, bmp)
-                bmp
-            }
-        }.getOrNull()
-    }
-
-    private fun decodeAvatar(bytes: ByteArray): Bitmap? {
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-        val maxSide = maxOf(bounds.outWidth, bounds.outHeight)
-        var sample = 1
-        while (maxSide / sample > 512) sample *= 2
-        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
-        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
-    }
-}
 
 fun trimAvatarMemoryCache() {
     AvatarImageLoader.trimMemory()
@@ -181,13 +102,14 @@ fun RankChordAvatarImage(
     val context = LocalContext.current
     val palette = LocalNuwaPalette.current
     val resolvedUrl = remember(urlString) { AvatarImageLoader.resolveUrl(urlString) }
-    var bitmap by remember(resolvedUrl) {
+    val revision = AvatarImageLoader.revision
+    var bitmap by remember(resolvedUrl, revision) {
         mutableStateOf(resolvedUrl?.let { AvatarImageLoader.peekMemory(it) })
     }
 
-    LaunchedEffect(resolvedUrl) {
+    LaunchedEffect(resolvedUrl, revision) {
         if (resolvedUrl != null && bitmap == null) {
-            bitmap = AvatarImageLoader.load(context, resolvedUrl)
+            bitmap = AvatarImageLoader.load(context, resolvedUrl, revision)
         }
     }
 

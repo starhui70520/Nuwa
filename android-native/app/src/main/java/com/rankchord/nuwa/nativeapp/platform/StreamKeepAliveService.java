@@ -30,7 +30,7 @@ public class StreamKeepAliveService extends Service {
 
     private final Object wakeLockGuard = new Object();
     private PowerManager.WakeLock wakeLock;
-    private volatile boolean stopping = false;
+    private final ForegroundSession session = new ForegroundSession();
 
     public static void start(Context context) {
         if (context == null) {
@@ -38,15 +38,15 @@ public class StreamKeepAliveService extends Service {
         }
         desiredActive = true;
         StreamKeepAliveService instance = activeInstance;
-        if (instance != null && !instance.stopping) {
-            instance.acquireWakeLock();
+        if (instance != null && instance.renewIfForeground()) {
             return;
         }
         Context app = context.getApplicationContext();
         Intent intent = new Intent(app, StreamKeepAliveService.class);
         try {
             ContextCompat.startForegroundService(app, intent);
-        } catch (Throwable ignored) {
+        } catch (RuntimeException ignored) {
+            if (activeInstance == null) desiredActive = false;
             // Android 12+ 若在后台状态下被调用可能抛出 ForegroundServiceStartNotAllowedException，静默降级。
         }
     }
@@ -62,23 +62,28 @@ public class StreamKeepAliveService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
-        activeInstance = this;
-        stopping = false;
         ensureNotificationChannel();
-        promoteToForeground();
+        if (!session.promote(this::promoteToForeground)) {
+            desiredActive = false;
+            stopSelfSafely();
+            return;
+        }
+        activeInstance = this;
     }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        activeInstance = this;
-        stopping = false;
-        promoteToForeground();
-        if (!desiredActive) {
+        if (!desiredActive || !session.promote(this::promoteToForeground)) {
             stopSelfSafely();
             return START_NOT_STICKY;
         }
-        acquireWakeLock();
+        activeInstance = this;
+        if (!renewIfForeground()) stopSelfSafely();
         return START_NOT_STICKY;
+    }
+
+    private boolean renewIfForeground() {
+        return session.renew(() -> desiredActive && activeInstance == this, this::acquireWakeLock);
     }
 
     @Override
@@ -107,7 +112,7 @@ public class StreamKeepAliveService extends Service {
 
     @Override
     public void onDestroy() {
-        releaseWakeLock();
+        session.stop(this::releaseWakeLock);
         if (activeInstance == this) {
             activeInstance = null;
         }
@@ -115,8 +120,8 @@ public class StreamKeepAliveService extends Service {
     }
 
     private void stopSelfSafely() {
-        stopping = true;
-        releaseWakeLock();
+        session.stop(this::releaseWakeLock);
+        if (activeInstance == this) activeInstance = null;
         try {
             stopForeground(STOP_FOREGROUND_REMOVE);
         } catch (Throwable ignored) {
@@ -153,41 +158,38 @@ public class StreamKeepAliveService extends Service {
 
     @SuppressWarnings("deprecation")
     private void promoteToForeground() {
-        try {
-            Intent launchIntent = new Intent(this, MainActivity.class);
-            launchIntent.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
-            PendingIntent contentIntent = PendingIntent.getActivity(
-                this,
+        Intent launchIntent = new Intent(this, MainActivity.class);
+        launchIntent.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        PendingIntent contentIntent = PendingIntent.getActivity(
+            this,
+            NOTIFICATION_ID,
+            launchIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+        );
+
+        Notification.Builder builder = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+            ? new Notification.Builder(this, CHANNEL_ID)
+            : new Notification.Builder(this).setPriority(Notification.PRIORITY_LOW);
+
+        Notification notification = builder
+            .setSmallIcon(R.drawable.ic_stat_nuwa)
+            .setContentTitle("Nuwa 正在生成回复")
+            .setContentText("切到后台期间保持连接不断开")
+            .setContentIntent(contentIntent)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setShowWhen(false)
+            .setCategory(Notification.CATEGORY_SERVICE)
+            .build();
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(
                 NOTIFICATION_ID,
-                launchIntent,
-                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
             );
-
-            Notification.Builder builder = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
-                ? new Notification.Builder(this, CHANNEL_ID)
-                : new Notification.Builder(this).setPriority(Notification.PRIORITY_LOW);
-
-            Notification notification = builder
-                .setSmallIcon(R.drawable.ic_stat_nuwa)
-                .setContentTitle("Nuwa 正在生成回复")
-                .setContentText("切到后台期间保持连接不断开")
-                .setContentIntent(contentIntent)
-                .setOngoing(true)
-                .setOnlyAlertOnce(true)
-                .setShowWhen(false)
-                .setCategory(Notification.CATEGORY_SERVICE)
-                .build();
-
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                startForeground(
-                    NOTIFICATION_ID,
-                    notification,
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-                );
-            } else {
-                startForeground(NOTIFICATION_ID, notification);
-            }
-        } catch (Throwable ignored) {
+        } else {
+            startForeground(NOTIFICATION_ID, notification);
         }
     }
 

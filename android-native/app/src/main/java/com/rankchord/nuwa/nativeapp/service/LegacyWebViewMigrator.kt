@@ -1,15 +1,8 @@
 package com.rankchord.nuwa.nativeapp.service
 
-import android.annotation.SuppressLint
 import android.content.Context
 import android.content.SharedPreferences
 import android.util.Base64
-import android.webkit.JavascriptInterface
-import android.webkit.RenderProcessGoneDetail
-import android.webkit.WebResourceRequest
-import android.webkit.WebResourceResponse
-import android.webkit.WebView
-import android.webkit.WebViewClient
 import androidx.core.database.sqlite.transaction
 import com.rankchord.nuwa.nativeapp.data.AppLogLevel
 import com.rankchord.nuwa.nativeapp.data.AppLogStore
@@ -18,16 +11,14 @@ import com.rankchord.nuwa.nativeapp.data.SettingsPrefs
 import com.rankchord.nuwa.nativeapp.model.ChatSession
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.job
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
-import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.EOFException
 import java.io.File
@@ -36,6 +27,7 @@ import java.io.FileOutputStream
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.NoSuchFileException
+import java.nio.file.StandardCopyOption
 import java.nio.file.attribute.BasicFileAttributes
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
@@ -73,15 +65,12 @@ data class LegacyMigrationResult(
  * 1. Detects legacy sandbox data (`app_webview/Default/{Local Storage, IndexedDB}` and/or `files/nuwa_vault/sessions/<id>.json.gz`).
  * 2. Runs a zero-network, same-origin (`https://localhost` / `http://localhost`) local WebView script to extract:
  *    - `localStorage` (`chat-demo:*` credentials, tokens, user profile, API config, UI/speech settings)
- *    - IndexedDB `chat-demo.files` (streamed synchronously in 384 KB binary chunks on WebView's background JavaBridge thread
- *      directly to `files/nuwa_attachments/` -> <1 MB peak RAM even on 400+ images & 32 MB novel files!)
- *    - IndexedDB `chat-demo.sessions` (key-by-key cursor + 400K-char chunking -> 0 JNI/OOM on 1,000-round mega sessions!)
+ *    - IndexedDB attachments, acknowledged one 384 KiB chunk at a time after each disk write
+ *    - IndexedDB sessions, scanned in key batches and transferred in 400,000-character slices
  * 3. Sweeps native `files/nuwa_vault/sessions/<id>.json.gz` as a dual-source freshness & LevelDB-damage recovery safety net.
  * 4. Strictly read-only against legacy stores (never deletes old data) and idempotent for safe crash-resume.
  */
 object LegacyWebViewMigrator {
-    private const val MIGRATE_PATH = "/__nuwa_legacy_migrate__.html"
-    private const val IDLE_TIMEOUT_MS = 45_000L
     private const val VAULT_PROGRESS_ROWS = 64
 
     /**
@@ -289,6 +278,7 @@ object LegacyWebViewMigrator {
             }
             webViewSucceeded = allOriginsOk
             if (webViewSucceeded) {
+                job.ensureActive()
                 prefs.setLegacyWebViewOriginMigrated(true)
             }
         }
@@ -344,6 +334,7 @@ object LegacyWebViewMigrator {
         val allRequiredDone = webViewSucceeded && vaultSucceeded && (!hasWv || prefs.isLegacyWebViewOriginMigrated()) &&
             (!hasVault || prefs.isLegacyVaultMigrated())
         if (allRequiredDone) {
+            job.ensureActive()
             prefs.setLegacyWebViewMigrated(true)
         }
         logStore.record(
@@ -394,11 +385,7 @@ object LegacyWebViewMigrator {
         val error: String?,
     )
 
-    /**
-     * Named, R8-kept JS bridge running on Android WebView's dedicated background `JavaBridge` thread.
-     * Synchronous chunked execution provides natural backpressure (<1 MB RAM even on 400 images + 32 MB files)
-     * and guarantees zero ordering races between `finishFile()` and subsequent `saveSession()`.
-     */
+    /** IO-side receiver. No methods are published to a JavaScript frame. */
     internal class LegacyJsBridge(
         private val db: ChatDatabase,
         private val prefs: SettingsPrefs,
@@ -414,6 +401,7 @@ object LegacyWebViewMigrator {
         private val lastActivityMs: AtomicLong,
         private val doneSignal: CompletableDeferred<Pair<Boolean, String?>>,
         private val retries: SessionRetries = SessionRetries(),
+        private val job: Job? = null,
         private val onProgress: (LegacyMigrationProgress) -> Unit,
     ) {
         private val lock = Any()
@@ -424,10 +412,39 @@ object LegacyWebViewMigrator {
         private val openFileStreams = HashMap<String, Pair<File, FileOutputStream>>()
         private val failedFileIds = HashSet<String>()
         private val fileMetaMime = HashMap<String, String>()
-        private val openSessionBuffers = HashMap<String, StringBuilder>()
+        private val openSessionBuffers = HashMap<String, LegacySessionBuffer>()
+        private val declaredFileSizes = HashMap<String, Long>()
+        private var incompleteFiles = false
+        @Volatile private var closed = false
 
         private fun touch() {
+            job?.ensureActive()
+            check(!closed)
             lastActivityMs.set(System.currentTimeMillis())
+        }
+
+        fun receive(raw: String): Boolean {
+            touch()
+            val message = JSONArray(raw)
+            fun text(index: Int) = message.getString(index)
+            when (text(0)) {
+                "settings" -> onLocalStorage(text(1))
+                "counts" -> onCounts(message.getInt(1), message.getInt(2))
+                "known" -> return hasFile(text(1))
+                "file" -> beginFile(text(1), text(2), message.getLong(3))
+                "bytes" -> writeFileChunk(text(1), text(2))
+                "finishFile" -> finishFile(text(1))
+                "wanted" -> return wantsSession(text(1))
+                "session" -> saveSession(text(1), text(2))
+                "beginSession" -> beginSession(text(1), message.getInt(2))
+                "text" -> appendSessionChunk(text(1), text(2))
+                "finishSession" -> finishSession(text(1))
+                "failed" -> onRecordError(text(1), text(2), "Deferred")
+                "done" -> onOriginDone()
+                "error" -> onOriginError("Legacy extraction failed")
+                else -> error("Unknown legacy migration message")
+            }
+            return true
         }
 
         private fun resolveKnownFileName(fileId: String): String? {
@@ -448,8 +465,15 @@ object LegacyWebViewMigrator {
                 sessionsFailed.incrementAndGet()
             } else {
                 try {
+                    job?.ensureActive()
                     if (mergeLegacySession(db, converted, retries, key)) sessionsMigrated.incrementAndGet()
-                    retries.resolved(key)
+                    if (incompleteFiles) {
+                        // Retry attachment backfill without resurrecting a chat deleted after this import.
+                        retries.requireExisting(key)
+                        retries.defer(key)
+                    } else retries.resolved(key)
+                } catch (error: CancellationException) {
+                    throw error
                 } catch (error: Exception) {
                     retries.defer(key)
                     sessionsFailed.incrementAndGet()
@@ -468,6 +492,7 @@ object LegacyWebViewMigrator {
         }
 
         fun cleanupAbortedStreams() {
+            closed = true
             synchronized(lock) {
                 for ((_, pair) in openFileStreams) {
                     runCatching { pair.second.close() }
@@ -476,11 +501,11 @@ object LegacyWebViewMigrator {
                 openFileStreams.clear()
                 openSessionBuffers.clear()
                 fileMetaMime.clear()
+                declaredFileSizes.clear()
                 failedFileIds.clear()
             }
         }
 
-        @JavascriptInterface
         fun onLocalStorage(jsonStr: String) {
             touch()
             if (!retries.needsSettings) return
@@ -503,13 +528,13 @@ object LegacyWebViewMigrator {
                         onProgress(LegacyMigrationProgress(stage = "settings"))
                     }
                 }.onFailure { e ->
+                    if (e is CancellationException) throw e
                     settingsFailed = true
                     logStore.record(AppLogLevel.WARN, "legacyMigration.ls", "Settings migration deferred")
                 }
             }
         }
 
-        @JavascriptInterface
         fun onCounts(filesCount: Int, sessionsCount: Int) {
             touch()
             totalFilesHint.set(filesCount.coerceAtLeast(0))
@@ -525,35 +550,39 @@ object LegacyWebViewMigrator {
             )
         }
 
-        @JavascriptInterface
         fun hasFile(fileId: String): Boolean {
             touch()
             return resolveKnownFileName(fileId) != null
         }
 
-        @JavascriptInterface
-        fun beginFile(fileId: String, mimeType: String) {
+        fun beginFile(fileId: String, mimeType: String, expected: Long = -1L) {
             touch()
             synchronized(lock) {
                 failedFileIds.remove(fileId)
                 runCatching {
+                    val dir = attachmentStore.filesDirectory
+                    require(expected == -1L || expected in 1L..LegacyMigrationChannel.MAX_FILE_BYTES)
+                    check(dir.usableSpace >= LegacyMigrationChannel.SPACE_RESERVE + expected.coerceAtLeast(1))
+                    check(openFileStreams.isEmpty() || openFileStreams.containsKey(fileId))
                     val stem = LegacyWebViewCodec.safeLegacyFileKey(fileId)
-                    val tmp = File(attachmentStore.filesDirectory, "legacy_$stem.tmp")
+                    val tmp = File(dir, "legacy_$stem.tmp")
                     openFileStreams.remove(fileId)?.let { (oldTmp, oldFos) ->
                         runCatching { oldFos.close() }
                         runCatching { oldTmp.delete() }
                     }
+                    declaredFileSizes[fileId] = expected
                     fileMetaMime[fileId] = mimeType
                     openFileStreams[fileId] = tmp to FileOutputStream(tmp)
                 }.onFailure { e ->
+                    if (e is CancellationException) throw e
+                    incompleteFiles = true
                     failedFileIds.add(fileId)
                     filesFailed.incrementAndGet()
-                    logStore.record(AppLogLevel.WARN, "legacyMigration.file", "beginFile($fileId): ${e.message}")
+                    logStore.record(AppLogLevel.WARN, "legacyMigration.file", "Could not stage legacy attachment")
                 }
             }
         }
 
-        @JavascriptInterface
         fun writeFileChunk(fileId: String, base64Chunk: String) {
             touch()
             if (base64Chunk.isEmpty()) return
@@ -561,10 +590,16 @@ object LegacyWebViewMigrator {
                 if (fileId in failedFileIds) return
                 val pair = openFileStreams[fileId] ?: return
                 runCatching {
+                    require(base64Chunk.length <= LegacyMigrationChannel.FILE_SLICE_BYTES / 3 * 4)
                     require(isValidBase64Chunk(base64Chunk)) { "malformed base64 chunk" }
                     val bytes = Base64.decode(base64Chunk, Base64.DEFAULT)
-                    if (bytes.isNotEmpty()) pair.second.write(bytes)
+                    val maximum = declaredFileSizes[fileId]?.takeIf { it > 0 } ?: LegacyMigrationChannel.MAX_FILE_BYTES
+                    check(bytes.isNotEmpty() && pair.second.channel.position() <= maximum - bytes.size)
+                    check(pair.first.parentFile!!.usableSpace >= LegacyMigrationChannel.SPACE_RESERVE + bytes.size)
+                    pair.second.write(bytes)
                 }.onFailure { e ->
+                    if (e is CancellationException) throw e
+                    incompleteFiles = true
                     // Abort immediately so a truncated/corrupted `.tmp` can NEVER be promoted by finishFile()!
                     failedFileIds.add(fileId)
                     openFileStreams.remove(fileId)
@@ -587,10 +622,10 @@ object LegacyWebViewMigrator {
             return true
         }
 
-        @JavascriptInterface
         fun finishFile(fileId: String) {
             touch()
             synchronized(lock) {
+                val expected = declaredFileSizes.remove(fileId) ?: -1L
                 if (failedFileIds.remove(fileId)) {
                     openFileStreams.remove(fileId)?.let { (t, s) ->
                         runCatching { s.close() }
@@ -604,12 +639,13 @@ object LegacyWebViewMigrator {
                 val (tmp, fos) = pair
                 runCatching {
                     fos.flush()
-                    runCatching { fos.fd.sync() }
+                    fos.fd.sync()
                     fos.close()
-                    if (!tmp.exists() || tmp.length() <= 0L) {
+                    if (!tmp.exists() || tmp.length() <= 0L || (expected >= 0 && tmp.length() != expected)) {
+                        incompleteFiles = true
                         runCatching { tmp.delete() }
                         filesFailed.incrementAndGet()
-                        logStore.record(AppLogLevel.WARN, "legacyMigration.file", "finishFile($fileId): empty output rejected")
+                        logStore.record(AppLogLevel.WARN, "legacyMigration.file", "Incomplete legacy attachment")
                         return@runCatching
                     }
                     val header = ByteArray(16)
@@ -620,11 +656,9 @@ object LegacyWebViewMigrator {
                     val stem = LegacyWebViewCodec.safeLegacyFileKey(fileId)
                     val finalName = "legacy_$stem.$sniffedExt"
                     val target = File(attachmentStore.filesDirectory, finalName)
-                    if (target.exists()) target.delete()
-                    if (!tmp.renameTo(target)) {
-                        tmp.copyTo(target, overwrite = true)
-                        tmp.delete()
-                    }
+                    job?.ensureActive()
+                    check(!target.exists())
+                    Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE)
                     migratedFileMap[fileId] = finalName
                     existingByStem[stem] = finalName
                     val done = filesMigrated.incrementAndGet()
@@ -640,18 +674,21 @@ object LegacyWebViewMigrator {
                 }.onFailure { e ->
                     runCatching { fos.close() }
                     runCatching { tmp.delete() }
+                    if (e is CancellationException) throw e
+                    incompleteFiles = true
                     filesFailed.incrementAndGet()
-                    logStore.record(AppLogLevel.WARN, "legacyMigration.file", "finishFile($fileId): ${e.message}")
+                    logStore.record(AppLogLevel.WARN, "legacyMigration.file", "Could not publish legacy attachment")
                 }
             }
         }
 
-        @JavascriptInterface
         fun onRecordError(kind: String, key: String, msg: String) {
             touch()
             if (kind == "file") {
                 synchronized(lock) {
-                    failedFileIds.add(key)
+                    incompleteFiles = true
+                    declaredFileSizes.remove(key)
+                    failedFileIds.remove(key)
                     openFileStreams.remove(key)?.let { (t, s) ->
                         runCatching { s.close() }
                         runCatching { t.delete() }
@@ -660,28 +697,29 @@ object LegacyWebViewMigrator {
                 }
                 filesFailed.incrementAndGet()
             } else {
-                synchronized(lock) { if (retries.accepts(key)) retries.defer(key) }
+                synchronized(lock) {
+                    openSessionBuffers.remove(key)
+                    if (retries.accepts(key)) retries.defer(key)
+                }
                 sessionsFailed.incrementAndGet()
             }
-            logStore.record(AppLogLevel.WARN, "legacyMigration.$kind", "$key: $msg")
+            logStore.record(AppLogLevel.WARN, "legacyMigration.record", "Legacy record deferred")
         }
 
-        @JavascriptInterface
         fun wantsSession(key: String): Boolean {
             touch()
             return retries.accepts(key)
         }
 
-        @JavascriptInterface
         fun saveSession(sessionId: String, rawJson: String) {
             touch()
             synchronized(lock) {
+                require(rawJson.length <= LegacyMigrationChannel.MAX_SESSION_CHARS)
                 if (retries.accepts(sessionId)) persistLegacySession(sessionId, rawJson)
                 else sessionsExamined++
             }
         }
 
-        @JavascriptInterface
         fun beginSession(sessionId: String, totalLen: Int) {
             touch()
             synchronized(lock) {
@@ -689,43 +727,42 @@ object LegacyWebViewMigrator {
                     sessionsExamined++
                     return
                 }
-                openSessionBuffers[sessionId] = StringBuilder(totalLen.coerceIn(1024, 16_777_216))
+                check(openSessionBuffers.isEmpty())
+                openSessionBuffers[sessionId] = LegacySessionBuffer(totalLen)
             }
         }
 
-        @JavascriptInterface
         fun appendSessionChunk(sessionId: String, chunk: String) {
             touch()
             synchronized(lock) {
-                openSessionBuffers[sessionId]?.append(chunk)
+                checkNotNull(openSessionBuffers[sessionId]).append(chunk)
             }
         }
 
-        @JavascriptInterface
         fun finishSession(sessionId: String) {
             touch()
             synchronized(lock) {
                 val sb = openSessionBuffers.remove(sessionId) ?: return
-                persistLegacySession(sessionId, sb.toString())
+                persistLegacySession(sessionId, sb.finish())
             }
         }
 
-        @JavascriptInterface
         fun onOriginDone() {
             touch()
-            val complete = synchronized(lock) { retries.finish(settingsFailed) }
+            val complete = synchronized(lock) {
+                openFileStreams.isEmpty() && openSessionBuffers.isEmpty() &&
+                    retries.finish(settingsFailed) && !incompleteFiles
+            }
             if (complete) doneSignal.complete(true to null)
             else doneSignal.complete(false to "Session migration deferred")
         }
 
-        @JavascriptInterface
         fun onOriginError(msg: String) {
             touch()
             doneSignal.complete(false to msg)
         }
     }
 
-    @SuppressLint("SetJavaScriptEnabled")
     private suspend fun extractFromWebViewOrigin(
         context: Context,
         origin: String,
@@ -760,80 +797,25 @@ object LegacyWebViewMigrator {
             lastActivityMs = lastActivityMs,
             doneSignal = doneSignal,
             retries = withContext(Dispatchers.IO) { sessionRetries(context, origin) },
+            job = currentCoroutineContext().job,
             onProgress = onProgress,
         )
 
-        var webView: WebView? = null
-        val targetUrl = "$origin$MIGRATE_PATH"
+        val messages = LegacyMigrationChannel(doneSignal)
+        val page = LegacyMigrationPage(context, origin, messages)
         return try {
-            withContext(Dispatchers.Main) {
-                val wv = WebView(context)
-                webView = wv
-                wv.settings.apply {
-                    javaScriptEnabled = true
-                    domStorageEnabled = true
-                    @Suppress("DEPRECATION")
-                    databaseEnabled = true
-                    allowFileAccess = false
-                }
-                wv.addJavascriptInterface(bridge, "AndroidLegacyBridge")
-                wv.webViewClient = object : WebViewClient() {
-                    override fun shouldInterceptRequest(
-                        view: WebView?,
-                        request: WebResourceRequest?,
-                    ): WebResourceResponse? {
-                        val u = request?.url ?: return null
-                        if (u.path == MIGRATE_PATH) {
-                            val bytes = MIGRATION_HTML.toByteArray(StandardCharsets.UTF_8)
-                            return WebResourceResponse(
-                                "text/html",
-                                "UTF-8",
-                                200,
-                                "OK",
-                                mapOf("Cache-Control" to "no-store"),
-                                ByteArrayInputStream(bytes),
-                            )
-                        }
-                        return null
-                    }
-
-                    override fun onRenderProcessGone(
-                        view: WebView?,
-                        detail: RenderProcessGoneDetail?,
-                    ): Boolean {
-                        doneSignal.complete(false to "WebView render process terminated")
-                        return true
-                    }
-                }
-                wv.loadUrl(targetUrl)
+            withContext(Dispatchers.Main.immediate) { page.start() }
+            val (ok, error) = messages.consume(bridge::receive) { accepted ->
+                withContext(Dispatchers.Main.immediate) { page.acknowledge(accepted) }
             }
-
-            // Watchdog monitors idle time (resets on every chunk/session!) so 400-img migrations never time out
-            val watchdog = CoroutineScope(Dispatchers.Default).launch {
-                while (!doneSignal.isCompleted) {
-                    delay(1000L)
-                    if (System.currentTimeMillis() - lastActivityMs.get() > IDLE_TIMEOUT_MS) {
-                        doneSignal.complete(false to "Migration WebView idle timeout on $origin")
-                        break
-                    }
-                }
-            }
-            val (ok, err) = doneSignal.await()
-            watchdog.cancel()
-            OriginExtractResult(succeeded = ok, settingsImported = settingsImportedFlag.get(), error = err)
-        } catch (e: Throwable) {
-            logStore.record(AppLogLevel.ERROR, "legacyMigration.wv", e.message ?: "WebView extract failed")
-            OriginExtractResult(succeeded = false, settingsImported = settingsImportedFlag.get(), error = e.message)
+            OriginExtractResult(succeeded = ok, settingsImported = settingsImportedFlag.get(), error = error)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            logStore.record(AppLogLevel.ERROR, "legacyMigration.wv", "Legacy extraction failed: " + error.javaClass.simpleName)
+            OriginExtractResult(succeeded = false, settingsImported = settingsImportedFlag.get(), error = "WebView extract failed")
         } finally {
-            withContext(Dispatchers.Main) {
-                runCatching {
-                    webView?.stopLoading()
-                    webView?.removeJavascriptInterface("AndroidLegacyBridge")
-                    webView?.destroy()
-                }
-                webView = null
-            }
-            bridge.cleanupAbortedStreams()
+            messages.release(page::stop, bridge::cleanupAbortedStreams)
         }
     }
 
@@ -910,9 +892,10 @@ object LegacyWebViewMigrator {
                     job.ensureActive()
                     val n = gz.read(buf)
                     if (n <= 0) break
+                    check(n <= LegacyMigrationChannel.MAX_VAULT_BYTES - out.size())
                     out.write(buf, 0, n)
                 }
-                out.toString("UTF-8")
+                out.toString("UTF-8").also { check(it.length <= LegacyMigrationChannel.MAX_SESSION_CHARS) }
             }
         }
     } catch (_: ZipException) {
@@ -933,178 +916,4 @@ object LegacyWebViewMigrator {
         return null
     }
 
-    /**
-     * Zero-network same-origin extraction page served locally via `shouldInterceptRequest`.
-     * Streams localStorage, IndexedDB `chat-demo.files` (384KB binary chunks), and
-     * IndexedDB `chat-demo.sessions` (key-by-key + 400K-char chunking) to [LegacyJsBridge].
-     */
-    private val MIGRATION_HTML = """
-        <!doctype html>
-        <html><head><meta charset="utf-8"></head><body>
-        <script>
-        (async function() {
-          const bridge = window.AndroidLegacyBridge;
-          if (!bridge) return;
-          const CHUNK_BYTES = 393216; // 384 KiB (exact multiple of 3 for clean Base64)
-          const SESSION_CHUNK_CHARS = 400000;
-
-          function uint8ToBase64(bytes) {
-            let bin = '';
-            const step = 8192;
-            for (let i = 0; i < bytes.length; i += step) {
-              const sub = bytes.subarray(i, Math.min(i + step, bytes.length));
-              bin += String.fromCharCode.apply(null, sub);
-            }
-            return btoa(bin);
-          }
-
-          function reqToPromise(req) {
-            return new Promise((resolve, reject) => {
-              req.onsuccess = () => resolve(req.result);
-              req.onerror = () => reject(req.error || new Error('IDB request failed'));
-            });
-          }
-
-          function openExistingDb(name) {
-            return new Promise((resolve, reject) => {
-              let createdFresh = false;
-              const req = indexedDB.open(name);
-              req.onupgradeneeded = () => {
-                // DB did not exist on this origin; abort creation so we don't pollute empty storage!
-                createdFresh = true;
-                try { req.transaction.abort(); } catch (_) {}
-              };
-              req.onsuccess = () => {
-                const db = req.result;
-                if (createdFresh) {
-                  try { db.close(); } catch (_) {}
-                  resolve(null);
-                } else {
-                  resolve(db);
-                }
-              };
-              req.onerror = () => {
-                if (createdFresh) resolve(null);
-                else reject(req.error || new Error('openDB failed'));
-              };
-            });
-          }
-
-          async function getAllKeys(db, storeName) {
-            try {
-              const tx = db.transaction(storeName, 'readonly');
-              const store = tx.objectStore(storeName);
-              if (typeof store.getAllKeys === 'function') {
-                return await reqToPromise(store.getAllKeys());
-              }
-            } catch (_) {}
-            return await new Promise((resolve) => {
-              const out = [];
-              try {
-                const tx = db.transaction(storeName, 'readonly');
-                const curReq = tx.objectStore(storeName).openKeyCursor();
-                curReq.onsuccess = (e) => {
-                  const cur = e.target.result;
-                  if (cur) {
-                    out.push(cur.key);
-                    try { cur.continue(); } catch (_) { resolve(out); }
-                  } else {
-                    resolve(out);
-                  }
-                };
-                curReq.onerror = () => resolve(out);
-              } catch (_) {
-                resolve(out);
-              }
-            });
-          }
-
-          async function getOne(db, storeName, key) {
-            const tx = db.transaction(storeName, 'readonly');
-            return await reqToPromise(tx.objectStore(storeName).get(key));
-          }
-
-          try {
-            // 1. Extract all `chat-demo:*` localStorage keys
-            const lsObj = {};
-            try {
-              for (let i = 0; i < localStorage.length; i++) {
-                const k = localStorage.key(i);
-                if (k && k.startsWith('chat-demo:')) {
-                  const v = localStorage.getItem(k);
-                  if (v !== null) lsObj[k] = v;
-                }
-              }
-            } catch (_) {}
-            bridge.onLocalStorage(JSON.stringify(lsObj));
-
-            // 2. Open legacy IndexedDB `chat-demo` (if present on this origin)
-            const db = await openExistingDb('chat-demo');
-            if (!db) {
-              bridge.onOriginDone();
-              return;
-            }
-
-            try {
-              const hasFilesStore = db.objectStoreNames.contains('files');
-              const hasSessionsStore = db.objectStoreNames.contains('sessions');
-              const fileKeys = hasFilesStore ? await getAllKeys(db, 'files') : [];
-              const sessionKeys = hasSessionsStore ? await getAllKeys(db, 'sessions') : [];
-              bridge.onCounts(fileKeys.length, sessionKeys.length);
-
-              // 3. Stream binary attachments FIRST so `migratedFileMap` is ready before sessions link them
-              for (let i = 0; i < fileKeys.length; i++) {
-                const key = String(fileKeys[i]);
-                if (bridge.hasFile(key)) continue;
-                try {
-                  const rec = await getOne(db, 'files', fileKeys[i]);
-                  const blob = rec && rec.blob;
-                  if (!blob || typeof blob.slice !== 'function') continue;
-                  bridge.beginFile(key, blob.type || '');
-                  const size = blob.size || 0;
-                  for (let off = 0; off < size; off += CHUNK_BYTES) {
-                    const slice = blob.slice(off, Math.min(off + CHUNK_BYTES, size));
-                    const buf = await slice.arrayBuffer();
-                    if (buf.byteLength > 0) {
-                      bridge.writeFileChunk(key, uint8ToBase64(new Uint8Array(buf)));
-                    }
-                  }
-                  bridge.finishFile(key);
-                } catch (err) {
-                  bridge.onRecordError('file', key, String(err && err.message ? err.message : err));
-                }
-              }
-
-              // 4. Stream sessions one by one (chunked if > 400K chars to handle 1,000-round mega sessions!)
-              for (let i = 0; i < sessionKeys.length; i++) {
-                const key = String(sessionKeys[i]);
-                if (!bridge.wantsSession(key)) continue;
-                try {
-                  const sess = await getOne(db, 'sessions', sessionKeys[i]);
-                  if (!sess) continue;
-                  const json = JSON.stringify(sess);
-                  if (json.length <= SESSION_CHUNK_CHARS) {
-                    bridge.saveSession(key, json);
-                  } else {
-                    bridge.beginSession(key, json.length);
-                    for (let off = 0; off < json.length; off += SESSION_CHUNK_CHARS) {
-                      bridge.appendSessionChunk(key, json.slice(off, off + SESSION_CHUNK_CHARS));
-                    }
-                    bridge.finishSession(key);
-                  }
-                } catch (err) {
-                  bridge.onRecordError('session', key, String(err && err.message ? err.message : err));
-                }
-              }
-            } finally {
-              try { db.close(); } catch (_) {}
-            }
-            bridge.onOriginDone();
-          } catch (e) {
-            bridge.onOriginError(String(e && e.message ? e.message : e));
-          }
-        })();
-        </script>
-        </body></html>
-    """.trimIndent()
 }

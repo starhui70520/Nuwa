@@ -59,6 +59,8 @@ import com.rankchord.nuwa.nativeapp.model.ReplyStatus
 import com.rankchord.nuwa.nativeapp.model.ReplyStep
 import com.rankchord.nuwa.nativeapp.model.SessionCreationBinding
 import com.rankchord.nuwa.nativeapp.platform.PendingMigrationStore
+import com.rankchord.nuwa.nativeapp.platform.DeepSeekWebSession
+import com.rankchord.nuwa.nativeapp.service.AvatarImageLoader
 import com.rankchord.nuwa.nativeapp.service.HistoryImportSource
 import com.rankchord.nuwa.nativeapp.service.HistoryInputCache
 import com.rankchord.nuwa.nativeapp.service.IncomingDocuments
@@ -4058,6 +4060,12 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             showToast("未能安全保存账号设置，请检查设备存储后重试")
             return false
         }
+        if (prev.rcUser?.id != saved.rcUser?.id || AuthMode.RANKAI_FREE in clear) {
+            AvatarImageLoader.evictAll(appContext)
+        }
+        if (prev.dshToken.isNotBlank() && saved.dshToken.isBlank() ||
+            AuthMode.DEEPSEEK_ACCOUNT in clear && saved.dshToken.isBlank()
+        ) DeepSeekWebSession.signedOut()
         _uiState.update { it.copy(settings = saved) }
         if (routeChanged || summaryChanged || extractionChanged) viewModelScope.launch {
             memoryApproval.reset()

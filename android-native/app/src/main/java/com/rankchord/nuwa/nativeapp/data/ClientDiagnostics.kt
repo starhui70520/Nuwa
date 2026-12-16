@@ -1,7 +1,27 @@
 package com.rankchord.nuwa.nativeapp.data
 
+import android.database.sqlite.SQLiteConstraintException
+import android.database.sqlite.SQLiteDatabaseCorruptException
+import android.database.sqlite.SQLiteDiskIOException
+import android.database.sqlite.SQLiteException
+import android.database.sqlite.SQLiteFullException
+import com.rankchord.nuwa.nativeapp.network.AiFailureKind
 import com.rankchord.nuwa.nativeapp.network.AiStreamException
+import com.rankchord.nuwa.nativeapp.service.ArchiveImportUserException
+import org.json.JSONException
+import java.io.EOFException
+import java.io.FileNotFoundException
+import java.io.IOException
+import java.io.InterruptedIOException
+import java.net.ConnectException
+import java.net.SocketException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import java.util.Locale
+import java.util.concurrent.CancellationException
+import java.util.zip.ZipException
+import javax.net.ssl.SSLException
+import javax.net.ssl.SSLHandshakeException
 
 /**
  * Only typed counters and known failure classes enter issue reports. Server error bodies,
@@ -14,10 +34,13 @@ internal object ClientDiagnostics {
         "attachment.upload", "attachment.prepare", "attachment.expired", "attachment.scopeUpload",
         "request.attachments", "request.context", "compaction.start", "compaction.segment",
         "compaction.batch", "compaction.cancel", "history.batch", "history.cleanup", "history.delete",
-        "import.file", "import.link", "memory.extract", "studio.load", "studio.saveCard",
+        "history.backfill", "history.index", "history.page", "history.refresh", "history.search",
+        "import.file", "import.link", "import.detach", "memory.extract", "memory.extractManual",
+        "studio.character", "studio.page", "studio.load", "studio.saveCard",
         "studio.saveMemory", "studio.deleteMemory", "studio.saveGroup", "studio.deleteGroup",
         "studio.saveLore", "studio.deleteLore", "legacyMigration", "legacyMigration.vault",
         "legacyMigration.ls", "legacyMigration.file", "legacyMigration.sess", "legacyMigration.wv",
+        "legacyMigration.record",
     )
     private val counters = setOf(
         "accepted", "total", "failed", "skipped", "beforeText", "afterText", "raw", "docs", "images",
@@ -49,9 +72,47 @@ internal object ClientDiagnostics {
         "request.context", "request.attachments", "legacyMigration", "chatDb.save",
     )
 
+    // Stable wire labels survive R8. Never copy messages, file IDs or class names into a report.
+    private fun streamCategory(kind: AiFailureKind): String = when (kind) {
+        AiFailureKind.Generic -> "AiStreamException"
+        AiFailureKind.MissingCurrentAttachments -> "MissingCurrentAttachments"
+        AiFailureKind.InterruptedStream -> "InterruptedStream"
+        AiFailureKind.Input32kLimit -> "Input32kLimit"
+        AiFailureKind.OpenAISearchRejected -> "OpenAISearchRejected"
+        AiFailureKind.OpenAIThinkingRejected -> "OpenAIThinkingRejected"
+        AiFailureKind.OpenAIFileBlockRejected -> "OpenAIFileBlockRejected"
+        is AiFailureKind.TooManyImages -> "TooManyImages"
+        is AiFailureKind.UnsupportedImage -> "UnsupportedImage"
+        is AiFailureKind.InvalidatedFiles -> "InvalidatedFiles"
+    }
+
     fun failure(error: Throwable): String {
-        val type = (error as? AiStreamException)?.kind?.javaClass?.simpleName?.takeIf { it in categories }
-            ?: error.javaClass.simpleName.takeIf { it in categories } ?: "unclassified"
+        val type = when (error) {
+            is AiStreamException -> streamCategory(error.kind)
+            is ArchiveImportUserException -> "ArchiveImportUserException"
+            is CancellationException -> "CancellationException"
+            is SocketTimeoutException -> "SocketTimeoutException"
+            is ConnectException -> "ConnectException"
+            is UnknownHostException -> "UnknownHostException"
+            is SocketException -> "SocketException"
+            is SSLHandshakeException -> "SSLHandshakeException"
+            is SSLException -> "SSLException"
+            is InterruptedIOException -> "InterruptedIOException"
+            is EOFException -> "EOFException"
+            is FileNotFoundException -> "FileNotFoundException"
+            is ZipException -> "ZipException"
+            is IOException -> "IOException"
+            is SQLiteFullException -> "SQLiteFullException"
+            is SQLiteDiskIOException -> "SQLiteDiskIOException"
+            is SQLiteDatabaseCorruptException -> "SQLiteDatabaseCorruptException"
+            is SQLiteConstraintException -> "SQLiteConstraintException"
+            is SQLiteException -> "SQLiteException"
+            is JSONException -> "JSONException"
+            is SecurityException -> "SecurityException"
+            is IllegalStateException -> "IllegalStateException"
+            is IllegalArgumentException -> "IllegalArgumentException"
+            else -> "unclassified"
+        }
         val status = (error as? AiStreamException)?.httpStatus?.takeIf { it in 400..599 }
         return if (status == null) type else "$type HTTP $status"
     }
@@ -81,7 +142,11 @@ internal object ClientDiagnostics {
             }.take(32).joinToString(" ")
         } else ""
         val message = fields.ifBlank {
-            val type = raw.substringBefore(':').substringBefore(' ').takeIf { it in categories }
+            val type = if (source == "legacyMigration.record" && raw == "Legacy record deferred") {
+                "deferred"
+            } else {
+                raw.substringBefore(':').substringBefore(' ').takeIf { it in categories }
+            }
             val status = legacyStatus.find(raw)?.groupValues?.get(1)
             listOfNotNull(type, status?.let { "HTTP $it" }).joinToString(" ").ifEmpty { "unclassified" }
         }

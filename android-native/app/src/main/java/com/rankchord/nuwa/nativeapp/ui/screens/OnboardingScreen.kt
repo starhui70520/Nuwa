@@ -82,6 +82,12 @@ fun OnboardingScreen(
     var apiKey by remember { mutableStateOf("") }
     var verifying by remember { mutableStateOf(false) }
     var verifyError by remember { mutableStateOf<String?>(null) }
+    fun returnHome() {
+        step = OnboardingStep.HOME
+        apiKey = ""
+        verifyError = null
+    }
+    androidx.activity.compose.BackHandler(enabled = step != OnboardingStep.HOME, onBack = ::returnHome)
 
     Box(
         modifier = Modifier
@@ -355,10 +361,7 @@ fun OnboardingScreen(
                     .displayCutoutPadding()
                     .padding(start = 20.dp, top = 12.dp)
                     .nuwaGlassSurface(palette, CircleShape, elevation = 4.dp)
-                    .clickable {
-                        step = OnboardingStep.HOME
-                        verifyError = null
-                    }
+                    .clickable(onClick = ::returnHome)
                     .padding(horizontal = 14.dp, vertical = 8.dp),
             ) {
                 Text("返回", fontSize = 14.sp, fontWeight = FontWeight.Medium, color = palette.labelPrimary)
