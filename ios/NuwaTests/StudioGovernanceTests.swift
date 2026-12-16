@@ -77,7 +77,7 @@ final class StudioGovernanceTests: XCTestCase {
         extracted.content = "outdated model result"
         XCTAssertThrowsError(try db.upsertCharacterMemories([extracted], source: source))
         XCTAssertEqual(db.loadAllCharacters().first?.memories.first?.content, "manual edit")
-        try db.deleteCharacterMemory(memoryId: memory.id)
+        try db.deleteCharacterMemory(characterId: card.id, memoryId: memory.id)
         XCTAssertThrowsError(try db.upsertCharacterMemories([extracted], source: source))
         XCTAssertTrue(try XCTUnwrap(db.loadAllCharacters().first).memories.isEmpty)
         try db.deleteSessionBindings([binding.sessionId])

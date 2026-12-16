@@ -32,6 +32,7 @@ enum DirectorContext {
         from original: AIClient.StreamParams, prompt: String, model: String
     ) -> AIClient.StreamParams {
         var next = original
+        next.rejectedFileIds.removeAll()
         next.question.content = prompt
         next.model = model
         next.thinkingEnabled = false
@@ -46,13 +47,9 @@ enum DirectorContext {
 /// A retry must change exactly one rejected input and happen before any
 /// provider output. A failed synthesis never reruns a completed actor call.
 struct DirectorAttempt {
-    enum Recovery: Equatable { case retry, refresh(Set<String>), stop }
-
+    typealias Recovery = StreamRecovery.Decision
     private(set) var request: AIClient.StreamParams
-    private var received = false
-    private var refreshed = false
-    private var tried = Set<OpenAISearchMode>()
-    private var retries = 0
+    private var recovery = StreamRecovery(maxRetries: 12)
 
     init(_ params: AIClient.StreamParams) {
         request = params
@@ -60,10 +57,7 @@ struct DirectorAttempt {
     }
 
     mutating func observe(_ event: AIStreamEvent) {
-        switch event {
-        case .historyAttachmentsOmitted, .disablePrefix: break
-        default: received = true
-        }
+        recovery.observe(event)
     }
 
     mutating func replaceAttachments(_ value: DirectorContext.Prepared) {
@@ -72,47 +66,9 @@ struct DirectorAttempt {
     }
 
     mutating func recover(_ error: AIClientError) -> Recovery {
-        guard !received, retries < 12 else { return .stop }
-        retries += 1
-        let openAI = !request.useAccount && request.apiProtocol == .openai
-        switch error {
-        case .openAISearchParamRejected where openAI && request.openAISearchMode != .none:
-            tried.insert(request.openAISearchMode)
-            let next = AIClient.nextOpenAISearchFallback(
-                current: request.openAISearchMode, tried: tried, baseUrl: request.baseUrl
-            )
-            guard !tried.contains(next) else { return .stop }
-            request.openAISearchMode = next
-            if next == .none { request.searchEnabled = false }
-        case .openAIThinkingParamRejected where openAI && request.openAIIncludeThinking:
-            request.openAIIncludeThinking = false
-        case .openAIFileBlockRejected where openAI && !request.openAIForceInlineFallback:
-            if request.openAIFileBlockStyle == .deepseekFlat && !AIClient.isDeepSeekHost(request.baseUrl) {
-                request.openAIFileBlockStyle = .openaiNested
-            } else {
-                guard request.question.files.allSatisfy({
-                    $0.isImage || AIClient.canInlineTextFile(name: $0.name, size: $0.size)
-                }) else { return .stop }
-                request.openAIForceInlineFallback = true
-            }
-        case .tooManyImages(let cap, _) where cap > 0 && cap < request.imageCap:
-            request.imageCap = cap
-        case .unsupportedImage(let ids, _):
-            let historical = Set(request.history.flatMap(\.files).compactMap { $0.isImage ? $0.serverId : nil })
-            let current = Set(request.question.files.compactMap(\.serverId))
-            let excluded = Set(ids).intersection(historical).subtracting(current).subtracting(request.rejectedFileIds)
-            guard !excluded.isEmpty else { return .stop }
-            request.rejectedFileIds.formUnion(excluded)
-        case .invalidatedFiles(let ids, _) where !refreshed && !ids.isEmpty:
-            refreshed = true
-            return .refresh(ids)
-        default:
-            guard !request.omitExtendedFor1M, error.is32kInputLimit else { return .stop }
-            request.omitExtendedFor1M = true
-            request.searchEnabled = false
-            request.openAISearchMode = .none
-        }
-        return .retry
+        let decision = recovery.recover(error, sent: request)
+        if let next = recovery.pending { request = next }
+        return decision
     }
 }
 

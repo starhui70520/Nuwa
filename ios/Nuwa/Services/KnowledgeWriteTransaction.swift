@@ -80,3 +80,34 @@ struct KnowledgeWriteTransaction {
         try body(stmt)
     }
 }
+
+/// Group and character IDs come from the editor that submitted the operation.
+/// Check ownership inside the same immediate transaction as the row and FTS update.
+extension KnowledgeWriteTransaction {
+    enum EntryKind { case lore, memory }
+    struct OwnerChanged: LocalizedError {
+        var errorDescription: String? { "项目或角色已删除，或条目已属于其他所有者。请核对后重试。" }
+    }
+
+    func requireOwner(_ kind: EntryKind, entryID: String, ownerID: String) throws {
+        guard !entryID.isEmpty, !ownerID.isEmpty else { throw OwnerChanged() }
+        let sql: String
+        switch kind {
+        case .lore:
+            sql = """
+                SELECT 1 FROM creation_groups WHERE id = ? AND NOT EXISTS (
+                    SELECT 1 FROM worldbook_entries WHERE id = ? AND group_id <> ?
+                )
+                """
+        case .memory:
+            sql = """
+                SELECT 1 FROM characters WHERE id = ? AND NOT EXISTS (
+                    SELECT 1 FROM character_memories WHERE id = ? AND character_id <> ?
+                )
+                """
+        }
+        var found = false
+        try rows(sql, [.text(ownerID), .text(entryID), .text(ownerID)]) { _ in found = true }
+        guard found else { throw OwnerChanged() }
+    }
+}

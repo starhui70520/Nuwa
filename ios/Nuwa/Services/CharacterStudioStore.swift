@@ -34,6 +34,7 @@ final class CharacterStudioStore: ObservableObject {
     /// The serial queue decides commit order. Only publish successful writes, in that order.
     private func submit(
         _ write: @escaping @Sendable (KnowledgeDatabase) throws -> Void,
+        onFailure: (@MainActor @Sendable () -> Void)? = nil,
         onCommit: @escaping @MainActor @Sendable () -> Void
     ) {
         guard !NuwaUITestMode.isStressTestEnabled else { onCommit(); return }
@@ -43,9 +44,13 @@ final class CharacterStudioStore: ObservableObject {
             DispatchQueue.main.async { [weak self] in
                 switch result {
                 case .success: onCommit()
-                case .failure(let error as KnowledgeDatabase.ExtractionSourceChanged):
-                    self?.onWriteFailure?(error.localizedDescription)
-                case .failure: self?.onWriteFailure?("创作数据未保存，请检查存储空间后重试")
+                case .failure(let error):
+                    onFailure?()
+                    if error is KnowledgeDatabase.ExtractionSourceChanged || error is KnowledgeWriteTransaction.OwnerChanged {
+                        self?.onWriteFailure?(error.localizedDescription)
+                    } else {
+                        self?.onWriteFailure?("创作数据未保存，请检查存储空间后重试")
+                    }
                 }
             }
         }
@@ -399,13 +404,17 @@ final class CharacterStudioStore: ObservableObject {
 
     // MARK: - Memory CRUD & Auto-Extraction
 
-    func saveCharacterMemory(_ memory: CharacterMemoryEntry, onCommit: (() -> Void)? = nil) {
-        saveMemories([memory], onCommit: onCommit)
+    func saveCharacterMemory(
+        _ memory: CharacterMemoryEntry, onFailure: (@MainActor @Sendable () -> Void)? = nil,
+        onCommit: (() -> Void)? = nil
+    ) {
+        saveMemories([memory], onFailure: onFailure, onCommit: onCommit)
     }
 
     private func saveMemories(
         _ items: [CharacterMemoryEntry],
         source: KnowledgeDatabase.ExtractionSource? = nil,
+        onFailure: (@MainActor @Sendable () -> Void)? = nil,
         onCommit: (() -> Void)? = nil
     ) {
         let entries = items.map { memory -> CharacterMemoryEntry in
@@ -416,7 +425,7 @@ final class CharacterStudioStore: ObservableObject {
             entry.updatedAt = Int64(Date().timeIntervalSince1970 * 1000)
             return entry
         }
-        submit({ try $0.upsertCharacterMemories(entries, source: source) }) { [self] in
+        submit({ try $0.upsertCharacterMemories(entries, source: source) }, onFailure: onFailure) { [self] in
             for entry in entries { applyMemory(entry) }
             studioRevision &+= 1
             onCommit?()
@@ -444,7 +453,7 @@ final class CharacterStudioStore: ObservableObject {
     }
 
     func deleteCharacterMemory(characterId: String, memoryId: String) {
-        submit({ try $0.deleteCharacterMemory(memoryId: memoryId) }) { [self] in
+        submit({ try $0.deleteCharacterMemory(characterId: characterId, memoryId: memoryId) }) { [self] in
             if let cIdx = characters.firstIndex(where: { $0.id == characterId }) {
                 characters[cIdx].memories.removeAll { $0.id == memoryId }
             }
@@ -580,11 +589,14 @@ final class CharacterStudioStore: ObservableObject {
 
     // MARK: - Creation Groups & Worldbook CRUD
 
-    func saveCreationGroup(_ group: CreationGroup, onToast: ((String) -> Void)? = nil, onCommit: (() -> Void)? = nil) {
+    func saveCreationGroup(
+        _ group: CreationGroup, onToast: ((String) -> Void)? = nil,
+        onFailure: (@MainActor @Sendable () -> Void)? = nil, onCommit: (() -> Void)? = nil
+    ) {
         var updated = group
         updated.updatedAt = Int64(Date().timeIntervalSince1970 * 1000)
         let snapshot = updated
-        submit({ try $0.upsertCreationGroup(snapshot) }) { [self] in
+        submit({ try $0.upsertCreationGroup(snapshot) }, onFailure: onFailure) { [self] in
             if let idx = creationGroups.firstIndex(where: { $0.id == snapshot.id }) {
                 creationGroups[idx] = snapshot
             } else {
@@ -606,11 +618,14 @@ final class CharacterStudioStore: ObservableObject {
         }
     }
 
-    func saveWorldbookEntry(_ entry: WorldbookEntry, onCommit: (() -> Void)? = nil) {
+    func saveWorldbookEntry(
+        _ entry: WorldbookEntry, onFailure: (@MainActor @Sendable () -> Void)? = nil,
+        onCommit: (() -> Void)? = nil
+    ) {
         var updated = entry
         updated.updatedAt = Int64(Date().timeIntervalSince1970 * 1000)
         let snapshot = updated
-        submit({ try $0.upsertWorldbookEntry(snapshot) }) { [self] in
+        submit({ try $0.upsertWorldbookEntry(snapshot) }, onFailure: onFailure) { [self] in
             var list = worldbookByGroupId[snapshot.groupId] ?? []
             list.removeAll { $0.id == snapshot.id }
             list.append(snapshot)
@@ -624,7 +639,7 @@ final class CharacterStudioStore: ObservableObject {
     }
 
     func deleteWorldbookEntry(groupId: String, entryId: String) {
-        submit({ try $0.deleteWorldbookEntry(entryId: entryId) }) { [self] in
+        submit({ try $0.deleteWorldbookEntry(groupId: groupId, entryId: entryId) }) { [self] in
             worldbookByGroupId[groupId]?.removeAll { $0.id == entryId }
             studioRevision &+= 1
         }

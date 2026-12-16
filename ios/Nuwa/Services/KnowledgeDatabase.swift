@@ -376,6 +376,7 @@ final class KnowledgeDatabase: @unchecked Sendable {
     }
 
     private func upsertMemoryLocked(_ rawEntry: CharacterMemoryEntry, tx: KnowledgeWriteTransaction) throws {
+        try tx.requireOwner(.memory, entryID: rawEntry.id, ownerID: rawEntry.characterId)
         var entry = rawEntry
         let normalizedSlot = CharacterCreationService.normalizeSlotKey(entry.slotKey)
         entry.slotKey = normalizedSlot
@@ -406,9 +407,11 @@ final class KnowledgeDatabase: @unchecked Sendable {
         )
     }
 
-    func deleteCharacterMemory(memoryId: String) throws {
+    func deleteCharacterMemory(characterId: String, memoryId: String) throws {
         try transaction { tx in
-            try tx.run("DELETE FROM character_memories WHERE id = ?", [.text(memoryId)])
+            try tx.requireOwner(.memory, entryID: memoryId, ownerID: characterId)
+            try tx.run("DELETE FROM character_memories WHERE id = ? AND character_id = ?",
+                       [.text(memoryId), .text(characterId)], requireChange: true)
             try deactivateFtsDocLocked(kind: Self.kindMemory, entityId: memoryId, tx: tx)
         }
     }
@@ -520,6 +523,7 @@ final class KnowledgeDatabase: @unchecked Sendable {
     }
 
     private func upsertWorldbookLocked(_ entry: WorldbookEntry, tx: KnowledgeWriteTransaction) throws {
+        try tx.requireOwner(.lore, entryID: entry.id, ownerID: entry.groupId)
         try tx.run("""
             INSERT OR REPLACE INTO worldbook_entries
             (id, group_id, title, category, content, keywords_json, activation_mode, visibility_scope,
@@ -538,9 +542,11 @@ final class KnowledgeDatabase: @unchecked Sendable {
         )
     }
 
-    func deleteWorldbookEntry(entryId: String) throws {
+    func deleteWorldbookEntry(groupId: String, entryId: String) throws {
         try transaction { tx in
-            try tx.run("DELETE FROM worldbook_entries WHERE id = ?", [.text(entryId)])
+            try tx.requireOwner(.lore, entryID: entryId, ownerID: groupId)
+            try tx.run("DELETE FROM worldbook_entries WHERE id = ? AND group_id = ?",
+                       [.text(entryId), .text(groupId)], requireChange: true)
             try deactivateFtsDocLocked(kind: Self.kindLore, entityId: entryId, tx: tx)
         }
     }

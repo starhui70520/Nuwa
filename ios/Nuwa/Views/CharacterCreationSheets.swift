@@ -508,14 +508,18 @@ struct CharacterStudioSheet: View {
     @State private var avatarDraft = UUID()
     @State private var localNewMemories: [CharacterMemoryEntry] = []
 
-    // Quick Add Memory State
-    @State private var newMemContent: String = ""
-    @State private var newMemKeywords: String = ""
-    @State private var newMemCategory: String = CharacterMemoryEntry.defaultCategory
-    @State private var newMemPinned: Bool = false
+    @State private var initializedEditor = false
+    @State private var memoryDrafts: [String: StudioMemoryDraft] = [:]
+    @State private var memorySaves: [String: StudioSubmission<StudioMemoryDraft>] = [:]
+
+    private var memoryInput: Binding<StudioMemoryDraft> {
+        let owner = draftId
+        return Binding(get: { memoryDrafts[owner] ?? StudioMemoryDraft() }, set: { memoryDrafts[owner] = $0 })
+    }
 
     // Two-Tier Card Import State
     @State private var showAvatarPicker: Bool = false
+    @State private var avatarRead: UUID?
     @State private var showCardImporter: Bool = false
     @State private var cardPickerOwner: UUID?
     @StateObject private var cardImporter = CharacterCardImporter()
@@ -576,6 +580,8 @@ struct CharacterStudioSheet: View {
         }
         .background(sheetBg.ignoresSafeArea())
         .onAppear {
+            guard !initializedEditor else { return }
+            initializedEditor = true
             if let initial = initialEditingCharacter {
                 loadCardIntoDraft(initial)
                 editingCardId = initial.id
@@ -587,7 +593,7 @@ struct CharacterStudioSheet: View {
         }
         .onDisappear {
             cardImporter.cancel()
-            if !savingCard { discardUncommittedAvatars() }
+            if !savingCard && !showAvatarPicker && !showCardImporter { discardUncommittedAvatars() }
         }
         .nuwaOnChange(of: settings.providerGeneration) { _ in invalidateCardRoute() }
         .nuwaOnChange(of: settings.rankChordGeneration) { _ in invalidateCardRoute() }
@@ -599,13 +605,19 @@ struct CharacterStudioSheet: View {
         .sheet(isPresented: $showAvatarPicker) {
             NuwaLegacyPhotoPicker(selectionLimit: 1) {
                 let expected = avatarDraft
+                let read = UUID()
+                avatarRead = read
                 return PhotoSelection(receive: { data, _, _ in
-                    guard expected == avatarDraft else { return }
+                    guard expected == avatarDraft, avatarRead == read else { return }
                     if let savedPath = CharacterStudioStore.saveAvatarImageData(data) {
                         stagedAvatars.insert(savedPath)
                         draftAvatarUri = savedPath
                     } else { onToast("头像保存失败，请重新选择") }
-                }, failed: { _ in onToast("头像读取失败，请重新选择") }, finish: {})
+                }, failed: { _ in
+                    if avatarRead == read { onToast("头像读取失败，请重新选择") }
+                }, finish: {
+                    if avatarRead == read { avatarRead = nil }
+                })
             }
         }
         .background {
@@ -853,7 +865,7 @@ struct CharacterStudioSheet: View {
                 .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.90))
             }
 
-            let canSave = !draftName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !cardImportRunning
+            let canSave = !draftName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !cardImportRunning && avatarRead == nil
             Button(action: saveDraft) {
                 Text(savingCard ? "保存中" : "保存")
                     .font(NuwaFont.captionMedium(fontScale))
@@ -1089,13 +1101,13 @@ struct CharacterStudioSheet: View {
 
                 // Quick add memory box
                 VStack(alignment: .leading, spacing: 8) {
-                    StudioMultilineInput(placeholder: "新增角色关键记忆（如忌口、约定、称呼或重要经历）", text: $newMemContent, minLines: 2, maxLines: 4)
+                    StudioMultilineInput(placeholder: "新增角色关键记忆（如忌口、约定、称呼或重要经历）", text: memoryInput.content, minLines: 2, maxLines: 4)
 
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 6) {
                             ForEach(CharacterMemoryEntry.categories, id: \.self) { cat in
-                                let selected = newMemCategory == cat
-                                Button(cat) { newMemCategory = cat }
+                                let selected = memoryInput.wrappedValue.category == cat
+                                Button(cat) { memoryInput.wrappedValue.category = cat }
                                     .font(NuwaFont.badge(fontScale))
                                     .foregroundStyle(selected ? Color.nuwaBrandText : Color.nuwaLabelSecondary)
                                     .padding(.horizontal, 10)
@@ -1107,18 +1119,18 @@ struct CharacterStudioSheet: View {
                     }
 
                     HStack(spacing: 8) {
-                        StudioSingleLineInput(placeholder: "检索关键词（选填）", text: $newMemKeywords)
+                        StudioSingleLineInput(placeholder: "检索关键词（选填）", text: memoryInput.keywords)
                         Button {
-                            newMemPinned.toggle()
+                            memoryInput.wrappedValue.pinned.toggle()
                         } label: {
-                            Text(newMemPinned ? "常驻" : "按需")
+                            Text(memoryInput.wrappedValue.pinned ? "常驻" : "按需")
                                 .font(NuwaFont.badge(fontScale))
-                                .foregroundStyle(newMemPinned ? Color.nuwaBrandText : Color.nuwaLabelSecondary)
+                                .foregroundStyle(memoryInput.wrappedValue.pinned ? Color.nuwaBrandText : Color.nuwaLabelSecondary)
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 8)
-                                .background(newMemPinned ? Color.nuwaBrand.opacity(0.14) : Color.nuwaControlFill, in: Capsule())
+                                .background(memoryInput.wrappedValue.pinned ? Color.nuwaBrand.opacity(0.14) : Color.nuwaControlFill, in: Capsule())
                         }
-                        let canAdd = !newMemContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        let canAdd = !memoryInput.wrappedValue.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                         Button {
                             addMemoryEntry()
                         } label: {
@@ -1205,6 +1217,7 @@ struct CharacterStudioSheet: View {
         cardPickerOwner = nil
         cardImporter.cancel()
         avatarDraft = UUID()
+        avatarRead = nil
         studioStore.discardStagedAvatars(Array(stagedAvatars))
         stagedAvatars.removeAll()
     }
@@ -1319,31 +1332,33 @@ struct CharacterStudioSheet: View {
     }
 
     private func addMemoryEntry() {
-        let content = newMemContent.trimmingCharacters(in: .whitespacesAndNewlines)
+        let content = memoryInput.wrappedValue.content.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !content.isEmpty else { return }
-        let kws = newMemKeywords.components(separatedBy: CharacterSet(charactersIn: "、,，/｜| \n\t"))
+        let kws = memoryInput.wrappedValue.keywords.components(separatedBy: CharacterSet(charactersIn: "、,，/｜| \n\t"))
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
         let entry = CharacterMemoryEntry(
             characterId: draftId,
             content: content,
             keywords: kws,
-            category: newMemCategory,
-            isPinned: newMemPinned
+            category: memoryInput.wrappedValue.category,
+            isPinned: memoryInput.wrappedValue.pinned
         )
+        let owner = draftId
         if isCreatingNew {
             localNewMemories.insert(entry, at: 0)
-        } else {
-            studioStore.saveCharacterMemory(entry) {
-                if newMemContent.trimmingCharacters(in: .whitespacesAndNewlines) == content {
-                    newMemContent = ""
-                    newMemKeywords = ""
-                }
-            }
+            memoryDrafts[owner]?.clearSavedText()
             return
         }
-        newMemContent = ""
-        newMemKeywords = ""
+        guard let snapshot = memoryDrafts[owner],
+              let ticket = memorySaves[owner, default: StudioSubmission()].begin(snapshot) else { return }
+        studioStore.saveCharacterMemory(entry, onFailure: {
+            memorySaves[owner]?.failed(ticket)
+        }) {
+            guard let current = memoryDrafts[owner],
+                  memorySaves[owner]?.committed(ticket, current: current) == true else { return }
+            memoryDrafts[owner]?.clearSavedText()
+        }
     }
 
     private func toggleMemoryPinned(_ mem: CharacterMemoryEntry) {
@@ -1368,7 +1383,8 @@ struct CharacterStudioSheet: View {
 
     private func saveDraft() {
         let cleanName = draftName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanName.isEmpty, !savingCard else { return }
+        guard !cleanName.isEmpty, !savingCard, !cardImportRunning, avatarRead == nil else { return }
+        let submitted = cardEditorState
         savingCard = true
         let aliases = draftAliases.components(separatedBy: CharacterSet(charactersIn: "、,，/｜| \n\t"))
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -1397,6 +1413,7 @@ struct CharacterStudioSheet: View {
                     embeddedWorldbookName: importedLoreName,
                     onToast: onToast
                 )
+                guard submitted == cardEditorState else { return }
                 discardUncommittedAvatars()
                 if initialEditingCharacter != nil || createNewImmediately {
                     onDismiss()
@@ -1426,6 +1443,8 @@ struct CreationGroupWorldbookSheet: View {
     @Environment(\.nuwaFontScale) private var fontScale
 
     @State private var activeTab: Int = 0
+    @State private var initializedProject = false
+    @State private var projectSave = StudioSubmission<StudioProjectDraft>()
     @State private var groupId: String = UUID().uuidString
     @State private var groupName: String = ""
     @State private var groupDesc: String = ""
@@ -1435,15 +1454,8 @@ struct CreationGroupWorldbookSheet: View {
     @State private var selectedCategory: String? = nil
     @State private var editingLore: WorldbookEntry? = nil
     @State private var creatingNewLore: Bool = false
-    @State private var loreTitle: String = ""
-    @State private var loreCategory: String = "设定"
-    @State private var loreKeywords: String = ""
-    @State private var loreContent: String = ""
-    @State private var loreActivation: LoreActivationMode = .keyword
-    @State private var loreVisibility: LoreVisibilityScope = .allCharacters
-    @State private var loreAllowedChars: Set<String> = []
-    @State private var lorePriority: Int = 70
-    @State private var loreEnabled: Bool = true
+    @State private var loreForm = StudioLoreDraft(owner: "")
+    @State private var loreSave = StudioSubmission<StudioLoreDraft>()
 
     // Retrieval Sandbox
     @State private var sandboxQuery: String = ""
@@ -1494,6 +1506,8 @@ struct CreationGroupWorldbookSheet: View {
         }
         .background(sheetBg.ignoresSafeArea())
         .onAppear {
+            guard !initializedProject else { return }
+            initializedProject = true
             if let initialGroup {
                 groupId = initialGroup.id
                 groupName = initialGroup.name
@@ -1674,6 +1688,7 @@ struct CreationGroupWorldbookSheet: View {
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
                     Button("取消") {
+                        loreSave = StudioSubmission()
                         creatingNewLore = false
                         editingLore = nil
                     }
@@ -1683,8 +1698,8 @@ struct CreationGroupWorldbookSheet: View {
                         .font(NuwaFont.controlMedium(fontScale))
                         .foregroundStyle(Color.nuwaLabelPrimary)
                     Spacer()
-                    let ok = !loreTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                        && !loreContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    let ok = !loreForm.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        && !loreForm.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     Button("保存词条") {
                         saveWorldbookEntry()
                     }
@@ -1695,12 +1710,12 @@ struct CreationGroupWorldbookSheet: View {
                 }
 
                 HStack(spacing: 8) {
-                    StudioSingleLineInput(placeholder: "词条标题", text: $loreTitle, accessibilityId: "nuwa.worldbook.titleField")
-                    StudioSingleLineInput(placeholder: "分类", text: $loreCategory)
+                    StudioSingleLineInput(placeholder: "词条标题", text: $loreForm.title, accessibilityId: "nuwa.worldbook.titleField")
+                    StudioSingleLineInput(placeholder: "分类", text: $loreForm.category)
                         .frame(width: 100)
                 }
 
-                Toggle("启用该词条", isOn: $loreEnabled)
+                Toggle("启用该词条", isOn: $loreForm.enabled)
                     .font(NuwaFont.control(fontScale))
                     .tint(Color.nuwaBrand)
 
@@ -1710,8 +1725,8 @@ struct CreationGroupWorldbookSheet: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
                         ForEach(LoreActivationMode.allCases) { mode in
-                            let sel = loreActivation == mode
-                            Button(mode.labelZh) { loreActivation = mode }
+                            let sel = loreForm.activation == mode
+                            Button(mode.labelZh) { loreForm.activation = mode }
                                 .font(NuwaFont.badge(fontScale))
                                 .foregroundStyle(sel ? Color.nuwaBrandText : Color.nuwaLabelSecondary)
                                 .padding(.horizontal, 10)
@@ -1721,8 +1736,8 @@ struct CreationGroupWorldbookSheet: View {
                     }
                 }
 
-                if loreActivation != .always {
-                    StudioSingleLineInput(placeholder: "触发关键词 / 别名（顿号分隔）", text: $loreKeywords)
+                if loreForm.activation != .always {
+                    StudioSingleLineInput(placeholder: "触发关键词 / 别名（顿号分隔）", text: $loreForm.keywords)
                 }
 
                 Text("角色知情权限（信息迷雾隔离）")
@@ -1731,8 +1746,8 @@ struct CreationGroupWorldbookSheet: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
                         ForEach(LoreVisibilityScope.allCases) { scope in
-                            let sel = loreVisibility == scope
-                            Button(scope.labelZh) { loreVisibility = scope }
+                            let sel = loreForm.visibility == scope
+                            Button(scope.labelZh) { loreForm.visibility = scope }
                                 .font(NuwaFont.badge(fontScale))
                                 .foregroundStyle(sel ? Color.nuwaBrandText : Color.nuwaLabelSecondary)
                                 .padding(.horizontal, 10)
@@ -1742,13 +1757,13 @@ struct CreationGroupWorldbookSheet: View {
                     }
                 }
 
-                if loreVisibility == .specificCharacters {
+                if loreForm.visibility == .specificCharacters {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 6) {
                             ForEach(studioStore.characters) { c in
-                                let sel = loreAllowedChars.contains(c.id)
+                                let sel = loreForm.allowedChars.contains(c.id)
                                 Button(c.name) {
-                                    if sel { loreAllowedChars.remove(c.id) } else { loreAllowedChars.insert(c.id) }
+                                    if sel { loreForm.allowedChars.remove(c.id) } else { loreForm.allowedChars.insert(c.id) }
                                 }
                                 .font(NuwaFont.badge(fontScale))
                                 .foregroundStyle(sel ? Color.nuwaBrandText : Color.nuwaLabelSecondary)
@@ -1760,7 +1775,7 @@ struct CreationGroupWorldbookSheet: View {
                     }
                 }
 
-                StudioMultilineInput(placeholder: "输入该设定的具体规则、背景渊源或隐藏伏笔…", text: $loreContent, minLines: 4, maxLines: 10)
+                StudioMultilineInput(placeholder: "输入该设定的具体规则、背景渊源或隐藏伏笔…", text: $loreForm.content, minLines: 4, maxLines: 10)
                     .accessibilityIdentifier("nuwa.worldbook.contentField")
             }
         } else {
@@ -1950,6 +1965,10 @@ struct CreationGroupWorldbookSheet: View {
         }
     }
 
+    private var projectDraft: StudioProjectDraft {
+        StudioProjectDraft(id: groupId, name: groupName, description: groupDesc, cast: selectedCharIds, tab: activeTab)
+    }
+
     private func saveProject(switchToWorldbook: Bool, onCommit: (() -> Void)? = nil) {
         let cleanName = groupName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanName.isEmpty else { return }
@@ -1960,42 +1979,23 @@ struct CreationGroupWorldbookSheet: View {
             characterIds: Array(selectedCharIds),
             createdAt: liveGroup?.createdAt ?? Int64(Date().timeIntervalSince1970 * 1000)
         )
-        studioStore.saveCreationGroup(grp, onToast: onToast) {
+        guard let ticket = projectSave.begin(projectDraft) else { return }
+        studioStore.saveCreationGroup(grp, onToast: onToast, onFailure: { projectSave.failed(ticket) }) {
+            guard projectSave.committed(ticket, current: projectDraft) else { return }
             if switchToWorldbook { activeTab = 1 }
             onCommit?()
         }
     }
 
     private func prepareLoreEditor(_ base: WorldbookEntry?) {
-        loreTitle = base?.title ?? ""
-        loreCategory = base?.category ?? "设定"
-        loreKeywords = base?.keywords.joined(separator: "、") ?? ""
-        loreContent = base?.content ?? ""
-        loreActivation = base?.activationMode ?? .keyword
-        loreVisibility = base?.visibilityScope ?? .allCharacters
-        loreAllowedChars = Set(base?.allowedCharacterIds ?? [])
-        lorePriority = base?.priority ?? 70
-        loreEnabled = base?.enabled ?? true
+        loreSave = StudioSubmission()
+        loreForm = StudioLoreDraft(owner: groupId, entry: base)
     }
 
     private func saveWorldbookEntry() {
-        let kws = loreKeywords.components(separatedBy: CharacterSet(charactersIn: "、,，/｜| \n\t"))
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-        let entry = WorldbookEntry(
-            id: editingLore?.id ?? UUID().uuidString,
-            groupId: groupId,
-            title: loreTitle.trimmingCharacters(in: .whitespacesAndNewlines),
-            category: loreCategory.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "设定" : loreCategory.trimmingCharacters(in: .whitespacesAndNewlines),
-            content: loreContent.trimmingCharacters(in: .whitespacesAndNewlines),
-            keywords: kws,
-            activationMode: loreActivation,
-            visibilityScope: loreVisibility,
-            allowedCharacterIds: Array(loreAllowedChars),
-            priority: lorePriority,
-            enabled: loreEnabled
-        )
-        studioStore.saveWorldbookEntry(entry) {
+        guard loreForm.owner == groupId, let ticket = loreSave.begin(loreForm) else { return }
+        studioStore.saveWorldbookEntry(loreForm.entry, onFailure: { loreSave.failed(ticket) }) {
+            guard loreSave.committed(ticket, current: loreForm) else { return }
             creatingNewLore = false
             editingLore = nil
         }
@@ -2010,11 +2010,16 @@ struct CreationGroupWorldbookSheet: View {
             return
         }
         let target = liveGroup?.id
+        let original = projectDraft
         let previousCast = Set(liveGroup?.characterIds ?? [])
         Task { @MainActor in
             do {
                 guard let payload = try await studioStore.importStudioPackageJson(raw, targetGroupId: target) else {
                     onToast("未识别到有效的项目或世界书 JSON")
+                    return
+                }
+                guard original == projectDraft else {
+                    onToast("项目已导入，编辑中的草稿已保留")
                     return
                 }
                 if let g = payload.group, target == nil, liveGroup == nil {

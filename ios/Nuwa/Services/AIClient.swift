@@ -143,11 +143,8 @@ enum AIClientError: LocalizedError {
     }
 
     var is32kInputLimit: Bool {
-        let message: String
-        switch self {
-        case .httpError(_, let text), .streamError(let text): message = text
-        default: return false
-        }
+        guard case .httpError(let code, let message) = self,
+              code == 400 || code == 413 || code == 422 else { return false }
         return message.range(of: "user input too long.*exceeds max 32768 tokens", options: [.regularExpression, .caseInsensitive]) != nil
     }
 
@@ -186,7 +183,7 @@ enum AIClientError: LocalizedError {
     }
 
     fileprivate func tooManyImagesLimit() -> Int? {
-        guard case .httpError(_, let msg) = self,
+        guard case .httpError(let code, let msg) = self, code == 400 || code == 422,
               let regex = try? NSRegularExpression(pattern: "Too many images:\\s*max\\s+(\\d+)\\s+images", options: [.caseInsensitive])
         else { return nil }
         let range = NSRange(msg.startIndex..., in: msg)
@@ -197,24 +194,6 @@ enum AIClientError: LocalizedError {
               limit > 0
         else { return nil }
         return limit
-    }
-
-    fileprivate func unsupportedImageIndices() -> (messageIndex: Int, blockIndex: Int)? {
-        guard case .httpError(400, let msg) = self,
-              let regex = try? NSRegularExpression(
-                pattern: "messages\\.(\\d+)\\.content\\.(\\d+):.*(?:unsupported image|invalid image|image is too large|too large to process)",
-                options: [.caseInsensitive]
-              )
-        else { return nil }
-        let range = NSRange(msg.startIndex..., in: msg)
-        guard let m = regex.firstMatch(in: msg, range: range),
-              m.numberOfRanges >= 3,
-              let r1 = Range(m.range(at: 1), in: msg),
-              let r2 = Range(m.range(at: 2), in: msg),
-              let mi = Int(msg[r1]),
-              let bi = Int(msg[r2])
-        else { return nil }
-        return (mi, bi)
     }
 }
 
@@ -232,18 +211,11 @@ enum AIClient {
         return URLSession(configuration: config)
     }()
 
-    /// Opens SSE response headers with 1-shot recovery ONLY when URLSession hits a stale pooled keep-alive
-    /// socket (`URLError.networkConnectionLost`) BEFORE receiving any HTTP response headers.
+    /// A connection lost before headers does not prove the model POST was
+    /// rejected. Let the user decide whether to submit the request again.
     private static func openStreamBytes(for request: URLRequest) async throws -> (URLSession.AsyncBytes, URLResponse) {
-        do {
-            return try await streamSession.bytes(for: request)
-        } catch let urlErr as URLError where urlErr.code == .networkConnectionLost && request.httpBodyStream == nil {
-            try await Task.sleep(nanoseconds: 200_000_000)
-            try Task.checkCancellation()
-            var freshReq = request
-            freshReq.setValue("close", forHTTPHeaderField: "Connection")
-            return try await streamSession.bytes(for: freshReq)
-        }
+        try Task.checkCancellation()
+        return try await streamSession.bytes(for: request)
     }
 
     static func normalizeOrigin(_ rawBaseUrl: String) -> String {
@@ -980,9 +952,10 @@ enum AIClient {
             }
         }
 
-        func rejectMalformedFrame() throws {
+        func rejectMalformedFrame() throws -> Never {
             if requiresSummaryFinish { throw CompactionRejection.incomplete }
             if requiresStudioFinish { throw StudioResponseError.incomplete }
+            throw AIClientError.streamError("服务端返回错误或不完整的数据，回复未完成。")
         }
 
         func rejectTemplateOrRefusal() throws {
@@ -1238,22 +1211,10 @@ enum AIClient {
             if let reportedCap = error.tooManyImagesLimit() {
                 throw AIClientError.tooManyImages(maxImages: reportedCap, message: errorText)
             }
-            if let (messageIndex, blockIndex) = error.unsupportedImageIndices() {
-                let resolved = resolveBadHistoryImageIds(
-                    in: payloadMessages,
-                    messageIndex: messageIndex,
-                    blockIndex: blockIndex,
-                    alreadyRejected: params.rejectedFileIds
-                )
-                if !resolved.ids.isEmpty {
-                    throw AIClientError.unsupportedImage(historyFileIds: resolved.ids, message: errorText)
-                }
-                if resolved.isCurrentTurn {
-                    let files = params.question.files
-                    let image = files.indices.contains(blockIndex) && files[blockIndex].isImage
-                        ? files[blockIndex].name : files.filter(\.isImage).map(\.name).joined(separator: "、")
-                    throw AttachmentDeliveryError(fileName: image, reason: "当前渠道无法读取图片，请重新选择")
-                }
+            if let rejection = HistoryImageRejection.resolve(
+                error, sent: payloadMessages, current: params.question.files, excluded: params.rejectedFileIds
+            ) {
+                throw rejection
             }
             throw error.invalidatedFiles(in: payloadMessages) ?? error
         }
@@ -1262,41 +1223,12 @@ enum AIClient {
         }
 
         if omittedHistory > 0 { continuation.yield(.historyAttachmentsOmitted(omittedHistory)) }
-        var currentEventName = ""
+        var frames = StreamFrameReader()
+        var sawMessageStop = false
         var sawStopReason = false
         for try await rawLine in bytes.lines {
             try Task.checkCancellation()
-            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
-            if line.isEmpty {
-                currentEventName = ""
-                continue
-            }
-            if line.hasPrefix("event:") {
-                currentEventName = line.dropFirst(6).trimmingCharacters(in: .whitespaces)
-                continue
-            }
-            guard line.hasPrefix("data:") else { continue }
-            let jsonStr = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
-            if jsonStr == "[DONE]" { break }
-
-            guard let data = jsonStr.data(using: .utf8),
-                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-            else {
-                if currentEventName == "error" {
-                    throw AIClientError.streamError(jsonStr)
-                }
-                try params.rejectMalformedFrame()
-                continue
-            }
-
-            if let err = obj["error"] as? [String: Any], let msg = err["message"] as? String {
-                throw AIClientError.streamError(msg)
-            }
-            if currentEventName == "error" || obj["type"] as? String == "error" {
-                throw AIClientError.streamError(jsonStr)
-            }
-            if let error = obj["error"], !(error is NSNull) { try params.rejectMalformedFrame() }
-
+            guard let obj = try frames.read(rawLine, for: params), !sawMessageStop else { continue }
             let type = obj["type"] as? String ?? ""
             switch type {
             case "message_start":
@@ -1391,13 +1323,13 @@ enum AIClient {
 
             case "message_stop":
                 if !sawStopReason { try params.validateFinish(nil) }
-                return
+                sawMessageStop = true
 
             default:
                 break
             }
         }
-        if !sawStopReason { throw AIClientError.interruptedStream }
+        if !sawStopReason && !sawMessageStop { throw AIClientError.interruptedStream }
     }
 
     /// Keeps at most `maxImages` image blocks walking backwards from the latest message (never mutating local history).
@@ -1434,77 +1366,6 @@ enum AIClient {
             }
         }
         return changed ? result : messages
-    }
-
-    /// Resolves server-rejected historical image `file_id`s from `messages.{N}.content.{M}`,
-    /// tolerating `latest_reminder` index offsets and content block shifts (matching Android v0.1.34).
-    private static func resolveBadHistoryImageIds(
-        in payloadMessages: [[String: Any]],
-        messageIndex: Int,
-        blockIndex: Int,
-        alreadyRejected: Set<String>
-    ) -> (ids: [String], isCurrentTurn: Bool) {
-        let lastUserIndex = payloadMessages.lastIndex { ($0["role"] as? String) == "user" }
-        let nonReminderIndices = payloadMessages.indices.filter {
-            (payloadMessages[$0]["role"] as? String) != "latest_reminder"
-        }
-        var candidateIndices: [Int] = []
-        if nonReminderIndices.indices.contains(messageIndex) {
-            let mapped = nonReminderIndices[messageIndex]
-            if mapped != messageIndex {
-                candidateIndices.append(mapped)
-            }
-        }
-        if payloadMessages.indices.contains(messageIndex) {
-            candidateIndices.append(messageIndex)
-        }
-
-        func imageFileId(_ block: [String: Any]) -> String? {
-            guard block["type"] as? String == "image",
-                  let source = block["source"] as? [String: Any],
-                  let fid = source["file_id"] as? String,
-                  !fid.isEmpty
-            else { return nil }
-            return fid
-        }
-
-        for cIdx in candidateIndices {
-            let msg = payloadMessages[cIdx]
-            guard msg["role"] as? String == "user",
-                  let blocks = msg["content"] as? [[String: Any]]
-            else { continue }
-            if cIdx == lastUserIndex {
-                return ([], true)
-            }
-            for idx in [blockIndex, blockIndex - 1] where blocks.indices.contains(idx) {
-                if let fid = imageFileId(blocks[idx]), !alreadyRejected.contains(fid) {
-                    return ([fid], false)
-                }
-            }
-            let imageBlocks = blocks.filter { ($0["type"] as? String) == "image" }
-            if imageBlocks.indices.contains(blockIndex),
-               let fid = imageFileId(imageBlocks[blockIndex]),
-               !alreadyRejected.contains(fid) {
-                return ([fid], false)
-            }
-        }
-
-        for cIdx in candidateIndices {
-            guard cIdx != lastUserIndex else { continue }
-            let msg = payloadMessages[cIdx]
-            guard msg["role"] as? String == "user",
-                  let blocks = msg["content"] as? [[String: Any]]
-            else { continue }
-            let ids = blocks.compactMap { block -> String? in
-                guard let fid = imageFileId(block), !alreadyRejected.contains(fid) else { return nil }
-                return fid
-            }
-            if !ids.isEmpty {
-                return (ids, false)
-            }
-        }
-
-        return ([], false)
     }
 
     private static func buildAnthropicAssistantBlocks(
@@ -1906,8 +1767,7 @@ enum AIClient {
         var textIdx: Int?
         var finishReason: String?
         var sawRefusal = false
-        var errorFrame = false
-        var sawDone = false
+        var frames = StreamFrameReader()
         var confirmedCapabilities = false
         var emittedAnyText = false
         var syntheticToolSeq = 0
@@ -2145,30 +2005,7 @@ enum AIClient {
 
         for try await rawLine in bytes.lines {
             try Task.checkCancellation()
-            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
-            if line.hasPrefix("event:") {
-                errorFrame = line.dropFirst(6).trimmingCharacters(in: .whitespaces) == "error"
-                continue
-            }
-            guard line.hasPrefix("data:") else { continue }
-            let jsonStr = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
-            if jsonStr == "[DONE]" {
-                if errorFrame { try params.rejectMalformedFrame() }
-                sawDone = true
-                break
-            }
-            guard let data = jsonStr.data(using: .utf8),
-                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-            else {
-                try params.rejectMalformedFrame()
-                continue
-            }
-
-            if let err = obj["error"] as? [String: Any], let msg = err["message"] as? String {
-                throw AIClientError.streamError(msg)
-            }
-            if let error = obj["error"], !(error is NSNull) { try params.rejectMalformedFrame() }
-            if errorFrame || obj["type"] as? String == "error" { try params.rejectMalformedFrame() }
+            guard let obj = try frames.read(rawLine, for: params) else { continue }
             if let usageObj = obj["usage"] as? [String: Any] {
                 let promptTokens = usageObj["prompt_tokens"] as? Int
                 let completionTokens = usageObj["completion_tokens"] as? Int
@@ -2278,7 +2115,7 @@ enum AIClient {
             }
         }
 
-        guard sawDone || finishReason?.isEmpty == false else { throw AIClientError.interruptedStream }
+        guard frames.sawDone || finishReason?.isEmpty == false else { throw AIClientError.interruptedStream }
         try params.validateFinish(finishReason)
         if let thIdx = thinkingIdx { continuation.yield(.blockStop(index: thIdx)) }
         if let tIdx = textIdx { continuation.yield(.blockStop(index: tIdx)) }
@@ -2330,12 +2167,6 @@ enum AIClient {
     }
 
     private static func isGeminiSearchRejected(status: Int, message: String) -> Bool {
-        if status == 429 && message.range(
-            of: #"exceeded your current quota|RESOURCE_EXHAUSTED"#,
-            options: [.regularExpression, .caseInsensitive]
-        ) != nil {
-            return true
-        }
         guard status == 400 || status == 422 else { return false }
         return message.range(
             of: #"google_search|googleSearch|search grounding|grounding is not supported|tools.*not supported"#,
@@ -2511,31 +2342,10 @@ enum AIClient {
             var seenQueries = Set<String>()
             var searchResults: [WebSearchResultItem] = []
             var seenUrls = Set<String>()
-            var errorFrame = false
-
+            var frames = StreamFrameReader()
             for try await rawLine in bytes.lines {
                 try Task.checkCancellation()
-                let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
-                if line.hasPrefix("event:") {
-                    errorFrame = line.dropFirst(6).trimmingCharacters(in: .whitespaces) == "error"
-                    continue
-                }
-                guard line.hasPrefix("data:") else { continue }
-                let jsonStr = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
-                if jsonStr.isEmpty || jsonStr == "[DONE]" { continue }
-                guard let data = jsonStr.data(using: .utf8),
-                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-                else {
-                    try params.rejectMalformedFrame()
-                    continue
-                }
-
-                if let err = obj["error"] as? [String: Any], let msg = err["message"] as? String {
-                    throw AIClientError.streamError(msg)
-                }
-                if let error = obj["error"], !(error is NSNull) { try params.rejectMalformedFrame() }
-                if errorFrame || obj["type"] as? String == "error" { try params.rejectMalformedFrame() }
-
+                guard let obj = try frames.read(rawLine, for: params) else { continue }
                 if let pf = obj["promptFeedback"] as? [String: Any], let br = pf["blockReason"] as? String {
                     if !br.isEmpty { try params.rejectTemplateOrRefusal() }
                     blockReason = br

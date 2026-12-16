@@ -132,6 +132,10 @@ final class StudioIntegrityTests: XCTestCase {
         let b = WorldbookEntry(id: "b", groupId: "second", title: "entry two", content: "nebula")
         let secret = WorldbookEntry(id: "secret", groupId: "second", title: "classified", content: "nebula",
                                     visibilityScope: .directorOnly)
+        for groupID in ["outside", "first", "second"] {
+            try db.upsertCreationGroup(CreationGroup(id: groupID, name: groupID))
+        }
+        try db.upsertCharacter(CharacterCard(id: "c", name: "actor", persona: "test"))
         try db.upsertWorldbookEntries(noise + [a, b, secret])
         let memory = CharacterMemoryEntry(id: "mine", characterId: "c", content: "nebula")
         try db.upsertCharacterMemory(memory)

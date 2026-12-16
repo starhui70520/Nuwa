@@ -183,3 +183,24 @@ extension ContextCompaction {
         return spans.filter { !replaced.contains($0.id) }
     }
 }
+
+/// A timeout or an interrupted stream may already have consumed the request.
+/// Only an explicit size rejection permits resubmission with a smaller input.
+enum CompactionRecovery: Equatable {
+    case resize, pauseQueue, fail
+
+    static func action(for error: Error) -> Self {
+        if error is URLError || (error as? CompactionRejection) == .incomplete { return .pauseQueue }
+        guard let failure = error as? AIClientError else { return .fail }
+        switch failure {
+        case .interruptedStream, .streamError: return .pauseQueue
+        case .httpError(let code, let detail):
+            if code == 429 || code == 408 || (500...599).contains(code) { return .pauseQueue }
+            if code == 413 { return .resize }
+            guard code == 400 || code == 422 else { return .fail }
+            let size = #"context_length_exceeded|context.{0,40}(?:too long|limit|exceed)|maximum context length|too many tokens|(?:input|prompt|request).{0,40}(?:too (?:large|long)|exceeds?.{0,20}token)|(?:输入|上下文).{0,20}(?:过长|超限|超过)"#
+            return detail.range(of: size, options: [.regularExpression, .caseInsensitive]) == nil ? .fail : .resize
+        default: return .fail
+        }
+    }
+}

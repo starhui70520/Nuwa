@@ -115,7 +115,7 @@ extension AIClient {
         }
         guard !uploadedFiles.isEmpty else {
             let hasRejectedImage = message.files.contains {
-                guard $0.isImage, let id = $0.serverId else { return false }
+                guard $0.isImage, $0.serverIdScope == currentScope, let id = $0.serverId else { return false }
                 return rejectedFileIds.contains(id)
             }
             guard !message.content.isEmpty || hasRejectedImage else { return nil }

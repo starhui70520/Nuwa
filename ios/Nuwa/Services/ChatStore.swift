@@ -367,10 +367,6 @@ final class ChatStore: ObservableObject {
     private var manuallyRenamedSessions: Set<UUID> = []
     private var pendingSettingsSessionId: UUID?
     private var sessionsRequiring1M: Set<UUID> = []
-    private var rejectedHistoryImageOrder: [String] = []
-    private var rejectedHistoryImageIds: Set<String> = []
-    private static let rejectedHistoryImagesStorageKey = "nuwa_rejected_history_images"
-    private static let maxStoredRejectedHistoryImages = 500
     private var consumingPendingMigration = false
     private var pendingAutoImports: [IncomingFileRequest] = []
     private var consumedShareTokens = Set<String>()
@@ -411,7 +407,7 @@ final class ChatStore: ObservableObject {
             self.discardedDraftFiles.formUnion(names)
             if self.historyLoaded { Task { await self.retryHistoryCleanup() } }
         }
-        loadRejectedHistoryImages()
+        HistoryImageRejection.discardLegacyCache(in: .standard)
         loadAsync()
     }
 
@@ -517,37 +513,6 @@ final class ChatStore: ObservableObject {
         let taskId = backgroundTaskId
         backgroundTaskId = .invalid
         UIApplication.shared.endBackgroundTask(taskId)
-    }
-
-    private func loadRejectedHistoryImages() {
-        guard let stored = UserDefaults.standard.stringArray(forKey: Self.rejectedHistoryImagesStorageKey) else {
-            return
-        }
-        var seen: Set<String> = []
-        var ordered: [String] = []
-        for id in stored where !id.isEmpty && seen.insert(id).inserted {
-            ordered.append(id)
-        }
-        if ordered.count > Self.maxStoredRejectedHistoryImages {
-            ordered = Array(ordered.suffix(Self.maxStoredRejectedHistoryImages))
-            seen = Set(ordered)
-        }
-        rejectedHistoryImageOrder = ordered
-        rejectedHistoryImageIds = seen
-    }
-
-    @discardableResult
-    private func markRejectedHistoryImage(_ fileId: String) -> Bool {
-        guard !fileId.isEmpty, rejectedHistoryImageIds.insert(fileId).inserted else {
-            return false
-        }
-        rejectedHistoryImageOrder.append(fileId)
-        if rejectedHistoryImageOrder.count > Self.maxStoredRejectedHistoryImages {
-            rejectedHistoryImageOrder = Array(rejectedHistoryImageOrder.suffix(Self.maxStoredRejectedHistoryImages))
-            rejectedHistoryImageIds = Set(rejectedHistoryImageOrder)
-        }
-        UserDefaults.standard.set(rejectedHistoryImageOrder, forKey: Self.rejectedHistoryImagesStorageKey)
-        return true
     }
 
     private func rebuildSessionIndexMap() {
@@ -1725,23 +1690,13 @@ final class ChatStore: ObservableObject {
             var lastReplyHaptic: TimeInterval?
             var replyHaptics: UIImpactFeedbackGenerator?
             var omitExtendedFor1M = !searchEnabled && sessionsRequiring1M.contains(sessionId)
-            var fileRetryAttempt = 0
-            var skippedBadImages = 0
-            var imageCap = AIClient.maxRequestImages
+            var recovery = StreamRecovery(maxRetries: 79, rememberCapabilities: true)
             var cachedPrepared: (history: [ChatMessage], question: ChatMessage)?
             var cachedRecalled: RecalledMemoryResult?
             var didPreSendPrepare = false
-            var openAIFileStyleOverride: OpenAIFileBlockStyle?
-            var openAIFormatRetried = false
-            var openAIForceInlineFallback = false
-            var openAISearchModeOverride: OpenAISearchMode?
-            var triedOpenAISearchModes: Set<OpenAISearchMode> = []
-            var openAIDisableThinking = false
             let isOpenAIMode = !useAccount && apiProtocol == .openai
-            let maxFileRetries = 1
-            let maxSkippedBadImages = 60
 
-            for _ in 0..<80 {
+            while true {
                 guard generationID == generation else { return }
                 guard AttachmentRequestContext(settings: settings) == attachmentContext else {
                     if let sourceDraft { draftStore.restoreIfUnchanged(sourceDraft, for: sessionId) }
@@ -1750,14 +1705,15 @@ final class ChatStore: ObservableObject {
                 }
                 var receivedContent = false
                 var working: ChatMessage?
-                let currentOpenAIFileStyle: OpenAIFileBlockStyle = openAIFileStyleOverride
+                var submitted: AIClient.StreamParams?
+                let next = recovery.pending
+                let currentOpenAIFileStyle: OpenAIFileBlockStyle = next?.openAIFileBlockStyle
                     ?? (AIClient.openAIFileCapability(for: baseUrl) == .openaiNested ? .openaiNested : .deepseekFlat)
                 let activeOpenAISearchMode: OpenAISearchMode = (isOpenAIMode && searchEnabled && !omitExtendedFor1M)
-                    ? (openAISearchModeOverride ?? AIClient.openAISearchMode(for: baseUrl, model: model))
+                    ? (next?.openAISearchMode ?? AIClient.openAISearchMode(for: baseUrl, model: model))
                     : .none
-                let activeOpenAIIncludeThinking: Bool = isOpenAIMode
-                    && !openAIDisableThinking
-                    && AIClient.shouldIncludeOpenAIThinking(for: baseUrl, model: model)
+                let activeOpenAIIncludeThinking = next?.openAIIncludeThinking
+                    ?? (isOpenAIMode && AIClient.shouldIncludeOpenAIThinking(for: baseUrl, model: model))
                 do {
                     let prepared: (history: [ChatMessage], question: ChatMessage)
                     if let existingPrepared = cachedPrepared {
@@ -1941,7 +1897,7 @@ final class ChatStore: ObservableObject {
                                         cast: cast,
                                         groupLore: groupLore,
                                         omitExtendedFor1M: omitExtendedFor1M,
-                                        imageCap: imageCap,
+                                        imageCap: next?.imageCap ?? AIClient.maxRequestImages,
                                         fileStyle: currentOpenAIFileStyle,
                                         openAISearchMode: activeOpenAISearchMode,
                                         openAIIncludeThinking: activeOpenAIIncludeThinking
@@ -1976,7 +1932,7 @@ final class ChatStore: ObservableObject {
                         }
                     }
 
-                    if !searchEnabled {
+                    if !searchEnabled && next == nil {
                         let hasUrlInQuestion = prepared.question.content.range(of: "https?://", options: [.regularExpression, .caseInsensitive]) != nil
                         if !hasUrlInQuestion {
                             let historySnapshot = prepared.history
@@ -2031,14 +1987,14 @@ final class ChatStore: ObservableObject {
                         model: model,
                         customSystemPrompt: effectiveSystemPrompt,
                         thinkingEnabled: thinkingEnabled,
-                        searchEnabled: searchEnabled,
+                        searchEnabled: next?.searchEnabled ?? searchEnabled,
                         wantsTitle: wantsTitle,
                         latestReminder: latestReminder,
                         omitExtendedFor1M: omitExtendedFor1M,
-                        rejectedFileIds: rejectedHistoryImageIds,
-                        imageCap: imageCap,
+                        rejectedFileIds: next?.rejectedFileIds ?? [],
+                        imageCap: next?.imageCap ?? AIClient.maxRequestImages,
                         openAIFileBlockStyle: currentOpenAIFileStyle,
-                        openAIForceInlineFallback: openAIForceInlineFallback,
+                        openAIForceInlineFallback: next?.openAIForceInlineFallback ?? false,
                         openAISearchMode: activeOpenAISearchMode,
                         openAIIncludeThinking: activeOpenAIIncludeThinking
                     )
@@ -2201,8 +2157,10 @@ final class ChatStore: ObservableObject {
                     }
 
                     do {
+                        submitted = params
                         for try await event in AIClient.streamChat(params) {
                             guard generationID == generation else { return }
+                            recovery.observe(event)
                             draft.status = .streaming
                             var forceImmediateFlush = false
 
@@ -2416,6 +2374,7 @@ final class ChatStore: ObservableObject {
                     }
 
                     guard generationID == generation else { return }
+                    try Task.checkCancellation()
                     _ = materializeDraft()
                     liveBlockTexts.removeAll(keepingCapacity: false)
                     if draft.stopReason == "refusal" {
@@ -2448,119 +2407,51 @@ final class ChatStore: ObservableObject {
                         }
                     }
                     break
-                } catch AIClientError.openAISearchParamRejected where !receivedContent && isOpenAIMode && activeOpenAISearchMode != .none {
-                    triedOpenAISearchModes.insert(activeOpenAISearchMode)
-                    let nextMode = AIClient.nextOpenAISearchFallback(
-                        current: activeOpenAISearchMode,
-                        tried: triedOpenAISearchModes,
-                        baseUrl: baseUrl
-                    )
-                    if nextMode == .none {
-                        AIClient.setOpenAISearchMode(.none, for: baseUrl, model: model)
-                    }
-                    openAISearchModeOverride = nextMode
-                    continue
-                } catch AIClientError.openAIThinkingParamRejected where !receivedContent && isOpenAIMode && activeOpenAIIncludeThinking && !openAIDisableThinking {
-                    AIClient.markOpenAIThinkingUnsupported(for: baseUrl, model: model)
-                    openAIDisableThinking = true
-                    continue
-                } catch AIClientError.openAIFileBlockRejected(let message) where !receivedContent && isOpenAIMode {
-                    if !openAIFormatRetried && currentOpenAIFileStyle == .deepseekFlat && !AIClient.isDeepSeekHost(baseUrl) {
-                        openAIFormatRetried = true
-                        openAIFileStyleOverride = .openaiNested
-                        continue
-                    }
-                    AIClient.setOpenAIFileCapability(.unsupported, for: baseUrl)
-                    let unsupportedFile = (cachedPrepared?.question.files ?? []).first {
-                        !$0.isImage && !AIClient.canInlineTextFile(name: $0.name, size: $0.size)
-                    }
-                    if !openAIForceInlineFallback && unsupportedFile == nil {
-                        openAIForceInlineFallback = true
-                        continue
-                    }
-                    if let sourceDraft { draftStore.restoreIfUnchanged(sourceDraft, for: sessionId) }
-                    let fallbackErr: AIClientError = AIClient.isDeepSeekHost(baseUrl)
-                        ? .openAIModelFileUnsupported(message)
-                        : .openAIFilesUnsupported
-                    let detail = unsupportedFile.map {
-                        AttachmentDeliveryError(fileName: $0.name, reason: "当前模型不接受该文件，请切换渠道或移除附件").localizedDescription
-                    } ?? fallbackErr.localizedDescription
-                    setStreamError(sessionId: sessionId, assistantId: assistantId, message: detail)
-                    break
-                } catch let err as AIClientError where !receivedContent && !omitExtendedFor1M && err.is32kInputLimit {
-                    omitExtendedFor1M = true
-                    sessionsRequiring1M.insert(sessionId)
-                    if searchEnabled {
-                        showToast(
-                            settings.locale == .enUS
-                                ? "Context exceeds 32K; switched to 1M mode without web search"
-                                : "当前对话超过 32K，已切至长上下文模式（本轮暂不联网搜索，整理记忆后可恢复）"
-                        )
-                    }
-                    continue
-                } catch AIClientError.tooManyImages(let reportedCap, let message) where !receivedContent {
-                    if reportedCap > 0 && reportedCap < imageCap {
-                        imageCap = reportedCap
-                        continue
-                    }
-                    if let sourceDraft { draftStore.restoreIfUnchanged(sourceDraft, for: sessionId) }
-                    let error = AIClientError.tooManyImages(maxImages: reportedCap, message: message)
-                    setStreamError(sessionId: sessionId, assistantId: assistantId, message: error.localizedDescription)
-                    break
-                } catch AIClientError.unsupportedImage(let historyFileIds, let message) where !receivedContent {
-                    if !historyFileIds.isEmpty && skippedBadImages < maxSkippedBadImages {
-                        var added = 0
-                        for fileId in historyFileIds {
-                            if markRejectedHistoryImage(fileId) {
-                                added += 1
-                            }
-                        }
-                        if added > 0 {
-                            skippedBadImages += added
-                            continue
-                        }
-                    }
-                    let error = AIClientError.unsupportedImage(historyFileIds: historyFileIds, message: message)
-                    setStreamError(sessionId: sessionId, assistantId: assistantId, message: error.localizedDescription)
-                    break
-                } catch AIClientError.invalidatedFiles(let targetIds, _) where !receivedContent {
-                    guard generationID == generation else { return }
-                    if fileRetryAttempt < maxFileRetries, let previous = cachedPrepared {
-                        fileRetryAttempt += 1
-                        do {
-                            if let refreshed = try await refreshSentFiles(
-                                targetIds, in: previous, sessionId: sessionId, context: attachmentContext,
-                                secret: secret, settings: settings
-                            ) {
-                                guard generationID == generation else { return }
-                                cachedPrepared = refreshed
-                                continue
-                            }
-                        } catch {
-                            guard generationID == generation else { return }
-                            AppLogStore.shared.record(.warn, source: "chat.files", message: ClientDiagnostics.failure(error))
-                        }
-                    }
-                    if let sourceDraft { draftStore.restoreIfUnchanged(sourceDraft, for: sessionId) }
-                    let error = AIClientError.invalidatedFiles(targetIds, message: "")
-                    let detail = AttachmentDeliveryError.rejection(error, current: cachedPrepared?.question.files ?? question.files)
-                    setStreamError(sessionId: sessionId, assistantId: assistantId, message: detail?.localizedDescription ?? error.localizedDescription)
-                    break
                 } catch {
                     guard generationID == generation else { return }
-                    if !receivedContent, let refusal = AttachmentDeliveryError.rejection(error, current: question.files) {
-                        if let sourceDraft { draftStore.restoreIfUnchanged(sourceDraft, for: sessionId) }
-                        showToast(refusal.localizedDescription)
-                        setStreamError(sessionId: sessionId, assistantId: assistantId, message: refusal.localizedDescription)
+                    switch recovery.recover(error, sent: submitted) {
+                    case .retry:
+                        if recovery.pending?.omitExtendedFor1M == true && !omitExtendedFor1M {
+                            omitExtendedFor1M = true
+                            sessionsRequiring1M.insert(sessionId)
+                            if searchEnabled {
+                                showToast(settings.locale == .enUS
+                                    ? "Context exceeds 32K. Switched to 1M mode without web search."
+                                    : "当前对话超过 32K，已切至长上下文模式（本轮暂不联网搜索，整理记忆后可恢复）")
+                            }
+                        }
+                        continue
+                    case .refresh(let ids):
+                        if let previous = cachedPrepared {
+                            do {
+                                if let fresh = try await refreshSentFiles(
+                                    ids, in: previous, sessionId: sessionId, context: attachmentContext,
+                                    secret: secret, settings: settings
+                                ) {
+                                    guard generationID == generation else { return }
+                                    cachedPrepared = fresh
+                                    continue
+                                }
+                            } catch {
+                                AppLogStore.shared.record(.warn, source: "chat.files", message: ClientDiagnostics.failure(error))
+                            }
+                        }
+                    case .stop:
                         break
                     }
-                    // 计费安全：模型 POST 已发出后若网络中断或切后台断连，无法确认服务端是否受理，
-                    // 绝不静默重发第二次；统一落为错误状态由用户主动决定是否重试。
+                    guard generationID == generation else { return }
+                    if let detail = recovery.attachmentFailure(
+                        error, current: cachedPrepared?.question.files ?? question.files, baseURL: baseUrl
+                    ) {
+                        if let sourceDraft { draftStore.restoreIfUnchanged(sourceDraft, for: sessionId) }
+                        showToast(detail)
+                        setStreamError(sessionId: sessionId, assistantId: assistantId, message: detail)
+                        break
+                    }
                     let friendlyMsg = Self.friendlyStreamErrorMessage(error, locale: settings.locale, receivedContent: receivedContent)
                     AppLogStore.shared.record(.error, source: "chatStore.stream", message: ClientDiagnostics.failure(error))
                     if var partial = working, receivedContent {
-                        partial.status = .error
-                        partial.errorMessage = friendlyMsg
+                        partial.markStreamFailed(friendlyMsg)
                         commitReply(partial, sessionId: sessionId)
                     } else {
                         setStreamError(sessionId: sessionId, assistantId: assistantId, message: friendlyMsg)
@@ -2698,8 +2589,7 @@ final class ChatStore: ObservableObject {
     private func setStreamError(sessionId: UUID, assistantId: UUID, message: String) {
         if let sIdx = sessions.firstIndex(where: { $0.id == sessionId }),
            let mIdx = sessions[sIdx].messages.firstIndex(where: { $0.id == assistantId }) {
-            sessions[sIdx].messages[mIdx].status = .error
-            sessions[sIdx].messages[mIdx].errorMessage = message
+            sessions[sIdx].messages[mIdx].markStreamFailed(message)
             bumpSessionRevision(sessionId)
         }
     }
@@ -2741,7 +2631,7 @@ final class ChatStore: ObservableObject {
                 if code == 429 {
                     return (429, L10n.t("compactErrorRateLimit", locale: locale))
                 }
-                if code == 400 || code == 413 {
+                if CompactionRecovery.action(for: error) == .resize {
                     return (
                         code,
                         L10n.t("compactErrorTooLarge", locale: locale)
@@ -2767,25 +2657,6 @@ final class ChatStore: ObservableObject {
         }
         let desc = error.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
         return (nil, desc.isEmpty ? L10n.t("compactMemoryFailed", locale: locale) : desc)
-    }
-
-    private nonisolated static func compactionTransientInfo(_ error: Error) -> (retryable: Bool, isRateLimit: Bool) {
-        if let apiError = error as? AIClientError {
-            switch apiError {
-            case .httpError(let code, _):
-                if code == 429 { return (true, true) }
-                if code >= 500 && code < 600 { return (true, false) }
-                return (false, false)
-            case .interruptedStream, .streamError:
-                return (true, false)
-            default:
-                return (false, false)
-            }
-        }
-        if error is URLError {
-            return (true, false)
-        }
-        return (false, false)
     }
 
     @discardableResult
@@ -2838,7 +2709,7 @@ final class ChatStore: ObservableObject {
             case success(CompactionSpan)
             case split([CompactionTarget])
             case circuitBreaker(status: Int, message: String, detail: String)
-            case failed(status: Int?, message: String, detail: String)
+            case failed(status: Int?, message: String, detail: String, pause: Bool)
             case cancelled
         }
 
@@ -2857,7 +2728,7 @@ final class ChatStore: ObservableObject {
             var total = initialTargets.count
             var inFlight = 0
             var circuitBroken = false
-            var cooldownUntilTs: TimeInterval = 0
+            var queuePaused = false
             var expectedRevision = initialRevision
             var expectedSpans = session.compactions
             var acceptedIDs = Set<UUID>()
@@ -2874,7 +2745,7 @@ final class ChatStore: ObservableObject {
                 func enqueueUpToCapacity(liveSpans: [CompactionSpan]?) {
                     let allowedConcurrency = openingAnchorBarrier ? 1 : baseConcurrency
                     while !Task.isCancelled
-                            && !circuitBroken
+                            && !circuitBroken && !queuePaused
                             && inFlight < allowedConcurrency
                             && !queue.isEmpty {
                         var target = queue.removeFirst()
@@ -2888,7 +2759,6 @@ final class ChatStore: ObservableObject {
                         inFlight += 1
                         let frozenTarget = target
                         let systemPrompt = ContextCompaction.systemPrompt(for: frozenTarget.scene)
-                        let initialDelaySec = max(0.0, cooldownUntilTs - Date().timeIntervalSinceReferenceDate)
 
                         group.addTask {
                             guard !Task.isCancelled, await authorization.isAllowed(settings) else {
@@ -2904,70 +2774,51 @@ final class ChatStore: ObservableObject {
                                     for: file, maxChars: ContextCompaction.maxCompactionAttachmentCharsPerFile
                                 )
                             }
-                            if initialDelaySec > 0 {
-                                try? await Task.sleep(nanoseconds: UInt64(initialDelaySec * 1_000_000_000))
-                                if Task.isCancelled { return (frozenTarget, .cancelled) }
-                            }
-                            let retryDelaysNs: [UInt64] = [1_500_000_000, 3_500_000_000]
-                            let rateLimitDelaysNs: [UInt64] = [2_500_000_000, 5_000_000_000]
-
-                            for attempt in 0...2 {
-                                if Task.isCancelled { return (frozenTarget, .cancelled) }
-                                do {
-                                    guard await authorization.isAllowed(settings) else { return (frozenTarget, .cancelled) }
-                                    let raw = try await AIClient.generateCompactionSummary(
-                                        promptText: promptText,
-                                        systemPrompt: systemPrompt,
-                                        authorization: authorization
-                                    )
-                                    let span = try ContextCompaction.validateSummary(
-                                        raw, target: frozenTarget, source: source, model: model
-                                    )
-                                    return (frozenTarget, .success(span))
-                                } catch {
-                                    if Task.isCancelled || error is CancellationError {
-                                        return (frozenTarget, .cancelled)
-                                    }
-                                    if case AIClientError.httpError(let code, _) = error {
-                                        if code == 401 || code == 402 {
-                                            let info = Self.describeCompactionError(error, locale: locale)
-                                            return (frozenTarget, .circuitBreaker(status: code, message: info.message, detail: (error as? CompactionRejection)?.rawValue ?? ClientDiagnostics.failure(error)))
-                                        }
-                                        if code == 400 || code == 413 {
-                                            if let (left, right) = ContextCompaction.splitCompactionTarget(frozenTarget) {
-                                                return (frozenTarget, .split([left, right]))
-                                            }
-                                            if !frozenTarget.strippedPreviousSummaries && !frozenTarget.previousSummaries.isEmpty {
-                                                let stripped = CompactionTarget(
-                                                    rounds: frozenTarget.rounds,
-                                                    startMessageId: frozenTarget.startMessageId,
-                                                    endMessageId: frozenTarget.endMessageId,
-                                                    startRoundNumber: frozenTarget.startRoundNumber,
-                                                    endRoundNumber: frozenTarget.endRoundNumber,
-                                                    scene: frozenTarget.scene,
-                                                    title: frozenTarget.title,
-                                                    originalTokensEstimate: frozenTarget.originalTokensEstimate,
-                                                    previousSummaries: [],
-                                                    strippedPreviousSummaries: true
-                                                )
-                                                return (frozenTarget, .split([stripped]))
-                                            }
-                                            let info = Self.describeCompactionError(error, locale: locale)
-                                            return (frozenTarget, .failed(status: info.status, message: info.message, detail: (error as? CompactionRejection)?.rawValue ?? ClientDiagnostics.failure(error)))
-                                        }
-                                    }
-                                    let transient = Self.compactionTransientInfo(error)
-                                    if transient.retryable && attempt < 2 {
-                                        let ns = transient.isRateLimit ? rateLimitDelaysNs[attempt] : retryDelaysNs[attempt]
-                                        try? await Task.sleep(nanoseconds: ns)
-                                        if Task.isCancelled { return (frozenTarget, .cancelled) }
-                                        continue
-                                    }
-                                    let info = Self.describeCompactionError(error, locale: locale)
-                                    return (frozenTarget, .failed(status: info.status, message: info.message, detail: (error as? CompactionRejection)?.rawValue ?? ClientDiagnostics.failure(error)))
+                            if Task.isCancelled { return (frozenTarget, .cancelled) }
+                            do {
+                                guard await authorization.isAllowed(settings) else { return (frozenTarget, .cancelled) }
+                                let raw = try await AIClient.generateCompactionSummary(
+                                    promptText: promptText,
+                                    systemPrompt: systemPrompt,
+                                    authorization: authorization
+                                )
+                                let span = try ContextCompaction.validateSummary(
+                                    raw, target: frozenTarget, source: source, model: model
+                                )
+                                return (frozenTarget, .success(span))
+                            } catch {
+                                if Task.isCancelled || error is CancellationError {
+                                    return (frozenTarget, .cancelled)
                                 }
+                                let info = Self.describeCompactionError(error, locale: locale)
+                                let detail = (error as? CompactionRejection)?.rawValue ?? ClientDiagnostics.failure(error)
+                                if let code = info.status, code == 401 || code == 402 {
+                                    return (frozenTarget, .circuitBreaker(status: code, message: info.message, detail: detail))
+                                }
+                                let action = CompactionRecovery.action(for: error)
+                                if action == .resize {
+                                    if let (left, right) = ContextCompaction.splitCompactionTarget(frozenTarget) {
+                                        return (frozenTarget, .split([left, right]))
+                                    }
+                                    if !frozenTarget.strippedPreviousSummaries && !frozenTarget.previousSummaries.isEmpty {
+                                        let stripped = CompactionTarget(
+                                            rounds: frozenTarget.rounds,
+                                            startMessageId: frozenTarget.startMessageId,
+                                            endMessageId: frozenTarget.endMessageId,
+                                            startRoundNumber: frozenTarget.startRoundNumber,
+                                            endRoundNumber: frozenTarget.endRoundNumber,
+                                            scene: frozenTarget.scene,
+                                            title: frozenTarget.title,
+                                            originalTokensEstimate: frozenTarget.originalTokensEstimate,
+                                            previousSummaries: [],
+                                            strippedPreviousSummaries: true
+                                        )
+                                        return (frozenTarget, .split([stripped]))
+                                    }
+                                }
+                                return (frozenTarget, .failed(status: info.status, message: info.message,
+                                                              detail: detail, pause: action == .pauseQueue))
                             }
-                            return (frozenTarget, .failed(status: nil, message: L10n.t("compactMemoryFailed", locale: locale), detail: "max retries reached"))
                         }
                     }
                 }
@@ -3038,16 +2889,13 @@ final class ChatStore: ObservableObject {
                             group.cancelAll()
                         }
                         completed += 1
-                    case .failed(let status, let message, let detail):
+                    case .failed(let status, let message, let detail, let pause):
                         if target.startRoundNumber == 1 {
                             openingAnchorBarrier = false
                         }
-                        if status == 429 {
-                            let nextCooldown = Date().timeIntervalSinceReferenceDate + 3.0
-                            if nextCooldown > cooldownUntilTs {
-                                cooldownUntilTs = nextCooldown
-                            }
-                        }
+                        // Stop starting more requests after overload or an uncertain result.
+                        // In-flight successful chunks still count and are never replayed.
+                        if pause { queuePaused = true }
                         if !Task.isCancelled && !circuitBroken {
                             failed += 1
                             if firstError == nil {
@@ -5094,9 +4942,6 @@ final class ChatStore: ObservableObject {
                     ? "Web search was unavailable for this turn."
                     : "本轮请求未能使用联网搜索")
             }
-            for id in request.rejectedFileIds.subtracting(rejectedHistoryImageIds) {
-                _ = markRejectedHistoryImage(id)
-            }
         }
         let directorRetrieval = await Task.detached(priority: .userInitiated) {
             db.retrieveKnowledge(
@@ -5205,7 +5050,7 @@ final class ChatStore: ObservableObject {
             wantsTitle: wantsTitle,
             latestReminder: latestReminder,
             omitExtendedFor1M: omitExtendedFor1M,
-            rejectedFileIds: rejectedHistoryImageIds,
+            rejectedFileIds: [],
             imageCap: imageCap,
             openAIFileBlockStyle: fileStyle,
             openAISearchMode: openAISearchMode,
