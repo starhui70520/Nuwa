@@ -955,9 +955,11 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun retryLoadActiveSession() {
-        val id = _uiState.value.activeSessionId ?: return
-        // selectSession checks the failure flag before skipping a same-session selection.
-        selectSession(id)
+        val failed = _uiState.value
+        if (!failed.activeSessionLoadFailed) return
+        val id = failed.activeSessionId ?: return
+        // Retry the original hit even if the drawer has since cleared or changed its query.
+        selectSession(id, failed.pendingJumpMessageId, failed.pendingJumpQuery.orEmpty())
     }
 
     fun consumePendingJump() {

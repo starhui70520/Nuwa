@@ -6,6 +6,7 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Rect
 import android.os.Bundle
+import android.os.Debug
 import android.os.SystemClock
 import android.util.Log
 import android.view.InputDevice
@@ -37,7 +38,7 @@ import java.io.FileOutputStream
 
 /**
  * End-to-end real-UI emulator verification of sidebar search -> tap result -> exact paragraph jump:
- * 1. Seeds a realistic 100-round novel with thinking + multi-paragraph answers into real production DBs.
+ * 1. Seeds a 100-round novel (or an opt-in 678 / 1,000 / 2,000-round history) with thinking + multi-paragraph answers into real production DBs.
  * 2. Launches MainActivity, opens sidebar, focuses search (with real IME), searches a deep round #12 para #6 keyword.
  * 3. Taps the search result and verifies the exact matched paragraph is visibly displayed on screen (NOT stuck at bottom)
  *    with ZERO misaligned blue highlight boxes, and saves PNG screenshots for visual inspection!
@@ -49,6 +50,30 @@ class SearchJumpUiEmulatorTest {
     private val novelId = UUID.randomUUID().toString()
     private val otherId = UUID.randomUUID().toString()
     private lateinit var storage: HistoryStorage
+    private val rounds = (InstrumentationRegistry.getArguments().getString("novelRounds") ?: "100")
+        .toInt().also { require(it in setOf(100, 678, 1000, 2000)) }
+    private val lateRound = rounds - 2
+
+    private fun record(step: String, started: Long, bytes: Long = 0L) {
+        val runtime = Runtime.getRuntime()
+        val mark = "NW_SCALE stage=novel step=$step rounds=$rounds messages=${rounds * 2} bytes=$bytes " +
+            "ms=${SystemClock.elapsedRealtime() - started} maxHeapMiB=${runtime.maxMemory() / 1048576} " +
+            "heapKiB=${(runtime.totalMemory() - runtime.freeMemory()) / 1024} pssKiB=${Debug.getPss()}"
+        Log.i("NuwaScale", mark)
+        println(mark)
+    }
+
+    private fun chapter(r: Int): String {
+        val line = "第${r}章正文：青石长街细雨蒙蒙，主角沿着古道继续前行，沿途整理线索并推进主线剧情。"
+        if (rounds == 100) return line
+        return buildString(400) {
+            while (length < 400) {
+                append(line)
+                append(" 行程标记 $r-$length。\n\n")
+            }
+            setLength(400)
+        }
+    }
 
     @Before
     fun setUp() {
@@ -65,17 +90,18 @@ class SearchJumpUiEmulatorTest {
         prefs.setLegacyWebViewMigrated(true)
         prefs.setLegacyWebViewOriginMigrated(true)
         runBlocking {
-            val baseTs = System.currentTimeMillis() - 3_600_000L
-            val novelMsgs = ArrayList<ChatMessage>(200)
+            val started = SystemClock.elapsedRealtime()
+            val baseTs = System.currentTimeMillis() - maxOf(3_600_000L, rounds * 2_000L + 2_000L)
+            val novelMsgs = ArrayList<ChatMessage>(rounds * 2)
             var prev: String? = null
-            for (r in 1..100) {
+            for (r in 1..rounds) {
                 val uId = "u-novel-$r"
                 val aId = "a-novel-$r"
                 val isTarget12 = (r == 12)
-                val isTarget98 = (r == 98)
+                val isLateTarget = (r == lateRound)
                 val reasoning = when {
                     isTarget12 -> "需要仔细构思第十二章的叙事节奏。\n\n先写青云宗禁地的风声，再让神秘玉佩触发上古剑阵，最后留下悬念。"
-                    isTarget98 -> "检查第九十八章结尾伏笔，确认星海秘境入口的坐标描写前后连贯。"
+                    isLateTarget -> "检查第${lateRound}章结尾伏笔，确认星海秘境入口的坐标描写前后连贯。"
                     else -> "构思第${r}章剧情推进。"
                 }
                 val answer = when {
@@ -89,15 +115,15 @@ class SearchJumpUiEmulatorTest {
                         "第七段震慑：金光化作九条虚影盘旋在大殿穹顶之上，二长老脸色骤变，踉跄着向后退了整整三步。",
                         "第八段收尾：宗主缓缓起身拱手行礼，宣布自今日起青云宗一切典籍与秘境皆向林辰敞开。",
                     ).joinToString("\n\n")
-                    isTarget98 -> listOf(
-                        "第九十八章第一段：星舰穿过小行星带，舰桥警报声逐渐平息。",
-                        "第九十八章第二段：导航员重新校准引力透镜参数，屏幕浮现淡蓝色星图。",
-                        "第九十八章第三段：船长翻阅旧纪元日志，比对三年前失踪舰队的最后轨迹。",
-                        "第九十八章第四段：舱外粒子流骤然增强，护盾能量读数跌至七成。",
-                        "第九十八章第五段：星海量子信标在深空发出微弱脉冲，照亮了隐藏在星云后的未知航道。",
-                        "第九十八章第六段：全体船员系好安全带，准备启动折跃引擎。",
+                    isLateTarget -> listOf(
+                        "第${lateRound}章第一段：星舰穿过小行星带，舰桥警报声逐渐平息。",
+                        "第${lateRound}章第二段：导航员重新校准引力透镜参数，屏幕浮现淡蓝色星图。",
+                        "第${lateRound}章第三段：船长翻阅旧纪元日志，比对三年前失踪舰队的最后轨迹。",
+                        "第${lateRound}章第四段：舱外粒子流骤然增强，护盾能量读数跌至七成。",
+                        "第${lateRound}章第五段：星海量子信标在深空发出微弱脉冲，照亮了隐藏在星云后的未知航道。",
+                        "第${lateRound}章第六段：全体船员系好安全带，准备启动折跃引擎。",
                     ).joinToString("\n\n")
-                    else -> "第${r}章正文：青石长街细雨蒙蒙，主角沿着古道继续前行，沿途整理线索并推进主线剧情。"
+                    else -> chapter(r)
                 }
                 novelMsgs.add(
                     ChatMessage(
@@ -114,7 +140,7 @@ class SearchJumpUiEmulatorTest {
                     ChatMessage(
                         id = aId,
                         parentId = uId,
-                        selectedChildId = if (r == 100) null else "u-novel-${r + 1}",
+                        selectedChildId = if (r == rounds) null else "u-novel-${r + 1}",
                         role = "assistant",
                         content = answer,
                         reasoning = reasoning,
@@ -140,7 +166,7 @@ class SearchJumpUiEmulatorTest {
                 rootMessageId = "u-novel-1",
                 messages = novelMsgs,
                 createdAt = baseTs,
-                updatedAt = baseTs + 250_000L,
+                updatedAt = baseTs + maxOf(250_000L, rounds * 2_000L + 1000L),
             )
 
             val otherSession = ChatSession(
@@ -173,13 +199,25 @@ class SearchJumpUiEmulatorTest {
             )
 
             val sessions = listOf(novelSession, otherSession)
+            record("constructed", started)
+            val saveStart = SystemClock.elapsedRealtime()
             val tickets = storage.persistence.runSerializedMutation {
                 storage.db.saveSessionsBatch(sessions, updateLegacySearchIndex = false)
                 storage.db.searchJournal.tickets(sessions.map { it.id })
             }
+            val bytes = storage.db.readableDatabase.compileStatement(
+                "SELECT length(CAST(payload_json AS BLOB)) FROM sessions WHERE id = ?"
+            ).use {
+                it.bindString(1, novelId)
+                it.simpleQueryForLong()
+            }
+            check(bytes > 0)
+            record("committed", saveStart, bytes)
+            val indexStart = SystemClock.elapsedRealtime()
             withContext(storage.searchWriter) {
                 storage.indexer.indexCommitted(sessions, tickets, storage.searchIndex.writeGeneration)
             }
+            record("indexed", indexStart)
         }
     }
 
@@ -197,7 +235,18 @@ class SearchJumpUiEmulatorTest {
         }
     }
 
+    private fun verifySavedChapter() {
+        val stored = checkNotNull(storage.db.loadSession(novelId))
+        check(stored.messages.size == rounds * 2)
+        check(stored.messages.first().id == "u-novel-1")
+        check(stored.messages.last().id == "a-novel-$rounds")
+        check(stored.messages.last().content == chapter(rounds))
+        check(stored.messages[23].reasoning.orEmpty().contains("上古剑阵"))
+        check(stored.messages[lateRound * 2 - 1].content.contains("星海量子信标"))
+    }
+
     private fun saveScreenshot(ui: UiAutomation, fileName: String) {
+        if (rounds > 100) return // Keep full-display bitmap allocations out of the constrained runs.
         val ctx = InstrumentationRegistry.getInstrumentation().targetContext
         val dir = ctx.getExternalFilesDir(null) ?: ctx.cacheDir
         val outFile = File(dir, fileName)
@@ -561,6 +610,9 @@ class SearchJumpUiEmulatorTest {
 
     @Test
     fun realUi_searchJumpLandsOnExactParagraphAndAutoExpandsThoughtWithoutBlueBox() {
+        val readStart = SystemClock.elapsedRealtime()
+        verifySavedChapter()
+        record("decoded", readStart)
         val inst = InstrumentationRegistry.getInstrumentation()
         val ctx = inst.targetContext
         val ui = inst.uiAutomation
@@ -573,6 +625,7 @@ class SearchJumpUiEmulatorTest {
         SystemClock.sleep(1_400)
 
         try {
+            val early = SystemClock.elapsedRealtime()
             // === CASE 1: Jump from sidebar search to Round #12 (far outside 40-msg tail window) -> Paragraph #6 ===
             openDrawer(ui)
             searchAndSelectHit(
@@ -589,17 +642,19 @@ class SearchJumpUiEmulatorTest {
             Log.i(tag, "CASE1_VISIBLE: " + visibleAfterJump1.joinToString(" | ") { "${it.first.take(36)}@${it.second.top}..${it.second.bottom}" })
             assertVisuallyCentered("CASE1", visibleAfterJump1, "太古龙血玉佩")
             assertFalse(
-                "Should NOT be yanked back to Round #100 bottom!",
-                visibleAfterJump1.any { it.first.contains("第100章") },
+                "Should NOT be yanked back to the last round!",
+                visibleAfterJump1.any { it.first.contains("第${rounds}章") },
             )
 
-            // === CASE 2: Jump within same 100-round session to Round #98 -> Paragraph #5 ===
+            record("early", early)
+            val late = SystemClock.elapsedRealtime()
+            // Jump within the same session to the fifth paragraph two rounds before the end.
             openDrawer(ui)
             searchAndSelectHit(
                 ui = ui,
                 query = "星海量子信标",
                 expectedSnippetText = "星海量子信标",
-                forbiddenRoundLabel = "第98轮",
+                forbiddenRoundLabel = "第${lateRound}轮",
                 drawerShotName = "jump_center_3_drawer_r98.png",
                 midBlinkShotName = "jump_center_4a_r98_midblink.png",
             )
@@ -609,6 +664,8 @@ class SearchJumpUiEmulatorTest {
             Log.i(tag, "CASE2_VISIBLE: " + visibleAfterJump2.joinToString(" | ") { "${it.first.take(36)}@${it.second.top}..${it.second.bottom}" })
             assertVisuallyCentered("CASE2", visibleAfterJump2, "星海量子信标")
 
+            record("late", late)
+            val thought = SystemClock.elapsedRealtime()
             // === CASE 3: Search keyword that lives ONLY inside collapsed Thinking of Round #12 ===
             openDrawer(ui)
             searchAndSelectHit(
@@ -624,6 +681,7 @@ class SearchJumpUiEmulatorTest {
             val visibleAfterJump3 = dumpVisibleTexts(ui)
             Log.i(tag, "CASE3_VISIBLE: " + visibleAfterJump3.joinToString(" | ") { "${it.first.take(36)}@${it.second.top}..${it.second.bottom}" })
             assertVisuallyCentered("CASE3", visibleAfterJump3, "上古剑阵")
+            record("thought", thought)
         } finally {
             inst.runOnMainSync { activity.finish() }
         }

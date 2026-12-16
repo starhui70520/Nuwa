@@ -9,6 +9,7 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -66,6 +67,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -341,25 +343,11 @@ fun SessionDrawer(
     }
 
     val filteredCharacters = remember(studioState.characters, trimmedQuery) {
-        if (trimmedQuery.isEmpty()) studioState.characters
-        else studioState.characters.filter { c ->
-            c.name.contains(trimmedQuery, ignoreCase = true) ||
-                c.aliases.any { it.contains(trimmedQuery, ignoreCase = true) } ||
-                c.combinedPersona.contains(trimmedQuery, ignoreCase = true) ||
-                c.openingGreeting.contains(trimmedQuery, ignoreCase = true) ||
-                c.memories.any { m ->
-                    m.content.contains(trimmedQuery, ignoreCase = true) ||
-                        m.keywords.any { it.contains(trimmedQuery, ignoreCase = true) }
-                }
-        }
+        filterDrawerCharacters(studioState.characters, trimmedQuery)
     }
 
     val filteredGroups = remember(studioState.creationGroups, trimmedQuery) {
-        if (trimmedQuery.isEmpty()) studioState.creationGroups
-        else studioState.creationGroups.filter { g ->
-            g.name.contains(trimmedQuery, ignoreCase = true) ||
-                g.description.contains(trimmedQuery, ignoreCase = true)
-        }
+        filterDrawerGroups(studioState.creationGroups, trimmedQuery)
     }
 
     val allBoundSessionIds = remember(studioState.bindingsBySessionId) {
@@ -389,270 +377,42 @@ fun SessionDrawer(
         }
     }
 
+    val exitMultiSelect: () -> Unit = {
+        multiSelectMode = false
+        selected = emptyMap()
+    }
+
     Column(
         modifier = modifier
             .fillMaxHeight()
             .background(palette.sidebarFill)
             .statusBarsPadding(),
     ) {
-        // Top Search Capsule OR Multi-select header (restored to original Nuwa top bar)
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp)
-                .padding(top = 10.dp, bottom = 12.dp),
-        ) {
-            if (multiSelectMode) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Text(
-                        text = if (locale == AppLocale.EN_US) "${selectedIds.size} selected" else "已选择 ${selectedIds.size} 个对话",
-                        fontSize = 17.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = palette.labelPrimary,
-                    )
-                    Box(
-                        modifier = Modifier
-                            .size(36.dp)
-                            .nuwaGlassSurface(palette, CircleShape, elevation = 4.dp)
-                            .clickable {
-                                multiSelectMode = false
-                                selected = emptyMap()
-                            },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            if (classicUi) ClassicWebViewIcons.CloseOutline16 else Icons.Rounded.Close,
-                            contentDescription = "退出多选",
-                            tint = palette.labelPrimary,
-                            modifier = Modifier.size(if (classicUi) 16.dp else 18.dp),
-                        )
-                    }
-                }
-            } else {
-                val searchFocusRequester = remember { FocusRequester() }
-                val searchBorderColor = if (classicUi) {
-                    if (palette.isDark) Color(0x14FFFFFF) else Color(0x0D000000)
-                } else {
-                    palette.controlBorder
-                }
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 44.dp)
-                        .clip(CircleShape)
-                        .background(palette.sidebarSearchFill)
-                        .border(if (classicUi) 1.dp else 0.75.dp, searchBorderColor, CircleShape)
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null,
-                            onClick = { searchFocusRequester.requestFocus() },
-                        )
-                        .padding(horizontal = 14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Icon(
-                        if (classicUi) ClassicWebViewIcons.SearchOutline16 else Icons.Rounded.Search,
-                        contentDescription = null,
-                        tint = palette.labelTertiary,
-                        modifier = Modifier.size(if (classicUi) 16.dp else 18.dp),
-                    )
-                    BasicTextField(
-                        value = searchQuery,
-                        onValueChange = onSearchChange,
-                        singleLine = true,
-                        textStyle = TextStyle(color = palette.labelPrimary, fontSize = 15.sp),
-                        cursorBrush = SolidColor(palette.brand),
-                        modifier = Modifier
-                            .weight(1f)
-                            .focusRequester(searchFocusRequester),
-                        decorationBox = { inner ->
-                            if (searchQuery.isEmpty()) {
-                                Text(L10n.t("searchPlaceholder", locale), fontSize = 15.sp, color = palette.labelTertiary)
-                            }
-                            inner()
-                        },
-                    )
-                    if (searchQuery.isNotEmpty()) {
-                        Icon(
-                            imageVector = if (classicUi) ClassicWebViewIcons.CloseFill14 else Icons.Rounded.Close,
-                            contentDescription = "清空搜索",
-                            tint = palette.labelTertiary,
-                            modifier = Modifier
-                                .size(if (classicUi) 15.dp else 17.dp)
-                                .clickable { onSearchChange("") },
-                        )
-                    }
-                }
-            }
-        }
+        DrawerHeader(
+            multiSelectMode = multiSelectMode,
+            selectedCount = selectedIds.size,
+            searchQuery = searchQuery,
+            locale = locale,
+            palette = palette,
+            classicUi = classicUi,
+            onSearchChange = onSearchChange,
+            onExitMultiSelect = exitMultiSelect,
+        )
 
         if (!multiSelectMode && isSearchMode && searchNotice != null) {
-            val english = locale == AppLocale.EN_US
-            val notice = when (searchNotice) {
-                HistorySearchNotice.INDEX_PENDING -> if (english) "Some messages are not indexed yet."
-                    else "部分消息尚未建好索引，搜索结果可能不全"
-                HistorySearchNotice.INDEX_UNAVAILABLE -> if (english) "Message search is limited. Try again later."
-                    else "正文搜索暂时受限，请稍后重试"
-                HistorySearchNotice.RESULT_LIMIT -> {
-                    val limit = searchHitsBySessionId.size
-                    if (english) "Showing up to $limit chats. Add a keyword to narrow the results."
-                    else "最多显示 $limit 个会话，添加关键词可缩小范围"
-                }
-            }
-            Text(
-                text = notice,
-                color = palette.labelSecondary,
-                fontSize = 12.sp,
-                modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 6.dp),
+            DrawerSearchNotice(
+                searchNotice = searchNotice,
+                resultCount = if (searchNotice == HistorySearchNotice.RESULT_LIMIT) searchHitsBySessionId.size else 0,
+                locale = locale,
+                palette = palette,
             )
         }
 
-        // Session List OR Empty States (Classic v0.1.39 uses clean flex column; Modern uses overlaid gradient transition)
-        val footerContent: @Composable () -> Unit = {
-            if (multiSelectMode) {
-                val allSelectedPinned = selected.isNotEmpty() && selected.values.all { it }
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 44.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = 44.dp)
-                            .clip(ActionButtonShape)
-                            .clickable(enabled = selectedIds.isNotEmpty()) {
-                                onBatchSetPinned(selectedIds, !allSelectedPinned)
-                                multiSelectMode = false
-                                selected = emptyMap()
-                            }
-                            .padding(horizontal = 4.dp, vertical = 8.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = L10n.t(if (allSelectedPinned) "unpin" else "pin", locale),
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.Medium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            color = if (selectedIds.isEmpty()) palette.labelTertiary else palette.labelPrimary,
-                        )
-                    }
-                    Box(modifier = Modifier.width(0.75.dp).height(18.dp).background(palette.controlBorder))
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = 44.dp)
-                            .clip(ActionButtonShape)
-                            .clickable(enabled = selectedIds.isNotEmpty()) {
-                                val ids = selectedIds
-                                multiSelectMode = false
-                                selected = emptyMap()
-                                onBatchExport(ids)
-                            }
-                            .padding(horizontal = 4.dp, vertical = 8.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = "导出",
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.Medium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            color = if (selectedIds.isEmpty()) palette.labelTertiary else palette.labelPrimary,
-                        )
-                    }
-                    Box(modifier = Modifier.width(0.75.dp).height(18.dp).background(palette.controlBorder))
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = 44.dp)
-                            .clip(ActionButtonShape)
-                            .clickable(enabled = selectedIds.isNotEmpty()) { deleteConfirmBatch = true }
-                            .padding(horizontal = 4.dp, vertical = 8.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = L10n.t("delete", locale),
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.Medium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            color = if (selectedIds.isEmpty()) palette.labelTertiary else palette.error,
-                        )
-                    }
-                }
-            } else {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = if (classicUi) 48.dp else 50.dp)
-                        .clip(AccountRowShape)
-                        .clickable(onClick = onOpenSettings)
-                        .padding(horizontal = 4.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    RankChordAvatarImage(
-                        urlString = if (settings.isUsingRankAIFree) settings.rcUser?.avatarUrl else null,
-                        size = if (classicUi) 32.dp else 34.dp,
-                        useDeepSeekDefault = settings.isUsingDeepSeekAccount,
-                    )
-                    Text(
-                        text = settings.profileDisplayName,
-                        fontSize = if (classicUi) 15.sp else 15.5.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = palette.labelPrimary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
-                    val balText = settings.visibleBalanceText
-                    if (balText != null) {
-                        val isLow = settings.cachedBalance?.isLow == true
-                        val balTint = when {
-                            isLow -> palette.error
-                            classicUi -> if (palette.isDark) Color(0xFF85A5FF) else Color(0xFF4D6BFE)
-                            else -> palette.brandText
-                        }
-                        val balBg = when {
-                            isLow -> palette.error.copy(alpha = 0.14f)
-                            classicUi -> Color(0xFF4D6BFE).copy(alpha = if (palette.isDark) 0.18f else 0.10f)
-                            else -> palette.brand.copy(alpha = 0.14f)
-                        }
-                        Text(
-                            text = balText,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = balTint,
-                            style = TextStyle(fontFeatureSettings = "tnum"),
-                            modifier = Modifier
-                                .clip(CircleShape)
-                                .background(balBg)
-                                .clickable(onClick = onOpenBalance)
-                                .padding(horizontal = 8.dp, vertical = 3.dp),
-                        )
-                    }
-                    Icon(
-                        if (classicUi) ClassicWebViewIcons.EllipsisOutline16 else Icons.Rounded.MoreHoriz,
-                        contentDescription = "设置",
-                        tint = palette.labelTertiary,
-                        modifier = Modifier.size(if (classicUi) 16.dp else 18.dp),
-                    )
-                }
-            }
-        }
-
-        val showTopEdgeDivider by remember {
+        // Keep reads of the scroll flags local to DrawerListEdges.
+        val showTopEdgeDivider = remember {
             derivedStateOf { listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 4 }
         }
-        val showBottomEdgeFade by remember {
+        val showBottomEdgeFade = remember {
             derivedStateOf { listState.canScrollForward }
         }
 
@@ -988,54 +748,12 @@ fun SessionDrawer(
                     }
                 }
 
-                if (showTopEdgeDivider) {
-                    if (classicUi) {
-                        Column(modifier = Modifier.align(Alignment.TopCenter).fillMaxWidth()) {
-                            HorizontalDivider(thickness = 0.6.dp, color = palette.rowDivider)
-                            val classicTopFade = remember(palette.sidebarFill) {
-                                Brush.verticalGradient(
-                                    0.0f to palette.sidebarFill.copy(alpha = 0.85f),
-                                    1.0f to Color.Transparent,
-                                )
-                            }
-                            Box(modifier = Modifier.fillMaxWidth().height(8.dp).background(classicTopFade))
-                        }
-                    } else {
-                        val topFadeBrush = remember(palette.sidebarFill) {
-                            Brush.verticalGradient(
-                                0.0f to palette.sidebarFill,
-                                0.45f to palette.sidebarFill.copy(alpha = 0.65f),
-                                1.0f to Color.Transparent,
-                            )
-                        }
-                        Box(
-                            modifier = Modifier
-                                .align(Alignment.TopCenter)
-                                .fillMaxWidth()
-                                .height(16.dp)
-                                .background(topFadeBrush),
-                        )
-                    }
-                }
-
-                // Soft bottom melt lip sits STRICTLY ABOVE the solid footer (zero overlap with user info!)
-                if (!classicUi && showBottomEdgeFade) {
-                    val bottomFadeBrush = remember(palette.sidebarFill) {
-                        Brush.verticalGradient(
-                            0.0f to Color.Transparent,
-                            0.42f to palette.sidebarFill.copy(alpha = 0.55f),
-                            0.82f to palette.sidebarFill.copy(alpha = 0.92f),
-                            1.0f to palette.sidebarFill,
-                        )
-                    }
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.BottomCenter)
-                            .fillMaxWidth()
-                            .height(24.dp)
-                            .background(bottomFadeBrush),
-                    )
-                }
+                DrawerListEdges(
+                    showTopEdgeDivider = showTopEdgeDivider,
+                    showBottomEdgeFade = showBottomEdgeFade,
+                    classicUi = classicUi,
+                    palette = palette,
+                )
             }
         }
 
@@ -1056,96 +774,464 @@ fun SessionDrawer(
                     .padding(horizontal = 16.dp)
                     .padding(top = if (classicUi) 10.dp else 6.dp, bottom = 10.dp),
             ) {
-                footerContent()
+                if (multiSelectMode) {
+                    DrawerSelectionActions(
+                        selected = selected,
+                        locale = locale,
+                        palette = palette,
+                        onBatchSetPinned = onBatchSetPinned,
+                        onBatchExport = onBatchExport,
+                        onRequestDelete = { deleteConfirmBatch = true },
+                        onExitMultiSelect = exitMultiSelect,
+                    )
+                } else {
+                    DrawerAccountRow(
+                        settings = settings,
+                        palette = palette,
+                        classicUi = classicUi,
+                        onOpenSettings = onOpenSettings,
+                        onOpenBalance = onOpenBalance,
+                    )
+                }
             }
         }
     }
 
     deleteConfirmSingle?.let { target ->
-        AlertDialog(
-            onDismissRequest = { deleteConfirmSingle = null },
-            title = { NuwaProvideFontScale { Text("永久删除对话") } },
-            text = { NuwaProvideFontScale { Text("删除后，该对话将不可恢复。确认删除吗？") } },
-            confirmButton = {
-                NuwaProvideFontScale {
-                    TextButton(onClick = {
-                        onDeleteSession(target.id)
-                        deleteConfirmSingle = null
-                    }) { Text("删除", color = palette.error) }
-                }
-            },
-            dismissButton = {
-                NuwaProvideFontScale {
-                    TextButton(onClick = { deleteConfirmSingle = null }) { Text("取消") }
-                }
+        DrawerDeleteDialog(
+            title = "永久删除对话",
+            message = "删除后，该对话将不可恢复。确认删除吗？",
+            errorColor = palette.error,
+            onDismiss = { deleteConfirmSingle = null },
+            onConfirm = {
+                onDeleteSession(target.id)
+                deleteConfirmSingle = null
             },
         )
     }
 
     if (deleteConfirmBatch) {
-        AlertDialog(
-            onDismissRequest = { deleteConfirmBatch = false },
-            title = { NuwaProvideFontScale { Text("删除选中的 ${selectedIds.size} 个对话") } },
-            text = { NuwaProvideFontScale { Text("删除后将无法恢复，确认继续吗？") } },
-            confirmButton = {
-                NuwaProvideFontScale {
-                    TextButton(onClick = {
-                        onBatchDelete(selectedIds)
-                        selected = emptyMap()
-                        multiSelectMode = false
-                        deleteConfirmBatch = false
-                    }) { Text("删除", color = palette.error) }
-                }
-            },
-            dismissButton = {
-                NuwaProvideFontScale {
-                    TextButton(onClick = { deleteConfirmBatch = false }) { Text("取消") }
-                }
+        DrawerDeleteDialog(
+            title = "删除选中的 ${selectedIds.size} 个对话",
+            message = "删除后将无法恢复，确认继续吗？",
+            errorColor = palette.error,
+            onDismiss = { deleteConfirmBatch = false },
+            onConfirm = {
+                onBatchDelete(selectedIds)
+                selected = emptyMap()
+                multiSelectMode = false
+                deleteConfirmBatch = false
             },
         )
     }
 
     deleteConfirmCharacter?.let { card ->
-        AlertDialog(
-            onDismissRequest = { deleteConfirmCharacter = null },
-            title = { NuwaProvideFontScale { Text("删除角色「${card.name}」") } },
-            text = { NuwaProvideFontScale { Text("将删除此角色卡、全部角色记忆和专属单聊记录。项目对话会保留。此操作不可撤销。") } },
-            confirmButton = {
-                NuwaProvideFontScale {
-                    TextButton(onClick = {
-                        onDeleteCharacter(card.id)
-                        deleteConfirmCharacter = null
-                    }) { Text("删除", color = palette.error) }
-                }
-            },
-            dismissButton = {
-                NuwaProvideFontScale {
-                    TextButton(onClick = { deleteConfirmCharacter = null }) { Text("取消") }
-                }
+        DrawerDeleteDialog(
+            title = "删除角色「${card.name}」",
+            message = "将删除此角色卡、全部角色记忆和专属单聊记录。项目对话会保留。此操作不可撤销。",
+            errorColor = palette.error,
+            onDismiss = { deleteConfirmCharacter = null },
+            onConfirm = {
+                onDeleteCharacter(card.id)
+                deleteConfirmCharacter = null
             },
         )
     }
 
     deleteConfirmGroup?.let { grp ->
-        AlertDialog(
-            onDismissRequest = { deleteConfirmGroup = null },
-            title = { NuwaProvideFontScale { Text("删除项目「${grp.name}」") } },
-            text = { NuwaProvideFontScale { Text("确定删除该项目及其全部世界书词条？已有对话不会被删除。") } },
-            confirmButton = {
-                NuwaProvideFontScale {
-                    TextButton(onClick = {
-                        onDeleteCreationGroup(grp.id)
-                        deleteConfirmGroup = null
-                    }) { Text("删除", color = palette.error) }
-                }
-            },
-            dismissButton = {
-                NuwaProvideFontScale {
-                    TextButton(onClick = { deleteConfirmGroup = null }) { Text("取消") }
-                }
+        DrawerDeleteDialog(
+            title = "删除项目「${grp.name}」",
+            message = "确定删除该项目及其全部世界书词条？已有对话不会被删除。",
+            errorColor = palette.error,
+            onDismiss = { deleteConfirmGroup = null },
+            onConfirm = {
+                onDeleteCreationGroup(grp.id)
+                deleteConfirmGroup = null
             },
         )
     }
+}
+
+private fun filterDrawerCharacters(characters: List<CharacterCard>, trimmedQuery: String): List<CharacterCard> =
+    if (trimmedQuery.isEmpty()) characters
+    else characters.filter { c ->
+        c.name.contains(trimmedQuery, ignoreCase = true) ||
+            c.aliases.any { it.contains(trimmedQuery, ignoreCase = true) } ||
+            c.combinedPersona.contains(trimmedQuery, ignoreCase = true) ||
+            c.openingGreeting.contains(trimmedQuery, ignoreCase = true) ||
+            c.memories.any { m ->
+                m.content.contains(trimmedQuery, ignoreCase = true) ||
+                    m.keywords.any { it.contains(trimmedQuery, ignoreCase = true) }
+            }
+    }
+
+private fun filterDrawerGroups(groups: List<CreationGroup>, trimmedQuery: String): List<CreationGroup> =
+    if (trimmedQuery.isEmpty()) groups
+    else groups.filter { g ->
+        g.name.contains(trimmedQuery, ignoreCase = true) ||
+            g.description.contains(trimmedQuery, ignoreCase = true)
+    }
+
+@Composable
+private fun DrawerHeader(
+    multiSelectMode: Boolean,
+    selectedCount: Int,
+    searchQuery: String,
+    locale: AppLocale,
+    palette: NuwaPalette,
+    classicUi: Boolean,
+    onSearchChange: (String) -> Unit,
+    onExitMultiSelect: () -> Unit,
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp)
+            .padding(top = 10.dp, bottom = 12.dp),
+    ) {
+        if (multiSelectMode) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = if (locale == AppLocale.EN_US) "$selectedCount selected" else "已选择 $selectedCount 个对话",
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = palette.labelPrimary,
+                )
+                Box(
+                    modifier = Modifier
+                        .size(36.dp)
+                        .nuwaGlassSurface(palette, CircleShape, elevation = 4.dp)
+                        .clickable(onClick = onExitMultiSelect),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        if (classicUi) ClassicWebViewIcons.CloseOutline16 else Icons.Rounded.Close,
+                        contentDescription = "退出多选",
+                        tint = palette.labelPrimary,
+                        modifier = Modifier.size(if (classicUi) 16.dp else 18.dp),
+                    )
+                }
+            }
+        } else {
+            val searchFocusRequester = remember { FocusRequester() }
+            val searchBorderColor = if (classicUi) {
+                if (palette.isDark) Color(0x14FFFFFF) else Color(0x0D000000)
+            } else {
+                palette.controlBorder
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 44.dp)
+                    .clip(CircleShape)
+                    .background(palette.sidebarSearchFill)
+                    .border(if (classicUi) 1.dp else 0.75.dp, searchBorderColor, CircleShape)
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = { searchFocusRequester.requestFocus() },
+                    )
+                    .padding(horizontal = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(
+                    if (classicUi) ClassicWebViewIcons.SearchOutline16 else Icons.Rounded.Search,
+                    contentDescription = null,
+                    tint = palette.labelTertiary,
+                    modifier = Modifier.size(if (classicUi) 16.dp else 18.dp),
+                )
+                BasicTextField(
+                    value = searchQuery,
+                    onValueChange = onSearchChange,
+                    singleLine = true,
+                    textStyle = TextStyle(color = palette.labelPrimary, fontSize = 15.sp),
+                    cursorBrush = SolidColor(palette.brand),
+                    modifier = Modifier
+                        .weight(1f)
+                        .focusRequester(searchFocusRequester),
+                    decorationBox = { inner ->
+                        if (searchQuery.isEmpty()) {
+                            Text(L10n.t("searchPlaceholder", locale), fontSize = 15.sp, color = palette.labelTertiary)
+                        }
+                        inner()
+                    },
+                )
+                if (searchQuery.isNotEmpty()) {
+                    Icon(
+                        imageVector = if (classicUi) ClassicWebViewIcons.CloseFill14 else Icons.Rounded.Close,
+                        contentDescription = "清空搜索",
+                        tint = palette.labelTertiary,
+                        modifier = Modifier
+                            .size(if (classicUi) 15.dp else 17.dp)
+                            .clickable { onSearchChange("") },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DrawerSearchNotice(
+    searchNotice: HistorySearchNotice,
+    resultCount: Int,
+    locale: AppLocale,
+    palette: NuwaPalette,
+) {
+    val english = locale == AppLocale.EN_US
+    val notice = when (searchNotice) {
+        HistorySearchNotice.INDEX_PENDING -> if (english) "Some messages are not indexed yet."
+            else "部分消息尚未建好索引，搜索结果可能不全"
+        HistorySearchNotice.INDEX_UNAVAILABLE -> if (english) "Message search is limited. Try again later."
+            else "正文搜索暂时受限，请稍后重试"
+        HistorySearchNotice.RESULT_LIMIT -> {
+            if (english) "Showing up to $resultCount chats. Add a keyword to narrow the results."
+            else "最多显示 $resultCount 个会话，添加关键词可缩小范围"
+        }
+    }
+    Text(
+        text = notice,
+        color = palette.labelSecondary,
+        fontSize = 12.sp,
+        modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 6.dp),
+    )
+}
+
+@Composable
+private fun BoxScope.DrawerListEdges(
+    showTopEdgeDivider: State<Boolean>,
+    showBottomEdgeFade: State<Boolean>,
+    classicUi: Boolean,
+    palette: NuwaPalette,
+) {
+    if (showTopEdgeDivider.value) {
+        if (classicUi) {
+            Column(modifier = Modifier.align(Alignment.TopCenter).fillMaxWidth()) {
+                HorizontalDivider(thickness = 0.6.dp, color = palette.rowDivider)
+                val classicTopFade = remember(palette.sidebarFill) {
+                    Brush.verticalGradient(
+                        0.0f to palette.sidebarFill.copy(alpha = 0.85f),
+                        1.0f to Color.Transparent,
+                    )
+                }
+                Box(modifier = Modifier.fillMaxWidth().height(8.dp).background(classicTopFade))
+            }
+        } else {
+            val topFadeBrush = remember(palette.sidebarFill) {
+                Brush.verticalGradient(
+                    0.0f to palette.sidebarFill,
+                    0.45f to palette.sidebarFill.copy(alpha = 0.65f),
+                    1.0f to Color.Transparent,
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .fillMaxWidth()
+                    .height(16.dp)
+                    .background(topFadeBrush),
+            )
+        }
+    }
+
+    // Soft bottom melt lip sits STRICTLY ABOVE the solid footer (zero overlap with user info!)
+    if (!classicUi && showBottomEdgeFade.value) {
+        val bottomFadeBrush = remember(palette.sidebarFill) {
+            Brush.verticalGradient(
+                0.0f to Color.Transparent,
+                0.42f to palette.sidebarFill.copy(alpha = 0.55f),
+                0.82f to palette.sidebarFill.copy(alpha = 0.92f),
+                1.0f to palette.sidebarFill,
+            )
+        }
+        Box(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .height(24.dp)
+                .background(bottomFadeBrush),
+        )
+    }
+}
+
+@Composable
+private fun DrawerSelectionActions(
+    selected: Map<String, Boolean>,
+    locale: AppLocale,
+    palette: NuwaPalette,
+    onBatchSetPinned: (Set<String>, Boolean) -> Unit,
+    onBatchExport: (Set<String>) -> Unit,
+    onRequestDelete: () -> Unit,
+    onExitMultiSelect: () -> Unit,
+) {
+    val selectedIds = selected.keys
+    val allSelectedPinned = selected.isNotEmpty() && selected.values.all { it }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 44.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .heightIn(min = 44.dp)
+                .clip(ActionButtonShape)
+                .clickable(enabled = selectedIds.isNotEmpty()) {
+                    onBatchSetPinned(selectedIds, !allSelectedPinned)
+                    onExitMultiSelect()
+                }
+                .padding(horizontal = 4.dp, vertical = 8.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = L10n.t(if (allSelectedPinned) "unpin" else "pin", locale),
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                color = if (selectedIds.isEmpty()) palette.labelTertiary else palette.labelPrimary,
+            )
+        }
+        Box(modifier = Modifier.width(0.75.dp).height(18.dp).background(palette.controlBorder))
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .heightIn(min = 44.dp)
+                .clip(ActionButtonShape)
+                .clickable(enabled = selectedIds.isNotEmpty()) {
+                    onExitMultiSelect()
+                    onBatchExport(selectedIds)
+                }
+                .padding(horizontal = 4.dp, vertical = 8.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = "导出",
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                color = if (selectedIds.isEmpty()) palette.labelTertiary else palette.labelPrimary,
+            )
+        }
+        Box(modifier = Modifier.width(0.75.dp).height(18.dp).background(palette.controlBorder))
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .heightIn(min = 44.dp)
+                .clip(ActionButtonShape)
+                .clickable(enabled = selectedIds.isNotEmpty(), onClick = onRequestDelete)
+                .padding(horizontal = 4.dp, vertical = 8.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = L10n.t("delete", locale),
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                color = if (selectedIds.isEmpty()) palette.labelTertiary else palette.error,
+            )
+        }
+    }
+}
+
+@Composable
+private fun DrawerAccountRow(
+    settings: AppSettings,
+    palette: NuwaPalette,
+    classicUi: Boolean,
+    onOpenSettings: () -> Unit,
+    onOpenBalance: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = if (classicUi) 48.dp else 50.dp)
+            .clip(AccountRowShape)
+            .clickable(onClick = onOpenSettings)
+            .padding(horizontal = 4.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        RankChordAvatarImage(
+            urlString = if (settings.isUsingRankAIFree) settings.rcUser?.avatarUrl else null,
+            size = if (classicUi) 32.dp else 34.dp,
+            useDeepSeekDefault = settings.isUsingDeepSeekAccount,
+        )
+        Text(
+            text = settings.profileDisplayName,
+            fontSize = if (classicUi) 15.sp else 15.5.sp,
+            fontWeight = FontWeight.Medium,
+            color = palette.labelPrimary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        val balText = settings.visibleBalanceText
+        if (balText != null) {
+            val isLow = settings.cachedBalance?.isLow == true
+            val balTint = when {
+                isLow -> palette.error
+                classicUi -> if (palette.isDark) Color(0xFF85A5FF) else Color(0xFF4D6BFE)
+                else -> palette.brandText
+            }
+            val balBg = when {
+                isLow -> palette.error.copy(alpha = 0.14f)
+                classicUi -> Color(0xFF4D6BFE).copy(alpha = if (palette.isDark) 0.18f else 0.10f)
+                else -> palette.brand.copy(alpha = 0.14f)
+            }
+            Text(
+                text = balText,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                color = balTint,
+                style = TextStyle(fontFeatureSettings = "tnum"),
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(balBg)
+                    .clickable(onClick = onOpenBalance)
+                    .padding(horizontal = 8.dp, vertical = 3.dp),
+            )
+        }
+        Icon(
+            if (classicUi) ClassicWebViewIcons.EllipsisOutline16 else Icons.Rounded.MoreHoriz,
+            contentDescription = "设置",
+            tint = palette.labelTertiary,
+            modifier = Modifier.size(if (classicUi) 16.dp else 18.dp),
+        )
+    }
+}
+
+@Composable
+private fun DrawerDeleteDialog(
+    title: String,
+    message: String,
+    errorColor: Color,
+    onDismiss: () -> Unit,
+    onConfirm: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { NuwaProvideFontScale { Text(title) } },
+        text = { NuwaProvideFontScale { Text(message) } },
+        confirmButton = {
+            NuwaProvideFontScale {
+                TextButton(onClick = onConfirm) { Text("删除", color = errorColor) }
+            }
+        },
+        dismissButton = {
+            NuwaProvideFontScale {
+                TextButton(onClick = onDismiss) { Text("取消") }
+            }
+        },
+    )
 }
 
 @Composable

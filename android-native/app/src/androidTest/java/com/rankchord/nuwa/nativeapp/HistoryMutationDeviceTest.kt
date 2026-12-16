@@ -34,6 +34,62 @@ class HistoryMutationDeviceTest {
     }
 
     @Test
+    fun retryAfterReadFailureKeepsTheOriginalSearchTargetWhenDrawerWasCleared() {
+        assumeTrue(app.packageName == "com.rankchord.nuwa.scalelab")
+        SettingsPrefs(app).apply {
+            setLegacyWebViewMigrated(true)
+            setLegacyWebViewOriginMigrated(true)
+        }
+        val id = UUID.randomUUID().toString()
+        val original = ChatSession(
+            id = id, title = "暂时不可读", rootMessageId = "start",
+            messages = listOf(
+                ChatMessage(id = "start", role = "user", content = "山路", selectedChildId = "hit"),
+                ChatMessage(id = "hit", role = "assistant", content = "桥头\n\n远处的汽笛", parentId = "start"),
+            ),
+        )
+        val owner = ViewModelStore()
+        lateinit var model: ChatViewModel
+        try {
+            ChatDatabase(app).use { db ->
+                db.prepareCatalog()
+                db.saveSessionsBatch(listOf(original), false)
+                db.writableDatabase.execSQL("UPDATE sessions SET payload_json='broken' WHERE id=?", arrayOf(id))
+            }
+            runner.runOnMainSync {
+                model = ViewModelProvider(owner, ViewModelProvider.AndroidViewModelFactory.getInstance(app))[ChatViewModel::class.java]
+            }
+            waitFor("history") { model.uiState.value.historyLoaded }
+            runner.runOnMainSync {
+                model.selectSession(id, "hit", "  汽笛  ")
+                model.updateSearchQuery("")
+            }
+            waitFor("read failure") { model.uiState.value.activeSessionLoadFailed }
+            val failure = model.uiState.value
+            assertEquals("hit", failure.pendingJumpMessageId)
+            assertEquals("汽笛", failure.pendingJumpQuery)
+            model.db.saveSessionsBatch(listOf(original), false)
+            runner.runOnMainSync { model.retryLoadActiveSession() }
+            waitFor("recovered timeline") { model.uiState.value.activeTimeline?.sessionId == id }
+            val recovered = model.uiState.value
+            assertFalse(recovered.activeSessionLoadFailed)
+            assertEquals("hit", recovered.pendingJumpMessageId)
+            assertEquals("汽笛", recovered.pendingJumpQuery)
+            assertEquals(failure.pendingJumpToken + 1L, recovered.pendingJumpToken)
+            runner.runOnMainSync {
+                model.consumePendingJump()
+                model.retryLoadActiveSession()
+            }
+            assertNull(model.uiState.value.pendingJumpMessageId)
+            assertNull(model.uiState.value.pendingJumpQuery)
+            assertEquals(recovered.pendingJumpToken, model.uiState.value.pendingJumpToken)
+        } finally {
+            runner.runOnMainSync { owner.clear() }
+            ChatDatabase(app).use { it.deleteSessions(setOf(id)) }
+        }
+    }
+
+    @Test
     fun editingAVisibleHitRefreshesItAndRemovingAnUnreadableChatClearsTheError() {
         assumeTrue(app.packageName == "com.rankchord.nuwa.scalelab")
         SettingsPrefs(app).apply {

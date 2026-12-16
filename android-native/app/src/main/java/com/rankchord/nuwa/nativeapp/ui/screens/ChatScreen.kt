@@ -43,6 +43,7 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -96,6 +97,7 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.Stable
+import androidx.compose.runtime.State
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -165,6 +167,7 @@ import com.rankchord.nuwa.nativeapp.model.ChatMessage
 import com.rankchord.nuwa.nativeapp.model.ChatSession
 import com.rankchord.nuwa.nativeapp.model.CompactionSpan
 import com.rankchord.nuwa.nativeapp.model.FileAttachment
+import com.rankchord.nuwa.nativeapp.model.ImportProgress
 import com.rankchord.nuwa.nativeapp.model.MessageVersionInfo
 import com.rankchord.nuwa.nativeapp.model.NuwaDefaults
 import com.rankchord.nuwa.nativeapp.model.NuwaVisualTier
@@ -228,6 +231,7 @@ import com.rankchord.nuwa.nativeapp.ui.theme.nuwaPillSurface
 import com.rankchord.nuwa.nativeapp.viewmodel.ActiveTimeline
 import com.rankchord.nuwa.nativeapp.viewmodel.ChatUiState
 import com.rankchord.nuwa.nativeapp.viewmodel.ChatViewModel
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
@@ -1562,8 +1566,6 @@ private fun ChatMainSurface(
             activeRoleBinding.characterId?.let { cid -> studioState.characters.firstOrNull { it.id == cid } }
         } else null
     }
-    val isAttachmentPanelOpenState = rememberUpdatedState(isAttachmentPanelOpen)
-    val isInlineCameraOpenState = rememberUpdatedState(isInlineCameraOpen)
     val listState = rememberLazyListState()
     val timeline = state.activeTimeline
     val hasMessages = !timeline?.messages.isNullOrEmpty()
@@ -1572,82 +1574,22 @@ private fun ChatMainSurface(
         state.streamingSessionId != null &&
         state.streamingSessionId == state.activeSessionId
 
-    // Live measured heights (header includes statusBar + import banner; composer includes IME/navBar + card + attachment drawer)
-    var headerTotalHeightPx by remember { mutableIntStateOf(with(density) { 96.dp.roundToPx() }) }
-    var composerTotalHeightPx by remember { mutableIntStateOf(with(density) { 148.dp.roundToPx() }) }
-    var contentAreaHeightPx by remember { mutableIntStateOf(with(density) { 760.dp.roundToPx() }) }
-    val headerTotalHeightDp = with(density) { headerTotalHeightPx.toDp() }
-    val composerTotalHeightDp = with(density) { composerTotalHeightPx.toDp() }
+    val measurements = remember { ChatSurfaceMeasurements(density) }
+    val pushUp = remember { NewChatTransition(scope) }
+    val isPushingUpNewChat by pushUp.running
 
-    // Bottom-to-top push-up transition when creating a new chat (from viscous pull-up or header "+" button)
-    var isPushingUpNewChat by remember { mutableStateOf(false) }
-    var pushUpSawEmptySession by remember { mutableStateOf(false) }
-    var pushUpStartOffsetPx by remember { mutableFloatStateOf(0f) }
-    var frozenOutgoingTimeline by remember { mutableStateOf<ActiveTimeline?>(null) }
-    var frozenOutgoingSessionId by remember { mutableStateOf<String?>(null) }
-    var frozenOutgoingTitle by remember { mutableStateOf("") }
-    val pushUpProgress = remember { Animatable(0f) }
-    var pushUpJob by remember { mutableStateOf<Job?>(null) }
-
-    fun cancelPushUpTransition() {
-        pushUpJob?.cancel()
-        pushUpJob = null
-        isPushingUpNewChat = false
-        pushUpSawEmptySession = false
-        pushUpStartOffsetPx = 0f
-        frozenOutgoingTimeline = null
-        frozenOutgoingSessionId = null
-        frozenOutgoingTitle = ""
-    }
-
-    fun triggerPushUpNewChat(startVisualPullPx: Float = 0f) {
+    fun triggerPushUpNewChat(startVisualPullPx: Float) {
         focusManager.clearFocus(force = true)
         keyboard?.hide()
-        if (!hasMessages) {
-            viewModel.newChat()
-            return
-        }
-        if (isPushingUpNewChat) return
-        frozenOutgoingTimeline = timeline
-        frozenOutgoingSessionId = state.activeSessionId
-        frozenOutgoingTitle = state.activeSession?.title?.ifBlank { L10n.t("untitledChat", locale) } ?: ""
-        pushUpStartOffsetPx = startVisualPullPx.coerceAtLeast(0f)
-        pushUpSawEmptySession = false
-        isPushingUpNewChat = true
-        viewModel.newChat()
-        pushUpJob?.cancel()
-        pushUpJob = scope.launch {
-            pushUpProgress.snapTo(0f)
-            pushUpProgress.animateTo(
-                targetValue = 1f,
-                animationSpec = tween(
-                    durationMillis = 440,
-                    easing = CubicBezierEasing(0.22f, 1f, 0.36f, 1f),
-                ),
-            )
-            isPushingUpNewChat = false
-            pushUpSawEmptySession = false
-            pushUpStartOffsetPx = 0f
-            frozenOutgoingTimeline = null
-            frozenOutgoingSessionId = null
-            frozenOutgoingTitle = ""
-            pushUpProgress.snapTo(0f)
-        }
+        pushUp.start(state, viewModel, startVisualPullPx)
     }
 
     LaunchedEffect(isPushingUpNewChat, state.activeSessionId, hasMessages) {
-        if (!isPushingUpNewChat) return@LaunchedEffect
-        if (!hasMessages && state.activeSessionId == null) {
-            pushUpSawEmptySession = true
-        } else if (pushUpSawEmptySession && (hasMessages || state.activeSessionId != null)) {
-            // User switched sessions or sent a new message mid-animation -> abort smoothly
-            cancelPushUpTransition()
-            pushUpProgress.snapTo(0f)
-        }
+        pushUp.onSessionChanged(state.activeSessionId, hasMessages)
     }
 
-    val displayTimeline = if (isPushingUpNewChat) frozenOutgoingTimeline else timeline
-    val displaySessionId = if (isPushingUpNewChat) frozenOutgoingSessionId else state.activeSessionId
+    val displayTimeline = if (isPushingUpNewChat) pushUp.outgoingTimeline else timeline
+    val displaySessionId = if (isPushingUpNewChat) pushUp.outgoingSessionId else state.activeSessionId
     // A search can select the id before its messages arrive. Set up the
     // opening window once the matching timeline becomes available.
     val windowState = remember(displaySessionId, displayTimeline?.sessionId) {
@@ -1751,7 +1693,7 @@ private fun ChatMainSurface(
         }
     }
 
-    val isAtBottom by remember(windowState) {
+    val isAtBottom = remember(windowState) {
         derivedStateOf {
             val range = computeHistoryWindow(
                 totalCount = displayStaticCountState.value,
@@ -1780,213 +1722,121 @@ private fun ChatMainSurface(
             .fillMaxSize()
             .background(palette.chatBackground),
     ) {
-        // Content Area — child-first tap-on-blank detection dismisses composer focus/IME without interfering with 120fps scroll, child buttons, or drawer swipe.
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .onSizeChanged { if (it.height > 0) contentAreaHeightPx = it.height }
-                .pointerInput(Unit) {
-                    awaitEachGesture {
-                        val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Main)
-                        if (down.isConsumed) return@awaitEachGesture
-                        val downPos = down.position
-                        val downTime = down.uptimeMillis
-                        val slopSq = viewConfiguration.touchSlop * viewConfiguration.touchSlop
-                        while (true) {
-                            val event = awaitPointerEvent(PointerEventPass.Main)
-                            val change = event.changes.firstOrNull { it.id == down.id } ?: return@awaitEachGesture
-                            if (change.isConsumed) return@awaitEachGesture
-                            val dx = change.position.x - downPos.x
-                            val dy = change.position.y - downPos.y
-                            if (dx * dx + dy * dy > slopSq) return@awaitEachGesture
-                            if (!change.pressed) {
-                                if ((change.uptimeMillis - downTime) < 400L) {
-                                    focusManager.clearFocus(force = true)
-                                    keyboard?.hide()
-                                    if (isAttachmentPanelOpenState.value) {
-                                        onSetAttachmentPanelOpen(false)
-                                    }
-                                    if (isInlineCameraOpenState.value) {
-                                        onSetInlineCameraOpen(false)
-                                    }
-                                }
-                                return@awaitEachGesture
-                            }
-                        }
-                    }
-                },
+        ChatContentViewport(
+            measurements = measurements,
+            historyLoadFailed = state.historyLoadFailed,
+            sessionLoading = state.activeSessionLoading,
+            sessionLoadFailed = state.activeSessionLoadFailed,
+            onRetry = viewModel::retryLoadActiveSession,
+            onBlankTap = {
+                focusManager.clearFocus(force = true)
+                keyboard?.hide()
+                if (isAttachmentPanelOpen) onSetAttachmentPanelOpen(false)
+                if (isInlineCameraOpen) onSetInlineCameraOpen(false)
+            },
         ) {
-        when {
-            state.historyLoadFailed -> {
-                CenterStatusMessage(
-                    title = "无法读取对话记录",
-                    subtitle = "请重新打开 Nuwa 后重试。若仍无法读取，请保留应用数据，不要卸载或清除存储。",
-                    actionLabel = null,
-                    onAction = null,
-                )
-            }
-            state.activeSessionLoading -> {
-                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator(color = palette.brand, strokeWidth = 2.5.dp)
-                }
-            }
-            state.activeSessionLoadFailed -> {
-                CenterStatusMessage(
-                    title = "无法打开此对话",
-                    subtitle = "请点击重试加载本地历史记录。",
-                    actionLabel = "重试",
-                    onAction = viewModel::retryLoadActiveSession,
-                )
-            }
-            else -> {
-                val showTimelineLayer = displayTimeline != null && displayTimeline.messages.isNotEmpty()
-                val showWelcomeLayer = !hasMessages || isPushingUpNewChat
+            val headerTotalHeightDp = with(density) { measurements.headerPx.toDp() }
+            val composerTotalHeightDp = with(density) { measurements.composerPx.toDp() }
+            val showTimelineLayer = displayTimeline != null && displayTimeline.messages.isNotEmpty()
+            val showWelcomeLayer = !hasMessages || isPushingUpNewChat
 
-                // Incoming / Empty New Chat Welcome Layer: rises smoothly upward from bottom during push-up transition
-                if (showWelcomeLayer) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .graphicsLayer {
-                                if (isPushingUpNewChat) {
-                                    val p = pushUpProgress.value
-                                    val h = contentAreaHeightPx.toFloat().coerceAtLeast(1200f)
-                                    translationY = h * 0.72f * (1f - p)
-                                    alpha = ((p - 0.05f) / 0.45f).coerceIn(0f, 1f)
-                                    val s = 0.95f + 0.05f * p
-                                    scaleX = s
-                                    scaleY = s
-                                }
+            // Incoming / Empty New Chat Welcome Layer: rises smoothly upward from bottom during push-up transition
+            if (showWelcomeLayer) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer {
+                            if (isPushingUpNewChat) {
+                                val p = pushUp.progress.value
+                                val h = measurements.contentPx.toFloat().coerceAtLeast(1200f)
+                                translationY = h * 0.72f * (1f - p)
+                                alpha = ((p - 0.05f) / 0.45f).coerceIn(0f, 1f)
+                                val s = 0.95f + 0.05f * p
+                                scaleX = s
+                                scaleY = s
+                            }
+                        },
+                ) {
+                    if (activeRoleBinding != null && !isPushingUpNewChat) {
+                        RoleCreationWelcomeOverlay(
+                            binding = activeRoleBinding,
+                            studioState = studioState,
+                            topClearance = headerTotalHeightDp,
+                            bottomClearance = composerTotalHeightDp,
+                            onFillStarterPrompt = { prompt ->
+                                viewModel.updateComposerText(prompt)
                             },
-                    ) {
-                        if (activeRoleBinding != null && !isPushingUpNewChat) {
-                            RoleCreationWelcomeOverlay(
-                                binding = activeRoleBinding,
-                                studioState = studioState,
-                                topClearance = headerTotalHeightDp,
-                                bottomClearance = composerTotalHeightDp,
-                                onFillStarterPrompt = { prompt ->
-                                    viewModel.updateComposerText(prompt)
-                                },
-                                onOpenCharacterCard = { ch ->
-                                    onOpenCharacterHub(ch)
-                                },
-                                onOpenWorldbook = { grp ->
-                                    onOpenCreationGroupSheet(grp)
-                                },
-                            )
-                        } else {
-                            AuthenticWelcomeView(
-                                locale = locale,
-                                topClearance = headerTotalHeightDp,
-                                bottomClearance = composerTotalHeightDp,
-                            )
-                        }
+                            onOpenCharacterCard = { ch ->
+                                onOpenCharacterHub(ch)
+                            },
+                            onOpenWorldbook = { grp ->
+                                onOpenCreationGroupSheet(grp)
+                            },
+                        )
+                    } else {
+                        AuthenticWelcomeView(
+                            locale = locale,
+                            topClearance = headerTotalHeightDp,
+                            bottomClearance = composerTotalHeightDp,
+                        )
                     }
                 }
+            }
 
-                // Active / Outgoing Chat Timeline Layer: stays intact during push-up and glides continuously upward off-screen
-                if (showTimelineLayer) {
-                    ChatTimelinePane(
-                        viewModel = viewModel,
-                        studioState = studioState,
-                        listState = listState,
-                        windowState = windowState,
-                        timeline = displayTimeline,
-                        activeSessionId = displaySessionId,
-                        settings = state.settings,
-                        locale = locale,
-                        isGenerating = isActiveSessionGenerating && !isPushingUpNewChat,
-                        anySessionGenerating = state.isGenerating,
-                        pendingJumpMessageId = if (isPushingUpNewChat) null else state.pendingJumpMessageId,
-                        pendingJumpQuery = if (isPushingUpNewChat) null else state.pendingJumpQuery,
-                        pendingJumpToken = state.pendingJumpToken,
-                        speakingMessageId = speechState.speakingMessageId,
-                        compactProgress = if (isPushingUpNewChat) null else compactProgress,
-                        topContentPadding = headerTotalHeightDp + 12.dp,
-                        bottomContentPadding = composerTotalHeightDp + 16.dp,
-                        editingMessageId = if (isPushingUpNewChat || isCharacterSession) null else editingMessageId,
-                        isCharacterSession = isCharacterSession,
-                        activeCharacter = activeCharacter,
-                        isAtBottom = isAtBottom,
-                        canPullUpNewChat = activeRoleBinding == null &&
-                            state.settings.pullUpNewChatEnabled && hasMessages &&
-                            !isPushingUpNewChat && !isActiveSessionGenerating &&
-                            !isAttachmentPanelOpen && !isInlineCameraOpen && editingMessageId == null,
-                        isDrawerOpenProvider = { !isWide && drawerProgress.value > 0.002f },
-                        isPushingUpOut = isPushingUpNewChat,
-                        pushUpStartOffsetPx = pushUpStartOffsetPx,
-                        contentAreaHeightPx = contentAreaHeightPx,
-                        pushUpProgressProvider = { pushUpProgress.value },
-                        hapticEnabled = state.settings.hapticFeedbackEnabled,
-                        onPullUpNewChat = { visualPullPx ->
-                            triggerPushUpNewChat(visualPullPx)
-                        },
-                        onSetEditingMessageId = onSetEditingMessageId,
-                        onOpenSources = onOpenSources,
-                        onPreviewBitmap = onPreviewBitmap,
-                        onOpenBilling = onOpenBilling,
-                        onOpenUrl = onOpenUrl,
-                        onOpenApiKeySettings = { onOpenSettings(SettingsPage.ACCOUNT) },
-                        onOpenTopUp = {
-                            if (state.settings.isUsingRankAIFree) onOpenSettings(SettingsPage.BALANCE)
-                            else onOpenUrl(NuwaDefaults.DEEPSEEK_TOP_UP_URL)
-                        },
-                        onOpenCharacterCard = { card -> onOpenCharacterHub(card) },
-                    )
-                }
+            // Active / Outgoing Chat Timeline Layer: stays intact during push-up and glides continuously upward off-screen
+            if (showTimelineLayer) {
+                ChatTimelinePane(
+                    viewModel = viewModel,
+                    studioState = studioState,
+                    listState = listState,
+                    windowState = windowState,
+                    timeline = displayTimeline,
+                    activeSessionId = displaySessionId,
+                    settings = state.settings,
+                    locale = locale,
+                    isGenerating = isActiveSessionGenerating && !isPushingUpNewChat,
+                    anySessionGenerating = state.isGenerating,
+                    pendingJumpMessageId = if (isPushingUpNewChat) null else state.pendingJumpMessageId,
+                    pendingJumpQuery = if (isPushingUpNewChat) null else state.pendingJumpQuery,
+                    pendingJumpToken = state.pendingJumpToken,
+                    speakingMessageId = speechState.speakingMessageId,
+                    compactProgress = if (isPushingUpNewChat) null else compactProgress,
+                    topContentPadding = headerTotalHeightDp + 12.dp,
+                    bottomContentPadding = composerTotalHeightDp + 16.dp,
+                    editingMessageId = if (isPushingUpNewChat || isCharacterSession) null else editingMessageId,
+                    isCharacterSession = isCharacterSession,
+                    activeCharacter = activeCharacter,
+                    isAtBottom = isAtBottom.value,
+                    canPullUpNewChat = activeRoleBinding == null &&
+                        state.settings.pullUpNewChatEnabled && hasMessages &&
+                        !isPushingUpNewChat && !isActiveSessionGenerating &&
+                        !isAttachmentPanelOpen && !isInlineCameraOpen && editingMessageId == null,
+                    isDrawerOpenProvider = { !isWide && drawerProgress.value > 0.002f },
+                    isPushingUpOut = isPushingUpNewChat,
+                    pushUpStartOffsetPx = pushUp.startOffsetPx,
+                    contentAreaHeightPx = measurements.contentPx,
+                    pushUpProgressProvider = { pushUp.progress.value },
+                    hapticEnabled = state.settings.hapticFeedbackEnabled,
+                    onPullUpNewChat = { visualPullPx ->
+                        triggerPushUpNewChat(visualPullPx)
+                    },
+                    onSetEditingMessageId = onSetEditingMessageId,
+                    onOpenSources = onOpenSources,
+                    onPreviewBitmap = onPreviewBitmap,
+                    onOpenBilling = onOpenBilling,
+                    onOpenUrl = onOpenUrl,
+                    onOpenApiKeySettings = { onOpenSettings(SettingsPage.ACCOUNT) },
+                    onOpenTopUp = {
+                        if (state.settings.isUsingRankAIFree) onOpenSettings(SettingsPage.BALANCE)
+                        else onOpenUrl(NuwaDefaults.DEEPSEEK_TOP_UP_URL)
+                    },
+                    onOpenCharacterCard = { card -> onOpenCharacterHub(card) },
+                )
             }
         }
-        }
 
-        // Top & bottom progressive edge fades:
-        // - Modern: solid backdrop behind status bar/header & composer + 24dp smooth gradient lip (zero text ghosting!).
-        // - Classic: crisp solid bgBase header & composer bars + subtle 10dp soft edge lip so scrolled bubbles never hard-slice.
-        val classicUi = LocalNuwaClassicUi.current
-        if (!classicUi && (hasMessages || isPushingUpNewChat)) {
-            val topFadeLip = 24.dp
-            val topTotal = headerTotalHeightDp + topFadeLip
-            val topSolidFraction = (headerTotalHeightDp.value / topTotal.value.coerceAtLeast(1f)).coerceIn(0.55f, 0.88f)
-            NuwaEdgeFade(
-                topToBottom = true,
-                solidFraction = topSolidFraction,
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .fillMaxWidth()
-                    .height(topTotal)
-                    .graphicsLayer {
-                        if (isPushingUpNewChat) alpha = (1f - pushUpProgress.value).coerceIn(0f, 1f)
-                    },
-            )
-            BottomComposerEdgeFade(
-                composerTotalHeightPx = composerTotalHeightPx,
-                isPushingUpNewChat = isPushingUpNewChat,
-                pushUpProgress = pushUpProgress,
-                modifier = Modifier.align(Alignment.BottomCenter),
-            )
-        } else if (classicUi && (hasMessages || isPushingUpNewChat)) {
-            NuwaEdgeFade(
-                topToBottom = true,
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .fillMaxWidth()
-                    .padding(top = headerTotalHeightDp)
-                    .height(10.dp)
-                    .graphicsLayer {
-                        if (isPushingUpNewChat) alpha = (1f - pushUpProgress.value).coerceIn(0f, 1f)
-                    },
-            )
-            NuwaEdgeFade(
-                topToBottom = false,
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .fillMaxWidth()
-                    .padding(bottom = composerTotalHeightDp)
-                    .height(10.dp)
-                    .graphicsLayer {
-                        if (isPushingUpNewChat) alpha = (1f - pushUpProgress.value).coerceIn(0f, 1f)
-                    },
-            )
+        if (hasMessages || isPushingUpNewChat) {
+            ChatSurfaceEdgeFades(measurements, pushUp)
         }
 
         // Tap-to-dismiss scrim ONLY while the attachment panel is open
@@ -2006,36 +1856,12 @@ private fun ChatMainSurface(
             )
         }
 
-        // Top Import Progress Banner + Floating Glass Header (solid bgBase in Classic v0.1.39)
-        Column(
-            modifier = Modifier
-                .align(Alignment.TopCenter)
-                .fillMaxWidth()
-                .then(if (classicUi) Modifier.background(palette.bgBase) else Modifier)
-                .onSizeChanged { if (it.height > 0) headerTotalHeightPx = it.height }
-                .statusBarsPadding(),
+        ChatHeaderArea(
+            measurements = measurements,
+            importingHistory = state.importingHistory,
+            importProgress = state.importProgress,
+            shareImportStage = state.shareImportStage,
         ) {
-            if (state.importingHistory) {
-                val ip = state.importProgress
-                val bannerText = when {
-                    !state.shareImportStage.isNullOrBlank() -> state.shareImportStage!!
-                    ip?.stage == "saving" -> "正在写入本地数据库（共 ${ip.sessionCount} 个会话）..."
-                    ip != null && ip.sessionCount > 0 -> "正在导入：已读取 ${ip.sessionCount} 个会话，${ip.attachmentCount} 个附件..."
-                    else -> "正在导入并合并历史对话，请稍候..."
-                }
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(palette.brand)
-                        .padding(horizontal = 14.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp, color = Color.White)
-                    Text(bannerText, fontSize = 13.5.sp, fontWeight = FontWeight.Medium, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-            }
-
             val pendingRoleTitle = remember(activeRoleBinding, studioState.characters, studioState.creationGroups) {
                 when (activeRoleBinding?.mode) {
                     SessionRoleMode.CHARACTER_CHAT -> {
@@ -2056,13 +1882,13 @@ private fun ChatMainSurface(
                 isCharacterTyping = isCharacterSession && isActiveSessionGenerating && !isPushingUpNewChat,
                 hasMessages = hasMessages || isPushingUpNewChat || pendingRoleTitle.isNotBlank(),
                 sessionTitle = when {
-                    isPushingUpNewChat -> frozenOutgoingTitle
+                    isPushingUpNewChat -> pushUp.outgoingTitle
                     isCharacterSession && pendingRoleTitle.isNotBlank() -> pendingRoleTitle
                     state.activeSession != null -> state.activeSession.title.ifBlank { L10n.t("untitledChat", locale) }
                     pendingRoleTitle.isNotBlank() -> pendingRoleTitle
                     else -> ""
                 },
-                titlePushOutProgressProvider = { if (isPushingUpNewChat) pushUpProgress.value else 0f },
+                titlePushOutProgressProvider = { if (isPushingUpNewChat) pushUp.progress.value else 0f },
                 autoCompactEnabled = state.activeSession?.autoCompact == true,
                 locale = locale,
                 timeline = timeline,
@@ -2089,42 +1915,21 @@ private fun ChatMainSurface(
             )
         }
 
-        // Floating Scroll-to-Bottom Glass Circle (rides cleanly 12dp above live composer / keyboard)
-        AnimatedVisibility(
-            visible = hasMessages && !isAtBottom,
-            enter = fadeIn(),
-            exit = fadeOut(),
-            modifier = Modifier
-                .align(Alignment.BottomEnd)
-                .padding(end = 16.dp, bottom = composerTotalHeightDp + 12.dp),
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(36.dp)
-                    .nuwaGlassSurface(palette, CircleShape)
-                    .nuwaTactileClickable(pressedScale = 0.88f) {
-                        triggerJumpToVeryBottom()
-                    },
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    imageVector = if (classicUi) ClassicWebViewIcons.ArrowUpBold16 else Icons.Rounded.ArrowDownward,
-                    contentDescription = "跳到最新消息",
-                    tint = palette.labelPrimary,
-                    modifier = Modifier
-                        .size(if (classicUi) 16.dp else 17.dp)
-                        .then(if (classicUi) Modifier.graphicsLayer { rotationZ = 180f } else Modifier),
-                )
-            }
-        }
+        ChatJumpToBottomButton(
+            hasMessages = hasMessages,
+            isAtBottom = isAtBottom,
+            measurements = measurements,
+            onJump = { triggerJumpToVeryBottom() },
+        )
 
+        val classicUi = LocalNuwaClassicUi.current
         // Bottom Floating Composer + Optional Role/Creation Mode Strip
         Column(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
                 .then(if (classicUi) Modifier.background(palette.bgBase) else Modifier)
-                .onSizeChanged { if (it.height > 0) composerTotalHeightPx = it.height },
+                .onSizeChanged { if (it.height > 0) measurements.composerPx = it.height },
         ) {
             if (activeRoleBinding != null && activeRoleBinding.mode == SessionRoleMode.CREATION_SESSION && !isPushingUpNewChat) {
                 ActiveRoleCreationComposerBar(
@@ -2181,6 +1986,295 @@ private fun ChatMainSurface(
             DrawerScrimOverlay(
                 drawerProgress = drawerProgress,
                 onCloseDrawer = onCloseDrawer,
+            )
+        }
+    }
+}
+
+// These measurements follow the surface across session switches. Only the content,
+// fades and jump button read them during composition.
+@Stable
+private class ChatSurfaceMeasurements(density: Density) {
+    var headerPx by mutableIntStateOf(with(density) { 96.dp.roundToPx() })
+    var composerPx by mutableIntStateOf(with(density) { 148.dp.roundToPx() })
+    var contentPx by mutableIntStateOf(with(density) { 760.dp.roundToPx() })
+}
+
+// The outgoing chat stays mounted while newChat() clears the active session.
+@Stable
+private class NewChatTransition(private val scope: CoroutineScope) {
+    private val runningState = mutableStateOf(false)
+    val running: State<Boolean> get() = runningState
+    val progress = Animatable(0f)
+    var startOffsetPx by mutableFloatStateOf(0f)
+        private set
+    var outgoingTimeline by mutableStateOf<ActiveTimeline?>(null)
+        private set
+    var outgoingSessionId by mutableStateOf<String?>(null)
+        private set
+    var outgoingTitle by mutableStateOf("")
+        private set
+
+    private var sawEmptySession = false
+    private var animation: Job? = null
+
+    fun start(state: ChatUiState, viewModel: ChatViewModel, visualPullPx: Float) {
+        if (state.activeTimeline?.messages.isNullOrEmpty()) {
+            viewModel.newChat()
+            return
+        }
+        if (running.value) return
+        outgoingTimeline = state.activeTimeline
+        outgoingSessionId = state.activeSessionId
+        outgoingTitle = state.activeSession?.title?.ifBlank { L10n.t("untitledChat", state.settings.locale) } ?: ""
+        startOffsetPx = visualPullPx.coerceAtLeast(0f)
+        sawEmptySession = false
+        runningState.value = true
+        viewModel.newChat()
+        animation?.cancel()
+        animation = scope.launch {
+            progress.snapTo(0f)
+            progress.animateTo(
+                targetValue = 1f,
+                animationSpec = tween(
+                    durationMillis = 440,
+                    easing = CubicBezierEasing(0.22f, 1f, 0.36f, 1f),
+                ),
+            )
+            reset()
+        }
+    }
+
+    suspend fun onSessionChanged(sessionId: String?, hasMessages: Boolean) {
+        if (!running.value) return
+        if (!hasMessages && sessionId == null) {
+            sawEmptySession = true
+        } else if (sawEmptySession && (hasMessages || sessionId != null)) {
+            // Another chat opened, or the first new message arrived mid-animation.
+            animation?.cancel()
+            animation = null
+            reset()
+        }
+    }
+
+    private suspend fun reset() {
+        runningState.value = false
+        sawEmptySession = false
+        startOffsetPx = 0f
+        outgoingTimeline = null
+        outgoingSessionId = null
+        outgoingTitle = ""
+        progress.snapTo(0f)
+    }
+}
+
+@Composable
+private fun ChatContentViewport(
+    measurements: ChatSurfaceMeasurements,
+    historyLoadFailed: Boolean,
+    sessionLoading: Boolean,
+    sessionLoadFailed: Boolean,
+    onRetry: () -> Unit,
+    onBlankTap: () -> Unit,
+    content: @Composable () -> Unit,
+) {
+    val palette = LocalNuwaPalette.current
+    // Keep the gesture alive across panel changes, but dismiss the current panels on release.
+    val currentBlankTap by rememberUpdatedState(onBlankTap)
+
+    // Content Area — child-first tap-on-blank detection dismisses composer focus/IME without interfering with 120fps scroll, child buttons, or drawer swipe.
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .onSizeChanged { if (it.height > 0) measurements.contentPx = it.height }
+            .pointerInput(Unit) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Main)
+                    if (down.isConsumed) return@awaitEachGesture
+                    val downPos = down.position
+                    val downTime = down.uptimeMillis
+                    val slopSq = viewConfiguration.touchSlop * viewConfiguration.touchSlop
+                    while (true) {
+                        val event = awaitPointerEvent(PointerEventPass.Main)
+                        val change = event.changes.firstOrNull { it.id == down.id } ?: return@awaitEachGesture
+                        if (change.isConsumed) return@awaitEachGesture
+                        val dx = change.position.x - downPos.x
+                        val dy = change.position.y - downPos.y
+                        if (dx * dx + dy * dy > slopSq) return@awaitEachGesture
+                        if (!change.pressed) {
+                            if ((change.uptimeMillis - downTime) < 400L) {
+                                currentBlankTap()
+                            }
+                            return@awaitEachGesture
+                        }
+                    }
+                }
+            },
+    ) {
+        when {
+            historyLoadFailed -> {
+                CenterStatusMessage(
+                    title = "无法读取对话记录",
+                    subtitle = "请重新打开 Nuwa 后重试。若仍无法读取，请保留应用数据，不要卸载或清除存储。",
+                    actionLabel = null,
+                    onAction = null,
+                )
+            }
+            sessionLoading -> {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator(color = palette.brand, strokeWidth = 2.5.dp)
+                }
+            }
+            sessionLoadFailed -> {
+                CenterStatusMessage(
+                    title = "无法打开此对话",
+                    subtitle = "请点击重试加载本地历史记录。",
+                    actionLabel = "重试",
+                    onAction = onRetry,
+                )
+            }
+            else -> content()
+        }
+    }
+}
+
+@Composable
+private fun BoxScope.ChatSurfaceEdgeFades(
+    measurements: ChatSurfaceMeasurements,
+    pushUp: NewChatTransition,
+) {
+    val density = LocalDensity.current
+    val headerTotalHeightDp = with(density) { measurements.headerPx.toDp() }
+    val isPushingUpNewChat by pushUp.running
+    val pushUpProgress = pushUp.progress
+    // Top & bottom progressive edge fades:
+    // - Modern: solid backdrop behind status bar/header & composer + 24dp smooth gradient lip (zero text ghosting!).
+    // - Classic: crisp solid bgBase header & composer bars + subtle 10dp soft edge lip so scrolled bubbles never hard-slice.
+    val classicUi = LocalNuwaClassicUi.current
+    if (!classicUi) {
+        val topFadeLip = 24.dp
+        val topTotal = headerTotalHeightDp + topFadeLip
+        val topSolidFraction = (headerTotalHeightDp.value / topTotal.value.coerceAtLeast(1f)).coerceIn(0.55f, 0.88f)
+        NuwaEdgeFade(
+            topToBottom = true,
+            solidFraction = topSolidFraction,
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .fillMaxWidth()
+                .height(topTotal)
+                .graphicsLayer {
+                    if (isPushingUpNewChat) alpha = (1f - pushUpProgress.value).coerceIn(0f, 1f)
+                },
+        )
+        BottomComposerEdgeFade(
+            composerTotalHeightPx = measurements.composerPx,
+            isPushingUpNewChat = isPushingUpNewChat,
+            pushUpProgress = pushUpProgress,
+            modifier = Modifier.align(Alignment.BottomCenter),
+        )
+    } else {
+        val composerTotalHeightDp = with(density) { measurements.composerPx.toDp() }
+        NuwaEdgeFade(
+            topToBottom = true,
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .fillMaxWidth()
+                .padding(top = headerTotalHeightDp)
+                .height(10.dp)
+                .graphicsLayer {
+                    if (isPushingUpNewChat) alpha = (1f - pushUpProgress.value).coerceIn(0f, 1f)
+                },
+        )
+        NuwaEdgeFade(
+            topToBottom = false,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .padding(bottom = composerTotalHeightDp)
+                .height(10.dp)
+                .graphicsLayer {
+                    if (isPushingUpNewChat) alpha = (1f - pushUpProgress.value).coerceIn(0f, 1f)
+                },
+        )
+    }
+}
+
+@Composable
+private fun BoxScope.ChatHeaderArea(
+    measurements: ChatSurfaceMeasurements,
+    importingHistory: Boolean,
+    importProgress: ImportProgress?,
+    shareImportStage: String?,
+    content: @Composable () -> Unit,
+) {
+    val palette = LocalNuwaPalette.current
+    val classicUi = LocalNuwaClassicUi.current
+    // Top Import Progress Banner + Floating Glass Header (solid bgBase in Classic v0.1.39)
+    Column(
+        modifier = Modifier
+            .align(Alignment.TopCenter)
+            .fillMaxWidth()
+            .then(if (classicUi) Modifier.background(palette.bgBase) else Modifier)
+            .onSizeChanged { if (it.height > 0) measurements.headerPx = it.height }
+            .statusBarsPadding(),
+    ) {
+        if (importingHistory) {
+            val ip = importProgress
+            val bannerText = when {
+                !shareImportStage.isNullOrBlank() -> shareImportStage
+                ip?.stage == "saving" -> "正在写入本地数据库（共 ${ip.sessionCount} 个会话）..."
+                ip != null && ip.sessionCount > 0 -> "正在导入：已读取 ${ip.sessionCount} 个会话，${ip.attachmentCount} 个附件..."
+                else -> "正在导入并合并历史对话，请稍候..."
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(palette.brand)
+                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp, color = Color.White)
+                Text(bannerText, fontSize = 13.5.sp, fontWeight = FontWeight.Medium, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
+        content()
+    }
+}
+
+@Composable
+private fun BoxScope.ChatJumpToBottomButton(
+    hasMessages: Boolean,
+    isAtBottom: State<Boolean>,
+    measurements: ChatSurfaceMeasurements,
+    onJump: () -> Unit,
+) {
+    val palette = LocalNuwaPalette.current
+    val classicUi = LocalNuwaClassicUi.current
+    val composerTotalHeightDp = with(LocalDensity.current) { measurements.composerPx.toDp() }
+    // Floating Scroll-to-Bottom Glass Circle (rides cleanly 12dp above live composer / keyboard)
+    AnimatedVisibility(
+        visible = hasMessages && !isAtBottom.value,
+        enter = fadeIn(),
+        exit = fadeOut(),
+        modifier = Modifier
+            .align(Alignment.BottomEnd)
+            .padding(end = 16.dp, bottom = composerTotalHeightDp + 12.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(36.dp)
+                .nuwaGlassSurface(palette, CircleShape)
+                .nuwaTactileClickable(pressedScale = 0.88f, onClick = onJump),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = if (classicUi) ClassicWebViewIcons.ArrowUpBold16 else Icons.Rounded.ArrowDownward,
+                contentDescription = "跳到最新消息",
+                tint = palette.labelPrimary,
+                modifier = Modifier
+                    .size(if (classicUi) 16.dp else 17.dp)
+                    .then(if (classicUi) Modifier.graphicsLayer { rotationZ = 180f } else Modifier),
             )
         }
     }
