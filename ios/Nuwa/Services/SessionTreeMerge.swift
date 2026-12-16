@@ -62,9 +62,11 @@ enum SessionTreeMerge {
                 if let sameID = byId[node.id], Key(local.messages[sameID]) == key {
                     chosen = sameID
                 } else {
-                    // Identical sibling text with regenerated IDs has no unique mapping.
-                    // Keep separate branches instead of borrowing another reply's memory.
-                    guard options.count == 1, incomingByKey[key]?.count == 1 else { return .divergent }
+                    // Ambiguous siblings can never extend a local tree. A byte-for-byte
+                    // replay may be skipped only if the entire stored tree still agrees.
+                    guard options.count == 1, incomingByKey[key]?.count == 1 else {
+                        return exactReplay(local, incoming) ? .identical : .divergent
+                    }
                     chosen = options[0]
                 }
                 let previous = local.messages[chosen]
@@ -122,6 +124,63 @@ enum SessionTreeMerge {
             updated.isPinned = true
             updated.pinnedAt = local.pinnedAt ?? incoming.pinnedAt ?? incoming.updatedAt
         }
+        if let digest = incoming.messages.first?.archiveEntryDigest {
+            updated.messages[0].archiveEntryDigest = digest
+        }
         return .extended(updated)
+    }
+
+    private static func exactReplay(_ local: ChatSession, _ incoming: ChatSession) -> Bool {
+        guard let digest = incoming.messages.first?.archiveEntryDigest, digest.count == 32,
+              digest == local.messages.first?.archiveEntryDigest,
+              local.messages.count == incoming.messages.count,
+              local.createdAt == incoming.createdAt,
+              local.isPinned == incoming.isPinned,
+              sameMetadataDate(local.updatedAt, incoming.updatedAt),
+              sameMetadataDate(local.pinnedAt, incoming.pinnedAt) else { return false }
+        // IDs are unique in each input (checked by compare). The v3 parser
+        // orders messages by their original numeric ID on every import.
+        let ids = Dictionary(uniqueKeysWithValues: zip(incoming.messages, local.messages).lazy.map { ($0.id, $1.id) })
+        func sameLink(_ old: UUID?, _ new: UUID?) -> Bool {
+            guard let new else { return old == nil }
+            return old != nil && ids[new] == old
+        }
+        guard sameLink(local.rootMessageId, incoming.rootMessageId) else { return false }
+        for (old, new) in zip(local.messages, incoming.messages) {
+            guard sameLink(old.parentId, new.parentId), sameLink(old.selectedChildId, new.selectedChildId),
+                  new.files.allSatisfy({ !$0.id.isEmpty }),
+                  old.blocks.count == new.blocks.count else { return false }
+            var candidate = new.reidentified(as: old.id)
+            candidate.archiveEntryDigest = new.archiveEntryDigest
+            candidate.parentId = old.parentId
+            candidate.selectedChildId = old.selectedChildId
+            candidate.blocks = zip(old.blocks, new.blocks).map { renumber($1, as: $0.id) }
+            // Includes status, creation time, role, attachment identity, content-
+            // addressed image name, server scope, tool results and local edits.
+            guard candidate == old else { return false }
+        }
+        return true
+    }
+
+    // applyMetadata can overlay the original ZIP timestamp on an incoming
+    // payload while a cold SQLite catalog stores its whole-second projection.
+    private static func sameMetadataDate(_ old: Date?, _ new: Date?) -> Bool {
+        guard let old, let new else { return old == new }
+        return old == new || old.timeIntervalSince1970 == new.timeIntervalSince1970.rounded(.down)
+    }
+
+    private static func renumber(_ block: ReplyBlock, as id: UUID) -> ReplyBlock {
+        switch block {
+        case let .thinking(_, text, signature, start, end, elapsed):
+            return .thinking(id: id, text: text, signature: signature, startedAt: start, endedAt: end, elapsedSeconds: elapsed)
+        case let .text(_, text, citations, template):
+            return .text(id: id, text: text, citations: citations, isTemplate: template)
+        case let .serverToolUse(_, info):
+            return .serverToolUse(id: id, info: info)
+        case let .webSearchResult(_, tool, kind, items, error):
+            return .webSearchResult(id: id, toolUseId: tool, kind: kind, items: items, errorCode: error)
+        case let .webFetchResult(_, tool, kind, result, signature):
+            return .webFetchResult(id: id, toolUseId: tool, kind: kind, result: result, signature: signature)
+        }
     }
 }

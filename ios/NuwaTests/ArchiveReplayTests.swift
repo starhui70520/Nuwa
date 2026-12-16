@@ -1,0 +1,192 @@
+import Foundation
+import XCTest
+@testable import Nuwa
+
+final class ArchiveReplayTests: XCTestCase {
+    private var root: URL!
+    private let date = Date(timeIntervalSince1970: 1_700_000_000.125)
+
+    override func setUpWithError() throws {
+        root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    }
+
+    override func tearDownWithError() throws {
+        if let root { try? FileManager.default.removeItem(at: root) }
+    }
+
+    private func siblings() -> ChatSession {
+        var question = ChatMessage(role: .user, content: "question", createdAt: date)
+        let first = ChatMessage(parentId: question.id, role: .assistant, content: "same", createdAt: date)
+        let second = ChatMessage(parentId: question.id, role: .assistant, content: "same", createdAt: date)
+        question.selectedChildId = second.id
+        return ChatSession(title: "versions", rootMessageId: question.id, messages: [question, first, second],
+                           createdAt: date, updatedAt: date)
+    }
+
+    // Run the same staging, merge and SQLite payload path on every import, including a cold reopen.
+    private func restore(_ zip: Data, at url: URL) throws -> (count: Int, reads: Int, outcome: SessionImportOutcome) {
+        let db = ChatHistoryPersistence()
+        let existing = try db.load(legacyURL: url)
+        let batch = try DeepSeekZipImporter.prepareArchive(zip)
+        let staging = try XCTUnwrap(batch.staging).open()
+        var reads = 0
+        return try staging.withPublishedImages(to: root) {
+            let result = try ChatHistoryPersistence.withSessionLoader(legacyURL: url) { read in
+                try ChatStore.mergeSessions(batch.records, into: existing, staging: staging) { id in
+                    reads += 1
+                    return try read(id)
+                }
+            }
+            try db.save(result.sessions, revisions: [:], forcedDirtyIDs: result.changed, legacyURL: url) {
+                try staging.payload(for: $0)
+            }
+            return (result.sessions.count, reads, result.outcome)
+        }
+    }
+
+    func testIdenticalSiblingZipReplayDoesNotGrowAfterReopen() throws {
+        let source = siblings()
+        let zip = try DeepSeekZipExporter.exportSessionsToZip([source])
+        let url = root.appendingPathComponent("sessions.json")
+        let first = try restore(zip, at: url)
+        XCTAssertEqual(first.outcome.addedCount, 1)
+        let db = ChatHistoryPersistence()
+        let saved = try db.loadSession(source.id, revision: 1, legacyURL: url)
+        XCTAssertEqual(saved.messages.count, 3)
+        XCTAssertEqual(saved.messages[0].selectedChildId, saved.messages[2].id)
+        var counts = [first.count], reads = [first.reads]
+        for _ in 0..<4 {
+            let repeatImport = try restore(zip, at: url)
+            counts.append(repeatImport.count)
+            reads.append(repeatImport.reads)
+        }
+        XCTAssertEqual(counts, [1, 1, 1, 1, 1])
+        XCTAssertEqual(reads, [0, 1, 1, 1, 1])
+        XCTAssertEqual(try ChatHistoryPersistence().loadSession(source.id, revision: 2, legacyURL: url), saved)
+    }
+
+    func testSiblingRecordWithDifferentStatusTimeOrSelectionStillBranches() throws {
+        let original = siblings()
+        let zip = try DeepSeekZipExporter.exportSessionsToZip([original])
+        var status = original
+        status.messages[2].status = .error
+        var later = original
+        later.messages[2].createdAt = date.addingTimeInterval(0.250)
+        var selected = original
+        selected.messages[0].selectedChildId = original.messages[1].id
+        for variant in [status, later, selected] {
+            let url = root.appendingPathComponent("\(UUID()).json")
+            _ = try restore(zip, at: url)
+            let changed = try DeepSeekZipExporter.exportSessionsToZip([variant])
+            let fork = try restore(changed, at: url)
+            XCTAssertEqual(fork.outcome.branchedCount, 1)
+            XCTAssertEqual(fork.count, 2)
+            let replay = try restore(changed, at: url)
+            XCTAssertEqual(replay.outcome.skippedCount, 1)
+            XCTAssertEqual(replay.count, 2)
+        }
+    }
+
+    func testDistinctRawStatusesCannotCoalesceAfterImportNormalizesBothToStopped() throws {
+        var first = siblings()
+        first.messages[1].status = .stopped
+        var second = first
+        second.messages[1].status = .pending
+        let a = try XCTUnwrap(DeepSeekZipImporter.parseZipData(DeepSeekZipExporter.exportSessionsToZip([first])).first)
+        let b = try XCTUnwrap(DeepSeekZipImporter.parseZipData(DeepSeekZipExporter.exportSessionsToZip([second])).first)
+        XCTAssertEqual(a.messages[1].status, .stopped)
+        XCTAssertEqual(b.messages[1].status, .stopped)
+        guard case .divergent = SessionTreeMerge.compare(local: a, incoming: b) else {
+            return XCTFail("Different wire states cannot prove a replay")
+        }
+    }
+
+    func testEditedLocalTreeCannotUseStaleReplayEvidence() throws {
+        let zip = try DeepSeekZipExporter.exportSessionsToZip([siblings()])
+        let local = try XCTUnwrap(DeepSeekZipImporter.parseZipData(zip).first)
+        let replay = try XCTUnwrap(DeepSeekZipImporter.parseZipData(zip).first)
+        XCTAssertNotEqual(local.messages[0].id, replay.messages[0].id)
+        XCTAssertNotEqual(local.messages[1].blocks.first?.id, replay.messages[1].blocks.first?.id)
+        func stillBranches(_ edit: (inout ChatSession) -> Void, line: UInt = #line) {
+            var changed = local
+            edit(&changed)
+            guard case .divergent = SessionTreeMerge.compare(local: changed, incoming: replay) else {
+                return XCTFail("A modified tree cannot be skipped", line: line)
+            }
+        }
+        stillBranches { $0.rootMessageId = $0.messages[1].id }
+        stillBranches { $0.messages[2].status = .stopped }
+        stillBranches { $0.messages[2].reasoning = "local thought" }
+        stillBranches { $0.messages[2].createdAt.addTimeInterval(0.125) }
+        stillBranches { $0.updatedAt.addTimeInterval(1) }
+        stillBranches { $0.messages[2].parentId = $0.messages[1].id }
+        stillBranches { $0.messages[0].selectedChildId = $0.messages[1].id }
+        stillBranches { $0.messages[2] = ChatMessage(parentId: $0.messages[0].id, role: .user, content: "same", createdAt: self.date) }
+        stillBranches { $0.messages[2].blocks = [.text(id: UUID(), text: "same", citations: [], isTemplate: true)] }
+        stillBranches { $0.messages[2].files = [FileAttachment(name: "a.pdf", size: 1, isImage: false)] }
+        stillBranches { $0.messages.append(ChatMessage(parentId: $0.messages[1].id, role: .user, content: "more")) }
+    }
+
+    func testChangedImageBytesBelowAmbiguousSiblingsCannotBeSkipped() throws {
+        var source = siblings()
+        let name = "\(UUID()).png"
+        let file = FileAttachment(name: "a.png", size: 12, isImage: true, localFileName: name)
+        let url = AttachmentStore.filesDirectory.appendingPathComponent(name)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let followUp = ChatMessage(parentId: source.messages[2].id, role: .user, content: "image",
+                                   files: [file], createdAt: date)
+        source.messages[2].selectedChildId = followUp.id
+        source.messages.append(followUp)
+        try Data(repeating: 1, count: 12).write(to: url)
+        let zip = try DeepSeekZipExporter.exportSessionsToZip([source])
+        let original = try DeepSeekZipImporter.prepareArchive(zip)
+        let staging = try XCTUnwrap(original.staging).open()
+        let local = try staging.materialize(XCTUnwrap(original.records.first))
+        let repeatBatch = try DeepSeekZipImporter.prepareArchive(zip)
+        let repeated = try XCTUnwrap(repeatBatch.staging).open().materialize(XCTUnwrap(repeatBatch.records.first))
+        guard case .identical = SessionTreeMerge.compare(local: local, incoming: repeated) else {
+            return XCTFail("Unchanged attachment should replay")
+        }
+        var edited = local
+        edited.messages[3].files[0].localFileName = "different-image.png"
+        guard case .divergent = SessionTreeMerge.compare(local: edited, incoming: repeated) else {
+            return XCTFail("Different local image content addresses cannot be skipped")
+        }
+        try Data(repeating: 2, count: 12).write(to: url)
+        let other = try DeepSeekZipImporter.prepareArchive(DeepSeekZipExporter.exportSessionsToZip([source]))
+        let different = try XCTUnwrap(other.staging).open().materialize(XCTUnwrap(other.records.first))
+        XCTAssertNotEqual(local.messages[3].files[0].localFileName, different.messages[3].files[0].localFileName)
+        guard case .divergent = SessionTreeMerge.compare(local: local, incoming: different) else {
+            return XCTFail("Different bytes with matching file IDs, names and sizes cannot be skipped")
+        }
+    }
+
+    func testUnprovenLegacyTreeForksOnceAndValidExtensionKeepsItsLocalIDs() throws {
+        let source = siblings()
+        let zip = try DeepSeekZipExporter.exportSessionsToZip([source])
+        let imported = try XCTUnwrap(DeepSeekZipImporter.parseZipData(zip).first)
+        let replay = try XCTUnwrap(DeepSeekZipImporter.parseZipData(zip).first)
+        let legacy = try ChatStore.mergeSessions([imported], into: [source]) { _ in throw DeepSeekZipError.invalidArchive }
+        XCTAssertEqual(legacy.outcome.branchedCount, 1)
+        XCTAssertEqual(legacy.sessions[0].messages, source.messages)
+        let second = try ChatStore.mergeSessions([replay], into: legacy.sessions) { _ in throw DeepSeekZipError.invalidArchive }
+        XCTAssertEqual(second.outcome.skippedCount, 1)
+        XCTAssertTrue(second.changed.isEmpty)
+
+        var shorter = imported
+        shorter.messages = [shorter.messages[0].reidentified(as: UUID())]
+        shorter.rootMessageId = shorter.messages[0].id
+        shorter.messages[0].selectedChildId = nil
+        guard case .extended(let longer) = SessionTreeMerge.compare(local: shorter, incoming: replay) else {
+            return XCTFail("A unique extension should keep the local question")
+        }
+        XCTAssertEqual(longer.messages[0].id, shorter.messages[0].id)
+        guard case .identical = SessionTreeMerge.compare(local: longer, incoming: imported) else {
+            return XCTFail("A replay of a compatible extension should not branch")
+        }
+        guard case .localAhead = SessionTreeMerge.compare(local: longer, incoming: shorter) else {
+            return XCTFail("An older prefix must not replace the local tree")
+        }
+    }
+}

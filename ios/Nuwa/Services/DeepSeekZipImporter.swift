@@ -978,6 +978,7 @@ enum DeepSeekZipImporter {
         messages.reserveCapacity(sortedRaw.count)
         parentIndices.reserveCapacity(sortedRaw.count)
         var lastTimestamp: (raw: String, date: Date)?
+        var hasSiblings = false
 
         for raw in sortedRaw {
             guard let numId = raw["id"] as? Int else {
@@ -1249,7 +1250,10 @@ enum DeepSeekZipImporter {
             }
 
             if let pIdx = parentIndex {
+                if messages[pIdx].selectedChildId != nil { hasSiblings = true }
                 messages[pIdx].selectedChildId = localId
+            } else if !messages.isEmpty {
+                hasSiblings = true
             }
             indexByNumId[numId] = messages.count
             messages.append(built)
@@ -1270,6 +1274,11 @@ enum DeepSeekZipImporter {
             return nil
         }
 
+        // The staging codec rounds dates to seconds and coalesces several wire
+        // statuses. Keep exact source evidence for ambiguous sibling replays.
+        if strict && hasSiblings {
+            messages[0].archiveEntryDigest = Data(SHA256.hash(data: data))
+        }
         extractedImagesCount = importedImages.count
         let sessionId = archiveSessionID(externalId)
         return ChatSession(

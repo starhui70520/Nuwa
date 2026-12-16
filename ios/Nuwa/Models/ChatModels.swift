@@ -399,6 +399,9 @@ struct ChatMessage: Identifiable, Codable, Equatable {
     var billingSource: String?
     var createdAt: Date
     var errorMessage: String?
+    // Only the first message of a branching v3 ZIP entry carries this hint.
+    // Keep it out of the catalog and out of the identity of cloned messages.
+    var archiveEntryDigest: Data? = nil
 
     func reidentified(as newID: UUID) -> ChatMessage {
         ChatMessage(
@@ -517,7 +520,7 @@ struct ChatMessage: Identifiable, Codable, Equatable {
     enum CodingKeys: String, CodingKey {
         case id, parentId, selectedChildId, role, content, reasoning, thinkingSeconds
         case files, blocks, status, stopReason, thinkingEnabled, searchEnabled, prefixEnabled
-        case latestReminder, recalledMemory, usage, model, billingSource, createdAt, errorMessage
+        case latestReminder, recalledMemory, usage, model, billingSource, createdAt, errorMessage, archiveEntryDigest
     }
 
     init(from decoder: Decoder) throws {
@@ -544,6 +547,9 @@ struct ChatMessage: Identifiable, Codable, Equatable {
         billingSource = try c.decodeIfPresent(String.self, forKey: .billingSource)
         createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
         errorMessage = try c.decodeIfPresent(String.self, forKey: .errorMessage)
+        if c.contains(.archiveEntryDigest), let digest = try? c.decode(Data.self, forKey: .archiveEntryDigest), digest.count == 32 {
+            archiveEntryDigest = digest
+        }
     }
 }
 
