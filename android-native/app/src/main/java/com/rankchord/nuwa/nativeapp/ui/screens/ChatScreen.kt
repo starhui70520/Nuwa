@@ -1346,6 +1346,7 @@ private fun SessionDrawerHost(
  */
 @Composable
 private fun ChatComposerHost(
+    isCharacterSession: Boolean,
     viewModel: ChatViewModel,
     settings: AppSettings,
     isGenerating: Boolean,
@@ -1364,6 +1365,7 @@ private fun ChatComposerHost(
 ) {
     val draft by viewModel.composerDraft.collectAsState()
     ChatComposer(
+        showModelControls = !isCharacterSession,
         text = draft.text,
         attachments = draft.attachments,
         thinkingEnabled = settings.thinkingEnabled,
@@ -1929,6 +1931,7 @@ private fun ChatMainSurface(
                 )
             }
             ChatComposerHost(
+                isCharacterSession = isCharacterSession,
                 viewModel = viewModel,
                 settings = state.settings,
                 isGenerating = isActiveSessionGenerating,

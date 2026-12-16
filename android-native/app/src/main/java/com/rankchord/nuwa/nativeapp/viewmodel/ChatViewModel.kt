@@ -78,7 +78,9 @@ import com.rankchord.nuwa.nativeapp.network.AiStreamException
 import com.rankchord.nuwa.nativeapp.network.AppUpdateInfo
 import com.rankchord.nuwa.nativeapp.network.AppUpdateService
 import com.rankchord.nuwa.nativeapp.network.OpenAIFileStyle
-import com.rankchord.nuwa.nativeapp.network.OpenAISearchMode
+import com.rankchord.nuwa.nativeapp.network.RequestFallbacks
+import com.rankchord.nuwa.nativeapp.network.DirectorTransport
+import com.rankchord.nuwa.nativeapp.service.DirectorReply
 import com.rankchord.nuwa.nativeapp.network.RankAIBalanceService
 import com.rankchord.nuwa.nativeapp.network.RankChordAccountService
 import com.rankchord.nuwa.nativeapp.network.RankChordAuthResult
@@ -97,6 +99,7 @@ import com.rankchord.nuwa.nativeapp.service.SponsoredSummarizer
 import com.rankchord.nuwa.nativeapp.platform.StreamKeepAliveService
 import com.rankchord.nuwa.nativeapp.service.AttachmentStore
 import com.rankchord.nuwa.nativeapp.service.CharacterCreationService
+import com.rankchord.nuwa.nativeapp.service.CharacterTurnPolicy
 import com.rankchord.nuwa.nativeapp.service.StudioInput
 import com.rankchord.nuwa.nativeapp.service.StudioPackageCodec
 import com.rankchord.nuwa.nativeapp.service.CompactionProgress
@@ -1372,7 +1375,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         val visible = session.visibleMessages()
-        val settings = st.settings
+        val settings = CharacterTurnPolicy.settings(st.settings, isCharacterSession(session.id))
         val reminder = LocationCatalog.createLatestReminder(settings.locale, settings.location)
         val nowMs = System.currentTimeMillis()
 
@@ -1451,7 +1454,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         if (trimmed.isEmpty() && original.files.isEmpty()) return
 
         speechService.stopSpeaking()
-        val settings = st.settings
+        val settings = CharacterTurnPolicy.settings(st.settings, isCharacterSession(session.id))
         val reminder = LocationCatalog.createLatestReminder(settings.locale, settings.location)
         val editedUser = ChatMessage(
             role = "user",
@@ -1509,7 +1512,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         val history = path.subList(0, targetIdx - 1)
 
         speechService.stopSpeaking()
-        val settings = st.settings
+        val settings = CharacterTurnPolicy.settings(st.settings, isCharacterSession(session.id))
         val reminder = LocationCatalog.createLatestReminder(settings.locale, settings.location)
         val assistantMsg = ChatMessage(
             role = "assistant",
@@ -1646,7 +1649,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         submittedDraft: ComposerDraftState? = null,
     ) {
         // A settings change while auto-compacting must not redirect a pending request or its files.
-        val selected = _uiState.value.settings
+        val selected = CharacterTurnPolicy.settings(_uiState.value.settings, isCharacterSession(sessionId))
         val owner = accounts.beginRankRequest()
         val generation = activeStreamGeneration.incrementAndGet()
         streamJob?.cancel()
@@ -1830,7 +1833,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                                     latestUserMessage = currentQuestion.content,
                                     searchEnabled = settings.searchEnabled,
                                 )
-                                roleQuestionPrefix = CharacterCreationService.buildDynamicCharacterKnowledgePrefix(retrieval)
+                                roleQuestionPrefix = CharacterTurnPolicy.withOpening(
+                                    currentHistory, CharacterCreationService.buildDynamicCharacterKnowledgePrefix(retrieval),
+                                )
                             }
                         }
                         SessionRoleMode.CREATION_SESSION -> {
@@ -1881,20 +1886,10 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 // Also release sessionsRequiring1M once compaction shrinks effective context safely below 27K.
                 val route = contextRoute(sessionId, currentHistory, currentQuestion, settings.searchEnabled)
                 val statsFor1M = route.stats
-                var omitExtendedFor1M = route.omitExtended
-
-                var imageCap = AiStreamClient.MAX_REQUEST_IMAGES
-                var openAISearchOverride: OpenAISearchMode? = null
-                val triedOpenAISearchModes = HashSet<OpenAISearchMode>()
-                var openAIThinkingOverride: Boolean? = null
-                var openAIFileStyleOverride: OpenAIFileStyle? = null
-                var openAIFormatRetried = false
-                var openAIForceInline = false
-                var fileRetryCount = 0
-                val rejectedForTurn = LinkedHashSet<String>()
+                val recovery = RequestFallbacks(aiClient, route.omitExtended)
 
                 // Self-healing retry loop (ONLY while !receivedContent; NEVER retries post-POST network drops)
-                for (attempt in 0 until 80) {
+                for (attempt in 0 until RequestFallbacks.MAX_ATTEMPTS) {
                     var receivedContent = false
                     var requestFiles: RequestAttachments? = null
                     val blockIndexMap = HashMap<Int, Int>()
@@ -1913,7 +1908,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     try {
                         val requestSession = loadedSessionById(sessionId)
                         val usage = RequestUsage(requestSession, prefixReply?.usage)
-                        val params = StreamChatParams(
+                        val params = recovery.applyTo(StreamChatParams(
                             protocol = protocol,
                             baseUrl = baseUrl,
                             secret = secret,
@@ -1928,15 +1923,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                             searchEnabled = settings.searchEnabled,
                             wantsTitle = wantsTitle,
                             latestReminder = latestReminder,
-                            omitExtendedFor1M = omitExtendedFor1M,
-                            imageCap = imageCap,
-                            rejectedImageIds = rejectedForTurn.toSet(),
                             onAttachmentsBuilt = { requestFiles = it },
-                            openAISearchModeOverride = openAISearchOverride,
-                            openAIIncludeThinkingOverride = openAIThinkingOverride,
-                            openAIFileStyleOverride = openAIFileStyleOverride,
-                            openAIForceInlineFallback = openAIForceInline,
-                        )
+                        ))
 
                         // Execute SSE collection, StringBuilder buffering & snapshot materialization off Main Thread
                         // (Dispatchers.Default) so long 10,000-char novel streams cause ZERO Main-Thread GC/copy stalls!
@@ -2223,91 +2211,21 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                         throw e
                     } catch (e: AiStreamException) {
                         if (!receivedContent) {
-                            when (val kind = e.kind) {
-                                is AiFailureKind.OpenAISearchRejected -> {
-                                    val curMode = openAISearchOverride ?: aiClient.openAISearchModeFor(baseUrl, model)
-                                    if (curMode != OpenAISearchMode.NONE) {
-                                        triedOpenAISearchModes.add(curMode)
-                                        val next = aiClient.nextOpenAISearchFallback(baseUrl, curMode, triedOpenAISearchModes)
-                                        if (next != curMode) {
-                                            if (next == OpenAISearchMode.NONE) {
-                                                aiClient.cacheOpenAISearchMode(baseUrl, model, next)
-                                            }
-                                            openAISearchOverride = next
-                                            continue
-                                        }
+                            if (attempt + 1 < RequestFallbacks.MAX_ATTEMPTS && recovery.advance(
+                                e.kind, receivedContent, baseUrl, model, currentScope, requestFiles,
+                                refresh = { sent, count ->
+                                    val refreshed = refreshRequestFiles(
+                                        generation, sessionId, settings, currentScope, sent, count, currentQuestion.id,
+                                    )
+                                    if (refreshed != null) {
+                                        currentHistory = refreshed.first
+                                        currentQuestion = refreshed.second
                                     }
-                                }
-                                is AiFailureKind.OpenAIThinkingRejected -> {
-                                    aiClient.markOpenAIThinkingUnsupported(baseUrl)
-                                    if (openAIThinkingOverride != false) {
-                                        openAIThinkingOverride = false
-                                        continue
-                                    }
-                                }
-                                is AiFailureKind.OpenAIFileBlockRejected -> {
-                                    val curStyle = openAIFileStyleOverride ?: aiClient.openAIFileStyleFor(baseUrl)
-                                    if (!openAIFormatRetried && curStyle == OpenAIFileStyle.DEEPSEEK_FLAT && !AiStreamClient.isDeepSeekHost(baseUrl)) {
-                                        openAIFormatRetried = true
-                                        openAIFileStyleOverride = OpenAIFileStyle.OPENAI_NESTED
-                                        continue
-                                    } else if (!openAIForceInline) {
-                                        aiClient.cacheOpenAIFileStyle(baseUrl, OpenAIFileStyle.UNSUPPORTED)
-                                        openAIForceInline = true
-                                        continue
-                                    }
-                                }
-                                is AiFailureKind.Input32kLimit -> {
-                                    if (!omitExtendedFor1M) {
-                                        omitExtendedFor1M = true
-                                        sessionsRequiring1M.add(sessionId)
-                                        if (settings.searchEnabled) {
-                                            showToast(
-                                                if (settings.locale == AppLocale.EN_US) {
-                                                    "Context exceeds 32K; switched to 1M mode without web search"
-                                                } else {
-                                                    "当前对话超过 32K，已切至长上下文模式（本轮暂不联网搜索，整理记忆后可恢复）"
-                                                }
-                                            )
-                                        }
-                                        continue
-                                    }
-                                }
-                                is AiFailureKind.TooManyImages -> {
-                                    if (kind.reportedCap < imageCap) {
-                                        imageCap = kind.reportedCap
-                                        continue
-                                    }
-                                }
-                                is AiFailureKind.UnsupportedImage -> {
-                                    val exactId = requestFiles?.historicalImage(kind.messageIndex, kind.blockIndex)
-                                    if (exactId != null && rejectedForTurn.size < 60 && rejectedForTurn.add(exactId)) {
-                                        logStore.record(AppLogLevel.WARN, "request.attachments", "skip=1 cause=invalid-history-image")
-                                        continue
-                                    }
-                                }
-                                is AiFailureKind.InvalidatedFiles -> {
-                                    if (fileRetryCount < 2) {
-                                        val sent = requestFiles?.expiredFiles(kind.fileIds, currentScope).orEmpty()
-                                        val reuploaded = reuploadInvalidatedFiles(sessionId, sent, settings, currentScope, generation)
-                                        if (reuploaded) {
-                                            fileRetryCount += 1
-                                            delay(fileRetryCount * 1000L)
-                                            val updatedSess = loadedSessionById(sessionId)
-                                            if (updatedSess != null) {
-                                                val vis = updatedSess.visibleMessages()
-                                                val qIdx = vis.indexOfFirst { it.id == currentQuestion.id }
-                                                if (qIdx >= 0) {
-                                                    currentQuestion = vis[qIdx]
-                                                    currentHistory = vis.subList(0, qIdx)
-                                                }
-                                            }
-                                            continue
-                                        }
-                                    }
-                                }
-                                else -> Unit
-                            }
+                                    refreshed != null
+                                },
+                                onLongContext = { rememberLongContext(sessionId, settings) },
+                                onOmittedImage = ::recordOmittedHistoryImage,
+                            )) continue
                             if (DraftRecovery.shouldRestore(e.kind, requestFiles)) recoverRejectedDraft()
                         }
                         if (activeStreamGeneration.get() != generation) return@launch
@@ -2503,6 +2421,30 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private fun ChatMessage.withUploadedFiles(uploaded: Map<FileAttachment, FileAttachment>): ChatMessage {
         if (role != "user" || files.none { it in uploaded }) return this
         return copy(files = files.map { uploaded[it] ?: it })
+    }
+
+    private fun rememberLongContext(sessionId: String, settings: AppSettings) {
+        sessionsRequiring1M.add(sessionId)
+        if (settings.searchEnabled) {
+            showToast(if (settings.locale == AppLocale.EN_US) "Context exceeds 32K. Web search is off for this turn."
+                else "当前对话超过 32K，已切至长上下文模式，本轮暂不联网搜索")
+        }
+    }
+
+    private fun recordOmittedHistoryImage() {
+        logStore.record(AppLogLevel.WARN, "request.attachments", "skip=1 cause=invalid-history-image")
+    }
+
+    private suspend fun refreshRequestFiles(
+        generation: Long, sessionId: String, settings: AppSettings, scope: String,
+        sent: Set<FileAttachment>, count: Int, questionId: String,
+    ): Pair<List<ChatMessage>, ChatMessage>? {
+        if (!reuploadInvalidatedFiles(sessionId, sent, settings, scope, generation)) return null
+        delay(count * 1000L)
+        if (activeStreamGeneration.get() != generation) throw CancellationException()
+        val path = loadedSessionById(sessionId)?.visibleMessages() ?: return null
+        val index = path.indexOfFirst { it.id == questionId }
+        return if (index < 0) null else path.subList(0, index) to path[index]
     }
 
     private suspend fun reuploadInvalidatedFiles(
@@ -5185,47 +5127,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         val refreshedFor1M = loadedSessionById(sessionId)
         val route = contextRoute(sessionId, currentHistory, qPass1, settings.searchEnabled)
         val statsDirector1M = route.stats
-        var omitExtendedFor1M = route.omitExtended
-
-        // --- Pass 1: Director Planning / Direct Response / `<call_character>` Emission ---
-        val pass1RawText = StringBuilder()
-        val pass1Thinking = StringBuilder()
-        var thinkingStartMs: Long? = null
-        var thinkingElapsedSec: Double? = null
-        var pendingTitle: String? = null
-        var lastUsage: MessageTokenUsage? = null
-        var lastStopReason: String? = null
-        var lastPublishMs = 0L
-
-        fun buildLiveSnapshot(visibleText: String, status: ReplyStatus = ReplyStatus.STREAMING): ChatMessage {
-            val blocks = ArrayList<ReplyBlock>(2)
-            if (pass1Thinking.isNotEmpty()) {
-                blocks.add(
-                    ReplyBlock.Thinking(
-                        text = pass1Thinking.toString(),
-                        startedAtMs = thinkingStartMs,
-                        endedAtMs = if (visibleText.isNotEmpty() || status != ReplyStatus.STREAMING) System.currentTimeMillis() else null,
-                        elapsedSeconds = thinkingElapsedSec,
-                    )
-                )
-            }
-            if (visibleText.isNotEmpty()) {
-                blocks.add(ReplyBlock.Text(text = visibleText))
-            }
-            return initialDraft.copy(
-                content = visibleText,
-                reasoning = pass1Thinking.toString(),
-                thinkingSeconds = thinkingElapsedSec,
-                blocks = blocks,
-                usage = lastUsage ?: initialDraft.usage,
-                stopReason = lastStopReason,
-                status = status,
-            )
-        }
-
-        val pass1Guard = GeneratedTurnGuard()
-        var pass1Files: RequestAttachments? = null
-        val pass1Usage = RequestUsage(refreshedFor1M)
+        val reply = DirectorReply(initialDraft, refreshedFor1M)
         val pass1Params = StreamChatParams(
             protocol = protocol,
             baseUrl = baseUrl,
@@ -5241,84 +5143,82 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             searchEnabled = settings.searchEnabled,
             wantsTitle = wantsTitle,
             latestReminder = latestReminder,
-            omitExtendedFor1M = omitExtendedFor1M,
-            imageCap = AiStreamClient.MAX_REQUEST_IMAGES,
-            onAttachmentsBuilt = { pass1Files = it },
+            omitExtendedFor1M = route.omitExtended,
+        )
+        fun checkTurn() {
+            if (activeStreamGeneration.get() != generation) throw CancellationException()
+        }
+
+        val transport = DirectorTransport(
+            aiClient, pass1Params,
+            refresh = { scope, sent, count ->
+                withContext(Dispatchers.Main.immediate) {
+                    checkTurn()
+                    refreshRequestFiles(generation, sessionId, settings, scope, sent, count, currentQuestion.id)
+                }
+            },
+            onLongContext = {
+                withContext(Dispatchers.Main.immediate) {
+                    checkTurn()
+                    rememberLongContext(sessionId, settings)
+                }
+            },
+            onOmittedImage = ::recordOmittedHistoryImage,
         )
 
-        // A closing call tag cannot confirm that the model response succeeded.
-        withContext(streamWorkDispatcher) {
-            aiClient.streamChat(pass1Params).collect { ev ->
-                pass1Guard.accept(ev)
-                if (activeStreamGeneration.get() != generation) throw CancellationException()
-                when (ev) {
-                    is StreamEvent.BlockStart -> {
-                        if (ev.block is ReplyBlock.Thinking) {
-                            if (thinkingStartMs == null) thinkingStartMs = System.currentTimeMillis()
-                            if (ev.block.text.isNotEmpty()) pass1Thinking.append(ev.block.text)
-                        } else if (ev.block is ReplyBlock.Text && ev.block.text.isNotEmpty()) {
-                            pass1RawText.append(ev.block.text)
-                        }
+        suspend fun runStage(params: StreamChatParams, session: ChatSession?, stage: String) {
+            val files = withContext(streamWorkDispatcher) {
+                var lastPublishMs = 0L
+                transport.collect(params) { event ->
+                    checkTurn()
+                    reply.accept(event)
+                    val now = System.currentTimeMillis()
+                    if (now - lastPublishMs >= 32L) {
+                        lastPublishMs = now
+                        _liveReply.value = reply.snapshot()
                     }
-                    is StreamEvent.ThinkingDelta -> {
-                        if (thinkingStartMs == null) thinkingStartMs = System.currentTimeMillis()
-                        pass1Thinking.append(ev.text)
-                    }
-                    is StreamEvent.BlockStop -> {
-                        if (thinkingStartMs != null && thinkingElapsedSec == null && pass1Thinking.isNotEmpty()) {
-                            thinkingElapsedSec = ((System.currentTimeMillis() - thinkingStartMs!!) / 1000.0).coerceAtLeast(0.1)
-                        }
-                    }
-                    is StreamEvent.TextDelta -> {
-                        pass1RawText.append(ev.text)
-                    }
-                    is StreamEvent.Meta -> {
-                        if (!ev.stopReason.isNullOrBlank()) lastStopReason = ev.stopReason
-                        if (!ev.title.isNullOrBlank()) pendingTitle = ev.title
-                    }
-                    is StreamEvent.Usage -> {
-                        lastUsage = pass1Usage.accept(ev)
-                    }
-                    else -> Unit
-                }
-
-                val fullRaw = pass1RawText.toString()
-                val nowMs = System.currentTimeMillis()
-                if (nowMs - lastPublishMs >= 32L) {
-                    lastPublishMs = nowMs
-                    val safeVisible = CharacterCreationService.visibleDirectorStreamPrefix(fullRaw)
-                    _liveReply.value = buildLiveSnapshot(safeVisible)
                 }
             }
+            checkTurn()
+            recordContext(session, statsDirector1M.estimatedProjectedTokens, reply.usage, files, protocol, stage)
         }
 
-        if (activeStreamGeneration.get() != generation) return
-        pass1Guard.requireComplete(pass1RawText)
-        recordContext(refreshedFor1M, statsDirector1M.estimatedProjectedTokens, lastUsage, pass1Files, protocol, "director")
-        val (preNarrative, parsedCalls) = CharacterCreationService.validatedDirectorCalls(pass1RawText.toString())
-
-        // If the Director answered directly without invoking any character, finalize Pass 1 immediately (0 extra latency!)
-        if (parsedCalls.isEmpty()) {
-            val cleanDirect = CharacterCreationService.visibleDirectorStreamPrefix(pass1RawText.toString()).trim()
-            check(cleanDirect.isNotBlank()) { "导演未返回可用内容" }
-            val finalTitle = pendingTitle ?: if (wantsTitle) {
+        fun finish() {
+            checkTurn()
+            val finalTitle = reply.title ?: if (wantsTitle) {
                 currentQuestion.content.replace(Regex("""\s+"""), " ").trim().take(24).ifEmpty { group.name }
             } else null
-            val doneDraft = buildLiveSnapshot(cleanDirect, status = ReplyStatus.DONE)
+            val done = reply.snapshot(done = true)
             _liveReply.value = null
-            commitLiveReply(sessionId, doneDraft, title = finalTitle)
-            if (!_uiState.value.settings.ttsMuted && _uiState.value.activeSessionId == sessionId && cleanDirect.isNotBlank()) {
-                speechService.toggleSpeak(doneDraft.id, cleanDirect, _uiState.value.settings) { showToast(it) }
+            if (!commitLiveReply(sessionId, done, title = finalTitle)) return
+            if (!_uiState.value.settings.ttsMuted && _uiState.value.activeSessionId == sessionId) {
+                speechService.toggleSpeak(done.id, done.content, _uiState.value.settings) { showToast(it) }
             }
-            return
+            viewModelScope.launch {
+                delay(2500)
+                refreshBalance(force = true)
+            }
         }
 
-        // Freeze pre-invocation visible text while characters respond
-        _liveReply.value = buildLiveSnapshot(preNarrative)
+        fun currentCast(): List<CharacterCard> {
+            val snap = _creationStudioState.value
+            val currentGroup = checkNotNull(snap.groupById(group.id)) { "原项目已删除" }
+            val currentIds = snap.castFor(currentGroup).mapTo(HashSet()) { it.id }
+            return cast.filter { it.id in currentIds }.mapNotNull { snap.characterById(it.id) }
+        }
 
-        // --- Stage 2: Execute Isolated Character Dialogue API Calls Live ---
+        runStage(pass1Params, refreshedFor1M, "director")
+        val plan = reply.finishPlan(currentCast())
+        if (plan.calls.isEmpty()) return finish()
+        if (plan.omitted > 0) {
+            showToast(if (settings.locale == AppLocale.EN_US) "Only the first three character calls will run."
+                else "本轮角色调用超过上限，仅执行前 3 次")
+        }
+        _liveReply.value = reply.snapshot()
+        val previousCalls = withContext(Dispatchers.IO) { knowledgeDb.loadCharacterCallsForSession(sessionId) }
+        checkTurn()
         val completedResponses = mutableListOf<Pair<CharacterCard, String>>()
-        val liveRecords = ArrayList<CharacterInvocationRecord>(parsedCalls.size)
+        val liveRecords = ArrayList<CharacterInvocationRecord>(plan.calls.size)
 
         fun publishInvocationRecords() {
             if (activeStreamGeneration.get() != generation) return
@@ -5328,16 +5228,11 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
-        for ((seqIdx, call) in parsedCalls.withIndex()) {
-            if (activeStreamGeneration.get() != generation) return
-            val latestCast = _creationStudioState.value.let { snap ->
-                val currentGroup = checkNotNull(snap.groupById(group.id)) { "原项目已删除" }
-                // Neither deleting nor adding a character while the director runs may broaden this turn.
-                val currentIds = snap.castFor(currentGroup).mapTo(HashSet()) { it.id }
-                cast.filter { it.id in currentIds }.mapNotNull { snap.characterById(it.id) }
-            }
-            val matchedChar = CharacterCreationService.matchCharacterInCast(call.characterName, latestCast)
-                ?: throw AiStreamException("未能匹配导演指定的角色，请检查项目角色后重试")
+        for ((seqIdx, resolved) in plan.calls.withIndex()) {
+            checkTurn()
+            val (call, expectedActorId) = resolved
+            val matchedChar = CharacterCreationService.matchCharacterInCast(call.characterName, currentCast())
+                ?.takeIf { it.id == expectedActorId } ?: throw AiStreamException("项目角色已变更，请检查后重试")
 
             val recordId = UUID.randomUUID().toString()
             var record = CharacterInvocationRecord(
@@ -5370,6 +5265,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                         groupWorldbook = groupLore,
                         injectedKnowledge = call.injectedKnowledge,
                         promptToCharacter = call.promptToCharacter,
+                        actorHistory = CharacterTurnPolicy.actorHistory(
+                            sessionId, expectedActorId, currentHistory, refreshedFor1M?.compactions, previousCalls,
+                        ),
                         onDelta = { partial ->
                             val now = System.currentTimeMillis()
                             if (activeStreamGeneration.get() == generation && now - lastCharUiUpdateMs >= 40L) {
@@ -5411,105 +5309,19 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
         if (activeStreamGeneration.get() != generation) return
 
-        if (completedResponses.size != parsedCalls.size) throw AiStreamException("部分角色未正常完成，本轮未合成，请重试")
-        // --- Pass 2: Director Final Narrative Synthesis Using Character Dialogue Responses ---
-        val characterFeedbackBlock = completedResponses.joinToString("\n\n") { (charCard, replyText) ->
-            "<character_response name=\"${charCard.name}\">\n$replyText\n</character_response>"
-        }
-        val synthesisPrompt = buildString {
-            append(qPass1.content).append("\n\n")
-            if (preNarrative.isNotBlank()) {
-                append("【你已写出的开场铺垫（请自然续接其后，不要重复抄写这段开场）】\n")
-                append(preNarrative).append("\n\n")
-            }
-            append("【角色对话接口真实返回结果】\n")
-            append(characterFeedbackBlock).append("\n\n")
-            append("请综合以上角色真实回应中的语气、口癖、神态动作与态度立场，直接输出完整连贯的最终正文内容（严禁再输出任何 `<call_character>` 或 `<character_response>` XML 标签）。")
-        }
-
-        val pass2Buf = StringBuilder()
-        if (preNarrative.isNotBlank()) {
-            pass2Buf.append(preNarrative).append("\n\n")
-        }
-        val pass2BaseLen = pass2Buf.length
-
+        if (completedResponses.size != plan.calls.size) throw AiStreamException("部分角色未正常完成，本轮未合成，请重试")
         val pass2Session = loadedSessionById(sessionId)
-        val pass2Guard = GeneratedTurnGuard()
-        var pass2Files: RequestAttachments? = null
-        val pass2Usage = RequestUsage(pass2Session, lastUsage)
-        lastUsage = pass2Usage.snapshot()
-        lastStopReason = null
-        val pass2Params = StreamChatParams(
-            protocol = protocol,
-            baseUrl = baseUrl,
-            secret = secret,
-            useAccount = useAccount,
-            model = model,
-            systemPrompt = directorSysPrompt,
-            history = currentHistory,
+        val synthesisPrompt = plan.synthesisPrompt(qPass1.content, completedResponses)
+        reply.beginSynthesis(plan, pass2Session)
+        val pass2Params = pass1Params.copy(
+            model = CharacterTurnPolicy.synthesisModel(settings),
             compactions = pass2Session?.compactions,
             question = currentQuestion.copy(content = synthesisPrompt),
-            prefixReply = null,
-            thinkingEnabled = false, // Director already planned in Pass 1; stream crisp synthesis immediately!
-            searchEnabled = false,
-            wantsTitle = wantsTitle && pendingTitle.isNullOrBlank(),
-            latestReminder = latestReminder,
-            omitExtendedFor1M = omitExtendedFor1M,
-            imageCap = AiStreamClient.MAX_REQUEST_IMAGES,
-            onAttachmentsBuilt = { pass2Files = it },
+            thinkingEnabled = false,
+            wantsTitle = wantsTitle && reply.title.isNullOrBlank(),
         )
-
-        withContext(streamWorkDispatcher) {
-            aiClient.streamChat(pass2Params).collect { ev ->
-                pass2Guard.accept(ev)
-                if (activeStreamGeneration.get() != generation) throw CancellationException()
-                when (ev) {
-                    is StreamEvent.BlockStart -> {
-                        if (ev.block is ReplyBlock.Text && ev.block.text.isNotEmpty()) {
-                            pass2Buf.append(ev.block.text)
-                        }
-                    }
-                    is StreamEvent.TextDelta -> {
-                        pass2Buf.append(ev.text)
-                    }
-                    is StreamEvent.Meta -> {
-                        if (!ev.stopReason.isNullOrBlank()) lastStopReason = ev.stopReason
-                        if (!ev.title.isNullOrBlank()) pendingTitle = ev.title
-                    }
-                    is StreamEvent.Usage -> {
-                        lastUsage = pass2Usage.accept(ev)
-                    }
-                    else -> Unit
-                }
-                val nowMs = System.currentTimeMillis()
-                if (nowMs - lastPublishMs >= 32L) {
-                    lastPublishMs = nowMs
-                    val clean = CharacterCreationService.visibleDirectorStreamPrefix(pass2Buf.toString())
-                    _liveReply.value = buildLiveSnapshot(clean)
-                }
-            }
-        }
-
-        if (activeStreamGeneration.get() != generation) return
-
-        pass2Guard.requireComplete(pass2Buf.substring(pass2BaseLen))
-        recordContext(pass2Session, statsDirector1M.estimatedProjectedTokens, lastUsage, pass2Files, protocol, "synthesis")
-        val finalAnswer = CharacterCreationService.visibleDirectorStreamPrefix(pass2Buf.toString()).trim()
-        check(finalAnswer.isNotEmpty()) { "导演合成未返回可用内容" }
-        val finalTitle = pendingTitle ?: if (wantsTitle) {
-            currentQuestion.content.replace(Regex("""\s+"""), " ").trim().take(24).ifEmpty { group.name }
-        } else null
-        val doneDraft = buildLiveSnapshot(finalAnswer, status = ReplyStatus.DONE)
-        _liveReply.value = null
-        commitLiveReply(sessionId, doneDraft, title = finalTitle)
-
-        if (!_uiState.value.settings.ttsMuted && _uiState.value.activeSessionId == sessionId && finalAnswer.isNotBlank()) {
-            speechService.toggleSpeak(doneDraft.id, finalAnswer, _uiState.value.settings) { showToast(it) }
-        }
-        viewModelScope.launch {
-            delay(2500)
-            refreshBalance(force = true)
-        }
+        runStage(pass2Params, pass2Session, "synthesis")
+        finish()
     }
 
     override fun onCleared() {

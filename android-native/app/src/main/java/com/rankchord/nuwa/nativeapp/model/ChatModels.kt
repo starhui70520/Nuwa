@@ -2,6 +2,7 @@ package com.rankchord.nuwa.nativeapp.model
 
 import androidx.compose.runtime.Immutable
 import java.util.UUID
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 enum class AppLocale(val key: String, val label: String) {
     ZH_CN("zh-CN", "简体中文"),
@@ -918,7 +919,7 @@ data class AppSettings(
         val raw = apiModel.trim()
         if (apiProtocol == ApiProtocol.OPENAI &&
             thinking &&
-            effectiveBaseUrl.lowercase().contains("api.deepseek.com") &&
+            effectiveBaseUrl.toHttpUrlOrNull()?.let { it.isHttps && it.port == 443 && it.host == "api.deepseek.com" } == true &&
             (raw.isEmpty() || raw == "deepseek-chat")
         ) {
             return "deepseek-reasoner"

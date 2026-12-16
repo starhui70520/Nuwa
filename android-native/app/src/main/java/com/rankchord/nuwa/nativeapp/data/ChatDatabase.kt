@@ -4,7 +4,6 @@ import android.content.ContentValues
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteDoneException
-import android.database.sqlite.SQLiteOpenHelper
 import androidx.core.database.sqlite.transaction
 import com.rankchord.nuwa.nativeapp.model.ChatMessage
 import com.rankchord.nuwa.nativeapp.model.ChatSession
@@ -32,15 +31,7 @@ import java.util.UUID
 class ChatDatabase(
     context: Context,
     dbName: String = "nuwa_native_preview.db",
-) : SQLiteOpenHelper(
-    context.applicationContext,
-    dbName,
-    null,
-    3,
-    PreserveDatabase,
-), java.io.Closeable {
-    // SQLiteOpenHelper itself only implements AutoCloseable from API 29.
-    // Declare our own closeable contract for use{} on API 26–28.
+) : DurableDatabase(context, dbName, 3) {
     init {
         setWriteAheadLoggingEnabled(true)
     }

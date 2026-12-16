@@ -4,7 +4,6 @@ import android.content.ContentValues
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import androidx.core.database.sqlite.transaction
-import android.database.sqlite.SQLiteOpenHelper
 import com.rankchord.nuwa.nativeapp.model.CharacterAvatarPreset
 import com.rankchord.nuwa.nativeapp.model.CharacterCallStatus
 import com.rankchord.nuwa.nativeapp.model.CharacterCard
@@ -21,16 +20,14 @@ import com.rankchord.nuwa.nativeapp.model.WorldbookEntry
 import com.rankchord.nuwa.nativeapp.service.KnowledgeRetrieval
 import com.rankchord.nuwa.nativeapp.service.StudioImportPlan
 import com.rankchord.nuwa.nativeapp.service.CharacterCreationService
+import com.rankchord.nuwa.nativeapp.service.MemorySlotPolicy
 import org.json.JSONArray
 
 /** SQLite storage for the studio. Content, FTS metadata and roster changes share one transaction. */
 class KnowledgeDatabase(
     context: Context,
     dbName: String = DB_NAME,
-) : SQLiteOpenHelper(context.applicationContext, dbName, null, DB_VERSION, PreserveDatabase), java.io.Closeable {
-    // SQLiteOpenHelper itself only implements AutoCloseable from API 29.
-    // Declare our own closeable contract for use{} on API 26–28.
-
+) : DurableDatabase(context, dbName, DB_VERSION) {
     override fun onConfigure(db: SQLiteDatabase) {
         super.onConfigure(db)
         runCatching { db.enableWriteAheadLogging() }
@@ -241,7 +238,7 @@ class KnowledgeDatabase(
                 db.delete("character_memories", "id = ?", arrayOf(removedId))
                 deactivateEntityInTx(db, KIND_MEMORY, removedId)
             }
-            for (mem in card.memories) {
+            for (mem in MemorySlotPolicy.forSnapshot(card.memories)) {
                 upsertMemoryInTx(db, mem.copy(characterId = card.id))
             }
         }
@@ -277,15 +274,26 @@ class KnowledgeDatabase(
             arrayOf(mem.id, mem.characterId)).use { it.moveToFirst() }
         check(!foreign) { "记忆归属不一致" }
         val cleanCat = mem.category.trim().ifEmpty { CharacterMemoryEntry.DEFAULT_CATEGORY }
-        val cleanSlot = mem.slotKey.trim()
-        // Physical unique slot overwrite: if this mutable state carries a slotKey, purge any stale row sharing the same slot!
+        val cleanSlot = MemorySlotPolicy.normalize(mem.slotKey)
+        // Legacy aliases share one active slot. Keep their old text as an ordinary
+        // memory when collapsing aliases. Exact slot replacement retains its old semantics.
         if (cleanSlot.isNotEmpty()) {
             val staleIds = mutableListOf<String>()
+            val aliases = mutableListOf<String>()
             db.rawQuery(
-                "SELECT id FROM character_memories WHERE character_id = ? AND slot_key = ? AND id != ?",
-                arrayOf(mem.characterId, cleanSlot, mem.id),
+                "SELECT id, slot_key FROM character_memories WHERE character_id = ? AND slot_key != '' AND id != ?",
+                arrayOf(mem.characterId, mem.id),
             ).use { c ->
-                while (c.moveToNext()) c.getString(0)?.let { staleIds.add(it) }
+                while (c.moveToNext()) {
+                    val previousKey = c.getString(1)
+                    if (!MemorySlotPolicy.matches(previousKey, cleanSlot)) continue
+                    if (previousKey == mem.slotKey.trim() && previousKey == cleanSlot) staleIds.add(c.getString(0))
+                    else aliases.add(c.getString(0))
+                }
+            }
+            for (id in aliases) {
+                check(db.update("character_memories", ContentValues().apply { put("slot_key", "") },
+                    "id = ? AND character_id = ?", arrayOf(id, mem.characterId)) == 1)
             }
             for (oldId in staleIds) {
                 db.delete("character_memories", "id = ?", arrayOf(oldId))

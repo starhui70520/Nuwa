@@ -52,7 +52,9 @@ object CharacterCreationService {
         """<call_character\b([^>]*)>([\s\S]*?)</call_character>""",
         RegexOption.IGNORE_CASE,
     )
-    private val NAME_ATTR_REGEX = Regex("""name\s*=\s*["'「]([^"'」]+)["'」]""", RegexOption.IGNORE_CASE)
+    private val NAME_ATTR_REGEX = Regex(
+        """(?:^|\s)name\s*=\s*(?:"([^"]+)"|'([^']+)'|「([^」]+)」)""", RegexOption.IGNORE_CASE,
+    )
     private val KNOWLEDGE_TAG_REGEX = Regex("""<knowledge>([\s\S]*?)</knowledge>""", RegexOption.IGNORE_CASE)
     private val PROMPT_TAG_REGEX = Regex("""<prompt>([\s\S]*?)</prompt>""", RegexOption.IGNORE_CASE)
 
@@ -60,7 +62,7 @@ object CharacterCreationService {
         """(字数|字以上|字以内|字左右|动作描写|心理描写|环境描写|神态描写|括号描写|星号|旁白|小说体|小说风格|小说笔法|剧本|细腻描写|回复格式|输出格式|书信体|文言|古风长文|详细展开|写长一点|写一段剧情|演一段)""",
         RegexOption.IGNORE_CASE,
     )
-    private val NARRATION_CUE_REGEX = Regex("""(\*[^*\n]{2,60}\*|[（(][^（）()\n]{4,60}[）)])""")
+    private val NARRATION_CUE_REGEX = Regex("""\*[^*\n]{2,60}\*""")
     private val MARKDOWN_STRUCTURAL_LINE_REGEX = Regex("""^\s*(#{1,6}\s|[-*+]\s|\d+\.\s|>\s|\|.*\||---+|===+|\*\*\*+)""")
 
     /**
@@ -76,7 +78,6 @@ object CharacterCreationService {
         val trimmedUser = latestUserMessage.trim()
         if (trimmedUser.isEmpty()) return false
         if (EXPLICIT_STYLE_OVERRIDE_REGEX.containsMatchIn(trimmedUser)) return true
-        if (trimmedUser.length >= 120) return true
         if (NARRATION_CUE_REGEX.containsMatchIn(trimmedUser)) return true
         return false
     }
@@ -220,7 +221,7 @@ object CharacterCreationService {
 
         val prefix = normalized.substring(0, lastNl)
         val tail = normalized.substring(lastNl + 1).trimStart()
-        val hasBlankLineBeforeTail = prefix.endsWith('\n') || prefix.trimEnd().length < prefix.length
+        val hasBlankLineBeforeTail = prefix.substringAfterLast('\n').isBlank() && '\n' in prefix
         val tailIsStructural = MARKDOWN_STRUCTURAL_LINE_REGEX.containsMatchIn(tail)
         val committed = splitCharacterChatBubbles(prefix)
 
@@ -388,6 +389,7 @@ object CharacterCreationService {
         groupWorldbook: List<WorldbookEntry>,
         injectedKnowledge: String,
         promptToCharacter: String,
+        actorHistory: List<ChatMessage> = emptyList(),
         onDelta: (String) -> Unit,
     ): CharacterDialogueOutcome {
         val startMs = System.currentTimeMillis()
@@ -423,9 +425,9 @@ object CharacterCreationService {
             baseUrl = settings.effectiveBaseUrl,
             secret = settings.effectiveSecret,
             useAccount = settings.isUsingDeepSeekAccount,
-            model = settings.effectiveModel(thinking = false),
+            model = CharacterTurnPolicy.synthesisModel(settings),
             systemPrompt = sysPrompt,
-            history = emptyList(),
+            history = actorHistory,
             compactions = null,
             question = ChatMessage(role = "user", content = userContent),
             prefixReply = null,
@@ -562,7 +564,7 @@ object CharacterCreationService {
         for (m in matches) {
             val attrs = m.groupValues[1]
             val inner = m.groupValues[2]
-            val attrName = NAME_ATTR_REGEX.find(attrs)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+            val attrName = NAME_ATTR_REGEX.find(attrs)?.groupValues?.drop(1)?.firstOrNull { it.isNotBlank() }?.trim().orEmpty()
             val knowledge = KNOWLEDGE_TAG_REGEX.find(inner)?.groupValues?.getOrNull(1)?.trim().orEmpty()
             val prompt = PROMPT_TAG_REGEX.find(inner)?.groupValues?.getOrNull(1)?.trim()
                 ?: inner.replace(KNOWLEDGE_TAG_REGEX, "").trim()
@@ -576,7 +578,7 @@ object CharacterCreationService {
                 )
             }
         }
-        return preText to calls.take(3)
+        return preText to calls
     }
 
     /** Validate the entire plan before the first call. A partial plan must not trigger side effects. */
@@ -584,7 +586,7 @@ object CharacterCreationService {
         val result = extractCharacterCalls(rawText)
         val opened = Regex(OPEN_TAG_PREFIX, RegexOption.IGNORE_CASE).findAll(rawText).count()
         val closed = Regex(CLOSE_TAG, RegexOption.IGNORE_CASE).findAll(rawText).count()
-        check(opened == closed && result.second.size == opened) { "角色调用不完整或超出数量限制，请重试" }
+        check(opened == closed && result.second.size == opened) { "角色调用格式不完整，请重试" }
         return result
     }
 
@@ -782,7 +784,8 @@ object CharacterCreationService {
             if (original != null && !original.isMutableStateCategory) return false
             if (original != null && original.slotKey.isNotBlank() && !slotsMatch(original.slotKey, change.slotKey)) return false
             if (change.slotKey.isNotBlank()) {
-                if (current.any { it.id != change.id && slotsMatch(it.slotKey, change.slotKey) }) return false
+                val owner = MemorySlotPolicy.owner(current, snapshot.id, change.slotKey)
+                if (owner != null && owner.id != change.id) return false
                 if (slots.any { slotsMatch(it, change.slotKey) }) return false
                 slots.add(change.slotKey)
             }
@@ -796,19 +799,15 @@ object CharacterCreationService {
         existingMemories: List<CharacterMemoryEntry>,
         sourceSessionId: String?,
     ): List<CharacterMemoryEntry> {
-        val start = raw.indexOf('[')
-        val end = raw.lastIndexOf(']')
-        if (start < 0 || end <= start) return emptyList()
-        val jsonSlice = raw.substring(start, end + 1)
+        val arr = MemoryArrayReader.find(raw) ?: return emptyList()
         val existingContents = existingMemories.map { it.content.trim() }.toHashSet()
         return runCatching {
-            val arr = JSONArray(jsonSlice)
             val now = System.currentTimeMillis()
             val out = mutableListOf<CharacterMemoryEntry>()
             val usedIds = HashSet<String>()
             for (i in 0 until minOf(arr.length(), 5)) {
                 val obj = arr.optJSONObject(i) ?: continue
-                val content = obj.optString("content", "").trim()
+                val content = (obj.opt("content") as? String)?.trim() ?: continue
                 if (content.length < 4) continue
                 val action = obj.optString("action", "add").trim().lowercase()
                 val replaceIdx = obj.optInt("replace_index", -1)
@@ -823,9 +822,7 @@ object CharacterCreationService {
                 } else null
                 if (action == "update" && replaceIdx > 0 && byIndex == null) continue
                 val bySlot = if (rawSlot.isNotEmpty()) {
-                    val owners = existingMemories.filter { slotsMatch(it.slotKey, rawSlot) }
-                    if (owners.size > 1) continue
-                    owners.singleOrNull()
+                    MemorySlotPolicy.owner(existingMemories, characterId, rawSlot)
                 } else null
                 if (byIndex != null && bySlot != null && byIndex.id != bySlot.id) continue
                 val targetExisting = byIndex ?: bySlot
@@ -884,41 +881,12 @@ object CharacterCreationService {
         }.getOrDefault(emptyList())
     }
 
-    private val TARGET_REL_SLOT_REGEX = Regex("""(?:对|与|和)([\u4e00-\u9fa5A-Za-z0-9]{1,8})(?:的)?(?:立场|关系|态度|阵营)""")
     private val MECHANICAL_COUNTER_SLOT_REGEX = Regex("""(计数|遍数|连胜数|排查进度|背诵进度|打卡次数)""")
 
-    internal fun normalizeSlotKey(raw: String): String {
-        val clean = raw.trim().replace(Regex("""[\s「」【】\[\]]+"""), "")
-        if (clean.isEmpty()) return ""
-        TARGET_REL_SLOT_REGEX.find(clean)?.let { match ->
-            val target = match.groupValues[1].trim()
-            if (target.isNotEmpty()) return "关系:对$target"
-        }
-        return when {
-            clean.contains("关系阶段") || clean.contains("恋爱阶段") || clean.contains("感情阶段") -> "当前关系阶段"
-            clean.contains("称呼") || clean.contains("昵称") || clean.contains("外号") -> "专属称呼"
-            clean.contains("居住") || clean.contains("同居") || clean.contains("异地") || clean.contains("见面状态") -> "当前居住与见面状态"
-            clean.contains("近况") || clean.contains("工作状态") || clean.contains("生活状态") -> "用户当前生活近况"
-            clean.contains("暗号") -> "当前联络暗号"
-            clean.contains("据点") || clean.contains("藏身") || clean.contains("落脚") -> "当前藏身据点"
-            clean.contains("伪装") || clean.contains("造型") || clean.contains("假发") -> "当前伪装造型"
-            clean.contains("立场") || clean.contains("阵营") -> "当前阵营立场"
-            else -> clean.take(24)
-        }
-    }
+    internal fun normalizeSlotKey(raw: String) = MemorySlotPolicy.normalize(raw)
 
-    internal fun slotsMatch(existingRaw: String, incomingRaw: String): Boolean {
-        val a = normalizeSlotKey(existingRaw)
-        val b = normalizeSlotKey(incomingRaw)
-        if (a.isEmpty() || b.isEmpty()) return false
-        if (a == b) return true
-        if (a.startsWith("关系:对") && b.startsWith("关系:对")) {
-            val ta = a.removePrefix("关系:对")
-            val tb = b.removePrefix("关系:对")
-            if (ta.length >= 2 && tb.length >= 2 && (ta.contains(tb) || tb.contains(ta))) return true
-        }
-        return false
-    }
+    internal fun slotsMatch(existingRaw: String, incomingRaw: String) =
+        MemorySlotPolicy.matches(existingRaw, incomingRaw)
 
     internal fun parseExtractedMemoriesJson(
         raw: String,

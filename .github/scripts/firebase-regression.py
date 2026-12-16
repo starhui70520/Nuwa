@@ -37,6 +37,15 @@ def validate(xml, expected):
                 or node.get("status", "").lower() not in ("", "run", "passed", "success", "completed")
                 or node.get("result", "").lower() not in ("", "passed", "success", "completed")):
             failed.append(identity)
+            if identity in expected:
+                # Never print raw failure details, device storage paths or test payloads.
+                report = next((node.find(tag) for tag in ("failure", "error", "skipped")
+                               if node.find(tag) is not None), None)
+                if report is not None:
+                    details = (report.get("message", "") + "\n" + (report.text or ""))[:10000]
+                    frames = re.findall(r"\b([A-Za-z0-9_]+\.kt):(\d+)\)", details)
+                    labels = re.findall(r"\b([A-Za-z0-9_]+(?:Exception|Error))\b", details)
+                    print(f"Case {identity[1]}, failure types {labels[:3]}, frames {frames[:4]}")
     if failed or seen != Counter(expected):
         names = sorted((set(failed) | (expected - set(seen))) & expected)
         raise ValueError(f"Expected {len(expected)}, received {sum(seen.values())}, "

@@ -130,6 +130,7 @@ import kotlin.math.sin
 
 @Composable
 fun ChatComposer(
+    showModelControls: Boolean = true,
     text: String,
     attachments: List<DraftAttachment>,
     thinkingEnabled: Boolean,
@@ -610,24 +611,26 @@ fun ChatComposer(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(if (classicUi) 10.dp else 8.dp),
                     ) {
-                        ComposerTogglePill(
-                            label = L10n.t("thinking", locale),
-                            iconKind = ComposerPillIconKind.DEEP_THINK,
-                            selected = thinkingEnabled,
-                            onClick = {
-                                if (hapticEnabled) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                onToggleThinking()
-                            },
-                        )
-                        ComposerTogglePill(
-                            label = L10n.t("search", locale),
-                            iconKind = ComposerPillIconKind.SMART_SEARCH,
-                            selected = searchEnabled,
-                            onClick = {
-                                if (hapticEnabled) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                onToggleSearch()
-                            },
-                        )
+                        if (showModelControls) {
+                            ComposerTogglePill(
+                                label = L10n.t("thinking", locale),
+                                iconKind = ComposerPillIconKind.DEEP_THINK,
+                                selected = thinkingEnabled,
+                                onClick = {
+                                    if (hapticEnabled) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    onToggleThinking()
+                                },
+                            )
+                            ComposerTogglePill(
+                                label = L10n.t("search", locale),
+                                iconKind = ComposerPillIconKind.SMART_SEARCH,
+                                selected = searchEnabled,
+                                onClick = {
+                                    if (hapticEnabled) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    onToggleSearch()
+                                },
+                            )
+                        }
                     }
 
                     // Right action cluster (Modern: 30dp w/ 10dp gap; Classic v0.1.39: 34dp w/ 6dp gap + exact SVG icons)

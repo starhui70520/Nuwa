@@ -23,7 +23,7 @@ android {
 
     val scaleLab = defaultConfig.applicationId == "com.rankchord.nuwa.scalelab"
     val keystoreFileEnv = System.getenv("NUWA_KEYSTORE_FILE")?.takeIf { !scaleLab && it.isNotBlank() }?.let { file(it) }
-    val hasReleaseKeystore = keystoreFileEnv != null && keystoreFileEnv.exists() &&
+    val hasReleaseKeystore = keystoreFileEnv != null && keystoreFileEnv.isFile &&
         !System.getenv("NUWA_KEYSTORE_PASSWORD").isNullOrBlank() &&
         !System.getenv("NUWA_KEY_ALIAS").isNullOrBlank() &&
         !System.getenv("NUWA_KEY_PASSWORD").isNullOrBlank()
@@ -51,11 +51,8 @@ android {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
-            signingConfig = if (hasReleaseKeystore) {
-                signingConfigs.getByName("release")
-            } else {
-                signingConfigs.getByName("debug")
-            }
+            // Missing or incomplete production credentials yield an unsigned local artifact.
+            signingConfig = if (hasReleaseKeystore) signingConfigs.getByName("release") else null
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
@@ -68,6 +65,8 @@ android {
     if (scaleLab && System.getenv("NUWA_SCALE_PROFILE") == "true") {
         buildTypes.create("benchmark") {
             initWith(buildTypes.getByName("release"))
+            // Only the isolated instrumentation variant needs an installable test signature.
+            signingConfig = signingConfigs.getByName("debug")
             isDebuggable = false
             isMinifyEnabled = false
             isShrinkResources = false

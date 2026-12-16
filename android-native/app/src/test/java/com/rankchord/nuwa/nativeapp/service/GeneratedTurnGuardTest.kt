@@ -65,11 +65,17 @@ class GeneratedTurnGuardTest {
         assertNull(CharacterCreationService.matchCharacterInCast("小青", cast))
         assertNull(CharacterCreationService.matchCharacterInCast("青云", cast))
         assertEquals(actor, CharacterCreationService.matchCharacterInCast("青", cast))
-        for (raw in listOf(call + "<call_character", call + "</call_character>", call.repeat(4),
+        for (raw in listOf(call + "<call_character", call + "</call_character>", call.repeat(3) + "<call_character",
             call.replace("出发", ""), call.replace("青", ""))) {
             assertTrue(runCatching { CharacterCreationService.validatedDirectorCalls(raw) }.isFailure)
         }
         assertEquals(2, CharacterCreationService.validatedDirectorCalls(call + call).second.size)
+        val plan = DirectorPlan.parse(call.repeat(4), cast)
+        assertEquals(3, plan.calls.size)
+        assertEquals(1, plan.omitted)
+        assertTrue(runCatching { DirectorPlan.parse(call.repeat(3) + call.replace("青", "未入组"), cast) }.isFailure)
+        val other = actor.copy(name = "O'Connor")
+        assertEquals(other.id, DirectorPlan.parse(call.replace("青", other.name), listOf(other)).calls.single().second)
     }
 
     @Test fun memoryOnlyConsumesPairedCompletedAnswers() {
