@@ -30,13 +30,12 @@ enum LinkImportPayload {
 
 /// 1:1 port of chat-demo/src/services/chat/history/importShareLink.ts (including v0.1.34 DeepSeek export ZIP & redirect links).
 enum ShareLinkImporter {
-    private static let dateFormatterLock = NSLock()
-    private static let isoFractionalFormatter: ISO8601DateFormatter = {
-        let f = ISO8601DateFormatter()
-        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return f
-    }()
-    private static let isoStandardFormatter = ISO8601DateFormatter()
+    private static let dates = LockedState {
+        let fractional = ISO8601DateFormatter()
+        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return (fractional: fractional, standard: ISO8601DateFormatter())
+    }
+
     static func extractShareId(from input: String) -> String? {
         let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
@@ -362,10 +361,9 @@ enum ShareLinkImporter {
             return Date(timeIntervalSince1970: d > 1e12 ? d / 1000.0 : d)
         }
         if let str = raw as? String {
-            dateFormatterLock.lock()
-            defer { dateFormatterLock.unlock() }
-            if let d = isoFractionalFormatter.date(from: str) { return d }
-            if let d = isoStandardFormatter.date(from: str) { return d }
+            return dates.withLock { pair in
+                pair.fractional.date(from: str) ?? pair.standard.date(from: str)
+            } ?? fallback
         }
         return fallback
     }

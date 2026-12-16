@@ -78,6 +78,43 @@ final class ArchiveZip64Tests: XCTestCase {
         XCTAssertNotEqual(DeepSeekZipImporter.archiveSessionID("  "), DeepSeekZipImporter.archiveSessionID(""))
     }
 
+    func testBranchLookupIsScopedAndSurvivesRenameAndConflictingEdits() throws {
+        let id = try XCTUnwrap(UUID(uuidString: "38d3aa65-d078-4a98-96c7-d40788dc3b87"))
+        let otherID = UUID()
+        var first = chat("same", id: id)
+        first.messages[0].content = "分叉👋"
+        var second = chat("same", id: otherID)
+        second.messages[0].content = first.messages[0].content
+        let original = [chat("same", id: id, answer: "original"), chat("same", id: otherID, answer: "original")]
+        let incoming = [first, second]
+        let old = chat("D分支·same").metadataOnly
+        let initial = try ChatStore.mergeSessions(incoming, into: original + [old]) { _ in
+            throw DeepSeekZipError.incompleteBackup
+        }
+        XCTAssertEqual(initial.outcome.branchedCount, 2)
+        XCTAssertEqual(Set(initial.sessions.map(\.id)).count, 5)
+        guard initial.sessions.count == 5 else { return }
+        var renamed = initial.sessions
+        let expected = "e5bcce51-57aa-8e4e-b501-1e605b102450"
+        XCTAssertEqual(renamed[3].id.uuidString.lowercased(), expected)
+        renamed[3].title = "renamed"
+        let repeated = try ChatStore.mergeSessions(incoming, into: renamed) { _ in
+            throw DeepSeekZipError.incompleteBackup
+        }
+        XCTAssertEqual(repeated.outcome.skippedCount, 2)
+        XCTAssertTrue(repeated.changed.isEmpty)
+        renamed[3].messages[1].content = "edited"
+        let afterEdit = try ChatStore.mergeSessions(incoming, into: renamed) { _ in
+            throw DeepSeekZipError.incompleteBackup
+        }
+        XCTAssertEqual(afterEdit.sessions[3], renamed[3])
+        XCTAssertEqual(afterEdit.outcome.branchedCount, 1)
+        let final = try ChatStore.mergeSessions(incoming, into: afterEdit.sessions) { _ in
+            throw DeepSeekZipError.incompleteBackup
+        }
+        XCTAssertTrue(final.changed.isEmpty)
+    }
+
     func testExternalIDsPreserveUnverifiableLegacyRecordAndSkipRepeats() throws {
         // Both Android keys previously folded to this same identifier.
         let oldID = try XCTUnwrap(UUID(uuidString: "7364636f-6932-4737-8000-000000000000"))

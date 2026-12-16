@@ -59,22 +59,17 @@ enum ReplyBilling {
         .pro: TierPriceRates(cacheHit: 0.15, cacheMiss: 4.5, output: 13.5),
     ]
 
-    private static let resolverLock = NSLock()
-    private static var calendarResolver: ((String) -> String?)?
+    private typealias CalendarResolver = @Sendable (String) -> String?
+    private static let calendarResolver = LockedState<CalendarResolver?> { nil }
 
     /// Optional resolver for China statutory holidays / adjusted workdays:
     /// return `"holiday"` (all-day off-peak), `"workday"` (follow weekday peak hours), or `nil` (default Mon–Fri rule).
-    static func setChinaCalendarResolver(_ resolver: ((String) -> String?)?) {
-        resolverLock.lock()
-        calendarResolver = resolver
-        resolverLock.unlock()
+    static func setChinaCalendarResolver(_ resolver: (@Sendable (String) -> String?)?) {
+        calendarResolver.withLock { $0 = resolver }
     }
 
-    private static func currentCalendarResolver() -> ((String) -> String?)? {
-        resolverLock.lock()
-        let copy = calendarResolver
-        resolverLock.unlock()
-        return copy
+    private static func currentCalendarResolver() -> CalendarResolver? {
+        calendarResolver.withLock { $0 }
     }
 
     /// Beijing time (UTC+8):

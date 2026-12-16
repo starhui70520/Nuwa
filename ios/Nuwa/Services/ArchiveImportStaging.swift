@@ -95,6 +95,8 @@ final class ArchiveImportStaging {
         pending.removeAll(keepingCapacity: pending.count < 512 * 1024)
     }
 
+    func contains(_ id: UUID) -> Bool { positions[id] != nil }
+
     func discard(_ id: UUID) {
         positions.removeValue(forKey: id)
     }

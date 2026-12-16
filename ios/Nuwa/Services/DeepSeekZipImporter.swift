@@ -1411,6 +1411,34 @@ enum DeepSeekZipImporter {
         if trimmed.utf8.count == 36, let id = UUID(uuidString: trimmed) { return id }
         var input = Data("nuwa.archive.session/v1\0".utf8)
         input.append(contentsOf: trimmed.utf8)
+        return archiveUUID(input)
+    }
+
+    /// This key only selects a candidate. ChatStore verifies its tree before
+    /// coalescing. Byte ordering and domain agree with Android ArchiveSessionIdentity.
+    static func archiveBranchID(_ session: ChatSession, attempt: Int) -> UUID {
+        var input = Data("nuwa.archive.branch/v1\0\(session.id.uuidString.lowercased())\0\(attempt)\0".utf8)
+        let signatures: [[UInt8]] = session.messages.map { message in
+            let parts = message.blocks.compactMap { block -> String? in
+                if case .text(_, let text, _, _) = block { return text }
+                return nil
+            }.joined(separator: "\n")
+            let text = message.role == .user || parts.isEmpty ? message.content : parts
+            var data = Data(message.role.rawValue.utf8)
+            data.append(0)
+            data.append(contentsOf: text.utf8)
+            for file in message.files {
+                data.append(contentsOf: "\0\(file.size):\(file.name)".utf8)
+            }
+            return Array(SHA256.hash(data: data))
+        }
+        for digest in signatures.sorted(by: { $0.lexicographicallyPrecedes($1) }) {
+            input.append(contentsOf: digest)
+        }
+        return archiveUUID(input)
+    }
+
+    private static func archiveUUID(_ input: Data) -> UUID {
         var bytes = Array(SHA256.hash(data: input).prefix(16))
         bytes[6] = (bytes[6] & 0x0F) | 0x80
         bytes[8] = (bytes[8] & 0x3F) | 0x80

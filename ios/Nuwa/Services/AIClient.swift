@@ -374,20 +374,36 @@ enum AIClient {
 
     // MARK: - OpenAI Files API Capability & Scope Isolation
 
-    private struct CachedOpenAICapability {
-        let cap: OpenAIFileCapability
-        let expiresAt: Date?
+    private struct CapabilityCache<Value: Sendable> {
+        private let entries = LockedState { [String: (value: Value, expires: Date?)]() }
+
+        func value(for key: String) -> Value? {
+            entries.withLock { values in
+                guard let entry = values[key] else { return nil }
+                if let expiry = entry.expires, Date() >= expiry {
+                    values.removeValue(forKey: key)
+                    return nil
+                }
+                return entry.value
+            }
+        }
+
+        func set(_ value: Value, for key: String, expires: Date?) {
+            entries.withLock { values in
+                values[key] = (value, expires)
+            }
+        }
+
+        func clear(_ key: String?) {
+            entries.withLock { values in
+                if let key { values[key] = nil } else { values.removeAll() }
+            }
+        }
     }
 
-    private struct CachedOpenAISearchMode {
-        let mode: OpenAISearchMode
-        let expiresAt: Date?
-    }
-
-    private static let capabilityLock = NSLock()
-    private static var openAICapabilityCache: [String: CachedOpenAICapability] = [:]
-    private static var openAISearchCache: [String: CachedOpenAISearchMode] = [:]
-    private static var openAIThinkingUnsupportedCache: [String: Date] = [:]
+    private static let fileCapabilities = CapabilityCache<OpenAIFileCapability>()
+    private static let searchModes = CapabilityCache<OpenAISearchMode>()
+    private static let unsupportedThinking = CapabilityCache<Bool>()
     static let maxInlineTextFileBytes = 200 * 1024
 
     private static let inlineTextExtensions: Set<String> = [
@@ -426,15 +442,7 @@ enum AIClient {
 
     static func openAISearchMode(for baseUrl: String, model: String) -> OpenAISearchMode {
         let key = modelScopeKey(baseUrl: baseUrl, model: model)
-        capabilityLock.lock()
-        defer { capabilityLock.unlock() }
-        if let entry = openAISearchCache[key] {
-            if let exp = entry.expiresAt, Date().timeIntervalSinceReferenceDate >= exp.timeIntervalSinceReferenceDate {
-                openAISearchCache.removeValue(forKey: key)
-            } else {
-                return entry.mode
-            }
-        }
+        if let mode = searchModes.value(for: key) { return mode }
         if isDeepSeekHost(baseUrl) || isRankAIHost(baseUrl) {
             return .deepseekTools
         }
@@ -449,9 +457,7 @@ enum AIClient {
         let expiresAt: Date? = mode == .none
             ? Date().addingTimeInterval(isRankAIHost(baseUrl) ? 120 : 600)
             : nil
-        capabilityLock.lock()
-        openAISearchCache[key] = CachedOpenAISearchMode(mode: mode, expiresAt: expiresAt)
-        capabilityLock.unlock()
+        searchModes.set(mode, for: key, expires: expiresAt)
     }
 
     static func nextOpenAISearchFallback(
@@ -471,21 +477,13 @@ enum AIClient {
     static func shouldIncludeOpenAIThinking(for baseUrl: String, model: String) -> Bool {
         guard isDeepSeekHost(baseUrl) || isRankAIHost(baseUrl) else { return false }
         let key = modelScopeKey(baseUrl: baseUrl, model: model)
-        capabilityLock.lock()
-        defer { capabilityLock.unlock() }
-        if let exp = openAIThinkingUnsupportedCache[key] {
-            if Date().timeIntervalSinceReferenceDate < exp.timeIntervalSinceReferenceDate { return false }
-            openAIThinkingUnsupportedCache.removeValue(forKey: key)
-        }
-        return true
+        return unsupportedThinking.value(for: key) != true
     }
 
     static func markOpenAIThinkingUnsupported(for baseUrl: String, model: String) {
         let key = modelScopeKey(baseUrl: baseUrl, model: model)
         let exp = Date().addingTimeInterval(isRankAIHost(baseUrl) ? 120 : 600)
-        capabilityLock.lock()
-        openAIThinkingUnsupportedCache[key] = exp
-        capabilityLock.unlock()
+        unsupportedThinking.set(true, for: key, expires: exp)
     }
 
     static func isOpenAISearchParamRejectedError(_ error: Error) -> Bool {
@@ -516,15 +514,7 @@ enum AIClient {
 
     static func openAIFileCapability(for baseUrl: String) -> OpenAIFileCapability {
         let key = normalizeOrigin(baseUrl).lowercased()
-        capabilityLock.lock()
-        defer { capabilityLock.unlock() }
-        if let entry = openAICapabilityCache[key] {
-            if let exp = entry.expiresAt, Date().timeIntervalSinceReferenceDate >= exp.timeIntervalSinceReferenceDate {
-                openAICapabilityCache.removeValue(forKey: key)
-            } else {
-                return entry.cap
-            }
-        }
+        if let cap = fileCapabilities.value(for: key) { return cap }
         return isKnownDeepSeekFilesHost(baseUrl) ? .deepseekFlat : .unknown
     }
 
@@ -533,19 +523,11 @@ enum AIClient {
         let expiresAt: Date? = cap == .unsupported
             ? Date().addingTimeInterval(isRankAIHost(baseUrl) ? 120 : 600)
             : nil
-        capabilityLock.lock()
-        openAICapabilityCache[key] = CachedOpenAICapability(cap: cap, expiresAt: expiresAt)
-        capabilityLock.unlock()
+        fileCapabilities.set(cap, for: key, expires: expiresAt)
     }
 
     static func clearOpenAIFileCapability(for baseUrl: String? = nil) {
-        capabilityLock.lock()
-        if let baseUrl {
-            openAICapabilityCache.removeValue(forKey: normalizeOrigin(baseUrl).lowercased())
-        } else {
-            openAICapabilityCache.removeAll()
-        }
-        capabilityLock.unlock()
+        fileCapabilities.clear(baseUrl.map { normalizeOrigin($0).lowercased() })
     }
 
     private static func hashSecretFingerprint(_ secret: String) -> String {

@@ -19,6 +19,21 @@ final class CompactionGovernanceTests: XCTestCase {
         try ContextCompaction.validateSummary(text, target: target, source: .manual, model: "fixture")
     }
 
+    func testSameSizeEditBetweenSampledOffsetsRefreshesTokenEstimate() {
+        let before = String(repeating: "xxxxxxxxxxxx", count: 16)
+        let after = String(repeating: "x汉汉汉xx", count: 16)
+        XCTAssertEqual(before.utf8.count, after.utf8.count)
+        var question = ChatMessage(role: .user, content: before)
+        let reply = ChatMessage(role: .assistant, content: "ok")
+        let old = ContextCompaction.estimateRoundTokens((question, reply))
+        question.content = after
+        let recent = ContextCompaction.estimateRoundTokens((question, reply))
+        XCTAssertNotEqual(recent, old)
+        XCTAssertEqual(recent, ContextCompaction.estimateTextTokens(after) + 17)
+        ContextCompaction.purgeTokenCache()
+        XCTAssertEqual(ContextCompaction.estimateRoundTokens((question, reply)), recent)
+    }
+
     func testSummaryMustHaveNormalEndReadableTextAndSavingsIncludingItsWrapper() throws {
         for reason in [nil, "", "length", "max_tokens", "refusal", "content_filter", "tool_calls"] {
             XCTAssertThrowsError(try CompactionRejection.requireNormalFinish(reason))

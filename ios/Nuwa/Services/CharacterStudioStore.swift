@@ -31,7 +31,7 @@ final class CharacterStudioStore: ObservableObject {
     /// The serial queue decides commit order. Only publish successful writes, in that order.
     private func submit(
         _ write: @escaping @Sendable (KnowledgeDatabase) throws -> Void,
-        onCommit: @escaping @MainActor () -> Void
+        onCommit: @escaping @MainActor @Sendable () -> Void
     ) {
         guard !NuwaUITestMode.isStressTestEnabled else { onCommit(); return }
         let db = knowledgeDb
@@ -49,7 +49,7 @@ final class CharacterStudioStore: ObservableObject {
     }
 
     private func onDatabase<T: Sendable>(
-        publishing: (@MainActor (T) -> Void)? = nil,
+        publishing: (@MainActor @Sendable (T) -> Void)? = nil,
         _ operation: @escaping @Sendable (KnowledgeDatabase) throws -> T
     ) async throws -> T {
         let db = knowledgeDb

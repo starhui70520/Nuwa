@@ -4663,7 +4663,9 @@ final class ChatStore: ObservableObject {
         var changed = Set<UUID>()
         func materialize(_ record: ChatSession) throws -> ChatSession {
             if record.hasLoadedMessages { return record }
-            if changed.contains(record.id), let staging { return try staging.materialize(record) }
+            if changed.contains(record.id), let staging, staging.contains(record.id) {
+                return try staging.materialize(record)
+            }
             var session = try read(record.id)
             session.applyMetadata(from: record)
             return session
@@ -4706,21 +4708,33 @@ final class ChatStore: ObservableObject {
                     return
                 }
 
-                // Rule 4: Both sides diverged -> do NOT merge; preserve local (`N分支·`) and incoming (`D分支·`) as 2 branches.
-                // Guard against accidental duplicate re-import of the exact same already-branched `D分支·` conversation.
-                if let existingDuplicateBranch = try merged.first(where: {
-                    guard $0.title.hasPrefix("D分支·") else { return false }
-                    if case .identical = SessionTreeMerge.compare(local: try materialize($0), incoming: item) { return true }
-                    return false
-                }) {
-                    skippedCount += 1
-                    focusSessionId = focusSessionId ?? existingDuplicateBranch.id
-                    return
+                // Rule 4. A branch ID is scoped to its parent. Avoid scanning
+                // all chats or silently merging two unrelated copies of a template.
+                var attempt = 0
+                var branchID: UUID
+                while true {
+                    branchID = DeepSeekZipImporter.archiveBranchID(item, attempt: attempt)
+                    attempt += 1
+                    guard let branchIndex = existingById[branchID] else {
+                        // A future staged row already owns this key.
+                        if staging?.contains(branchID) == true { continue }
+                        break
+                    }
+                    let candidate = try materialize(merged[branchIndex])
+                    guard candidate.id == branchID else { throw DeepSeekZipError.incompleteBackup }
+                    switch SessionTreeMerge.compare(local: candidate, incoming: item) {
+                    case .identical, .localAhead:
+                        skippedCount += 1
+                        focusSessionId = focusSessionId ?? branchID
+                        return
+                    case .divergent, .extended:
+                        continue
+                    }
                 }
 
                 merged[idx].title = Self.withBranchPrefix(existing.title, prefix: "N分支·")
                 let incomingBranched = ChatSession(
-                    id: UUID(),
+                    id: branchID,
                     title: Self.withBranchPrefix(item.title, prefix: "D分支·"),
                     rootMessageId: item.rootMessageId,
                     messages: item.messages,

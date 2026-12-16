@@ -228,14 +228,14 @@ enum ContextCompaction {
 
     // MARK: - Token Estimation & Formatting
 
-    private static let tokenEstimateCache: NSCache<NSString, NSNumber> = {
+    private static let tokenEstimateCache = LockedState {
         let cache = NSCache<NSString, NSNumber>()
         cache.countLimit = ChatMemoryBudget.isConstrainedDevice ? 2048 : 4096
         return cache
-    }()
+    }
 
     static func purgeTokenCache() {
-        tokenEstimateCache.removeAllObjects()
+        tokenEstimateCache.withLock { $0.removeAllObjects() }
     }
 
     /// Fast UTF-8 byte-level token estimator matching the exact CJK/other heuristic without UTF-16 transcoding.
@@ -303,29 +303,17 @@ enum ContextCompaction {
         return (cjk, other)
     }
 
-    private static func fastContentSignature(_ text: String) -> UInt64 {
-        let utf8Count = text.utf8.count
-        var h: UInt64 = 0xcbf29ce484222325 ^ UInt64(utf8Count)
-        func mix(_ byte: UInt8) {
-            h = (h ^ UInt64(byte)) &* 0x100000001b3
-        }
-        let sampled = text.utf8.withContiguousStorageIfAvailable { buf -> Bool in
-            let n = buf.count
-            guard n > 0 else { return true }
-            let strideStep = max(1, n / 16)
-            var idx = 0
-            while idx < n {
-                mix(buf[idx])
-                idx += strideStep
-            }
-            mix(buf[n - 1])
+    /// A same-size edit can leave every sampled byte unchanged. Hash every byte
+    /// without retaining a second copy of a long conversation in the cache.
+    private static func contentSignature(_ text: String) -> Int {
+        var hash = Hasher()
+        if text.utf8.withContiguousStorageIfAvailable({ buffer in
+            hash.combine(bytes: UnsafeRawBufferPointer(buffer))
             return true
+        }) == nil {
+            for byte in text.utf8 { hash.combine(byte) }
         }
-        if sampled == nil {
-            for b in text.utf8.prefix(16) { mix(b) }
-            for b in text.utf8.suffix(8) { mix(b) }
-        }
-        return h
+        return hash.finalize()
     }
 
     private static func cachedTokens(for message: ChatMessage, isReply: Bool) -> Int {
@@ -335,13 +323,13 @@ enum ContextCompaction {
         if message.isStreaming || utf8Count < 64 {
             return estimateTextTokens(text)
         }
-        let sig = fastContentSignature(text)
+        let sig = contentSignature(text)
         let key = "\(message.id.uuidString):\(isReply ? 1 : 0):\(utf8Count):\(sig)" as NSString
-        if let hit = tokenEstimateCache.object(forKey: key) {
-            return hit.intValue
+        if let hit = tokenEstimateCache.withLock({ $0.object(forKey: key)?.intValue }) {
+            return hit
         }
         let estimated = estimateTextTokens(text)
-        tokenEstimateCache.setObject(NSNumber(value: estimated), forKey: key)
+        tokenEstimateCache.withLock { $0.setObject(NSNumber(value: estimated), forKey: key) }
         return estimated
     }
 
