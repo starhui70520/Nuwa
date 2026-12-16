@@ -20,7 +20,7 @@ import com.rankchord.nuwa.nativeapp.data.SettingsPrefs
 import com.rankchord.nuwa.nativeapp.model.ChatMessage
 import com.rankchord.nuwa.nativeapp.model.ChatSession
 import com.rankchord.nuwa.nativeapp.model.ReplyStatus
-import com.rankchord.nuwa.nativeapp.ui.components.DrawerRow
+import com.rankchord.nuwa.nativeapp.viewmodel.DrawerRow
 import com.rankchord.nuwa.nativeapp.viewmodel.ChatViewModel
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals

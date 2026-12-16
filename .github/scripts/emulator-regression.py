@@ -17,7 +17,8 @@ DATA = runpy.run_path(str(HERE / "firebase-regression.py"))["expected_tests"]
 OTHER = (
     "DurabilityEmulatorTest", "HistoryInputDeviceTest", "HistoryMutationDeviceTest",
     "HistoryOwnerDeviceTest", "SearchPagingRegressionTest", "TimelinePagingDeviceTest",
-    "service.LegacySessionRecoveryTest", "platform.WebLoginIsolationDeviceTest", "SearchJumpUiEmulatorTest",
+    "service.LegacySessionRecoveryTest", "platform.WebLoginIsolationDeviceTest",
+    "platform.NotificationTargetDeviceTest", "SearchJumpUiEmulatorTest",
 )
 
 

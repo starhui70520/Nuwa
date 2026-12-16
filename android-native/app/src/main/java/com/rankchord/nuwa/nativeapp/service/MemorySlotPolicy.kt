@@ -1,5 +1,6 @@
 package com.rankchord.nuwa.nativeapp.service
 
+import com.rankchord.nuwa.nativeapp.model.CharacterCard
 import com.rankchord.nuwa.nativeapp.model.CharacterMemoryEntry
 
 /** Slot equality must be transitive. Similar substrings can refer to two different people. */
@@ -30,6 +31,31 @@ internal object MemorySlotPolicy {
     fun matches(left: String, right: String): Boolean {
         val name = normalize(left)
         return name.isNotEmpty() && name == normalize(right)
+    }
+
+    /** The same slot and ownership policy is checked again inside the write transaction. */
+    fun canApplyExtractedMemories(
+        snapshot: CharacterCard,
+        current: List<CharacterMemoryEntry>,
+        changes: List<CharacterMemoryEntry>,
+    ): Boolean {
+        val byId = current.associateBy { it.id }
+        if (byId != snapshot.memories.associateBy { it.id }) return false
+        val seenIds = HashSet<String>()
+        val slots = mutableListOf<String>()
+        for (change in changes) {
+            if (change.characterId != snapshot.id || !seenIds.add(change.id)) return false
+            val original = byId[change.id]
+            if (original != null && !original.isMutableStateCategory) return false
+            if (original != null && original.slotKey.isNotBlank() && !matches(original.slotKey, change.slotKey)) return false
+            if (change.slotKey.isNotBlank()) {
+                val owner = owner(current, snapshot.id, change.slotKey)
+                if (owner != null && owner.id != change.id) return false
+                if (slots.any { matches(it, change.slotKey) }) return false
+                slots.add(change.slotKey)
+            }
+        }
+        return true
     }
 
     /** A full snapshot may predate canonical slot names. Preserve all texts on reimport. */

@@ -53,13 +53,10 @@ import com.rankchord.nuwa.nativeapp.model.ImportProgress
 import com.rankchord.nuwa.nativeapp.model.IncomingFileRequest
 import com.rankchord.nuwa.nativeapp.model.KnowledgeRetrievalResult
 import com.rankchord.nuwa.nativeapp.model.MessageTokenUsage
-import com.rankchord.nuwa.nativeapp.model.MessageVersionInfo
 import com.rankchord.nuwa.nativeapp.model.NuwaDefaults
 import com.rankchord.nuwa.nativeapp.model.RecalledMemory
 import com.rankchord.nuwa.nativeapp.model.ReplyBlock
-import com.rankchord.nuwa.nativeapp.model.ReplyPresentation
 import com.rankchord.nuwa.nativeapp.model.ReplyStatus
-import com.rankchord.nuwa.nativeapp.model.ReplyStep
 import com.rankchord.nuwa.nativeapp.model.SessionCreationBinding
 import com.rankchord.nuwa.nativeapp.platform.PendingMigrationStore
 import com.rankchord.nuwa.nativeapp.platform.DeepSeekWebSession
@@ -72,10 +69,6 @@ import com.rankchord.nuwa.nativeapp.model.SessionRoleMode
 import com.rankchord.nuwa.nativeapp.model.SessionSummary
 import com.rankchord.nuwa.nativeapp.model.UiStyle
 import com.rankchord.nuwa.nativeapp.model.WorldbookEntry
-import com.rankchord.nuwa.nativeapp.ui.components.ClassicWebViewIcons
-import com.rankchord.nuwa.nativeapp.ui.components.DrawerRowsSnapshot
-import com.rankchord.nuwa.nativeapp.ui.components.buildDrawerRowsSnapshot
-import com.rankchord.nuwa.nativeapp.ui.components.parseMarkdownBlocksCached
 import com.rankchord.nuwa.nativeapp.network.AiFailureKind
 import com.rankchord.nuwa.nativeapp.network.AiStreamClient
 import com.rankchord.nuwa.nativeapp.network.canReferenceFrom
@@ -160,17 +153,6 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
-@Immutable
-data class ActiveTimeline(
-    val sessionId: String,
-    val version: Long,
-    val messages: List<ChatMessage>,
-    val versions: Map<String, MessageVersionInfo>,
-    val contextStats: ContextStats,
-    val compactionAfterMessage: Map<String, CompactionSpan>,
-    val prebuiltPresentations: Map<String, ReplyPresentation> = emptyMap(),
-)
-
 /** Isolated high-frequency composer draft flow so typing NEVER recomposes ChatScreen, Drawer, or Timeline! */
 @Immutable
 data class ComposerDraftState(
@@ -190,27 +172,6 @@ data class ComposerDraftState(
 data class ToastState(
     val message: String,
     val tick: Long,
-)
-
-@Immutable
-data class HistoryPaging(
-    val newer: Boolean = false,
-    val older: Boolean = false,
-    val loading: Boolean = false,
-    val positionVersion: Long = 0L,
-)
-
-/** Isolated sidebar drawer flow backed by pre-grouped immutable rows (zero main-thread DateFormatter / 2,000-item copies). */
-@Immutable
-data class DrawerUiState(
-    val snapshot: DrawerRowsSnapshot = DrawerRowsSnapshot.EMPTY,
-    val paging: HistoryPaging = HistoryPaging(),
-    val activeSessionId: String? = null,
-    val searchQuery: String = "",
-    val isSearching: Boolean = false,
-    val totalSessionCount: Int = 0,
-    val searchHitsBySessionId: Map<String, SearchHit> = emptyMap(),
-    val searchNotice: HistorySearchNotice? = null,
 )
 
 @Immutable
@@ -255,7 +216,10 @@ data class ChatUiState(
     )
 }
 
-class ChatViewModel(application: Application) : AndroidViewModel(application) {
+class ChatViewModel @JvmOverloads internal constructor(
+    application: Application,
+    private val timelineProjection: TimelineProjection = TimelineProjection(),
+) : AndroidViewModel(application) {
     private val appContext = application.applicationContext
     private val storage = HistoryStorage.get(application)
     val db = storage.db
@@ -368,7 +332,6 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private var searchJob: Job? = null
     private var loadSessionJob: Job? = null
     private var toastJob: Job? = null
-    private var timelineVersionCounter = 1L
     private var activeKeepAliveCount = 0
     internal val accounts = AccountOperations({ _uiState.value.settings }, ::persistSettings)
     internal val managedAccess = ManagedRankAccess { request, force ->
@@ -931,7 +894,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         val initialSession = meta?.toMetadataSession()?.let { summary ->
             alreadyLoaded?.applyMetadataFrom(summary) ?: summary
         }
-        val nextTimeline = if (initialSession != null && initialSession.hasLoadedMessages) buildTimeline(initialSession) else null
+        val nextTimeline = if (initialSession != null && initialSession.hasLoadedMessages) timelineProjection.build(initialSession) else null
 
         _drawerState.update { if (it.activeSessionId == id) it else it.copy(activeSessionId = id) }
         _creationStudioState.update { cur ->
@@ -962,7 +925,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                         session to if (meta == null) studioHistory.links(listOf(id)) else emptyMap()
                     }
                     val merged = catalogById[id]?.let { loaded.applyMetadataFrom(it.toMetadataSession()) } ?: loaded
-                    val timeline = buildTimeline(merged, prewarmInitialWindow = true)
+                    val timeline = timelineProjection.build(merged, prewarmInitialWindow = true)
                     withContext(Dispatchers.Main) {
                         if (_uiState.value.activeSessionId != id) return@withContext
                         if (meta == null) {
@@ -2635,7 +2598,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 cur.copy(
                     activeSession = active,
                     activeTimeline = active?.takeIf { it.hasLoadedMessages && it !== cur.activeSession }
-                        ?.let { buildTimeline(it) } ?: cur.activeTimeline,
+                        ?.let { timelineProjection.build(it) } ?: cur.activeTimeline,
                 )
             }
             showToast(when {
@@ -3418,7 +3381,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     "导入期间对话发生变化，已取消合并，请重试"
                 }
             }) { result ->
-                val nextTl = result.active?.let { buildTimeline(it, prewarmInitialWindow = true) }
+                val nextTl = result.active?.let { timelineProjection.build(it, prewarmInitialWindow = true) }
                 val first = studioHistory.importPreview { jobContext.ensureActive() }
                 val links = studioHistory.links(listOfNotNull(result.outcome.focusSessionId))
                 ImportCommitBundle(result, first, db.catalog.count(), nextTl, links)
@@ -3869,31 +3832,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             delay(90L)
             val timelineSnap = _uiState.value.activeTimeline
             withContext(Dispatchers.Default) {
-                if (target == UiStyle.CLASSIC) {
-                    ClassicWebViewIcons.prewarm()
-                }
-                // Pre-warm Markdown AST blocks (including reasoning steps that Classic expands by default)
-                // so the upcoming ChatTimelinePane recomposition hits 100% cache with zero main-thread stall.
-                val msgs = timelineSnap?.messages.orEmpty()
-                if (msgs.isNotEmpty()) {
-                    val startIdx = (msgs.size - 60).coerceAtLeast(0)
-                    for (i in startIdx until msgs.size) {
-                        val msg = msgs[i]
-                        if (msg.role != "user") {
-                            val pres = timelineSnap?.prebuiltPresentations?.get(msg.id) ?: ReplyPresentation.build(msg)
-                            if (pres.answer.isNotEmpty()) {
-                                parseMarkdownBlocksCached(pres.answer)
-                            }
-                            for (step in pres.steps) {
-                                when (step) {
-                                    is ReplyStep.Thought -> if (step.text.isNotEmpty()) parseMarkdownBlocksCached(step.text)
-                                    is ReplyStep.Preamble -> if (step.text.isNotEmpty()) parseMarkdownBlocksCached(step.text)
-                                    else -> Unit
-                                }
-                            }
-                        }
-                    }
-                }
+                timelineProjection.prepareStyle(target, timelineSnap)
             }
             updateSettings { it.copy(uiStyle = target) }
             // Keep overlay up briefly while the cached tree settles so there is never an abrupt gray flash.
@@ -4005,7 +3944,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
         val isTargetActive = makeActive || _uiState.value.activeSessionId == updated.id
         val timeline = if (updated.hasLoadedMessages && isTargetActive) {
-            buildTimeline(updated)
+            timelineProjection.build(updated)
         } else null
 
         val summary = updated.toSummary()
@@ -4079,43 +4018,6 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 activeStreamBaseSeq = nextSeq
             }
         }
-    }
-
-    private fun buildTimeline(session: ChatSession, prewarmInitialWindow: Boolean = false): ActiveTimeline {
-        val version = ++timelineVersionCounter
-        val messages = session.visibleMessages()
-        val versions = session.messageVersions()
-        val stats = ContextCompaction.inspectContextStats(messages, session.compactions, session.compactionsUpdatedAt)
-        val afterMap = LinkedHashMap<String, CompactionSpan>()
-        for (a in stats.activeCompactions) {
-            afterMap.putIfAbsent(a.span.endMessageId, a.span)
-        }
-        val prebuilt = if (prewarmInitialWindow && messages.isNotEmpty()) {
-            val startIdx = (messages.size - PREWARM_HISTORY_WINDOW).coerceAtLeast(0)
-            val map = HashMap<String, ReplyPresentation>((messages.size - startIdx) * 2)
-            for (i in startIdx until messages.size) {
-                val m = messages[i]
-                if (m.role != "user") {
-                    val pres = ReplyPresentation.build(m)
-                    map[m.id] = pres
-                    if (pres.answer.isNotEmpty()) {
-                        parseMarkdownBlocksCached(pres.answer)
-                    }
-                }
-            }
-            map
-        } else {
-            emptyMap()
-        }
-        return ActiveTimeline(
-            sessionId = session.id,
-            version = version,
-            messages = messages,
-            versions = versions,
-            contextStats = stats,
-            compactionAfterMessage = afterMap,
-            prebuiltPresentations = prebuilt,
-        )
     }
 
     private data class ImportCommitBundle(
@@ -5035,6 +4937,5 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     companion object {
         private const val NEW_CHAT_DRAFT_KEY = "__new__"
-        private const val PREWARM_HISTORY_WINDOW = 60
     }
 }

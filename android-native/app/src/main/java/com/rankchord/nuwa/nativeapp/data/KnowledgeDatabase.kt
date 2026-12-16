@@ -19,7 +19,6 @@ import com.rankchord.nuwa.nativeapp.model.StudioPackagePayload
 import com.rankchord.nuwa.nativeapp.model.WorldbookEntry
 import com.rankchord.nuwa.nativeapp.service.KnowledgeRetrieval
 import com.rankchord.nuwa.nativeapp.service.StudioImportPlan
-import com.rankchord.nuwa.nativeapp.service.CharacterCreationService
 import com.rankchord.nuwa.nativeapp.service.MemorySlotPolicy
 import org.json.JSONArray
 
@@ -264,7 +263,7 @@ class KnowledgeDatabase(
         val db = writableDatabase
         db.transaction(exclusive = false) {
             val current = readMemories(db, snapshot.id)[snapshot.id].orEmpty()
-            check(CharacterCreationService.canApplyExtractedMemories(snapshot, current, changes)) {
+            check(MemorySlotPolicy.canApplyExtractedMemories(snapshot, current, changes)) {
                 "角色记忆已变化，请重新提炼"
             }
             val updated = db.update("characters", ContentValues().apply { put("updated_at", System.currentTimeMillis()) },

@@ -170,7 +170,7 @@ class CharacterCreationServiceTest {
         val valid = parse(1, "昵称")
         assertEquals(state.id, valid.single().id)
         fun accepts(entries: List<CharacterMemoryEntry>, change: CharacterMemoryEntry) =
-            CharacterCreationService.canApplyExtractedMemories(card, entries, listOf(change))
+            MemorySlotPolicy.canApplyExtractedMemories(card, entries, listOf(change))
         assertTrue(accepts(memories, valid.single()))
         assertFalse(accepts(memories, valid.single().copy(id = preference.id)))
         assertFalse(accepts(memories, valid.single().copy(characterId = "other")))

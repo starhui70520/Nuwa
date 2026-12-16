@@ -202,7 +202,7 @@ import com.rankchord.nuwa.nativeapp.ui.components.ReplyProcessView
 import com.rankchord.nuwa.nativeapp.ui.components.ThinkingDisplayMode
 import com.rankchord.nuwa.nativeapp.ui.components.SearchSourcesSheet
 import com.rankchord.nuwa.nativeapp.ui.components.SearchSourcesSummaryButton
-import com.rankchord.nuwa.nativeapp.ui.components.DrawerRow
+import com.rankchord.nuwa.nativeapp.viewmodel.DrawerRow
 import com.rankchord.nuwa.nativeapp.ui.components.SessionDrawer
 import com.rankchord.nuwa.nativeapp.ui.components.copyToClipboard
 import com.rankchord.nuwa.nativeapp.ui.theme.LocalNuwaClassicUi

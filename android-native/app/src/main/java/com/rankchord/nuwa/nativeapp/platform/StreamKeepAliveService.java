@@ -5,6 +5,7 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
@@ -13,7 +14,6 @@ import android.os.IBinder;
 import android.os.PowerManager;
 import androidx.core.app.ServiceCompat;
 import androidx.core.content.ContextCompat;
-import com.rankchord.nuwa.nativeapp.MainActivity;
 import com.rankchord.nuwa.nativeapp.R;
 
 /**
@@ -154,10 +154,19 @@ public class StreamKeepAliveService extends Service {
         }
     }
 
+    /** Resolve only our declared launcher. Never replay action, data, or extras from another intent. */
+    static Intent notificationTarget(Context context) {
+        String ownPackage = context.getPackageName();
+        Intent entry = context.getPackageManager().getLaunchIntentForPackage(ownPackage);
+        ComponentName component = entry == null ? null : entry.getComponent();
+        if (component == null || !ownPackage.equals(component.getPackageName())) return null;
+        return new Intent().setComponent(component)
+            .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+    }
+
     private void promoteToForeground() {
-        Intent launchIntent = new Intent(this, MainActivity.class);
-        launchIntent.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
-        PendingIntent contentIntent = PendingIntent.getActivity(
+        Intent launchIntent = notificationTarget(this);
+        PendingIntent contentIntent = launchIntent == null ? null : PendingIntent.getActivity(
             this,
             NOTIFICATION_ID,
             launchIntent,

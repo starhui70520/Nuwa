@@ -2,6 +2,8 @@ package com.rankchord.nuwa.nativeapp.ui.components
 
 import com.rankchord.nuwa.nativeapp.model.AppLocale
 import com.rankchord.nuwa.nativeapp.model.SessionSummary
+import com.rankchord.nuwa.nativeapp.viewmodel.DrawerRow
+import com.rankchord.nuwa.nativeapp.viewmodel.buildDrawerRowsSnapshot
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test

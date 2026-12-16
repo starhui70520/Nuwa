@@ -101,7 +101,7 @@ class CharacterTurnPolicyTest {
         val records = """[{"slot_key":"关系阶段","content":"新的关系[合伙人]","keywords":["关系","伙伴"]}]"""
         val changes = CharacterCreationService.parseMemoryMutationsJson("根据[近期对话]整理如下：\n$records", card.id, all, "s")
         assertEquals(current.id, changes.single().id)
-        assertTrue(CharacterCreationService.canApplyExtractedMemories(card.copy(memories = all), all, changes))
+        assertTrue(MemorySlotPolicy.canApplyExtractedMemories(card.copy(memories = all), all, changes))
         assertNull(MemoryArrayReader.find("$records\n$records"))
         assertNull(MemoryArrayReader.find(records.dropLast(1)))
         assertNull(MemoryArrayReader.find("[".repeat(33) + records + "]".repeat(33)))

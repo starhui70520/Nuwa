@@ -774,30 +774,6 @@ object CharacterCreationService {
         return sb.toString().trim()
     }
 
-    internal fun canApplyExtractedMemories(
-        snapshot: CharacterCard,
-        current: List<CharacterMemoryEntry>,
-        changes: List<CharacterMemoryEntry>,
-    ): Boolean {
-        val byId = current.associateBy { it.id }
-        if (byId != snapshot.memories.associateBy { it.id }) return false
-        val seenIds = HashSet<String>()
-        val slots = mutableListOf<String>()
-        for (change in changes) {
-            if (change.characterId != snapshot.id || !seenIds.add(change.id)) return false
-            val original = byId[change.id]
-            if (original != null && !original.isMutableStateCategory) return false
-            if (original != null && original.slotKey.isNotBlank() && !slotsMatch(original.slotKey, change.slotKey)) return false
-            if (change.slotKey.isNotBlank()) {
-                val owner = MemorySlotPolicy.owner(current, snapshot.id, change.slotKey)
-                if (owner != null && owner.id != change.id) return false
-                if (slots.any { slotsMatch(it, change.slotKey) }) return false
-                slots.add(change.slotKey)
-            }
-        }
-        return true
-    }
-
     internal fun parseMemoryMutationsJson(
         raw: String,
         characterId: String,

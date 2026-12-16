@@ -65,6 +65,8 @@ import androidx.core.view.doOnPreDraw
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewmodel.viewModelFactory
 import com.rankchord.nuwa.nativeapp.model.AppLocale
 import com.rankchord.nuwa.nativeapp.model.ThemeMode
 import com.rankchord.nuwa.nativeapp.model.UiStyle
@@ -74,9 +76,11 @@ import com.rankchord.nuwa.nativeapp.data.NuwaSecretVault
 import com.rankchord.nuwa.nativeapp.platform.PlatformAuthActivity
 import com.rankchord.nuwa.nativeapp.service.ContextCompaction
 import com.rankchord.nuwa.nativeapp.ui.components.AppUpdateDialog
+import com.rankchord.nuwa.nativeapp.ui.components.ClassicWebViewIcons
 import com.rankchord.nuwa.nativeapp.ui.components.ExportActionSheet
 import com.rankchord.nuwa.nativeapp.ui.components.IncomingFileActionSheet
 import com.rankchord.nuwa.nativeapp.ui.components.SelectiveRoundsExportSheet
+import com.rankchord.nuwa.nativeapp.ui.components.parseMarkdownBlocksCached
 import com.rankchord.nuwa.nativeapp.ui.components.trimFaviconMemoryCache
 import com.rankchord.nuwa.nativeapp.ui.components.trimMarkdownMemoryCaches
 import com.rankchord.nuwa.nativeapp.ui.screens.ChatScreen
@@ -92,11 +96,21 @@ import com.rankchord.nuwa.nativeapp.ui.theme.LocalNuwaPalette
 import com.rankchord.nuwa.nativeapp.ui.theme.NuwaBrandLogoImage
 import com.rankchord.nuwa.nativeapp.ui.theme.NuwaNativeTheme
 import com.rankchord.nuwa.nativeapp.viewmodel.ChatViewModel
+import com.rankchord.nuwa.nativeapp.viewmodel.TimelineProjection
 import kotlinx.coroutines.launch
 import java.io.File
 
 class MainActivity : ComponentActivity() {
-    private val viewModel: ChatViewModel by viewModels()
+    private val viewModel: ChatViewModel by viewModels {
+        viewModelFactory {
+            initializer {
+                ChatViewModel(application, TimelineProjection(
+                    warmMarkdown = { parseMarkdownBlocksCached(it) },
+                    warmClassicIcons = { ClassicWebViewIcons.prewarm() },
+                ))
+            }
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
