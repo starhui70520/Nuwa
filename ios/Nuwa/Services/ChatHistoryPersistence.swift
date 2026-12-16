@@ -8,7 +8,69 @@ final class ChatHistoryPersistence {
     /// duplicate copy of every loaded mega-conversation in RAM (prevents 2x memory spike on 4GB devices).
     private var savedRevisions: [UUID: UInt64] = [:]
 
-    func load(legacyURL: URL) throws -> [ChatSession] {
+    enum CatalogDecoding: Int {
+        case serial = 1
+        case paired = 2
+
+        static func preferred(
+            constrainedMemory: Bool = ChatMemoryBudget.isConstrainedDevice,
+            activeProcessors: Int = ProcessInfo.processInfo.activeProcessorCount
+        ) -> CatalogDecoding {
+            constrainedMemory || activeProcessors < 2 ? .serial : .paired
+        }
+    }
+
+    let catalogDecoding: CatalogDecoding
+
+    init(catalogDecoding: CatalogDecoding = .preferred()) {
+        self.catalogDecoding = catalogDecoding
+    }
+
+    /// SQLite and all fallback reads stay on the persistence queue. A worker
+    /// receives only an immutable copy of metadata, never SQLite-owned memory.
+    private struct CatalogRow: Sendable {
+        let key: String?
+        let data: Data?
+
+        func decode(using decoder: JSONDecoder) -> ChatSession? {
+            autoreleasepool {
+                guard let data, let session = try? decoder.decode(ChatSession.self, from: data)
+                else { return nil }
+                return session.metadataOnly
+            }
+        }
+    }
+
+    /// Synchronous, bounded fork/join. Each worker uses its own decoder. Only
+    /// the finished arrays are shared, published under lock, then read in order
+    /// after concurrentPerform rejoins both workers.
+    private final class CatalogBatch: @unchecked Sendable {
+        private let rows: [CatalogRow]
+        private let lock = NSLock()
+        private var finished: [[ChatSession?]] = [[], []]
+
+        init(rows: [CatalogRow]) { self.rows = rows }
+
+        func decode() -> [[ChatSession?]] {
+            DispatchQueue.concurrentPerform(iterations: 2) { worker in
+                let decoder = JSONDecoder()
+                decoder.dateDecodingStrategy = .iso8601
+                let start = worker * rows.count / 2
+                let end = (worker + 1) * rows.count / 2
+                var local: [ChatSession?] = []
+                local.reserveCapacity(end - start)
+                for index in start..<end {
+                    local.append(rows[index].decode(using: decoder))
+                }
+                lock.lock()
+                finished[worker] = local
+                lock.unlock()
+            }
+            return finished
+        }
+    }
+
+    func load(legacyURL: URL, phase: ((String) -> Void)? = nil) throws -> [ChatSession] {
         let db = try Database(url: Self.databaseURL(for: legacyURL))
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
@@ -68,6 +130,7 @@ final class ChatHistoryPersistence {
                     BEGIN DELETE FROM session_catalog WHERE id = \(record).id; END
                     """)
             }
+            phase?("schema")
             let missing = try db.statement("""
                 SELECT s.rowid FROM sessions s LEFT JOIN session_catalog c ON c.id = s.id WHERE c.id IS NULL
                 """) { statement in
@@ -79,6 +142,7 @@ final class ChatHistoryPersistence {
                     rows.append(sqlite3_column_int64(statement, 0))
                 }
             }
+            phase?("catalog_check")
             try db.statement("""
                 INSERT OR REPLACE INTO session_catalog (id, metadata)
                 SELECT id, json_set(json_remove(CAST(payload AS TEXT), '$.messages', '$.compactions', '$.compactionsUpdatedAt', '$.compactionRetry', '$.autoCompact'), '$.messages', json('[]'))
@@ -101,34 +165,66 @@ final class ChatHistoryPersistence {
                 }
             }
         }
+        phase?("catalog_repair")
         var corruptCatalogSkipped = 0
         let loaded: [ChatSession] = try db.statement("SELECT id, metadata FROM session_catalog") { statement in
-            var sessions = [ChatSession]()
-            while true {
-                let result = sqlite3_step(statement)
-                if result == SQLITE_DONE { return sessions }
-                try db.check(result, expecting: SQLITE_ROW)
-                let idText = sqlite3_column_text(statement, 0).map { String(cString: $0) }
-                let decodedSession: ChatSession? = autoreleasepool {
-                    if let bytes = sqlite3_column_blob(statement, 1) {
-                        let data = Data(bytes: bytes, count: Int(sqlite3_column_bytes(statement, 1)))
-                        if let session = try? decoder.decode(ChatSession.self, from: data) {
-                            return session.metadataOnly
-                        }
-                    }
-                    if let idText, let uuid = UUID(uuidString: idText),
-                       let rescued = try? Self.readSession(uuid, from: db) {
-                        return rescued.metadataOnly
-                    }
-                    return nil
-                }
-                if let session = decodedSession {
+            var sessions: [ChatSession] = []
+            var batch: [CatalogRow] = []
+            var batchBytes = 0
+            let maxBytes = 512 * 1024
+            let maxRows = 1_024
+
+            func append(_ session: ChatSession?, key: String?) {
+                if let session {
                     sessions.append(session)
+                } else if let key, let id = UUID(uuidString: key),
+                          let restored = try? Self.readSession(id, from: db) {
+                    sessions.append(restored.metadataOnly)
                 } else {
                     corruptCatalogSkipped += 1
                 }
             }
+
+            func consume() {
+                guard !batch.isEmpty else { return }
+                if batch.count < 256 {
+                    for row in batch { append(row.decode(using: decoder), key: row.key) }
+                } else {
+                    var offset = 0
+                    for chunk in CatalogBatch(rows: batch).decode() {
+                        for session in chunk {
+                            append(session, key: batch[offset].key)
+                            offset += 1
+                        }
+                    }
+                }
+                batch.removeAll(keepingCapacity: true)
+                batchBytes = 0
+            }
+
+            while true {
+                let result = sqlite3_step(statement)
+                if result == SQLITE_DONE {
+                    consume()
+                    return sessions
+                }
+                try db.check(result, expecting: SQLITE_ROW)
+                let count = Int(sqlite3_column_bytes(statement, 1))
+                if batchBytes + count > maxBytes { consume() }
+                let row = CatalogRow(
+                    key: sqlite3_column_text(statement, 0).map { String(cString: $0) },
+                    data: sqlite3_column_blob(statement, 1).map { Data(bytes: $0, count: count) }
+                )
+                if catalogDecoding == .serial || count >= maxBytes {
+                    append(row.decode(using: decoder), key: row.key)
+                } else {
+                    batch.append(row)
+                    batchBytes += count
+                    if batch.count >= maxRows { consume() }
+                }
+            }
         }
+        phase?("catalog_read_decode")
         if corruptCatalogSkipped > 0 {
             let skipped = corruptCatalogSkipped
             Task { @MainActor in
@@ -140,6 +236,7 @@ final class ChatHistoryPersistence {
         // Avoid materializing a second full (UUID, ChatSession) tuple array on launch.
         savedMetadata = Dictionary(loaded.lazy.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         savedRevisions = [:]
+        phase?("metadata_cache")
         return loaded
     }
 

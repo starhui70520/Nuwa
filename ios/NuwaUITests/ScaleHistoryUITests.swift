@@ -14,10 +14,23 @@ final class ScaleHistoryUITests: XCTestCase {
             if reopening { app.launchArguments.append("-NUWA_SCALE_REOPEN") }
             let start = ProcessInfo.processInfo.systemUptime
             app.launch()
+            let launched = ProcessInfo.processInfo.systemUptime
             let welcome = app.otherElements["nuwa.welcome.container"]
             XCTAssertTrue(welcome.waitForExistence(timeout: reopening ? 90 : 480),
                           "History must finish seeding or cold loading all 300,000 rows")
             let ready = ProcessInfo.processInfo.systemUptime
+            let timing = app.staticTexts["nuwa.scale.startup"]
+            XCTAssertTrue(timing.waitForExistence(timeout: 5), "Missing app-side startup measurements")
+            let values = timing.label.split(separator: " ")
+            guard values.count > 2, let queuedAt = Int(values[0]), let publishedAt = Int(values[1]) else {
+                return XCTFail("Invalid scale startup measurements")
+            }
+            let phases = values.dropFirst(2).joined(separator: " ")
+            // Launch and UI waiting partition the same window as the in-app phases.
+            // Never add the two breakdowns together.
+            let runner = "launch_ms=\(Int((launched - start) * 1000)) welcome_wait_ms=\(Int((ready - launched) * 1000))"
+            let appPhases = "before_queue_ms=\(queuedAt - Int(start * 1000)) \(phases) " +
+                "after_publish_ms=\(Int(ready * 1000) - publishedAt)"
 
             let drawer = app.buttons["nuwa.header.drawerButton"]
             XCTAssertTrue(drawer.waitForExistence(timeout: 10))
@@ -58,7 +71,7 @@ final class ScaleHistoryUITests: XCTestCase {
             print("[NUWA_SCALE] reopen=\(reopening) catalog=300000 messages=300000 " +
                   "ready_ms=\(Int((ready - start) * 1000)) search_ui_ms=\(Int((found - typed) * 1000)) " +
                   "open_ui_ms=\(Int((opened - found) * 1000)) title_hits=300000 " +
-                  "title_search_ms=\(Int((titleFound - titleTyped) * 1000))")
+                  "title_search_ms=\(Int((titleFound - titleTyped) * 1000)) \(runner) \(appPhases)")
             app.terminate()
         }
     }

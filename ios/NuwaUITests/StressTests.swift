@@ -623,10 +623,26 @@ final class StressTests: XCTestCase {
 
     private func closeSettingsAndDrawer(drawerButton: XCUIElement) {
         let closeBtn = app.buttons["nuwa.settings.closeButton"]
-        if closeBtn.waitForExistence(timeout: 3) && closeBtn.isHittable {
-            closeBtn.tap()
-        }
+        XCTAssertTrue(waitForVisibleButton(closeBtn), "Settings close button did not become interactive")
+        closeBtn.tap()
+        assertDismissed(closeBtn, "Settings sheet did not close")
         closeDrawerIfOpen(drawerButton: drawerButton)
+    }
+
+    private func assertDismissed(_ element: XCUIElement, _ message: String) {
+        // Once dismissal starts, the accessibility element can disappear between
+        // any two queries. Only test existence here, never its frame or hit point.
+        let gone = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: element)
+        XCTAssertEqual(XCTWaiter.wait(for: [gone], timeout: 8), .completed, message)
+    }
+
+    private func waitForVisibleButton(_ element: XCUIElement) -> Bool {
+        let deadline = ProcessInfo.processInfo.systemUptime + 8
+        repeat {
+            if isOnScreenAndHittable(element) { return true }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        } while ProcessInfo.processInfo.systemUptime < deadline
+        return false
     }
 
     private func selectSettingsDropdown(rowIdentifier: String, optionId: String) {
@@ -666,26 +682,21 @@ final class StressTests: XCTestCase {
         }
         XCTAssertTrue(drawerButton.waitForExistence(timeout: 8), "Drawer button missing (\(context))")
         drawerButton.tap()
-        _ = settingsBtn.waitForExistence(timeout: 6)
-        RunLoop.current.run(until: Date().addingTimeInterval(0.3))
+        XCTAssertTrue(waitForVisibleButton(settingsBtn), "Drawer failed to open (\(context))")
     }
 
     private func closeDrawerIfOpen(drawerButton: XCUIElement) {
         let settingsBtn = app.buttons["nuwa.drawer.settingsButton"]
-        guard settingsBtn.waitForExistence(timeout: 2) && isOnScreenFrame(settingsBtn) else { return }
-        if isOnScreenAndHittable(drawerButton) {
-            drawerButton.tap()
-        } else {
-            let rightEdge = app.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.5))
-            rightEdge.tap()
+        if settingsBtn.waitForExistence(timeout: 3) {
+            if isOnScreenAndHittable(drawerButton) {
+                drawerButton.tap()
+            } else {
+                let rightEdge = app.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.5))
+                rightEdge.tap()
+            }
         }
-        // Poll pure frame geometry while sliding out so iOS 26 XCTest never throws
-        // "Activation point invalid" on a mid-animation partially clipped button.
-        let deadline = Date().addingTimeInterval(4)
-        while isOnScreenFrame(settingsBtn) && Date() < deadline {
-            RunLoop.current.run(until: Date().addingTimeInterval(0.15))
-        }
-        RunLoop.current.run(until: Date().addingTimeInterval(0.45))
+        assertDismissed(settingsBtn, "Drawer remained accessible after dismissal")
+        XCTAssertTrue(waitForVisibleButton(drawerButton), "Chat header did not become interactive after closing the drawer")
     }
 
     private func composerInputElement() -> XCUIElement {

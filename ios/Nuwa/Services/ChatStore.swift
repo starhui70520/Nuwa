@@ -618,6 +618,7 @@ final class ChatStore: ObservableObject {
     @Published private(set) var pendingJumpQuery: String?
     @Published private(set) var pendingJumpToken: Int = 0
     @Published private(set) var historyLoaded = false
+    private(set) var scaleStartupReport: String?
     @Published private(set) var historyLoadFailed = false
 
     /// Wired by `ChatView` so settled assistant replies auto-speak when `!settings.ttsMuted`.
@@ -5006,22 +5007,38 @@ final class ChatStore: ObservableObject {
             return
         }
         let targetURL = Self.storageURL
+        let scaleTrace = ScaleHistoryFixture.storeURL == nil ? nil : ScaleStartupTrace()
         Self.persistenceQueue.async { [weak self] in
+            var trace = scaleTrace
+            trace?.finish("queue")
             let history = Result { () -> ([ChatSession], SessionListSnapshot, Set<UUID>, [HistoryCleanup]) in
-                if ScaleHistoryFixture.storeURL != nil { try ScaleHistoryFixture.prepareIfNeeded(at: targetURL) }
-                let readySessions = try Self.persistence.load(legacyURL: targetURL)
+                let readySessions: [ChatSession]
+                if scaleTrace != nil {
+                    trace?.catalogWorkers = Self.persistence.catalogDecoding.rawValue
+                    try ScaleHistoryFixture.prepareIfNeeded(at: targetURL) { trace?.finish($0) }
+                    readySessions = try Self.persistence.load(legacyURL: targetURL) { trace?.finish($0) }
+                } else {
+                    readySessions = try Self.persistence.load(legacyURL: targetURL)
+                }
                 if ScaleHistoryFixture.storeURL != nil, readySessions.count != ScaleHistoryFixture.sessionCount {
                     throw CocoaError(.fileReadCorruptFile)
                 }
                 let listSnapshot = SessionListStore.buildSnapshot(from: readySessions)
+                trace?.finish("list_snapshot")
                 var loadedIds = Set<UUID>()
                 for s in readySessions where s.hasLoadedMessages {
                     loadedIds.insert(s.id)
                 }
-                return (readySessions, listSnapshot, loadedIds, try Self.persistence.pendingCleanup(legacyURL: targetURL))
+                trace?.finish("loaded_ids")
+                let pending = try Self.persistence.pendingCleanup(legacyURL: targetURL)
+                trace?.finish("cleanup_read")
+                return (readySessions, listSnapshot, loadedIds, pending)
             }
+            let queuedTrace = trace
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                var trace = queuedTrace
+                trace?.finish("main_queue")
                 switch history {
                 case .success(let (readySessions, listSnapshot, loadedIds, pending)):
                     self.sessions = readySessions
@@ -5032,6 +5049,10 @@ final class ChatStore: ObservableObject {
                     for work in pending { self.studioStore.forgetSessions(work.sessionIDs) }
                     await self.retryHistoryCleanup()
                     self.listStore.applySnapshot(listSnapshot)
+                    if var trace {
+                        trace.finish("publish")
+                        self.scaleStartupReport = trace.summary
+                    }
                     self.historyLoaded = true
                     if ScaleHistoryFixture.storeURL != nil { return }
                     self.consumePendingAutoImports()

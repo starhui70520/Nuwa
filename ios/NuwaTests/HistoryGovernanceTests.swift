@@ -23,6 +23,55 @@ final class HistoryGovernanceTests: XCTestCase {
               sqlite3_exec(db, statement, nil, nil, nil) == SQLITE_OK else { throw CocoaError(.fileWriteUnknown) }
     }
 
+    func testCatalogLimitsWorkersOnConstrainedDevices() {
+        typealias Mode = ChatHistoryPersistence.CatalogDecoding
+        for processors in [0, 1, 2, 8] {
+            XCTAssertEqual(Mode.preferred(constrainedMemory: true, activeProcessors: processors), .serial)
+        }
+        XCTAssertEqual(Mode.preferred(constrainedMemory: false, activeProcessors: 1), .serial)
+        XCTAssertEqual(Mode.preferred(constrainedMemory: false, activeProcessors: 2), .paired)
+        XCTAssertEqual(Mode.preferred(constrainedMemory: false, activeProcessors: 32), .paired)
+    }
+
+    func testCatalogPreservesOrderAndRecoversBadMetadataAcrossBatches() throws {
+        let date = Date(timeIntervalSince1970: 1_770_000_000)
+        var sessions: [ChatSession] = []
+        for i in 0..<2_057 {
+            let title = i == 2_049 ? String(repeating: "a", count: 530_000) : "索引 🌱\u{0} \(i)"
+            var item = ChatSession(title: title, createdAt: date, updatedAt: date, isPinned: i.isMultiple(of: 37))
+            if i.isMultiple(of: 512) {
+                item.messages = [ChatMessage(role: .user, content: "row \(i)", createdAt: date)]
+                item.ensureTreeNormalized()
+            }
+            sessions.append(item)
+        }
+        let writer = ChatHistoryPersistence()
+        _ = try writer.load(legacyURL: historyURL)
+        try writer.save(sessions, revisions: [:], legacyURL: historyURL)
+        let db = historyURL.deletingPathExtension().appendingPathExtension("sqlite3")
+        let expected = sessions.map(\.metadataOnly)
+        func checkBothReaders(_ expected: [ChatSession]) throws {
+            for mode in [ChatHistoryPersistence.CatalogDecoding.serial, .paired] {
+                let reader = ChatHistoryPersistence(catalogDecoding: mode)
+                let actual = try reader.load(legacyURL: historyURL)
+                guard actual.count == expected.count else { return XCTFail("Incorrect catalog count: \(mode)") }
+                for i in expected.indices where expected[i] != actual[i] {
+                    return XCTFail("Unexpected metadata or order at catalog offset \(i): \(mode)")
+                }
+            }
+        }
+        try checkBothReaders(expected)
+        for index in [0, 511, 512, 1_023, 1_024, 2_047, 2_048, 2_049, 2_056] {
+            let id = sessions[index].id.uuidString
+            try sql("UPDATE session_catalog SET metadata=x'00ff' WHERE id='\(id)'", at: db)
+        }
+        try checkBothReaders(expected)
+        let bad = sessions[512].id.uuidString
+        try sql("UPDATE sessions SET payload=x'ff' WHERE id='\(bad)'", at: db)
+        try sql("INSERT INTO session_catalog (id, metadata) VALUES ('\(bad)',x'ff')", at: db)
+        try checkBothReaders(expected.filter { $0.id != sessions[512].id })
+    }
+
     func testStudioStatementFailureRollsBackEntitiesAndIndexThenRetryIsIdempotent() throws {
         let url = root.appendingPathComponent("studio.db")
         let db = KnowledgeDatabase(url: url)

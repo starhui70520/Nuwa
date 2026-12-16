@@ -1287,6 +1287,12 @@ struct ChatView: View {
                     .font(NuwaFont.sized(19, weight: .semibold, scale: fontScale))
                     .foregroundStyle(Color.nuwaLabelPrimary)
                     .multilineTextAlignment(.center)
+                if let report = chatStore.scaleStartupReport {
+                    Text(verbatim: "Scale run")
+                        .font(.caption)
+                        .accessibilityIdentifier("nuwa.scale.startup")
+                        .accessibilityLabel(Text(verbatim: report))
+                }
             }
             Spacer()
         }

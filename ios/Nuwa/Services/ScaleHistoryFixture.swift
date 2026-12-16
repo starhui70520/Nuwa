@@ -1,6 +1,32 @@
 import Foundation
 import SQLite3
 
+/// Monotonic phase boundaries for the isolated scale fixture. The app and its
+/// UI-test runner share device uptime, so the runner can measure launch overhead
+/// without treating it as part of SQLite loading.
+struct ScaleStartupTrace: Sendable {
+    private let enqueuedAt: Int
+    private var last: Int
+    private var phases: [String] = []
+    var catalogWorkers = 1
+
+    init() {
+        let now = Int(ProcessInfo.processInfo.systemUptime * 1000)
+        enqueuedAt = now
+        last = now
+    }
+
+    mutating func finish(_ phase: String) {
+        let now = Int(ProcessInfo.processInfo.systemUptime * 1000)
+        phases.append("\(phase)_ms=\(now - last)")
+        last = now
+    }
+
+    var summary: String {
+        (["\(enqueuedAt)", "\(last)"] + phases + ["catalog_workers=\(catalogWorkers)"]).joined(separator: " ")
+    }
+}
+
 /// Each XCUITest run has an isolated directory. A cold launch uses the same UUID.
 enum ScaleHistoryFixture {
     static let storeURL: URL? = {
@@ -21,7 +47,7 @@ enum ScaleHistoryFixture {
 
     /// 297,000 title-only records + 3,000 complete conversations (300,000 messages).
     /// The latter are distributed across the whole catalog, not concentrated at the head.
-    static func prepareIfNeeded(at url: URL) throws {
+    static func prepareIfNeeded(at url: URL, phase: ((String) -> Void)? = nil) throws {
         guard url == storeURL else { throw CocoaError(.fileWriteNoPermission) }
         let main = url.deletingPathExtension().appendingPathExtension("sqlite3")
         let start = ProcessInfo.processInfo.systemUptime
@@ -32,7 +58,9 @@ enum ScaleHistoryFixture {
             try seed(at: url)
             print("[NUWA_SCALE] seed_ms=\(Int((ProcessInfo.processInfo.systemUptime - start) * 1000))")
         }
+        phase?("seed")
         try verifyCounts(main: main)
+        phase?("verify")
     }
 
     private static func seed(at url: URL) throws {
