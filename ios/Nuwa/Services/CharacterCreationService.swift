@@ -711,20 +711,34 @@ enum CharacterCreationService {
         )
     }
 
-    /// Tier-2 AI Vision fallback: extracts character card fields from a plain screenshot image via active multimodal model.
+    /// Requires the one-shot approval to remain valid across upload, recognition and result delivery.
     static func extractCharacterCardFromImage(
         config: CharacterLLMConfig,
-        imageAttachment: FileAttachment
+        image: Data,
+        validate: CharacterCardImporter.Validate,
+        upload: @Sendable (FileAttachment, AttachmentRequestContext, String) async throws -> String = {
+            try await AIClient.uploadStoredFile($0, context: $1, secret: $2)
+        },
+        recognize: @Sendable (AIClient.StreamParams) async throws -> String = {
+            try await CharacterCreationService.collectSingleShotText($0)
+        }
     ) async throws -> ImportedCharacterDraft? {
+        try await validate()
         guard config.hasActiveCredential else { return nil }
-        var attachment = imageAttachment
+        let (saved, _) = try AttachmentStore.saveLocally(data: image, originalName: "character.png", isImage: true)
+        defer {
+            if let url = AttachmentStore.localURL(for: saved) { try? FileManager.default.removeItem(at: url) }
+        }
+        var attachment = saved
 
         // Anthropic / DeepSeek Account require uploading via /files first to obtain `serverId`.
         let context = AttachmentRequestContext(apiProtocol: config.apiProtocol, useAccount: config.useAccount,
                                                baseURL: config.baseUrl, secret: config.secret, model: config.modelNonThinking)
         if (config.useAccount || config.apiProtocol == .anthropic),
            !AIClient.isServerIdUsable(attachment.serverId, scope: attachment.serverIdScope, currentScope: context.scope) {
-            attachment.serverId = try await AIClient.uploadStoredFile(attachment, context: context, secret: config.secret)
+            try await validate()
+            attachment.serverId = try await upload(attachment, context, config.secret)
+            try await validate()
             attachment.serverIdScope = context.scope
         }
 
@@ -750,7 +764,9 @@ enum CharacterCreationService {
         )
         params.openAIForceInlineFallback = true
 
-        let raw = try await collectSingleShotText(params)
+        try await validate()
+        let raw = try await recognize(params)
+        try await validate()
         return CharacterCardImageCodec.parseAiVisionCardJson(raw)
     }
 

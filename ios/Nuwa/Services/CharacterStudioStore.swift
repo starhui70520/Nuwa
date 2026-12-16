@@ -647,7 +647,7 @@ final class CharacterStudioStore: ObservableObject {
         }
     }
 
-    // MARK: - Avatars & Two-Tier Character Card Import
+    // MARK: - Avatars
 
     nonisolated static func saveAvatarImageData(_ data: Data) -> String? {
         guard !data.isEmpty else { return nil }
@@ -665,86 +665,6 @@ final class CharacterStudioStore: ObservableObject {
             }
         }
         return nil
-    }
-
-    func importCharacterCard(
-        from url: URL,
-        settings: SettingsStore,
-        onProgress: @escaping @MainActor (String) -> Void,
-        onComplete: @escaping @MainActor (CharacterCardImportOutcome) -> Void
-    ) {
-        let llmConfig = CharacterLLMConfig.from(settings)
-        Task.detached(priority: .userInitiated) {
-            let accessed = url.startAccessingSecurityScopedResource()
-            defer { if accessed { url.stopAccessingSecurityScopedResource() } }
-
-            guard let data = try? Data(contentsOf: url, options: [.mappedIfSafe]), !data.isEmpty else {
-                await MainActor.run { onComplete(.failure("无法读取所选文件，请重试")) }
-                return
-            }
-
-            // Tier 1A: Lossless PNG V1/V2/V3 metadata chunk scan (O(1) extra RAM)
-            if CharacterCardImageCodec.isPngBytes(data) {
-                await MainActor.run { onProgress("正在检测 PNG 角色卡无损元数据…") }
-                if let draft = CharacterCardImageCodec.parsePngCardBytes(data) {
-                    let avatarPath = Self.saveAvatarImageData(data)
-                    await MainActor.run { onComplete(.success(draft: draft, savedAvatarPath: avatarPath, candidateAvatarPath: nil)) }
-                    return
-                }
-            }
-
-            // Tier 1B: `.charx` (ZIP V3) card archive
-            if CharacterCardImageCodec.isZipBytes(data) {
-                await MainActor.run { onProgress("正在解析 CHARX 角色卡包…") }
-                if let draft = CharacterCardImageCodec.parseCharxBytes(data) {
-                    let avatarPath = draft.avatarImageBytes.flatMap { Self.saveAvatarImageData($0) }
-                    await MainActor.run { onComplete(.success(draft: draft, savedAvatarPath: avatarPath, candidateAvatarPath: nil)) }
-                    return
-                }
-            }
-
-            // Tier 1C: Plain JSON character card
-            if let rawStr = String(data: data, encoding: .utf8),
-               let draft = CharacterCardImageCodec.parseCharacterCardJson(rawStr) {
-                await MainActor.run { onComplete(.success(draft: draft, savedAvatarPath: nil, candidateAvatarPath: nil)) }
-                return
-            }
-
-            // Tier 2: AI Vision fallback for plain text screenshots / metadata-stripped JPG/PNG/WebP
-            let ext = url.pathExtension.lowercased()
-            let looksLikeImage = ["png", "jpg", "jpeg", "webp", "heic"].contains(ext) || UIImage(data: data) != nil
-            guard looksLikeImage else {
-                await MainActor.run { onComplete(.failure("未识别到有效的 PNG / CHARX / JSON 角色卡或图片内容")) }
-                return
-            }
-
-            guard llmConfig.hasActiveCredential else {
-                await MainActor.run { onComplete(.failure("该图片不含内嵌角色卡数据；如需 AI 识图提取人设文字，请先在设置中登录账号或配置 API Key")) }
-                return
-            }
-
-            await MainActor.run { onProgress("未检测到内嵌卡片，正在使用 AI 识图整理角色设定…") }
-            do {
-                let (savedAtt, _) = try AttachmentStore.saveLocally(data: data, originalName: url.lastPathComponent, isImage: true)
-                // This file was created only for the current vision request.
-                defer {
-                    if let temporary = AttachmentStore.localURL(for: savedAtt) {
-                        try? FileManager.default.removeItem(at: temporary)
-                    }
-                }
-                if let draft = try await CharacterCreationService.extractCharacterCardFromImage(
-                    config: llmConfig,
-                    imageAttachment: savedAtt
-                ) {
-                    let candidateAvatar = Self.saveAvatarImageData(data)
-                    await MainActor.run { onComplete(.success(draft: draft, savedAvatarPath: nil, candidateAvatarPath: candidateAvatar)) }
-                } else {
-                    await MainActor.run { onComplete(.failure("未从图片中识别出有效的角色人设文字，请换一张清晰截图重试")) }
-                }
-            } catch {
-                await MainActor.run { onComplete(.failure("AI 识图失败：\(error.localizedDescription)")) }
-            }
-        }
     }
 
     // MARK: - Studio Package / Full Backup Export & Import

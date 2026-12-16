@@ -235,6 +235,15 @@ final class CharacterStudioTests: XCTestCase {
         XCTAssertEqual(charxDraft?.name, "星野凛")
         XCTAssertEqual(charxDraft?.sourceKind, .charxV3)
 
+        #if canImport(UIKit)
+        for bytes in [png, charxData, Data(v3Json.utf8)] {
+            guard case .local(let value, _) = CharacterCardSource.inspect(bytes) else {
+                return XCTFail("An embedded card must stay on the local path")
+            }
+            XCTAssertEqual(value.name, "星野凛")
+        }
+        #endif
+
         // Studio Full Backup JSON round-trip & Chat-Backup Guard
         let card = CharacterCard(
             id: "c-rt",

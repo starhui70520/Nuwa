@@ -517,9 +517,10 @@ struct CharacterStudioSheet: View {
     // Two-Tier Card Import State
     @State private var showAvatarPicker: Bool = false
     @State private var showCardImporter: Bool = false
-    @State private var cardImportRunning: Bool = false
+    @State private var cardPickerOwner: UUID?
+    @StateObject private var cardImporter = CharacterCardImporter()
+    private var cardImportRunning: Bool { cardImporter.isBusy }
     @State private var savingCard = false
-    @State private var cardImportProgress: String = ""
     @State private var cardImportNotice: String? = nil
     @State private var cardImportError: String? = nil
     @State private var candidateScreenshotAvatarPath: String? = nil
@@ -584,7 +585,20 @@ struct CharacterStudioSheet: View {
                 isCreatingNew = true
             }
         }
-        .onDisappear { if !savingCard { discardUncommittedAvatars() } }
+        .onDisappear {
+            cardImporter.cancel()
+            if !savingCard { discardUncommittedAvatars() }
+        }
+        .nuwaOnChange(of: settings.providerGeneration) { _ in
+            guard cardImporter.isBusy else { return }
+            cardImporter.cancel()
+            cardImportError = "账号或渠道已变更，请重新选择角色卡。"
+        }
+        .nuwaOnChange(of: cardEditorState) { _ in
+            guard cardImporter.isBusy else { return }
+            cardImporter.cancel()
+            cardImportError = "角色资料已修改，本次导入已取消。"
+        }
         .sheet(isPresented: $showAvatarPicker) {
             NuwaLegacyPhotoPicker(selectionLimit: 1) {
                 let expected = avatarDraft
@@ -607,7 +621,8 @@ struct CharacterStudioSheet: View {
                 ) { result in
                     switch result {
                     case .success(let urls):
-                        guard let url = urls.first else { return }
+                        guard inEditorMode, cardPickerOwner == avatarDraft, let url = urls.first else { return }
+                        cardPickerOwner = nil
                         triggerCardImport(url)
                     case .failure(let err):
                         cardImportError = "选择文件失败：\(err.localizedDescription)"
@@ -621,6 +636,7 @@ struct CharacterStudioSheet: View {
             Button("取消", role: .cancel) { confirmDeleteCharacter = nil }
             Button("删除", role: .destructive) {
                 if let target = confirmDeleteCharacter {
+                    discardUncommittedAvatars()
                     onDeleteCharacter(target.id)
                     if editingCardId == target.id {
                         if initialEditingCharacter != nil {
@@ -793,7 +809,10 @@ struct CharacterStudioSheet: View {
     private var editorHeader: some View {
         HStack(spacing: 10) {
             if initialEditingCharacter != nil || createNewImmediately {
-                Button(action: onDismiss) {
+                Button(action: {
+                    discardUncommittedAvatars()
+                    onDismiss()
+                }) {
                     Image(systemName: "xmark")
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(Color.nuwaLabelPrimary)
@@ -804,6 +823,7 @@ struct CharacterStudioSheet: View {
                 .accessibilityIdentifier("nuwa.characterStudio.closeButton")
             } else {
                 Button {
+                    discardUncommittedAvatars()
                     isCreatingNew = false
                     editingCardId = nil
                 } label: {
@@ -895,18 +915,21 @@ struct CharacterStudioSheet: View {
                         Text("从图片 / 角色卡快速填入")
                             .font(NuwaFont.controlMedium(fontScale))
                             .foregroundStyle(Color.nuwaLabelPrimary)
-                        Text("支持 PNG / JSON / CHARX 角色卡或人设截图 AI 识图")
+                        Text("PNG / JSON / CHARX 优先在本机解析，AI 识图需单独确认")
                             .font(NuwaFont.badge(fontScale))
                             .foregroundStyle(Color.nuwaLabelSecondary)
                     }
                     Spacer(minLength: 4)
                     Button {
+                        cardPickerOwner = avatarDraft
                         showCardImporter = true
                     } label: {
                         HStack(spacing: 5) {
-                            if cardImportRunning {
+                            if cardImporter.confirmation != nil {
+                                Text("待确认")
+                            } else if cardImportRunning {
                                 ProgressView().controlSize(.mini)
-                                Text("识别中…")
+                                Text("处理中…")
                             } else {
                                 Image(systemName: "sparkles")
                                     .font(.system(size: 12, weight: .semibold))
@@ -922,10 +945,17 @@ struct CharacterStudioSheet: View {
                     .disabled(cardImportRunning)
                 }
 
-                if cardImportRunning && !cardImportProgress.isEmpty {
-                    Text(cardImportProgress)
-                        .font(NuwaFont.badge(fontScale))
-                        .foregroundStyle(Color.nuwaBrandText)
+                if let confirmation = cardImporter.confirmation {
+                    cardVisionConfirmation(confirmation)
+                } else if cardImportRunning {
+                    HStack(spacing: 10) {
+                        Text(cardImporter.progress)
+                            .font(NuwaFont.badge(fontScale))
+                            .foregroundStyle(Color.nuwaBrandText)
+                        Spacer(minLength: 0)
+                        Button("取消") { cardImporter.cancel() }
+                            .font(NuwaFont.controlMedium(fontScale))
+                    }
                 }
 
                 if let notice = cardImportNotice {
@@ -1175,6 +1205,8 @@ struct CharacterStudioSheet: View {
     }
 
     private func discardUncommittedAvatars() {
+        cardPickerOwner = nil
+        cardImporter.cancel()
         avatarDraft = UUID()
         studioStore.discardStagedAvatars(Array(stagedAvatars))
         stagedAvatars.removeAll()
@@ -1216,48 +1248,71 @@ struct CharacterStudioSheet: View {
         includeImportedLoreOnSave = true
     }
 
+    private var cardEditorState: CharacterCardImporter.EditorState {
+        .init(id: avatarDraft, fields: [
+            draftId, draftName, draftAliases, draftPersona, draftGreeting, draftAvatarUri ?? ""
+        ])
+    }
+
+    private var cardEditor: CharacterCardImporter.Editor {
+        .init(state: { cardEditorState }, apply: { receiveCard($0) },
+              discard: { studioStore.discardStagedAvatars([$0]) })
+    }
+
     private func triggerCardImport(_ url: URL) {
-        cardImportRunning = true
-        cardImportProgress = "正在读取并解析角色卡…"
-        clearImportNotices()
-        let expected = avatarDraft
-        studioStore.importCharacterCard(
-            from: url,
-            settings: settings,
-            onProgress: { cardImportProgress = $0 },
-            onComplete: { outcome in
-                cardImportRunning = false
-                cardImportProgress = ""
-                switch outcome {
-                case .success(let d, let savedAvatar, let candidateAvatar):
-                    guard expected == avatarDraft else {
-                        studioStore.discardStagedAvatars([savedAvatar, candidateAvatar])
-                        return
-                    }
-                    stagedAvatars.formUnion([savedAvatar, candidateAvatar].compactMap { $0 })
-                    if !d.name.isEmpty { draftName = d.name }
-                    if !d.aliases.isEmpty { draftAliases = d.aliases.joined(separator: "、") }
-                    if !d.persona.isEmpty { draftPersona = d.persona }
-                    if !d.openingGreeting.isEmpty { draftGreeting = d.openingGreeting }
-                    if let savedAvatar, !savedAvatar.isEmpty {
-                        draftAvatarUri = savedAvatar
-                    } else if let candidateAvatar, !candidateAvatar.isEmpty {
-                        candidateScreenshotAvatarPath = candidateAvatar
-                    }
-                    var alts: [String] = []
-                    if !d.openingGreeting.isEmpty { alts.append(d.openingGreeting) }
-                    for g in d.alternateGreetings where !alts.contains(g) { alts.append(g) }
-                    importedAltGreetings = alts
-                    importedEmbeddedLore = d.embeddedWorldbook
-                    importedLoreName = d.worldbookName
-                    includeImportedLoreOnSave = !d.embeddedWorldbook.isEmpty
-                    let loreSuffix = d.embeddedWorldbook.isEmpty ? "" : " · 含 \(d.embeddedWorldbook.count) 条内嵌世界书"
-                    cardImportNotice = "已导入：\(d.sourceKind.label)\(loreSuffix)，核对后点右上角保存"
-                case .failure(let msg):
-                    cardImportError = msg
+        cardImportError = nil
+        cardImportNotice = nil
+        cardImporter.select(url, settings: settings, editor: cardEditor)
+    }
+
+    private func cardVisionConfirmation(_ prompt: CharacterCardImporter.Confirmation) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("允许本次 AI 识图？")
+                .font(NuwaFont.controlMedium(fontScale))
+            Text(verbatim: prompt.disclosure)
+                .font(NuwaFont.badge(fontScale))
+                .foregroundStyle(Color.nuwaLabelSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 16) {
+                Button("取消") { cardImporter.cancel() }
+                Spacer(minLength: 4)
+                Button("仅本次发送并识别") {
+                    cardImporter.approve(prompt.id, settings: settings, editor: cardEditor)
                 }
+                .foregroundStyle(Color.nuwaBrandText)
+                .accessibilityIdentifier("nuwa.characterStudio.confirmVision")
             }
-        )
+            .font(NuwaFont.controlMedium(fontScale))
+        }
+        .padding(.vertical, 6)
+    }
+
+    private func receiveCard(_ outcome: CharacterCardImportOutcome) {
+        switch outcome {
+        case .success(let d, let savedAvatar, let candidateAvatar):
+            clearImportNotices()
+            stagedAvatars.formUnion([savedAvatar, candidateAvatar].compactMap { $0 })
+            if !d.name.isEmpty { draftName = d.name }
+            if !d.aliases.isEmpty { draftAliases = d.aliases.joined(separator: "、") }
+            if !d.persona.isEmpty { draftPersona = d.persona }
+            if !d.openingGreeting.isEmpty { draftGreeting = d.openingGreeting }
+            if let savedAvatar, !savedAvatar.isEmpty {
+                draftAvatarUri = savedAvatar
+            } else if let candidateAvatar, !candidateAvatar.isEmpty {
+                candidateScreenshotAvatarPath = candidateAvatar
+            }
+            var alts: [String] = []
+            if !d.openingGreeting.isEmpty { alts.append(d.openingGreeting) }
+            for g in d.alternateGreetings where !alts.contains(g) { alts.append(g) }
+            importedAltGreetings = alts
+            importedEmbeddedLore = d.embeddedWorldbook
+            importedLoreName = d.worldbookName
+            includeImportedLoreOnSave = !d.embeddedWorldbook.isEmpty
+            let loreSuffix = d.embeddedWorldbook.isEmpty ? "" : " · 含 \(d.embeddedWorldbook.count) 条内嵌世界书"
+            cardImportNotice = "已导入：\(d.sourceKind.label)\(loreSuffix)，核对后点右上角保存"
+        case .failure(let msg):
+            cardImportError = msg
+        }
     }
 
     private func addMemoryEntry() {
