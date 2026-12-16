@@ -99,6 +99,41 @@ final class ArchiveZip64Tests: XCTestCase {
         XCTAssertTrue(repeated.changed.isEmpty)
     }
 
+    func testArchiveDatesAreBoundedAndPreserveFractionOffsetAndInvalidFallback() {
+        let dates = DeepSeekZipImporter.ArchiveDateParser()
+        let utc = dates.parse("2024-10-27T03:33:20Z")
+        let fraction = dates.parse("2024-10-27T03:33:20.125Z")
+        XCTAssertEqual(fraction.timeIntervalSince(utc), 0.125, accuracy: 0.0001)
+        XCTAssertEqual(dates.parse("2024-10-27T11:33:20.125+08:00"), fraction)
+        XCTAssertEqual(dates.parse("2024-10-27T03:33:20+08:00").timeIntervalSince(utc), -28_800)
+        XCTAssertEqual(dates.parse("2024-10-27T03:33:20.125Z"), fraction)
+        XCTAssertEqual(dates.cachedDateCount, 4)
+        let start = Date()
+        let fallback = [dates.parse("invalid"), dates.parse(nil), dates.parse("invalid")]
+        let end = Date()
+        XCTAssertTrue(fallback.allSatisfy { start <= $0 && $0 <= end })
+        XCTAssertEqual(dates.cachedDateCount, 4)
+        for n in 0..<300 {
+            _ = dates.parse(String(format: "2024-10-27T03:33:20.%03dZ", n))
+            XCTAssertLessThanOrEqual(dates.cachedDateCount, 128)
+        }
+        XCTAssertEqual(dates.parse("2024-10-27T03:33:20.125Z"), fraction)
+        XCTAssertEqual(DeepSeekZipImporter.ArchiveDateParser().cachedDateCount, 0)
+    }
+
+    func testLegacyAndV3ImportsUseSameExternalIDAndTimeRules() throws {
+        let legacy = Data(#"[{"id":"scale-10","mapping":{},"inserted_at":"2024-10-27T03:33:20.125Z","updated_at":"2024-10-27T03:33:21Z"}]"#.utf8)
+        let current = Data(#"{"id":" scale-10 ","messages":[],"inserted_at":"2024-10-27T11:33:20.125+08:00","updated_at":"2024-10-27T11:33:21+08:00","pinned":true,"pinned_at":"2024-10-27T03:33:21Z"}"#.utf8)
+        let a = try XCTUnwrap(DeepSeekZipImporter.parseDirectJsonData(legacy).first)
+        let b = try XCTUnwrap(DeepSeekZipImporter.parseDirectJsonData(current).first)
+        XCTAssertEqual(a.id.uuidString.lowercased(), "abfdb13f-a4bf-8f17-aedf-4029d2d85177")
+        XCTAssertEqual(a.id, b.id)
+        XCTAssertEqual(a.createdAt, b.createdAt)
+        XCTAssertEqual(a.updatedAt, b.updatedAt)
+        XCTAssertEqual(b.pinnedAt, a.updatedAt)
+        XCTAssertEqual(a.updatedAt.timeIntervalSince(a.createdAt), 0.875, accuracy: 0.0001)
+    }
+
     func testZip64AndWrappedClassicCountRestoreSessionsPast65535() throws {
         let fixture = try paddedArchive()
         let bounds = try ArchiveZipDirectory.bounds(fixture.bytes)

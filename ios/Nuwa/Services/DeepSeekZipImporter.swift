@@ -179,7 +179,8 @@ enum DeepSeekZipImporter {
             }
         }
         // 2. DeepSeek legacy `conversations.json` array (with truncated-array object salvage!)
-        let legacy = parseLegacyConversations(stripped)
+        let dates = ArchiveDateParser()
+        let legacy = parseLegacyConversations(stripped, dates: dates)
         if !legacy.isEmpty {
             return legacy
         }
@@ -192,7 +193,7 @@ enum DeepSeekZipImporter {
             path: "chat_sessions/direct.json",
             zipData: Data(),
             entriesByPath: [:],
-            staging: tmpStaging,
+            staging: tmpStaging, dates: dates,
             strict: false,
             extractedImagesCount: &dummyImages
         ) {
@@ -473,6 +474,7 @@ enum DeepSeekZipImporter {
         }
 
         let staging = archive.images
+        let dates = ArchiveDateParser()
         var sessions: [ChatSession] = []
         sessions.reserveCapacity(min(entries.count, 300_000))
         let progressInterval = max(10, entries.count / 300)
@@ -497,14 +499,14 @@ enum DeepSeekZipImporter {
                     let strict = isV3 && !salvagedFromTruncated
                     var record = parseSessionFile(
                         entryData, path: path, zipData: data, entriesByPath: entriesByNFCPath,
-                        staging: staging, strict: strict, extractedImagesCount: &extractedInSession
+                        staging: staging, dates: dates, strict: strict, extractedImagesCount: &extractedInSession
                     )
                     if record == nil, strict, !requireComplete {
                         // Retain compatibility with older small backups lacking optional tree fields.
                         recoveredLeniently = true
                         record = parseSessionFile(
                             entryData, path: path, zipData: data, entriesByPath: entriesByNFCPath,
-                            staging: staging, strict: false, extractedImagesCount: &extractedInSession
+                            staging: staging, dates: dates, strict: false, extractedImagesCount: &extractedInSession
                         )
                     }
                     guard let record else { return nil }
@@ -522,7 +524,7 @@ enum DeepSeekZipImporter {
                     skippedCorruptSessions += 1
                 }
             } else if (!isV3 || salvagedFromTruncated) && (lower == "conversations.json" || lower.hasSuffix("/conversations.json")) {
-                let records = parseLegacyConversations(try extractEntry(entry, from: data))
+                let records = parseLegacyConversations(try extractEntry(entry, from: data), dates: dates)
                 guard !records.isEmpty else { throw DeepSeekZipError.incompleteBackup }
                 for session in records {
                     sessions.append(try archive.append(session))
@@ -843,23 +845,35 @@ enum DeepSeekZipImporter {
 
     // MARK: - V2 DeepSeek Session Parser (Full Branching Tree + All Fragments + Images)
 
-    private static let isoFormatterWithFraction: ISO8601DateFormatter = {
-        let f = ISO8601DateFormatter()
-        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return f
-    }()
+    /// One parser belongs to one synchronous import. Keep the exact ISO spelling
+    /// as the key, including the offset and fractional seconds. A bounded set is
+    /// enough for repeated timestamps within a page of an Android backup.
+    final class ArchiveDateParser {
+        static let capacity = 128
+        private let fractional = ISO8601DateFormatter()
+        private let seconds = ISO8601DateFormatter()
+        private var recent: [String: Date] = [:]
+        var cachedDateCount: Int { recent.count }
 
-    private static let isoFormatter: ISO8601DateFormatter = {
-        let f = ISO8601DateFormatter()
-        f.formatOptions = [.withInternetDateTime]
-        return f
-    }()
+        init() {
+            fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            seconds.formatOptions = [.withInternetDateTime]
+        }
 
-    private static func parseDate(_ raw: String?) -> Date {
-        guard let raw else { return Date() }
-        return isoFormatterWithFraction.date(from: raw)
-            ?? isoFormatter.date(from: raw)
-            ?? Date()
+        func parse(_ raw: String?) -> Date {
+            guard let raw else { return Date() }
+            let cacheable = raw.utf8.count <= 64
+            if cacheable, let cached = recent[raw] { return cached }
+            guard let date = fractional.date(from: raw) ?? seconds.date(from: raw) else {
+                // Preserve the original current-time fallback for each invalid value.
+                return Date()
+            }
+            if cacheable {
+                if recent.count >= Self.capacity { recent.removeAll(keepingCapacity: true) }
+                recent[raw] = date
+            }
+            return date
+        }
     }
 
     private static func isWebUrl(_ value: String?) -> Bool {
@@ -932,6 +946,7 @@ enum DeepSeekZipImporter {
         zipData: Data,
         entriesByPath: [String: ZipEntry],
         staging: URL,
+        dates: ArchiveDateParser,
         strict: Bool,
         extractedImagesCount: inout Int
     ) -> ChatSession? {
@@ -940,11 +955,11 @@ enum DeepSeekZipImporter {
         else { return nil }
 
         let title = (obj["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let createdAt = parseDate(obj["inserted_at"] as? String)
-        let updatedAt = parseDate(obj["updated_at"] as? String)
+        let createdAt = dates.parse(obj["inserted_at"] as? String)
+        let updatedAt = dates.parse(obj["updated_at"] as? String)
         let externalId = obj["id"] as? String
         let isPinned = (obj["pinned"] as? Bool) ?? false
-        let pinnedAt: Date? = (obj["pinned_at"] as? String).map(parseDate) ?? (isPinned ? updatedAt : nil)
+        let pinnedAt: Date? = (obj["pinned_at"] as? String).map(dates.parse) ?? (isPinned ? updatedAt : nil)
         if strict, let externalId, !externalId.isEmpty {
             guard !externalId.contains("/") else { return nil }
             if path != "chat_sessions/\(externalId).json" {
@@ -987,7 +1002,7 @@ enum DeepSeekZipImporter {
                 if let lastTimestamp, lastTimestamp.raw == rawDate {
                     insertedAt = lastTimestamp.date
                 } else {
-                    insertedAt = parseDate(rawDate)
+                    insertedAt = dates.parse(rawDate)
                     lastTimestamp = (rawDate, insertedAt)
                 }
             } else {
@@ -1269,7 +1284,7 @@ enum DeepSeekZipImporter {
         )
     }
 
-    private static func parseLegacyConversations(_ data: Data) -> [ChatSession] {
+    private static func parseLegacyConversations(_ data: Data, dates: ArchiveDateParser) -> [ChatSession] {
         let list: [[String: Any]]
         if let parsed = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
             list = parsed
@@ -1279,8 +1294,8 @@ enum DeepSeekZipImporter {
         }
         return list.compactMap { conv in
             let title = (conv["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let createdAt = parseDate(conv["inserted_at"] as? String)
-            let updatedAt = parseDate(conv["updated_at"] as? String)
+            let createdAt = dates.parse(conv["inserted_at"] as? String)
+            let updatedAt = dates.parse(conv["updated_at"] as? String)
             let externalId = conv["id"] as? String
             guard let mapping = conv["mapping"] as? [String: [String: Any]] else { return nil }
 
@@ -1319,7 +1334,7 @@ enum DeepSeekZipImporter {
                                 content: text,
                                 reasoning: think,
                                 blocks: blocks,
-                                createdAt: parseDate(message["inserted_at"] as? String)
+                                createdAt: dates.parse(message["inserted_at"] as? String)
                             )
                         )
                     }
