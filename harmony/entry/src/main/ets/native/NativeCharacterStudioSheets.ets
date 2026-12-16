@@ -263,16 +263,15 @@ export struct NativeCharacterStudioSheet {
   @Prop canExtractFromActiveSession: boolean = false;
   @Prop fontScale: number = 1;
   @Prop locale: NativeLocale = 'zh-CN';
-  onSaveCharacter?: (card: CharacterCard) => void;
-  onDeleteCharacter?: (characterId: string) => void;
-  onStartCharacterChat?: (card: CharacterCard) => void;
-  onSaveMemory?: (memory: CharacterMemoryEntry) => void;
-  onDeleteMemory?: (characterId: string, memoryId: string) => void;
+  onSaveCharacter?: (card: CharacterCard, groupName: string, entries: WorldbookEntry[]) => Promise<boolean>;
+  onDeleteCharacter?: (characterId: string) => Promise<boolean>;
+  onStartCharacterChat?: (card: CharacterCard) => Promise<boolean>;
+  onSaveMemory?: (memory: CharacterMemoryEntry) => Promise<boolean>;
+  onDeleteMemory?: (characterId: string, memoryId: string) => Promise<boolean>;
   onExtractMemories?: (character: CharacterCard) => Promise<number>;
   onImportCharacterCardUri?: (uri: string, fileName: string) => Promise<ImportedCharacterDraft | undefined>;
   onSaveAvatarFromUri?: (uri: string) => Promise<string | undefined>;
-  onSaveAvatarBytes?: (bytes: Uint8Array, ext: string) => string | undefined;
-  onImportEmbeddedWorldbook?: (groupName: string, characterId: string, entries: WorldbookEntry[]) => void;
+  onSaveAvatarBytes?: (bytes: Uint8Array, ext: string) => Promise<string>;
   onToast?: (msg: string) => void;
   onClose?: () => void;
 
@@ -369,7 +368,7 @@ export struct NativeCharacterStudioSheet {
     this.newMemPinned = false;
   }
 
-  private applyImportedDraft(draft: ImportedCharacterDraft): void {
+  private async applyImportedDraft(draft: ImportedCharacterDraft): Promise<void> {
     this.editing = true;
     this.nameInput = draft.name;
     this.aliasesInput = draft.aliases.join('，');
@@ -378,7 +377,7 @@ export struct NativeCharacterStudioSheet {
     this.pendingEmbeddedLore = draft.embeddedWorldbook;
     this.pendingWorldbookName = draft.worldbookName;
     if (draft.avatarImageBytes && draft.avatarImageBytes.length > 0 && this.onSaveAvatarBytes) {
-      const saved = this.onSaveAvatarBytes(draft.avatarImageBytes, draft.avatarExt);
+      const saved = await this.onSaveAvatarBytes(draft.avatarImageBytes, draft.avatarExt);
       if (saved) this.avatarUri = saved;
     }
     if (this.onToast) {
@@ -397,7 +396,8 @@ export struct NativeCharacterStudioSheet {
       const res = await photoPicker.select(opts);
       if (res && res.photoUris && res.photoUris.length > 0) {
         const saved = await this.onSaveAvatarFromUri(res.photoUris[0]);
-        if (saved) this.avatarUri = saved;
+        if (!saved) throw new Error('Avatar unavailable');
+        this.avatarUri = saved;
       }
     } catch {
       if (this.onToast) this.onToast(this.label('无法读取所选头像图片', 'Unable to read selected photo'));
@@ -416,7 +416,7 @@ export struct NativeCharacterStudioSheet {
       if (res && res.photoUris && res.photoUris.length > 0) {
         const uri = res.photoUris[0];
         const draft = await this.onImportCharacterCardUri(uri, uri.split('/').pop() ?? 'card.png');
-        if (draft) this.applyImportedDraft(draft);
+        if (draft) await this.applyImportedDraft(draft);
       }
     } catch (err) {
       if (this.onToast) this.onToast((err as Error).message || this.label('角色卡导入失败', 'Import failed'));
@@ -438,7 +438,7 @@ export struct NativeCharacterStudioSheet {
       if (uris && uris.length > 0) {
         const uri = uris[0];
         const draft = await this.onImportCharacterCardUri(uri, uri.split('/').pop() ?? 'card.json');
-        if (draft) this.applyImportedDraft(draft);
+        if (draft) await this.applyImportedDraft(draft);
       }
     } catch (err) {
       if (this.onToast) this.onToast((err as Error).message || this.label('角色卡导入失败', 'Import failed'));
@@ -447,7 +447,10 @@ export struct NativeCharacterStudioSheet {
     }
   }
 
-  private commitSave(): void {
+  private savingCard: boolean = false;
+
+  private async commitSave(): Promise<void> {
+    if (this.savingCard || this.importingBusy || !this.onSaveCharacter) return;
     const cleanName = this.nameInput.trim();
     if (!cleanName) {
       if (this.onToast) this.onToast(this.label('请先输入角色名称', 'Please enter a character name'));
@@ -469,19 +472,21 @@ export struct NativeCharacterStudioSheet {
       createdAt: existing ? existing.createdAt : now,
       updatedAt: now,
     };
-    if (this.onSaveCharacter) this.onSaveCharacter(card);
-    if (this.pendingEmbeddedLore.length > 0 && this.onImportEmbeddedWorldbook) {
-      const gName = this.pendingWorldbookName || `${cleanName} · 角色世界书`;
-      this.onImportEmbeddedWorldbook(gName, cid, this.pendingEmbeddedLore);
-      this.pendingEmbeddedLore = [];
-      this.pendingWorldbookName = '';
+    const groupName = this.pendingWorldbookName || `${cleanName} · 角色世界书`;
+    this.savingCard = true;
+    try {
+      if (!await this.onSaveCharacter(card, groupName, this.pendingEmbeddedLore)) return;
+    } finally {
+      this.savingCard = false;
     }
+    this.pendingEmbeddedLore = [];
+    this.pendingWorldbookName = '';
     this.editingId = cid;
     if (this.onToast) this.onToast(this.label('角色卡已保存', 'Character saved'));
     this.editing = false;
   }
 
-  private commitAddMemory(): void {
+  private async commitAddMemory(): Promise<void> {
     const card = this.editingCard();
     const content = this.newMemContent.trim();
     if (!card || !content || !this.onSaveMemory) return;
@@ -498,7 +503,7 @@ export struct NativeCharacterStudioSheet {
       createdAt: now,
       updatedAt: now,
     };
-    this.onSaveMemory(entry);
+    if (!await this.onSaveMemory(entry)) return;
     this.resetMemoryDraft();
     if (this.onToast) this.onToast(this.label('已添加角色记忆', 'Memory added'));
   }
@@ -638,8 +643,8 @@ export struct NativeCharacterStudioSheet {
                     .fontSize(this.fs(12))
                     .backgroundColor($r('app.color.native_chat_selected'))
                     .fontColor($r('app.color.native_chat_blue_text'))
-                    .onClick(() => {
-                      if (this.onStartCharacterChat) this.onStartCharacterChat(card);
+                    .onClick(async () => {
+                      if (!this.onStartCharacterChat || !await this.onStartCharacterChat(card)) return;
                       if (this.onClose) this.onClose();
                     })
                   Button(this.label('编辑', 'Edit'), { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
@@ -687,7 +692,7 @@ export struct NativeCharacterStudioSheet {
           .fontSize(this.fs(13))
           .backgroundColor($r('app.color.native_chat_blue'))
           .fontColor('#FFFFFF')
-          .onClick(() => { this.commitSave(); })
+          .onClick(() => { void this.commitSave(); })
       }
       .width('100%')
 
@@ -896,7 +901,7 @@ export struct NativeCharacterStudioSheet {
                   .backgroundColor($r('app.color.native_chat_blue'))
                   .fontColor('#FFFFFF')
                   .enabled(this.newMemContent.trim().length > 0)
-                  .onClick(() => { this.commitAddMemory(); })
+                  .onClick(() => { void this.commitAddMemory(); })
               }
               .width('100%')
             }
@@ -939,7 +944,7 @@ export struct NativeCharacterStudioSheet {
                   .fontSize(this.fs(12))
                   .fontColor($r('app.color.native_chat_error'))
                   .onClick(() => {
-                    if (this.onDeleteMemory) this.onDeleteMemory(mem.characterId, mem.id);
+                    if (this.onDeleteMemory) void this.onDeleteMemory(mem.characterId, mem.id);
                   })
               }
               .width('100%')
@@ -954,10 +959,10 @@ export struct NativeCharacterStudioSheet {
               .height(40)
               .fontSize(this.fs(14))
               .fontColor($r('app.color.native_chat_error'))
-              .onClick(() => {
+              .onClick(async () => {
                 const cid = this.editingId;
                 if (cid && this.onDeleteCharacter) {
-                  this.onDeleteCharacter(cid);
+                  if (!await this.onDeleteCharacter(cid)) return;
                   this.editing = false;
                 }
               })
@@ -1001,11 +1006,11 @@ export struct NativeCreationProjectSheet {
   @Prop groupId: string = '';
   @Prop fontScale: number = 1;
   @Prop locale: NativeLocale = 'zh-CN';
-  onSaveGroup?: (group: CreationGroup) => void;
-  onDeleteGroup?: (groupId: string) => void;
-  onStartCreationSession?: (group: CreationGroup) => void;
-  onSaveWorldbook?: (entry: WorldbookEntry) => void;
-  onDeleteWorldbook?: (entryId: string) => void;
+  onSaveGroup?: (group: CreationGroup) => Promise<boolean>;
+  onDeleteGroup?: (groupId: string) => Promise<boolean>;
+  onStartCreationSession?: (group: CreationGroup) => Promise<boolean>;
+  onSaveWorldbook?: (entry: WorldbookEntry) => Promise<boolean>;
+  onDeleteWorldbook?: (entryId: string) => Promise<boolean>;
   onExportProject?: (group: CreationGroup) => void;
   onImportProject?: (groupId: string) => void;
   onToast?: (msg: string) => void;
@@ -1082,7 +1087,7 @@ export struct NativeCreationProjectSheet {
     }
   }
 
-  private commitSaveGroup(closeAfter: boolean): CreationGroup | undefined {
+  private async commitSaveGroup(closeAfter: boolean): Promise<CreationGroup | undefined> {
     const name = this.nameInput.trim();
     if (!name) {
       if (this.onToast) this.onToast(this.label('请填写项目名称', 'Please enter a project name'));
@@ -1098,7 +1103,7 @@ export struct NativeCreationProjectSheet {
       createdAt: existing ? existing.createdAt : now,
       updatedAt: now,
     };
-    if (this.onSaveGroup) this.onSaveGroup(grp);
+    if (!this.onSaveGroup || !await this.onSaveGroup(grp)) return undefined;
     if (this.onToast) this.onToast(this.label('创作项目已保存', 'Project saved'));
     if (closeAfter && this.onClose) this.onClose();
     return grp;
@@ -1132,7 +1137,7 @@ export struct NativeCreationProjectSheet {
     this.loreEnabled = entry.enabled;
   }
 
-  private commitSaveLore(): void {
+  private async commitSaveLore(): Promise<void> {
     const title = this.loreTitle.trim();
     const content = this.loreContent.trim();
     if (!title || !content) {
@@ -1140,7 +1145,7 @@ export struct NativeCreationProjectSheet {
       return;
     }
     if (!this.existingGroup()) {
-      const created = this.commitSaveGroup(false);
+      const created = await this.commitSaveGroup(false);
       if (!created) return;
     }
     const now = Date.now();
@@ -1159,7 +1164,7 @@ export struct NativeCreationProjectSheet {
       createdAt: now,
       updatedAt: now,
     };
-    if (this.onSaveWorldbook) this.onSaveWorldbook(entry);
+    if (!this.onSaveWorldbook || !await this.onSaveWorldbook(entry)) return;
     this.loreEditorOpen = false;
     if (this.onToast) this.onToast(this.label('世界书词条已保存', 'Worldbook entry saved'));
   }
@@ -1237,17 +1242,17 @@ export struct NativeCreationProjectSheet {
           Button(this.label('开启创作会话', 'New Session'), { type: ButtonType.Capsule })
             .height(38).layoutWeight(1).fontSize(this.fs(13.5))
             .backgroundColor($r('app.color.native_chat_blue')).fontColor('#FFFFFF')
-            .onClick(() => {
-              const saved = this.commitSaveGroup(false);
+            .onClick(async () => {
+              const saved = await this.commitSaveGroup(false);
               if (saved && this.onStartCreationSession) {
-                this.onStartCreationSession(saved);
+                if (!await this.onStartCreationSession(saved)) return;
                 if (this.onClose) this.onClose();
               }
             })
           Button(this.label('保存设置', 'Save'), { type: ButtonType.Capsule })
             .height(38).layoutWeight(1).fontSize(this.fs(13.5))
             .backgroundColor($r('app.color.native_chat_selected')).fontColor($r('app.color.native_chat_blue_text'))
-            .onClick(() => { this.commitSaveGroup(false); })
+            .onClick(() => { void this.commitSaveGroup(false); })
         }
         .width('100%')
 
@@ -1255,8 +1260,8 @@ export struct NativeCreationProjectSheet {
           Button(this.label('导入世界书 / 项目包', 'Import JSON'), { type: ButtonType.Capsule })
             .height(34).layoutWeight(1).fontSize(this.fs(12.5))
             .backgroundColor($r('app.color.native_chat_field')).fontColor($r('app.color.native_chat_primary'))
-            .onClick(() => {
-              if (!this.existingGroup()) this.commitSaveGroup(false);
+            .onClick(async () => {
+              if (!this.existingGroup() && !await this.commitSaveGroup(false)) return;
               if (this.onImportProject) this.onImportProject(this.resolvedGroupId);
             })
           if (this.existingGroup()) {
@@ -1274,9 +1279,9 @@ export struct NativeCreationProjectSheet {
         if (this.existingGroup()) {
           Button(this.label('删除此创作项目', 'Delete Project'), { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
             .width('100%').height(38).fontSize(this.fs(13.5)).fontColor($r('app.color.native_chat_error'))
-            .onClick(() => {
+            .onClick(async () => {
               if (this.onDeleteGroup) {
-                this.onDeleteGroup(this.resolvedGroupId);
+                if (!await this.onDeleteGroup(this.resolvedGroupId)) return;
                 if (this.onClose) this.onClose();
               }
             })
@@ -1302,7 +1307,7 @@ export struct NativeCreationProjectSheet {
               .fontSize(this.fs(15)).fontWeight(FontWeight.Medium).layoutWeight(1).textAlign(TextAlign.Center)
             Button(this.label('保存', 'Save'), { type: ButtonType.Capsule })
               .height(30).fontSize(this.fs(13)).backgroundColor($r('app.color.native_chat_blue')).fontColor('#FFFFFF')
-              .onClick(() => { this.commitSaveLore(); })
+              .onClick(() => { void this.commitSaveLore(); })
           }
           .width('100%')
 
@@ -1393,8 +1398,8 @@ export struct NativeCreationProjectSheet {
           if (this.editingLoreId) {
             Button(this.label('删除词条', 'Delete Entry'), { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
               .width('100%').height(36).fontSize(this.fs(13)).fontColor($r('app.color.native_chat_error'))
-              .onClick(() => {
-                if (this.onDeleteWorldbook) this.onDeleteWorldbook(this.editingLoreId);
+              .onClick(async () => {
+                if (!this.onDeleteWorldbook || !await this.onDeleteWorldbook(this.editingLoreId)) return;
                 this.loreEditorOpen = false;
               })
           }

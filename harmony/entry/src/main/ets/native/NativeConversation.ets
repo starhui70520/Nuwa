@@ -1,16 +1,11 @@
 import { util } from '@kit.ArkTS';
 import { NativeChatSource, NativeChatCitation } from './NativeChatSources';
-import { NativeAttachment } from './NativeChatAttachments';
+import type { NativeAttachment } from './NativeChatAttachments';
+import type { NativeMessageUsage } from './NativeRequestUsage';
 import { NativeReplyFailure } from './NativeReplyNotice';
 import { NativeToolTimelineView } from './NativeToolTimeline';
 import { NativeReadLink } from './NativeReadLinks';
 import { NativePrefillBlock, copyNativePrefillBlocks } from './NativeReplyPrefill';
-
-export interface NativeMessageUsage {
-  inputTokens: number;
-  outputTokens: number;
-  cachedInputTokens?: number;
-}
 
 export interface NativeRecalledMemory {
   roundNumbers: number[];
@@ -51,6 +46,7 @@ export interface NativeConversationMessage extends NativeStoredMessage {
   billingSource?: string;
   stopReason?: string;
   canPrefill?: boolean;
+  creationStage?: 'director' | 'character' | 'synthesis';
   prefillBlocks?: NativePrefillBlock[];
   thinking?: boolean;
   search?: boolean;
@@ -67,6 +63,8 @@ export interface NativeConversationMessage extends NativeStoredMessage {
 
 export interface NativeConversationSummary {
   id: string;
+  // Original ZIP ID when a local ID collision created a new branch.
+  archiveSessionId?: string;
   title: string;
   createdAt: number;
   updatedAt: number;
@@ -100,13 +98,12 @@ export interface NativeConversationGroup {
   sessions: NativeConversation[];
 }
 
-const DAY_MS = 86_400_000;
 const TITLE_LENGTH = 36;
 
 export function unloadedConversation(summary: NativeConversationSummary): NativeConversation {
   return {
     id: summary.id, title: summary.title, createdAt: summary.createdAt, updatedAt: summary.updatedAt,
-    pinnedAt: summary.pinnedAt, rootMessageId: null, messages: [], unloaded: true,
+    archiveSessionId: summary.archiveSessionId, pinnedAt: summary.pinnedAt, rootMessageId: null, messages: [], unloaded: true,
   };
 }
 
@@ -171,6 +168,7 @@ function copyConversation(session: NativeConversation): NativeConversation {
     compactionsUpdatedAt: session.compactionsUpdatedAt,
     autoCompact: session.autoCompact,
     archiveJson: session.archiveJson,
+    archiveSessionId: session.archiveSessionId,
     unloaded: session.unloaded ? true : undefined,
     unreadable: session.unreadable ? true : undefined,
   };
@@ -191,6 +189,7 @@ function copyMessage(message: NativeConversationMessage): NativeConversationMess
     billingSource: message.billingSource,
     stopReason: message.stopReason,
     canPrefill: message.canPrefill,
+    creationStage: message.creationStage,
     prefillBlocks: copyNativePrefillBlocks(message.prefillBlocks),
     thinking: message.thinking,
     search: message.search,
@@ -206,6 +205,9 @@ function copyMessage(message: NativeConversationMessage): NativeConversationMess
           inputTokens: message.usage.inputTokens,
           outputTokens: message.usage.outputTokens,
           cachedInputTokens: message.usage.cachedInputTokens,
+          lastRequestInputTokens: message.usage.lastRequestInputTokens,
+          lastRequestOutputTokens: message.usage.lastRequestOutputTokens,
+          requestCompactionsUpdatedAt: message.usage.requestCompactionsUpdatedAt,
         }
       : undefined,
     recalledMemory: message.recalledMemory
@@ -325,6 +327,7 @@ export function updateConversationMessage(session: NativeConversation, message: 
   updated.model = message.model;
   updated.stopReason = message.stopReason;
   updated.canPrefill = message.canPrefill;
+  updated.creationStage = message.creationStage;
   updated.prefillBlocks = copyNativePrefillBlocks(message.prefillBlocks);
   updated.thinking = message.thinking;
   updated.search = message.search;
@@ -348,7 +351,7 @@ export function updateConversationCompactions(session: NativeConversation,
   compactions: NativeCompactionSpan[] | undefined, compactionsUpdatedAt: number = Date.now()): NativeConversation {
   const next = copyConversation(session);
   next.compactions = copyCompactionSpans(compactions);
-  next.compactionsUpdatedAt = compactionsUpdatedAt;
+  next.compactionsUpdatedAt = Math.max(compactionsUpdatedAt, (session.compactionsUpdatedAt ?? 0) + 1);
   return next;
 }
 
@@ -363,9 +366,11 @@ export function setConversationAutoCompact(session: NativeConversation, enabled:
 
 export function replaceConversationAttachment(session: NativeConversation, attachmentId: string,
   replacement: NativeAttachment): NativeConversation {
+  const activeIds = new Set<string>(visibleMessages(session).map((message: NativeConversationMessage): string => message.id));
   let changed = false;
   const updated = session.messages.map((message: NativeConversationMessage): NativeConversationMessage => {
-    if (!message.files?.some((item: NativeAttachment): boolean => item.id === attachmentId)) return message;
+    if (!activeIds.has(message.id) ||
+      !message.files?.some((item: NativeAttachment): boolean => item.id === attachmentId)) return message;
     const next = copyMessage(message);
     next.files = message.files.map((item: NativeAttachment): NativeAttachment =>
       item.id === attachmentId ? replacement : item);
@@ -508,45 +513,76 @@ export function branchConversation(source: NativeConversation, existingTitles: S
   };
 }
 
-function calendarDay(date: Date): number {
-  return Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()) / DAY_MS;
+export function compareHistoryOrder(a: NativeConversation, b: NativeConversation): number {
+  return (b.pinnedAt ?? 0) - (a.pinnedAt ?? 0) || b.updatedAt - a.updatedAt;
+}
+
+function orderedHistory(sessions: NativeConversation[]): NativeConversation[] {
+  let forward = true;
+  let reverse = true;
+  for (let i = 1; i < sessions.length && (forward || reverse); i++) {
+    const delta = compareHistoryOrder(sessions[i - 1], sessions[i]);
+    if (delta > 0) forward = false;
+    // Reverse only a strictly increasing sequence. Stable ties must retain their input order.
+    if (delta <= 0) reverse = false;
+  }
+  if (forward) return sessions;
+  if (reverse) return sessions.slice().reverse();
+  return sessions.slice().sort(compareHistoryOrder);
 }
 
 export function groupConversations(sessions: NativeConversation[], now: number = Date.now()): NativeConversationGroup[] {
-  const ordered = sessions.slice().sort((a: NativeConversation, b: NativeConversation): number =>
-    (b.pinnedAt ?? 0) - (a.pinnedAt ?? 0) || b.updatedAt - a.updatedAt);
+  const ordered = orderedHistory(sessions);
   const groups: NativeConversationGroup[] = [];
-  const today = calendarDay(new Date(now));
-  for (const session of ordered) {
-    const date = new Date(session.updatedAt);
-    const days = today - calendarDay(date);
+  // Boundaries are local calendar midnights, including 23- and 25-hour days. Compute them once,
+  // then create Date objects only at month transitions in the sorted archive.
+  const date = new Date(now);
+  const year = date.getFullYear();
+  const month = date.getMonth();
+  const day = date.getDate();
+  const today = new Date(year, month, day).getTime();
+  const yesterday = new Date(year, month, day - 1).getTime();
+  const week = new Date(year, month, day - 6).getTime();
+  const recent = new Date(year, month, day - 29).getTime();
+  let monthStart = Number.MAX_SAFE_INTEGER;
+  let monthKey = '';
+  let group: NativeConversationGroup | undefined = undefined;
+  for (let i = 0; i < ordered.length; i++) {
+    const session = ordered[i];
+    const updated = session.updatedAt;
     let key: string;
     let label: string;
     if (session.pinnedAt) {
       key = 'pinned';
       label = '置顶';
-    } else if (days <= 0) {
+    } else if (updated >= today) {
       key = 'today';
       label = '今天';
-    } else if (days === 1) {
+    } else if (updated >= yesterday) {
       key = 'yesterday';
       label = '昨天';
-    } else if (days < 7) {
+    } else if (updated >= week) {
       key = 'week';
       label = '7 天内';
-    } else if (days < 30) {
+    } else if (updated >= recent) {
       key = 'month';
       label = '30 天内';
     } else {
-      key = `${date.getFullYear()}-${(date.getMonth() + 1).toString().padStart(2, '0')}`;
+      if (updated < monthStart) {
+        const stamp = new Date(updated);
+        const y = stamp.getFullYear();
+        const m = stamp.getMonth();
+        monthStart = new Date(y, m, 1).getTime();
+        monthKey = y.toString() + '-' + (m + 1).toString().padStart(2, '0');
+      }
+      key = monthKey;
       label = key;
     }
-    const last = groups[groups.length - 1];
-    if (last?.key === key) {
-      last.sessions.push(session);
-    } else {
-      groups.push({ key: key, label: label, sessions: [session] });
+    if (!group || group.key !== key) {
+      group = { key, label, sessions: [] };
+      groups.push(group);
     }
+    group.sessions.push(session);
   }
   return groups;
 }

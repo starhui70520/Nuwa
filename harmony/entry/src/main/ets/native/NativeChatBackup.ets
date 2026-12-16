@@ -34,6 +34,7 @@ import {
   backupAvifPreviewPath, backupImageIds, backupImagePath, copyBackupFile, removeBackupImage, stageBackupBlob,
   stageBackupImageWithHeader, withBackupInput, writeBackupFile,
 } from './NativeBackupFiles';
+import { NativeHistoryPublishedError } from './NativeFileSystem';
 import { isHarmonyLowPerfDevice, yieldNativeTurn } from './NativeDevicePerf';
 
 const MANIFEST = 'manifest.json';
@@ -182,6 +183,7 @@ interface PreparedSession {
 export interface NativeBackupMergeResult {
   history: NativeConversationState;
   importedCount: number;
+  pendingSync?: boolean;
 }
 
 function invalidArchive(): never {
@@ -1951,6 +1953,7 @@ function carryOverLocalMetadata(existing: NativeConversation, incoming: NativeCo
     compactionsUpdatedAt: mergedCompactionsUpdatedAt,
     autoCompact: incoming.autoCompact ?? existing.autoCompact,
     archiveJson: incoming.archiveJson,
+    archiveSessionId: incoming.archiveSessionId ?? existing.archiveSessionId,
     unreadable: incoming.unreadable,
   };
 }
@@ -1976,6 +1979,7 @@ function copyMerged(session: NativeConversation, id: string, title: string, pinn
     compactionsUpdatedAt: session.compactionsUpdatedAt,
     autoCompact: session.autoCompact,
     archiveJson: session.archiveJson,
+    archiveSessionId: id !== session.id ? session.id : session.archiveSessionId,
     unreadable: session.unreadable,
   };
 }
@@ -2159,12 +2163,18 @@ export async function commitChatBackup(context: common.UIAbilityContext, history
   for (const session of history.sessions) {
     for (const id of backupImageIds(session.archiveJson)) existingBlobs.add(id);
   }
-  let merged: NativeBackupMergeResult;
+  let merged: NativeBackupMergeResult | undefined = undefined;
   try {
     merged = mergeChatBackup(history, imported);
     await save(merged.history);
   } catch (error) {
-    // Immediately unlink newly staged blobs from this failed import so ENOSPC retries are not locked out for 24h.
+    // The published index may reference any of these blobs. Keep both generations until
+    // the next full commit confirms the index and reconcile the caller's in-memory copy.
+    if (merged && error instanceof NativeHistoryPublishedError) {
+      merged.pendingSync = true;
+      return merged;
+    }
+    // The index has not been published. Reclaim staging space for an immediate retry.
     for (const session of imported) {
       for (const id of backupImageIds(session.archiveJson)) {
         if (!existingBlobs.has(id)) {
@@ -2174,7 +2184,7 @@ export async function commitChatBackup(context: common.UIAbilityContext, history
     }
     throw error as Error;
   }
-  // Every staged blob ID is unique to this import. Leave potentially committed files intact if the save throws.
+  // Optional cleanup and previews must never change a successful commit into a failed import.
   const retained = new Set<string>();
   for (const session of merged.history.sessions) {
     for (const id of backupImageIds(session.archiveJson)) retained.add(id);
@@ -2185,11 +2195,13 @@ export async function commitChatBackup(context: common.UIAbilityContext, history
     for (const id of backupImageIds(session.archiveJson, avifPreviews)) staged.add(id);
   }
   for (const id of staged) {
-    if (!retained.has(id)) await removeBackupImage(context, id);
+    if (!retained.has(id)) await removeBackupImage(context, id).catch(() => {});
   }
   // Save history and originals before spending space on optional PNG previews.
   for (const id of avifPreviews) {
-    if (retained.has(id)) await writeNativeAvifPreview(backupImagePath(context, id), backupAvifPreviewPath(context, id));
+    if (retained.has(id)) {
+      await writeNativeAvifPreview(backupImagePath(context, id), backupAvifPreviewPath(context, id)).catch(() => {});
+    }
   }
   return merged;
 }

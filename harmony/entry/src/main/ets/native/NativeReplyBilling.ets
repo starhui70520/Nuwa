@@ -1,4 +1,5 @@
-import { NativeConversationMessage, NativeMessageUsage } from './NativeConversation';
+import type { NativeConversationMessage } from './NativeConversation';
+import type { NativeMessageUsage } from './NativeRequestUsage';
 import { NativeLocale } from './NativeLocation';
 import { NativeSettings, RANKAI_MODEL } from './NativeSettings';
 
@@ -167,7 +168,8 @@ export function calculateNativeReplyBilling(
   const outputCost = (outputTokens / 1_000_000) * rates.output;
   const totalCost = cacheHitCost + cacheMissCost + outputCost;
 
-  const totalContextTokens = cacheHitTokens + cacheMissTokens + outputTokens;
+  const totalContextTokens = (usage.lastRequestInputTokens ?? totalInputTokens) +
+    (usage.lastRequestOutputTokens ?? outputTokens);
   const contextPercent = Math.max(0, Math.min(100, Math.round((totalContextTokens / CONTEXT_WINDOW_TOKENS) * 100)));
 
   return {
@@ -452,7 +454,7 @@ export struct NativeReplyBillingSheet {
         // 3-section breakdown card
         Column() {
           this.breakdownSection(
-            this.isEn() ? 'Input' : '输入',
+            this.isEn() ? 'Total input' : '累计输入',
             this.isEn() ? 'Cache hit' : '缓存命中',
             `${formatBillingUnitPrice(this.estimate.rates.cacheHit)} ${this.isEn() ? 'CNY / 1M tokens' : '元 / 百万 tokens'}`,
             `${formatBillingTokenCount(this.estimate.cacheHitTokens)} tokens`,
@@ -460,7 +462,7 @@ export struct NativeReplyBillingSheet {
           )
           Divider().color($r('app.color.native_chat_stroke')).strokeWidth(0.75)
           this.breakdownSection(
-            this.isEn() ? 'Input' : '输入',
+            this.isEn() ? 'Total input' : '累计输入',
             this.isEn() ? 'Cache miss' : '缓存未命中',
             `${formatBillingUnitPrice(this.estimate.rates.cacheMiss)} ${this.isEn() ? 'CNY / 1M tokens' : '元 / 百万 tokens'}`,
             `${formatBillingTokenCount(this.estimate.cacheMissTokens)} tokens`,
@@ -468,7 +470,7 @@ export struct NativeReplyBillingSheet {
           )
           Divider().color($r('app.color.native_chat_stroke')).strokeWidth(0.75)
           this.breakdownSection(
-            this.isEn() ? 'Output' : '输出',
+            this.isEn() ? 'Total output' : '累计输出',
             '',
             `${formatBillingUnitPrice(this.estimate.rates.output)} ${this.isEn() ? 'CNY / 1M tokens' : '元 / 百万 tokens'}`,
             `${formatBillingTokenCount(this.estimate.outputTokens)} tokens`,
@@ -492,8 +494,8 @@ export struct NativeReplyBillingSheet {
               this.drawContextRing();
             })
           Text(this.isEn()
-            ? `Context used up to this turn: ${this.estimate.contextPercent}%`
-            : `截止到本轮，上下文已占用 ${this.estimate.contextPercent}%`)
+            ? (this.estimate.totalContextTokens > 0 ? `Last reported main request · ${this.estimate.contextPercent}%` : 'Main request usage unavailable')
+            : (this.estimate.totalContextTokens > 0 ? `最近一次主请求输入及输出占用 ${this.estimate.contextPercent}%` : '主请求未报告用量'))
             .fontSize(this.fs(12))
             .fontColor($r('app.color.native_chat_action'))
         }

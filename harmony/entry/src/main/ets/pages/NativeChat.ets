@@ -39,7 +39,7 @@ import {
 import {
   clearNativeOpenAIFileCapability, DEFAULT_GEMINI_BASE_URL, DEFAULT_GEMINI_MODEL,
   getNativeOpenAIFileCapability, getNativeOpenAISearchMode,
-  isDeepSeekOfficialNativeHost, limitNativeRequestImages, markNativeOpenAIThinkingUnsupported,
+  canSendNativeFileRef, isDeepSeekOfficialNativeHost, limitNativeRequestImages, markNativeOpenAIThinkingUnsupported,
   MAX_NATIVE_REQUEST_IMAGES, NativeChatClient, NativeChatConfig, NativeChatFileRef,
   NativeChatMessage, NativeModelError, NativeOpenAIFileBlockStyle, NativeOpenAISearchMode,
   NativeReplyOutcome, nextNativeOpenAISearchFallback, setNativeOpenAIFileCapability,
@@ -51,13 +51,15 @@ import { NativeDataSettings, NativeMigrationChoiceModel, NativeMigrationChoices 
 import { NativeSpeechSettings } from '../native/NativeSpeechSettings';
 import { NativeFeedbackReport } from '../native/NativeFeedbackReport';
 import { recordNativeFeedbackLog } from '../native/NativeFeedbackService';
+import { NativeHistoryPublishedError } from '../native/NativeFileSystem';
 import { NativeDeepSeekAccount, NativeDeepSeekAccountController,
   NativeDeepSeekExchangeError } from '../native/NativeDeepSeekAccount';
 import { NativeOAuthLoopbackServer } from '../native/NativeOAuthLoopbackServer';
 import { nativeCredentialError, NativeOnboarding, NativeOnboardingView } from '../native/NativeOnboarding';
 import {
   attachmentMime, canInlineNativeGeminiBinaryFile, canInlineNativeTextFile, NativeAttachment, NativeAttachmentQuota,
-  NativeAttachmentUploadError, NativeAttachmentValidationError, NativeChatAttachments,
+  NativeAttachmentUploadError, NativeAttachmentValidationError, NativeChatAttachments, usesRankAIFileLimit,
+  validateNativeAttachmentBytes,
 } from '../native/NativeChatAttachments';
 import {
   hasNativeClipboardAttachments, NativeClipboardAttachments, readNativeAttachmentClipboard, releaseNativeAttachmentClipboard,
@@ -68,7 +70,7 @@ import {
 } from '../native/NativeAttachmentDrop';
 import {
   commitChatBackup, hydrateImportedAttachment, importedAttachmentOriginalPath, importedAttachmentOriginalUri,
-  importedAttachmentPreview, mergeChatBackup,
+  importedAttachmentPreview, mergeChatBackup, NativeBackupMergeResult,
   NativeChatBackup, nativeArchivedReplyTemplate, NATIVE_BACKUP_UNREADABLE_CONVERSATION, resolveImportedAttachmentPreview,
 } from '../native/NativeChatBackup';
 import { NativeAvifImage } from '../native/NativeAvifImage';
@@ -101,17 +103,19 @@ import {
   setConversationAutoCompact, setConversationsPinned, toggleConversationPin,
   unloadedConversation, updateConversationCompactions, updateConversationMessage, upsertConversation, visibleMessages,
 } from '../native/NativeConversation';
+import { mergeNativeRequestUsage, NativeMessageUsage } from '../native/NativeRequestUsage';
 import {
   buildFilteredConversationForRounds, buildNativeSessionHandoffText, clearNativeTokenEstimateCache,
   disableAllNativeCompactionSpans,
   disableNativeCompactionSpan, emptyNativeContextStats, enableDisabledNativeCompactionSpans,
   estimateNativeTextTokens, exportSelectedNativeRoundsMarkdown, extractNativeContextRounds, inspectNativeContextStats,
-  NativeCompactionOutcome, NativeCompactionProgress, NativeCompactionRunner, NativeCompactionTarget,
+  NativeCompactionBlockResult, NativeCompactionCommitGuard, NativeCompactionFailure, NativeCompactionOutcome,
+  NativeCompactionProgress, NativeCompactionRunner, NativeCompactionTarget, nativeContextDiagnostics, nativeRequestDiagnostics,
   NativeContextStats, nativeContextStatusColor, PROACTIVE_1M_TOKEN_THRESHOLD, projectNativeContextItems,
   recallNativeRelevantHistory, resolveActiveNativeCompactions, resolveNativeRecentPreviousSummaries,
   selectAutoNativeCompactionTargets, selectBatchNativeCompactionTargets, shouldReleaseNative1MMode,
   toNativeCompactionMessagePair,
-  updateNativeCompactionSummary, upsertNativeCompactionSpan,
+  updateNativeCompactionSummary,
 } from '../native/NativeContextCompaction';
 import {
   NativeCompactionTimelineCard, NativeContextMemorySheet, NativeRecalledMemoryPill,
@@ -147,12 +151,15 @@ import {
   resolveNativeBillingSource,
 } from '../native/NativeReplyBilling';
 import {
-  createSidebarRows, createSidebarSections, filterSidebarGroups, matchesSidebarBody, NativeSidebarRow, NativeSidebarSearch,
+  createSidebarRows, createSidebarSections, filterLargeSidebar, filterSidebarGroups, NativeSidebarRow, NativeSidebarSearch,
   NativeSidebarSection, NativeSidebarSession, normalizeSidebarQuery, SIDEBAR_HISTORY_PAGE_SIZE, visibleSidebarRowIndex,
 } from '../native/NativeSidebarHistory';
 import {
-  findInMemorySearchHit, NativeSearchHit, NativeSearchIndexStore, parseSearchQuery,
-} from '../native/NativeSearchIndex';
+  groupLargeSidebar, partitionSidebarSessions, sidebarSearchGroups, SIDEBAR_SYNC_LIMIT,
+} from '../native/NativeSidebarDirectory';
+import type { NativeSearchHit } from '../native/NativeSearchText';
+import { NativeSearchIndexStore } from '../native/NativeSearchIndex';
+import { hydrateSearchPage, searchHistory } from '../native/NativeHistorySearch';
 
 import { NativeBalanceRequest, NativeBalanceStore, NativeDeepSeekBalance, NativeGrantedCreditLot } from '../native/NativeProviderBalance';
 import {
@@ -184,12 +191,12 @@ import {
   importProjectOrWorldbookJson, importStudioPayloadIntoSnapshot, isPngBytes, isZipBytes,
   matchCharacterInCast, parseAiVisionCardJson, parseCharacterCardJson, parseCharxBytes,
   parseMemoryMutationsJson, parsePngCardBytes, retrieveLocalKnowledge, retrievalMatchedLoreTitles,
-  SessionCreationBinding, shouldCutoverToCharacterExecution, splitCharacterChatBubbles,
+  resolveStudioBindings, SessionCreationBinding, splitCharacterChatBubbles, StudioPackagePayload,
   splitStreamingCharacterBubbles, StreamingCharacterBubbles, upsertCharacterInSnapshot,
   upsertGroupInSnapshot, upsertMemoryInSnapshot, upsertWorldbookInSnapshot,
   visibleDirectorStreamPrefix, WorldbookEntry,
 } from '../native/NativeCharacterStudio';
-import { NativeCharacterStudioStorage } from '../native/NativeCharacterStudioStorage';
+import { MAX_STUDIO_BACKUP_BYTES, NativeCharacterStudioStorage } from '../native/NativeCharacterStudioStorage';
 import {
   NativeCharacterAvatar, NativeCharacterInvocationCards, NativeCharacterStudioSheet,
   NativeCharacterTypingBubble, NativeCreationProjectSheet,
@@ -205,11 +212,25 @@ interface NativeReply {
   transientRecallBlock?: string;
   uploadQuotaShown?: boolean;
   stopPreparing?: () => void;
+  autoCompaction?: NativeCompactionRunner;
+  outboundDraft?: NativeDraft;
+  usageBeforeRequest?: NativeMessageUsage;
+  requestRevision?: number;
+  compactionBatch?: string;
+  reportedInput?: number;
   resumeRetry?: () => void;
   completion?: Promise<void>;
 }
 
+interface NativeMemoryExtraction {
+  sessionId: string;
+  client: NativeChatClient;
+}
+
 interface NativePreparedReplyFile {
+  // Hydrating a ZIP image assigns a fresh local UUID. Map its outbound reference
+  // to that ID rather than the immutable file ID in the source archive.
+  attachmentId?: string;
   file?: NativeChatFileRef;
   failure?: NativeFailedUpload;
 }
@@ -339,6 +360,8 @@ struct NativeChat {
   @State private activeCompactSessionId: string = '';
   @State private activeCompactProgress: NativeCompactionProgress | null = null;
   private readonly compactionRunners: Map<string, NativeCompactionRunner> = new Map<string, NativeCompactionRunner>();
+  private readonly compactionProgress = new Map<string, NativeCompactionProgress>();
+  private readonly nextCompactionBatch = new Map<string, string>();
   @State private rcSession: NativeRankChordSession | null = null;
   @State private rcLoginVisible: boolean = false;
   @State private rcProfileVisible: boolean = false;
@@ -512,6 +535,7 @@ struct NativeChat {
   private historySaveRetryTimer: number = -1;
   private readonly draftStorage = new NativeDraftStorage();
   private readonly draftHistoryWrites = new Map<string, string>();
+  private readonly draftUploadAttempts = new Map<string, string>();
   private readonly removedDraftFiles = new Map<string, NativeAttachment>();
   private draftStorageReady: boolean = false;
   private draftSaving: boolean = false;
@@ -597,7 +621,13 @@ struct NativeChat {
   private sidebarSessions?: NativeConversation[];
   private sidebarGroups: NativeConversationGroup[] = [];
   private filteredSidebarGroups: NativeConversationGroup[] = [];
-  private sidebarMatches: Set<string> = new Set<string>();
+  private sidebarHistorySource?: NativeConversation[];
+  private sidebarProjects: Map<string, NativeConversation[]> = new Map<string, NativeConversation[]>();
+  private sidebarProjectChats: NativeConversation[] = [];
+  private sidebarGroupGen: number = 0;
+  private sidebarFilterGen: number = 0;
+  @State private sidebarPreparing: boolean = false;
+  @State private sidebarSearching: boolean = false;
   private sidebarQuery: string = '';
   private sidebarLimit: number = SIDEBAR_HISTORY_PAGE_SIZE;
   private sidebarResultCount: number = 0;
@@ -624,6 +654,9 @@ struct NativeChat {
   private anchorTimer: number = -1;
   private readonly drafts: Map<string, NativeDraft> = new Map();
   private readonly studioStorage = new NativeCharacterStudioStorage();
+  private studioWrites: Promise<void> = Promise.resolve();
+  private openingStudioSession: boolean = false;
+  @State private studioReadError: boolean = false;
   @State private studioSnapshot: CharacterStudioSnapshot = createEmptyStudioSnapshot();
   @State private characterStudioSheetVisible: boolean = false;
   @State private characterStudioInitialId: string = '';
@@ -632,6 +665,8 @@ struct NativeChat {
   @State private projectStudioGroupId: string = '';
   @State private expandedProjectIds: string[] = [];
   private studioActiveTurnPrefix: Map<string, string> = new Map();
+  private readonly memoryExtractions = new Map<string, NativeMemoryExtraction>();
+  @State private liveInvocations: CharacterInvocationRecord[] = [];
   @State private visible: boolean = false;
   private latestScrollGeneration: number = 0;
   private latestScrollQueued: boolean = false;
@@ -766,6 +801,7 @@ struct NativeChat {
         this.history = history;
       }
       this.conversationCache.confirm(this.history.sessions);
+      await this.reconcileStudioLinks();
       reloaded = true;
     } catch {
       this.cancelHistorySaveRetry();
@@ -797,6 +833,10 @@ struct NativeChat {
     this.clearUploadQuota();
     this.sidebarSearch.cancel();
     this.searchQueryGen++;
+    this.sidebarFilterGen++;
+    this.sidebarGroupGen++;
+    this.sidebarPreparing = false;
+    this.sidebarSearching = false;
     if (this.searchBackfillTimer >= 0) {
       clearTimeout(this.searchBackfillTimer);
       this.searchBackfillTimer = -1;
@@ -964,7 +1004,7 @@ struct NativeChat {
       const context = this.host();
       // Start a fresh chat on cold launch. Drafts are restored by session when opened.
       this.history = selectConversation(await this.storage.loadConversations(context, true), null);
-      this.studioSnapshot = await this.studioStorage.load(context);
+      await this.loadStudio(context);
       this.refreshSidebarHistory();
       this.conversationCache.confirm(this.history.sessions);
       let legacyFreeUpgrade = false;
@@ -1057,7 +1097,7 @@ struct NativeChat {
         const activeReplyIds = new Set<string>(this.replies.map((r: NativeReply): string => r.sessionId));
         for (const s of snapshot.sessions) {
           if (!s.unloaded && !s.unreadable && !activeReplyIds.has(s.id)) {
-            void this.searchIndex.indexSessionIncremental(context, s);
+            void this.searchIndex.indexSessionIncremental(context, s, this.storage.committedDigest(s));
           }
         }
         if (!this.hasPendingHistorySave()) {
@@ -1076,6 +1116,19 @@ struct NativeChat {
       this.historyWritesPending--;
       this.trimConversationCache();
     }
+  }
+
+  private async adoptHistoryImport(merged: NativeBackupMergeResult): Promise<void> {
+    this.history = merged.history;
+    await this.reconcileStudioLinks();
+    if (merged.pendingSync) {
+      this.historyFailedSaveSequence = ++this.historySaveSequence;
+      this.historySaveError = true;
+      this.scheduleHistorySaveRetry();
+      throw new NativeHistoryPublishedError(this.label('对话已导入，写盘待确认。请保留备份并重试。',
+        'Chats imported. Keep the backup and retry to confirm the save.'));
+    }
+    this.conversationCache.confirm(this.history.sessions);
   }
 
   private hasPendingHistorySave(): boolean {
@@ -1149,7 +1202,7 @@ struct NativeChat {
     if (this.draftDirty && this.draftStorageReady) {
       tasks.push(this.persistDrafts());
     }
-    tasks.push(this.studioStorage.flush());
+    tasks.push(this.studioWrites.then((): Promise<void> => this.studioStorage.flush()));
     tasks.push(flushNativeChatStorage());
     await Promise.allSettled(tasks);
   }
@@ -2173,7 +2226,7 @@ struct NativeChat {
       this.retryingConversationIds.includes(id)) return;
     this.retryingConversationIds = [...this.retryingConversationIds, id];
     try {
-      const recovered = await this.storage.loadConversation(this.host(), id);
+      const recovered = await this.storage.loadConversation(this.host(), id, !previous.unreadable, true);
       if (this.deletingSessionIds.has(id) || this.session(id) !== previous) return;
       this.history = upsertConversation(this.history, recovered);
       this.conversationCache.confirm(this.history.sessions, new Set<string>([id]));
@@ -2228,7 +2281,7 @@ struct NativeChat {
 
   private syncHistoryViews(): void {
     this.syncMessageList();
-    if (this.sidebarSessions !== this.history.sessions) this.refreshSidebarHistory();
+    if (this.sidebarHistorySource !== this.history.sessions) this.refreshSidebarHistory();
     this.syncContinuationState();
   }
 
@@ -2895,7 +2948,7 @@ struct NativeChat {
     this.pushUpTimer = setInterval(step, 16);
   }
 
-  private activate(id: string | null, targetMessageId: string = ''): void {
+  private activate(id: string | null, targetMessageId: string = '', newSession?: NativeConversation): void {
     if (!this.canModifyHistory()) {
       return;
     }
@@ -2911,16 +2964,18 @@ struct NativeChat {
       this.closeInlineCamera(true);
       this.rememberCurrentDraft();
       this.stopVoice();
-      this.history = selectConversation(this.history, id);
+      this.history = newSession ? upsertConversation(this.history, newSession, true) : selectConversation(this.history, id);
+      this.syncActiveCompactionProgress();
       this.restoreDraft(id ?? '');
+      if (this.draftDirty) this.scheduleDraftSave(true);
       this.closeMessageEditor();
       this.titleTap = 0;
       this.status = '';
       if (!targetMessageId) {
         this.scrollToLatest();
       }
-      // Switching chats only changes the index. Ongoing replies still need checkpoints.
-      void this.save(this.host(), true);
+      // A new bound chat needs a full commit; switching existing chats only changes the index.
+      void this.save(this.host(), !newSession);
     }
     this.setDrawer(false);
     const selected = this.session(id);
@@ -2936,7 +2991,7 @@ struct NativeChat {
     if (open) {
       this.closeInlineCamera(true);
       this.getUIContext().getFocusController().clearFocus();
-      this.refreshSidebarHistory();
+      if (this.sidebarHistorySource !== this.history.sessions) this.refreshSidebarHistory();
       void this.refreshBalance();
     } else if (!this.wide()) {
       this.rememberSidebarDrawerPosition();
@@ -2995,16 +3050,45 @@ struct NativeChat {
   }
 
   private refreshSidebarHistory(): void {
-    const boundIds = new Set<string>();
-    for (let i = 0; i < this.studioSnapshot.bindings.length; i++) {
-      boundIds.add(this.studioSnapshot.bindings[i].sessionId);
-    }
-    const plainSessions = this.history.sessions.filter((s: NativeConversation): boolean => !boundIds.has(s.id));
-    this.sidebarSessions = plainSessions;
+    const sessions = this.history.sessions;
+    const directory = partitionSidebarSessions(sessions, this.studioSnapshot.bindings);
+    this.sidebarHistorySource = sessions;
+    this.sidebarSessions = directory.plain;
+    this.sidebarProjects = directory.projects;
+    this.sidebarProjectChats = directory.searchableProjects;
     if (!this.sidebarSessions.length) this.sidebarDrawerPosition = undefined;
-    this.sidebarGroups = groupConversations(plainSessions);
-    this.refreshSidebarResults();
-    this.scheduleSidebarSearch();
+    this.refreshSidebarGroups();
+  }
+
+  private refreshSidebarGroups(): void {
+    const sessions = this.sidebarSessions ?? [];
+    const gen = ++this.sidebarGroupGen;
+    this.sidebarFilterGen++;
+    const publish = (groups: NativeConversationGroup[]): void => {
+      if (gen !== this.sidebarGroupGen) return;
+      this.sidebarPreparing = false;
+      this.sidebarGroups = groups;
+      this.refreshSidebarResults();
+      this.scheduleSidebarSearch();
+    };
+    if (sessions.length <= SIDEBAR_SYNC_LIMIT) {
+      publish(groupConversations(sessions));
+      return;
+    }
+    this.searchQueryGen++;
+    this.sidebarSearch.cancel();
+    this.sidebarPreparing = true;
+    this.sidebarGroups = [];
+    this.publishSidebarResults([]);
+    const cancelled = (): boolean => gen !== this.sidebarGroupGen;
+    void groupLargeSidebar(sessions, cancelled).then((groups: NativeConversationGroup[] | undefined): void => {
+      if (groups) publish(groups);
+    }).catch((): void => {
+      if (cancelled()) return;
+      this.sidebarPreparing = false;
+      this.sidebarHistorySource = undefined;
+      this.toast(this.label('无法加载会话目录', 'Unable to load chat list'));
+    });
   }
 
   private scheduleSidebarDateRefresh(): void {
@@ -3014,8 +3098,7 @@ struct NativeChat {
     this.sidebarDateTimer = setTimeout(() => {
       this.sidebarDateTimer = -1;
       if (!this.visible) return;
-      this.sidebarGroups = groupConversations(this.sidebarSessions ?? []);
-      this.refreshSidebarResults();
+      this.refreshSidebarGroups();
       this.scheduleSidebarDateRefresh();
     }, midnight - now);
   }
@@ -3027,9 +3110,9 @@ struct NativeChat {
     this.sidebarQuery = query;
     this.sidebarDrawerPosition = undefined;
     this.sidebarDrawerFirst = undefined;
-    this.sidebarMatches = new Set<string>();
     this.sidebarSearchHits = new Map<string, NativeSearchHit>();
     this.sidebarLimit = SIDEBAR_HISTORY_PAGE_SIZE;
+    if (query && (this.sidebarSessions?.length ?? 0) > SIDEBAR_SYNC_LIMIT) this.publishSidebarResults([]);
     this.refreshSidebarResults();
     this.sidebarScroller.scrollEdge(Edge.Top);
     this.scheduleSidebarSearch();
@@ -3048,29 +3131,29 @@ struct NativeChat {
     this.searchBackfillRunning = true;
     try {
       const context = this.host();
-      const indexed = await this.searchIndex.getIndexedTimestamps(context);
+      const indexed = await this.searchIndex.getIndexedRevisions(context);
       const snapshot = this.history.sessions.slice();
       for (let i = 0; i < snapshot.length; i++) {
         if (!this.loaded || this.deletingSessions) return;
         const s = snapshot[i];
-        const indexedAt = indexed.get(s.id);
-        if (indexedAt !== undefined && indexedAt >= s.updatedAt) continue;
+        const digest = this.storage.snapshotDigest(context, s.id);
+        if (!digest || indexed.get(s.id) === digest) continue;
         // Pause backfill while any AI response is actively streaming so rendering stays lock-free.
         while (this.replies.length > 0) {
           await new Promise<void>((resolve): void => { setTimeout(resolve, 600); });
           if (!this.loaded || this.deletingSessions) return;
         }
         try {
-          const fullSession = (s.unloaded || s.unreadable)
+          const fullSession = (s.unloaded || s.unreadable || this.storage.committedDigest(s) !== digest)
             ? await this.storage.loadConversation(context, s.id, true)
             : s;
           if (fullSession && !fullSession.unloaded && !fullSession.unreadable) {
-            await this.searchIndex.indexSessionIncremental(context, fullSession);
+            await this.searchIndex.indexSessionIncremental(context, fullSession, this.storage.committedDigest(fullSession));
           }
         } catch {
           // Skip corrupt individual session without interrupting backfill.
         }
-        await new Promise<void>((resolve): void => { setTimeout(resolve, 30); });
+        await new Promise<void>((resolve): void => { setTimeout(resolve, this.sidebarQuery ? 30 : 1); });
       }
     } finally {
       this.searchBackfillRunning = false;
@@ -3081,75 +3164,65 @@ struct NativeChat {
     const query = this.sidebarQuery;
     const gen = ++this.searchQueryGen;
     this.sidebarSearch.cancel();
-    if (!query) {
-      this.sidebarMatches = new Set<string>();
+    this.sidebarSearching = !!query && !this.sidebarPreparing;
+    if (!query || this.sidebarPreparing) {
       this.sidebarSearchHits = new Map<string, NativeSearchHit>();
       return;
     }
-    const parsed = parseSearchQuery(query);
-    if (!parsed) return;
     const context = this.host();
-    const sessionsSnapshot = this.history.sessions.slice();
-    const titleById = new Map<string, string>();
-    for (let i = 0; i < sessionsSnapshot.length; i++) {
-      titleById.set(sessionsSnapshot[i].id, sessionsSnapshot[i].title);
-    }
-
-    void (async (): Promise<void> => {
-      // 1. O(log N) inverted SQLite RDB FTS4 search (`order=desc` early termination)
-      const ftsHits = await this.searchIndex.search(
-        context,
-        query,
-        titleById,
-        (sessionId: string): Promise<NativeConversation | undefined> =>
-          this.storage.loadConversation(context, sessionId, true).catch((): undefined => undefined),
-        (): boolean => gen !== this.searchQueryGen,
-      );
-      if (gen !== this.searchQueryGen) return;
-
-      // 2. Supplement with in-memory loaded sessions + titles for un-backfilled sessions
-      const combinedHits = new Map<string, NativeSearchHit>(ftsHits);
-      for (let i = 0; i < sessionsSnapshot.length; i++) {
-        if (gen !== this.searchQueryGen) return;
-        const s = sessionsSnapshot[i];
-        const memHit = findInMemorySearchHit(s, parsed);
-        if (memHit) {
-          if (!memHit.isTitleHit || !combinedHits.has(s.id)) {
-            combinedHits.set(s.id, memHit);
-          }
-        }
-      }
-      if (gen !== this.searchQueryGen) return;
-
-      const matchedSet = new Set<string>();
-      combinedHits.forEach((_hit: NativeSearchHit, sid: string): void => { matchedSet.add(sid); });
-      this.sidebarSearchHits = combinedHits;
-      this.sidebarMatches = matchedSet;
+    const groups = sidebarSearchGroups(this.sidebarGroups, this.sidebarProjectChats);
+    const cancelled = (): boolean => gen !== this.searchQueryGen;
+    const publish = (hits: Map<string, NativeSearchHit>): void => {
+      if (cancelled()) return;
+      this.sidebarSearchHits = hits;
       this.refreshSidebarResults();
+    };
+    this.sidebarSearch.schedule((): void => {
+      void searchHistory(context, this.storage, this.searchIndex, groups, query, this.sidebarLimit,
+        cancelled, publish).then(publish).catch((): void => {
+          if (!cancelled()) this.toast(this.label('无法检索本地会话', 'Unable to search local chats'));
+        }).finally((): void => {
+          if (!cancelled()) this.sidebarSearching = false;
+        });
+    });
+  }
 
-      // 3. If background backfill hasn't finished yet, also run incremental fallback scan on remaining unloaded sessions
-      if (this.searchBackfillRunning) {
-        const skipIds = new Set<string>(matchedSet);
-        this.sidebarSearch.schedule(sessionsSnapshot, query, (extraMatches: Set<string>): void => {
-          if (gen !== this.searchQueryGen) return;
-          if (extraMatches.size > 0) {
-            const merged = new Set<string>(this.sidebarMatches);
-            extraMatches.forEach((id: string): void => { merged.add(id); });
-            this.sidebarMatches = merged;
-            this.refreshSidebarResults();
-          }
-        }, (session: NativeConversation): Promise<NativeConversation> =>
-          this.storage.loadConversation(context, session.id, true), skipIds,
-          (ids: string[], targetQuery: string): Promise<string[]> =>
-            this.storage.searchConversationMatches(context, ids, targetQuery,
-              (loaded: NativeConversation): boolean => matchesSidebarBody(loaded, targetQuery)));
-      }
-    })();
+  private loadSidebarPreviews(from: number): void {
+    if (!this.sidebarQuery) return;
+    const hits = this.sidebarSearchHits;
+    const ids: string[] = [];
+    for (let i = from; i < this.sidebarRows.length; i++) {
+      const row = this.sidebarRows[i].session;
+      if (row && hits.get(row.id)?.deferred) ids.push(row.id);
+    }
+    if (!ids.length) return;
+    const gen = this.searchQueryGen;
+    const cancelled = (): boolean => gen !== this.searchQueryGen || hits !== this.sidebarSearchHits;
+    void hydrateSearchPage(this.host(), this.storage, this.sidebarQuery, hits, ids, cancelled).then((): void => {
+      if (cancelled()) return;
+      this.refreshSidebarResults();
+    });
   }
 
   private refreshSidebarResults(): void {
-    this.filteredSidebarGroups = filterSidebarGroups(this.sidebarGroups, this.sidebarQuery,
-      this.label('新对话', 'New chat'), this.sidebarMatches);
+    const gen = ++this.sidebarFilterGen;
+    const untitled = this.label('新对话', 'New chat');
+    if (this.sidebarQuery && (this.sidebarSessions?.length ?? 0) > SIDEBAR_SYNC_LIMIT) {
+      const cancelled = (): boolean => gen !== this.sidebarFilterGen;
+      void filterLargeSidebar(this.sidebarGroups, this.sidebarQuery, untitled, this.sidebarSearchHits, cancelled)
+        .then((groups: NativeConversationGroup[] | undefined): void => {
+          if (groups && !cancelled()) this.publishSidebarResults(groups);
+        }).catch((): void => {
+          if (!cancelled()) this.toast(this.label('无法检索本地会话', 'Unable to search local chats'));
+        });
+      return;
+    }
+    this.publishSidebarResults(filterSidebarGroups(this.sidebarGroups, this.sidebarQuery, untitled,
+      this.sidebarSearchHits));
+  }
+
+  private publishSidebarResults(groups: NativeConversationGroup[]): void {
+    this.filteredSidebarGroups = groups;
     this.sidebarResultCount = 0;
     for (const group of this.filteredSidebarGroups) this.sidebarResultCount += group.sessions.length;
     this.updateSidebarRows();
@@ -3183,8 +3256,10 @@ struct NativeChat {
     // A 44 vp item plus list spacing makes seven rows about 320 vp from the end.
     if ((this.wide() || this.drawerOpen) && lastIndex >= this.sidebarRows.length - 8 &&
       this.sidebarLimit < this.sidebarResultCount) {
+      const previous = this.sidebarRows.length;
       this.sidebarLimit += SIDEBAR_HISTORY_PAGE_SIZE;
       this.updateSidebarRows();
+      this.loadSidebarPreviews(previous);
     }
   }
 
@@ -3327,15 +3402,12 @@ struct NativeChat {
       }
       if (this.studioSnapshot.bindings.some((b: SessionCreationBinding): boolean => deleted.has(b.sessionId)) ||
         this.studioSnapshot.invocations.some((inv: CharacterInvocationRecord): boolean => deleted.has(inv.sessionId))) {
-        const cleanedSnapshot: CharacterStudioSnapshot = {
-          version: this.studioSnapshot.version,
-          characters: this.studioSnapshot.characters,
-          creationGroups: this.studioSnapshot.creationGroups,
-          worldbookEntries: this.studioSnapshot.worldbookEntries,
-          bindings: this.studioSnapshot.bindings.filter((b: SessionCreationBinding): boolean => !deleted.has(b.sessionId)),
-          invocations: this.studioSnapshot.invocations.filter((inv: CharacterInvocationRecord): boolean => !deleted.has(inv.sessionId)),
-        };
-        this.saveStudioSnapshot(cleanedSnapshot);
+        await this.saveStudioSnapshot((current: CharacterStudioSnapshot): CharacterStudioSnapshot => ({
+          version: current.version, characters: current.characters, creationGroups: current.creationGroups,
+          worldbookEntries: current.worldbookEntries,
+          bindings: current.bindings.filter((b: SessionCreationBinding): boolean => !deleted.has(b.sessionId)),
+          invocations: current.invocations.filter((inv: CharacterInvocationRecord): boolean => !deleted.has(inv.sessionId)),
+        }));
       }
     } finally {
       this.deletingSessions = false;
@@ -3357,6 +3429,7 @@ struct NativeChat {
     await this.draftStorage.save(context, []);
     this.draftStorageReady = true;
     this.draftHistoryWrites.clear();
+    this.draftUploadAttempts.clear();
     this.drafts.clear();
     this.stopVoice();
     this.restoreDraft('');
@@ -3379,6 +3452,7 @@ struct NativeChat {
     // Keep shared attachment uploads available to later requests.
     if (reply.uploadingIds.length > 0) this.stoppedUploadReplies.set(reply.client, reply);
     reply.stopPreparing?.();
+    reply.autoCompaction?.abort();
     reply.client.cancel();
     reply.resumeRetry?.();
   }
@@ -3389,6 +3463,14 @@ struct NativeChat {
   }
 
   private cancelReply(id: string): void {
+    this.compactionRunners.get(id)?.abort();
+    this.nextCompactionBatch.delete(id);
+    this.memoryExtractions.forEach((job: NativeMemoryExtraction, characterId: string): void => {
+      if (job.sessionId === id) {
+        this.memoryExtractions.delete(characterId);
+        job.client.cancel();
+      }
+    });
     const reply = this.reply(id);
     if (reply) {
       reply.stopped = true;
@@ -3403,6 +3485,10 @@ struct NativeChat {
   }
 
   private cancelAllReplies(): void {
+    this.memoryExtractions.forEach((job: NativeMemoryExtraction): void => job.client.cancel());
+    this.memoryExtractions.clear();
+    this.nextCompactionBatch.clear();
+    this.compactionRunners.forEach((runner: NativeCompactionRunner): void => runner.abort());
     this.replies.forEach((reply: NativeReply) => { this.cancelReply(reply.sessionId); });
     this.stoppedUploadReplies.forEach((reply: NativeReply) => { this.cancelReplyUploads(reply); });
   }
@@ -3562,12 +3648,99 @@ struct NativeChat {
     this.scheduleDraftSave(true);
   }
 
-  private saveStudioSnapshot(next: CharacterStudioSnapshot): void {
-    this.studioSnapshot = next;
-    this.refreshSidebarHistory();
-    if (this.loaded) {
-      void this.studioStorage.save(this.host(), next);
+  private async loadStudio(context: common.UIAbilityContext): Promise<void> {
+    try {
+      await this.studioWrites;
+      const stored = await this.studioStorage.load(context);
+      this.studioSnapshot = resolveStudioBindings(stored, this.history.sessions);
+      this.studioReadError = false;
+      this.refreshSidebarHistory();
+    } catch {
+      this.studioReadError = true;
+      this.toast(this.label('工作室读取失败，已保护原文件。请从侧栏重试。',
+        'Studio could not be read. The original is protected. Retry from the sidebar.'));
     }
+  }
+
+  private async reconcileStudioLinks(): Promise<void> {
+    if (this.studioReadError || !this.studioSnapshot.bindings.length) return;
+    await this.saveStudioSnapshot((snapshot: CharacterStudioSnapshot): CharacterStudioSnapshot =>
+      resolveStudioBindings(snapshot, this.history.sessions));
+  }
+
+  // Queue the mutation itself so simultaneous edits cannot commit two snapshots based on the same old state.
+  private saveStudioSnapshot(change: (snapshot: CharacterStudioSnapshot) => CharacterStudioSnapshot | undefined): Promise<boolean> {
+    const commit = async (): Promise<boolean> => {
+      if (!this.loaded || this.studioReadError) {
+        this.toast(this.label('工作室读取失败，已暂停写入。请从侧栏重试。',
+          'Studio writes are paused. Retry loading from the sidebar.'));
+        return false;
+      }
+      try {
+        const previous = this.studioSnapshot;
+        const next = change(previous);
+        if (!next) return false;
+        if (next === previous) return true;
+        await this.studioStorage.save(this.host(), next);
+        this.studioSnapshot = next;
+      } catch (error) {
+        this.toast((error as Error).message === 'STUDIO_SIZE_LIMIT' ?
+          this.label('工作室数据超过 32 MiB，原文件已保留。请先导出备份。', 'Studio exceeds 32 MiB. Back up before retrying.') :
+          this.label('工作室保存失败，原文件已保留。请检查存储空间后重试。', 'Studio save failed. Check storage and retry.'));
+        return false;
+      }
+      // The state is already durable. A UI refresh failure cannot turn the commit
+      // into a rollback and delete avatar files that are now referenced on disk.
+      try {
+        this.refreshSidebarHistory();
+      } catch {
+        this.sidebarSessions = undefined;
+        this.sidebarHistorySource = undefined;
+      }
+      return true;
+    };
+    const saved = this.studioWrites.then(commit, commit);
+    this.studioWrites = saved.then<void, void>(() => {}, () => {});
+    return saved;
+  }
+
+  private async restoreStudioPayload(payload: StudioPackagePayload, groupId?: string): Promise<boolean> {
+    const staged: string[] = [];
+    let saved = false;
+    try {
+      await this.studioStorage.restoreAvatars(this.host(), payload, staged);
+      saved = await this.saveStudioSnapshot((snapshot: CharacterStudioSnapshot): CharacterStudioSnapshot =>
+        importStudioPayloadIntoSnapshot(snapshot, payload, groupId, this.history.sessions));
+      return saved;
+    } finally {
+      if (!saved) {
+        for (const path of staged) await fileIo.unlink(path).catch(() => {});
+      }
+    }
+  }
+
+  private saveCharacterWithLore(card: CharacterCard, groupName: string, entries: WorldbookEntry[],
+    description: string = ''): Promise<boolean> {
+    return this.saveStudioSnapshot((current: CharacterStudioSnapshot): CharacterStudioSnapshot => {
+      const existing = current.characters.find((c: CharacterCard): boolean => c.id === card.id);
+      if (existing) card.memories = existing.memories;
+      let next = upsertCharacterInSnapshot(current, card);
+      if (!entries.length) return next;
+      const now = Date.now();
+      const gid = generateStudioId();
+      next = upsertGroupInSnapshot(next, {
+        id: gid, name: groupName, description, characterIds: [card.id], createdAt: now, updatedAt: now,
+      });
+      for (const entry of entries) {
+        next = upsertWorldbookInSnapshot(next, {
+          id: entry.id, groupId: gid, title: entry.title, category: entry.category, content: entry.content,
+          keywords: entry.keywords, activationMode: entry.activationMode, visibilityScope: entry.visibilityScope,
+          allowedCharacterIds: entry.allowedCharacterIds, priority: entry.priority, enabled: entry.enabled,
+          createdAt: entry.createdAt, updatedAt: entry.updatedAt,
+        });
+      }
+      return next;
+    });
   }
 
   private bindingForSession(sessionId: string | null): SessionCreationBinding | undefined {
@@ -3622,14 +3795,7 @@ struct NativeChat {
   }
 
   private projectSessions(groupId: string): NativeConversation[] {
-    const ids = new Set<string>();
-    for (let i = 0; i < this.studioSnapshot.bindings.length; i++) {
-      const b = this.studioSnapshot.bindings[i];
-      if (b.mode === 'creation_session' && b.groupId === groupId) {
-        ids.add(b.sessionId);
-      }
-    }
-    return this.history.sessions.filter((s: NativeConversation): boolean => ids.has(s.id));
+    return this.sidebarProjects.get(groupId) ?? [];
   }
 
   private filteredSidebarCharacters(): CharacterCard[] {
@@ -3651,7 +3817,7 @@ struct NativeChat {
       if (g.name.toLowerCase().indexOf(q) >= 0 || g.description.toLowerCase().indexOf(q) >= 0) return true;
       const sessions = this.projectSessions(g.id);
       for (let i = 0; i < sessions.length; i++) {
-        if (sessions[i].title.toLowerCase().indexOf(q) >= 0 || this.sidebarMatches.has(sessions[i].id)) return true;
+        if (sessions[i].title.toLowerCase().indexOf(q) >= 0 || this.sidebarSearchHits.has(sessions[i].id)) return true;
       }
       return false;
     });
@@ -3671,7 +3837,7 @@ struct NativeChat {
   }
 
   private invocationsForMessage(messageId: string): CharacterInvocationRecord[] {
-    const out: CharacterInvocationRecord[] = [];
+    const out = this.liveInvocations.filter((item: CharacterInvocationRecord): boolean => item.assistantMessageId === messageId);
     for (let i = 0; i < this.studioSnapshot.invocations.length; i++) {
       if (this.studioSnapshot.invocations[i].assistantMessageId === messageId) {
         out.push(this.studioSnapshot.invocations[i]);
@@ -3681,28 +3847,14 @@ struct NativeChat {
     return out;
   }
 
-  private upsertInvocationRecord(rec: CharacterInvocationRecord): void {
-    const nextList: CharacterInvocationRecord[] = [];
-    let replaced = false;
-    for (let i = 0; i < this.studioSnapshot.invocations.length; i++) {
-      const existing = this.studioSnapshot.invocations[i];
-      if (existing.id === rec.id) {
-        nextList.push(rec);
-        replaced = true;
-      } else {
-        nextList.push(existing);
-      }
-    }
-    if (!replaced) nextList.push(rec);
-    const nextSnap: CharacterStudioSnapshot = {
-      version: this.studioSnapshot.version,
-      characters: this.studioSnapshot.characters,
-      creationGroups: this.studioSnapshot.creationGroups,
-      worldbookEntries: this.studioSnapshot.worldbookEntries,
-      bindings: this.studioSnapshot.bindings,
-      invocations: nextList,
-    };
-    this.saveStudioSnapshot(nextSnap);
+  private upsertInvocationRecord(rec: CharacterInvocationRecord, reply: NativeReply): Promise<boolean> {
+    return this.saveStudioSnapshot((current: CharacterStudioSnapshot): CharacterStudioSnapshot | undefined => {
+      if (reply.stopped || this.deletingSessionIds.has(reply.sessionId) || !this.session(reply.sessionId)) return undefined;
+      const records = current.invocations.filter((item: CharacterInvocationRecord): boolean => item.id !== rec.id);
+      records.push(rec);
+      return { version: current.version, characters: current.characters, creationGroups: current.creationGroups,
+        worldbookEntries: current.worldbookEntries, bindings: current.bindings, invocations: records };
+    });
   }
 
   private openCharacterStudio(characterId: string = '', openNew: boolean = false): void {
@@ -3718,7 +3870,41 @@ struct NativeChat {
     this.projectStudioSheetVisible = true;
   }
 
-  private openCharacterSession(card: CharacterCard): void {
+  private async openBoundSession(session: NativeConversation, binding: SessionCreationBinding): Promise<boolean> {
+    if (this.openingStudioSession || !this.canModifyHistory() || this.deletingSessions) return false;
+    const from = this.history.activeId;
+    this.openingStudioSession = true;
+    try {
+      const saved = await this.saveStudioSnapshot((current: CharacterStudioSnapshot): CharacterStudioSnapshot | undefined => {
+        if (binding.characterId && !this.characterById(binding.characterId)) return undefined;
+        if (binding.groupId && !this.projectById(binding.groupId)) return undefined;
+        return { version: current.version, characters: current.characters, creationGroups: current.creationGroups,
+          worldbookEntries: current.worldbookEntries, bindings: [...current.bindings, binding], invocations: current.invocations };
+      });
+      if (!saved) return false;
+      if (!this.canModifyHistory() || this.deletingSessions) {
+        // A migration or deletion started while Studio was saving. Leave its history snapshot alone.
+        await this.saveStudioSnapshot((current: CharacterStudioSnapshot): CharacterStudioSnapshot => ({
+          version: current.version, characters: current.characters, creationGroups: current.creationGroups,
+          worldbookEntries: current.worldbookEntries, invocations: current.invocations,
+          bindings: current.bindings.filter((link: SessionCreationBinding): boolean => link.sessionId !== session.id),
+        }));
+        return false;
+      }
+      if (this.history.activeId !== from) {
+        this.history = upsertConversation(this.history, session, false);
+        await this.save();
+        return true;
+      }
+      this.activate(session.id, '', session);
+      this.jumpToNewestMessages();
+      return true;
+    } finally {
+      this.openingStudioSession = false;
+    }
+  }
+
+  private async openCharacterSession(card: CharacterCard): Promise<boolean> {
     let existingSessionId: string | undefined = undefined;
     for (let i = 0; i < this.studioSnapshot.bindings.length; i++) {
       const b = this.studioSnapshot.bindings[i];
@@ -3729,8 +3915,7 @@ struct NativeChat {
     }
     if (existingSessionId) {
       this.activate(existingSessionId);
-      if (!this.wide()) this.setDrawer(false);
-      return;
+      return true;
     }
     let session = createConversation();
     session.title = card.name;
@@ -3746,22 +3931,7 @@ struct NativeChat {
       characterId: card.id,
       createdAt: Date.now(),
     };
-    const filteredBindings = this.studioSnapshot.bindings.filter(
-      (b: SessionCreationBinding): boolean => !(b.mode === 'character_chat' && b.characterId === card.id)
-    );
-    const nextSnap: CharacterStudioSnapshot = {
-      version: this.studioSnapshot.version,
-      characters: this.studioSnapshot.characters,
-      creationGroups: this.studioSnapshot.creationGroups,
-      worldbookEntries: this.studioSnapshot.worldbookEntries,
-      bindings: [...filteredBindings, newBinding],
-      invocations: this.studioSnapshot.invocations,
-    };
-    this.history = upsertConversation(this.history, session, true);
-    this.saveStudioSnapshot(nextSnap);
-    void this.save(this.host());
-    if (!this.wide()) this.setDrawer(false);
-    this.jumpToNewestMessages();
+    return this.openBoundSession(session, newBinding);
   }
 
   private async clearCharacterChatHistory(card: CharacterCard): Promise<void> {
@@ -3775,11 +3945,11 @@ struct NativeChat {
     if (existingIds.length > 0) {
       await this.removeConversations(existingIds, false);
     }
-    this.openCharacterSession(card);
+    if (!await this.openCharacterSession(card)) return;
     this.toast(this.label(`已重置与「${card.name}」的单聊记录`, `Reset chat with ${card.name}`));
   }
 
-  private startNewCreationSession(group: CreationGroup): void {
+  private async startNewCreationSession(group: CreationGroup): Promise<boolean> {
     let session = createConversation();
     session.title = `${group.name} · 新章节`;
     if (this.settings.autoCompactEnabled) {
@@ -3791,22 +3961,11 @@ struct NativeChat {
       groupId: group.id,
       createdAt: Date.now(),
     };
-    const nextSnap: CharacterStudioSnapshot = {
-      version: this.studioSnapshot.version,
-      characters: this.studioSnapshot.characters,
-      creationGroups: this.studioSnapshot.creationGroups,
-      worldbookEntries: this.studioSnapshot.worldbookEntries,
-      bindings: [...this.studioSnapshot.bindings, newBinding],
-      invocations: this.studioSnapshot.invocations,
-    };
+    if (!await this.openBoundSession(session, newBinding)) return false;
     if (this.expandedProjectIds.indexOf(group.id) < 0) {
       this.expandedProjectIds = [...this.expandedProjectIds, group.id];
     }
-    this.history = upsertConversation(this.history, session, true);
-    this.saveStudioSnapshot(nextSnap);
-    void this.save(this.host());
-    if (!this.wide()) this.setDrawer(false);
-    this.jumpToNewestMessages();
+    return true;
   }
 
   private insertCharacterMention(card: CharacterCard): void {
@@ -3824,7 +3983,11 @@ struct NativeChat {
     if (this.backupBusy) return;
     this.backupBusy = true;
     try {
-      const json = exportAllStudioDataJson(this.studioSnapshot);
+      await this.studioWrites;
+      if (this.studioReadError) throw new Error(this.label('请先重试读取工作室', 'Retry loading Studio first'));
+      const snapshot = this.studioSnapshot;
+      const avatars = await this.studioStorage.collectAvatars(this.host(), snapshot.characters);
+      const json = exportAllStudioDataJson(snapshot, avatars, this.history.sessions);
       const stamp = new Date().toISOString().slice(0, 10);
       const saved = await this.studioStorage.exportJsonToPicker(
         this.host(),
@@ -3848,7 +4011,8 @@ struct NativeChat {
     try {
       const cast = this.projectCast(group);
       const lore = this.studioSnapshot.worldbookEntries.filter((w: WorldbookEntry): boolean => w.groupId === group.id);
-      const json = exportProjectPackageJson(group, cast, lore);
+      const avatars = await this.studioStorage.collectAvatars(this.host(), cast);
+      const json = exportProjectPackageJson(group, cast, lore, avatars);
       const safeName = group.name.replace(/[^\u4e00-\u9fa5A-Za-z0-9_-]/g, '_').slice(0, 32) || 'project';
       const saved = await this.studioStorage.exportJsonToPicker(this.host(), json, `nuwa-project-${safeName}.json`);
       if (saved) {
@@ -3868,7 +4032,7 @@ struct NativeChat {
       opts.fileSuffixFilters = ['.json'];
       const uris = await docPicker.select(opts);
       if (!uris || uris.length === 0) return;
-      const bytes = await this.studioStorage.readFileBytesFromUri(uris[0], 16 * 1024 * 1024);
+      const bytes = await this.studioStorage.readFileBytesFromUri(uris[0], MAX_STUDIO_BACKUP_BYTES);
       if (!bytes) {
         this.toast(this.label('无法读取所选 JSON 文件', 'Unable to read JSON file'));
         return;
@@ -3880,8 +4044,7 @@ struct NativeChat {
         this.toast(this.label('未能识别为有效的世界书或创作项目 JSON', 'Unrecognized worldbook/project JSON'));
         return;
       }
-      const next = importStudioPayloadIntoSnapshot(this.studioSnapshot, payload, targetGroupId);
-      this.saveStudioSnapshot(next);
+      if (!await this.restoreStudioPayload(payload, targetGroupId)) return;
       this.toast(this.label(
         `导入成功：${payload.characters.length} 个角色，${payload.worldbook.length} 条世界书`,
         `Imported ${payload.characters.length} characters and ${payload.worldbook.length} lore entries`,
@@ -3891,7 +4054,7 @@ struct NativeChat {
     }
   }
 
-  private saveCharacterAvatarBytes(bytes: Uint8Array, ext: string): string | undefined {
+  private saveCharacterAvatarBytes(bytes: Uint8Array, ext: string): Promise<string> {
     return this.studioStorage.saveAvatarBytes(this.host(), bytes, ext);
   }
 
@@ -3992,15 +4155,14 @@ struct NativeChat {
     const looksJson = lower.endsWith('.json');
     const looksCard = lower.endsWith('.png') || lower.endsWith('.charx');
     if (!looksJson && !looksCard) return false;
-    const bytes = await this.studioStorage.readFileBytesFromUri(uri, 24 * 1024 * 1024);
+    const bytes = await this.studioStorage.readFileBytesFromUri(uri, looksJson ? MAX_STUDIO_BACKUP_BYTES : 24 * 1024 * 1024);
     if (!bytes || bytes.length === 0) return false;
     if (looksJson) {
       const decoder = util.TextDecoder.create('utf-8', { ignoreBOM: true });
       const text = decoder.decodeToString(bytes);
       const payload = importProjectOrWorldbookJson(text);
       if (!payload) return false;
-      const next = importStudioPayloadIntoSnapshot(this.studioSnapshot, payload);
-      this.saveStudioSnapshot(next);
+      if (!await this.restoreStudioPayload(payload)) throw new Error(this.label('工作室未保存，请重试', 'Retry saving Studio'));
       this.toast(this.label(
         `已恢复角色与项目备份：${payload.characters.length} 个角色，${payload.groups.length + (payload.group ? 1 : 0)} 个项目，${payload.worldbook.length} 条世界书`,
         `Restored Studio backup (${payload.characters.length} characters, ${payload.worldbook.length} lore)`,
@@ -4014,7 +4176,7 @@ struct NativeChat {
     const now = Date.now();
     const cid = generateStudioId();
     const avatarPath = draft.avatarImageBytes && draft.avatarImageBytes.length > 0
-      ? this.saveCharacterAvatarBytes(draft.avatarImageBytes, draft.avatarExt)
+      ? await this.saveCharacterAvatarBytes(draft.avatarImageBytes, draft.avatarExt)
       : undefined;
     const card: CharacterCard = {
       id: cid,
@@ -4029,40 +4191,31 @@ struct NativeChat {
       createdAt: now,
       updatedAt: now,
     };
-    let next = upsertCharacterInSnapshot(this.studioSnapshot, card);
-    if (draft.embeddedWorldbook.length > 0) {
-      const gid = generateStudioId();
-      const grp: CreationGroup = {
-        id: gid,
-        name: draft.worldbookName || `${draft.name} · 角色世界书`,
-        description: draft.creatorNotes.slice(0, 240),
-        characterIds: [cid],
-        createdAt: now,
-        updatedAt: now,
-      };
-      next = upsertGroupInSnapshot(next, grp);
-      for (let i = 0; i < draft.embeddedWorldbook.length; i++) {
-        const w = draft.embeddedWorldbook[i];
-        next = upsertWorldbookInSnapshot(next, {
-          id: w.id,
-          groupId: gid,
-          title: w.title,
-          category: w.category,
-          content: w.content,
-          keywords: w.keywords,
-          activationMode: w.activationMode,
-          visibilityScope: w.visibilityScope,
-          allowedCharacterIds: w.allowedCharacterIds,
-          priority: w.priority,
-          enabled: w.enabled,
-          createdAt: w.createdAt,
-          updatedAt: w.updatedAt,
-        });
-      }
+    if (!await this.saveCharacterWithLore(card, draft.worldbookName || `${draft.name} · 角色世界书`,
+      draft.embeddedWorldbook, draft.creatorNotes.slice(0, 240))) {
+      if (avatarPath) await fileIo.unlink(avatarPath).catch(() => {});
+      throw new Error(this.label('角色卡未保存，请重试', 'Retry saving the character card'));
     }
-    this.saveStudioSnapshot(next);
     this.toast(this.label(`已导入角色卡「${card.name}」`, `Imported character card ${card.name}`));
     return true;
+  }
+
+  // Only complete pairs can establish character facts or trigger local lore.
+  // Imported replies may predate stopReason, but still carry a final status.
+  private completedStudioHistory(session: NativeConversation, path: NativeConversationMessage[],
+    maxRounds: number): NativeConversationMessage[] {
+    const tail: NativeConversationMessage[] = [];
+    for (let i = path.length - 1; i > 0 && tail.length < maxRounds * 2; i--) {
+      const question = path[i - 1];
+      const answer = path[i];
+      if (question.role !== 'user' || answer.role !== 'assistant' || answer.status !== 'done' ||
+        question.failure || answer.failure || (question.status && question.status !== 'done') ||
+        (answer.stopReason && answer.stopReason !== 'end_turn') || !question.content.trim() ||
+        !answer.content.trim() || nativeArchivedReplyTemplate(session, answer.id) !== undefined) continue;
+      tail.unshift(question, answer);
+      i--;
+    }
+    return tail;
   }
 
   private async extractCharacterMemoriesFromSession(card: CharacterCard, sessionId?: string): Promise<number> {
@@ -4071,7 +4224,7 @@ struct NativeChat {
     const session = this.session(sid);
     if (!session) return 0;
     const path = visibleMessages(session);
-    const tail = path.length > 10 ? path.slice(path.length - 10) : path;
+    const tail = this.completedStudioHistory(session, path, 5);
     const lines: string[] = [];
     for (let i = 0; i < tail.length; i++) {
       const m = tail[i];
@@ -4114,31 +4267,52 @@ struct NativeChat {
         omitExtended: true,
       });
     }
-    let rawOutput = '';
-    for (let cIdx = 0; cIdx < configs.length; cIdx++) {
-      try {
-        const client = new NativeChatClient();
+    const sourceMessageId = path[path.length - 1]?.id;
+    const originalCard = JSON.stringify(latestCard);
+    const binding = this.settings.attachmentBinding;
+    const previous = this.memoryExtractions.get(card.id);
+    const job: NativeMemoryExtraction = { sessionId: sid, client: new NativeChatClient() };
+    this.memoryExtractions.set(card.id, job);
+    previous?.client.cancel();
+    const currentJob = (): boolean => {
+      const current = this.session(sid);
+      if (this.memoryExtractions.get(card.id) !== job || !current || this.deletingSessionIds.has(sid) ||
+        binding !== this.settings.attachmentBinding) return false;
+      const visible = visibleMessages(current);
+      const latest = this.characterById(card.id);
+      return !!latest && visible[visible.length - 1]?.id === sourceMessageId &&
+        JSON.stringify(latest) === originalCard;
+    };
+    try {
+      let rawOutput = '';
+      for (const config of configs) {
+        if (!currentJob()) return 0;
         let buf = '';
-        await client.send(configs[cIdx], [{ role: 'user', content: prompts.user }], (delta: string): void => {
-          buf += delta;
-        });
-        if (buf.trim().length > 0) {
+        try {
+          const result = await job.client.send(config, [{ role: 'user', content: prompts.user }], (delta: string): void => {
+            buf += delta;
+          });
+          if (result.stopReason !== 'end_turn' || !buf.trim()) return 0;
           rawOutput = buf;
           break;
+        } catch (error) {
+          if (buf || (error instanceof NativeModelError && error.receivedContent)) return 0;
+          // Only failures before model output may use the next configured service.
         }
-      } catch {
-        // Fallback to next available config
       }
+      if (!rawOutput || !currentJob()) return 0;
+      const mutations = parseMemoryMutationsJson(rawOutput, latestCard.id, existingWindow, sid);
+      if (!mutations.length) return 0;
+      const saved = await this.saveStudioSnapshot((current: CharacterStudioSnapshot): CharacterStudioSnapshot | undefined => {
+        if (!currentJob()) return undefined;
+        let next = current;
+        for (const mutation of mutations) next = upsertMemoryInSnapshot(next, mutation);
+        return next;
+      });
+      return saved ? mutations.length : 0;
+    } finally {
+      if (this.memoryExtractions.get(card.id) === job) this.memoryExtractions.delete(card.id);
     }
-    if (!rawOutput) return 0;
-    const mutations = parseMemoryMutationsJson(rawOutput, latestCard.id, existingWindow, sid);
-    if (mutations.length === 0) return 0;
-    let next = this.studioSnapshot;
-    for (let i = 0; i < mutations.length; i++) {
-      next = upsertMemoryInSnapshot(next, mutations[i]);
-    }
-    this.saveStudioSnapshot(next);
-    return mutations.length;
   }
 
   private characterLiveSearchStatus(message: NativeConversationMessage): string {
@@ -4165,17 +4339,23 @@ struct NativeChat {
     reply: NativeReply,
     group: CreationGroup,
   ): Promise<void> {
+    if (reply.stopped) return;
     const current = this.session(session.id) ?? session;
+    const requireCurrentStage = (): void => {
+      const latest = this.session(session.id);
+      const messages = latest ? visibleMessages(latest) : [];
+      if (messages[messages.length - 1]?.id !== reply.message.id ||
+        reply.attachmentBinding !== this.settings.attachmentBinding) {
+        throw new Error(this.label('会话或账号已切换，请重试', 'Chat or account changed. Please retry.'));
+      }
+    };
     const path = visibleMessages(current);
     const promptMsg = path.length >= 2 ? path[path.length - 2] : undefined;
     const promptText = promptMsg?.content ?? '';
     const recentLines: string[] = [];
-    const startIdx = Math.max(0, path.length - 8);
-    for (let i = startIdx; i < path.length - 1; i++) {
-      if (path[i].content.trim().length > 0) {
-        recentLines.push(path[i].content.trim().slice(0, 400));
-      }
-    }
+    const previousTurns = this.completedStudioHistory(current, path.slice(0, -2), 3);
+    for (const message of previousTurns) recentLines.push(message.content.trim().slice(0, 400));
+    if (promptText.trim()) recentLines.push(promptText.trim().slice(0, 400));
     const recentText = recentLines.join('\n');
     const cast = this.projectCast(group);
     const groupLore = this.studioSnapshot.worldbookEntries.filter((w: WorldbookEntry): boolean => w.groupId === group.id);
@@ -4194,53 +4374,66 @@ struct NativeChat {
       search: baseConfig.search,
       omitExtended: baseConfig.omitExtended,
       requestTitle: baseConfig.requestTitle,
+      prefill: baseConfig.prefill,
+      openAIFileBlockStyle: getNativeOpenAIFileCapability(baseConfig.baseUrl) === 'openai-nested' ? 'openai-nested' : 'deepseek-flat',
     };
 
     if (directorPrefix.length > 0) {
       this.studioActiveTurnPrefix.set(reply.message.id, directorPrefix);
     }
 
-    // Pass 1: Stream Director response, cutting over cleanly if <call_character> tags complete
-    const pass1Messages = this.buildPreparedMessages(
-      current,
-      pass1Config,
-      reply,
-      new Map<string, NativeChatFileRef>(),
-      new Set<string>(),
-    );
-    const pass1Client = new NativeChatClient();
-    let rawPass1 = '';
-    let cutoverTriggered = false;
-    try {
-      await pass1Client.send(pass1Config, pass1Messages, (delta: string, reasoning: string): void => {
-        if (reply.stopped || cutoverTriggered) return;
-        rawPass1 += delta;
-        reply.message.reasoning += reasoning;
-        reply.message.content = visibleDirectorStreamPrefix(rawPass1);
-        this.paintLiveReplies();
-        if (shouldCutoverToCharacterExecution(rawPass1)) {
-          cutoverTriggered = true;
-          pass1Client.cancel();
-        }
-      });
-    } catch (err) {
-      if (!cutoverTriggered) throw err as Error;
-    }
-
+    // A closed call tag can still be followed by an error or a second call.
+    // Wait for a successful director response before starting any character.
+    await this.loadRejectedHistoryImages(context, reply.attachmentBinding);
     if (reply.stopped) return;
+    let pass1Messages: NativeChatMessage[];
+    try {
+      const prepared = await this.prepareReplyAttachmentMap(context, current, pass1Config, reply);
+      if (reply.stopped) return;
+      pass1Messages = this.prepareRequestMessages(current, pass1Config, reply, prepared,
+        this.historyImageRejections(reply.attachmentBinding), MAX_NATIVE_REQUEST_IMAGES);
+    } catch (cause) {
+      const detail = cause instanceof Error ? cause.message : '';
+      if (!reply.stopped && !reply.message.failure) reply.message.failure = { kind: 'upload', detail: detail.slice(0, 512) };
+      throw new Error(detail);
+    }
+    reply.message.creationStage = 'director';
+    let rawPass1 = baseConfig.prefill?.text ?? '';
+    const outcome = await reply.client.send(pass1Config, pass1Messages, (delta: string, reasoning: string): void => {
+      if (reply.stopped) return;
+      rawPass1 += delta;
+      reply.message.reasoning += reasoning;
+      reply.message.content = visibleDirectorStreamPrefix(rawPass1);
+      if (reply.message.content !== rawPass1) reply.message.canPrefill = false;
+      this.paintLiveReplies();
+    });
+    if (reply.stopped) return;
+    this.applyReplyOutcome(reply, outcome, baseConfig.prefill?.blocks ?? []);
+    if (reply.message.content !== rawPass1) reply.message.canPrefill = false;
+    if (outcome.stopReason !== 'end_turn') return;
     const parsedCalls = extractCharacterCalls(rawPass1);
+    const starts = rawPass1.match(/<call_character\b/gi)?.length ?? 0;
+    const ends = rawPass1.match(/<\/call_character>/gi)?.length ?? 0;
+    if (starts !== ends || parsedCalls.calls.length !== starts) {
+      throw new Error(this.label('角色调用内容不完整，请重试', 'Incomplete character call. Please retry.'));
+    }
     if (parsedCalls.calls.length === 0) {
-      reply.message.content = rawPass1.trim() || reply.message.content;
+      reply.message.content = visibleDirectorStreamPrefix(rawPass1).trim() || reply.message.content;
       this.paintLiveReplies();
       return;
     }
 
     // Stage 2: Execute each isolated Character Dialogue API call with strict Information Fog
+    reply.message.creationStage = 'character';
+    reply.message.canPrefill = false;
     const responseBlocks: string[] = [];
     for (let idx = 0; idx < parsedCalls.calls.length && !reply.stopped; idx++) {
+      requireCurrentStage();
       const call = parsedCalls.calls[idx];
       const targetChar = matchCharacterInCast(call.characterName, cast);
-      if (!targetChar) continue;
+      if (!targetChar) {
+        throw new Error(this.label('未找到导演指定的角色，请检查项目角色后重试', 'Unknown character. Check the project cast and retry.'));
+      }
       const charRetrieval = retrieveLocalKnowledge(
         `${call.promptToCharacter}\n${call.injectedKnowledge}`,
         recentText,
@@ -4284,7 +4477,7 @@ struct NativeChat {
         seqOrder: idx,
         createdAt: startedAt,
       };
-      this.upsertInvocationRecord(streamingRec);
+      this.liveInvocations = [...this.liveInvocations, streamingRec];
 
       const charCfg: NativeChatConfig = {
         baseUrl: baseConfig.baseUrl,
@@ -4300,14 +4493,25 @@ struct NativeChat {
       let charOut = '';
       let charFailed = false;
       try {
-        const charClient = new NativeChatClient();
-        await charClient.send(charCfg, [{ role: 'user', content: charUserPrompt }], (delta: string): void => {
-          charOut += delta;
+        const characterOutcome = await reply.client.send(charCfg, [{ role: 'user', content: charUserPrompt }], (delta: string): void => {
+          if (!reply.stopped) charOut += delta;
         });
+        if (!reply.stopped && characterOutcome.usage) {
+          reply.message.usage = mergeNativeRequestUsage(reply.message.usage, characterOutcome.usage,
+            reply.requestRevision ?? 0, false);
+        }
+        if (!reply.stopped && (characterOutcome.stopReason !== 'end_turn' || !charOut.trim())) {
+          charFailed = true;
+          charOut = '[角色调用未完整返回]';
+        }
       } catch (e) {
         charFailed = true;
-        charOut = `[角色调用失败：${(e as Error).message || '网络异常'}]`;
+        charOut = '[角色调用失败：网络异常]';
+      } finally {
+        this.liveInvocations = this.liveInvocations.filter((item: CharacterInvocationRecord): boolean => item.id !== invId);
       }
+      if (reply.stopped) return;
+      requireCurrentStage();
       const doneRec: CharacterInvocationRecord = {
         id: invId,
         sessionId: session.id,
@@ -4326,12 +4530,16 @@ struct NativeChat {
         seqOrder: idx,
         createdAt: startedAt,
       };
-      this.upsertInvocationRecord(doneRec);
+      const recorded = await this.upsertInvocationRecord(doneRec, reply);
+      if (reply.stopped) return;
+      if (!recorded) throw new Error(this.label('角色调用记录未保存，请重试', 'Could not save the character call. Please retry.'));
+      if (charFailed) throw new Error(this.label('角色调用未完成，已停止合成', 'Character call failed. Synthesis stopped.'));
       responseBlocks.push(`<character_response name="${targetChar.name}">\n${charOut.trim()}\n</character_response>`);
     }
 
     if (reply.stopped || responseBlocks.length === 0) return;
 
+    requireCurrentStage();
     // Stage 3: Final Narrative Synthesis Pass using character_response blocks
     reply.message.content = parsedCalls.preText ? `${parsedCalls.preText}\n\n` : '';
     this.paintLiveReplies();
@@ -4343,13 +4551,30 @@ struct NativeChat {
         content: `系统已收到上述角色的独立反馈：\n\n${responseBlocks.join('\n\n')}\n\n请立刻基于这些真实角色表现，融合场景与叙事节奏，直接输出最终正文（严禁再次输出 <call_character> 标签）。`,
       },
     ];
-    await reply.client.send(pass1Config, synthesisMessages, (delta: string, reasoning: string): void => {
+    reply.message.creationStage = 'synthesis';
+    reply.usageBeforeRequest = reply.message.usage;
+    reply.reportedInput = undefined;
+    if (reply.compactionBatch) {
+      void recordNativeFeedbackLog(context, 'info', 'context', 'Synthesis request',
+        `batch=${reply.compactionBatch} ${nativeRequestDiagnostics(synthesisMessages)}`);
+    }
+    pass1Config.prefill = undefined;
+    let hasSynthesisText = false;
+    const synthesis = await reply.client.send(pass1Config, synthesisMessages, (delta: string, reasoning: string): void => {
       if (reply.stopped) return;
+      if (delta.trim()) hasSynthesisText = true;
       reply.message.content += delta;
       reply.message.reasoning += reasoning;
       this.paintLiveReplies();
       this.scheduleStreamCheckpoint(context);
     });
+    if (!reply.stopped) {
+      this.applyReplyOutcome(reply, synthesis, []);
+      reply.message.canPrefill = false;
+      if (!hasSynthesisText && synthesis.stopReason !== 'refusal') {
+        throw new Error(this.label('未收到合成正文，请重试', 'No synthesis text received. Please retry.'));
+      }
+    }
   }
 
   private requestConfig(): NativeChatConfig {
@@ -4379,9 +4604,12 @@ struct NativeChat {
         return this.label('上传的文件包含暂未支持的文件格式，请转换文件格式后重试。支持 PDF、DOC、XLSX、PPT、图片、文本、代码等。',
           'The selected files include unsupported formats. Please convert them and try again. Supported: ' +
           'PDF, DOC, XLSX, PPT, images, text, code, and more.');
+      case 'vision':
+        return this.label('图片处理后仍超过 RankAI 单图识别上限 20 MiB，请缩小后重试。',
+          'Processed image exceeds the 20 MiB RankAI vision limit. Resize it and retry.');
       case 'size':
-        return this.label(`单个文件大小超过限制（${error.limit}MB），请调整后重试`,
-          `File exceeds the size limit (${error.limit} MB). Please adjust and try again.`);
+        return this.label(`单个文件大小超过限制（${error.limit} MiB），请调整后重试`,
+          `File exceeds the size limit (${error.limit} MiB). Please adjust and try again.`);
       case 'count':
         return this.label(`上传文件最多支持 ${error.limit} 个`, `You can upload up to ${error.limit} files`);
       case 'unreadable':
@@ -4429,11 +4657,11 @@ struct NativeChat {
       const existingCount = this.draftItems(id).length;
       let items: NativeAttachment[];
       if (clipboard) {
-        items = await this.attachments.importClipboard(context, clipboard, existingCount);
+        items = await this.attachments.importClipboard(context, clipboard, existingCount, config);
       } else if (uris) {
-        items = await this.attachments.importUris(context, uris, existingCount);
+        items = await this.attachments.importUris(context, uris, existingCount, config);
       } else {
-        items = await this.attachments.pick(context, existingCount);
+        items = await this.attachments.pick(context, existingCount, config);
       }
       if (!this.canModifyHistory() || !this.authenticated() ||
         this.settings.attachmentBinding !== binding || (id && !this.session(id))) {
@@ -4519,6 +4747,7 @@ struct NativeChat {
 
   private async uploadDraftFile(draftId: string, item: NativeAttachment): Promise<void> {
     const config = this.requestConfig();
+    this.draftUploadAttempts.delete(item.id);
     if (!config.accountToken && config.protocol === 'gemini') {
       item.serverId = null;
       item.serverBinding = undefined;
@@ -4530,12 +4759,29 @@ struct NativeChat {
       clearNativeOpenAIFileCapability(config.baseUrl);
     }
     const binding = this.settings.attachmentBinding;
+    const attempt = util.generateRandomUUID(true);
+    this.draftUploadAttempts.set(item.id, attempt);
     this.replaceDraftFile(draftId, item, 'uploading', '');
+    const current = (): boolean => {
+      if (this.draftUploadAttempts.get(item.id) !== attempt) return false;
+      if (binding === this.settings.attachmentBinding) return true;
+      this.replaceDraftFile(draftId, item, 'failed', this.label('渠道已切换，请重新上传', 'Endpoint changed. Retry upload.'), true);
+      return false;
+    };
     try {
-      item.serverId = await this.attachments.upload(this.host(), config, item);
+      const serverId = await this.attachments.upload(this.host(), config, item);
+      if (!current()) return;
+      item.serverId = serverId;
       item.serverBinding = binding;
       this.replaceDraftFile(draftId, item, 'ready', '');
     } catch (error) {
+      if (!current()) return;
+      if (error instanceof NativeAttachmentValidationError) {
+        const detail = this.attachmentValidationMessage(error);
+        this.replaceDraftFile(draftId, item, 'failed', detail, false);
+        this.toast(detail);
+        return;
+      }
       const failure = error instanceof NativeAttachmentUploadError ? error : undefined;
       if (openAIMode && failure?.filesEndpointUnsupported) {
         setNativeOpenAIFileCapability(config.baseUrl, 'unsupported');
@@ -4559,6 +4805,8 @@ struct NativeChat {
           this.toast(toastDetail || message);
         }
       }
+    } finally {
+      if (this.draftUploadAttempts.get(item.id) === attempt) this.draftUploadAttempts.delete(item.id);
     }
   }
 
@@ -4682,7 +4930,7 @@ struct NativeChat {
       const openAIMode = !config.accountToken && (config.protocol === 'openai' || !config.protocol);
       const openAICap = openAIMode ? getNativeOpenAIFileCapability(config.baseUrl) : 'unknown';
       const existingCount = this.draftItems(id).length;
-      const items = await this.attachments.importUris(context, [uriOrPath], existingCount);
+      const items = await this.attachments.importUris(context, [uriOrPath], existingCount, config);
       if (!this.canModifyHistory() || !this.authenticated() ||
         this.settings.attachmentBinding !== binding || (id && !this.session(id))) {
         await Promise.all(items.map((f: NativeAttachment): Promise<void> =>
@@ -4728,18 +4976,18 @@ struct NativeChat {
 
   private async prepareOpenAIInlineFallbacks(context: common.UIAbilityContext, session: NativeConversation,
     reply: NativeReply, path: NativeConversationMessage[], prepared: Map<string, NativeChatFileRef>,
-    allowGeminiBinary: boolean = false): Promise<void> {
+    config: NativeChatConfig, allowGeminiBinary: boolean = false): Promise<void> {
     let imageBudget = 16;
     let inlineTextByteBudget = 1_500_000;
     let binaryInlineByteBudget = 24 * 1024 * 1024;
-    const encodeOne = async (original: NativeAttachment, isCurrentPrompt: boolean): Promise<void> => {
+    const encodeOne = async (original: NativeAttachment): Promise<void> => {
       if (prepared.has(original.id) || reply.stopped) {
         return;
       }
       if (original.isImage && imageBudget <= 0) {
         return;
       }
-      if (!original.isImage && !isCurrentPrompt && inlineTextByteBudget <= 0 &&
+      if (!original.isImage && inlineTextByteBudget <= 0 &&
         (!allowGeminiBinary || binaryInlineByteBudget <= 0)) {
         return;
       }
@@ -4755,23 +5003,23 @@ struct NativeChat {
       }
       if (reply.stopped) return;
       if (file.isImage) {
-        const dataUrl = await this.attachments.encodeImageDataUrl(context, file);
+        const dataUrl = await this.attachments.encodeImageDataUrl(context, file, config);
         if (dataUrl && !reply.stopped) {
           prepared.set(file.id, { serverId: '', isImage: true, dataUrl, name: file.name });
           imageBudget -= 1;
         }
       } else {
         const estimatedBytes = Math.max(0, file.size || 0);
-        const allowText = isCurrentPrompt || (inlineTextByteBudget > 0 && estimatedBytes <= inlineTextByteBudget);
+        const allowText = estimatedBytes > 0 && estimatedBytes <= inlineTextByteBudget;
         const inlineText = allowText ? await this.attachments.readInlineText(context, file) : null;
-        if (inlineText && !reply.stopped) {
+        if (inlineText && !reply.stopped && inlineText.length <= inlineTextByteBudget) {
           prepared.set(file.id, { serverId: '', isImage: false, inlineText, name: file.name });
           inlineTextByteBudget -= Math.max(estimatedBytes, inlineText.length);
         } else if (allowGeminiBinary &&
-          (isCurrentPrompt || (binaryInlineByteBudget > 0 && estimatedBytes <= binaryInlineByteBudget)) &&
+          estimatedBytes > 0 && estimatedBytes <= binaryInlineByteBudget &&
           canInlineNativeGeminiBinaryFile(file.mimeType || attachmentMime(file.name), file.size)) {
           const dataUrl = await this.attachments.encodeBinaryDataUrl(context, file);
-          if (dataUrl && !reply.stopped) {
+          if (dataUrl && !reply.stopped && dataUrl.length <= binaryInlineByteBudget) {
             prepared.set(file.id, { serverId: '', isImage: false, dataUrl, name: file.name });
             binaryInlineByteBudget -= Math.max(estimatedBytes, dataUrl.length);
           }
@@ -4782,13 +5030,13 @@ struct NativeChat {
     const historyFiles = this.collectActiveHistoryFiles(session, path);
     for (const item of prompt?.files ?? []) {
       if (reply.stopped) break;
-      await encodeOne(item, true);
+      await encodeOne(item);
     }
     for (let fileIndex = historyFiles.length - 1; fileIndex >= 0 && !reply.stopped; fileIndex--) {
       if (imageBudget <= 0 && inlineTextByteBudget <= 0 && (!allowGeminiBinary || binaryInlineByteBudget <= 0)) {
         break;
       }
-      await encodeOne(historyFiles[fileIndex], false);
+      await encodeOne(historyFiles[fileIndex]);
     }
   }
 
@@ -4799,12 +5047,20 @@ struct NativeChat {
     const geminiMode = !config.accountToken && config.protocol === 'gemini';
     const openAIMode = !config.accountToken && (config.protocol === 'openai' || !config.protocol);
     const prepared = new Map<string, NativeChatFileRef>();
+    if (reply.stopped) return prepared;
+    for (const item of path[path.length - 2]?.files ?? []) {
+      try {
+        validateNativeAttachmentBytes(item.name, item.isImage, item.size, config);
+      } catch (error) {
+        throw this.attachmentRequestError(reply, item, this.attachmentValidationMessage(error as NativeAttachmentValidationError));
+      }
+    }
     const stopped = new Promise<void>((resolve): void => {
       reply.stopPreparing = (): void => { resolve(); };
     });
     try {
       if (geminiMode) {
-        await Promise.race([this.prepareOpenAIInlineFallbacks(context, current, reply, path, prepared, true), stopped]);
+        await Promise.race([this.prepareOpenAIInlineFallbacks(context, current, reply, path, prepared, config, true), stopped]);
       } else if (!openAIMode) {
         await Promise.race([this.prepareReplyFiles(context, current, config, reply, path, prepared), stopped]);
       } else {
@@ -4814,17 +5070,20 @@ struct NativeChat {
           const unsupportedDoc = (prompt?.files ?? []).find((file: NativeAttachment): boolean =>
             !file.isImage && !canInlineNativeTextFile(file.name, file.size));
           if (unsupportedDoc) {
-            throw new Error(this.label(
+            throw this.attachmentRequestError(reply, unsupportedDoc, this.label(
               '当前接口暂不支持文件上传解析，请使用支持 Files API 的接口（如 DeepSeek 官方 / RankAI）或切换为 Anthropic 兼容协议',
               'This endpoint does not support file uploads.'
             ));
           }
-          await Promise.race([this.prepareOpenAIInlineFallbacks(context, current, reply, path, prepared), stopped]);
+          await Promise.race([this.prepareOpenAIInlineFallbacks(context, current, reply, path, prepared, config), stopped]);
         } else {
           // 优先复用/上传 Files API；对未知端点的图片及降级后的附件再补充 base64 / 内联文本兜底
           await Promise.race([this.prepareOpenAIReplyFiles(context, current, config, reply, path, prepared), stopped]);
           if (!reply.stopped) {
-            await Promise.race([this.prepareOpenAIInlineFallbacks(context, current, reply, path, prepared), stopped]);
+            if (getNativeOpenAIFileCapability(config.baseUrl) === 'unsupported') prepared.clear();
+            const hydrated = this.session(session.id) ?? current;
+            await Promise.race([this.prepareOpenAIInlineFallbacks(context, hydrated, reply, visibleMessages(hydrated),
+              prepared, config), stopped]);
           }
         }
       }
@@ -4841,7 +5100,7 @@ struct NativeChat {
     const prompt = path[path.length - 2];
     for (const item of prompt?.files ?? []) {
       if (reply.stopped) return;
-      if (cap === 'unknown' && item.isImage) {
+      if (cap === 'unknown' && item.isImage && !(item.serverId && item.serverBinding === reply.attachmentBinding)) {
         continue;
       }
       if (item.serverId && item.serverBinding === reply.attachmentBinding) {
@@ -4850,7 +5109,7 @@ struct NativeChat {
       }
       const result = await this.prepareReplyFile(context, session, config, reply, item);
       if (result.file) {
-        prepared.set(item.id, result.file);
+        prepared.set(result.attachmentId ?? item.id, result.file);
       } else if (result.failure) {
         if (getNativeOpenAIFileCapability(config.baseUrl) === 'unsupported' &&
           (item.isImage || canInlineNativeTextFile(item.name, item.size))) {
@@ -4884,7 +5143,7 @@ struct NativeChat {
       }
       const result = await this.prepareReplyFile(context, session, config, reply, item);
       if (result.file) {
-        prepared.set(item.id, result.file);
+        prepared.set(result.attachmentId ?? item.id, result.file);
       } else if (result.failure && (result.failure.status === 401 || result.failure.status === 402)) {
         reply.message.failure = {
           kind: 'upload', detail: result.failure.detail, status: result.failure.status, uploadFiles: [result.failure],
@@ -4896,9 +5155,10 @@ struct NativeChat {
 
   private collectActiveHistoryFiles(session: NativeConversation, path: NativeConversationMessage[]): NativeAttachment[] {
     const historySlice = path.length >= 2 ? path.slice(0, path.length - 2) : [];
-    const projected = projectNativeContextItems(session, historySlice);
+    const projected = projectNativeContextItems(session, historySlice, path[path.length - 2]?.files);
     const out: NativeAttachment[] = [];
     const seen = new Set<string>();
+    for (const file of path[path.length - 2]?.files ?? []) seen.add(file.id);
     for (const item of projected) {
       const files = item.kind === 'compaction' ? (item.carriedFiles ?? []) : (item.round?.question.files ?? []);
       for (const f of files) {
@@ -4911,8 +5171,64 @@ struct NativeChat {
     return out;
   }
 
+  private attachmentRequestError(reply: NativeReply, item: NativeAttachment, reason: string): Error {
+    const detail = (item.name.slice(0, 120) + ' · ' + reason).slice(0, 512);
+    reply.message.failure = { kind: 'upload', detail, uploadFiles: [{ id: item.id, detail, retryable: item.local }] };
+    return new Error(detail);
+  }
+
+  private prepareRequestMessages(session: NativeConversation, config: NativeChatConfig, reply: NativeReply,
+    prepared: Map<string, NativeChatFileRef>, rejectedImages: Set<string>, imageCap: number): NativeChatMessage[] {
+    const current = this.session(session.id);
+    const path = current ? visibleMessages(current) : [];
+    const prompt = path[path.length - 2];
+    if (!current || path[path.length - 1]?.id !== reply.message.id || prompt?.role !== 'user' ||
+      this.settings.attachmentBinding !== reply.attachmentBinding) {
+      throw new Error(this.label('会话或账号已切换，请重试', 'Chat or account changed. Please retry.'));
+    }
+    const messages = this.buildPreparedMessages(current, config, reply, prepared, rejectedImages, imageCap);
+    const last = messages[messages.length - 1];
+    const sent = last?.role === 'user' ? last.files ?? [] : [];
+    const expected = prompt.files ?? [];
+    for (let i = 0; i < expected.length; i++) {
+      const item = expected[i];
+      const ref = prepared.get(item.id);
+      if (!ref || sent[i] !== ref || !canSendNativeFileRef(config, ref)) {
+        throw this.attachmentRequestError(reply, item, this.label(
+          '附件无法加入本轮请求，请检查原件、格式及数量后重试。', 'Attachment missing. Check the original, format and count.'));
+      }
+    }
+    // Streaming usage events are cumulative snapshots of this one request.
+    reply.usageBeforeRequest = reply.message.usage;
+    reply.requestRevision = current.compactionsUpdatedAt ?? 0;
+    reply.reportedInput = undefined;
+    const batch = this.nextCompactionBatch.get(session.id);
+    if (batch) {
+      reply.compactionBatch = batch;
+      this.nextCompactionBatch.delete(session.id);
+    }
+    if (reply.compactionBatch) {
+      const stats = inspectNativeContextStats(current, path.slice(0, path.length - 2));
+      void recordNativeFeedbackLog(this.host(), 'info', 'context', 'Next request',
+        `batch=${reply.compactionBatch} ${nativeContextDiagnostics(stats)} ${nativeRequestDiagnostics(messages)}`);
+    }
+    return messages;
+  }
+
+  private restoreFailedAttachmentDraft(reply: NativeReply): void {
+    const draft = reply.outboundDraft;
+    if (!draft || this.deletingSessionIds.has(reply.sessionId) || !this.session(reply.sessionId)) return;
+    const active = this.history.activeId === reply.sessionId;
+    const newer = this.drafts.get(reply.sessionId);
+    if (active ? !!this.draft || this.draftFiles.length > 0 : !!newer?.text || !!newer?.files.length) return;
+    this.drafts.set(reply.sessionId, draft);
+    if (active) this.restoreDraft(reply.sessionId);
+    this.scheduleDraftSave(true);
+  }
+
   private buildPreparedMessages(session: NativeConversation, config: NativeChatConfig,
-    reply: NativeReply, prepared: Map<string, NativeChatFileRef>, rejectedImages: Set<string>): NativeChatMessage[] {
+    reply: NativeReply, prepared: Map<string, NativeChatFileRef>, rejectedImages: Set<string>,
+    imageCap: number): NativeChatMessage[] {
     const messages: NativeChatMessage[] = [];
     const current = this.session(session.id) ?? session;
     const path = visibleMessages(current);
@@ -4973,20 +5289,24 @@ struct NativeChat {
     };
 
     const historySlice = path.length >= 2 ? path.slice(0, path.length - 2) : [];
-    const projected = projectNativeContextItems(current, historySlice);
+    const projected = projectNativeContextItems(current, historySlice, prompt?.files);
+    // Build attachment-specific descriptions only after all filters and the image cap.
+    const descriptions = new Map<number, NativeCompactionSpan>();
+    const carriedFiles = new Map<number, NativeAttachment[]>();
     for (const item of projected) {
       if (item.kind === 'compaction' && item.span) {
         const carried = item.carriedFiles ?? [];
-        const pair = toNativeCompactionMessagePair(item.span, carried);
+        descriptions.set(messages.length, item.span);
+        carriedFiles.set(messages.length, carried);
         const compFiles: NativeChatFileRef[] = [];
         for (const att of carried) {
           const ref = prepared.get(att.id);
-          if (!ref) continue;
+          if (!ref || !canSendNativeFileRef(config, ref)) continue;
           if (ref.isImage && ref.serverId && rejectedImages.has(ref.serverId)) continue;
           compFiles.push(ref);
         }
-        messages.push({ role: 'user', content: pair.userText, files: compFiles.length > 0 ? compFiles : undefined });
-        messages.push({ role: 'assistant', content: pair.assistantText });
+        messages.push({ role: 'user', content: '', files: compFiles.length > 0 ? compFiles : undefined });
+        messages.push({ role: 'assistant', content: '' });
       } else if (item.kind === 'round' && item.round) {
         appendTurnMessage(item.round.question, item.round.reply, false);
         if (messages.length > 0 && messages[messages.length - 1].role === 'user') {
@@ -4998,7 +5318,18 @@ struct NativeChat {
     if (prompt && prompt.role === 'user') {
       appendTurnMessage(prompt, reply.message, true);
     }
-    return messages;
+    const limited = limitNativeRequestImages(messages, imageCap);
+    descriptions.forEach((span: NativeCompactionSpan, index: number): void => {
+      const sent = limited[index].files ?? [];
+      const included = (carriedFiles.get(index) ?? []).filter((file: NativeAttachment): boolean => {
+        const ref = prepared.get(file.id);
+        return ref !== undefined && sent.includes(ref);
+      });
+      const pair = toNativeCompactionMessagePair(span, included);
+      limited[index].content = pair.userText;
+      limited[index + 1].content = pair.assistantText;
+    });
+    return limited;
   }
 
   private async prepareReplyFiles(context: common.UIAbilityContext, session: NativeConversation, config: NativeChatConfig,
@@ -5009,7 +5340,7 @@ struct NativeChat {
       if (previous) return previous;
       const attempt = this.prepareReplyFile(context, session, config, reply, item).then(
         (result: NativePreparedReplyFile): NativePreparedReplyFile => {
-          if (result.file) prepared.set(item.id, result.file);
+          if (result.file) prepared.set(result.attachmentId ?? item.id, result.file);
           return result;
         });
       attempts.set(item.id, attempt);
@@ -5056,6 +5387,9 @@ struct NativeChat {
     reply: NativeReply, original: NativeAttachment): Promise<NativePreparedReplyFile> {
     let file = original;
     try {
+      if (file.serverId && file.serverBinding === reply.attachmentBinding) {
+        return { file: { serverId: file.serverId, isImage: file.isImage } };
+      }
       if (!file.local) {
         const hydrated = await hydrateImportedAttachment(context, session, file);
         if (!hydrated) return {};
@@ -5065,10 +5399,7 @@ struct NativeChat {
         }
         file = hydrated;
       }
-      if (reply.stopped) return {};
-      if (file.serverId && file.serverBinding === reply.attachmentBinding) {
-        return { file: { serverId: file.serverId, isImage: file.isImage } };
-      }
+      if (reply.stopped || this.settings.attachmentBinding !== reply.attachmentBinding) return {};
       reply.uploadingIds.push(file.id);
       this.paintLiveReplies();
       try {
@@ -5083,7 +5414,7 @@ struct NativeChat {
           const updated = this.updatePreparedAttachment(session.id, file.id, ready);
           if (updated && reply.stopped) void this.save(context);
         }
-        return reply.stopped ? {} : { file: { serverId, isImage: file.isImage } };
+        return reply.stopped ? {} : { attachmentId: file.id, file: { serverId, isImage: file.isImage } };
       } finally {
         reply.uploadingIds = reply.uploadingIds.filter((id: string): boolean => id !== file.id);
         if (reply.stopped) {
@@ -5096,7 +5427,8 @@ struct NativeChat {
       }
     } catch (cause) {
       if (reply.stopped) return {};
-      const detail = (cause as Error)?.message || '';
+      const detail = cause instanceof NativeAttachmentValidationError ? this.attachmentValidationMessage(cause) :
+        (cause as Error)?.message || '';
       const error = cause instanceof NativeAttachmentUploadError ? cause : undefined;
       if (error?.filesEndpointUnsupported && !config.accountToken &&
         (config.protocol === 'openai' || !config.protocol)) {
@@ -5108,7 +5440,7 @@ struct NativeChat {
         reply.uploadQuotaShown = true;
         this.showUploadQuota(error.quota);
       }
-      return { failure: { id: file.id, detail: detail.slice(0, 512), retryable: error?.retryable ?? true,
+      return { failure: { id: file.id, detail: detail.slice(0, 512), retryable: !(cause instanceof NativeAttachmentValidationError) && (error?.retryable ?? true),
         status: error?.status } };
     }
   }
@@ -5153,6 +5485,7 @@ struct NativeChat {
     this.replies = [...this.replies, reply];
     this.syncReplyKeepAlive();
     if (clearDraft) {
+      if (this.draftFiles.length) reply.outboundDraft = { text: this.draft, files: this.draftFiles.slice() };
       void this.persistDrafts();
       this.draftHistoryWrites.set(message.id, next.id);
       const draftId = this.history.activeId ?? '';
@@ -5184,7 +5517,7 @@ struct NativeChat {
       parentId: reply.message.parentId, content: reply.message.content, reasoning: reply.message.reasoning,
       model: reply.message.model, status,
       failure: reply.message.failure,
-      stopReason: reply.message.stopReason, canPrefill: reply.message.canPrefill,
+      stopReason: reply.message.stopReason, canPrefill: reply.message.canPrefill, creationStage: reply.message.creationStage,
       thinking: reply.message.thinking, search: reply.message.search, thinkingSignature: reply.message.thinkingSignature,
       prefillBlocks: reply.message.prefillBlocks,
       latestReminder: reply.message.latestReminder,
@@ -5210,26 +5543,27 @@ struct NativeChat {
   }
 
   private invalidateReplyFiles(session: NativeConversation, sent: NativeChatMessage[], error: NativeModelError,
-    binding: string): boolean {
-    const sentIds = new Set<string>();
+    binding: string, prepared: Map<string, NativeChatFileRef>): boolean {
+    const sentFiles = new Set<NativeChatFileRef>();
     for (const message of sent) {
       for (const file of message.files ?? []) {
-        if (!error.fileIds.length || error.fileIds.includes(file.serverId)) {
-          sentIds.add(file.serverId);
-        }
+        if (file.serverId && (!error.fileIds.length || error.fileIds.includes(file.serverId))) sentFiles.add(file);
       }
     }
-    let invalidated = false;
     const current = this.session(session.id);
-    for (const snapshot of [session, current]) {
-      for (const message of snapshot?.messages ?? []) {
-        for (const file of message.files ?? []) {
-          if (file.local && file.serverId && file.serverBinding === binding && sentIds.has(file.serverId)) {
-            file.serverId = null;
-            file.serverBinding = undefined;
-            invalidated = true;
-          }
-        }
+    if (!current) return false;
+    let invalidated = false;
+    for (const message of visibleMessages(current)) {
+      for (const file of message.files ?? []) {
+        const ref = prepared.get(file.id);
+        if (!ref || !sentFiles.has(ref) || !file.local || file.serverId !== ref.serverId ||
+          file.serverBinding !== binding) continue;
+        const updated: NativeAttachment = {
+          id: file.id, name: file.name, size: file.size, isImage: file.isImage, mimeType: file.mimeType,
+          purpose: file.purpose, createdAt: file.createdAt, serverId: null,
+          archiveId: file.archiveId, nativeAvifPreview: file.nativeAvifPreview, local: file.local,
+        };
+        if (this.updatePreparedAttachment(session.id, file.id, updated)) invalidated = true;
       }
     }
     return invalidated;
@@ -5305,10 +5639,8 @@ struct NativeChat {
         if (!cachedPrepared) {
           cachedPrepared = await this.prepareReplyAttachmentMap(context, session, config, reply, forceInlineOpenAI);
         }
-        messages = limitNativeRequestImages(
-          this.buildPreparedMessages(session, config, reply, cachedPrepared, rejectedImages),
-          imageCap
-        );
+        if (reply.stopped) return undefined;
+        messages = this.prepareRequestMessages(session, config, reply, cachedPrepared, rejectedImages, imageCap);
       } catch (cause) {
         const detail = cause instanceof Error ? cause.message : '';
         if (!reply.stopped && !reply.message.failure) {
@@ -5346,12 +5678,13 @@ struct NativeChat {
       const readLinks = new NativeReadLinkCollector(isOfficialNativeReadLinkRoute(config.baseUrl, !!config.accountToken) ?
         undefined : reply.attachmentBinding);
       const prefix = reply.message.content;
+      const reasoningBeforeRequest = reply.message.reasoning;
       const prefixTimeline = reply.message.toolTimeline;
       let hasTimeline = false;
       try {
         const outcome = await reply.client.send(config, messages, (content: string, reasoning: string,
           outcome?: NativeReplyOutcome): void => {
-          if (reply.message.stopReason === 'refusal') return;
+          if (reply.stopped || reply.message.stopReason === 'refusal') return;
           if (openAIMode && !confirmedOpenAICapabilities && (content.length > 0 || reasoning.length > 0)) {
             confirmedOpenAICapabilities = true;
             if (usedOpenAIFileBlock) {
@@ -5373,7 +5706,7 @@ struct NativeChat {
           this.paintLiveReplies();
           this.scheduleStreamCheckpoint(context);
         }, (event: string, outcome: NativeReplyOutcome): void => {
-          if (reply.message.stopReason === 'refusal') return;
+          if (reply.stopped || reply.message.stopReason === 'refusal') return;
           this.applyReplyOutcome(reply, outcome, prefixBlocks);
           if (outcome.stopReason === 'refusal') {
             this.paintLiveReplies();
@@ -5400,13 +5733,14 @@ struct NativeChat {
             this.scheduleStreamCheckpoint(context);
           }
         }, (title: string): void => { this.applyReplyTitle(context, config, reply, title); });
-        this.applyReplyOutcome(reply, outcome, prefixBlocks);
+        if (!reply.stopped) this.applyReplyOutcome(reply, outcome, prefixBlocks);
         return outcome;
       } catch (cause) {
         if (!(cause instanceof NativeModelError)) {
           throw new Error(cause instanceof Error ? cause.message : '');
         }
-        if (cause.receivedContent || reply.stopped) {
+        if (cause.receivedContent || reply.stopped || reply.message.content !== prefix ||
+          reply.message.reasoning !== reasoningBeforeRequest) {
           throw cause;
         }
         if (geminiMode && geminiIncludeThinking && cause.thinkingParamRejected) {
@@ -5432,6 +5766,8 @@ struct NativeChat {
           continue;
         }
         if (openAIMode && usedOpenAIFileBlock && cause.modelFileUnsupported) {
+          reply.message.failure = { kind: 'upload', detail: this.label('当前模型不支持本轮附件，请切换模型或移除附件。',
+            'The current model does not support these attachments. Choose another model or remove them.') };
           throw cause;
         }
         if (openAIMode && usedOpenAIFileBlock && cause.fileBlockRejected) {
@@ -5484,11 +5820,15 @@ struct NativeChat {
           }
         }
         if (cause.invalidFile && fileRetries < 2 &&
-          this.invalidateReplyFiles(session, messages, cause, reply.attachmentBinding)) {
+          this.invalidateReplyFiles(session, messages, cause, reply.attachmentBinding, cachedPrepared)) {
           cachedPrepared = null;
           void this.save(context);
           await this.waitForFileRetry(reply, fileRetries++);
           continue;
+        }
+        if (cause.invalidFile || cause.modelFileUnsupported) {
+          reply.message.failure = { kind: 'upload', detail: this.label('附件已失效或不受支持，请重新添加后重试。',
+            'Attachment expired or unsupported. Reattach it and retry.') };
         }
         throw cause;
       } finally {
@@ -5503,6 +5843,10 @@ struct NativeChat {
   private applyReplyOutcome(reply: NativeReply, outcome: NativeReplyOutcome, prefixBlocks: NativePrefillBlock[]): void {
     const message = reply.message;
     if (message.stopReason === 'refusal') return;
+    if (outcome.usage) {
+      if (outcome.usage.inputTokens > 0) reply.reportedInput = outcome.usage.inputTokens;
+      message.usage = mergeNativeRequestUsage(reply.usageBeforeRequest, outcome.usage, reply.requestRevision ?? 0);
+    }
     if (outcome.stopReason) message.stopReason = outcome.stopReason;
     if (message.stopReason === 'refusal') {
       message.canPrefill = false;
@@ -5518,7 +5862,6 @@ struct NativeChat {
     message.canPrefill = outcome.canPrefill;
     if (outcome.thinkingSignature) message.thinkingSignature = outcome.thinkingSignature;
     if (outcome.prefillBlocks !== undefined) message.prefillBlocks = [...prefixBlocks, ...outcome.prefillBlocks];
-    if (outcome.usage) message.usage = outcome.usage;
   }
 
   private applyReplyTitle(context: common.UIAbilityContext, config: NativeChatConfig, reply: NativeReply,
@@ -5709,54 +6052,52 @@ struct NativeChat {
         const shouldAutoCompact = boundCharacter !== undefined ||
           (this.settings.autoCompactEnabled && beforeSend.autoCompact === true);
         if (shouldAutoCompact && !this.compactionRunners.has(session.id)) {
-          await this.runAutoCompactionBeforeSend(context, session.id);
+          await this.runAutoCompactionBeforeSend(context, session.id, reply);
         }
-        if (!reply.stopped) {
-          const latest = this.session(session.id) ?? session;
-          const currentPath = visibleMessages(latest);
-          const promptMsg = currentPath.length >= 2 ? currentPath[currentPath.length - 2] : undefined;
-          const historySlice = currentPath.length >= 2 ? currentPath.slice(0, currentPath.length - 2) : [];
-          if (promptMsg && promptMsg.role === 'user') {
-            const recalled = recallNativeRelevantHistory(promptMsg.content, latest, historySlice);
-            if (recalled) {
-              reply.transientRecallBlock = recalled.blockText;
-              reply.message.recalledMemory = {
-                roundNumbers: recalled.roundNumbers,
-                spanTitles: recalled.spanTitles,
-                blockText: recalled.blockText,
-              };
-              this.paintLiveReplies();
-            }
+      }
+      if (reply.stopped) return;
+      if (!config.prefill || boundCharacter) {
+        const latest = this.session(session.id) ?? session;
+        const currentPath = visibleMessages(latest);
+        const promptMsg = currentPath.length >= 2 ? currentPath[currentPath.length - 2] : undefined;
+        const historySlice = currentPath.length >= 2 ? currentPath.slice(0, currentPath.length - 2) : [];
+        if (!config.prefill && promptMsg && promptMsg.role === 'user') {
+          const recalled = recallNativeRelevantHistory(promptMsg.content, latest, historySlice);
+          if (recalled) {
+            reply.transientRecallBlock = recalled.blockText;
+            reply.message.recalledMemory = {
+              roundNumbers: recalled.roundNumbers,
+              spanTitles: recalled.spanTitles,
+              blockText: recalled.blockText,
+            };
+            this.paintLiveReplies();
           }
-          if (boundCharacter && promptMsg && promptMsg.role === 'user') {
-            const recentLines: string[] = [];
-            const startIdx = Math.max(0, historySlice.length - 6);
-            for (let i = startIdx; i < historySlice.length; i++) {
-              if (historySlice[i].content.trim().length > 0) {
-                recentLines.push(historySlice[i].content.trim().slice(0, 320));
-              }
-            }
-            const retrieval = retrieveLocalKnowledge(
-              promptMsg.content,
-              recentLines.join('\n'),
-              [],
-              boundCharacter,
-              2400,
-            );
-            config.system = buildCharacterSystemPrompt(
-              boundCharacter,
-              undefined,
-              retrieval.pinnedLore,
-              retrieval.pinnedMemories,
-              false,
-              retrieval.activeStateMemories,
-              promptMsg.content,
-              config.search === true,
-            );
-            const dynPrefix = buildDynamicCharacterKnowledgePrefix(retrieval);
-            if (dynPrefix.length > 0) {
-              this.studioActiveTurnPrefix.set(reply.message.id, dynPrefix);
-            }
+        }
+        if (boundCharacter && promptMsg && promptMsg.role === 'user') {
+          const recentLines: string[] = [];
+          for (const previous of this.completedStudioHistory(latest, historySlice, 3)) {
+            recentLines.push(previous.content.trim().slice(0, 320));
+          }
+          const retrieval = retrieveLocalKnowledge(
+            promptMsg.content,
+            recentLines.join('\n'),
+            [],
+            boundCharacter,
+            2400,
+          );
+          config.system = buildCharacterSystemPrompt(
+            boundCharacter,
+            undefined,
+            retrieval.pinnedLore,
+            retrieval.pinnedMemories,
+            false,
+            retrieval.activeStateMemories,
+            promptMsg.content,
+            config.search === true,
+          );
+          const dynPrefix = buildDynamicCharacterKnowledgePrefix(retrieval);
+          if (dynPrefix.length > 0) {
+            this.studioActiveTurnPrefix.set(reply.message.id, dynPrefix);
           }
         }
       }
@@ -5764,24 +6105,44 @@ struct NativeChat {
         reply.message.latestReminder = createNativeLatestReminder(this.settings.locale, this.settings.location);
         void this.save(context);
       }
-      if (boundGroup && !config.prefill) {
+      if (boundGroup) {
         await this.runCreationDirectorTurn(context, config, this.session(session.id) ?? session, reply, boundGroup);
       } else {
         await this.requestReply(context, config, this.session(session.id) ?? session, reply);
+      }
+      if (!reply.stopped && reply.message.stopReason !== 'refusal') {
+        const reason = reply.message.stopReason;
+        if (reason === 'unknown' || reason === 'tool_use' || !reason) {
+          throw new Error(this.label('模型未正常结束回复，请重试', 'Model reply did not finish normally. Please retry.'));
+        }
+        if (reason !== 'max_tokens' && !reply.message.content.trim()) {
+          throw new Error(this.label('未收到有效回复正文，请重试', 'No reply text received. Please retry.'));
+        }
       }
     } catch (cause) {
       error = !reply.stopped;
       if (error && !reply.message.failure) {
         const status = cause instanceof NativeModelError ? cause.status : undefined;
+        const missingFile = cause instanceof NativeModelError && !cause.receivedContent &&
+          (cause.invalidFile || cause.modelFileUnsupported || cause.fileBlockRejected || cause.maxImagesLimit > 0);
         reply.message.failure = {
-          kind: cause instanceof NativeModelError && cause.kind === 'network' ? 'network' : 'response',
+          kind: missingFile ? 'upload' : cause instanceof NativeModelError && cause.kind === 'network' ? 'network' : 'response',
           detail: ((cause as Error).message || '').slice(0, 512),
           status: status && status >= 100 && status <= 599 ? status : undefined,
         };
       }
     } finally {
       this.studioActiveTurnPrefix.delete(reply.message.id);
+      if (reply.compactionBatch) {
+        const status = error ? 'failed' : reply.stopped ? 'stopped' : 'done';
+        void recordNativeFeedbackLog(context, 'info', 'context', 'Next request settled',
+          `batch=${reply.compactionBatch} status=${status} U=${reply.reportedInput ?? 'unknown'} expanded=unknown`);
+      }
       const failure = reply.message.failure;
+      if (error && (failure?.kind === 'upload' || failure?.kind === 'unsupported-image' ||
+        (failure?.status === 413 && !reply.message.content))) {
+        this.restoreFailedAttachmentDraft(reply);
+      }
       if (error && failure) {
         void recordNativeFeedbackLog(context, 'error', 'chat', 'Model request failed',
           failure.status === undefined ? failure.kind : `${failure.kind} (HTTP ${failure.status})`);
@@ -5800,7 +6161,8 @@ struct NativeChat {
       if (!this.replies.length) this.cancelStreamCheckpoint();
       this.syncReplyKeepAlive();
       this.queueBalanceRefresh(reply.attachmentBinding);
-      if (!error && !reply.stopped && boundCharacter && settledMessage && settledMessage.content.trim().length > 0) {
+      if (!error && !reply.stopped && boundCharacter && settledMessage?.stopReason === 'end_turn' &&
+        settledMessage.content.trim().length > 0) {
         void this.extractCharacterMemoriesFromSession(boundCharacter, session.id);
       }
       if (!error && !reply.stopped && settledMessage && !this.settings.ttsMuted &&
@@ -5891,6 +6253,16 @@ struct NativeChat {
       session = createConversation();
       if (this.settings.autoCompactEnabled) {
         session.autoCompact = true;
+      }
+    }
+    const config = this.requestConfig();
+    for (const entry of this.draftFiles) {
+      const file = entry.item;
+      try {
+        validateNativeAttachmentBytes(file.name, file.isImage, file.size, config);
+      } catch (error) {
+        this.toast(file.name + ' · ' + this.attachmentValidationMessage(error as NativeAttachmentValidationError));
+        return;
       }
     }
     const thread = visibleMessages(session);
@@ -5999,45 +6371,100 @@ struct NativeChat {
     }).catch(() => {});
   }
 
-  private async runAutoCompactionBeforeSend(context: common.UIAbilityContext, sessionId: string): Promise<void> {
+  private async runAutoCompactionBeforeSend(context: common.UIAbilityContext, sessionId: string, reply: NativeReply): Promise<void> {
     const initial = this.session(sessionId);
     if (!initial || initial.unloaded || initial.unreadable || this.compactionRunners.has(sessionId)) return;
     const targets = selectAutoNativeCompactionTargets(initial);
     if (targets.length === 0) return;
+    await this.executeCompaction(context, initial, targets, false, reply);
+  }
+
+  private syncActiveCompactionProgress(): void {
+    const id = this.history.activeId ?? '';
+    this.activeCompactSessionId = this.compactionProgress.has(id) ? id : '';
+    this.activeCompactProgress = this.compactionProgress.get(id) ?? null;
+  }
+
+  private compactionFailureLabel(reason?: NativeCompactionFailure): string {
+    if (reason === 'truncated') return this.label('摘要被截断', 'Truncated summary');
+    if (reason === 'incomplete') return this.label('模型未完整返回', 'Incomplete response');
+    if (reason === 'invalid') return this.label('摘要正文无效', 'Invalid summary');
+    if (reason === 'no_savings') return this.label('未节省上下文', 'No context savings');
+    if (reason === 'changed') return this.label('对话或记忆已变化', 'Chat or memory changed');
+    return this.label('整理请求失败', 'Compaction request failed');
+  }
+
+  private async executeCompaction(context: common.UIAbilityContext, initial: NativeConversation,
+    targets: NativeCompactionTarget[], replaceRestored: boolean, reply?: NativeReply): Promise<void> {
+    const sessionId = initial.id;
+    const source = reply ? 'auto' : 'manual';
     const runner = new NativeCompactionRunner();
+    const guard = new NativeCompactionCommitGuard(initial);
+    const current = (): boolean => {
+      const latest = this.session(sessionId);
+      return !!latest && !this.deletingSessionIds.has(sessionId) && !reply?.stopped &&
+        this.compactionRunners.get(sessionId) === runner && guard.matches(latest);
+    };
+    if (reply) reply.autoCompaction = runner;
     this.compactionRunners.set(sessionId, runner);
-    this.activeCompactSessionId = sessionId;
-    this.activeCompactProgress = { done: 0, total: targets.length };
+    const batch = util.generateRandomUUID(true).slice(0, 12);
+    const before = inspectNativeContextStats(initial);
+    void recordNativeFeedbackLog(context, 'info', 'context', 'Compaction started',
+      `batch=${batch} mode=${source} blocks=${targets.length} ${nativeContextDiagnostics(before)}`);
+    let outcome: NativeCompactionOutcome = { status: 'failed', succeeded: 0, failed: 0, total: targets.length };
     try {
-      await runner.runTargets(
-        this.compactionRequestConfig(),
-        targets,
-        'auto',
-        (span: NativeCompactionSpan): void => {
-          const cur = this.session(sessionId);
-          if (!cur) return;
-          const nextSpans = upsertNativeCompactionSpan(span, cur.compactions, false);
-          this.history = upsertConversation(this.history, updateConversationCompactions(cur, nextSpans));
+      outcome = await runner.runTargets(
+        this.compactionRequestConfig(), targets, source,
+        (span: NativeCompactionSpan, target: NativeCompactionTarget): boolean => {
+          const latest = this.session(sessionId);
+          if (!latest || this.deletingSessionIds.has(sessionId) || reply?.stopped ||
+            this.compactionRunners.get(sessionId) !== runner) return false;
+          const next = guard.commit(latest, span, target, replaceRestored);
+          if (!next) return false;
+          this.history = upsertConversation(this.history, next);
           void this.save(context);
+          return true;
         },
         (progress: NativeCompactionProgress): void => {
-          if (this.activeCompactSessionId === sessionId) {
-            this.activeCompactProgress = { done: progress.done, total: progress.total };
-          }
+          this.compactionProgress.set(sessionId, progress);
+          this.syncActiveCompactionProgress();
         },
         (beforeRoundIndex: number): NativeCompactionSpan[] =>
-          resolveNativeRecentPreviousSummaries(this.session(sessionId), beforeRoundIndex, false),
-        (file: NativeAttachment): Promise<string | null> =>
-          this.attachments.readTextForCompaction(context, file)
+          resolveNativeRecentPreviousSummaries(this.session(sessionId), beforeRoundIndex),
+        (file: NativeAttachment): Promise<string | null> => this.attachments.readTextForCompaction(context, file),
+        (block: NativeCompactionBlockResult): void => {
+          void recordNativeFeedbackLog(context, 'info', 'context', 'Compaction block',
+            `batch=${batch} rounds=${block.start}-${block.end} status=${block.result} original=${block.original}` +
+            ` summary=${block.summary} saved=${block.result === 'accepted' ? block.original - block.summary : 0}`);
+        },
+        current
       );
     } catch {
-      // Auto-compaction failure never blocks sending the user's message.
+      // An unsuccessful automatic batch must not block the pending user request.
+      outcome.failureReason = 'failed';
     } finally {
+      if (reply) reply.autoCompaction = undefined;
       this.compactionRunners.delete(sessionId);
-      if (this.activeCompactSessionId === sessionId) {
-        this.activeCompactSessionId = '';
-        this.activeCompactProgress = null;
+      this.compactionProgress.delete(sessionId);
+      this.syncActiveCompactionProgress();
+      const latest = this.session(sessionId);
+      const after = inspectNativeContextStats(latest);
+      const retained = outcome.total - outcome.succeeded;
+      void recordNativeFeedbackLog(context, 'info', 'context', 'Compaction settled',
+        `batch=${batch} status=${outcome.status} accepted=${outcome.succeeded} retained=${retained}` +
+        ` delta=${before.estimatedProjectedTokens - after.estimatedProjectedTokens} ${nativeContextDiagnostics(after)}`);
+      if (latest && !this.deletingSessionIds.has(sessionId) && (!runner.isAborted() || outcome.succeeded > 0)) {
+        this.nextCompactionBatch.set(sessionId, batch);
       }
+    }
+    if (this.history.activeId !== sessionId || reply?.stopped || outcome.status === 'aborted') return;
+    if (outcome.status === 'success') {
+      if (!reply) this.toast(this.label(`已整理 ${outcome.succeeded} 段阶段记忆`, `Compacted ${outcome.succeeded} memory blocks`));
+    } else {
+      const retained = outcome.total - outcome.succeeded;
+      const reason = this.compactionFailureLabel(outcome.failureReason);
+      this.toast(this.label(`已整理 ${outcome.succeeded} 段，${retained} 段保留原文 · ${reason}`,
+        `Compacted ${outcome.succeeded}, kept ${retained} verbatim · ${reason}`));
     }
   }
 
@@ -6050,8 +6477,8 @@ struct NativeChat {
       void this.getUIContext().getPromptAction().showDialog({
         title: this.label('重新压缩已恢复的对话？', 'Re-compact Restored Rounds?'),
         message: this.label(
-          `当前有 ${stats.disabledCompactions.length} 段已恢复原文的旧记忆，重新整理将生成最新阶段记忆并覆盖旧备份。`,
-          `${stats.disabledCompactions.length} previously restored memory blocks will be replaced by fresh summaries.`
+          `当前有 ${stats.disabledCompactions.length} 段已恢复原文的旧记忆，仅替换新摘要成功覆盖的完整备份，其余保留。`,
+          `${stats.disabledCompactions.length} restored blocks. Only backups fully covered by accepted summaries will be replaced.`
         ),
         buttons: [
           { text: this.label('取消', 'Cancel'), color: '#61666B' },
@@ -6072,51 +6499,7 @@ struct NativeChat {
     if (!current || this.compactionRunners.has(sessionId)) return;
     const targets: NativeCompactionTarget[] = selectBatchNativeCompactionTargets(current);
     if (targets.length === 0) return;
-    const runner = new NativeCompactionRunner();
-    this.compactionRunners.set(sessionId, runner);
-    this.activeCompactSessionId = sessionId;
-    this.activeCompactProgress = { done: 0, total: targets.length };
-    let firstSpan = true;
-    try {
-      const outcome: NativeCompactionOutcome = await runner.runTargets(
-        this.compactionRequestConfig(),
-        targets,
-        'manual',
-        (span: NativeCompactionSpan): void => {
-          const latest = this.session(sessionId);
-          if (!latest) return;
-          const nextSpans = upsertNativeCompactionSpan(span, latest.compactions, purgeDisabled && firstSpan);
-          firstSpan = false;
-          this.history = upsertConversation(this.history, updateConversationCompactions(latest, nextSpans));
-          void this.save();
-        },
-        (progress: NativeCompactionProgress): void => {
-          if (this.activeCompactSessionId === sessionId) {
-            this.activeCompactProgress = { done: progress.done, total: progress.total };
-          }
-        },
-        (beforeRoundIndex: number): NativeCompactionSpan[] =>
-          resolveNativeRecentPreviousSummaries(this.session(sessionId), beforeRoundIndex, purgeDisabled && firstSpan),
-        (file: NativeAttachment): Promise<string | null> =>
-          this.attachments.readTextForCompaction(this.host(), file)
-      );
-      if (outcome.status === 'success') {
-        this.toast(this.label(`已整理 ${outcome.succeeded} 段阶段记忆`, `Compacted ${outcome.succeeded} memory blocks`));
-      } else if (outcome.status === 'partial') {
-        this.toast(this.label(
-          `已完成 ${outcome.succeeded} 段记忆，${outcome.failed} 段失败`,
-          `Compacted ${outcome.succeeded} blocks (${outcome.failed} failed)`
-        ));
-      } else if (outcome.status === 'failed') {
-        this.toast(outcome.errorMessage || this.label('压缩记忆失败，请稍后重试', 'Compaction failed. Please retry.'));
-      }
-    } finally {
-      this.compactionRunners.delete(sessionId);
-      if (this.activeCompactSessionId === sessionId) {
-        this.activeCompactSessionId = '';
-        this.activeCompactProgress = null;
-      }
-    }
+    await this.executeCompaction(this.host(), current, targets, purgeDisabled);
   }
 
   private stopActiveCompaction(): void {
@@ -6281,6 +6664,8 @@ struct NativeChat {
     const session = this.session();
     const hasServerTools = !!message.readLinks?.length ||
       message.toolTimeline?.steps.some((step: NativeToolTimelineStep): boolean => step.type !== 'thinking' && step.type !== 'text');
+    // A synthesis depends on private per-character calls that are not part of the visible branch.
+    if (this.activeBinding()?.mode === 'creation_session' && message.creationStage !== 'director') return false;
     return !!session && path[path.length - 1]?.id === message.id && path[path.length - 2]?.role === 'user' &&
       message.canPrefill === true && message.stopReason !== 'refusal' && message.stopReason !== 'tool_use' &&
       !hasServerTools && nativeArchivedReplyTemplate(session, message.id) === undefined &&
@@ -8918,8 +9303,7 @@ struct NativeChat {
       this.committingHistoryImport = true;
       const merged = await commitChatBackup(context, this.history, sessions,
         (state: NativeConversationState): Promise<void> => this.storage.saveConversations(context, state));
-      this.history = merged.history;
-      this.conversationCache.confirm(this.history.sessions);
+      await this.adoptHistoryImport(merged);
       if (fromPrompt) {
         this.dismissMigrationPrompt();
       }
@@ -8936,7 +9320,8 @@ struct NativeChat {
       const spaceMessage = this.label('设备存储空间不足，请清理空间后重试。', 'Free up storage space and try again.');
       if (settingsFile) {
         this.historyImportFailed = true;
-        this.historyImportResult = storageFull ? spaceMessage : this.label(
+        this.historyImportResult = error instanceof NativeHistoryPublishedError ? error.message :
+          storageFull ? spaceMessage : this.label(
           '文件导入失败，可能是文件格式错误或使用了旧版的对话导出 ZIP 文件，请前往 DeepSeek 重新导出历史对话文件后再次导入。',
           'File import failed. The file format may be invalid, or the ZIP file may use an older chat export format. ' +
           'Please export your chat history from DeepSeek again and retry the import.');
@@ -9066,8 +9451,7 @@ struct NativeChat {
         const merged = await commitChatBackup(context, this.historyWithPartialReplies(), imported,
           (state: NativeConversationState): Promise<void> => this.storage.saveConversations(context, state));
         committed = true;
-        this.history = merged.history;
-        this.conversationCache.confirm(this.history.sessions);
+        await this.adoptHistoryImport(merged);
         this.committingHistoryImport = false;
         if (storedDocuments.length > 0) {
           const retainedIds = new Set<string>();
@@ -9236,8 +9620,7 @@ struct NativeChat {
         this.committingHistoryImport = true;
         const merged = await commitChatBackup(context, this.history, sessions,
           (state: NativeConversationState): Promise<void> => this.storage.saveConversations(context, state));
-        this.history = merged.history;
-        this.conversationCache.confirm(this.history.sessions);
+        await this.adoptHistoryImport(merged);
         this.shareImportVisible = false;
         this.shareInput = '';
         this.settingsVisible = false;
@@ -9254,16 +9637,23 @@ struct NativeChat {
       const previous = this.history;
       const next = upsertConversation(previous, imported, true);
       this.committingHistoryImport = true;
+      let pendingSync = false;
       try {
         await this.storage.saveConversations(context, next);
+      } catch (error) {
+        if (!(error instanceof NativeHistoryPublishedError)) throw error as Error;
+        pendingSync = true;
       } finally {
         lateChanges = this.history !== previous;
       }
       this.rememberCurrentDraft();
       if (this.history.activeId !== imported.id) this.stopVoice();
       this.history = lateChanges ? upsertConversation(this.history, imported, true) : next;
-      this.conversationCache.confirm(this.history.sessions, lateChanges ? new Set<string>([imported.id]) : undefined);
       this.restoreDraft(imported.id);
+      if (pendingSync) {
+        await this.adoptHistoryImport({ history: this.history, importedCount: 1, pendingSync: true });
+      }
+      this.conversationCache.confirm(this.history.sessions, lateChanges ? new Set<string>([imported.id]) : undefined);
       this.shareImportVisible = false;
       this.shareInput = '';
       this.settingsVisible = false;
@@ -9422,7 +9812,7 @@ struct NativeChat {
     const binding = this.settings.attachmentBinding;
     this.attachmentIntakeDraftId = id;
     try {
-      let items = await this.attachments.importUris(context, uris, this.draftItems(id).length);
+      let items = await this.attachments.importUris(context, uris, this.draftItems(id).length, config);
       if (!this.canModifyHistory() || !this.authenticated() ||
         this.settings.attachmentBinding !== binding || (id && !this.session(id))) {
         await Promise.all(items.map((file: NativeAttachment): Promise<void> => this.attachments.remove(context, file).catch(() => {})));
@@ -9486,7 +9876,7 @@ struct NativeChat {
     if (!target) return null;
     if (target.unloaded) {
       try {
-        const loaded = await this.storage.loadConversation(this.host(), id);
+        const loaded = await this.storage.loadConversation(this.host(), id, true, true);
         this.history = upsertConversation(this.history, loaded);
         this.conversationCache.confirm(this.history.sessions, new Set<string>([id]));
         target = loaded;
@@ -10825,7 +11215,6 @@ struct NativeChat {
       return;
     }
     this.history = renameConversation(this.history, id, trimmed);
-    void this.searchIndex.indexSessionTitleOnly(this.host(), id, trimmed, Date.now());
     void this.save();
   }
 
@@ -11168,8 +11557,8 @@ struct NativeChat {
         .onClick(() => { void this.clearCharacterChatHistory(card); })
       MenuItem(this.sidebarMenuLabel($r('app.media.native_trash'), this.label('删除角色', 'Delete character'),
         $r('app.color.native_chat_error')))
-        .onClick(() => {
-          this.saveStudioSnapshot(deleteCharacterInSnapshot(this.studioSnapshot, card.id));
+        .onClick(async () => {
+          if (!await this.saveStudioSnapshot((snapshot: CharacterStudioSnapshot) => deleteCharacterInSnapshot(snapshot, card.id))) return;
           this.toast(this.label(`已删除角色「${card.name}」`, `Deleted ${card.name}`));
         })
     }
@@ -11187,8 +11576,8 @@ struct NativeChat {
         .onClick(() => { void this.exportProjectPackage(group); })
       MenuItem(this.sidebarMenuLabel($r('app.media.native_trash'), this.label('删除项目', 'Delete project'),
         $r('app.color.native_chat_error')))
-        .onClick(() => {
-          this.saveStudioSnapshot(deleteGroupInSnapshot(this.studioSnapshot, group.id));
+        .onClick(async () => {
+          if (!await this.saveStudioSnapshot((snapshot: CharacterStudioSnapshot) => deleteGroupInSnapshot(snapshot, group.id))) return;
           this.toast(this.label(`已删除项目「${group.name}」`, `Deleted ${group.name}`));
         })
     }
@@ -11408,6 +11797,13 @@ struct NativeChat {
           List({ space: 2, scroller: this.sidebarScroller }) {
             // Section 1: Characters (角色)
             if (!this.selecting) {
+              if (this.studioReadError) {
+                ListItem() {
+                  Text(this.label('工作室读取失败 · 点此重试', 'Studio unavailable · Tap to retry'))
+                    .fontSize(this.appFontSize(13)).fontColor($r('app.color.native_chat_error')).padding(10)
+                    .onClick(() => { void this.loadStudio(this.host()); })
+                }
+              }
               ListItem() {
                 this.sidebarSectionBanner(this.label('角色', 'Characters'), this.label('新建角色', 'New character'), () => {
                   this.openCharacterStudio('', true);
@@ -11440,7 +11836,13 @@ struct NativeChat {
               }
             }
 
-            if ((this.sidebarSessions ?? []).length === 0) {
+            if (this.sidebarPreparing || (this.sidebarSearching && !this.sidebarRows.length)) {
+              ListItem() {
+                Text(this.sidebarPreparing ? this.label('正在加载会话…', 'Loading chats…')
+                  : this.label('正在搜索会话…', 'Searching chats…'))
+                  .fontSize(this.appFontSize(14)).fontColor($r('app.color.native_chat_secondary')).padding(14)
+              }
+            } else if ((this.sidebarSessions ?? []).length === 0) {
               if (!this.sidebarQuery && this.studioSnapshot.characters.length === 0 && this.studioSnapshot.creationGroups.length === 0) {
                 ListItem() {
                   Column({ space: 8 }) {
@@ -12194,21 +12596,15 @@ struct NativeChat {
       canExtractFromActiveSession: this.history.activeId !== null && this.messages().length >= 2,
       fontScale: this.appFontScale(),
       locale: this.settings.locale,
-      onSaveCharacter: (card: CharacterCard): void => {
-        this.saveStudioSnapshot(upsertCharacterInSnapshot(this.studioSnapshot, card));
-      },
-      onDeleteCharacter: (characterId: string): void => {
-        this.saveStudioSnapshot(deleteCharacterInSnapshot(this.studioSnapshot, characterId));
-      },
-      onStartCharacterChat: (card: CharacterCard): void => {
-        this.openCharacterSession(card);
-      },
-      onSaveMemory: (memory: CharacterMemoryEntry): void => {
-        this.saveStudioSnapshot(upsertMemoryInSnapshot(this.studioSnapshot, memory));
-      },
-      onDeleteMemory: (characterId: string, memoryId: string): void => {
-        this.saveStudioSnapshot(deleteMemoryInSnapshot(this.studioSnapshot, characterId, memoryId));
-      },
+      onSaveCharacter: (card: CharacterCard, groupName: string, entries: WorldbookEntry[]): Promise<boolean> =>
+        this.saveCharacterWithLore(card, groupName, entries),
+      onDeleteCharacter: (id: string): Promise<boolean> =>
+        this.saveStudioSnapshot((current: CharacterStudioSnapshot) => deleteCharacterInSnapshot(current, id)),
+      onStartCharacterChat: (card: CharacterCard): Promise<boolean> => this.openCharacterSession(card),
+      onSaveMemory: (memory: CharacterMemoryEntry): Promise<boolean> =>
+        this.saveStudioSnapshot((current: CharacterStudioSnapshot) => upsertMemoryInSnapshot(current, memory)),
+      onDeleteMemory: (characterId: string, memoryId: string): Promise<boolean> =>
+        this.saveStudioSnapshot((current: CharacterStudioSnapshot) => deleteMemoryInSnapshot(current, characterId, memoryId)),
       onExtractMemories: (card: CharacterCard): Promise<number> => {
         return this.extractCharacterMemoriesFromSession(card);
       },
@@ -12218,41 +12614,7 @@ struct NativeChat {
       onSaveAvatarFromUri: (uri: string): Promise<string | undefined> => {
         return this.saveCharacterAvatarFromUri(uri);
       },
-      onSaveAvatarBytes: (bytes: Uint8Array, ext: string): string | undefined => {
-        return this.saveCharacterAvatarBytes(bytes, ext);
-      },
-      onImportEmbeddedWorldbook: (groupName: string, characterId: string, entries: WorldbookEntry[]): void => {
-        const now = Date.now();
-        const gid = generateStudioId();
-        const grp: CreationGroup = {
-          id: gid,
-          name: groupName,
-          description: '',
-          characterIds: [characterId],
-          createdAt: now,
-          updatedAt: now,
-        };
-        let next = upsertGroupInSnapshot(this.studioSnapshot, grp);
-        for (let i = 0; i < entries.length; i++) {
-          const e = entries[i];
-          next = upsertWorldbookInSnapshot(next, {
-            id: e.id,
-            groupId: gid,
-            title: e.title,
-            category: e.category,
-            content: e.content,
-            keywords: e.keywords,
-            activationMode: e.activationMode,
-            visibilityScope: e.visibilityScope,
-            allowedCharacterIds: e.allowedCharacterIds,
-            priority: e.priority,
-            enabled: e.enabled,
-            createdAt: e.createdAt,
-            updatedAt: e.updatedAt,
-          });
-        }
-        this.saveStudioSnapshot(next);
-      },
+      onSaveAvatarBytes: (bytes: Uint8Array, ext: string): Promise<string> => this.saveCharacterAvatarBytes(bytes, ext),
       onToast: (msg: string): void => { this.toast(msg); },
       onClose: (): void => { this.characterStudioSheetVisible = false; },
     })
@@ -12265,21 +12627,15 @@ struct NativeChat {
       groupId: this.projectStudioGroupId,
       fontScale: this.appFontScale(),
       locale: this.settings.locale,
-      onSaveGroup: (group: CreationGroup): void => {
-        this.saveStudioSnapshot(upsertGroupInSnapshot(this.studioSnapshot, group));
-      },
-      onDeleteGroup: (groupId: string): void => {
-        this.saveStudioSnapshot(deleteGroupInSnapshot(this.studioSnapshot, groupId));
-      },
-      onStartCreationSession: (group: CreationGroup): void => {
-        this.startNewCreationSession(group);
-      },
-      onSaveWorldbook: (entry: WorldbookEntry): void => {
-        this.saveStudioSnapshot(upsertWorldbookInSnapshot(this.studioSnapshot, entry));
-      },
-      onDeleteWorldbook: (entryId: string): void => {
-        this.saveStudioSnapshot(deleteWorldbookInSnapshot(this.studioSnapshot, entryId));
-      },
+      onSaveGroup: (group: CreationGroup): Promise<boolean> =>
+        this.saveStudioSnapshot((current: CharacterStudioSnapshot) => upsertGroupInSnapshot(current, group)),
+      onDeleteGroup: (id: string): Promise<boolean> =>
+        this.saveStudioSnapshot((current: CharacterStudioSnapshot) => deleteGroupInSnapshot(current, id)),
+      onStartCreationSession: (group: CreationGroup): Promise<boolean> => this.startNewCreationSession(group),
+      onSaveWorldbook: (entry: WorldbookEntry): Promise<boolean> =>
+        this.saveStudioSnapshot((current: CharacterStudioSnapshot) => upsertWorldbookInSnapshot(current, entry)),
+      onDeleteWorldbook: (id: string): Promise<boolean> =>
+        this.saveStudioSnapshot((current: CharacterStudioSnapshot) => deleteWorldbookInSnapshot(current, id)),
       onExportProject: (group: CreationGroup): void => {
         void this.exportProjectPackage(group);
       },
@@ -12338,7 +12694,10 @@ struct NativeChat {
       Image($r('app.media.native_drag_upload')).width(115).height(84).draggable(false)
       Text(this.label('文件拖动到此处即可上传', 'Drop files here to upload'))
         .fontSize(this.appFontSize(20)).lineHeight(28).fontColor($r('app.color.native_chat_primary')).textAlign(TextAlign.Center)
-      Text(this.label('最多 50 个，每个 64MB', 'Up to 50 files, 64 MB each'))
+      Text(usesRankAIFileLimit(this.requestConfig()) ?
+        this.label('最多 50 个，普通文件每个 50 MiB，图片 64 MiB', 'Up to 50 files, 50 MiB each, images 64 MiB') :
+        this.label('最多 50 个，普通文件每个 32 MiB，版式文档和图片 64 MiB',
+          'Up to 50 files, 32 MiB each, layout documents and images 64 MiB'))
         .fontSize(this.appFontSize(14)).lineHeight(22).fontColor($r('app.color.native_chat_caption')).textAlign(TextAlign.Center)
     }
     .width('100%').height('100%').justifyContent(FlexAlign.Center)

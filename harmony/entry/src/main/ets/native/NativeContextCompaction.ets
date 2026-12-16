@@ -8,6 +8,7 @@ import {
   NativeCompactionSpan,
   NativeConversation,
   NativeConversationMessage,
+  updateConversationCompactions,
   visibleMessages,
 } from './NativeConversation';
 import { NativeLocale } from './NativeLocation';
@@ -57,6 +58,10 @@ export interface NativeContextStats {
   uncompactedTokens: number;
   effectiveTokens: number;
   estimatedProjectedTokens: number;
+  latestRequestInputTokens?: number;
+  latestRequestPredatesCompaction?: boolean;
+  retainedTailRounds: number;
+  uncoveredGapRounds: number;
   pressure: number;
   canManualCompact: boolean;
   shouldAutoCompact: boolean;
@@ -81,7 +86,27 @@ export interface NativeCompactionOutcome {
   failed: number;
   total: number;
   errorCode?: number;
-  errorMessage?: string;
+  failureReason?: NativeCompactionFailure;
+}
+
+export type NativeCompactionFailure = 'truncated' | 'incomplete' | 'invalid' | 'no_savings' | 'changed' | 'failed';
+
+export interface NativeCompactionBlockResult {
+  start: number;
+  end: number;
+  original: number;
+  summary: number;
+  result: NativeCompactionFailure | 'accepted' | 'aborted' | 'skipped';
+}
+
+class NativeCompactionRejection extends Error {
+  readonly reason: NativeCompactionFailure;
+  readonly tokens: number;
+  constructor(reason: NativeCompactionFailure, tokens: number = 0) {
+    super(reason);
+    this.reason = reason;
+    this.tokens = tokens;
+  }
 }
 
 export interface NativeCompactionMutationResult {
@@ -186,7 +211,7 @@ const MAX_RECALL_TERMS: number = 96;
 const CREATIVE_SCENE_REGEX: RegExp =
   /角色扮演|扮演|人设|世界观|小说|剧情|伏笔|口癖|第一章|第一卷|章节|主控|设定|修仙|穿越|重生|「[^」]{2,}」|『[^』]{2,}』|(?:他|她)[^。\n]{0,12}(?:说道|低声|轻笑|皱眉|冷声|问道)/g;
 
-const KEYWORDS_LINE_REGEX: RegExp = /\n*<!--\s*KEYWORDS:\s*([^\n]+?)\s*-->\s*$/i;
+const KEYWORDS_LINE_REGEX: RegExp = /\n*<!--\s*KEYWORDS\s*[:：]\s*([^\n]*?)\s*-->\s*$/i;
 
 const RECALL_INTENT_REGEX: RegExp =
   /记得|记不记得|来着|当初|之前|最早|上次|那次|那块|那半张|那个|刻着|写着|发誓|答应|说过|原话|临终|临走|叫什么|具体|背错|暗号|押的|真名|付出|失去|记得吗/;
@@ -231,10 +256,35 @@ export function emptyNativeContextStats(): NativeContextStats {
     uncompactedTokens: 0,
     effectiveTokens: 0,
     estimatedProjectedTokens: 0,
+    retainedTailRounds: 0,
+    uncoveredGapRounds: 0,
     pressure: 0,
     canManualCompact: false,
     shouldAutoCompact: false,
   };
+}
+
+// Diagnostics deliberately accept only derived counts. Do not serialize message,
+// attachment or compaction objects into the feedback store.
+export function nativeContextDiagnostics(stats: NativeContextStats): string {
+  const input = stats.latestRequestInputTokens;
+  const source = input === undefined ? 'unreported' : (stats.latestRequestPredatesCompaction ? 'previous' : 'current');
+  return `P=${stats.estimatedProjectedTokens} U=${input ?? 'unknown'} usage=${source} display=local` +
+    ` covered=${stats.compactedRounds} gaps=${stats.uncoveredGapRounds} tail=${stats.retainedTailRounds}`;
+}
+
+export function nativeRequestDiagnostics(messages: NativeChatMessage[]): string {
+  let files = 0;
+  let images = 0;
+  let uploaded = 0;
+  for (const message of messages) {
+    for (const ref of message.files ?? []) {
+      files++;
+      if (ref.isImage) images++;
+      if (ref.serverId) uploaded++;
+    }
+  }
+  return `files=${files} images=${images} references=${uploaded} inline=${files - uploaded} expanded=unknown`;
 }
 
 export function nativeContextStatusColor(pressure: number, autoCompactOn: boolean = false): string {
@@ -403,6 +453,18 @@ export function detectNativeConversationScene(
   return 'general';
 }
 
+// Archives may contain estimates made with a different tokenizer. Normalize only the
+// resolved view, keeping the user's original summary and stored metadata untouched.
+function resolveNativeSpan(span: NativeCompactionSpan, rounds: NativeContextRound[],
+  start: number, end: number): NativeResolvedCompaction {
+  const resolved = copyCompactionSpan(span);
+  resolved.coveredRounds = end - start + 1;
+  resolved.originalTokensEstimate = 0;
+  for (let i = start; i <= end; i++) resolved.originalTokensEstimate += estimateNativeRoundTokens(rounds[i]);
+  resolved.summaryTokensEstimate = estimateNativeTextTokens(span.summary.trim());
+  return { span: resolved, startRoundIndex: start, endRoundIndex: end };
+}
+
 export function resolveActiveNativeCompactions(rounds: NativeContextRound[],
   compactions: NativeCompactionSpan[] | undefined): NativeResolvedCompaction[] {
   if (!compactions || compactions.length === 0 || rounds.length === 0) return [];
@@ -414,11 +476,11 @@ export function resolveActiveNativeCompactions(rounds: NativeContextRound[],
   }
   const matched: NativeResolvedCompaction[] = [];
   for (const span of compactions) {
-    if (span.disabled === true) continue;
+    if (span.disabled === true || !span.summary.trim()) continue;
     const startIdx = userIndexById.get(span.startMessageId);
     const endIdx = replyIndexById.get(span.endMessageId);
     if (startIdx !== undefined && endIdx !== undefined && startIdx <= endIdx) {
-      matched.push({ span: span, startRoundIndex: startIdx, endRoundIndex: endIdx });
+      matched.push(resolveNativeSpan(span, rounds, startIdx, endIdx));
     }
   }
   if (matched.length <= 1) return matched;
@@ -459,7 +521,7 @@ export function resolveDisabledNativeCompactions(rounds: NativeContextRound[],
     const startIdx = userIndexById.get(span.startMessageId);
     const endIdx = replyIndexById.get(span.endMessageId);
     if (startIdx !== undefined && endIdx !== undefined && startIdx <= endIdx) {
-      disabled.push({ span: span, startRoundIndex: startIdx, endRoundIndex: endIdx });
+      disabled.push(resolveNativeSpan(span, rounds, startIdx, endIdx));
     }
   }
   disabled.sort((lhs: NativeResolvedCompaction, rhs: NativeResolvedCompaction): number => {
@@ -477,24 +539,42 @@ function attachmentExtensionLower(name: string): string {
 }
 
 function attachmentDedupKey(file: NativeAttachment): string {
-  return `meta:${file.name.trim().toLowerCase()}:${file.size}`;
+  return file.serverId && file.serverBinding
+    ? `server:${file.serverBinding.length}:${file.serverBinding}:${file.serverId}`
+    : `attachment:${file.id}`;
 }
 
 function isEligibleCarriedNativeDoc(file: NativeAttachment, priority: number): boolean {
+  if (!(file.size > 0)) return false;
   const ext = attachmentExtensionLower(file.name);
   if (PLAIN_TEXT_DOC_EXTS.has(ext)) {
     const limit = priority >= 3 ? MAX_CARRIED_RULE_TEXT_DOC_BYTES : MAX_CARRIED_PLAIN_TEXT_DOC_BYTES;
-    return file.size <= 0 || file.size <= limit;
+    return file.size <= limit;
   }
-  return file.size <= 0 || file.size <= MAX_CARRIED_RICH_DOC_BYTES;
+  return file.size <= MAX_CARRIED_RICH_DOC_BYTES;
 }
 
 export function selectCarriedNativeAttachmentsBySpan(
   rounds: NativeContextRound[],
-  active: NativeResolvedCompaction[]
+  active: NativeResolvedCompaction[],
+  currentFiles: NativeAttachment[] = []
 ): Map<number, NativeAttachment[]> {
   const result = new Map<number, NativeAttachment[]>();
   if (active.length === 0 || rounds.length === 0) return result;
+  // An uncompressed turn or the pending user message already carries the original.
+  const excluded = new Set<string>();
+  const exclude = (file: NativeAttachment): void => {
+    excluded.add(attachmentDedupKey(file));
+    excluded.add(`attachment:${file.id}`);
+  };
+  for (const file of currentFiles) exclude(file);
+  const rawRanges = collectUncoveredRanges(rounds.length, active, rounds.length);
+  for (const range of rawRanges) {
+    for (let i = range.start; i <= range.end; i++) {
+      for (const file of rounds[i].question.files ?? []) exclude(file);
+    }
+  }
+  const selectedKeys = new Map<string, string>();
   const dedupedDocs = new Map<string, CarriedAttachmentCandidate>();
   const dedupedImgs = new Map<string, CarriedAttachmentCandidate>();
 
@@ -519,7 +599,10 @@ export function selectCarriedNativeAttachmentsBySpan(
         const f = files[fIdx];
         const filePriority = RULE_ATTACHMENT_SIGNAL_REGEX.test(f.name) ? 3 : roundPriority;
         if (!f.isImage && !isEligibleCarriedNativeDoc(f, filePriority)) continue;
-        const key = attachmentDedupKey(f);
+        const boundKey = attachmentDedupKey(f);
+        if (excluded.has(boundKey) || excluded.has(`attachment:${f.id}`)) continue;
+        const key = selectedKeys.get(f.id) ?? boundKey;
+        selectedKeys.set(f.id, key);
         const map = f.isImage ? dedupedImgs : dedupedDocs;
         const prev = map.get(key);
         const mergedPriority = prev !== undefined ? Math.max(prev.priority, filePriority) : filePriority;
@@ -598,7 +681,7 @@ export function shouldReleaseNative1MMode(
 }
 
 export function projectNativeContextItems(session: NativeConversation | undefined,
-  pathOverride?: NativeConversationMessage[]): NativeProjectedContextItem[] {
+  pathOverride?: NativeConversationMessage[], currentFiles: NativeAttachment[] = []): NativeProjectedContextItem[] {
   const rounds = extractNativeContextRounds(session, pathOverride);
   const active = resolveActiveNativeCompactions(rounds, session?.compactions);
   if (active.length === 0) {
@@ -607,7 +690,7 @@ export function projectNativeContextItems(session: NativeConversation | undefine
       round: round,
     }));
   }
-  const carriedBySpanIdx = selectCarriedNativeAttachmentsBySpan(rounds, active);
+  const carriedBySpanIdx = selectCarriedNativeAttachmentsBySpan(rounds, active, currentFiles);
   const byStart = new Map<number, ProjectedSpanHit>();
   for (let sIdx = 0; sIdx < active.length; sIdx++) {
     byStart.set(active[sIdx].startRoundIndex, { resolved: active[sIdx], spanIndex: sIdx });
@@ -715,7 +798,8 @@ export function resolveNativeRecentPreviousSummaries(
 export function inspectNativeContextStats(session: NativeConversation | undefined,
   pathOverride?: NativeConversationMessage[]): NativeContextStats {
   if (!session) return emptyNativeContextStats();
-  const rounds = extractNativeContextRounds(session, pathOverride);
+  const path = pathOverride ?? visibleMessages(session);
+  const rounds = extractNativeContextRounds(session, path);
   const active = resolveActiveNativeCompactions(rounds, session.compactions);
   const disabled = resolveDisabledNativeCompactions(rounds, session.compactions);
 
@@ -750,23 +834,40 @@ export function inspectNativeContextStats(session: NativeConversation | undefine
     compactionCutoffTs = session.compactionsUpdatedAt;
   }
 
+  const inputOf = (message: NativeConversationMessage): number =>
+    message.usage?.lastRequestInputTokens ?? message.usage?.inputTokens ?? 0;
+  const currentProjection = (message: NativeConversationMessage): boolean => {
+    // An automatic compaction can complete after the pending reply was created but
+    // before its request was assembled. Only older messages need the timestamp fallback.
+    const revision = message.usage?.requestCompactionsUpdatedAt;
+    return revision !== undefined ? revision === (session.compactionsUpdatedAt ?? 0) :
+      compactionCutoffTs <= 0 || message.createdAt > compactionCutoffTs;
+  };
+
+  // A provider can report actual usage even when its answer was refused or interrupted.
+  // Show the latest report on this branch; leave routing based on usable history only.
+  let latestRequestInputTokens: number | undefined = undefined;
+  let latestRequestPredatesCompaction = false;
+  for (let i = path.length - 1; i >= 0; i--) {
+    if (path[i].role !== 'assistant' || inputOf(path[i]) <= 0) continue;
+    latestRequestInputTokens = inputOf(path[i]);
+    latestRequestPredatesCompaction = !currentProjection(path[i]);
+    break;
+  }
   let latestUsageInput: number | undefined = undefined;
   for (let i = rounds.length - 1; i >= 0; i--) {
     const reply = rounds[i].reply;
-    const tokens = reply.usage?.inputTokens ?? 0;
-    if (tokens > 0) {
-      const newerThanMutation = compactionCutoffTs <= 0 || reply.createdAt > compactionCutoffTs;
-      const consistentWithProjection = estimatedProjectedTokens === 0 ||
-        tokens >= estimatedProjectedTokens * STALE_USAGE_RATIO_THRESHOLD;
-      if (newerThanMutation && consistentWithProjection) {
-        latestUsageInput = tokens;
-      }
-      break;
-    }
+    const tokens = inputOf(reply);
+    if (tokens <= 0) continue;
+    const consistentWithProjection = estimatedProjectedTokens === 0 ||
+      tokens >= estimatedProjectedTokens * STALE_USAGE_RATIO_THRESHOLD;
+    if (currentProjection(reply) && consistentWithProjection) latestUsageInput = tokens;
+    break;
   }
 
   const effectiveTokens = latestUsageInput ?? estimatedProjectedTokens;
-  const pressure = Math.min(1.0, effectiveTokens / DISPLAY_CONTEXT_WINDOW_TOKENS);
+  const pressure = Math.min(1.0, estimatedProjectedTokens / DISPLAY_CONTEXT_WINDOW_TOKENS);
+  const retainedTailRounds = active.length > 0 ? rounds.length - active[active.length - 1].endRoundIndex - 1 : rounds.length;
 
   const tailKeep = manualTailKeep(uncompactedCount);
   const protectedStart = Math.max(0, rounds.length - tailKeep);
@@ -799,6 +900,10 @@ export function inspectNativeContextStats(session: NativeConversation | undefine
     uncompactedTokens: uncompactedTokens,
     effectiveTokens: effectiveTokens,
     estimatedProjectedTokens: estimatedProjectedTokens,
+    latestRequestInputTokens: latestRequestInputTokens,
+    latestRequestPredatesCompaction: latestRequestPredatesCompaction,
+    retainedTailRounds: retainedTailRounds,
+    uncoveredGapRounds: uncompactedCount - retainedTailRounds,
     pressure: pressure,
     canManualCompact: canManualCompact,
     shouldAutoCompact: shouldAutoCompact,
@@ -1085,7 +1190,7 @@ export function parseNativeSummaryAndKeywords(raw: string): ParsedSummaryKeyword
       keywords.push(item);
     }
   }
-  return { summary: summary ? summary : trimmed, keywords: keywords };
+  return { summary: summary, keywords: keywords };
 }
 
 function truncateForHandoff(text: string, maxChars: number): string {
@@ -1414,18 +1519,103 @@ export function recallNativeRelevantHistory(queryText: string,
   };
 }
 
+interface NativeCompactionMessageSnapshot {
+  id: string;
+  role: string;
+  status?: string;
+  stopReason?: string;
+  content: string;
+  offset: number;
+  attachments: string;
+}
+
+// A batch owns only its own successful writes. Switching versions, editing or
+// restoring a memory, or replacing an original while a model is running invalidates
+// the outstanding work. Retain immutable strings without serializing whole chapters.
+export class NativeCompactionCommitGuard {
+  private readonly sessionId: string;
+  private readonly path: NativeCompactionMessageSnapshot[];
+  private revision: number;
+  private snapshots: string;
+  private readonly replaced: Set<string> = new Set<string>();
+
+  constructor(session: NativeConversation) {
+    this.sessionId = session.id;
+    this.revision = session.compactionsUpdatedAt ?? 0;
+    this.snapshots = JSON.stringify(session.compactions ?? []);
+    this.path = visibleMessages(session).map((message: NativeConversationMessage): NativeCompactionMessageSnapshot => ({
+      id: message.id, role: message.role, status: message.status, stopReason: message.stopReason,
+      content: message.content, offset: message.toolTimeline?.answerOffset ?? 0,
+      attachments: JSON.stringify(message.files ?? []),
+    }));
+  }
+
+  matches(session: NativeConversation): boolean {
+    if (session.id !== this.sessionId || session.unloaded || session.unreadable ||
+      (session.compactionsUpdatedAt ?? 0) !== this.revision ||
+      JSON.stringify(session.compactions ?? []) !== this.snapshots) return false;
+    const path = visibleMessages(session);
+    if (path.length !== this.path.length) return false;
+    for (let i = 0; i < path.length; i++) {
+      const message = path[i];
+      const expected = this.path[i];
+      if (message.id !== expected.id || message.role !== expected.role || message.status !== expected.status ||
+        message.stopReason !== expected.stopReason || message.content !== expected.content ||
+        (message.toolTimeline?.answerOffset ?? 0) !== expected.offset ||
+        JSON.stringify(message.files ?? []) !== expected.attachments) return false;
+    }
+    return true;
+  }
+
+  commit(session: NativeConversation, span: NativeCompactionSpan, target: NativeCompactionTarget,
+    replaceRestored: boolean): NativeConversation | undefined {
+    if (!this.matches(session) || target.startMessageId !== span.startMessageId ||
+      target.endMessageId !== span.endMessageId) return undefined;
+    const rounds = extractNativeContextRounds(session);
+    const start = target.startRoundNumber - 1;
+    const end = target.endRoundNumber - 1;
+    if (rounds[start]?.question.id !== span.startMessageId || rounds[end]?.reply.id !== span.endMessageId ||
+      resolveActiveNativeCompactions(rounds, session.compactions).some((item: NativeResolvedCompaction): boolean =>
+        item.startRoundIndex <= end && item.endRoundIndex >= start)) return undefined;
+    if (replaceRestored) {
+      for (let i = start; i <= end; i++) this.replaced.add(rounds[i].question.id);
+    }
+    const coveredBackups = new Set<string>();
+    if (replaceRestored) {
+      for (const item of resolveDisabledNativeCompactions(rounds, session.compactions)) {
+        let covered = true;
+        for (let i = item.startRoundIndex; i <= item.endRoundIndex; i++) {
+          if (!this.replaced.has(rounds[i].question.id)) {
+            covered = false;
+            break;
+          }
+        }
+        if (covered) coveredBackups.add(item.span.id);
+      }
+    }
+    const remaining = session.compactions?.filter((item: NativeCompactionSpan): boolean =>
+      item.disabled !== true || !coveredBackups.has(item.id));
+    const next = updateConversationCompactions(session, upsertNativeCompactionSpan(span, remaining));
+    this.revision = next.compactionsUpdatedAt ?? 0;
+    this.snapshots = JSON.stringify(next.compactions ?? []);
+    return next;
+  }
+}
+
 export function upsertNativeCompactionSpan(span: NativeCompactionSpan,
   existing: NativeCompactionSpan[] | undefined,
   purgeDisabled: boolean = false): NativeCompactionSpan[] {
   const list: NativeCompactionSpan[] = [];
   for (const item of existing ?? []) {
-    if (purgeDisabled && item.disabled === true) continue;
+    if (purgeDisabled && item.disabled === true && item.startMessageId === span.startMessageId &&
+      item.endMessageId === span.endMessageId) continue;
     list.push(copyCompactionSpan(item));
   }
   const clean = copyCompactionSpan(span);
   clean.disabled = undefined;
   const idx = list.findIndex((s: NativeCompactionSpan): boolean =>
-    s.id === clean.id || (s.startMessageId === clean.startMessageId && s.endMessageId === clean.endMessageId));
+    s.id === clean.id || (s.disabled !== true && s.startMessageId === clean.startMessageId &&
+      s.endMessageId === clean.endMessageId));
   if (idx >= 0) {
     list[idx] = clean;
   } else {
@@ -1581,12 +1771,49 @@ export function buildFilteredConversationForRounds(session: NativeConversation,
     rootMessageId: pickedMessages[0].id,
     messages: pickedMessages,
     archiveJson: session.archiveJson,
+    archiveSessionId: session.archiveSessionId,
   };
+}
+
+export function acceptNativeCompactionSummary(target: NativeCompactionTarget, source: 'auto' | 'manual',
+  rawText: string, stopReason: string): NativeCompactionSpan {
+  const parsed = parseNativeSummaryAndKeywords(rawText);
+  const tokens = estimateNativeTextTokens(parsed.summary);
+  if (stopReason === 'max_tokens') throw new NativeCompactionRejection('truncated', tokens);
+  if (stopReason !== 'end_turn') throw new NativeCompactionRejection('incomplete', tokens);
+  const body = parsed.summary.replace(/<!--[\s\S]*?-->/g, '').trim();
+  if (!/[\p{L}\p{N}]/u.test(body) || /<!--\s*KEYWORDS\s*[:：]/i.test(body) || /<think>/i.test(body)) {
+    throw new NativeCompactionRejection('invalid', tokens);
+  }
+  const now = Date.now();
+  const span: NativeCompactionSpan = {
+    id: util.generateRandomUUID(true),
+    startMessageId: target.startMessageId,
+    endMessageId: target.endMessageId,
+    coveredRounds: target.rounds.length,
+    originalTokensEstimate: target.originalTokensEstimate,
+    summaryTokensEstimate: tokens,
+    title: target.title,
+    summary: parsed.summary,
+    keywords: parsed.keywords.length > 0 ? parsed.keywords : undefined,
+    createdAt: now,
+    updatedAt: now,
+    source: source,
+  };
+  // Compare the existing prompt wrapper and acknowledgment with the original
+  // turns, using the same estimator and per-pair overhead on both sides.
+  const carried = selectCarriedNativeAttachmentsBySpan(target.rounds,
+    [{ span: span, startRoundIndex: 0, endRoundIndex: target.rounds.length - 1 }]).get(0);
+  const pair = toNativeCompactionMessagePair(span, carried);
+  const projected = estimateNativeTextTokens(pair.userText) + estimateNativeTextTokens(pair.assistantText) + 16;
+  if (projected >= target.originalTokensEstimate) throw new NativeCompactionRejection('no_savings', tokens);
+  return span;
 }
 
 export class NativeCompactionRunner {
   private aborted: boolean = false;
   private readonly activeClients: Set<NativeChatClient> = new Set<NativeChatClient>();
+  private readonly pending: Set<() => void> = new Set<() => void>();
 
   abort(): void {
     this.aborted = true;
@@ -1594,6 +1821,8 @@ export class NativeCompactionRunner {
       client.cancel();
     });
     this.activeClients.clear();
+    this.pending.forEach((wake: () => void): void => wake());
+    this.pending.clear();
   }
 
   isAborted(): boolean {
@@ -1603,7 +1832,13 @@ export class NativeCompactionRunner {
   private sleepMs(ms: number): Promise<void> {
     if (ms <= 0 || this.aborted) return Promise.resolve();
     return new Promise<void>((resolve): void => {
-      setTimeout((): void => { resolve(); }, ms);
+      const wake = (): void => {
+        clearTimeout(timer);
+        this.pending.delete(wake);
+        resolve();
+      };
+      const timer = setTimeout(wake, ms);
+      this.pending.add(wake);
     });
   }
 
@@ -1611,7 +1846,8 @@ export class NativeCompactionRunner {
     baseConfig: NativeChatConfig,
     target: NativeCompactionTarget,
     source: 'auto' | 'manual',
-    readAttachmentText?: (file: NativeAttachment) => Promise<string | null>
+    readAttachmentText?: (file: NativeAttachment) => Promise<string | null>,
+    isCurrent?: () => boolean
   ): Promise<NativeCompactionSpan> {
     let extractedFileTexts: Map<string, string> | undefined = undefined;
     if (readAttachmentText) {
@@ -1621,10 +1857,21 @@ export class NativeCompactionRunner {
         if (remainingChars <= 256) break;
         const files = round.question.files ?? [];
         for (const file of files) {
+          if (this.aborted) throw new Error('aborted');
           if (remainingChars <= 256) break;
           if (file.isImage || textMap.has(file.id)) continue;
           try {
-            const text = await readAttachmentText(file);
+            let stopRead: () => void = (): void => {};
+            const canceled = new Promise<string | null>((resolve): void => {
+              stopRead = (): void => { resolve(null); };
+            });
+            this.pending.add(stopRead);
+            let text: string | null;
+            try {
+              text = await Promise.race([readAttachmentText(file), canceled]);
+            } finally {
+              this.pending.delete(stopRead);
+            }
             if (text && text.trim()) {
               const trimmed = text.trim();
               textMap.set(file.id, trimmed);
@@ -1639,14 +1886,17 @@ export class NativeCompactionRunner {
         extractedFileTexts = textMap;
       }
     }
+    if (this.aborted) throw new Error('aborted');
     const promptContent = formatTranscriptForNativeCompaction(target, extractedFileTexts);
     let lastErr: Error | undefined = undefined;
     for (let attempt = 0; attempt < 3; attempt++) {
       if (this.aborted) {
         throw new Error('aborted');
       }
+      if (isCurrent && !isCurrent()) throw new NativeCompactionRejection('changed');
       const client = new NativeChatClient();
       this.activeClients.add(client);
+      let rawText = '';
       try {
         const config: NativeChatConfig = {
           baseUrl: baseConfig.baseUrl,
@@ -1665,8 +1915,7 @@ export class NativeCompactionRunner {
           role: 'user',
           content: promptContent,
         };
-        let rawText = '';
-        await client.send(config, [promptMsg], (content: string, _reasoning: string): void => {
+        const outcome = await client.send(config, [promptMsg], (content: string, _reasoning: string): void => {
           if (content) {
             rawText += content;
           }
@@ -1674,28 +1923,14 @@ export class NativeCompactionRunner {
         if (this.aborted) {
           throw new Error('aborted');
         }
-        const parsed = parseNativeSummaryAndKeywords(rawText);
-        if (!parsed.summary.trim()) {
-          throw new Error('empty_compaction_summary');
-        }
-        const now = Date.now();
-        return {
-          id: util.generateRandomUUID(true),
-          startMessageId: target.startMessageId,
-          endMessageId: target.endMessageId,
-          coveredRounds: target.rounds.length,
-          originalTokensEstimate: target.originalTokensEstimate,
-          summaryTokensEstimate: estimateNativeTextTokens(parsed.summary),
-          title: target.title,
-          summary: parsed.summary,
-          keywords: parsed.keywords.length > 0 ? parsed.keywords : undefined,
-          createdAt: now,
-          updatedAt: now,
-          source: source,
-        };
+        return acceptNativeCompactionSummary(target, source, rawText, outcome.stopReason);
       } catch (err) {
         lastErr = err instanceof Error ? err : new Error('compaction_failed');
-        if (this.aborted) throw lastErr;
+        if (this.aborted || err instanceof NativeCompactionRejection) throw lastErr;
+        if (rawText || (err instanceof NativeModelError && (err.receivedContent ||
+          err.kind === 'interrupted' || err.kind === 'protocol'))) {
+          throw new NativeCompactionRejection('incomplete', estimateNativeTextTokens(rawText));
+        }
         const status = err instanceof NativeModelError ? err.status : undefined;
         const nonRetryable = status === 400 || status === 401 || status === 402 || status === 413 ||
           (err instanceof NativeModelError && err.inputLimit);
@@ -1717,10 +1952,12 @@ export class NativeCompactionRunner {
     baseConfig: NativeChatConfig,
     initialTargets: NativeCompactionTarget[],
     source: 'auto' | 'manual',
-    onSpanCompleted: (span: NativeCompactionSpan) => void,
+    onSpanCompleted: (span: NativeCompactionSpan, target: NativeCompactionTarget) => boolean,
     onProgress?: (progress: NativeCompactionProgress) => void,
     getLivePreviousSummaries?: (beforeRoundIndex: number) => NativeCompactionSpan[],
-    readAttachmentText?: (file: NativeAttachment) => Promise<string | null>
+    readAttachmentText?: (file: NativeAttachment) => Promise<string | null>,
+    onBlock?: (result: NativeCompactionBlockResult) => void,
+    isCurrent?: () => boolean
   ): Promise<NativeCompactionOutcome> {
     if (initialTargets.length === 0) {
       return { status: 'empty', succeeded: 0, failed: 0, total: 0 };
@@ -1730,9 +1967,14 @@ export class NativeCompactionRunner {
     let doneCount = 0;
     let succeeded = 0;
     let failed = 0;
-    let quotaExhausted = false;
+    let stopScheduling = false;
     let firstErrorCode: number | undefined = undefined;
-    let firstErrorMsg: string | undefined = undefined;
+    let firstFailure: NativeCompactionFailure | undefined = undefined;
+    const reportBlock = (target: NativeCompactionTarget,
+      result: NativeCompactionFailure | 'accepted' | 'aborted' | 'skipped', tokens: number = 0): void => {
+      onBlock?.({ start: target.startRoundNumber, end: target.endRoundNumber, original: target.originalTokensEstimate,
+        summary: tokens, result: result });
+    };
 
     onProgress?.({ done: 0, total: totalCount });
 
@@ -1753,14 +1995,21 @@ export class NativeCompactionRunner {
         strippedPreviousSummaries: rawTarget.strippedPreviousSummaries,
       };
       try {
-        const span = await this.summarizeTarget(baseConfig, nextTarget, source, readAttachmentText);
-        if (this.aborted) return;
+        const span = await this.summarizeTarget(baseConfig, nextTarget, source, readAttachmentText, isCurrent);
+        if (this.aborted) {
+          reportBlock(nextTarget, 'aborted');
+          return;
+        }
+        if (!onSpanCompleted(span, nextTarget)) throw new NativeCompactionRejection('changed', span.summaryTokensEstimate);
         succeeded += 1;
         doneCount += 1;
-        onSpanCompleted(span);
+        reportBlock(nextTarget, 'accepted', span.summaryTokensEstimate);
         onProgress?.({ done: doneCount, total: totalCount });
       } catch (err) {
-        if (this.aborted) return;
+        if (this.aborted) {
+          reportBlock(nextTarget, 'aborted');
+          return;
+        }
         const status = err instanceof NativeModelError ? err.status : undefined;
         const isPayloadTooLarge = status === 400 || status === 413 ||
           (err instanceof NativeModelError && err.inputLimit);
@@ -1789,23 +2038,23 @@ export class NativeCompactionRunner {
             return;
           }
         }
-        if (status === 401 || status === 402) {
-          quotaExhausted = true;
+        const reason: NativeCompactionFailure = err instanceof NativeCompactionRejection ? err.reason : 'failed';
+        if (status === 401 || status === 402 || reason === 'changed') {
+          stopScheduling = true;
         }
+        reportBlock(nextTarget, reason, err instanceof NativeCompactionRejection ? err.tokens : 0);
         failed += 1;
         doneCount += 1;
         if (firstErrorCode === undefined && status !== undefined) {
           firstErrorCode = status;
         }
-        if (firstErrorMsg === undefined && err instanceof Error) {
-          firstErrorMsg = err.message;
-        }
+        if (firstFailure === undefined) firstFailure = reason;
         onProgress?.({ done: doneCount, total: totalCount });
       }
     };
 
     const worker = async (): Promise<void> => {
-      while (!this.aborted && !quotaExhausted) {
+      while (!this.aborted && !stopScheduling) {
         const nextTarget = queue.shift();
         if (!nextTarget) break;
         await processOne(nextTarget);
@@ -1815,13 +2064,13 @@ export class NativeCompactionRunner {
     if (initialTargets.length <= 3) {
       await worker();
     } else {
-      while (!this.aborted && !quotaExhausted && queue.length > 0 && queue[0].startRoundNumber === 1) {
+      while (!this.aborted && !stopScheduling && queue.length > 0 && queue[0].startRoundNumber === 1) {
         const opening = queue.shift();
         if (!opening) break;
         await processOne(opening);
         if (succeeded > 0) break;
       }
-      if (!this.aborted && !quotaExhausted && queue.length > 0) {
+      if (!this.aborted && !stopScheduling && queue.length > 0) {
         const workerCount = Math.min(BATCH_COMPACT_CONCURRENCY, Math.max(1, queue.length));
         const workers: Promise<void>[] = [];
         for (let i = 0; i < workerCount; i++) {
@@ -1831,6 +2080,7 @@ export class NativeCompactionRunner {
       }
     }
 
+    for (const skipped of queue) reportBlock(skipped, this.aborted ? 'aborted' : 'skipped');
     if (this.aborted) {
       return { status: 'aborted', succeeded: succeeded, failed: failed, total: totalCount };
     }
@@ -1843,7 +2093,7 @@ export class NativeCompactionRunner {
       failed: failed,
       total: totalCount,
       errorCode: firstErrorCode,
-      errorMessage: firstErrorMsg,
+      failureReason: firstFailure,
     };
   }
 }

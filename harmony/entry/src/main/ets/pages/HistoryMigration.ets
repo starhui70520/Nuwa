@@ -364,6 +364,7 @@ struct HistoryMigration {
         const history = await this.conversationStorage.loadConversations(context);
         const merged = await commitChatBackup(context, history, sessions,
           (state: NativeConversationState): Promise<void> => this.conversationStorage.saveConversations(context, state));
+        if (merged.pendingSync) throw new Error('对话索引已更新，但暂未确认写盘。请保留备份并重试。');
         return merged.importedCount;
       });
       this.pendingMigrationAvailable = hasPendingNativeMigration(context);

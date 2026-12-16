@@ -4,21 +4,21 @@ import { BusinessError } from '@kit.BasicServicesKit';
 import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import { NativeChatSource, NativeChatCitation } from './NativeChatSources';
 import { fileIo } from '@kit.CoreFileKit';
-import { NativeAttachment } from './NativeChatAttachments';
-import { ensureNativeDirectory } from './NativeFileSystem';
+import type { NativeAttachment } from './NativeChatAttachments';
+import type { NativeMessageUsage } from './NativeRequestUsage';
+import { ensureNativeDirectory, NativeHistoryPublishedError } from './NativeFileSystem';
 import { NativeFailedUpload, NativeReplyFailure } from './NativeReplyNotice';
 import { validNativeReadLinks } from './NativeReadLinks';
 import { validNativePrefillBlocks } from './NativeReplyPrefill';
 import { isValidNativeToolTimeline, settleInterruptedNativeToolTimeline } from './NativeToolTimeline';
 import { backupImageIds, pruneBackupImages, removeBackupImage } from './NativeBackupFiles';
-import { isHarmonyLowPerfDevice, yieldNativeTurn } from './NativeDevicePerf';
+import { yieldNativeTurn } from './NativeDevicePerf';
 import {
   NativeCompactionSpan,
   NativeConversation,
   NativeConversationMessage,
   NativeConversationState,
   NativeConversationSummary,
-  NativeMessageUsage,
   NativeRecalledMemory,
   NativeStoredMessage,
   appendBranch,
@@ -92,6 +92,7 @@ interface CommittedSessionStamp {
   compactionsUpdatedAt?: number;
   autoCompact?: boolean;
   archiveJson?: string;
+  archiveSessionId?: string;
   hasAttachments: boolean;
 }
 
@@ -125,8 +126,7 @@ export async function flushAllNativePersistence(): Promise<void> {
 
 const SNAPSHOT_TEXT_ENCODER = new util.TextEncoder();
 const BULK_WRITE_CONCURRENCY = 4;
-const SEARCH_READ_CONCURRENCY = 4;
-const JSON_ESCAPE_SENSITIVE_PATTERN = /["\\\u0000-\u001f]/;
+const searchSnapshotDigests = new WeakMap<NativeConversation, string>();
 let pendingStorage: Promise<void> = Promise.resolve();
 const committedIndexes = new Map<string, SessionIndex>();
 const committedIndexById = new Map<string, Map<string, SessionIndexEntry>>();
@@ -135,13 +135,20 @@ const cachedSessionImages = new Map<string, Map<string, SessionImageIds>>();
 const committedImages = new Map<string, Set<string>>();
 const pendingImageWrites = new Map<string, Set<Set<string>>>();
 
-function cacheCommittedIndex(directory: string, index: SessionIndex): void {
-  committedIndexes.set(directory, index);
+async function cacheCommittedIndex(directory: string, index: SessionIndex): Promise<void> {
+  if (committedIndexes.get(directory) === index && committedIndexById.has(directory)) return;
   const byId = new Map<string, SessionIndexEntry>();
+  let tick = Date.now();
   for (let i = 0; i < index.sessions.length; i++) {
     const entry = index.sessions[i];
     byId.set(entry.metadata.id, entry);
+    if (i % 512 === 511 && Date.now() - tick >= 12) {
+      await yieldNativeTurn();
+      tick = Date.now();
+    }
   }
+  // Readers observe the generation and its lookup table together.
+  committedIndexes.set(directory, index);
   committedIndexById.set(directory, byId);
 }
 
@@ -161,6 +168,7 @@ function conversationHasAttachments(session: NativeConversation): boolean {
 }
 
 function stampCommittedSession(directory: string, session: NativeConversation, entry: SessionIndexEntry): void {
+  searchSnapshotDigests.set(session, entry.digest);
   const hasAttachments = conversationHasAttachments(session);
   if (hasAttachments) {
     committedSessionStamps.delete(session);
@@ -182,6 +190,7 @@ function stampCommittedSession(directory: string, session: NativeConversation, e
     compactionsUpdatedAt: session.compactionsUpdatedAt,
     autoCompact: session.autoCompact,
     archiveJson: session.archiveJson,
+    archiveSessionId: session.archiveSessionId,
     hasAttachments: false,
   });
 }
@@ -205,7 +214,7 @@ function matchesCommittedStamp(directory: string, session: NativeConversation,
     stamp.compactionsRef === session.compactions &&
     stamp.compactionsUpdatedAt === session.compactionsUpdatedAt &&
     stamp.autoCompact === session.autoCompact &&
-    stamp.archiveJson === session.archiveJson;
+    stamp.archiveSessionId === session.archiveSessionId && stamp.archiveJson === session.archiveJson;
 }
 
 function queueStorageOperation<T>(operation: () => Promise<T>): Promise<T> {
@@ -268,6 +277,12 @@ function validReplyFailure(failure: NativeReplyFailure): boolean {
 function validMessageUsage(usage: NativeMessageUsage): boolean {
   return !!usage && Number.isSafeInteger(usage.inputTokens) && usage.inputTokens >= 0 &&
     Number.isSafeInteger(usage.outputTokens) && usage.outputTokens >= 0 &&
+    (usage.lastRequestInputTokens === undefined ||
+      (Number.isSafeInteger(usage.lastRequestInputTokens) && usage.lastRequestInputTokens >= 0)) &&
+    (usage.lastRequestOutputTokens === undefined ||
+      (Number.isSafeInteger(usage.lastRequestOutputTokens) && usage.lastRequestOutputTokens >= 0)) &&
+    (usage.requestCompactionsUpdatedAt === undefined ||
+      (Number.isSafeInteger(usage.requestCompactionsUpdatedAt) && usage.requestCompactionsUpdatedAt >= 0)) &&
     (usage.cachedInputTokens === undefined ||
       (Number.isSafeInteger(usage.cachedInputTokens) && usage.cachedInputTokens >= 0));
 }
@@ -299,6 +314,7 @@ function validateConversation(session: NativeConversation): boolean {
   if (!session || typeof session.id !== 'string' || !session.id || typeof session.title !== 'string' ||
     !isTimestamp(session.createdAt) || !isTimestamp(session.updatedAt) ||
     session.unloaded === true || session.unreadable === true ||
+    (session.archiveSessionId !== undefined && typeof session.archiveSessionId !== 'string') ||
     (session.archiveJson !== undefined && typeof session.archiveJson !== 'string') ||
     (session.pinnedAt !== undefined && !isTimestamp(session.pinnedAt)) ||
     (session.compactionsUpdatedAt !== undefined && !isTimestamp(session.compactionsUpdatedAt)) ||
@@ -319,6 +335,8 @@ function validateConversation(session: NativeConversation): boolean {
       (message.model !== undefined && typeof message.model !== 'string') ||
       (message.billingSource !== undefined && typeof message.billingSource !== 'string') ||
       (message.stopReason !== undefined && typeof message.stopReason !== 'string') ||
+      (message.creationStage !== undefined && message.creationStage !== 'director' &&
+        message.creationStage !== 'character' && message.creationStage !== 'synthesis') ||
       (message.canPrefill !== undefined && typeof message.canPrefill !== 'boolean') ||
       (message.prefillBlocks !== undefined && (message.role !== 'assistant' ||
         !validNativePrefillBlocks(message.prefillBlocks))) ||
@@ -384,13 +402,14 @@ function recoverInterrupted(state: NativeConversationState): NativeConversationS
 function sessionMetadata(session: NativeConversation): SessionMetadata {
   return {
     id: session.id, title: session.title, createdAt: session.createdAt, updatedAt: session.updatedAt,
+    archiveSessionId: session.archiveSessionId,
     pinnedAt: session.pinnedAt, rootMessageId: session.rootMessageId, messageCount: session.messages.length,
   };
 }
 
 function sameSessionSummary(left: SessionMetadata, right: SessionMetadata): boolean {
   return left.id === right.id && left.title === right.title && left.createdAt === right.createdAt &&
-    left.updatedAt === right.updatedAt && left.pinnedAt === right.pinnedAt;
+    left.updatedAt === right.updatedAt && left.pinnedAt === right.pinnedAt && left.archiveSessionId === right.archiveSessionId;
 }
 
 function sameMetadata(left: SessionMetadata, right: SessionMetadata): boolean {
@@ -398,16 +417,18 @@ function sameMetadata(left: SessionMetadata, right: SessionMetadata): boolean {
     left.messageCount === right.messageCount;
 }
 
-function validateIndex(index: SessionIndex): void {
+async function validateIndex(index: SessionIndex): Promise<void> {
   if (!index || index.version !== STORAGE_VERSION || !Array.isArray(index.sessions)) {
     throw new Error('Invalid native conversation index');
   }
   const ids = new Set<string>();
   const files = new Set<string>();
+  let tick = Date.now();
   for (const entry of index.sessions) {
     const metadata = entry?.metadata;
     if (!metadata || typeof metadata.id !== 'string' || !metadata.id || ids.has(metadata.id) ||
       typeof metadata.title !== 'string' || !isTimestamp(metadata.createdAt) || !isTimestamp(metadata.updatedAt) ||
+      (metadata.archiveSessionId !== undefined && typeof metadata.archiveSessionId !== 'string') ||
       (metadata.pinnedAt !== undefined && !isTimestamp(metadata.pinnedAt)) ||
       !Number.isSafeInteger(metadata.messageCount) || metadata.messageCount < 0 ||
       (metadata.rootMessageId !== null && typeof metadata.rootMessageId !== 'string') ||
@@ -417,6 +438,10 @@ function validateIndex(index: SessionIndex): void {
     }
     ids.add(metadata.id);
     files.add(entry.file);
+    if (ids.size % 256 === 0 && Date.now() - tick >= 12) {
+      await yieldNativeTurn();
+      tick = Date.now();
+    }
   }
   if (index.activeId !== null && !ids.has(index.activeId)) {
     throw new Error('Invalid active native conversation');
@@ -656,7 +681,7 @@ async function readIndex(directory: string): Promise<SessionIndex | undefined> {
   }
   try {
     const index = JSON.parse(value) as SessionIndex;
-    validateIndex(index);
+    await validateIndex(index);
     return index;
   } catch {
     const salvaged = await salvageIndexFromSnapshots(directory);
@@ -688,7 +713,7 @@ async function loadIndexedHistory(directory: string, index: SessionIndex): Promi
       const metadata = entry.metadata;
       sessions.push({
         id: metadata.id, title: metadata.title, createdAt: metadata.createdAt, updatedAt: metadata.updatedAt,
-        pinnedAt: metadata.pinnedAt, rootMessageId: null, messages: [], unreadable: true,
+        archiveSessionId: metadata.archiveSessionId, pinnedAt: metadata.pinnedAt, rootMessageId: null, messages: [], unreadable: true,
       });
     }
   }
@@ -723,6 +748,7 @@ async function commitHistory(filesDir: string, directory: string, previous: Sess
   const next: SessionIndex = { version: STORAGE_VERSION, activeId: write.activeId, sessions: [] };
   const created: string[] = [];
   const pendingStamps: PendingCommitStamp[] = [];
+  const pendingWrites: Promise<void>[] = [];
   let published = false;
   if (!previous) {
     await ensureNativeDirectory(directory);
@@ -730,7 +756,6 @@ async function commitHistory(filesDir: string, directory: string, previous: Sess
   }
   try {
     let lastYieldAt = Date.now();
-    const pendingWrites: Promise<void>[] = [];
     const flushPendingWrites = async (): Promise<void> => {
       if (pendingWrites.length === 0) return;
       const batch = pendingWrites.splice(0, pendingWrites.length);
@@ -782,7 +807,7 @@ async function commitHistory(filesDir: string, directory: string, previous: Sess
           pendingStamps.push({ session: session.sessionRef, entry: committedEntry });
         }
         if (write.sessions.length > 8) {
-          // 批量导入时以受控并发数（6）并发落盘，既把在途缓冲压在 ~240KB 内，又让文件系统合并 fsync 提交。
+          // 按快照数限制并发写入。单个快照可能包含多个编码块。
           pendingWrites.push(writeEncodedChunks(directory + '/' + file, encoded.chunks));
           if (pendingWrites.length >= BULK_WRITE_CONCURRENCY) {
             await flushPendingWrites();
@@ -794,6 +819,8 @@ async function commitHistory(filesDir: string, directory: string, previous: Sess
       // 及时释放本次序列化快照引用，并定期让出主线程片避免大批量导入提交掉帧。
       session.snapshot = undefined;
       if (write.sessions.length > 8 && Date.now() - lastYieldAt >= 16) {
+        // Observe every scheduled rejection before handing control to another event-loop turn.
+        await flushPendingWrites();
         await yieldNativeTurn();
         lastYieldAt = Date.now();
       }
@@ -820,7 +847,11 @@ async function commitHistory(filesDir: string, directory: string, previous: Sess
     if (published) {
       // The rename already published this index, so retain both generations.
       clearCommittedIndex(directory);
+      throw new NativeHistoryPublishedError();
     } else {
+      // Validation or encoding of a later row may fail while earlier writes are still renaming.
+      // Settle those writes first so rollback cannot leave a late, apparently recoverable snapshot.
+      if (pendingWrites.length) await Promise.allSettled(pendingWrites);
       for (const file of created) {
         await fileIo.unlink(directory + '/' + file).catch(() => {});
       }
@@ -902,7 +933,8 @@ async function readLegacySnapshot(path: string): Promise<NativeConversationState
 }
 
 async function pruneStaleTempFiles(directory: string): Promise<void> {
-  const files = await fileIo.listFile(directory).catch((): string[] => []);
+  // Keep index-only startup independent of the number of published snapshot filenames.
+  const files = await fileIo.listFile(directory, { filter: { displayName: ['*.tmp'] } }).catch((): string[] => []);
   for (const file of files) {
     if (file.endsWith('.tmp')) {
       const candidate = file.slice(0, -4);
@@ -927,13 +959,19 @@ export class NativeChatStorage {
       if (index) {
         await syncDirectory(directory);
         if (summariesOnly) {
-          cacheCommittedIndex(directory, index);
-          await pruneStaleTempFiles(directory).catch(() => {});
-          return {
-            activeId: index.activeId,
-            sessions: index.sessions.map<NativeConversation>((entry: SessionIndexEntry): NativeConversation =>
-              unloadedConversation(entry.metadata)),
-          };
+          await cacheCommittedIndex(directory, index);
+          // Cleanup runs behind the current transaction, never concurrently with a snapshot writer.
+          void queueStorageOperation<void>(() => pruneStaleTempFiles(directory)).catch((): void => {});
+          const sessions: NativeConversation[] = [];
+          let tick = Date.now();
+          for (let i = 0; i < index.sessions.length; i++) {
+            sessions.push(unloadedConversation(index.sessions[i].metadata));
+            if (i % 256 === 255 && Date.now() - tick >= 12) {
+              await yieldNativeTurn();
+              tick = Date.now();
+            }
+          }
+          return { activeId: index.activeId, sessions };
         }
         state = await loadIndexedHistory(directory, index);
       } else {
@@ -945,7 +983,7 @@ export class NativeChatStorage {
       }
       const unreadable = state.sessions.some((session: NativeConversation): boolean => session.unreadable === true);
       if (index) {
-        cacheCommittedIndex(directory, index);
+        await cacheCommittedIndex(directory, index);
         if (!unreadable) {
           await fileIo.unlink(path).catch(() => {});
           await pruneSessionSnapshots(directory, index);
@@ -969,7 +1007,7 @@ export class NativeChatStorage {
   }
 
   loadConversation(context: common.UIAbilityContext, id: string,
-    useCachedIndex: boolean = false): Promise<NativeConversation> {
+    useCachedIndex: boolean = false, retainImages: boolean = !useCachedIndex): Promise<NativeConversation> {
     const path = `${context.filesDir}/${TRANSCRIPT_FILE}`;
     const directory = `${context.filesDir}/${HISTORY_DIRECTORY}`;
     return queueStorageOperation<NativeConversation>(async (): Promise<NativeConversation> => {
@@ -980,7 +1018,7 @@ export class NativeChatStorage {
       if (!entry) {
         const index = await readIndex(directory);
         if (index && useCachedIndex) {
-          cacheCommittedIndex(directory, index);
+          await cacheCommittedIndex(directory, index);
           entry = committedIndexById.get(directory)?.get(id);
         } else {
           entry = index?.sessions.find((row: SessionIndexEntry): boolean => row.metadata.id === id);
@@ -988,7 +1026,7 @@ export class NativeChatStorage {
       }
       if (!entry) throw new Error('Native conversation is missing from the index');
       const session = await readIndexedConversation(directory, entry);
-      if (!useCachedIndex && session.archiveJson) {
+      if (retainImages && session.archiveJson) {
         const retained = committedImages.get(path) ?? new Set<string>();
         for (const id of backupImageIds(session.archiveJson)) retained.add(id);
         committedImages.set(path, retained);
@@ -997,113 +1035,12 @@ export class NativeChatStorage {
     });
   }
 
-  /**
-   * 侧边栏全文检索专用批量只读匹配：单次队列入队内按 4 路并发读取不可变快照文件，
-   * 先以 O(1) 索引与零漏报原始文本预过滤淘汰绝大多数未命中会话（跳过 SHA-256 / JSON.parse / 整树校验），
-   * 仅对命中候选走完整校验与精确匹配。
-   */
-  searchConversationMatches(context: common.UIAbilityContext, ids: string[], query: string,
-    matcher: (session: NativeConversation) => boolean): Promise<string[]> {
-    if (ids.length === 0) return Promise.resolve([]);
-    const directory = `${context.filesDir}/${HISTORY_DIRECTORY}`;
-    const escapeSensitive = JSON_ESCAPE_SENSITIVE_PATTERN.test(query);
-    // Fast 3-stage zero-false-negative pre-filter using native C++ String.includes (avoids slow ArkJS RegExp
-    // AND avoids multi-MB raw.toLowerCase() full-file string clones in ArkTS heap!):
-    // 1. Caseless query (CJK / digits / symbols): direct raw.includes(query).
-    // 2. Mixed query with a >=2-char caseless anchor (e.g. "_42", "v4.1", CJK+English): check raw.includes(anchor) first!
-    // 3. Cased confirmation: fast raw.includes(query) hit, else 64KB chunked toLowerCase().includes(query) (<=64KB temp heap).
-    const caselessQuery = query === query.toUpperCase();
-    let caselessAnchor = '';
-    if (!escapeSensitive && !caselessQuery) {
-      let runStart = -1;
-      for (let idx = 0; idx <= query.length; idx++) {
-        const ch = idx < query.length ? query.charAt(idx) : '';
-        const isCaseless = idx < query.length && ch === ch.toUpperCase();
-        if (isCaseless) {
-          if (runStart < 0) runStart = idx;
-        } else if (runStart >= 0) {
-          if (idx - runStart > caselessAnchor.length) {
-            caselessAnchor = query.slice(runStart, idx);
-          }
-          runStart = -1;
-        }
-      }
-      if (caselessAnchor.length < 2) {
-        caselessAnchor = '';
-      }
-    }
-    const CHUNK_SCAN_SIZE = 65536;
-    const chunkedCaseInsensitiveIncludes = (text: string, needleLower: string): boolean => {
-      if (text.includes(needleLower)) return true;
-      const nLen = needleLower.length;
-      if (text.length <= CHUNK_SCAN_SIZE) {
-        return text.toLowerCase().includes(needleLower);
-      }
-      const step = Math.max(1024, CHUNK_SCAN_SIZE - nLen);
-      for (let pos = 0; pos < text.length; pos += step) {
-        if (text.slice(pos, Math.min(text.length, pos + CHUNK_SCAN_SIZE)).toLowerCase().includes(needleLower)) {
-          return true;
-        }
-      }
-      return false;
-    };
-    const concurrency = isHarmonyLowPerfDevice() ? 2 : SEARCH_READ_CONCURRENCY;
-    return queueStorageOperation<string[]>(async (): Promise<string[]> => {
-      let byId = committedIndexById.get(directory);
-      if (!byId) {
-        const index = await readIndex(directory);
-        if (!index) return [];
-        cacheCommittedIndex(directory, index);
-        byId = committedIndexById.get(directory);
-        if (!byId) return [];
-      }
-      const matchedIds: string[] = [];
-      let largeFileReadInBatch = false;
-      const checkOne = async (id: string): Promise<void> => {
-        const entry = byId?.get(id);
-        if (!entry) return;
-        let raw: string;
-        try {
-          raw = await fileIo.readText(directory + '/' + entry.file);
-        } catch {
-          return;
-        }
-        if (raw.length > 1_000_000) {
-          largeFileReadInBatch = true;
-        }
-        if (!escapeSensitive) {
-          if (caselessQuery) {
-            if (!raw.includes(query)) return;
-          } else {
-            if (caselessAnchor && !raw.includes(caselessAnchor)) return;
-            if (!chunkedCaseInsensitiveIncludes(raw, query)) return;
-          }
-        }
-        try {
-          if (sessionDigest(raw) !== entry.digest) return;
-          const parsed = JSON.parse(raw) as NativeConversation;
-          if (!validateConversation(parsed) || !sameMetadata(entry.metadata, sessionMetadata(parsed))) return;
-          if (matcher(recoverInterruptedConversation(parsed))) {
-            matchedIds.push(id);
-          }
-        } catch {
-          // 单个损坏快照不阻断其余会话检索。
-        }
-      };
-      for (let i = 0; i < ids.length; i += concurrency) {
-        largeFileReadInBatch = false;
-        const end = Math.min(i + concurrency, ids.length);
-        const batch: Promise<void>[] = [];
-        for (let k = i; k < end; k++) {
-          batch.push(checkOne(ids[k]));
-        }
-        await Promise.all(batch);
-        if (largeFileReadInBatch) {
-          await yieldNativeTurn();
-        }
-      }
-      return matchedIds;
-    });
+  snapshotDigest(context: common.UIAbilityContext, id: string): string {
+    return committedIndexById.get(context.filesDir + '/' + HISTORY_DIRECTORY)?.get(id)?.digest ?? '';
+  }
+
+  committedDigest(session: NativeConversation): string {
+    return searchSnapshotDigests.get(session) ?? '';
   }
 
   forgetConversationImageCache(context: common.UIAbilityContext, ids: string[]): void {
@@ -1134,7 +1071,7 @@ export class NativeChatStorage {
           }
         }
         const next = await commitHistory(context.filesDir, directory, previous, write);
-        cacheCommittedIndex(directory, next);
+        await cacheCommittedIndex(directory, next);
         if (!previous) {
           await fileIo.unlink(path).catch(() => {});
         }

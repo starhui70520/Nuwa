@@ -1,13 +1,10 @@
-import { NativeConversation, NativeConversationGroup, NativeConversationMessage } from './NativeConversation';
-import { isHarmonyLowPerfDevice } from './NativeDevicePerf';
-import { NativeSearchHit } from './NativeSearchIndex';
-import { NativeToolTimelineStep } from './NativeToolTimeline';
+import { NativeConversation, NativeConversationGroup } from './NativeConversation';
+import { isHarmonyLowPerfDevice, yieldNativeTurn } from './NativeDevicePerf';
+import type { NativeSearchHit } from './NativeSearchText';
 
 export const SIDEBAR_HISTORY_PAGE_SIZE = 60;
 const SEARCH_DELAY_MS = 140;
 const LOW_PERF_SEARCH_DELAY_MS = 160;
-const SEARCH_BATCH_SIZE = 32;
-const LOW_PERF_SEARCH_BATCH_SIZE = 24;
 
 export interface NativeSidebarSession {
   id: string;
@@ -34,26 +31,51 @@ export function normalizeSidebarQuery(value: string): string {
   return value.trim().toLowerCase();
 }
 
-function matchesAssistantText(message: NativeConversationMessage, query: string): boolean {
-  if (message.stopReason === 'refusal') return false;
-  const timeline = message.toolTimeline;
-  return message.content.slice(timeline?.answerOffset ?? 0).toLowerCase().includes(query) ||
-    (timeline?.steps.some((step: NativeToolTimelineStep): boolean => step.type === 'text' &&
-      (step.text ?? '').toLowerCase().includes(query)) ?? false);
-}
-
-export function matchesSidebarBody(session: NativeConversation, query: string): boolean {
-  return session.messages.some((message: NativeConversationMessage): boolean => message.role === 'user' ?
-    message.content.toLowerCase().includes(query) : matchesAssistantText(message, query));
+function appendSidebarMatches(sessions: NativeConversation[], start: number, end: number, query: string,
+  caseless: boolean, untitled: string, hits: Map<string, NativeSearchHit>, matched: NativeConversation[]): void {
+  const hasBody = hits.size > 0;
+  for (let i = start; i < end; i++) {
+    const session = sessions[i];
+    const title = session.title || untitled;
+    if ((hasBody && hits.has(session.id)) ||
+      (caseless ? title.includes(query) : title.toLowerCase().includes(query))) {
+      matched.push(session);
+    }
+  }
 }
 
 export function filterSidebarGroups(groups: NativeConversationGroup[], query: string, untitled: string,
-  bodyMatches: Set<string>): NativeConversationGroup[] {
+  hits: Map<string, NativeSearchHit>): NativeConversationGroup[] {
   if (!query) return groups;
   const result: NativeConversationGroup[] = [];
+  const caseless = query.toUpperCase() === query;
   for (const group of groups) {
-    const matched = group.sessions.filter((session: NativeConversation): boolean =>
-      (session.title || untitled).toLowerCase().includes(query) || bodyMatches.has(session.id));
+    const matched: NativeConversation[] = [];
+    appendSidebarMatches(group.sessions, 0, group.sessions.length, query, caseless, untitled, hits, matched);
+    if (matched.length > 0) result.push({ key: group.key, label: group.label, sessions: matched });
+  }
+  return result;
+}
+
+export async function filterLargeSidebar(groups: NativeConversationGroup[], query: string, untitled: string,
+  hits: Map<string, NativeSearchHit>, cancelled: () => boolean): Promise<NativeConversationGroup[] | undefined> {
+  if (cancelled()) return undefined;
+  if (!query) return groups;
+  const result: NativeConversationGroup[] = [];
+  const caseless = query.toUpperCase() === query;
+  let tick = Date.now();
+  for (const group of groups) {
+    const matched: NativeConversation[] = [];
+    const sessions = group.sessions;
+    for (let start = 0; start < sessions.length; start += 2048) {
+      appendSidebarMatches(sessions, start, Math.min(sessions.length, start + 2048), query, caseless,
+        untitled, hits, matched);
+      if (Date.now() - tick >= 10) {
+        await yieldNativeTurn();
+        if (cancelled()) return undefined;
+        tick = Date.now();
+      }
+    }
     if (matched.length > 0) result.push({ key: group.key, label: group.label, sessions: matched });
   }
   return result;
@@ -111,62 +133,13 @@ export class NativeSidebarSearch {
     this.generation++;
   }
 
-  schedule(sessions: NativeConversation[], query: string, complete: (matches: Set<string>) => void,
-    loadBody?: (session: NativeConversation) => Promise<NativeConversation | undefined>,
-    skipIds?: Set<string>,
-    matchUnloadedBatch?: (ids: string[], query: string) => Promise<string[]>): void {
+  schedule(run: () => void): void {
     this.cancel();
-    if (!query) return;
     const generation = this.generation;
-    const lowPerf = isHarmonyLowPerfDevice();
-    const batchSize = lowPerf ? LOW_PERF_SEARCH_BATCH_SIZE : SEARCH_BATCH_SIZE;
-    const delayMs = lowPerf ? LOW_PERF_SEARCH_DELAY_MS : SEARCH_DELAY_MS;
-    const found = new Set<string>();
-    let index = 0;
-    const scan = async (): Promise<void> => {
+    this.timer = setTimeout((): void => {
       if (generation !== this.generation) return;
       this.timer = -1;
-      const end = Math.min(index + batchSize, sessions.length);
-      const unloadedIds: string[] = [];
-      while (index < end) {
-        if (generation !== this.generation) return;
-        const session = sessions[index++];
-        // 标题已命中的会话跳过磁盘快照读取与校验。
-        if (skipIds?.has(session.id)) continue;
-        const unloaded = session.unloaded === true;
-        if (unloaded && matchUnloadedBatch) {
-          unloadedIds.push(session.id);
-        } else if (unloaded && loadBody) {
-          let loaded: NativeConversation | undefined;
-          try {
-            loaded = await loadBody(session);
-          } catch {
-            // An unreadable snapshot must not prevent searching later conversations.
-          }
-          if (generation !== this.generation) return;
-          if (loaded && matchesSidebarBody(loaded, query)) found.add(session.id);
-        } else if (!unloaded && matchesSidebarBody(session, query)) {
-          found.add(session.id);
-        }
-      }
-      if (unloadedIds.length > 0 && matchUnloadedBatch) {
-        try {
-          const hits = await matchUnloadedBatch(unloadedIds, query);
-          if (generation !== this.generation) return;
-          for (let i = 0; i < hits.length; i++) {
-            found.add(hits[i]);
-          }
-        } catch {
-          // 批量检索异常不阻断其余批次。
-        }
-      }
-      if (generation !== this.generation) return;
-      if (index === sessions.length) {
-        complete(found);
-      } else {
-        this.timer = setTimeout((): void => { void scan(); }, 0);
-      }
-    };
-    this.timer = setTimeout((): void => { void scan(); }, delayMs);
+      run();
+    }, isHarmonyLowPerfDevice() ? LOW_PERF_SEARCH_DELAY_MS : SEARCH_DELAY_MS);
   }
 }

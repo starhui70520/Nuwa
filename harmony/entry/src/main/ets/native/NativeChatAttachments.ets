@@ -7,7 +7,7 @@ import { image } from '@kit.ImageKit';
 import { http } from '@kit.NetworkKit';
 import { existingNativeAvifPreview, NATIVE_AVIF_PREVIEW_SUFFIX, writeNativeAvifPreview } from './NativeAvifPreview';
 import { ensureBackupSpace, withBackupInput } from './NativeBackupFiles';
-import { NativeChatConfig } from './NativeChatClient';
+import type { NativeChatConfig } from './NativeChatClient';
 import { extractDocxPlainTextFromZipBytes, NativeBackupZipInput } from './NativeBackupZip';
 import type { NativeClipboardAttachments } from './NativeAttachmentClipboard';
 import { recordNativeFeedbackLog } from './NativeFeedbackService';
@@ -33,7 +33,7 @@ export interface NativeAttachmentQuota {
   limit: string;
 }
 
-type NativeAttachmentValidationKind = 'format' | 'size' | 'count' | 'unreadable';
+type NativeAttachmentValidationKind = 'format' | 'size' | 'vision' | 'count' | 'unreadable';
 
 export class NativeAttachmentValidationError extends Error {
   readonly kind: NativeAttachmentValidationKind;
@@ -152,6 +152,8 @@ const DIRECTORY = 'nuwa-attachments';
 const ACCOUNT_ORIGIN = 'https://api.deepseek.com';
 export const NATIVE_ATTACHMENT_MAX_COUNT = 50;
 const MAX_BYTES = 64 * 1024 * 1024;
+const RANKAI_FILE_BYTES = 50 * 1024 * 1024;
+const VISION_IMAGE_BYTES = 20 * 1024 * 1024;
 const IO_CHUNK = 256 * 1024;
 const MAX_ACTIVE_UPLOADS = 3;
 // The decoded RGBA surface can use four bytes per pixel. Convert one image at a time.
@@ -440,6 +442,30 @@ export function attachmentPurpose(name: string, isImage: boolean): string | null
   return isImage ? null : (LAYOUT_TYPES.has(extension(name)) ? 'rich_layout_recognition' : 'user_data');
 }
 
+// File byte limits are independent of image decoding, inline budgets and server text expansion.
+export function usesRankAIFileLimit(config?: NativeChatConfig): boolean {
+  if (!config || config.accountToken || config.protocol === 'gemini') return false;
+  try {
+    const endpoint = url.URL.parseURL(config.baseUrl.trim());
+    return endpoint.origin.toLowerCase() === 'https://api.rankai.rankchord.com' &&
+      !endpoint.username && !endpoint.password && !endpoint.search && !endpoint.hash;
+  } catch {
+    return false;
+  }
+}
+
+export function nativeAttachmentByteLimit(name: string, isImage: boolean, config?: NativeChatConfig): number {
+  if (isImage) return MAX_BYTES;
+  if (usesRankAIFileLimit(config)) return RANKAI_FILE_BYTES;
+  return attachmentPurpose(name, false) === 'user_data' ? MAX_BYTES / 2 : MAX_BYTES;
+}
+
+export function validateNativeAttachmentBytes(name: string, isImage: boolean, size: number, config?: NativeChatConfig): void {
+  if (!Number.isSafeInteger(size) || size <= 0) throw new NativeAttachmentValidationError('unreadable');
+  const limit = nativeAttachmentByteLimit(name, isImage, config);
+  if (size > limit) throw new NativeAttachmentValidationError('size', limit / (1024 * 1024));
+}
+
 const MAX_NATIVE_GEMINI_INLINE_BINARY_BYTES = 18 * 1024 * 1024;
 
 export function canInlineNativeGeminiBinaryFile(mimeType: string, size: number): boolean {
@@ -544,13 +570,16 @@ function queueImageConversion(file: UploadFile, transfer: AttachmentTransfer): P
   const conversion = imageConversionQueue.then(async (): Promise<UploadFile> => {
     rejectCanceled(transfer);
     const cached = file.mimeType === 'image/avif' ? existingNativeAvifPreview(file.localPath) : '';
-    const converted = await convertImage(file, cached || file.localPath);
+    // Preserve the original. RankAI expands the processed image for vision and
+    // has a separate limit from the file picker and regular document uploads.
+    const repack = usesRankAIFileLimit(transfer.config) && (await fileIo.stat(file.localPath)).size > VISION_IMAGE_BYTES;
+    const converted = await convertImage(file, cached || file.localPath, repack);
     if (converted.temporary || cached || file.mimeType !== 'image/avif') return converted;
     rejectCanceled(transfer);
     const preview = file.localPath + NATIVE_AVIF_PREVIEW_SUFFIX;
     if (!await writeNativeAvifPreview(file.localPath, preview)) return file;
     rejectCanceled(transfer);
-    return convertImage(file, preview);
+    return convertImage(file, preview, repack);
   });
   imageConversionQueue = conversion.then((): void => {}, (): void => {});
   return conversion;
@@ -595,7 +624,7 @@ async function orientUploadPixels(pixels: image.PixelMap, original: image.Size, 
   if (rotation) await pixels.rotate(rotation);
 }
 
-async function convertImage(file: UploadFile, sourcePath: string): Promise<UploadFile> {
+async function convertImage(file: UploadFile, sourcePath: string, repack: boolean): Promise<UploadFile> {
   const path = file.localPath + '.' + util.generateRandomUUID(true) + '.upload';
   let source: image.ImageSource | undefined;
   let pixels: image.PixelMap | undefined;
@@ -609,7 +638,7 @@ async function convertImage(file: UploadFile, sourcePath: string): Promise<Uploa
     }
     const formatSupported = API_SUPPORTED_UPLOAD_IMAGE_MIMES.includes(file.mimeType);
     const needsResize = size.width > MAX_IMAGE_UPLOAD_DIMENSION || size.height > MAX_IMAGE_UPLOAD_DIMENSION;
-    if (formatSupported && !needsResize) {
+    if (formatSupported && !needsResize && !repack) {
       return file;
     }
     const scale = needsResize ? MAX_IMAGE_UPLOAD_DIMENSION / Math.max(size.width, size.height) : 1;
@@ -655,27 +684,28 @@ export class NativeChatAttachments {
   private readonly jobs: AttachmentJob[] = [];
   private active = 0;
 
-  async pick(context: common.UIAbilityContext, existingCount: number): Promise<NativeAttachment[]> {
+  async pick(context: common.UIAbilityContext, existingCount: number, config?: NativeChatConfig): Promise<NativeAttachment[]> {
     if (existingCount >= NATIVE_ATTACHMENT_MAX_COUNT) {
       throw new NativeAttachmentValidationError('count', NATIVE_ATTACHMENT_MAX_COUNT);
     }
     const options = new picker.DocumentSelectOptions();
     options.maxSelectNumber = NATIVE_ATTACHMENT_MAX_COUNT - existingCount;
     const uris = await new picker.DocumentViewPicker(context).select(options);
-    return this.importUris(context, uris, existingCount);
+    return this.importUris(context, uris, existingCount, config);
   }
 
-  async importUris(context: common.UIAbilityContext, uris: string[], existingCount: number): Promise<NativeAttachment[]> {
-    return this.importAttachments(context, uris, [], existingCount);
+  async importUris(context: common.UIAbilityContext, uris: string[], existingCount: number,
+    config?: NativeChatConfig): Promise<NativeAttachment[]> {
+    return this.importAttachments(context, uris, [], existingCount, config);
   }
 
   async importClipboard(context: common.UIAbilityContext, clipboard: NativeClipboardAttachments,
-    existingCount: number): Promise<NativeAttachment[]> {
-    return this.importAttachments(context, clipboard.uris, clipboard.pixelMaps, existingCount);
+    existingCount: number, config?: NativeChatConfig): Promise<NativeAttachment[]> {
+    return this.importAttachments(context, clipboard.uris, clipboard.pixelMaps, existingCount, config);
   }
 
   private async importAttachments(context: common.UIAbilityContext, uris: string[], pixelMaps: image.PixelMap[],
-    existingCount: number): Promise<NativeAttachment[]> {
+    existingCount: number, config?: NativeChatConfig): Promise<NativeAttachment[]> {
     const count = uris.length + pixelMaps.length;
     if (count + existingCount > NATIVE_ATTACHMENT_MAX_COUNT) {
       throw new NativeAttachmentValidationError('count', NATIVE_ATTACHMENT_MAX_COUNT);
@@ -687,7 +717,7 @@ export class NativeChatAttachments {
     const attachments: NativeAttachment[] = [];
     try {
       for (const uri of uris) {
-        attachments.push(await this.saveSelected(context, uri));
+        attachments.push(await this.saveSelected(context, uri, config));
       }
       for (const bitmap of pixelMaps) {
         attachments.push(await this.saveClipboardImage(context, bitmap));
@@ -724,7 +754,7 @@ export class NativeChatAttachments {
     }
   }
 
-  private async saveSelected(context: common.UIAbilityContext, uri: string): Promise<NativeAttachment> {
+  private async saveSelected(context: common.UIAbilityContext, uri: string, config?: NativeChatConfig): Promise<NativeAttachment> {
     const source = await fileIo.open(uri, fileIo.OpenMode.READ_ONLY);
     try {
       const name = source.name;
@@ -745,10 +775,7 @@ export class NativeChatAttachments {
       const mimeType = sniffed || extensionMime(ext);
       const isImage = mimeType.startsWith('image/');
       const purpose = attachmentPurpose(name, isImage);
-      const limit = purpose === 'user_data' ? MAX_BYTES / 2 : MAX_BYTES;
-      if (stat.size > limit) {
-        throw new NativeAttachmentValidationError('size', limit / (1024 * 1024));
-      }
+      validateNativeAttachmentBytes(name, isImage, stat.size, config);
       const attachment: NativeAttachment = {
         id: util.generateRandomUUID(true), name: name, size: stat.size, isImage: isImage, mimeType: mimeType,
         purpose: purpose, createdAt: Date.now(), serverId: null, local: true,
@@ -994,13 +1021,13 @@ export class NativeChatAttachments {
     }
   }
 
-  async encodeImageDataUrl(context: common.UIAbilityContext, item: NativeAttachment): Promise<string | null> {
+  async encodeImageDataUrl(context: common.UIAbilityContext, item: NativeAttachment,
+    config?: NativeChatConfig): Promise<string | null> {
     if (!item.local || !item.isImage) {
       return null;
     }
-    const maxInlineBytes = 20 * 1024 * 1024;
     const dummyConfig: NativeChatConfig = { baseUrl: '', apiKey: '', model: '' };
-    const transfer: AttachmentTransfer = { config: dummyConfig, canceled: false };
+    const transfer: AttachmentTransfer = { config: config ?? dummyConfig, canceled: false };
     let file: UploadFile = {
       localPath: attachmentPath(context, item),
       mimeType: item.mimeType || 'image/jpeg',
@@ -1012,7 +1039,7 @@ export class NativeChatAttachments {
       const handle = await fileIo.open(file.localPath, fileIo.OpenMode.READ_ONLY);
       try {
         const size = (await fileIo.stat(handle.fd)).size;
-        if (size <= 0 || size > maxInlineBytes) {
+        if (size <= 0 || size > VISION_IMAGE_BYTES) {
           return null;
         }
         const bytes = new Uint8Array(size);
@@ -1056,6 +1083,11 @@ export class NativeChatAttachments {
   upload(context: common.UIAbilityContext, config: NativeChatConfig, item: NativeAttachment): Promise<string> {
     if (!item.local) {
       return Promise.reject(new NativeAttachmentUploadError('找不到附件原件。', false));
+    }
+    try {
+      validateNativeAttachmentBytes(item.name, item.isImage, item.size, config);
+    } catch (error) {
+      return Promise.reject(error as Error);
     }
     const previous = this.transfers.get(item.id);
     if (previous?.result && !previous.canceled && sameDestination(previous.config, config)) {
@@ -1131,6 +1163,13 @@ export class NativeChatAttachments {
     }
     try {
       rejectCanceled(transfer);
+      const actual = (await fileIo.stat(file.localPath)).size;
+      validateNativeAttachmentBytes(item.name, item.isImage, actual, config);
+      if (item.isImage && usesRankAIFileLimit(config) && actual > VISION_IMAGE_BYTES) {
+        throw new NativeAttachmentValidationError('vision', VISION_IMAGE_BYTES / (1024 * 1024));
+      }
+      if (!file.temporary && actual !== item.size) throw new NativeAttachmentValidationError('unreadable');
+      rejectCanceled(transfer);
       const fields: http.MultiFormData[] = [];
       // OpenAI / DeepSeek Files API 要求 purpose 必填且必须排在 file 之前（图片用 user_data）
       const effectivePurpose = isOpenAI ? (item.purpose ?? 'user_data') : item.purpose;
@@ -1170,7 +1209,8 @@ export class NativeChatAttachments {
           ? '当前接口暂不支持文件上传解析，请使用支持 Files API 的接口（如 DeepSeek 官方 / RankAI）或切换为 Anthropic 兼容协议'
           : formatUploadHttpError(status, serverMessage, contentRejected, quota);
         void recordNativeFeedbackLog(context, 'error', 'api.upload',
-          'POST /files -> HTTP ' + status.toString(), serverMessage || rawBody.slice(0, 400));
+          'POST /files -> HTTP ' + status.toString(),
+          endpointUnsupported ? 'unsupported' : contentRejected ? 'rejected' : quota ? 'quota' : 'http');
         throw new NativeAttachmentUploadError(detail,
           !endpointUnsupported && (status === 429 || status >= 500),
           status >= 100 && status <= 599 ? status : undefined,
@@ -1182,16 +1222,15 @@ export class NativeChatAttachments {
       } catch {
         throw new NativeAttachmentUploadError('附件服务返回的响应格式无效。', !isOpenAI, undefined, false, undefined, isOpenAI);
       }
-      if (typeof payload?.id !== 'string' || !payload.id) {
+      if (typeof payload?.id !== 'string' || !payload.id.trim()) {
         throw new NativeAttachmentUploadError('附件服务未返回文件 ID。', !isOpenAI, undefined, false, undefined, isOpenAI);
       }
-      return payload.id;
+      return payload.id.trim();
     } catch (error) {
       rejectCanceled(transfer);
       if (!(error instanceof NativeAttachmentUploadError)) {
-        const errMsg = error instanceof Error ? error.message : String(error);
-        void recordNativeFeedbackLog(context, 'error', 'api.upload',
-          'POST /files failed (' + file.name + ')', errMsg);
+        void recordNativeFeedbackLog(context, 'error', 'api.upload', 'POST /files failed',
+          error instanceof NativeAttachmentValidationError ? error.kind : 'transport');
       }
       throw error as Error;
     } finally {

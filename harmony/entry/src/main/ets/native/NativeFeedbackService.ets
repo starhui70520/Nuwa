@@ -82,6 +82,16 @@ function redactLog(text: string, maxLength: number): string {
 }
 
 function sanitizeLog(log: NativeFeedbackLog): NativeFeedbackLog {
+  // Older builds stored filenames and provider response bodies in upload failures.
+  // Scrub those records at read time too, before any optional report is prepared.
+  if (log.source === 'api.upload') {
+    return {
+      ts: log.ts, level: log.level, source: log.source,
+      message: /^POST \/files -> HTTP [1-5]\d{2}$/.test(log.message) ? log.message : 'POST /files failed',
+      detail: /^(unsupported|rejected|quota|http|transport|format|size|vision|count|unreadable)$/.test(log.detail ?? '') ?
+        log.detail : undefined,
+    };
+  }
   return {
     ts: log.ts,
     level: log.level,

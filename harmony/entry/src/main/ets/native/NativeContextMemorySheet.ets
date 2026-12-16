@@ -125,6 +125,8 @@ export struct NativeContextMemorySheet {
     uncompactedTokens: 0,
     effectiveTokens: 0,
     estimatedProjectedTokens: 0,
+    retainedTailRounds: 0,
+    uncoveredGapRounds: 0,
     pressure: 0,
     canManualCompact: false,
     shouldAutoCompact: false,
@@ -335,12 +337,12 @@ export struct NativeContextMemorySheet {
           .width(9)
           .height(9)
           .fill(nativeContextStatusColor(this.stats.pressure, this.sessionAutoCompact))
-        Text(this.label('上下文容量', 'Context Usage'))
+        Text(this.label('当前历史 · 本地估算', 'History · Local estimate'))
           .fontSize(this.scaled(15))
           .fontWeight(FontWeight.Medium)
           .fontColor($r('app.color.native_chat_primary'))
           .layoutWeight(1)
-        Text(`${formatNativeTokens(this.stats.effectiveTokens)} / ${formatNativeTokens(DISPLAY_CONTEXT_WINDOW_TOKENS)}`)
+        Text(`${formatNativeTokens(this.stats.estimatedProjectedTokens)} / ${formatNativeTokens(DISPLAY_CONTEXT_WINDOW_TOKENS)}`)
           .fontSize(this.scaled(13))
           .fontWeight(FontWeight.Medium)
           .fontFeature('"tnum" 1')
@@ -355,18 +357,33 @@ export struct NativeContextMemorySheet {
           .borderRadius(999)
           .backgroundColor($r('app.color.native_chat_field'))
         Row()
-          .width(`${Math.max(this.stats.effectiveTokens > 0 ? 2 : 0, Math.min(100, this.stats.pressure * 100)).toFixed(1)}%`)
+          .width(`${Math.max(this.stats.estimatedProjectedTokens > 0 ? 2 : 0, Math.min(100, this.stats.pressure * 100)).toFixed(1)}%`)
           .height(7)
           .borderRadius(999)
           .backgroundColor(nativeContextStatusColor(this.stats.pressure, this.sessionAutoCompact))
       }
       .width('100%')
 
+      Text(this.stats.latestRequestInputTokens === undefined
+        ? this.label('最近实际输入 · 暂无用量报告', 'Last input · No usage reported')
+        : this.label(`最近已报告的实际输入 · ${this.stats.latestRequestInputTokens} tokens`,
+          `Last reported input · ${this.stats.latestRequestInputTokens} tokens`) +
+          (this.stats.latestRequestPredatesCompaction ? this.label('（整理前）', ' (before changes)') : ''))
+        .width('100%')
+        .fontSize(this.scaled(13))
+        .fontColor($r('app.color.native_chat_primary'))
+      Text(this.label('本地估算仅计原文和摘要，未计系统提示、召回和附件展开等额外输入。',
+        'Estimate covers original turns and summaries. System prompts, recalled text and expanded files are excluded.'))
+        .width('100%')
+        .fontSize(this.scaled(12))
+        .lineHeight(this.scaled(18))
+        .fontColor($r('app.color.native_chat_secondary'))
+
       Text(this.stats.totalRounds === 0
         ? this.label('当前为空对话，发送消息后自动统计轮次与上下文容量', 'Empty chat — rounds and context usage appear once you start chatting')
         : this.label(
-          `共 ${this.stats.totalRounds} 轮 · 已折叠 ${this.stats.compactedRounds} 轮（${this.stats.activeCompactions.length} 段记忆） · 保留原文 ${this.stats.uncompactedCount} 轮`,
-          `${this.stats.totalRounds} rounds · ${this.stats.compactedRounds} compacted (${this.stats.activeCompactions.length} blocks) · ${this.stats.uncompactedCount} verbatim`
+          `共 ${this.stats.totalRounds} 轮 · 已折叠 ${this.stats.compactedRounds} 轮（${this.stats.activeCompactions.length} 段记忆） · 保留原文 ${this.stats.uncompactedCount} 轮（缺口 ${this.stats.uncoveredGapRounds} 轮，末尾 ${this.stats.retainedTailRounds} 轮）`,
+          `${this.stats.totalRounds} rounds · ${this.stats.compactedRounds} compacted (${this.stats.activeCompactions.length} blocks) · ${this.stats.uncompactedCount} verbatim (${this.stats.uncoveredGapRounds} in gaps, ${this.stats.retainedTailRounds} at the end)`
         ))
         .width('100%')
         .fontSize(this.scaled(12))

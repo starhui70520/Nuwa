@@ -2,7 +2,7 @@ import { url, util } from '@kit.ArkTS';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { http } from '@kit.NetworkKit';
 import { allowsKeylessNativeApi } from './NativeApiCredential';
-import { NativeMessageUsage } from './NativeConversation';
+import type { NativeMessageUsage } from './NativeRequestUsage';
 import { NativeReadLink } from './NativeReadLinks';
 import { NativePrefillBlock } from './NativeReplyPrefill';
 
@@ -997,6 +997,19 @@ function parseDataUrlInlineData(dataUrl: string): GeminiInlineData | null {
   return { mimeType: match[1].trim(), data: match[2].trim() };
 }
 
+// Check against the actual protocol serializer, after all fallbacks and image trimming.
+export function canSendNativeFileRef(config: NativeChatConfig, file: NativeChatFileRef): boolean {
+  const hasServerId = !!file.serverId?.trim();
+  const hasInlineData = !!file.dataUrl && parseDataUrlInlineData(file.dataUrl) !== null;
+  if (config.accountToken || config.protocol === 'anthropic') {
+    return hasServerId || (file.isImage && hasInlineData);
+  }
+  if (config.protocol === 'gemini') {
+    return file.dataUrl ? hasInlineData : !!file.inlineText?.trim();
+  }
+  return hasServerId || (file.isImage ? hasInlineData : !!file.inlineText?.trim());
+}
+
 function appendGeminiContent(contents: GeminiContent[], role: 'user' | 'model', parts: GeminiPart[]): void {
   if (!parts.length) {
     return;
@@ -1083,26 +1096,24 @@ class ChatStream {
     if (this.pendingLine.endsWith('\r')) {
       this.readLine(this.pendingLine.slice(0, -1));
       this.pendingLine = '';
-    } else if (this.protocol === 'gemini' && this.pendingLine) {
+    } else if (this.pendingLine) {
       this.readLine(this.pendingLine);
       this.pendingLine = '';
     }
-    if (this.protocol === 'gemini' && this.dataLines.length && !this.done) {
+    if (this.dataLines.length && !this.done) {
       const lines = this.dataLines;
       const eventName = this.eventName;
       this.dataLines = [];
       this.eventName = '';
       this.dispatch(lines.join('\n'), eventName);
     }
-    if (this.protocol === 'anthropic') {
-      if (!this.done && !this.outcome.stopReason) {
-        throw new ChatStreamError('interrupted', '');
-      }
-    } else if (this.protocol === 'gemini') {
-      this.finishGemini();
-    } else {
-      this.finishOpenAI();
+    // EOF alone is not a finish marker. Keep partial output visible, but never
+    // publish it as a completed reply, memory extraction or compression.
+    if (!this.done && !this.outcome.stopReason) {
+      throw new ChatStreamError('interrupted', '');
     }
+    if (!this.done && this.protocol === 'gemini') this.finishGemini();
+    if (!this.done && this.protocol === 'openai') this.finishOpenAI();
     return this.currentOutcome();
   }
 
@@ -1416,10 +1427,11 @@ class ChatStream {
       if (eventName === 'error') {
         throw new ChatStreamError('stream', data || '服务端报告了流式错误');
       }
-      return;
+      if (!data.trim() || eventName === 'ping') return;
+      throw new ChatStreamError('protocol', '无法读取模型回复');
     }
     if (!isRecord(chunk)) {
-      return;
+      throw new ChatStreamError('protocol', '无法读取模型回复');
     }
     if (chunk.error || eventName === 'error') {
       const message = chunk.error?.message ?? chunk.message;
@@ -1456,7 +1468,10 @@ class ChatStream {
     }
     const finish = choice?.finish_reason;
     if (finish) {
-      this.outcome.stopReason = finish === 'length' ? 'max_tokens' : finish === 'content_filter' ? 'refusal' : 'end_turn';
+      this.outcome.stopReason = finish === 'length' || finish === 'max_tokens' ? 'max_tokens' :
+        finish === 'content_filter' || finish === 'refusal' ? 'refusal' :
+        finish === 'tool_calls' || finish === 'function_call' ? 'tool_use' :
+        finish === 'stop' || finish === 'end_turn' ? 'end_turn' : 'unknown';
     }
     const delta = choice?.delta;
     const serverCalls = delta?.server_tool_calls;
@@ -1529,10 +1544,11 @@ class ChatStream {
       if (eventName === 'error') {
         throw new ChatStreamError('stream', data || '服务端报告了流式错误');
       }
-      return;
+      if (!data.trim() || eventName === 'ping') return;
+      throw new ChatStreamError('protocol', '无法读取模型回复');
     }
     if (!isRecord(chunk)) {
-      return;
+      throw new ChatStreamError('protocol', '无法读取模型回复');
     }
     if (chunk.error || eventName === 'error') {
       const message = chunk.error?.message ?? chunk.message;
@@ -1670,7 +1686,7 @@ class ChatStream {
         this.outcome.stopReason = 'refusal';
         this.onDelta('', '', this.currentOutcome());
       } else {
-        this.outcome.stopReason = 'end_turn';
+        this.outcome.stopReason = finish === 'STOP' ? 'end_turn' : 'unknown';
       }
     }
   }
@@ -1681,7 +1697,8 @@ class ChatStream {
       event = JSON.parse(data) as AnthropicDeltaEvent;
     } catch {
       if (eventName === 'error') throw new ChatStreamError('stream', data);
-      return;
+      if (!data.trim() || eventName === 'ping') return;
+      throw new ChatStreamError('protocol', '无法读取模型回复');
     }
     if (typeof event?.error?.message === 'string') {
       throw new ChatStreamError('stream', event.error.message);
@@ -2187,7 +2204,7 @@ export class NativeChatClient {
       };
       const failHttp = (status: number): void => {
         const message = httpErrorMessage(errorBody.subarray(0, errorBodyLength), `服务端请求失败 (HTTP ${status})`);
-        fail('http', message, status, false);
+        fail('http', message, status);
       };
       const consume = (bytes: ArrayBuffer): void => {
         if (this.settleRequest !== settle || streamError || !responseHead?.stream ||
@@ -2252,7 +2269,7 @@ export class NativeChatClient {
           }
           if (!responseHead?.stream) {
             const message = httpErrorMessage(errorBody.subarray(0, errorBodyLength), '服务器未返回流式回复');
-            fail('protocol', message, status, false);
+            fail('protocol', message, status);
             return;
           }
           if (streamError) {

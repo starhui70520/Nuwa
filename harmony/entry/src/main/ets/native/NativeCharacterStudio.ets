@@ -1,3 +1,4 @@
+import { NativeConversationSummary } from './NativeConversation';
 import { zlib } from '@kit.BasicServicesKit';
 import { util } from '@kit.ArkTS';
 import { estimateNativeTextTokens } from './NativeContextCompaction';
@@ -116,6 +117,9 @@ export interface CreationGroup {
 export interface SessionCreationBinding {
   sessionId: string;
   mode: SessionRoleMode;
+  // Only imported links carry these fields. Local bindings always stay on their own branch.
+  sourceSessionId?: string;
+  sessionCreatedAt?: number;
   groupId?: string;
   characterId?: string;
   createdAt: number;
@@ -169,7 +173,15 @@ export function retrievalMatchedLoreTitles(res: KnowledgeRetrievalResult): strin
   return out;
 }
 
+export interface StudioAvatarAsset {
+  characterId: string;
+  ext: string;
+  data: string;
+}
+
 export interface StudioPackagePayload {
+  bindings?: SessionCreationBinding[];
+  avatars?: StudioAvatarAsset[];
   group?: CreationGroup;
   groups: CreationGroup[];
   characters: CharacterCard[];
@@ -1678,6 +1690,9 @@ export const FORMAT_NUWA_FULL_BACKUP_V1 = 'nuwa_studio_full_backup_v1';
 
 interface ExportedMemoryJson {
   id: string;
+  createdAt: number;
+  updatedAt: number;
+  sourceSessionId?: string;
   category: string;
   slotKey?: string;
   content: string;
@@ -1687,6 +1702,8 @@ interface ExportedMemoryJson {
 
 interface ExportedCharacterJson {
   id: string;
+  createdAt: number;
+  updatedAt: number;
   name: string;
   aliases: string[];
   avatarPreset: string;
@@ -1697,6 +1714,8 @@ interface ExportedCharacterJson {
 
 interface ExportedGroupJson {
   id: string;
+  createdAt: number;
+  updatedAt: number;
   name: string;
   description: string;
   characterIds: string[];
@@ -1704,6 +1723,8 @@ interface ExportedGroupJson {
 
 interface ExportedLoreJson {
   id: string;
+  createdAt: number;
+  updatedAt: number;
   groupId?: string;
   title: string;
   category: string;
@@ -1718,6 +1739,9 @@ interface ExportedLoreJson {
 
 interface ExportedFullBackupJson {
   format: string;
+  version: number;
+  avatars: StudioAvatarAsset[];
+  bindings: SessionCreationBinding[];
   exportedAt: number;
   groups: ExportedGroupJson[];
   characters: ExportedCharacterJson[];
@@ -1726,6 +1750,8 @@ interface ExportedFullBackupJson {
 
 interface ExportedProjectPackageJson {
   format: string;
+  version: number;
+  avatars: StudioAvatarAsset[];
   exportedAt: number;
   group: ExportedGroupJson;
   characters: ExportedCharacterJson[];
@@ -1736,6 +1762,9 @@ function serializeCharacterForExport(c: CharacterCard): ExportedCharacterJson {
   const mems: ExportedMemoryJson[] = c.memories.map((m: CharacterMemoryEntry): ExportedMemoryJson => {
     const obj: ExportedMemoryJson = {
       id: m.id,
+      createdAt: m.createdAt,
+      updatedAt: m.updatedAt,
+      sourceSessionId: m.sourceSessionId,
       category: m.category,
       content: m.content,
       keywords: [...m.keywords],
@@ -1746,6 +1775,8 @@ function serializeCharacterForExport(c: CharacterCard): ExportedCharacterJson {
   });
   return {
     id: c.id,
+    createdAt: c.createdAt,
+    updatedAt: c.updatedAt,
     name: c.name,
     aliases: [...c.aliases],
     avatarPreset: c.avatarPreset,
@@ -1755,9 +1786,19 @@ function serializeCharacterForExport(c: CharacterCard): ExportedCharacterJson {
   };
 }
 
-export function exportAllStudioDataJson(snapshot: CharacterStudioSnapshot): string {
+export function exportAllStudioDataJson(snapshot: CharacterStudioSnapshot,
+  avatars: StudioAvatarAsset[] = [], sessions: NativeConversationSummary[] = []): string {
+  const sessionTimes = new Map<string, number>();
+  for (const session of sessions) sessionTimes.set(session.id, session.createdAt);
+  const bindings = snapshot.bindings.map((link: SessionCreationBinding): SessionCreationBinding => ({
+    sessionId: sessionTimes.has(link.sessionId) ? link.sessionId : link.sourceSessionId ?? link.sessionId,
+    mode: link.mode, groupId: link.groupId, characterId: link.characterId, createdAt: link.createdAt,
+    sessionCreatedAt: sessionTimes.get(link.sessionId) ?? link.sessionCreatedAt,
+  }));
   const groups: ExportedGroupJson[] = snapshot.creationGroups.map((g: CreationGroup): ExportedGroupJson => ({
     id: g.id,
+    createdAt: g.createdAt,
+    updatedAt: g.updatedAt,
     name: g.name,
     description: g.description,
     characterIds: [...g.characterIds],
@@ -1765,6 +1806,8 @@ export function exportAllStudioDataJson(snapshot: CharacterStudioSnapshot): stri
   const characters: ExportedCharacterJson[] = snapshot.characters.map(serializeCharacterForExport);
   const worldbook: ExportedLoreJson[] = snapshot.worldbookEntries.map((w: WorldbookEntry): ExportedLoreJson => ({
     id: w.id,
+    createdAt: w.createdAt,
+    updatedAt: w.updatedAt,
     groupId: w.groupId,
     title: w.title,
     category: w.category,
@@ -1778,24 +1821,29 @@ export function exportAllStudioDataJson(snapshot: CharacterStudioSnapshot): stri
   }));
   const root: ExportedFullBackupJson = {
     format: FORMAT_NUWA_FULL_BACKUP_V1,
+    version: 2, avatars, bindings,
     exportedAt: Date.now(),
     groups,
     characters,
     worldbook,
   };
-  return JSON.stringify(root, null, 2);
+  return JSON.stringify(root);
 }
 
 export function exportProjectPackageJson(
   group: CreationGroup,
   characters: CharacterCard[],
   worldbook: WorldbookEntry[],
+  avatars: StudioAvatarAsset[] = [],
 ): string {
   const root: ExportedProjectPackageJson = {
     format: FORMAT_NUWA_V1,
+    version: 2, avatars,
     exportedAt: Date.now(),
     group: {
       id: group.id,
+      createdAt: group.createdAt,
+      updatedAt: group.updatedAt,
       name: group.name,
       description: group.description,
       characterIds: [...group.characterIds],
@@ -1803,6 +1851,8 @@ export function exportProjectPackageJson(
     characters: characters.map(serializeCharacterForExport),
     worldbook: worldbook.map((w: WorldbookEntry): ExportedLoreJson => ({
       id: w.id,
+      createdAt: w.createdAt,
+      updatedAt: w.updatedAt,
       title: w.title,
       category: w.category,
       content: w.content,
@@ -1814,7 +1864,7 @@ export function exportProjectPackageJson(
       enabled: w.enabled,
     })),
   };
-  return JSON.stringify(root, null, 2);
+  return JSON.stringify(root);
 }
 
 export function importProjectOrWorldbookJson(
@@ -1893,8 +1943,10 @@ export function importProjectOrWorldbookJson(
             category: readStr(mo, 'category') || MEMORY_DEFAULT_CATEGORY,
             slotKey: readStr(mo, 'slotKey') || readStr(mo, 'slot_key'),
             isPinned: hasKey(mo, 'isPinned') ? readBool(mo, 'isPinned', false) : readBool(mo, 'pinned', false),
-            createdAt: now + j,
-            updatedAt: now + j,
+            sourceSessionId: readStr(mo, 'sourceSessionId') || undefined,
+            // Version 1 exported newest first, without timestamps.
+            createdAt: readInt(mo, 'createdAt', now - j),
+            updatedAt: readInt(mo, 'updatedAt', now - j),
           });
         }
       }
@@ -1907,12 +1959,20 @@ export function importProjectOrWorldbookJson(
         persona: readStr(obj, 'persona'),
         openingGreeting: readStr(obj, 'openingGreeting'),
         memories: mems,
-        createdAt: now + i,
-        updatedAt: now + i,
+        createdAt: readInt(obj, 'createdAt', now - i),
+        updatedAt: readInt(obj, 'updatedAt', now - i),
       });
     }
   }
 
+  const avatars: StudioAvatarAsset[] = [];
+  if (Array.isArray(root['avatars'])) {
+    for (const asset of root['avatars'] as Object[]) {
+      const obj = asRecord(asset);
+      if (!obj) throw new Error('Invalid Studio avatar');
+      avatars.push({ characterId: readStr(obj, 'characterId'), ext: readStr(obj, 'ext'), data: readStr(obj, 'data') });
+    }
+  }
   const parsedGroups: CreationGroup[] = [];
   if (Array.isArray(root['groups'])) {
     const gArr = root['groups'] as Object[];
@@ -1924,13 +1984,34 @@ export function importProjectOrWorldbookJson(
         name: readStr(go, 'name') || '导入的创作项目',
         description: readStr(go, 'description'),
         characterIds: dedupStrings(readStrArray(go, 'characterIds')),
-        createdAt: now + i,
-        updatedAt: now + i,
+        createdAt: readInt(go, 'createdAt', now - i),
+        updatedAt: readInt(go, 'updatedAt', now - i),
       });
     }
   }
 
   if (parsedGroups.length > 0 || readStr(root, 'format') === FORMAT_NUWA_FULL_BACKUP_V1) {
+    const bindings: SessionCreationBinding[] = [];
+    if (Array.isArray(root['bindings'])) {
+      for (const item of root['bindings'] as Object[]) {
+        const obj = asRecord(item);
+        if (!obj) continue;
+        const mode = readStr(obj, 'mode');
+        const sessionId = readStr(obj, 'sessionId');
+        const characterId = readStr(obj, 'characterId');
+        const groupId = readStr(obj, 'groupId');
+        if (!sessionId || (mode !== 'character_chat' && mode !== 'creation_session')) continue;
+        if (mode === 'character_chat' && !parsedChars.some((card: CharacterCard): boolean => card.id === characterId)) continue;
+        if (mode === 'creation_session' && !parsedGroups.some((g: CreationGroup): boolean => g.id === groupId)) continue;
+        const sessionTime = readInt(obj, 'sessionCreatedAt', -1);
+        bindings.push({
+          sessionId, sourceSessionId: sessionId, mode: mode === 'character_chat' ? 'character_chat' : 'creation_session',
+          sessionCreatedAt: sessionTime >= 0 ? sessionTime : undefined,
+          characterId: mode === 'character_chat' ? characterId : undefined,
+          groupId: mode === 'creation_session' ? groupId : undefined, createdAt: readInt(obj, 'createdAt', now),
+        });
+      }
+    }
     const loreWithOwnGroup: WorldbookEntry[] = [];
     if (Array.isArray(root['worldbook'])) {
       const wArr = root['worldbook'] as Object[];
@@ -1938,7 +2019,7 @@ export function importProjectOrWorldbookJson(
         const wo = asRecord(wArr[i]);
         if (!wo) continue;
         const gid = readStr(wo, 'groupId') || (parsedGroups.length > 0 ? parsedGroups[0].id : resolvedGroupId);
-        const one = parseFlexibleLoreArray([wo], gid, now + i);
+        const one = parseFlexibleLoreArray([wo], gid, now - i);
         for (let k = 0; k < one.length; k++) loreWithOwnGroup.push(one[k]);
       }
     }
@@ -1948,7 +2029,7 @@ export function importProjectOrWorldbookJson(
         groups: parsedGroups,
         characters: parsedChars,
         worldbook: loreWithOwnGroup,
-        sourceFormat: 'nuwa_full_backup',
+        sourceFormat: 'nuwa_full_backup', avatars, bindings,
       };
     }
   }
@@ -1965,8 +2046,8 @@ export function importProjectOrWorldbookJson(
       name: readStr(groupObj, 'name') || '导入的创作项目',
       description: readStr(groupObj, 'description'),
       characterIds: ids,
-      createdAt: now,
-      updatedAt: now,
+      createdAt: readInt(groupObj, 'createdAt', now),
+      updatedAt: readInt(groupObj, 'updatedAt', now),
     };
   } else if (targetGroupId === undefined && (parsedChars.length > 0 || parsedLore.length > 0)) {
     parsedGroup = {
@@ -2036,7 +2117,7 @@ export function importProjectOrWorldbookJson(
     groups: [],
     characters: parsedChars,
     worldbook: parsedLore,
-    sourceFormat: 'nuwa',
+    sourceFormat: 'nuwa', avatars,
   };
 }
 
@@ -2237,9 +2318,11 @@ export function importStudioPayloadIntoSnapshot(
   snapshot: CharacterStudioSnapshot,
   payload: StudioPackagePayload,
   overrideGroupId?: string,
+  sessions: NativeConversationSummary[] = [],
 ): CharacterStudioSnapshot {
   let cur = snapshot;
-  for (let i = 0; i < payload.characters.length; i++) {
+  // The upsert helpers prepend. Replay in reverse to retain the exported order.
+  for (let i = payload.characters.length - 1; i >= 0; i--) {
     cur = upsertCharacterInSnapshot(cur, payload.characters[i]);
   }
   const allGroups: CreationGroup[] = [];
@@ -2248,7 +2331,7 @@ export function importStudioPayloadIntoSnapshot(
     const g = payload.groups[i];
     if (!allGroups.some((x: CreationGroup): boolean => x.id === g.id)) allGroups.push(g);
   }
-  for (let i = 0; i < allGroups.length; i++) {
+  for (let i = allGroups.length - 1; i >= 0; i--) {
     const g = allGroups[i];
     const finalGroup: CreationGroup = (overrideGroupId !== undefined && allGroups.length === 1)
       ? { id: overrideGroupId, name: g.name, description: g.description, characterIds: g.characterIds, createdAt: g.createdAt, updatedAt: g.updatedAt }
@@ -2256,7 +2339,7 @@ export function importStudioPayloadIntoSnapshot(
     cur = upsertGroupInSnapshot(cur, finalGroup);
   }
   const singleGid: string | undefined = allGroups.length <= 1 ? (overrideGroupId ?? (allGroups.length > 0 ? allGroups[0].id : undefined)) : undefined;
-  for (let i = 0; i < payload.worldbook.length; i++) {
+  for (let i = payload.worldbook.length - 1; i >= 0; i--) {
     const w = payload.worldbook[i];
     const finalEntry: WorldbookEntry = singleGid !== undefined
       ? {
@@ -2277,7 +2360,79 @@ export function importStudioPayloadIntoSnapshot(
       : w;
     cur = upsertWorldbookInSnapshot(cur, finalEntry);
   }
+  if (payload.bindings?.length) {
+    const links = cur.bindings.slice();
+    for (const link of payload.bindings) {
+      const source = link.sourceSessionId ?? link.sessionId;
+      if (links.some((b: SessionCreationBinding): boolean => b.sourceSessionId === source &&
+        b.sessionCreatedAt === link.sessionCreatedAt)) continue;
+      links.push({
+        sessionId: link.sessionId, sourceSessionId: source, sessionCreatedAt: link.sessionCreatedAt,
+        mode: link.mode, characterId: link.characterId, groupId: link.groupId ? singleGid ?? link.groupId : undefined,
+        createdAt: link.createdAt,
+      });
+    }
+    cur = resolveStudioBindings({
+      version: cur.version, characters: cur.characters, creationGroups: cur.creationGroups,
+      worldbookEntries: cur.worldbookEntries, invocations: cur.invocations, bindings: links,
+    }, sessions);
+  }
   return cur;
+}
+
+// A Studio JSON can arrive before or after its chat ZIP. Keep pending links distinct
+// from local chats with colliding IDs and use the actual ID assigned to a split branch.
+export function resolveStudioBindings(snapshot: CharacterStudioSnapshot,
+  sessions: NativeConversationSummary[]): CharacterStudioSnapshot {
+  const byId = new Map<string, NativeConversationSummary>();
+  const remapped = new Map<string, NativeConversationSummary[]>();
+  for (const session of sessions) {
+    byId.set(session.id, session);
+    if (session.archiveSessionId && session.id !== session.archiveSessionId) {
+      const branches = remapped.get(session.archiveSessionId) ?? [];
+      branches.push(session);
+      remapped.set(session.archiveSessionId, branches);
+    }
+  }
+  const reserved = new Set<string>();
+  for (const link of snapshot.bindings) {
+    if (!link.sourceSessionId) reserved.add(link.sessionId);
+  }
+  let changed = false;
+  const bindings: SessionCreationBinding[] = [];
+  for (const link of snapshot.bindings) {
+    const source = link.sourceSessionId;
+    if (!source) {
+      bindings.push(link);
+      continue;
+    }
+    const matches = (s: NativeConversationSummary): boolean =>
+      link.sessionCreatedAt === undefined || s.createdAt === link.sessionCreatedAt;
+    const branches = (remapped.get(source) ?? []).filter(matches);
+    const local = byId.get(source);
+    const target = branches.length === 1 ? branches[0] :
+      (branches.length === 0 && local && matches(local) ? local : undefined);
+    let id = target?.id ?? link.sessionId;
+    if (target && reserved.has(id)) {
+      const existing = snapshot.bindings.find((b: SessionCreationBinding): boolean => !b.sourceSessionId && b.sessionId === id);
+      if (existing && existing.mode === link.mode && existing.characterId === link.characterId && existing.groupId === link.groupId) {
+        changed = true;
+        continue;
+      }
+    }
+    if (reserved.has(id) || (!target && byId.has(id))) id = 'pending-' + generateStudioId();
+    reserved.add(id);
+    if (id === link.sessionId) {
+      bindings.push(link);
+    } else {
+      changed = true;
+      bindings.push({ sessionId: id, sourceSessionId: source, sessionCreatedAt: link.sessionCreatedAt,
+        mode: link.mode, characterId: link.characterId, groupId: link.groupId, createdAt: link.createdAt });
+    }
+  }
+  if (!changed) return snapshot;
+  return { version: snapshot.version, characters: snapshot.characters, creationGroups: snapshot.creationGroups,
+    worldbookEntries: snapshot.worldbookEntries, bindings, invocations: snapshot.invocations };
 }
 
 // ============================================================================
@@ -2374,8 +2529,8 @@ function parseFlexibleLoreArray(arr: Object[], groupId: string, now: number): Wo
       allowedCharacterIds: readStrArray(obj, 'allowedCharacterIds'),
       priority: prio,
       enabled,
-      createdAt: now + i,
-      updatedAt: now + i,
+      createdAt: readInt(obj, 'createdAt', now + i),
+      updatedAt: readInt(obj, 'updatedAt', now + i),
     });
   }
   return out;

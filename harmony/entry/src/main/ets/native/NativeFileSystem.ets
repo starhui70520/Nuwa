@@ -12,3 +12,10 @@ export async function ensureNativeDirectory(path: string): Promise<void> {
     if (!existing?.isDirectory()) throw error as Error;
   }
 }
+
+// An atomic rename has made the new index visible. Only the durability barrier failed.
+export class NativeHistoryPublishedError extends Error {
+  constructor(message: string = '对话索引已更新，但暂未确认写盘。请保留备份并重试。') {
+    super(message);
+  }
+}

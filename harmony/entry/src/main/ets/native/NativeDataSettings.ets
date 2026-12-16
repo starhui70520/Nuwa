@@ -133,8 +133,8 @@ export struct NativeDataSettings {
         )
         this.settingRow(
           () => this.text('导出全部角色与项目备份', 'Export Studio backup'),
-          () => this.text('一键备份全部角色卡、双轨记忆、创作项目与世界书为 JSON，随时可通过上方「导入」无损恢复。',
-            'Back up all character cards, memories, projects and worldbooks as JSON (restorable via Import).'),
+          () => this.text('JSON 包含角色卡、头像、记忆、项目、世界书和会话关联（上限 64 MiB）。历史对话请另存 ZIP，两份备份可按任意顺序导入。',
+            'JSON includes cards, avatars, memories, projects, worldbooks and chat links (64 MiB max). Save chats separately as ZIP. Import in either order.'),
           () => this.busy ? this.text('处理中…', 'Working…') : this.text('备份', 'Backup'),
           'outlined',
           () => !this.busy,
