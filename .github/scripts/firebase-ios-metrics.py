@@ -23,7 +23,7 @@ PROFILES = {
     "baseline": ("testDiskSearchAndColdReopen300kSessions300kMessages", 3_000, 300_000),
     "dense": ("testDenseDiskSearchAndColdReopen300kSessions600kMessages", 300_000, 600_000),
 }
-BROWSER = re.compile(r"https://console\.(?:developers|cloud)\.google\.com/storage/browser/([a-zA-Z0-9._/-]+)")
+BROWSER = re.compile(r"https://console\.(?:developers|cloud)\.google\.com/storage/browser/([a-zA-Z0-9._/:-]+)(?=[\]\s]|$)")
 CONSOLE = re.compile(r"https://console\.firebase\.google\.com/project/[^]\s]+")
 MEASUREMENT = re.compile(
     r"Test Case '-\[NuwaUITests\.StressTests ([^\]]+)\]' measured \[([^\]]+)\] "
@@ -99,7 +99,12 @@ def fetch(text):
     match = BROWSER.search(text)
     if not match or "/" not in match[1].strip("/"):
         raise ValueError("Missing Test Lab result prefix")
-    prefix = "gs://" + match[1].rstrip("/") + "/"
+    # iOS names include a literal UTC time (hh:mm:ss). Never accept a
+    # truncated timestamp or list the whole test-artifacts bucket.
+    location = match[1].rstrip("/")
+    if not re.fullmatch(r"test-lab-[a-zA-Z0-9.-]+/\d{4}-\d{2}-\d{2}_\d{2}:\d{2}:\d{2}\.\d+_[a-zA-Z0-9_-]+", location):
+        raise ValueError("Unexpected iOS Test Lab result directory")
+    prefix = "gs://" + location + "/"
     xml, log = "", ""
     for attempt in range(4):
         if attempt:
@@ -118,12 +123,38 @@ def fetch(text):
             print("Retrying incomplete Test Lab artifacts", type(error).__name__)
         if xml and log:
             break
+    if not xml or not log:
+        raise ValueError("Incomplete iOS Test Lab XML or device measurements")
     return xml, log
 
 
+def previous_result(job):
+    """Recover metrics only for an already-passed device on this workflow and branch."""
+    if not re.fullmatch(r"[0-9]{6,18}", job):
+        raise ValueError("Provide a numeric iOS Actions job ID")
+    uri = f"repos/{os.environ['GITHUB_REPOSITORY']}/actions/jobs/{job}"
+    meta = json.loads(subprocess.check_output(["gh", "api", uri], timeout=60))
+    tier = re.match(r"Tier ([123]) \(", meta["name"])
+    if (meta["head_branch"] != os.environ["GITHUB_REF_NAME"]
+            or meta["workflow_name"] != "Nuwa Firebase Test Lab Stress Tests" or not tier):
+        raise ValueError("Only this branch's iOS stress jobs can be inspected")
+    flags = ["--allow-escape-sequences"] if b"--allow-escape-sequences" in subprocess.check_output(
+        ["gh", "api", "--help"]) else []
+    text = subprocess.check_output(["gh", "api", *flags, uri + "/logs"], timeout=60).decode(errors="replace")
+    axis = re.search(r"Passed\s+│\s+([A-Za-z0-9_]+)-([0-9.]+)-zh_CN-portrait\s+│\s+10 test cases passed", text)
+    if not axis or len(BROWSER.findall(text)) != 1:
+        raise ValueError("Expected one passed ten-case iOS matrix")
+    return ("tier" + tier[1], "Revalidated " + axis[1] + " / " + axis[2],
+            axis[1], axis[2], 0, text, meta["head_sha"])
+
+
 def main():
-    tier_key, tier_label, model, version, exit_code, path = sys.argv[1:7]
-    text = Path(path).read_text(encoding="utf-8", errors="replace")
+    if sys.argv[1] == "--recollect":
+        tier_key, tier_label, model, version, exit_code, text, commit = previous_result(sys.argv[2])
+    else:
+        tier_key, tier_label, model, version, exit_code, path = sys.argv[1:7]
+        text = Path(path).read_text(encoding="utf-8", errors="replace")
+        commit = os.environ["GITHUB_SHA"]
     url = CONSOLE.search(text)
     cases, metrics, scale = [], {}, []
     error = None
@@ -136,7 +167,7 @@ def main():
         error = str(exc)
     report = {
         "tier_key": tier_key, "tier_label": tier_label, "model": model, "version": version,
-        "commit": os.environ["GITHUB_SHA"], "exit_code": int(exit_code), "console_url": url[0] if url else "",
+        "commit": commit, "exit_code": int(exit_code), "console_url": url[0] if url else "",
         "cases": cases, "metrics": metrics, "scale": scale, "validation_error": error,
     }
     output = json.dumps(report, ensure_ascii=False, indent=2)
