@@ -12,7 +12,8 @@ import java.util.zip.ZipInputStream
  * format can recover a prefix of an unfinished member. Never suppress write errors.
  */
 internal object IncompleteHistoryZip {
-    fun recover(source: File, output: File, cache: File, checkActive: () -> Unit) {
+    fun recover(source: File, output: File, cache: File, checkActive: () -> Unit): DeepSeekArchiveCodec.ZipLayout {
+        val layout = DeepSeekArchiveCodec.ZipLayoutScan()
         val spill = File.createTempFile("nuwa-recovery-", ".part", cache)
         val buffer = ByteArray(64 * 1024)
         try {
@@ -62,7 +63,8 @@ internal object IncompleteHistoryZip {
                             file?.close()
                         }
                         if (keep && (!truncated || legacy) && bytes > 0) {
-                            archive.write(ZipEntry(path)) { out ->
+                            val restored = ZipEntry(path)
+                            archive.write(restored) { out ->
                                 if (file != null) {
                                     spill.inputStream().use { body ->
                                         AttachmentPolicy.copyBounded(body, out, limit, checkActive)
@@ -70,6 +72,7 @@ internal object IncompleteHistoryZip {
                                 }
                                 out.write(buffer, 0, filled)
                             }
+                            if (!path.endsWith(".DS_Store")) layout.add(restored)
                             if (basename != "manifest.json" && basename != "chat_session_index.json" &&
                                 path.endsWith(".json", ignoreCase = true)
                             ) recovered++
@@ -82,5 +85,6 @@ internal object IncompleteHistoryZip {
         } finally {
             spill.delete()
         }
+        return layout.result()
     }
 }

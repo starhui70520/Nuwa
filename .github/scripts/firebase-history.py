@@ -296,7 +296,14 @@ def validate(records, passed):
         median, p95, maximum = (int(results[stage][k]) for k in ("p50Ms", "p95Ms", "maxMs"))
         if not 0 <= median <= p95 <= maximum:
             raise RuntimeError(f"Invalid percentiles for {stage}")
+    # Diagnostics may load earlier revisions without frame metrics. A zero-frame
+    # sample is reported as unavailable, never as evidence of smooth rendering.
     for row in records:
+        if row["stage"] == "uiFrames":
+            frames, dropped, over50, over100 = (int(row[k]) for k in ("frames", "dropped", "over50", "over100"))
+            median, p95, maximum = (int(row[k]) for k in ("p50Ms", "p95Ms", "maxMs"))
+            if not (0 <= over100 <= over50 <= frames and dropped >= 0 and 0 <= median <= p95 <= maximum):
+                raise RuntimeError("Invalid frame timing sample")
         if row["stage"] in {"uiDrawer", "uiSearch", "uiPage", "uiJump"} and int(row["visibleMs"]) < 0:
             raise RuntimeError("Missing UI timing")
     for stage, values in required.items():

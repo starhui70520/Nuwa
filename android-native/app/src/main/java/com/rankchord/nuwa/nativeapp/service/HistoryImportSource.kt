@@ -48,7 +48,7 @@ internal class HistoryImportSource(
             onProgress: (Int, Int) -> Unit,
             consume: suspend (HistoryImportSource) -> Unit,
             unwrapped: Boolean = false,
-            recovered: Boolean = false,
+            recovered: DeepSeekArchiveCodec.ZipLayout? = null,
         ) {
             val store = images.staging
             val probe = DeepSeekArchiveCodec.probeArchiveFile(file)
@@ -90,21 +90,23 @@ internal class HistoryImportSource(
                 val opened = try {
                     ZipFile(file)
                 } catch (failure: IOException) {
-                    if (recovered) throw failure
+                    if (recovered != null) throw failure
                     val rebuilt = File.createTempFile("nuwa-recovered-", ".zip", cache)
                     try {
-                        IncompleteHistoryZip.recover(file, rebuilt, cache) { context.ensureActive() }
+                        val layout = IncompleteHistoryZip.recover(file, rebuilt, cache) { context.ensureActive() }
                         readFile(rebuilt, cache, images, onProgress, consume = { input ->
                             val note = listOfNotNull("已从受损压缩包恢复，记录可能不完整", input.note).joinToString("，")
                             consume(HistoryImportSource(input.count, note, images, input.read))
-                        }, unwrapped = true, recovered = true)
+                        }, unwrapped = true, recovered = layout)
                     } finally {
                         rebuilt.delete()
                     }
                     return
                 }
                 opened.use { zip ->
-                    val layout = DeepSeekArchiveCodec.inspectZip(zip)
+                    // Recovery already inspected the verified entries. Re-enumerating a large directory
+                    // immediately after ZipFile builds its name table can exhaust a small Android heap.
+                    val layout = recovered ?: DeepSeekArchiveCodec.inspectZip(zip)
                     val expanded = if (zip.size() > 256) Long.MAX_VALUE else DeepSeekArchiveCodec.files(zip).sumOf {
                         if (it.size < 0) HistoryJsonStream.STREAM_THRESHOLD
                         else it.size.coerceAtMost(HistoryJsonStream.STREAM_THRESHOLD)

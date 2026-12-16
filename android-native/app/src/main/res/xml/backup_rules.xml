@@ -1,4 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <full-backup-content>
     <exclude domain="sharedpref" path="nuwa_native_secrets_v2.xml" />
+    <exclude domain="sharedpref" path="dsapp_platform_auth.xml" />
 </full-backup-content>

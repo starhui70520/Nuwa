@@ -716,7 +716,7 @@ object DeepSeekArchiveCodec {
                 ZipFile(file).use { zf ->
                     val allEntries = zf.entries().toList().filter { !it.isDirectory && !it.name.contains("__MACOSX") && !it.name.endsWith(".DS_Store") }
                     val byPath = LinkedHashMap<String, ZipEntry>()
-                    val prefix = archiveRootPrefix(allEntries.asSequence())
+                    val prefix = inspectEntries(allEntries.asSequence()).prefix
                     for (e in allEntries) {
                         val p = e.name.trimStart('/').removePrefix(prefix)
                         if (p.isNotEmpty()) byPath[p] = e
@@ -1896,47 +1896,72 @@ object DeepSeekArchiveCodec {
         !it.isDirectory && !it.name.contains("__MACOSX") && !it.name.endsWith(".DS_Store")
     }
 
-    internal fun inspectZip(zip: ZipFile): ZipLayout {
-        val prefix = archiveRootPrefix(files(zip))
-        var bodies = 0
-        var total = 0
-        var manifest = false
-        var conversations: ZipEntry? = null
-        var index: ZipEntry? = null
-        for (entry in files(zip)) {
-            total++
-            val name = entry.name.trimStart('/').removePrefix(prefix)
-            when (name) {
-                "manifest.json" -> manifest = true
-                "conversations.json" -> conversations = entry
-                "chat_session_index.json" -> index = entry
-                else -> if (isSessionPath(name)) bodies++
-            }
-        }
-        return ZipLayout(prefix, bodies, total, manifest, conversations, index)
+    internal fun inspectZip(zip: ZipFile): ZipLayout = inspectEntries(files(zip))
+
+    private fun inspectEntries(entries: Sequence<ZipEntry>): ZipLayout {
+        val scan = ZipLayoutScan()
+        for (entry in entries) scan.add(entry)
+        return scan.result()
     }
 
     internal fun isSessionPath(name: String) =
-        name.startsWith("chat_sessions/") && name.endsWith(".json") && !name.contains("_files/")
+        name.startsWith("chat_sessions/") && isSessionBody(name, 0)
 
-    // A wrapper can itself be called "chat_sessions". Inspect a single iterator so
-    // detection doesn't keep a ZipEntry and several maps per record on the Java heap.
-    private fun archiveRootPrefix(all: Sequence<ZipEntry>): String {
-        val iterator = all.iterator()
-        if (!iterator.hasNext()) return ""
-        val first = iterator.next().name.trimStart('/')
-        val folder = first.substringBefore('/', missingDelimiterValue = "")
-        if (folder.isEmpty()) return ""
-        val prefix = "$folder/"
-        fun wrapped(relative: String) = relative == "conversations.json" || relative == "manifest.json" ||
-            relative.startsWith("chat_sessions/")
-        var wrapper = folder != "chat_sessions" || wrapped(first.removePrefix(prefix))
-        while (iterator.hasNext()) {
-            val clean = iterator.next().name.trimStart('/')
-            if (!clean.startsWith(prefix)) return ""
-            if (!wrapper && wrapped(clean.removePrefix(prefix))) wrapper = true
+    private fun isSessionBody(name: String, offset: Int) =
+        name.endsWith(".json") && name.indexOf("_files/", offset) < 0
+
+    /**
+     * Count both possible roots in one pass. A final entry can still disprove a
+     * common wrapper, or identify a wrapper which is itself named chat_sessions.
+     * Only the index and legacy JSON need to survive the iteration.
+     */
+    internal class ZipLayoutScan {
+        private val root = Contents("")
+        private var nested: Contents? = null
+        private var files = 0
+
+        fun add(entry: ZipEntry) {
+            val path = entry.name
+            val name = if (path.startsWith('/')) path.trimStart('/') else path
+            if (files++ == 0) {
+                val slash = name.indexOf('/')
+                if (slash > 0) nested = Contents(name.substring(0, slash + 1))
+            }
+            root.add(name, entry)
+            val candidate = nested ?: return
+            if (!name.startsWith(candidate.prefix)) nested = null
+            else candidate.add(name, entry)
         }
-        return if (wrapper) prefix else ""
+
+        fun result(): ZipLayout {
+            val chosen = nested?.takeIf {
+                it.prefix != "chat_sessions/" || it.manifest || it.legacy != null || it.hasSessionFolder
+            } ?: root
+            return ZipLayout(chosen.prefix, chosen.sessions, files, chosen.manifest, chosen.legacy, chosen.index)
+        }
+
+        private class Contents(val prefix: String) {
+            private val manifestPath = prefix + "manifest.json"
+            private val legacyPath = prefix + "conversations.json"
+            private val indexPath = prefix + "chat_session_index.json"
+            var sessions = 0
+            var hasSessionFolder = false
+            var manifest = false
+            var legacy: ZipEntry? = null
+            var index: ZipEntry? = null
+
+            fun add(name: String, entry: ZipEntry) {
+                when (name) {
+                    manifestPath -> manifest = true
+                    legacyPath -> legacy = entry
+                    indexPath -> index = entry
+                    else -> if (name.startsWith("chat_sessions/", prefix.length)) {
+                        hasSessionFolder = true
+                        if (isSessionBody(name, prefix.length)) sessions++
+                    }
+                }
+            }
+        }
     }
 
     internal fun readZipSession(

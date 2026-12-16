@@ -65,6 +65,7 @@ import com.rankchord.nuwa.nativeapp.model.ThemeMode
 import com.rankchord.nuwa.nativeapp.model.UiStyle
 import com.rankchord.nuwa.nativeapp.platform.InAppBrowserHelper
 import com.rankchord.nuwa.nativeapp.platform.MigrationWebViewActivity
+import com.rankchord.nuwa.nativeapp.data.NuwaSecretVault
 import com.rankchord.nuwa.nativeapp.platform.PlatformAuthActivity
 import com.rankchord.nuwa.nativeapp.service.ContextCompaction
 import com.rankchord.nuwa.nativeapp.ui.components.AppUpdateDialog
@@ -95,7 +96,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         InAppBrowserHelper.getInstance().init(applicationContext)
-        handleIncomingIntent(intent)
+        handleIncomingIntent(intent, initial = true)
 
         // Root Back handler (registered BEFORE setContent so Compose BackHandlers for drawers,
         // sheets, editors, and attachment panels take priority in LIFO order):
@@ -159,28 +160,24 @@ class MainActivity : ComponentActivity() {
             // Activity Result Launchers
             val deepSeekAuthLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
                 if (res.resultCode == Activity.RESULT_OK) {
-                    val p = getSharedPreferences(PlatformAuthActivity.AUTH_PREFS, Context.MODE_PRIVATE)
-                    val token = p.getString(PlatformAuthActivity.KEY_PENDING_TOKEN, "").orEmpty()
-                    val label = p.getString(PlatformAuthActivity.KEY_PENDING_LABEL, "").orEmpty()
-                    p.edit().remove(PlatformAuthActivity.KEY_PENDING_TOKEN).remove(PlatformAuthActivity.KEY_PENDING_LABEL).apply()
-                    if (token.isNotBlank()) {
-                        viewModel.completeDeepSeekPlatformLogin(token, label)
+                    val result = res.data
+                    val stored = result?.getStringExtra(PlatformAuthActivity.KEY_PENDING_TOKEN).orEmpty()
+                    val (token, plain) = NuwaSecretVault.decrypt(stored)
+                    val label = result?.getStringExtra(PlatformAuthActivity.KEY_PENDING_LABEL).orEmpty()
+                    if (token.isBlank() || plain) {
+                        viewModel.showToast("无法读取本次登录凭据，请重新登录")
+                    } else if (viewModel.completeDeepSeekPlatformLogin(token, label)) {
+                        // Clean up any interrupted handoff from a previous client version.
+                        getSharedPreferences(PlatformAuthActivity.AUTH_PREFS, Context.MODE_PRIVATE)
+                            .edit().remove(PlatformAuthActivity.KEY_PENDING_TOKEN)
+                            .remove(PlatformAuthActivity.KEY_PENDING_LABEL).apply()
                     }
                 }
             }
 
             val migrationLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
                 if (res.resultCode == Activity.RESULT_OK) {
-                    val p = getSharedPreferences(MigrationWebViewActivity.PREFS_NAME, Context.MODE_PRIVATE)
-                    val path = res.data?.getStringExtra(MigrationWebViewActivity.EXTRA_FILE_PATH)
-                        ?: p.getString(MigrationWebViewActivity.KEY_PENDING_PATH, null)
-                    p.edit().remove(MigrationWebViewActivity.KEY_PENDING_PATH).remove(MigrationWebViewActivity.KEY_PENDING_NAME).apply()
-                    if (!path.isNullOrBlank()) {
-                        val file = File(path)
-                        if (file.exists()) {
-                            viewModel.importFromLocalFile(file, fromOneClickMigration = true)
-                        }
-                    }
+                    viewModel.importPendingMigration(res.data?.getStringExtra(MigrationWebViewActivity.EXTRA_FILE_PATH))
                 }
             }
 
@@ -692,9 +689,8 @@ class MainActivity : ComponentActivity() {
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
         when {
-            level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
-                level >= ComponentCallbacks2.TRIM_MEMORY_COMPLETE ||
-                level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN -> {
+            // Includes UI_HIDDEN and every background urgency.
+            level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL -> {
                 trimMarkdownMemoryCaches(aggressive = true)
                 viewModel.attachmentStore.trimThumbnailCache(aggressive = true)
                 trimFaviconMemoryCache()
@@ -713,7 +709,7 @@ class MainActivity : ComponentActivity() {
         handleIncomingIntent(intent)
     }
 
-    private fun handleIncomingIntent(intent: Intent?) {
+    private fun handleIncomingIntent(intent: Intent?, initial: Boolean = false) {
         if (intent == null) return
         val uri: Uri? = when (intent.action) {
             Intent.ACTION_VIEW -> intent.data
@@ -728,7 +724,7 @@ class MainActivity : ComponentActivity() {
             else -> null
         }
         if (uri != null) {
-            viewModel.handleIncomingExternalUri(uri)
+            viewModel.handleIncomingExternalUri(uri, initial)
         }
     }
 }

@@ -811,13 +811,11 @@ data class ImportProgress(
 )
 
 data class IncomingFileRequest(
-    val uriString: String,
     val fileName: String,
     val fileSize: Long,
     val mimeType: String,
     val detectedBackupSessions: Int? = null,
     val detectedZipEntryCount: Int? = null,
-    val localTempPath: String? = null,
 )
 
 @Immutable

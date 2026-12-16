@@ -583,15 +583,17 @@ fun RankChordProfileSheet(
         errorMsg = null
         scope.launch {
             try {
+                val request = viewModel.accounts.beginRankRequest()
+                if (request.settings().rcUser?.id != user.id) return@launch
                 val jpeg = withContext(Dispatchers.IO) { viewModel.attachmentStore.prepareAvatarJpeg(uri) }
                 val updated = viewModel.accountService.uploadAvatar(
                     jpegBytes = jpeg,
-                    settingsProvider = { viewModel.uiState.value.settings },
-                    onRefreshed = { viewModel.applyRefreshedAuth(it) },
-                    onAuthInvalid = { viewModel.clearRankChordAuthLocal() },
+                    settingsProvider = request::settings,
+                    onRefreshed = request::refreshed,
+                    onAuthInvalid = request::invalid,
                 )
+                if (!request.applyProfile(updated)) return@launch
                 AvatarImageLoader.evictAll(context)
-                viewModel.updateSettings { it.copy(rcUser = updated) }
                 viewModel.showToast(L10n.t("rcAccountAvatarUpdated", locale))
             } catch (e: Exception) {
                 errorMsg = e.message ?: "上传头像失败"
@@ -637,14 +639,16 @@ fun RankChordProfileSheet(
                         errorMsg = null
                         scope.launch {
                             try {
+                                val request = viewModel.accounts.beginRankRequest()
+                                if (request.settings().rcUser?.id != user.id) return@launch
                                 val updated = viewModel.accountService.updateProfile(
                                     nickname = nickname,
-                                    settingsProvider = { viewModel.uiState.value.settings },
-                                    onRefreshed = { viewModel.applyRefreshedAuth(it) },
-                                    onAuthInvalid = { viewModel.clearRankChordAuthLocal() },
+                                    settingsProvider = request::settings,
+                                    onRefreshed = request::refreshed,
+                                    onAuthInvalid = request::invalid,
                                 )
+                                if (!request.applyProfile(updated)) return@launch
                                 AvatarImageLoader.evictAll(context)
-                viewModel.updateSettings { it.copy(rcUser = updated) }
                                 viewModel.showToast(L10n.t("rcAccountProfileSaved", locale))
                                 onDismiss()
                             } catch (e: Exception) {

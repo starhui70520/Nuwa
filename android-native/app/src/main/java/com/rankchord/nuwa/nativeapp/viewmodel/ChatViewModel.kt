@@ -53,14 +53,15 @@ import com.rankchord.nuwa.nativeapp.model.KnowledgeRetrievalResult
 import com.rankchord.nuwa.nativeapp.model.MessageTokenUsage
 import com.rankchord.nuwa.nativeapp.model.MessageVersionInfo
 import com.rankchord.nuwa.nativeapp.model.NuwaDefaults
-import com.rankchord.nuwa.nativeapp.model.RankChordAccountUser
 import com.rankchord.nuwa.nativeapp.model.RecalledMemory
 import com.rankchord.nuwa.nativeapp.model.ReplyBlock
 import com.rankchord.nuwa.nativeapp.model.ReplyPresentation
 import com.rankchord.nuwa.nativeapp.model.ReplyStatus
 import com.rankchord.nuwa.nativeapp.model.ReplyStep
 import com.rankchord.nuwa.nativeapp.model.SessionCreationBinding
+import com.rankchord.nuwa.nativeapp.platform.PendingMigrationStore
 import com.rankchord.nuwa.nativeapp.service.HistoryImportSource
+import com.rankchord.nuwa.nativeapp.service.HistoryInputCache
 import com.rankchord.nuwa.nativeapp.service.HistoryJsonStream
 import com.rankchord.nuwa.nativeapp.model.SessionRoleMode
 import com.rankchord.nuwa.nativeapp.model.SessionSummary
@@ -257,7 +258,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private val _uiState = MutableStateFlow(
         ChatUiState(
             settings = prefs.load(),
-            migratingLegacyData = LegacyWebViewMigrator.needsMigration(appContext, prefs),
+            migratingLegacyData = !prefs.isLegacyWebViewMigrated(),
         )
     )
     val uiState: StateFlow<ChatUiState> = _uiState.asStateFlow()
@@ -327,7 +328,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private var toastJob: Job? = null
     private var timelineVersionCounter = 1L
     private var activeKeepAliveCount = 0
-    private var lastBalanceFetchMs = 0L
+    internal val accounts = AccountOperations({ _uiState.value.settings }, ::persistSettings)
     private var lastAutoUpdateCheckMs = 0L
 
     /** Holds the full ChatSession of an actively streaming session while the user browses another chat or welcome screen. */
@@ -651,6 +652,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     init {
+        viewModelScope.launch(Dispatchers.IO) { HistoryInputCache.removeInterrupted(appContext.cacheDir) }
         // Legacy rejection indexes were derived from raw history and can point at unrelated images.
         if (prefs.loadRejectedHistoryImageIds().isNotEmpty()) prefs.saveRejectedHistoryImageIds(emptyList())
         loadCreationStudioStateAsync()
@@ -681,9 +683,15 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                         _uiState.update { it.copy(legacyMigrationProgress = prog) }
                     },
                 )
+            }.onFailure { failure ->
+                if (failure is CancellationException) throw failure
+                logStore.record(AppLogLevel.WARN, "legacyMigration", ClientDiagnostics.failure(failure))
+                showToast("旧记录迁移未完成，原记录已保留，下次启动重试")
             }.getOrNull()
 
-            val reloadedSettings = prefs.load()
+            val reloadedSettings = if (migResult?.settingsImported == true) {
+                withContext(Dispatchers.IO) { prefs.load() }
+            } else _uiState.value.settings
             val loadedPair = withContext(Dispatchers.IO) {
                 runCatching {
                     val total = db.prepareCatalog()
@@ -726,6 +734,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 if (msg != null) showToast(msg)
             }
+            val query = _drawerState.value.searchQuery
+            if (query.isNotBlank()) updateSearchQuery(query)
             triggerSearchIndexBackfill()
             syncOnForeground(silentUpdate = true)
         }
@@ -743,18 +753,19 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private suspend fun syncOnForeground(silentUpdate: Boolean) {
         val s = _uiState.value.settings
         if (s.isRankChordSignedIn) {
+            val request = accounts.beginRankRequest()
             if (!s.hasPersonalRankAIKey) {
                 exchangeRankAIManagedKey(force = false)
             }
             maybeRunDailyCheckin()
             runCatching {
                 accountService.fetchMe(
-                    settingsProvider = { _uiState.value.settings },
-                    onRefreshed = { applyRefreshedAuth(it) },
-                    onAuthInvalid = { clearRankChordAuthLocal() },
+                    settingsProvider = request::settings,
+                    onRefreshed = request::refreshed,
+                    onAuthInvalid = request::invalid,
                     force = false,
                 )?.let { user ->
-                    updateSettings { it.copy(rcUser = user) }
+                    request.applyProfile(user, background = true)
                 }
             }
         }
@@ -980,6 +991,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private fun readDraftFiles(
         count: Int,
         photoId: Long? = null,
+        onFinished: (() -> Unit)? = null,
         read: suspend (AppSettings) -> List<FileAttachment>,
     ): Boolean {
         if (historyMutationBusy()) return false
@@ -1011,7 +1023,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 draftReads.finish(ticket)
                 if (key == currentDraftKey()) _composerDraft.update { it.copy(pendingReads = draftReads.pending(key)) }
             }
-        }
+        }.invokeOnCompletion { onFinished?.invoke() }
         return true
     }
 
@@ -3332,46 +3344,23 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     // MARK: - Import / Export / Migration / Share Links / Incoming Files
 
-    fun importFromLocalFile(file: File, fromOneClickMigration: Boolean = false) {
-        if (historyMutationBusy()) return
-        if (_uiState.value.importingHistory) return
+    /** Reserve the import before any provider IO. A rejected read keeps its pending input. */
+    private fun startHistoryImport(
+        pending: HistoryInputCache.Copy? = null,
+        perform: suspend () -> Unit,
+    ): Boolean {
+        if (historyMutationBusy()) return false
+        if (_uiState.value.importingHistory) {
+            showToast("已有导入任务，请稍后再试")
+            return false
+        }
         _uiState.update { it.copy(importingHistory = true, importProgress = ImportProgress("reading")) }
         viewModelScope.launch {
             try {
                 prepareHistoryImport()
-                val studioPayload = withContext(Dispatchers.IO) {
-                    if (HistoryJsonStream.isStudioPackage(file)) {
-                        StudioPackageCodec.importProjectOrWorldbookJson(file.readText(Charsets.UTF_8))
-                    } else null
-                }
-                if (studioPayload != null) {
-                    val (chars, groups, loreMap) = writeStudio {
-                        importStudioPackage(studioPayload)
-                        readStudioSnapshot()
-                    }
-                    _creationStudioState.update { cur ->
-                        cur.copy(characters = chars, creationGroups = groups, worldbookByGroupId = loreMap)
-                    }
-                    val groupCount = studioPayload.groups.size.takeIf { it > 0 } ?: if (studioPayload.group != null) 1 else 0
-                    val parts = buildList {
-                        if (groupCount > 0) add("$groupCount 个项目")
-                        if (studioPayload.characters.isNotEmpty()) add("${studioPayload.characters.size} 位角色")
-                        if (studioPayload.worldbook.isNotEmpty()) add("${studioPayload.worldbook.size} 条世界书")
-                    }.joinToString("、")
-                    showToast("已恢复角色与世界书备份（${parts.ifEmpty { "完成" }}）")
-                    return@launch
-                }
-
-                withContext(Dispatchers.IO) {
-                    HistoryImportSource.withFile(file, appContext.cacheDir, attachmentStore, { sessions, files ->
-                        _uiState.update { it.copy(importProgress = ImportProgress("reading", sessions, files)) }
-                    }) { source ->
-                        withContext(Dispatchers.Main.immediate) { commitImportedSessions(source) }
-                    }
-                }
-                if (fromOneClickMigration) {
-                    updateSettings { it.copy(oneClickMigrationUsed = true, migrationPromptHandled = true) }
-                }
+                perform()
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: com.rankchord.nuwa.nativeapp.service.ArchiveImportUserException) {
                 logStore.record(AppLogLevel.ERROR, "import.file", ClientDiagnostics.failure(e))
                 showToast(e.userMessage)
@@ -3387,16 +3376,62 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             } finally {
                 _uiState.update { it.copy(importingHistory = false, importProgress = null) }
             }
+        }.invokeOnCompletion { pending?.close() }
+        return true
+    }
+
+    private suspend fun copyHistoryInput(uri: Uri): HistoryInputCache.Copy =
+        HistoryInputCache.copy(appContext.cacheDir) { appContext.contentResolver.openInputStream(uri) }
+
+    fun importFromUri(uri: Uri) {
+        startHistoryImport {
+            copyHistoryInput(uri).use { importHistoryFile(it.file) }
         }
     }
 
-    fun importFromUri(uri: Uri) {
-        viewModelScope.launch {
-            try {
-                val tmp = copyUriToTempFile(uri)
-                importFromLocalFile(tmp)
-            } catch (e: Exception) {
-                showToast(e.message ?: "无法读取所选导入文件")
+    fun importPendingMigration(returnedPath: String?) {
+        startHistoryImport {
+            val file = withContext(Dispatchers.IO) {
+                PendingMigrationStore.current(appContext, returnedPath)
+            }
+            checkNotNull(file) { "迁移包已更新或无法读取，请重新打开一键迁移" }
+            importHistoryFile(file)
+            updateSettings { it.copy(oneClickMigrationUsed = true, migrationPromptHandled = true) }
+            withContext(Dispatchers.IO) {
+                PendingMigrationStore.acknowledge(appContext, file)
+            }
+        }
+    }
+
+    private suspend fun importHistoryFile(file: File) {
+        val studioPayload = withContext(Dispatchers.IO) {
+            if (HistoryJsonStream.isStudioPackage(file)) {
+                StudioPackageCodec.importProjectOrWorldbookJson(file.readText(Charsets.UTF_8))
+            } else null
+        }
+        if (studioPayload != null) {
+            val (chars, groups, loreMap) = writeStudio {
+                importStudioPackage(studioPayload)
+                readStudioSnapshot()
+            }
+            _creationStudioState.update { cur ->
+                cur.copy(characters = chars, creationGroups = groups, worldbookByGroupId = loreMap)
+            }
+            val groupCount = studioPayload.groups.size.takeIf { it > 0 } ?: if (studioPayload.group != null) 1 else 0
+            val parts = buildList {
+                if (groupCount > 0) add("$groupCount 个项目")
+                if (studioPayload.characters.isNotEmpty()) add("${studioPayload.characters.size} 位角色")
+                if (studioPayload.worldbook.isNotEmpty()) add("${studioPayload.worldbook.size} 条世界书")
+            }.joinToString("、")
+            showToast("已恢复角色与世界书备份（${parts.ifEmpty { "完成" }}）")
+            return
+        }
+
+        withContext(Dispatchers.IO) {
+            HistoryImportSource.withFile(file, appContext.cacheDir, attachmentStore, { sessions, files ->
+                _uiState.update { it.copy(importProgress = ImportProgress("reading", sessions, files)) }
+            }) { source ->
+                withContext(Dispatchers.Main.immediate) { commitImportedSessions(source) }
             }
         }
     }
@@ -3423,76 +3458,87 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun handleIncomingExternalUri(uri: Uri) {
-        viewModelScope.launch {
+    private var pendingInput: HistoryInputCache.Copy? = null
+    private var incomingRead: Job? = null
+    private var receivedInitialIntent = false
+
+    /** Activity recreation shares this ViewModel. A new process can still accept the original URI. */
+    fun handleIncomingExternalUri(uri: Uri, initial: Boolean = false) {
+        if (initial && receivedInitialIntent) return
+        receivedInitialIntent = true
+        incomingRead?.cancel()
+        incomingRead = viewModelScope.launch {
+            var input: HistoryInputCache.Copy? = null
             try {
-                val cr = appContext.contentResolver
-                var name = "shared_file"
-                var size = 0L
-                cr.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { c ->
-                    if (c.moveToFirst()) {
-                        c.getString(0)?.takeIf { it.isNotBlank() }?.let { name = it }
-                        size = c.getLong(1)
-                    }
+                val (name, mime) = withContext(Dispatchers.IO) {
+                    val cr = appContext.contentResolver
+                    val display = cr.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                        if (c.moveToFirst()) c.getString(0)?.takeIf { it.isNotBlank() } else null
+                    } ?: uri.lastPathSegment?.substringAfterLast('/') ?: "shared_file"
+                    display to (cr.getType(uri) ?: AttachmentStore.mimeFromExtension(display))
                 }
-                val mime = cr.getType(uri) ?: AttachmentStore.mimeFromExtension(name)
                 val lower = name.lowercase()
-                if (lower.endsWith(".zip") || lower.endsWith(".json") || lower.endsWith(".nuwa") || mime.contains("zip") || mime.contains("json")) {
-                    val tmp = copyUriToTempFile(uri, name)
-                    val (backupSessions, zipEntries) = withContext(Dispatchers.IO) { DeepSeekArchiveCodec.detectArchiveSessionsCount(tmp) }
-                    _uiState.update {
-                        it.copy(
-                            pendingIncomingFile = IncomingFileRequest(
-                                uriString = uri.toString(),
-                                fileName = name,
-                                fileSize = if (size > 0) size else tmp.length(),
-                                mimeType = mime,
-                                detectedBackupSessions = backupSessions,
-                                detectedZipEntryCount = zipEntries,
-                                localTempPath = tmp.absolutePath,
-                            )
+                if (lower.endsWith(".zip") || lower.endsWith(".json") || lower.endsWith(".nuwa") ||
+                    mime.contains("zip") || mime.contains("json")
+                ) {
+                    val copy = copyHistoryInput(uri)
+                    input = copy
+                    val request = withContext(Dispatchers.IO) {
+                        val (sessions, entries) = DeepSeekArchiveCodec.detectArchiveSessionsCount(copy.file)
+                        IncomingFileRequest(
+                            fileName = name, fileSize = copy.file.length(), mimeType = mime,
+                            detectedBackupSessions = sessions, detectedZipEntryCount = entries,
                         )
                     }
+                    val previous = pendingInput
+                    pendingInput = copy
+                    input = null
+                    _uiState.update { it.copy(pendingIncomingFile = request) }
+                    previous?.close()
                 } else {
                     addAttachmentsFromUris(listOf(uri))
                     showToast("已添加到当前对话输入框")
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 showToast(e.message ?: "处理外部文件失败")
+            } finally {
+                input?.close()
             }
         }
     }
 
-    fun dismissPendingIncomingFile() {
-        _uiState.value.pendingIncomingFile?.localTempPath?.let { runCatching { File(it).delete() } }
+    private fun detachPendingInput() {
+        pendingInput = null
         _uiState.update { it.copy(pendingIncomingFile = null) }
     }
 
+    fun dismissPendingIncomingFile() {
+        pendingInput?.close()
+        detachPendingInput()
+    }
+
     fun acceptPendingIncomingAsImport() {
-        val req = _uiState.value.pendingIncomingFile ?: return
-        _uiState.update { it.copy(pendingIncomingFile = null) }
-        val file = req.localTempPath?.let { File(it) } ?: return
-        importFromLocalFile(file)
+        val input = pendingInput ?: return
+        if (startHistoryImport(input) { importHistoryFile(input.file) }) detachPendingInput()
     }
 
     fun acceptPendingIncomingAsChatAttachment() {
         if (historyMutationBusy()) return
         val req = _uiState.value.pendingIncomingFile ?: return
-        val file = req.localTempPath?.let { File(it) } ?: return
-        val zip = file.name.lowercase().endsWith(".zip") || req.mimeType.contains("zip")
+        val input = pendingInput ?: return
+        val file = input.file
+        val zip = req.fileName.endsWith(".zip", ignoreCase = true) || req.mimeType.contains("zip")
         val draft = _composerDraft.value
         val capacity = if (zip) minOf(15, AttachmentStore.MAX_COUNT - draft.attachments.size - draft.pendingReads) else 1
-        val accepted = readDraftFiles(capacity) { settings ->
-            try {
-                if (zip) attachmentStore.unpackZipToAttachments(file, maxCount = capacity, settings = settings)
-                else file.inputStream().use {
-                    listOf(attachmentStore.importStream(it, req.fileName, req.mimeType, file.length(), settings))
-                }
-            } finally {
-                runCatching { file.delete() }
+        val accepted = readDraftFiles(capacity, onFinished = input::close) { settings ->
+            if (zip) attachmentStore.unpackZipToAttachments(file, maxCount = capacity, settings = settings)
+            else file.inputStream().use {
+                listOf(attachmentStore.importStream(it, req.fileName, req.mimeType, file.length(), settings))
             }
         }
-        if (accepted) _uiState.update { it.copy(pendingIncomingFile = null) }
+        if (accepted) detachPendingInput()
     }
 
     private fun historyMutationBusy(): Boolean {
@@ -3688,27 +3734,12 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private suspend fun copyUriToTempFile(uri: Uri, hintName: String? = null): File = withContext(Dispatchers.IO) {
-        var name = hintName ?: "import_${System.currentTimeMillis()}.zip"
-        if (hintName == null) {
-            appContext.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
-                if (c.moveToFirst()) c.getString(0)?.takeIf { it.isNotBlank() }?.let { name = it }
-            }
-        }
-        val dir = File(appContext.cacheDir, "imports").apply { mkdirs() }
-        val safeName = name.replace(Regex("""[\\/:*?"<>|]"""), "_")
-        val out = File(dir, "${System.currentTimeMillis()}_$safeName")
-        appContext.contentResolver.openInputStream(uri)?.use { input ->
-            FileOutputStream(out).use { output -> input.copyTo(output) }
-        } ?: throw IllegalStateException("无法读取所选文件")
-        out
-    }
-
     // MARK: - Auth, Account, Balance & Updates
 
     fun completeRankChordLogin(auth: RankChordAuthResult) {
         val wasConfigured = _uiState.value.settings.hasActiveCredential
-        updateSettings {
+        val ok = accounts.update(setOf(AuthMode.RANKAI_FREE)) {
+            val sameUser = it.rcUser?.id == auth.user.id
             it.copy(
                 authMode = AuthMode.RANKAI_FREE,
                 rcAccessToken = auth.accessToken,
@@ -3716,9 +3747,14 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 rcAccessExpiresAtSec = auth.expiresAtSec,
                 rcSessionId = auth.sessionId,
                 rcUser = auth.user,
+                rcRankaiApiKey = if (sameUser) it.rcRankaiApiKey else "",
+                rcRankaiKeyId = if (sameUser) it.rcRankaiKeyId else "",
+                rcDailyQuotaMode = if (sameUser) it.rcDailyQuotaMode else "unlimited",
+                cachedBalance = null,
                 legacyFreeNoticeDismissed = true,
             )
         }
+        if (!ok) return
         _uiState.update {
             it.copy(
                 showLegacyFreeUpgrade = false,
@@ -3734,42 +3770,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun applyRefreshedAuth(auth: RankChordAuthResult) {
-        updateSettings {
-            it.copy(
-                rcAccessToken = auth.accessToken,
-                rcRefreshToken = auth.refreshToken,
-                rcAccessExpiresAtSec = auth.expiresAtSec,
-                rcSessionId = auth.sessionId.ifBlank { it.rcSessionId },
-                rcUser = auth.user,
-            )
-        }
-    }
-
-    fun clearRankChordAuthLocal() {
-        updateSettings { cur ->
-            val nextMode = when {
-                cur.dshToken.isNotBlank() -> AuthMode.DEEPSEEK_ACCOUNT
-                else -> AuthMode.API_KEY
-            }
-            cur.copy(
-                authMode = nextMode,
-                rcAccessToken = "",
-                rcRefreshToken = "",
-                rcAccessExpiresAtSec = 0L,
-                rcSessionId = "",
-                rcUser = null,
-                rcRankaiApiKey = "",
-                rcRankaiKeyId = "",
-                rcDailyQuotaMode = "unlimited",
-                cachedBalance = if (cur.authMode == AuthMode.RANKAI_FREE) null else cur.cachedBalance,
-            )
-        }
-    }
-
     fun logoutRankChordAccount() {
         val s = _uiState.value.settings
-        clearRankChordAuthLocal()
+        if (!accounts.signOutRankChord()) return
         showToast(L10n.t("rcAccountLogoutSuccess", s.locale))
         viewModelScope.launch {
             accountService.logout(s.rcAccessToken, s.rcRefreshToken, s.rcRankaiApiKey)
@@ -3777,34 +3780,37 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     suspend fun exchangeRankAIManagedKey(force: Boolean): String {
+        val request = accounts.beginRankRequest()
         val res = accountService.exchangeManagedRankAIKey(
-            settingsProvider = { _uiState.value.settings },
-            onRefreshed = { applyRefreshedAuth(it) },
-            onAuthInvalid = { clearRankChordAuthLocal() },
+            settingsProvider = request::settings,
+            onRefreshed = request::refreshed,
+            onAuthInvalid = request::invalid,
             force = force,
         )
         if (res != null) {
-            updateSettings {
+            val accepted = request.updateIfActive {
                 it.copy(
                     rcRankaiApiKey = res.apiKey,
                     rcRankaiKeyId = res.keyId,
                     rcDailyQuotaMode = res.dailyQuotaMode,
                 )
             }
-            return res.apiKey
+            if (accepted) return res.apiKey
         }
-        return _uiState.value.settings.rcRankaiApiKey.ifBlank { NuwaDefaults.RANKAI_FALLBACK_KEY }
+        return request.settings().rcRankaiApiKey.ifBlank { NuwaDefaults.RANKAI_FALLBACK_KEY }
     }
 
     suspend fun maybeRunDailyCheckin(forceToast: Boolean = false): Boolean {
-        val s = _uiState.value.settings
+        val request = accounts.beginRankRequest()
+        val s = request.settings()
         val userId = s.rcUser?.id ?: return false
         if (!s.hasPersonalRankAIKey) return false
         val today = RankChordAccountService.beijingDateString()
         if (!forceToast && prefs.getLastCheckinDate(userId) == today) return false
         val res = accountService.performDailyCheckin(s.rcRankaiApiKey) ?: return false
+        if (s.rcRankaiApiKey != request.settings().rcRankaiApiKey) return false
         if (res.mode.isNotBlank()) {
-            updateSettings { it.copy(rcDailyQuotaMode = res.mode) }
+            if (!request.updateIfActive { it.copy(rcDailyQuotaMode = res.mode) }) return false
         }
         if (res.granted || res.alreadyClaimed) {
             prefs.setLastCheckinDate(userId, res.grantDate.ifBlank { today })
@@ -3818,26 +3824,30 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         return res.granted
     }
 
-    fun completeDeepSeekPlatformLogin(token: String, label: String) {
+    fun completeDeepSeekPlatformLogin(token: String, label: String): Boolean {
         val wasConfigured = _uiState.value.settings.hasActiveCredential
-        updateSettings {
+        val saved = accounts.update(setOf(AuthMode.DEEPSEEK_ACCOUNT)) {
             it.copy(
                 authMode = AuthMode.DEEPSEEK_ACCOUNT,
                 dshToken = token,
+                cachedBalance = null,
                 dshAccountLabel = label.ifBlank { "DeepSeek API 账号" },
             )
         }
+        if (!saved) return false
         _uiState.update {
             it.copy(showMigrationPrompt = !wasConfigured && !it.settings.migrationPromptHandled && it.sessionCount == 0)
         }
         showToast("已登录 DeepSeek API 账号")
         viewModelScope.launch { refreshBalance(force = true) }
+        return true
     }
 
     fun logoutDeepSeekAccount() {
         val oldToken = _uiState.value.settings.dshToken
-        updateSettings { cur ->
+        val saved = accounts.update(setOf(AuthMode.DEEPSEEK_ACCOUNT)) { cur ->
             val nextMode = when {
+                cur.authMode != AuthMode.DEEPSEEK_ACCOUNT -> cur.authMode
                 cur.isRankChordSignedIn -> AuthMode.RANKAI_FREE
                 else -> AuthMode.API_KEY
             }
@@ -3848,14 +3858,16 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 cachedBalance = if (cur.authMode == AuthMode.DEEPSEEK_ACCOUNT) null else cur.cachedBalance,
             )
         }
+        if (!saved) return
         showToast("已退出 DeepSeek API 账号")
         viewModelScope.launch { accountService.logoutDeepSeekPlatform(oldToken) }
     }
 
     suspend fun saveAndVerifyApiKey(protocol: ApiProtocol, baseUrl: String, model: String, apiKey: String) {
+        val verification = accounts.beginApiVerification()
         aiClient.verifyApiKey(protocol, baseUrl, apiKey)
         val wasConfigured = _uiState.value.settings.hasActiveCredential
-        updateSettings {
+        val saved = verification.apply {
             it.copy(
                 authMode = AuthMode.API_KEY,
                 apiProtocol = protocol,
@@ -3865,6 +3877,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 cachedBalance = null,
             )
         }
+        check(saved) { "API 配置保存失败，请检查设备存储后重试" }
         _uiState.update {
             it.copy(showMigrationPrompt = !wasConfigured && !it.settings.migrationPromptHandled && it.sessionCount == 0)
         }
@@ -3873,7 +3886,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun switchAuthMode(mode: AuthMode) {
-        updateSettings { it.copy(authMode = mode, cachedBalance = null) }
+        if (!accounts.update { it.copy(authMode = mode, cachedBalance = null) }) return
         viewModelScope.launch { refreshBalance(force = true) }
     }
 
@@ -3881,7 +3894,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         val s = _uiState.value.settings
         stopGenerating()
         speechService.stopSpeaking()
-        updateSettings {
+        val saved = accounts.update(AuthMode.entries.toSet()) {
             it.copy(
                 authMode = AuthMode.API_KEY,
                 apiKey = "",
@@ -3898,6 +3911,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 cachedBalance = null,
             )
         }
+        if (!saved) return
         viewModelScope.launch {
             accountService.logout(s.rcAccessToken, s.rcRefreshToken, s.rcRankaiApiKey)
             accountService.logoutDeepSeekPlatform(s.dshToken)
@@ -3906,14 +3920,11 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun refreshBalance(force: Boolean = false) {
-        val now = System.currentTimeMillis()
-        if (!force && now - lastBalanceFetchMs < 15_000L) return
-        lastBalanceFetchMs = now
-        val s = _uiState.value.settings
+        val request = accounts.beginBalance(android.os.SystemClock.elapsedRealtime(), force) ?: return
         viewModelScope.launch {
-            val bal = aiClient.fetchBalance(s)
+            val bal = aiClient.fetchBalance(request.settings)
             if (bal != null) {
-                updateSettings { cur ->
+                request.updateIfLatest { cur ->
                     cur.copy(
                         cachedBalance = bal,
                         rcDailyQuotaMode = bal.dailyQuotaMode?.takeIf { it.isNotBlank() } ?: cur.rcDailyQuotaMode,
@@ -4041,9 +4052,14 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun updateSettings(transform: (AppSettings) -> AppSettings) {
-        val prev = _uiState.value.settings
-        val updated = transform(prev)
-        prefs.save(updated)
+        accounts.update(transform = transform)
+    }
+
+    private fun persistSettings(prev: AppSettings, updated: AppSettings, clear: Set<AuthMode>): Boolean {
+        if (!prefs.save(updated, clear = clear)) {
+            showToast("未能安全保存账号设置，请检查设备存储后重试")
+            return false
+        }
         _uiState.update { it.copy(settings = updated) }
         if (prev.locale != updated.locale && catalogSummaries.isNotEmpty()) {
             scheduleDrawerSnapshotRebuild(
@@ -4053,6 +4069,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 locale = updated.locale,
             )
         }
+        return true
     }
 
     fun toggleThinking() = updateSettings { it.copy(thinkingEnabled = !it.thinkingEnabled) }
@@ -5386,6 +5403,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     override fun onCleared() {
+        incomingRead?.cancel()
+        pendingInput?.close()
+        pendingInput = null
         pageJob?.cancel()
         activeSearchSignal?.cancel()
         searchBackfillJob?.cancel()

@@ -11,6 +11,8 @@ import com.rankchord.nuwa.nativeapp.data.SettingsPrefs
 import com.rankchord.nuwa.nativeapp.model.ChatMessage
 import com.rankchord.nuwa.nativeapp.model.ChatSession
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
@@ -21,6 +23,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.File
+import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
@@ -56,6 +59,35 @@ class LegacySessionRecoveryTest {
         base.deleteDatabase("$prefix.db")
         preferences.forEach { base.deleteSharedPreferences(it) }
         root.deleteRecursively()
+    }
+
+    @Test
+    fun retriesSettingsWithoutReplayingCommittedOrDeletedSessions() {
+        val prefs = isolated.getSharedPreferences("bridge-state", Context.MODE_PRIVATE)
+        fun retries() = LegacyWebViewMigrator.SessionRetries(prefs, "test")
+        val initial = retries()
+        assertTrue(initial.needsSettings)
+        assertTrue(initial.accepts("one"))
+        assertFalse(initial.finish(settingsFailed = true))
+        val justSettings = retries()
+        assertTrue(justSettings.needsSettings)
+        assertFalse(justSettings.accepts("one"))
+        assertTrue(justSettings.finish())
+        assertTrue(prefs.all.isEmpty())
+
+        val mixed = retries()
+        mixed.defer("two")
+        assertFalse(mixed.finish(settingsFailed = true))
+        val both = retries()
+        assertTrue(both.needsSettings)
+        assertFalse(both.accepts("one"))
+        assertTrue(both.accepts("two"))
+        assertFalse(both.finish())
+        val justSession = retries()
+        assertFalse(justSession.needsSettings)
+        justSession.resolved("two")
+        assertTrue(justSession.finish())
+        assertTrue(prefs.all.isEmpty())
     }
 
     private fun native(id: String) = ChatSession(
@@ -164,6 +196,60 @@ class LegacySessionRecoveryTest {
         assertTrue(retry.done.await().first)
         assertEquals(0, retry.saved.get())
         assertNull(store.loadSession("protected"))
+    }
+
+    @Test
+    fun vaultCancellationLeavesIncompleteScanRetryableAndProgressCountsOnlyArchives() = runBlocking {
+        val vault = File(isolated.filesDir, "nuwa_vault/sessions").apply { check(mkdirs()) }
+        val count = 129
+        repeat(count) { n ->
+            File(vault, "$n.json.gz.tmp").writeText("partial")
+            GZIPOutputStream(File(vault, "$n.json.gz").outputStream()).use {
+                it.write(legacy("vault-$n").toByteArray())
+            }
+        }
+        check(File(vault, "nested.json.gz").mkdir())
+        val partial = async {
+            LegacyWebViewMigrator.migrateIfNeeded(isolated, store, settings, attachments, logs) { progress ->
+                if (progress.stage == "vault" && progress.sessionsDone > 0) cancel()
+            }
+        }
+        partial.join()
+        assertTrue(partial.isCancelled)
+        assertFalse(settings.isLegacyVaultMigrated())
+        assertFalse(settings.isLegacyWebViewMigrated())
+        fun rows() = store.readableDatabase.compileStatement("SELECT count(*) FROM sessions").use {
+            it.simpleQueryForLong().toInt()
+        }
+        val committed = rows()
+        assertTrue(committed in 1 until count)
+
+        val events = mutableListOf<LegacyMigrationProgress>()
+        val result = LegacyWebViewMigrator.migrateIfNeeded(isolated, store, settings, attachments, logs) {
+            if (it.stage == "vault") events.add(it)
+        }
+        assertTrue(result.ran && !result.vaultIncomplete)
+        assertEquals(count, rows())
+        assertEquals(count - committed, result.vaultRescued)
+        assertEquals(0, result.vaultCorruptSkipped)
+        assertTrue(events.size in 2..5)
+        assertTrue(events.dropLast(1).all { it.sessionsTotal == 0 })
+        assertEquals(count, events.last().sessionsDone)
+        assertEquals(count, events.last().sessionsTotal)
+    }
+
+    @Test
+    fun unexpectedVaultDirectoryErrorMustNotMarkFreshInstallComplete() = runBlocking {
+        val vault = File(isolated.filesDir, "nuwa_vault/sessions")
+        check(vault.parentFile!!.mkdirs())
+        vault.writeText("not a directory")
+        val failure = runCatching {
+            LegacyWebViewMigrator.migrateIfNeeded(isolated, store, settings, attachments, logs)
+        }.exceptionOrNull()
+        assertTrue(failure is IOException)
+        assertFalse(settings.isLegacyVaultMigrated())
+        assertFalse(settings.isLegacyWebViewMigrated())
+        assertEquals("not a directory", vault.readText())
     }
 
     @Test

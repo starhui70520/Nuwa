@@ -3,7 +3,6 @@ package com.rankchord.nuwa.nativeapp.service
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.SharedPreferences
-import android.os.Build
 import android.util.Base64
 import android.webkit.JavascriptInterface
 import android.webkit.RenderProcessGoneDetail
@@ -17,10 +16,14 @@ import com.rankchord.nuwa.nativeapp.data.AppLogStore
 import com.rankchord.nuwa.nativeapp.data.ChatDatabase
 import com.rankchord.nuwa.nativeapp.data.SettingsPrefs
 import com.rankchord.nuwa.nativeapp.model.ChatSession
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -31,6 +34,9 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.nio.file.NoSuchFileException
+import java.nio.file.attribute.BasicFileAttributes
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -76,6 +82,7 @@ data class LegacyMigrationResult(
 object LegacyWebViewMigrator {
     private const val MIGRATE_PATH = "/__nuwa_legacy_migrate__.html"
     private const val IDLE_TIMEOUT_MS = 45_000L
+    private const val VAULT_PROGRESS_ROWS = 64
 
     /**
      * After a complete scan, retry only the records that failed to reach SQLite.
@@ -91,6 +98,7 @@ object LegacyWebViewMigrator {
         private val existingOnly = prefs?.getStringSet("$source.existing", null).orEmpty().toMutableSet()
 
         val resuming get() = previous != null
+        val needsSettings = !resuming || prefs?.getBoolean("$source.settings", false) == true
         fun accepts(key: String) = previous?.contains(key) != false
         fun canInsert(key: String) = key !in existingOnly
         fun requireExisting(key: String) { existingOnly.add(key) }
@@ -100,15 +108,19 @@ object LegacyWebViewMigrator {
             existingOnly.remove(key)
         }
 
-        fun finish(): Boolean {
-            if (prefs != null && (previous != null || pending.isNotEmpty())) {
+        fun finish(settingsFailed: Boolean = false): Boolean {
+            if (prefs != null && (previous != null || pending.isNotEmpty() || settingsFailed)) {
                 val edit = prefs.edit()
-                if (pending.isEmpty()) edit.remove(source) else edit.putStringSet(source, pending)
+                // An empty set while settings are pending means every session was committed.
+                if (pending.isEmpty() && !settingsFailed) edit.remove(source)
+                else edit.putStringSet(source, pending.toSet())
+                if (settingsFailed) edit.putBoolean("$source.settings", true)
+                else edit.remove("$source.settings")
                 if (existingOnly.isEmpty()) edit.remove("$source.existing")
                 else edit.putStringSet("$source.existing", existingOnly)
                 if (!edit.commit()) return false
             }
-            return pending.isEmpty()
+            return pending.isEmpty() && !settingsFailed
         }
     }
 
@@ -146,59 +158,63 @@ object LegacyWebViewMigrator {
             true
         }
 
-    private fun webViewDefaultDir(context: Context): File {
-        val base = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            context.applicationContext.dataDir
-        } else {
-            context.applicationContext.filesDir.parentFile ?: context.applicationContext.filesDir
-        }
-        return File(base, "app_webview/Default")
-    }
+    private fun webViewDefaultDir(context: Context): File =
+        File(context.applicationContext.dataDir, "app_webview/Default")
 
     private fun vaultSessionsDir(context: Context): File =
         File(context.applicationContext.filesDir, "nuwa_vault/sessions")
 
-    private fun hasVaultFiles(context: Context): Boolean {
-        val dir = vaultSessionsDir(context)
-        if (!dir.isDirectory) return false
-        val list = dir.listFiles() ?: return false
-        return list.any { it.isFile && it.name.endsWith(".json.gz") }
+    // A missing optional directory is normal on a fresh install. Other failures must not
+    // be taken as evidence that there is nothing to migrate.
+    private fun entriesIfPresent(directory: File) = try {
+        Files.newDirectoryStream(directory.toPath())
+    } catch (_: NoSuchFileException) {
+        null
     }
+
+    private fun hasVaultFiles(context: Context, job: Job?): Boolean =
+        entriesIfPresent(vaultSessionsDir(context))?.use { entries ->
+            entries.any { path ->
+                job?.ensureActive()
+                path.fileName.toString().endsWith(".json.gz") &&
+                    Files.readAttributes(path, BasicFileAttributes::class.java).isRegularFile
+            }
+        } == true
 
     private fun hasWebViewStorage(context: Context): Boolean {
         val wv = webViewDefaultDir(context)
-        if (!wv.isDirectory) return false
-        val idb = File(wv, "IndexedDB")
-        val ls = File(wv, "Local Storage/leveldb")
-        val hasIdb = idb.isDirectory && (idb.listFiles()?.isNotEmpty() == true)
-        val hasLs = ls.isDirectory && (ls.listFiles()?.isNotEmpty() == true)
-        return hasIdb || hasLs
+        fun populated(name: String) = entriesIfPresent(File(wv, name))?.use { it.iterator().hasNext() } == true
+        return populated("IndexedDB") || populated("Local Storage/leveldb")
     }
 
-    /** Fast (<2ms) startup check. Marks clean fresh installs as done immediately. */
-    fun needsMigration(context: Context, prefs: SettingsPrefs): Boolean {
-        if (prefs.isLegacyWebViewMigrated()) return false
-        val hasVault = hasVaultFiles(context)
+    private data class MigrationPlan(
+        val hasWv: Boolean, val hasVault: Boolean, val needWv: Boolean, val needVault: Boolean,
+    )
+
+    /** Synchronous probe for callers already on a worker thread. */
+    fun needsMigration(context: Context, prefs: SettingsPrefs): Boolean =
+        migrationPlan(context, prefs, null) != null
+
+    private fun migrationPlan(context: Context, prefs: SettingsPrefs, job: Job?): MigrationPlan? {
+        if (prefs.isLegacyWebViewMigrated()) return null
+        val hasVault = hasVaultFiles(context, job)
         val hasWv = hasWebViewStorage(context)
+        job?.ensureActive()
         if (!hasVault && !hasWv) {
-            prefs.setLegacyWebViewOriginMigrated(true)
-            prefs.setLegacyVaultMigrated(true)
-            prefs.setLegacyWebViewMigrated(true)
-            return false
+            prefs.setAllLegacyMigrationFlags(true)
+            return null
         }
         val needWv = hasWv && !prefs.isLegacyWebViewOriginMigrated()
         val needVault = hasVault && !prefs.isLegacyVaultMigrated()
         if (!needWv && !needVault) {
             prefs.setLegacyWebViewMigrated(true)
-            return false
+            return null
         }
-        return true
+        return MigrationPlan(hasWv, hasVault, needWv, needVault)
     }
 
     fun resetMigrationFlags(prefs: SettingsPrefs) {
-        prefs.setLegacyWebViewOriginMigrated(false)
-        prefs.setLegacyVaultMigrated(false)
-        prefs.setLegacyWebViewMigrated(false)
+        prefs.setAllLegacyMigrationFlags(false)
     }
 
     suspend fun migrateIfNeeded(
@@ -208,16 +224,11 @@ object LegacyWebViewMigrator {
         attachmentStore: AttachmentStore,
         logStore: AppLogStore,
         onProgress: (LegacyMigrationProgress) -> Unit = {},
-    ): LegacyMigrationResult {
-        if (!needsMigration(context, prefs)) {
-            return LegacyMigrationResult(ran = false)
-        }
-
+    ): LegacyMigrationResult = withContext(Dispatchers.IO) {
         val appCtx = context.applicationContext
-        val hasWv = hasWebViewStorage(appCtx)
-        val hasVault = hasVaultFiles(appCtx)
-        val needWv = hasWv && !prefs.isLegacyWebViewOriginMigrated()
-        val needVault = hasVault && !prefs.isLegacyVaultMigrated()
+        val job = coroutineContext.job
+        val (hasWv, hasVault, needWv, needVault) = migrationPlan(appCtx, prefs, job)
+            ?: return@withContext LegacyMigrationResult(ran = false)
         logStore.record(
             AppLogLevel.INFO,
             "legacyMigration",
@@ -228,16 +239,18 @@ object LegacyWebViewMigrator {
         // Clean up any partial `.tmp` files from an earlier crashed run & pre-index intact `legacy_<stem>.*` files!
         val migratedFileMap = ConcurrentHashMap<String, String>()
         val existingByStem = ConcurrentHashMap<String, String>()
-        withContext(Dispatchers.IO) {
-            attachmentStore.filesDirectory.listFiles()?.forEach { f ->
-                if (!f.isFile || !f.name.startsWith("legacy_")) return@forEach
-                if (f.name.endsWith(".tmp") || f.length() <= 0L) {
-                    runCatching { f.delete() }
-                    return@forEach
+        Files.newDirectoryStream(attachmentStore.filesDirectory.toPath()).use { entries ->
+            for (path in entries) {
+                job.ensureActive()
+                val name = path.fileName.toString()
+                if (!name.startsWith("legacy_")) continue
+                val attrs = Files.readAttributes(path, BasicFileAttributes::class.java)
+                if (!attrs.isRegularFile) continue
+                if (name.endsWith(".tmp") || attrs.size() <= 0L) {
+                    runCatching { Files.deleteIfExists(path) }
+                    continue
                 }
-                val noPrefix = f.name.removePrefix("legacy_")
-                val stem = noPrefix.substringBeforeLast('.', noPrefix)
-                existingByStem[stem] = f.name
+                existingByStem[name.removePrefix("legacy_").substringBeforeLast('.')] = name
             }
         }
 
@@ -250,7 +263,7 @@ object LegacyWebViewMigrator {
         var webViewSucceeded = !needWv
 
         if (needWv) {
-            val origins = resolveOriginsToProbe(appCtx)
+            val origins = resolveOriginsToProbe(appCtx, job)
             var allOriginsOk = true
             for (origin in origins) {
                 val res = extractFromWebViewOrigin(
@@ -292,24 +305,23 @@ object LegacyWebViewMigrator {
                     sessionsDone = sessionsMigrated.get(),
                 )
             )
-            val vaultOutcome = withContext(Dispatchers.IO) {
-                runCatching {
-                    migrateFromSessionVault(
-                        context = appCtx,
-                        db = db,
-                        migratedFileMap = migratedFileMap,
-                        existingByStem = existingByStem,
-                        logStore = logStore,
-                    ) { done, total ->
-                        onProgress(
-                            LegacyMigrationProgress(
-                                stage = "vault",
-                                filesDone = filesMigrated.get(),
-                                sessionsDone = sessionsMigrated.get() + done,
-                                sessionsTotal = sessionsMigrated.get() + total,
-                            )
+            val vaultOutcome = runCatching {
+                migrateFromSessionVault(
+                    context = appCtx,
+                    job = job,
+                    db = db,
+                    migratedFileMap = migratedFileMap,
+                    existingByStem = existingByStem,
+                    logStore = logStore,
+                ) { done, total ->
+                    onProgress(
+                        LegacyMigrationProgress(
+                            stage = "vault",
+                            filesDone = filesMigrated.get(),
+                            sessionsDone = sessionsMigrated.get() + done,
+                            sessionsTotal = if (total == 0) 0 else sessionsMigrated.get() + total,
                         )
-                    }
+                    )
                 }
             }
             vaultOutcome.onSuccess { result ->
@@ -318,6 +330,7 @@ object LegacyWebViewMigrator {
                 sessionsFailed.addAndGet(result.deferred)
                 vaultSucceeded = result.complete
             }.onFailure { e ->
+                if (e is CancellationException) throw e
                 vaultSucceeded = false
                 logStore.record(AppLogLevel.ERROR, "legacyMigration.vault", e.message ?: "vault sweep failed")
             }
@@ -341,7 +354,7 @@ object LegacyWebViewMigrator {
                 "sessionsFailed=${sessionsFailed.get()} vaultRescued=$vaultRescued " +
                 "vaultCorrupt=$vaultCorruptSkipped webViewOk=$webViewSucceeded allDone=$allRequiredDone err=$webViewError",
         )
-        return LegacyMigrationResult(
+        LegacyMigrationResult(
             ran = true,
             settingsImported = settingsImported,
             filesMigrated = filesMigrated.get(),
@@ -356,24 +369,23 @@ object LegacyWebViewMigrator {
         )
     }
 
-    private fun resolveOriginsToProbe(context: Context): List<String> {
-        val idbDir = File(webViewDefaultDir(context), "IndexedDB")
-        val origins = LinkedHashSet<String>()
-        if (idbDir.isDirectory) {
-            val names = idbDir.list()?.toSet().orEmpty()
-            // Capacitor 8 default origin (`https://localhost`) first
-            if (names.any { it.startsWith("https_localhost_") }) {
-                origins.add("https://localhost")
-            }
-            // Older Capacitor versions defaulted to `http://localhost`
-            if (names.any { it.startsWith("http_localhost_") }) {
-                origins.add("http://localhost")
+    private fun resolveOriginsToProbe(context: Context, job: Job): List<String> {
+        var https = false
+        var http = false
+        entriesIfPresent(File(webViewDefaultDir(context), "IndexedDB"))?.use { entries ->
+            for (path in entries) {
+                job.ensureActive()
+                val name = path.fileName.toString()
+                if (name.startsWith("https_localhost_")) https = true
+                if (name.startsWith("http_localhost_")) http = true
+                if (https && http) break
             }
         }
-        if (origins.isEmpty()) {
-            origins.add("https://localhost")
+        // Capacitor 8 default first, even if the older origin appeared first on disk.
+        return buildList {
+            if (https || !http) add("https://localhost")
+            if (http) add("http://localhost")
         }
-        return origins.toList()
     }
 
     private data class OriginExtractResult(
@@ -408,6 +420,7 @@ object LegacyWebViewMigrator {
         private val totalFilesHint = AtomicInteger(0)
         private val totalSessionsHint = AtomicInteger(0)
         private var sessionsExamined = 0
+        private var settingsFailed = false
         private val openFileStreams = HashMap<String, Pair<File, FileOutputStream>>()
         private val failedFileIds = HashSet<String>()
         private val fileMetaMime = HashMap<String, String>()
@@ -470,7 +483,7 @@ object LegacyWebViewMigrator {
         @JavascriptInterface
         fun onLocalStorage(jsonStr: String) {
             touch()
-            if (retries.resuming) return
+            if (!retries.needsSettings) return
             synchronized(lock) {
                 runCatching {
                     val obj = JSONObject(jsonStr)
@@ -484,13 +497,14 @@ object LegacyWebViewMigrator {
                         val cur = prefs.load()
                         val (merged, changed) = LegacyWebViewCodec.mergeLegacySettings(cur, map)
                         if (changed) {
-                            prefs.save(merged, sync = true)
+                            check(prefs.save(merged, sync = true)) { "Settings migration deferred" }
                             settingsImportedFlag.set(true)
                         }
                         onProgress(LegacyMigrationProgress(stage = "settings"))
                     }
                 }.onFailure { e ->
-                    logStore.record(AppLogLevel.WARN, "legacyMigration.ls", e.message ?: "ls parse err")
+                    settingsFailed = true
+                    logStore.record(AppLogLevel.WARN, "legacyMigration.ls", "Settings migration deferred")
                 }
             }
         }
@@ -699,7 +713,7 @@ object LegacyWebViewMigrator {
         @JavascriptInterface
         fun onOriginDone() {
             touch()
-            val complete = synchronized(lock) { retries.finish() }
+            val complete = synchronized(lock) { retries.finish(settingsFailed) }
             if (complete) doneSignal.complete(true to null)
             else doneSignal.complete(false to "Session migration deferred")
         }
@@ -829,6 +843,7 @@ object LegacyWebViewMigrator {
 
     private fun migrateFromSessionVault(
         context: Context,
+        job: Job,
         db: ChatDatabase,
         migratedFileMap: ConcurrentHashMap<String, String>,
         existingByStem: ConcurrentHashMap<String, String>,
@@ -837,9 +852,6 @@ object LegacyWebViewMigrator {
     ): VaultOutcome {
         val dir = vaultSessionsDir(context)
         val retries = sessionRetries(context, "vault")
-        val gzFiles = if (!dir.exists()) emptyList() else checkNotNull(dir.listFiles()).filter {
-            it.isFile && it.name.endsWith(".json.gz") && retries.accepts(it.name)
-        }
 
         val lookup = object : AbstractMap<String, String>() {
             override val entries: Set<Map.Entry<String, String>> get() = emptySet()
@@ -853,38 +865,49 @@ object LegacyWebViewMigrator {
         var rescued = 0
         var corruptSkipped = 0
         var deferred = 0
-        gzFiles.forEachIndexed { idx, file ->
-            runCatching {
-                val rawJson = readGzipUtf8(file)
-                if (rawJson.isNullOrBlank()) {
-                    corruptSkipped += 1
-                    logStore.record(AppLogLevel.WARN, "legacyMigration.vault", "${file.name}: unreadable or empty gzip")
-                    return@runCatching
+        var examined = 0
+        Files.newDirectoryStream(dir.toPath()).use { entries ->
+            for (path in entries) {
+                job.ensureActive()
+                val name = path.fileName.toString()
+                if (!name.endsWith(".json.gz") || !retries.accepts(name)) continue
+                try {
+                    if (!Files.readAttributes(path, BasicFileAttributes::class.java).isRegularFile) continue
+                    val rawJson = readGzipUtf8(path.toFile(), job)
+                    val converted = if (rawJson.isNullOrBlank()) null else candidate(rawJson, lookup)
+                    job.ensureActive()
+                    if (converted == null) {
+                        corruptSkipped++
+                        val reason = if (rawJson.isNullOrBlank()) "unreadable or empty gzip" else "invalid session json"
+                        logStore.record(AppLogLevel.WARN, "legacyMigration.vault", "$name: $reason")
+                    } else {
+                        if (mergeLegacySession(db, converted, retries, name)) rescued++
+                        retries.resolved(name)
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    retries.defer(name)
+                    deferred++
+                    logStore.record(AppLogLevel.WARN, "legacyMigration.vault", "Deferred migration: " + e.javaClass.simpleName)
                 }
-                val converted = candidate(rawJson, lookup)
-                if (converted == null) {
-                    corruptSkipped += 1
-                    logStore.record(AppLogLevel.WARN, "legacyMigration.vault", "${file.name}: invalid session json")
-                    return@runCatching
-                }
-                if (mergeLegacySession(db, converted, retries, file.name)) rescued++
-                retries.resolved(file.name)
-            }.onFailure { e ->
-                retries.defer(file.name)
-                deferred++
-                logStore.record(AppLogLevel.WARN, "legacyMigration.vault", "Deferred migration: " + e.javaClass.simpleName)
+                // The total is unknown until the stream ends. Avoid a second directory walk.
+                examined++
+                if (examined % VAULT_PROGRESS_ROWS == 0) onProgress(examined, 0)
             }
-            onProgress(idx + 1, gzFiles.size)
         }
+        if (examined > 0) onProgress(examined, examined)
+        job.ensureActive()
         return VaultOutcome(rescued, corruptSkipped, deferred, retries.finish())
     }
 
-    private fun readGzipUtf8(file: File): String? = try {
+    private fun readGzipUtf8(file: File, job: Job): String? = try {
         FileInputStream(file).use { fis ->
             GZIPInputStream(fis, 8192).use { gz ->
                 val out = ByteArrayOutputStream()
                 val buf = ByteArray(16_384)
                 while (true) {
+                    job.ensureActive()
                     val n = gz.read(buf)
                     if (n <= 0) break
                     out.write(buf, 0, n)

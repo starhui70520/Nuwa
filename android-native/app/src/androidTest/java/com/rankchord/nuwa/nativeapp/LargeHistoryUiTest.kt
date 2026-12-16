@@ -214,13 +214,20 @@ class LargeHistoryUiTest {
         )
         val start = clock
         val activity = runner.startActivitySync(intent) as MainActivity
+        val frames = HistoryFrameSampler()
+        var attached = false
         try {
-            runner.runOnMainSync { model = ViewModelProvider(activity)[ChatViewModel::class.java] }
+            runner.runOnMainSync {
+                model = ViewModelProvider(activity)[ChatViewModel::class.java]
+                frames.start(activity.window)
+                attached = true
+            }
             await("cold history", 90_000) {
                 val state = model.uiState.value
                 state.historyLoadFailed || (state.historyLoaded && model.drawerState.value.totalSessionCount > 0)
             }
             val historyMs = clock - start
+            frames.samplePressure()
             val state = model.uiState.value
             assertTrue("History failed to open", state.historyLoaded && !state.historyLoadFailed)
             assertEquals(size, state.sessionCount)
@@ -250,6 +257,14 @@ class LargeHistoryUiTest {
             assertEquals(second, page("下一页", "Next", true))
             assertEquals(first, page("返回最新", "Latest", false))
 
+            frames.samplePressure()
+            // Optional deterministic test for devices that already report foreground
+            // critical pressure and reject an equivalent am send-trim-memory command.
+            if (args.getString("trim") == "critical") {
+                @Suppress("DEPRECATION")
+                runner.runOnMainSync { activity.onTrimMemory(android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL) }
+                report("stage=uiTrim level=15 source=callback")
+            }
             search(TITLE, "scale-41", "$TITLE 第41 卷")
             val body = search(BODY, "scale-1", "$BODY 记录1")
             val rounds = if (shape == "pairs") 1 else 50
@@ -280,8 +295,16 @@ class LargeHistoryUiTest {
             val memory = Debug.MemoryInfo().also { Debug.getMemoryInfo(it) }
             report("stage=uiJump target=$target messages=" + session.messages.size +
                 " consumedMs=$consumedMs visibleMs=$visibleMs pssKiB=" + memory.totalPss)
+            frames.samplePressure()
         } finally {
-            runner.runOnMainSync { activity.finish() }
+            runner.runOnMainSync {
+                try {
+                    if (attached) frames.detach(activity.window)
+                } finally {
+                    activity.finish()
+                }
+            }
+            if (attached) report(frames.summary())
         }
     }
 }

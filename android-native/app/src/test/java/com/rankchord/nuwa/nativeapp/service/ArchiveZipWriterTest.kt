@@ -56,6 +56,40 @@ class ArchiveZipWriterTest {
     }
 
     @Test
+    fun recoveredLayoutMatchesTheDirectoryWhenTheLastEntryDeterminesTheRoot() {
+        val cache = temp.newFolder()
+        fun checkLayout(prefix: String, count: Int, vararg names: String) {
+            val damaged = temp.newFile()
+            val rebuilt = temp.newFile()
+            ArchiveZipWriter.writeTo(damaged.outputStream(), cache) { zip ->
+                for (name in names) zip.write(ZipEntry(name)) { it.write("[]".toByteArray()) }
+                zip.write(ZipEntry("chat_sessions/a_files/.DS_Store")) { it.write(1) }
+            }
+            RandomAccessFile(damaged, "rw").use { it.setLength(it.length() - 22) }
+            val saved = IncompleteHistoryZip.recover(damaged, rebuilt, cache) {}
+            assertEquals(prefix, saved.prefix)
+            assertEquals(count, saved.sessions)
+            assertEquals(names.size, saved.files)
+            ZipFile(rebuilt).use { zip ->
+                val read = DeepSeekArchiveCodec.inspectZip(zip)
+                assertEquals(read.copy(legacy = null, index = null), saved.copy(legacy = null, index = null))
+                for ((expected, actual) in listOf(read.legacy to saved.legacy, read.index to saved.index)) {
+                    assertEquals(expected?.name, actual?.name)
+                    assertEquals(expected?.size, actual?.size)
+                    assertEquals(expected?.crc, actual?.crc)
+                    if (actual != null) assertArrayEquals("[]".toByteArray(), zip.getInputStream(actual).use { it.readBytes() })
+                }
+            }
+            assertTrue(cache.listFiles()!!.isEmpty())
+        }
+        checkLayout("", 2, "chat_sessions/a.json", "chat_sessions/b.json")
+        checkLayout("chat_sessions/", 1, "chat_sessions/chat_session_index.json", "chat_sessions/chat_sessions/a.json")
+        checkLayout("chat_sessions/", 0, "chat_sessions/notes.json", "chat_sessions/conversations.json")
+        checkLayout("", 1, "folder/chat_sessions/a.json", "chat_sessions/b.json")
+        checkLayout("备份/", 1, "备份/manifest.json", "备份/chat_sessions/a.json", "备份/chat_session_index.json")
+    }
+
+    @Test
     fun duplicatePathsAreRejectedEvenInDifferentSpilledRuns() {
         val cache = temp.newFolder()
         for (count in listOf(3_000, 20_000, 35_000)) {

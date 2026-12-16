@@ -1,6 +1,7 @@
 package com.rankchord.nuwa.nativeapp.platform;
 
 import android.annotation.SuppressLint;
+import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.res.ColorStateList;
@@ -9,13 +10,11 @@ import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
-import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.text.TextUtils;
-import android.util.Base64;
-import android.util.Log;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
@@ -23,7 +22,6 @@ import android.view.ViewGroup;
 import android.webkit.CookieManager;
 import android.webkit.DownloadListener;
 import android.webkit.JavascriptInterface;
-import android.webkit.URLUtil;
 import android.webkit.WebChromeClient;
 import android.webkit.WebSettings;
 import android.webkit.WebStorage;
@@ -42,18 +40,21 @@ import androidx.core.view.WindowInsetsCompat;
 import androidx.core.view.WindowInsetsControllerCompat;
 
 import java.io.File;
-import java.io.FileOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.util.Locale;
+import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
 
 public class MigrationWebViewActivity extends ComponentActivity {
-    private static final String TAG = "DSAPP_MIGRATION";
-    public static final String PREFS_NAME = "dsapp_migration";
-    public static final String KEY_PENDING_PATH = "pending_path";
-    public static final String KEY_PENDING_NAME = "pending_name";
+    public static final String PREFS_NAME = PendingMigrationStore.PREFS_NAME;
+    public static final String KEY_PENDING_PATH = PendingMigrationStore.KEY_PENDING_PATH;
+    public static final String KEY_PENDING_NAME = PendingMigrationStore.KEY_PENDING_NAME;
     public static final String EXTRA_FILE_PATH = "filePath";
     public static final String EXTRA_FILE_NAME = "fileName";
     public static final String EXTRA_CLEAR_SESSION = "clear_session";
@@ -64,6 +65,11 @@ public class MigrationWebViewActivity extends ComponentActivity {
     private TextView guideView;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
+    private final MigrationJsBridge bridge = new MigrationJsBridge();
+    private PendingMigrationStore store;
+    private Future<?> transfer;
+    private boolean downloading;
+    private boolean checkingPending = true;
     private volatile boolean completed = false;
     private volatile boolean autoExportTriggered = false;
     private volatile boolean pendingStorageClear = false;
@@ -314,7 +320,7 @@ public class MigrationWebViewActivity extends ComponentActivity {
         cookieManager.setAcceptCookie(true);
         cookieManager.setAcceptThirdPartyCookies(webView, true);
 
-        webView.addJavascriptInterface(new MigrationJsBridge(), "AndroidMigrationBridge");
+        webView.addJavascriptInterface(bridge, "AndroidMigrationBridge");
         webView.setWebViewClient(new WebViewClient() {
             @Override
             public void onPageFinished(WebView view, String url) {
@@ -377,6 +383,41 @@ public class MigrationWebViewActivity extends ComponentActivity {
         });
         boolean clearSession = getIntent().getBooleanExtra(EXTRA_CLEAR_SESSION, false);
         forceReExport = getIntent().getBooleanExtra(EXTRA_FORCE_RE_EXPORT, false);
+        store = PendingMigrationStore.open(getApplicationContext());
+        executor.execute(() -> {
+            try {
+                File pending = store.current(null);
+                runOnUiThread(() -> {
+                    if (completed || isFinishing()) return;
+                    checkingPending = false;
+                    if (pending == null || clearSession || forceReExport) {
+                        startExport(clearSession);
+                    } else {
+                        // Only a user-initiated migration can reuse a package. Do not contact
+                        // DeepSeek or start an automatic export before the user has chosen.
+                        new AlertDialog.Builder(this)
+                            .setTitle(isEn ? "Use the saved export?" : "使用本机已有的迁移包？")
+                            .setMessage(isEn
+                                ? "This export may belong to a different DeepSeek account. You can import it offline or download another copy."
+                                : "上次保存的迁移包可能来自其他 DeepSeek 账号。可以离线导入，也可以重新下载。")
+                            .setPositiveButton(isEn ? "Import saved" : "导入已有包", (dialog, which) -> finishWithFile(pending))
+                            .setNegativeButton(isEn ? "Download again" : "重新下载", (dialog, which) -> startExport(false))
+                            .setNeutralButton(isEn ? "Cancel" : "取消", (dialog, which) -> finish())
+                            .setOnCancelListener(dialog -> finish())
+                            .show();
+                    }
+                });
+            } catch (IOException | RuntimeException e) {
+                runOnUiThread(() -> {
+                    if (completed || isFinishing()) return;
+                    Toast.makeText(this, "无法读取本机迁移包，请检查存储空间后重试", Toast.LENGTH_LONG).show();
+                    finish();
+                });
+            }
+        });
+    }
+
+    private void startExport(boolean clearSession) {
         if (clearSession) {
             guideView.setText("已清除上次登录状态，请登录要导入的 DeepSeek 账号");
             clearDeepSeekSession(() -> {
@@ -392,7 +433,7 @@ public class MigrationWebViewActivity extends ComponentActivity {
     }
 
     private void switchAccount() {
-        if (webView == null || completed) {
+        if (webView == null || completed || checkingPending || downloading) {
             return;
         }
         autoExportTriggered = false;
@@ -443,7 +484,7 @@ public class MigrationWebViewActivity extends ComponentActivity {
     }
 
     private void runAutoExportScript(boolean manualTrigger) {
-        if (webView == null || completed) {
+        if (webView == null || completed || checkingPending || downloading) {
             return;
         }
         if (manualTrigger) {
@@ -536,7 +577,6 @@ public class MigrationWebViewActivity extends ComponentActivity {
             + "    }"
             + "    var confirmBtn = findVisibleByText([/^(确认重新导出|确认导出|确认|确定|Confirm)$/i], true);"
             + "    if (confirmBtn && triggerClick(confirmBtn)) {"
-            + "      window.AndroidMigrationBridge.onStep('Clicked Confirm');"
             + "      return;"
             + "    }"
             + "    if (lastSection === 'data' || findVisibleByText([/导出所有历史对话|Export all/i], true)) {"
@@ -546,7 +586,6 @@ public class MigrationWebViewActivity extends ComponentActivity {
             + "          reExportPhase = 'wait_start';"
             + "          reExportWaitTicks = 0;"
             + "          exportClicked = true;"
-            + "          window.AndroidMigrationBridge.onStep('Clicked Re-export');"
             + "          window.AndroidMigrationBridge.onWaitingExport();"
             + "          return;"
             + "        }"
@@ -566,7 +605,6 @@ public class MigrationWebViewActivity extends ComponentActivity {
             + "      }"
             + "      var dlBtn = findVisibleByText([/^(下载|Download)$/i], true);"
             + "      if (dlBtn && triggerClick(dlBtn)) {"
-            + "        window.AndroidMigrationBridge.onStep('Clicked Download');"
             + "        clearInterval(timer);"
             + "        window.__dsappAutoExportTimer = null;"
             + "        window.__dsappAutoExportRunning = false;"
@@ -576,7 +614,6 @@ public class MigrationWebViewActivity extends ComponentActivity {
             + "        var expBtn = findVisibleByText([/^(导出数据|导出|Export Data|Export)$/i], true);"
             + "        if (expBtn && triggerClick(expBtn)) {"
             + "          exportClicked = true;"
-            + "          window.AndroidMigrationBridge.onStep('Clicked Export');"
             + "          window.AndroidMigrationBridge.onWaitingExport();"
             + "          return;"
             + "        }"
@@ -587,13 +624,11 @@ public class MigrationWebViewActivity extends ComponentActivity {
             + "      var dataTab = findVisibleByText([/^(数据管理|Data Controls|Data management|Data)$/i], true);"
             + "      if (dataTab && triggerClick(dataTab)) {"
             + "        lastSection = 'data';"
-            + "        window.AndroidMigrationBridge.onStep('Clicked Data tab');"
             + "        return;"
             + "      }"
             + "    }"
             + "    var settingsItem = findVisibleByText([/^(系统设置|Settings)$/i], true);"
             + "    if (settingsItem && triggerClick(settingsItem)) {"
-            + "      window.AndroidMigrationBridge.onStep('Clicked System Settings');"
             + "      return;"
             + "    }"
             + "    if (findVisibleByText([/^(开启新对话|New chat)$/i], true)) {"
@@ -601,7 +636,6 @@ public class MigrationWebViewActivity extends ComponentActivity {
             + "        if (clickProfileBar()) {"
             + "          lastAction = 'profile';"
             + "          lastActionTick = ticks;"
-            + "          window.AndroidMigrationBridge.onStep('Clicked Profile bar');"
             + "        }"
             + "      }"
             + "      return;"
@@ -610,12 +644,9 @@ public class MigrationWebViewActivity extends ComponentActivity {
             + "      if (clickHamburger()) {"
             + "        lastAction = 'hamburger';"
             + "        lastActionTick = ticks;"
-            + "        window.AndroidMigrationBridge.onStep('Clicked Hamburger');"
             + "      }"
             + "    }"
-            + "  } catch (err) {"
-            + "    window.AndroidMigrationBridge.onStep('ERR: ' + err);"
-            + "  }"
+            + "  } catch (err) {}"
             + "}, 700);"
             + "window.__dsappAutoExportTimer = timer;"
             + "})();";
@@ -628,491 +659,277 @@ public class MigrationWebViewActivity extends ComponentActivity {
 
     private class ExportDownloadListener implements DownloadListener {
         @Override
-        public void onDownloadStart(
-            String url,
-            String userAgent,
-            String contentDisposition,
-            String mimetype,
-            long contentLength
-        ) {
-            String guessedName = URLUtil.guessFileName(url, contentDisposition, mimetype);
-            final String fileName = guessedName != null && guessedName.toLowerCase().endsWith(".zip")
-                ? guessedName
-                : "deepseek_data.zip";
-
-            runOnUiThread(() ->
-                Toast.makeText(MigrationWebViewActivity.this, "正在接管导出文件，请稍候...", Toast.LENGTH_SHORT).show()
-            );
-
-            if (url != null && url.startsWith("blob:")) {
-                String safeUrl = Uri.encode(url);
-                // 512KB chunked Blob.slice streaming (1:1 iOS MigrationWebViewController) — constant <2MB peak RAM even on 500MB+ exports!
-                String js = "(function(){"
-                    + "fetch(decodeURIComponent('" + safeUrl + "'))"
-                    + ".then(function(r){return r.blob();})"
-                    + ".then(function(b){"
-                    + "  var CHUNK=524288, total=b.size||0, offset=0, fileName=" + org.json.JSONObject.quote(fileName) + ";"
-                    + "  window.AndroidMigrationBridge.onBlobStart(fileName, total);"
-                    + "  function next(){"
-                    + "    if(offset>=total){ window.AndroidMigrationBridge.onBlobEnd(fileName); return; }"
-                    + "    var end=Math.min(offset+CHUNK, total);"
-                    + "    var rd=new FileReader();"
-                    + "    rd.onload=function(){"
-                    + "      var s=rd.result||'';"
-                    + "      var i=s.indexOf(',');"
-                    + "      var b64=i>=0?s.slice(i+1):s;"
-                    + "      offset=end;"
-                    + "      window.AndroidMigrationBridge.onBlobChunk(b64, offset, total);"
-                    + "      setTimeout(next, 0);"
-                    + "    };"
-                    + "    rd.onerror=function(e){ window.AndroidMigrationBridge.onBlobError(String(e)); };"
-                    + "    rd.readAsDataURL(b.slice(offset, end));"
-                    + "  }"
-                    + "  next();"
-                    + "})"
-                    + ".catch(function(e){window.AndroidMigrationBridge.onBlobError(String(e));});"
-                    + "})();";
-                webView.evaluateJavascript(js, null);
+        public void onDownloadStart(String url, String userAgent, String disposition, String type, long length) {
+            if (completed || checkingPending || downloading || url == null || webView == null) return;
+            downloading = true;
+            guideView.setText("正在接收导出包...");
+            if (!url.startsWith("blob:")) {
+                transfer = executor.submit(() -> downloadHttpFile(url, userAgent));
                 return;
             }
 
-            executor.execute(() -> downloadHttpFile(url, userAgent, fileName));
+            // Each synchronous bridge call must finish its disk write before JS reads the next slice.
+            // A token prevents callbacks from a previous page/transfer from closing the current one.
+            bridge.token = UUID.randomUUID().toString();
+            mainHandler.postDelayed(blobTimeout, 90000);
+            String js = "(function(){"
+                + "var bridge=window.AndroidMigrationBridge,id='" + bridge.token + "';"
+                + "function fail(){bridge.onBlobError(id);}"
+                + "fetch(" + org.json.JSONObject.quote(url) + ").then(function(r){return r.blob();})"
+                + ".then(function(b){"
+                + "  var total=b.size, offset=0;"
+                + "  if(!bridge.onBlobStart(id,total)){fail();return;}"
+                + "  function next(){"
+                + "    try{"
+                + "      if(offset===total){bridge.onBlobEnd(id);return;}"
+                + "      var end=Math.min(offset+" + PendingMigrationStore.BLOB_BYTES + ",total);"
+                + "      var rd=new FileReader();"
+                + "      rd.onload=function(){"
+                + "        var s=rd.result||'',i=s.indexOf(',');"
+                + "        if(i<0||!bridge.onBlobChunk(id,s.slice(i+1),end)){fail();return;}"
+                + "        offset=end;setTimeout(next,0);"
+                + "      };"
+                + "      rd.onerror=rd.onabort=fail;"
+                + "      rd.readAsDataURL(b.slice(offset,end));"
+                + "    }catch(e){fail();}"
+                + "  }"
+                + "  next();"
+                + "}).catch(fail);"
+                + "})();";
+            webView.evaluateJavascript(js, null);
         }
     }
 
-    private void downloadHttpFile(String urlStr, String userAgent, String fileName) {
-        final int maxAttempts = 3;
-        File partFile = new File(getFilesDir(), "pending_migration.zip.part");
-        File outFile = new File(getFilesDir(), "pending_migration.zip");
-        //noinspection ResultOfMethodCallIgnored
-        partFile.delete();
-
-        Exception lastError = null;
-        for (int attempt = 1; attempt <= maxAttempts; attempt++) {
-            HttpURLConnection conn = null;
-            try {
-                String currentUrl = urlStr;
-                int redirects = 0;
-                int code = 0;
-                long existingBytes = partFile.exists() ? partFile.length() : 0L;
-
-                while (true) {
-                    URL url = new URL(currentUrl);
-                    conn = (HttpURLConnection) url.openConnection();
-                    conn.setInstanceFollowRedirects(false);
-                    conn.setConnectTimeout(20000);
-                    conn.setReadTimeout(60000);
-                    String host = url.getHost() != null ? url.getHost().toLowerCase() : "";
-                    if (host.endsWith("deepseek.com")) {
-                        String cookies = CookieManager.getInstance().getCookie(currentUrl);
-                        if (cookies != null && !cookies.isEmpty()) {
-                            conn.setRequestProperty("Cookie", cookies);
-                        }
-                        conn.setRequestProperty("Referer", TARGET_URL);
-                    }
-                    if (userAgent != null && !userAgent.isEmpty()) {
-                        conn.setRequestProperty("User-Agent", userAgent);
-                    }
-                    if (existingBytes > 0) {
-                        conn.setRequestProperty("Range", "bytes=" + existingBytes + "-");
-                    }
-                    conn.connect();
-                    code = conn.getResponseCode();
-                    if (code == HttpURLConnection.HTTP_MOVED_TEMP
-                        || code == HttpURLConnection.HTTP_MOVED_PERM
-                        || code == HttpURLConnection.HTTP_SEE_OTHER
-                        || code == 307
-                        || code == 308) {
-                        String location = conn.getHeaderField("Location");
-                        conn.disconnect();
-                        conn = null;
-                        if (location == null || location.isEmpty() || redirects >= 5) {
-                            throw new RuntimeException("HTTP " + code);
-                        }
-                        currentUrl = new URL(url, location).toString();
-                        redirects++;
-                        continue;
-                    }
+    private void downloadHttpFile(String url, String userAgent) {
+        try (PendingMigrationStore.Download download = store.begin()) {
+            long expected = -1;
+            for (int attempt = 1; ; attempt++) {
+                PendingMigrationStore.checkActive();
+                try {
+                    expected = receiveHttp(download, url, userAgent);
                     break;
+                } catch (IOException e) {
+                    if (attempt >= 3 || download.failed()) throw e;
+                    PendingMigrationStore.checkActive();
+                    runOnUiThread(() -> guideView.setText("网络波动，正在重试下载..."));
+                    Thread.sleep(1000L * attempt);
                 }
+            }
+            verifyAndFinish(download, expected);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (IOException | RuntimeException e) {
+            transferFailed();
+        }
+    }
 
-                if (code == 416 && existingBytes > 0) {
-                    // Range 越界，从头重新下载
-                    //noinspection ResultOfMethodCallIgnored
-                    partFile.delete();
+    private long receiveHttp(PendingMigrationStore.Download download, String source, String userAgent)
+            throws IOException {
+        URL url = new URL(source);
+        for (int redirects = 0; redirects <= 5; redirects++) {
+            PendingMigrationStore.checkActive();
+            if (!"https".equalsIgnoreCase(url.getProtocol())) throw new IOException("Unsupported download URL");
+            HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+            try {
+                conn.setInstanceFollowRedirects(false);
+                conn.setConnectTimeout(20000);
+                conn.setReadTimeout(60000);
+                conn.setRequestProperty("Accept-Encoding", "identity");
+                String host = url.getHost().toLowerCase(Locale.ROOT);
+                if (host.equals("deepseek.com") || host.endsWith(".deepseek.com")) {
+                    String cookies = CookieManager.getInstance().getCookie(url.toString());
+                    if (!TextUtils.isEmpty(cookies)) conn.setRequestProperty("Cookie", cookies);
+                    conn.setRequestProperty("Referer", TARGET_URL);
+                }
+                if (!TextUtils.isEmpty(userAgent)) conn.setRequestProperty("User-Agent", userAgent);
+                if (download.ifRange() != null) {
+                    conn.setRequestProperty("Range", "bytes=" + download.size() + "-");
+                    conn.setRequestProperty("If-Range", download.ifRange());
+                }
+                int code = conn.getResponseCode();
+                if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                    String location = conn.getHeaderField("Location");
+                    if (TextUtils.isEmpty(location)) throw new IOException("Missing redirect");
+                    url = new URL(url, location);
                     continue;
                 }
 
-                if (code < 200 || code >= 300) {
-                    throw new RuntimeException("HTTP " + code);
-                }
-
-                boolean append = (code == HttpURLConnection.HTTP_PARTIAL && existingBytes > 0);
-                if (!append) {
-                    existingBytes = 0L;
-                }
-                long contentLen = conn.getContentLengthLong();
-                long totalExpected = contentLen > 0 ? existingBytes + contentLen : -1L;
-
-                long downloaded = existingBytes;
-                long lastUiUpdate = 0L;
-                try (InputStream in = conn.getInputStream();
-                     FileOutputStream out = new FileOutputStream(partFile, append)) {
-                    byte[] buf = new byte[16384];
-                    int len;
-                    while ((len = in.read(buf)) != -1) {
-                        out.write(buf, 0, len);
-                        downloaded += len;
-                        long now = System.currentTimeMillis();
-                        if (now - lastUiUpdate >= 350) {
-                            lastUiUpdate = now;
-                            final long cur = downloaded;
-                            final long tot = totalExpected;
-                            runOnUiThread(() -> {
-                                if (guideView == null) return;
-                                if (tot > 0) {
-                                    int pct = (int) Math.min(99, (cur * 100L) / tot);
-                                    guideView.setText(String.format(
-                                        java.util.Locale.US,
-                                        "正在下载导出包 %d%% (%.1f/%.1f MB)...",
-                                        pct,
-                                        cur / (1024.0 * 1024.0),
-                                        tot / (1024.0 * 1024.0)
-                                    ));
-                                } else {
-                                    guideView.setText(String.format(
-                                        java.util.Locale.US,
-                                        "正在下载导出包 (%.1f MB)...",
-                                        cur / (1024.0 * 1024.0)
-                                    ));
-                                }
-                            });
-                        }
+                long expected = download.httpResponse(code, conn.getContentLengthLong(),
+                    conn.getHeaderField("Content-Range"), conn.getHeaderField("ETag"));
+                try (InputStream in = conn.getInputStream()) {
+                    byte[] buffer = new byte[65536];
+                    int n;
+                    while ((n = in.read(buffer)) != -1) {
+                        download.write(buffer, n, expected);
+                        progress(download.size(), expected);
                     }
                 }
-
-                Log.d(TAG, "Downloaded HTTP file (attempt " + attempt + "): size=" + partFile.length()
-                    + ", expected=" + totalExpected + ", type=" + conn.getContentType());
-
-                if (totalExpected > 0 && partFile.length() < totalExpected) {
-                    throw new java.io.IOException("下载不完整 (" + partFile.length() + "/" + totalExpected + ")");
-                }
-                if (!isZipMagic(partFile)) {
-                    //noinspection ResultOfMethodCallIgnored
-                    partFile.delete();
-                    throw new java.io.IOException("下载到的不是有效 ZIP 导出包");
-                }
-                if (!isZipComplete(partFile)) {
-                    //noinspection ResultOfMethodCallIgnored
-                    partFile.delete();
-                    throw new java.io.IOException("导出包校验不完整");
-                }
-
-                logZipSummary(partFile);
-                if (outFile.exists()) {
-                    //noinspection ResultOfMethodCallIgnored
-                    outFile.delete();
-                }
-                if (!partFile.renameTo(outFile)) {
-                    throw new java.io.IOException("保存导出包失败");
-                }
-                finishWithFile(outFile, fileName);
-                return;
-            } catch (Exception e) {
-                lastError = e;
-                Log.e(TAG, "downloadHttpFile attempt " + attempt + " failed: " + e.getMessage(), e);
-                if (attempt < maxAttempts) {
-                    final int nextAttempt = attempt + 1;
-                    runOnUiThread(() -> {
-                        if (guideView != null) {
-                            guideView.setText("网络波动，正在自动续传重试 (" + nextAttempt + "/" + maxAttempts + ")...");
-                        }
-                    });
-                    try {
-                        Thread.sleep(1000L * attempt);
-                    } catch (InterruptedException ignored) {
-                        break;
-                    }
-                }
+                if (expected >= 0 && download.size() != expected) throw new IOException("Incomplete response");
+                return expected;
             } finally {
-                if (conn != null) {
-                    conn.disconnect();
-                }
+                conn.disconnect();
             }
         }
+        throw new IOException("Too many redirects");
+    }
 
-        //noinspection ResultOfMethodCallIgnored
-        partFile.delete();
-        final String errMsg = lastError != null && lastError.getMessage() != null
-            ? lastError.getMessage()
-            : "网络异常";
+    private long lastProgress;
+    private final Runnable blobTimeout = () -> bridge.onBlobError(bridge.token);
+
+    private void progress(long loaded, long total) {
+        long now = SystemClock.elapsedRealtime();
+        if (now - lastProgress < 350) return;
+        lastProgress = now;
         runOnUiThread(() -> {
-            if (guideView != null) {
-                guideView.setText("下载未完成，请保持网络稳定后重新点击页面上的「下载」");
+            if (completed || !downloading) return;
+            if (bridge.token != null) {
+                mainHandler.removeCallbacks(blobTimeout);
+                mainHandler.postDelayed(blobTimeout, 90000);
             }
-            Toast.makeText(this, "下载接管失败（已重试3次）: " + errMsg, Toast.LENGTH_LONG).show();
+            guideView.setText(total > 0
+                ? String.format(Locale.US, "正在接收导出包 %d%% (%.1f/%.1f MB)...",
+                    (int) Math.min(99, loaded * 100.0 / total), loaded / 1048576.0, total / 1048576.0)
+                : String.format(Locale.US, "正在接收导出包 (%.1f MB)...", loaded / 1048576.0));
         });
     }
 
-    private static boolean isZipComplete(File file) {
-        try (java.util.zip.ZipFile zf = new java.util.zip.ZipFile(file)) {
-            return zf.size() > 0;
-        } catch (Exception e) {
-            Log.e(TAG, "isZipComplete check failed: " + e.getMessage());
-            return false;
-        }
+    private void verifyAndFinish(PendingMigrationStore.Download download, long expected) throws IOException {
+        runOnUiThread(() -> guideView.setText("正在校验导出包..."));
+        File file = download.publish(expected);
+        runOnUiThread(() -> finishWithFile(file));
     }
 
-    private static void logZipSummary(File file) {
-        try (java.util.zip.ZipFile zf = new java.util.zip.ZipFile(file)) {
-            java.util.Enumeration<? extends java.util.zip.ZipEntry> entries = zf.entries();
-            StringBuilder sb = new StringBuilder();
-            int total = 0;
-            while (entries.hasMoreElements()) {
-                java.util.zip.ZipEntry e = entries.nextElement();
-                if (total < 6) {
-                    if (total > 0) {
-                        sb.append(", ");
-                    }
-                    sb.append(e.getName()).append("(").append(e.getSize()).append(")");
-                }
-                total++;
-            }
-            Log.d(TAG, "ZIP summary: total=" + total + " first=[" + sb + "]");
-        } catch (Exception e) {
-            Log.e(TAG, "logZipSummary failed: " + e.getMessage());
-        }
-    }
-
-    private static boolean isZipMagic(File file) {
-        if (file == null || !file.exists() || file.length() < 4) {
-            return false;
-        }
-        try (java.io.FileInputStream fis = new java.io.FileInputStream(file)) {
-            byte[] header = new byte[4];
-            if (fis.read(header) != 4) {
-                return false;
-            }
-            return isZipMagic(header);
-        } catch (Exception ignored) {
-            return false;
-        }
-    }
-
-    private static boolean isZipMagic(byte[] bytes) {
-        return bytes != null
-            && bytes.length >= 4
-            && bytes[0] == 0x50
-            && bytes[1] == 0x4B
-            && bytes[2] == 0x03
-            && bytes[3] == 0x04;
+    private void transferFailed() {
+        runOnUiThread(() -> {
+            if (completed || isFinishing()) return;
+            downloading = false;
+            guideView.setText("接收或校验失败，请检查网络和存储空间，再点「下载」重试");
+            Toast.makeText(this, "导出包未保存，请重试", Toast.LENGTH_LONG).show();
+        });
     }
 
     private class MigrationJsBridge {
         @JavascriptInterface
         public void onLoggedIn() {
-            Log.d(TAG, "onLoggedIn triggered, autoExportTriggered=" + autoExportTriggered);
-            if (autoExportTriggered || completed) {
-                return;
-            }
-            autoExportTriggered = true;
             mainHandler.post(() -> {
+                if (autoExportTriggered || completed || downloading) return;
+                autoExportTriggered = true;
                 guideView.setText("已检测到登录，正在自动打开设置并导出...");
                 runAutoExportScript(false);
             });
         }
 
         @JavascriptInterface
-        public void onStep(String msg) {
-            Log.d(TAG, "AutoExport step: " + msg);
-        }
-
-        @JavascriptInterface
         public void onWaitingExport() {
-            Log.d(TAG, "Waiting for DeepSeek server export to complete...");
-            mainHandler.post(() ->
-                guideView.setText("已触发官方导出，正在等待生成导出包（约需 1-3 分钟，生成后将自动下载）...")
-            );
+            mainHandler.post(() -> {
+                if (!completed && !downloading) {
+                    guideView.setText("已触发官方导出，正在等待生成导出包（约需 1-3 分钟，生成后将自动下载）...");
+                }
+            });
         }
 
         @JavascriptInterface
         public void onAutoExportTimeout() {
-            Log.w(TAG, "AutoExport timed out");
-            if (completed) {
-                return;
-            }
-            mainHandler.post(() ->
-                guideView.setText("未定位到按钮，请手动点「设置 → 数据管理 → 导出/下载」")
-            );
-        }
-
-        private File blobPartFile;
-        private FileOutputStream blobPartStream;
-        private boolean blobStreamFailed = false;
-        private long lastBlobProgressMs = 0L;
-
-        private void closeBlobPartStreamQuietly() {
-            if (blobPartStream != null) {
-                try {
-                    blobPartStream.close();
-                } catch (Exception ignored) {
-                }
-                blobPartStream = null;
-            }
-        }
-
-        @JavascriptInterface
-        public void onBlobStart(String fileName, long totalBytes) {
-            executor.execute(() -> {
-                closeBlobPartStreamQuietly();
-                blobPartFile = new File(getFilesDir(), "pending_migration.zip.part");
-                //noinspection ResultOfMethodCallIgnored
-                blobPartFile.delete();
-                blobStreamFailed = false;
-                lastBlobProgressMs = 0L;
-                try {
-                    blobPartStream = new FileOutputStream(blobPartFile, false);
-                } catch (Exception e) {
-                    Log.e(TAG, "onBlobStart failed", e);
-                    blobStreamFailed = true;
-                }
-            });
-            runOnUiThread(() -> {
-                if (guideView != null) {
-                    guideView.setText("正在流式接收导出包...");
-                }
+            mainHandler.post(() -> {
+                if (!completed && !downloading) guideView.setText("未定位到按钮，请手动点「设置 → 数据管理 → 导出/下载」");
             });
         }
 
+        private volatile String token;
+        // The transfer and its byte count are confined to executor, including cancellation.
+        private PendingMigrationStore.Download blob;
+        private long total;
+
         @JavascriptInterface
-        public void onBlobChunk(String base64Chunk, long loadedBytes, long totalBytes) {
-            long now = System.currentTimeMillis();
-            if (now - lastBlobProgressMs >= 160L) {
-                lastBlobProgressMs = now;
-                runOnUiThread(() -> {
-                    if (guideView == null) return;
-                    double curMb = loadedBytes / (1024.0 * 1024.0);
-                    if (totalBytes > 0) {
-                        int pct = (int) Math.min(99L, (loadedBytes * 100L) / totalBytes);
-                        double totMb = totalBytes / (1024.0 * 1024.0);
-                        guideView.setText(String.format(java.util.Locale.US, "正在接收导出包 %d%% (%.1f/%.1f MB)...", pct, curMb, totMb));
+        public boolean onBlobStart(String id, long bytes) {
+            return bytes > 0 && receive(id, null, bytes);
+        }
+
+        @JavascriptInterface
+        public boolean onBlobChunk(String id, String data, long loaded) {
+            return data != null && receive(id, data, loaded);
+        }
+
+        private boolean receive(String id, String data, long bytes) {
+            if (id == null || !id.equals(token) || completed) return false;
+            try {
+                // WebView calls @JavascriptInterface on its bridge thread, never the UI thread.
+                return executor.submit(() -> {
+                    if (!id.equals(token) || completed) return false;
+                    if (data == null) {
+                        if (blob != null) return false;
+                        total = bytes;
+                        blob = store.begin();
                     } else {
-                        guideView.setText(String.format(java.util.Locale.US, "正在接收导出包 (%.1f MB)...", curMb));
+                        if (blob == null) return false;
+                        blob.writeBlob(data, bytes, total);
+                        progress(bytes, total);
+                    }
+                    return true;
+                }).get();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return false;
+            } catch (java.util.concurrent.ExecutionException | RejectedExecutionException e) {
+                return false;
+            }
+        }
+
+        @JavascriptInterface
+        public void onBlobEnd(String id) { end(id, true); }
+
+        @JavascriptInterface
+        public void onBlobError(String id) { end(id, false); }
+
+        private void end(String id, boolean success) {
+            if (id == null || !id.equals(token)) return;
+            runOnUiThread(() -> {
+                if (completed || !id.equals(token)) return;
+                token = null;
+                mainHandler.removeCallbacks(blobTimeout);
+                transfer = executor.submit(() -> {
+                    try (PendingMigrationStore.Download download = blob) {
+                        blob = null;
+                        if (success && download != null) verifyAndFinish(download, total);
+                        else transferFailed();
+                    } catch (IOException | RuntimeException e) {
+                        transferFailed();
                     }
                 });
+            });
+        }
+
+        private void discard() {
+            if (blob != null) {
+                try {
+                    blob.close();
+                } catch (IOException ignored) {
+                    // The next opening sweeps only abandoned staging files.
+                }
+                blob = null;
             }
-            executor.execute(() -> {
-                if (blobStreamFailed || blobPartStream == null) return;
-                try {
-                    byte[] chunk = Base64.decode(base64Chunk, Base64.DEFAULT);
-                    blobPartStream.write(chunk);
-                } catch (Exception e) {
-                    Log.e(TAG, "onBlobChunk write failed", e);
-                    blobStreamFailed = true;
-                }
-            });
-        }
-
-        @JavascriptInterface
-        public void onBlobEnd(String fileName) {
-            executor.execute(() -> {
-                closeBlobPartStreamQuietly();
-                File part = blobPartFile;
-                blobPartFile = null;
-                if (blobStreamFailed || part == null || !part.exists()) {
-                    if (part != null) {
-                        //noinspection ResultOfMethodCallIgnored
-                        part.delete();
-                    }
-                    runOnUiThread(() -> {
-                        if (guideView != null) guideView.setText("解析导出包失败");
-                        Toast.makeText(MigrationWebViewActivity.this, "解析导出包失败，请重试", Toast.LENGTH_LONG).show();
-                    });
-                    return;
-                }
-                if (!isZipMagic(part) || !isZipComplete(part)) {
-                    //noinspection ResultOfMethodCallIgnored
-                    part.delete();
-                    runOnUiThread(() -> {
-                        if (guideView != null) guideView.setText("导出的不是有效 ZIP 文件，请重试");
-                        Toast.makeText(MigrationWebViewActivity.this, "导出的不是有效 ZIP 文件，请重试", Toast.LENGTH_LONG).show();
-                    });
-                    return;
-                }
-                File outFile = new File(getFilesDir(), "pending_migration.zip");
-                if (outFile.exists()) {
-                    //noinspection ResultOfMethodCallIgnored
-                    outFile.delete();
-                }
-                if (!part.renameTo(outFile)) {
-                    //noinspection ResultOfMethodCallIgnored
-                    part.delete();
-                    runOnUiThread(() ->
-                        Toast.makeText(MigrationWebViewActivity.this, "保存导出包失败", Toast.LENGTH_LONG).show()
-                    );
-                    return;
-                }
-                String safeName = (fileName != null && fileName.toLowerCase().endsWith(".zip")) ? fileName : "deepseek_data.zip";
-                finishWithFile(outFile, safeName);
-            });
-        }
-
-        @JavascriptInterface
-        public void onBlobDownloaded(String base64Data, String fileName) {
-            executor.execute(() -> {
-                try {
-                    byte[] bytes = Base64.decode(base64Data, Base64.DEFAULT);
-                    if (!isZipMagic(bytes)) {
-                        runOnUiThread(() ->
-                            Toast.makeText(MigrationWebViewActivity.this, "导出的不是有效 ZIP 文件，请重试", Toast.LENGTH_LONG).show()
-                        );
-                        return;
-                    }
-                    File outFile = new File(getFilesDir(), "pending_migration.zip");
-                    try (FileOutputStream out = new FileOutputStream(outFile)) {
-                        out.write(bytes);
-                    }
-                    finishWithFile(outFile, fileName);
-                } catch (Exception e) {
-                    Log.e(TAG, "onBlobDownloaded failed", e);
-                    runOnUiThread(() ->
-                        Toast.makeText(MigrationWebViewActivity.this, "解析导出包失败", Toast.LENGTH_LONG).show()
-                    );
-                }
-            });
-        }
-
-        @JavascriptInterface
-        public void onBlobError(String error) {
-            runOnUiThread(() ->
-                Toast.makeText(MigrationWebViewActivity.this, "导出失败: " + error, Toast.LENGTH_LONG).show()
-            );
         }
     }
 
-    private synchronized void finishWithFile(File file, String fileName) {
-        if (completed) {
-            return;
-        }
+    private void finishWithFile(File file) {
+        if (completed || isFinishing()) return;
         completed = true;
-        // 持久化待导入标记，避免系统回收或重启 MainActivity 时丢失回调
-        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
-        prefs.edit()
-            .putString(KEY_PENDING_PATH, file.getAbsolutePath())
-            .putString(KEY_PENDING_NAME, fileName)
-            .apply();
-
         Intent result = new Intent();
         result.putExtra(EXTRA_FILE_PATH, file.getAbsolutePath());
-        result.putExtra(EXTRA_FILE_NAME, fileName);
+        result.putExtra(EXTRA_FILE_NAME, PendingMigrationStore.DEFAULT_NAME);
         setResult(RESULT_OK, result);
-        runOnUiThread(this::finish);
+        finish();
     }
 
     @Override
     protected void onDestroy() {
-        mainHandler.removeCallbacks(loginPollTask);
-        executor.shutdownNow();
+        completed = true;
+        bridge.token = null;
+        mainHandler.removeCallbacksAndMessages(null);
+        if (transfer != null) transfer.cancel(true);
+        // Drain pending bridge writes before closing their stream. Never wait on IO from the UI.
+        executor.execute(bridge::discard);
+        executor.shutdown();
         if (webView != null) {
             if (webView.getParent() instanceof ViewGroup) {
                 ((ViewGroup) webView.getParent()).removeView(webView);

@@ -76,8 +76,8 @@ class RankChordAccountService {
     private val jsonType = "application/json; charset=utf-8".toMediaType()
     private val refreshMutex = Mutex()
     private val exchangeMutex = Mutex()
-    private var lastExchangeAttemptMs = 0L
-    private var lastProfileSyncMs = 0L
+    private var lastExchangeAttempt: Pair<String, Long>? = null
+    @Volatile private var lastProfileSync: Pair<String, Long>? = null
 
     private fun deviceName(): String {
         val m = Build.MANUFACTURER.orEmpty().trim()
@@ -217,11 +217,14 @@ class RankChordAccountService {
         force: Boolean = false,
     ): RankChordAccountUser? {
         val now = System.currentTimeMillis()
-        if (!force && now - lastProfileSyncMs < 300_000L) return null
+        val owner = settingsProvider().rcUser?.id ?: return null
+        if (!force && lastProfileSync?.let { it.first == owner && now - it.second in 0L until 300_000L } == true) return null
         val json = authedRequest("GET", "$ACCOUNT_ORIGIN/api/v1/account/me", null, settingsProvider, onRefreshed, onAuthInvalid)
-        lastProfileSyncMs = now
         val userObj = json.optJSONObject("user") ?: json
-        return SettingsPrefs.decodeUser(userObj.toString())
+        val user = SettingsPrefs.decodeUser(userObj.toString()) ?: return null
+        if (user.id != owner || settingsProvider().rcUser?.id != owner) return null
+        lastProfileSync = owner to now
+        return user
     }
 
     suspend fun updateProfile(
@@ -278,9 +281,10 @@ class RankChordAccountService {
         force: Boolean = false,
     ): ManagedKeyExchangeResult? = exchangeMutex.withLock {
         val now = System.currentTimeMillis()
-        if (!force && now - lastExchangeAttemptMs < 60_000L) return@withLock null
-        lastExchangeAttemptMs = now
         val s = settingsProvider()
+        val owner = s.rcUser?.id ?: return@withLock null
+        if (!force && lastExchangeAttempt?.let { it.first == owner && now - it.second in 0L until 60_000L } == true) return@withLock null
+        lastExchangeAttempt = owner to now
         if (!s.isRankChordSignedIn) return@withLock null
         withContext(Dispatchers.IO) {
             var token = refreshToken(settingsProvider, onRefreshed, onAuthInvalid, force = false)

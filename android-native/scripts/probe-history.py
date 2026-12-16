@@ -1,0 +1,140 @@
+"""Probe the isolated 300k pairs lab APK from outside its process. No test instrumentation attached."""
+import argparse
+import json
+from pathlib import Path
+import re
+import subprocess
+import time
+import xml.etree.ElementTree as ET
+
+APP = "com.rankchord.nuwa.scalelab"
+ACTIVITY = APP + "/com.rankchord.nuwa.nativeapp.MainActivity"
+
+
+def frame_summary(dump):
+    """Only emit aggregate counters from this launch. Older renderers can omit them."""
+    allowed = {
+        "frames": r"Total frames rendered:\s*(\d+)",
+        "janky": r"Janky frames:\s*(\d+)",
+        "p50Ms": r"50th percentile:\s*(\d+)ms",
+        "p95Ms": r"95th percentile:\s*(\d+)ms",
+        "p99Ms": r"99th percentile:\s*(\d+)ms",
+        "slowUiThread": r"Number Slow UI thread:\s*(\d+)",
+    }
+    counts = {}
+    for key, pattern in allowed.items():
+        match = re.search(r"(?m)^[ \t]*" + pattern, dump)
+        if match:
+            counts[key] = int(match[1])
+    return counts if counts.get("frames", 0) > 0 else {}
+
+
+class ExternalHistoryProbe:
+    def __init__(self, args):
+        if not re.fullmatch("emulator-[0-9]{4,5}", args.serial) or not args.avd.startswith("Nuwa"):
+            raise ValueError("Only a dedicated Nuwa test emulator is supported")
+        self.adb = [args.adb, "-s", args.serial]
+        self.avd = args.avd
+        self.check_device()
+        if "package:" + APP not in self.shell("pm list packages " + APP).splitlines():
+            raise RuntimeError("Missing isolated lab package")
+
+    def call(self, *args):
+        return subprocess.check_output(
+            self.adb + list(args), encoding="utf-8", errors="replace", timeout=55
+        ).strip()
+
+    def shell(self, command):
+        return self.call("shell", command)
+
+    def check_device(self):
+        if self.call("emu", "avd", "name").splitlines()[0].strip() != self.avd:
+            raise RuntimeError("Unexpected emulator")
+
+    def foreground(self):
+        self.check_device()
+        focus = self.shell("dumpsys window | grep mCurrentFocus || true")
+        if ACTIVITY not in focus or "Not Responding" in focus:
+            raise RuntimeError("Lab activity is not in the foreground")
+
+    def find(self, condition):
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            self.foreground()
+            text = self.shell(
+                "uiautomator dump /data/local/tmp/nuwa-scale-window.xml >/dev/null && "
+                "cat /data/local/tmp/nuwa-scale-window.xml"
+            )
+            for node in ET.fromstring(text).iter("node"):
+                a = node.attrib
+                if a["package"] == APP and a["enabled"] == "true" and condition(a):
+                    return a
+            time.sleep(0.3)
+        raise RuntimeError("Target was not visible")
+
+    def tap(self, a):
+        x, y, r, b = map(int, re.findall(r"\d+", a["bounds"]))
+        if a["package"] != APP or x >= r or y >= b:
+            raise RuntimeError("Invalid target")
+        self.foreground()
+        self.shell(f"input tap {(x + r) // 2} {(y + b) // 2}")
+
+    def probe(self, number):
+        self.check_device()
+        started = self.shell(f"am start -W -S -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -n {ACTIVITY}")
+        if "Status: ok" not in started:
+            raise RuntimeError("Cold start failed")
+        total_time = re.search(r"TotalTime: (\d+)", started)
+        if total_time is None:
+            raise RuntimeError("Launch timing unavailable")
+        elapsed = int(total_time[1])
+        launch_pid = self.shell(f"pidof {APP}")
+        if not launch_pid.isdecimal():
+            raise RuntimeError("No unique lab process")
+        time.sleep(0.8)
+        self.tap(self.find(lambda a: a["content-desc"] in {"打开边栏", "Open sidebar", "Open drawer"}))
+        time.sleep(0.5)
+        self.find(lambda a: "目录 第" in a["text"])
+        field = self.find(lambda a: a["class"] == "android.widget.EditText")
+        self.tap(field)
+        self.foreground()
+        self.shell(f"input text {number}")
+        time.sleep(0.6)
+        self.tap(self.find(lambda a: a["text"] == f"目录 第{number} 卷"))
+        time.sleep(0.6)
+        self.find(lambda a: "继续第1 章" in a["text"])
+        self.find(lambda a: f"记录{number}" in a["text"] and "青石街道" in a["text"])
+        self.foreground()
+        if self.shell(f"pidof {APP}") != launch_pid:
+            raise RuntimeError("Lab process restarted during verification")
+        # Each -S launch starts a new process and a new gfxinfo interval.
+        return {"launchMs": elapsed, "gfx": frame_summary(self.shell(f"dumpsys gfxinfo {APP}"))}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--adb", default="adb")
+    parser.add_argument("--serial", required=True)
+    parser.add_argument("--avd", required=True)
+    parser.add_argument("--repeats", type=int, default=5)
+    parser.add_argument("--result", type=Path, required=True)
+    args = parser.parse_args()
+    if not (1 <= args.repeats <= 100) or args.result.exists():
+        parser.error("Supply 1-100 repetitions and a new output path")
+    probe = ExternalHistoryProbe(args)
+    results = []
+    for n in range(args.repeats):
+        number = 149999 - n
+        try:
+            result = {"session": number, **probe.probe(number), "passed": True}
+        except (RuntimeError, ET.ParseError, subprocess.SubprocessError) as error:
+            result = {"session": number, "passed": False, "reason": type(error).__name__}
+        print(json.dumps(result), flush=True)
+        results.append(result)
+        args.result.write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
+    if not all(r["passed"] for r in results):
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()

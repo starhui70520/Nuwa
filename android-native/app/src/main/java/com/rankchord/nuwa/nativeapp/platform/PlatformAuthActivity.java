@@ -37,6 +37,8 @@ import androidx.core.view.WindowCompat;
 import androidx.core.view.WindowInsetsCompat;
 import androidx.core.view.WindowInsetsControllerCompat;
 
+import com.rankchord.nuwa.nativeapp.data.NuwaSecretVault;
+
 import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
@@ -402,15 +404,19 @@ public class PlatformAuthActivity extends ComponentActivity {
                 String token = bizData.getString("token");
                 String label = extractLabel(bizData.optJSONObject("user"));
 
-                SharedPreferences prefs = getSharedPreferences(AUTH_PREFS, MODE_PRIVATE);
-                prefs.edit()
-                    .putString(KEY_PENDING_TOKEN, token)
-                    .putString(KEY_PENDING_LABEL, label)
-                    .commit();
+                // Return a single-use result to the caller. Do not leave an unencrypted
+                // credential in a shared mailbox that a later login might consume.
+                String sealed = NuwaSecretVault.encrypt(token);
+                if (sealed == null || sealed.isEmpty()) {
+                    throw new IllegalStateException("设备暂时无法安全保存登录凭据");
+                }
+                Intent result = new Intent()
+                    .putExtra(KEY_PENDING_TOKEN, sealed)
+                    .putExtra(KEY_PENDING_LABEL, label);
 
                 CookieManager.getInstance().flush();
                 completed = true;
-                setResult(RESULT_OK, new Intent());
+                setResult(RESULT_OK, result);
                 runOnUiThread(this::finish);
             } catch (Exception e) {
                 exchanging = false;

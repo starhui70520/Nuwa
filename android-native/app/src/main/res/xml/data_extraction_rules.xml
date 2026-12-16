@@ -2,8 +2,10 @@
 <data-extraction-rules>
     <cloud-backup>
         <exclude domain="sharedpref" path="nuwa_native_secrets_v2.xml" />
+        <exclude domain="sharedpref" path="dsapp_platform_auth.xml" />
     </cloud-backup>
     <device-transfer>
         <exclude domain="sharedpref" path="nuwa_native_secrets_v2.xml" />
+        <exclude domain="sharedpref" path="dsapp_platform_auth.xml" />
     </device-transfer>
 </data-extraction-rules>
