@@ -41,6 +41,58 @@ class AccountPreferencesDeviceTest {
     }
 
     @Test
+    fun expiredOrRemovedSelectionRemainsLockedAfterRestart() {
+        val prefs = SettingsPrefs(context)
+        val first = prefs.load().copy(
+            apiKey = "custom", authMode = AuthMode.DEEPSEEK_ACCOUNT, dshToken = "previous",
+            rcUser = RankChordAccountUser("fixture"), rcAccessToken = "session", rcRankaiApiKey = "personal",
+        )
+        assertTrue(prefs.save(first, sync = true))
+        assertTrue(prefs.save(first.copy(dshToken = ""), sync = true, clear = setOf(AuthMode.DEEPSEEK_ACCOUNT)))
+        val restarted = SettingsPrefs(context).load()
+        assertEquals(AuthMode.DEEPSEEK_ACCOUNT, restarted.authMode)
+        assertFalse(restarted.hasActiveCredential)
+        assertTrue(restarted.hasPersonalRankAIKey)
+        assertEquals("custom", restarted.apiKey)
+        assertEquals("", restarted.effectiveSecret)
+    }
+
+    @Test
+    fun unreadablePreSelectorCredentialCannotSilentlySelectAnotherChannel() {
+        assertTrue(vault.edit().putString("nuwa_api_key", "custom")
+            .putString("nuwa_dsh_token", "enc:v1:damaged").commit())
+        val state = SettingsPrefs(context).load()
+        assertEquals(AuthMode.UNSELECTED, state.authMode)
+        assertFalse(state.hasActiveCredential)
+        assertEquals("", state.effectiveSecret)
+        assertEquals("custom", state.apiKey)
+    }
+
+    @Test
+    fun interruptedMirrorCannotRestorePriorConsentOrADeletedLogin() {
+        val prefs = SettingsPrefs(context)
+        val first = prefs.load().copy(authMode = AuthMode.RANKAI_FREE,
+            rcUser = RankChordAccountUser("fixture"), rcAccessToken = "session",
+            sponsoredSummaryScope = "old-grant", characterExtractionScope = "old-grant")
+        assertTrue(prefs.save(first, sync = true))
+        val before = general.getString("nuwa.accountCommit", null)
+        val cleared = first.copy(rcUser = null, rcAccessToken = "",
+            legacyFreeNoticeDismissed = true, sponsoredSummaryScope = "", characterExtractionScope = "")
+        assertTrue(prefs.save(cleared, sync = true, clear = setOf(AuthMode.RANKAI_FREE)))
+        assertTrue(general.edit().putString("nuwa.accountCommit", before)
+            .putBoolean("nuwa.legacyFreeNoticeDismissed", false)
+            .putString("nuwa.sponsoredSummaryScope", "old-grant")
+            .putString("nuwa.characterExtractionScope", "old-grant").commit())
+        val restarted = SettingsPrefs(context)
+        val recovered = restarted.load()
+        assertTrue(restarted.hasNativeAccountProfile())
+        assertFalse(recovered.hasActiveCredential)
+        assertFalse(recovered.shouldShowLegacyFreeUpgrade)
+        assertEquals("", recovered.sponsoredSummaryScope)
+        assertEquals("", recovered.characterExtractionScope)
+    }
+
+    @Test
     fun upgradesOnlyReadableLegacyFieldsAndClearsOnExplicitSignOut() {
         val valid = requireNotNull(NuwaSecretVault.encrypt("active"))
         val damaged = "enc:v1:damaged"

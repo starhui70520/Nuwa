@@ -189,29 +189,47 @@ object CharacterCardImageCodec {
         var iconBytes: ByteArray? = null
         var iconExt = "png"
 
-        runCatching {
+        // Count bytes from every entry, including ignored assets. ZipInputStream.closeEntry()
+        // would otherwise inflate unbounded data after the JSON had already been accepted.
+        try {
             ZipInputStream(ByteArrayInputStream(zipBytes)).use { zis ->
+                var remaining = 64L * 1024L * 1024L
+                val buffer = ByteArray(16 * 1024)
                 while (true) {
                     val entry = zis.nextEntry ?: break
-                    if (entry.isDirectory) continue
                     val norm = entry.name.replace('\\', '/').trimStart('/').lowercase()
-                    if (norm == "card.json" && cardJson == null) {
-                        val bytes = readBounded(zis, MAX_JSON_CARD_BYTES)
-                        cardJson = bytes.toString(StandardCharsets.UTF_8)
-                    } else if (iconBytes == null && norm.startsWith("assets/")) {
-                        val isPreferredIcon = norm.contains("/icon/") || norm.contains("main.")
-                        val ext = norm.substringAfterLast('.', "")
-                        if (isPreferredIcon && ext in setOf("png", "jpg", "jpeg", "webp")) {
-                            val img = readBounded(zis, MAX_CHARX_AVATAR_BYTES)
-                            if (img.isNotEmpty()) {
-                                iconBytes = img
-                                iconExt = if (ext == "jpeg") "jpg" else ext
-                            }
+                    val ext = norm.substringAfterLast('.', "")
+                    val json = !entry.isDirectory && norm == "card.json"
+                    val portrait = !entry.isDirectory && iconBytes == null && norm.startsWith("assets/") &&
+                        (norm.contains("/icon/") || norm.contains("main.")) &&
+                        ext in setOf("png", "jpg", "jpeg", "webp")
+                    if (json && cardJson != null) return null
+                    val target = if (json || portrait) ByteArrayOutputStream() else null
+                    val limit = if (json) MAX_JSON_CARD_BYTES else MAX_CHARX_AVATAR_BYTES
+                    while (true) {
+                        val count = zis.read(buffer)
+                        if (count == -1) break
+                        if (count <= 0 || count > remaining) return null
+                        remaining -= count
+                        if (target != null) {
+                            if (target.size() + count > limit) return null
+                            target.write(buffer, 0, count)
                         }
+                    }
+                    if (json) {
+                        cardJson = StandardCharsets.UTF_8.newDecoder()
+                            .decode(java.nio.ByteBuffer.wrap(checkNotNull(target).toByteArray())).toString()
+                    } else if (portrait && checkNotNull(target).size() > 0) {
+                        iconBytes = target.toByteArray()
+                        iconExt = if (ext == "jpeg") "jpg" else ext
                     }
                     zis.closeEntry()
                 }
             }
+        } catch (_: java.io.IOException) {
+            return null
+        } catch (_: IllegalArgumentException) {
+            return null
         }
 
         val raw = cardJson ?: return null
@@ -615,18 +633,5 @@ object CharacterCardImageCodec {
             }
         }
         return true
-    }
-
-    private fun readBounded(input: InputStream, maxBytes: Int): ByteArray {
-        val out = ByteArrayOutputStream()
-        val buf = ByteArray(8192)
-        var total = 0
-        while (total < maxBytes) {
-            val n = input.read(buf, 0, minOf(buf.size, maxBytes - total))
-            if (n <= 0) break
-            out.write(buf, 0, n)
-            total += n
-        }
-        return out.toByteArray()
     }
 }

@@ -11,10 +11,6 @@ import com.rankchord.nuwa.nativeapp.model.FileAttachment
 import com.rankchord.nuwa.nativeapp.model.GrantedCreditLot
 import com.rankchord.nuwa.nativeapp.model.NuwaDefaults
 import com.rankchord.nuwa.nativeapp.model.ReplyBlock
-import com.rankchord.nuwa.nativeapp.model.ServerToolUseInfo
-import com.rankchord.nuwa.nativeapp.model.TextCitation
-import com.rankchord.nuwa.nativeapp.model.WebFetchResultInfo
-import com.rankchord.nuwa.nativeapp.model.WebSearchResultItem
 import com.rankchord.nuwa.nativeapp.service.AttachmentStore
 import com.rankchord.nuwa.nativeapp.service.AttachmentPolicy
 import com.rankchord.nuwa.nativeapp.service.ContextCompaction
@@ -36,81 +32,16 @@ import okhttp3.RequestBody.Companion.asRequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.BufferedReader
 import java.io.File
-import java.io.InputStreamReader
 import java.net.URI
 import java.net.URLEncoder
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 import kotlin.math.min
-
-sealed class StreamEvent {
-    data class BlockStart(val index: Int, val block: ReplyBlock) : StreamEvent()
-    data class TextDelta(val index: Int, val text: String) : StreamEvent()
-    data class ThinkingDelta(val index: Int, val text: String) : StreamEvent()
-    data class SignatureDelta(val index: Int, val signature: String) : StreamEvent()
-    data class CitationDelta(val index: Int, val citation: TextCitation) : StreamEvent()
-    data class BlockStop(val index: Int) : StreamEvent()
-    data class PrependToolBlocks(val blocks: List<ReplyBlock>) : StreamEvent()
-    data class Usage(val inputTokens: Int?, val outputTokens: Int?, val cachedInputTokens: Int? = null) : StreamEvent()
-    data class Meta(val stopReason: String? = null, val title: String? = null) : StreamEvent()
-    data object DisablePrefix : StreamEvent()
-}
-
-enum class OpenAIFileStyle { DEEPSEEK_FLAT, OPENAI_NESTED, UNSUPPORTED, UNKNOWN }
-enum class OpenAISearchMode { DEEPSEEK_TOOLS, OPENAI_WEB_SEARCH_OPTIONS, NONE }
-
-sealed class AiFailureKind {
-    data object Generic : AiFailureKind()
-    data object MissingCurrentAttachments : AiFailureKind()
-    data object InterruptedStream : AiFailureKind()
-    data object Input32kLimit : AiFailureKind()
-    data object OpenAISearchRejected : AiFailureKind()
-    data object OpenAIThinkingRejected : AiFailureKind()
-    data object OpenAIFileBlockRejected : AiFailureKind()
-    data class TooManyImages(val reportedCap: Int) : AiFailureKind()
-    data class UnsupportedImage(val messageIndex: Int, val blockIndex: Int) : AiFailureKind()
-    data class InvalidatedFiles(val fileIds: Set<String>) : AiFailureKind()
-}
-
-class AiStreamException(
-    message: String,
-    val httpStatus: Int = 0,
-    val kind: AiFailureKind = AiFailureKind.Generic,
-    // A gateway can write a status inside an already accepted stream. Never retry it as an HTTP rejection.
-    val gatewayStatus: Int? = null,
-) : Exception(message)
-
-data class StreamChatParams(
-    val protocol: ApiProtocol,
-    val baseUrl: String,
-    val secret: String,
-    val useAccount: Boolean,
-    val model: String,
-    val systemPrompt: String,
-    val history: List<ChatMessage>,
-    val compactions: List<CompactionSpan>?,
-    val question: ChatMessage,
-    val prefixReply: ChatMessage? = null,
-    val thinkingEnabled: Boolean = false,
-    val searchEnabled: Boolean = false,
-    val wantsTitle: Boolean = false,
-    val latestReminder: String? = null,
-    val omitExtendedFor1M: Boolean = false,
-    val imageCap: Int = AiStreamClient.MAX_REQUEST_IMAGES,
-    val rejectedImageIds: Set<String> = emptySet(),
-    val openAISearchModeOverride: OpenAISearchMode? = null,
-    val openAIIncludeThinkingOverride: Boolean? = null,
-    val openAIFileStyleOverride: OpenAIFileStyle? = null,
-    val openAIForceInlineFallback: Boolean = false,
-    val onAttachmentsBuilt: ((RequestAttachments) -> Unit)? = null,
-)
 
 class AiStreamClient internal constructor(
     private val attachmentStore: AttachmentStore?,
@@ -311,12 +242,12 @@ class AiStreamClient internal constructor(
             throw AiStreamException("API Key 包含非法字符或空格，请检查后重试")
         }
         val req = ProviderRequests.verify(protocol, baseUrl, key)
-        quickClient.newCall(req).execute().use { res ->
-            if (res.isSuccessful) return@withContext
+        quickClient.newCall(req).consumeCancellable { res ->
+            if (res.isSuccessful) return@consumeCancellable
             if ((protocol == ApiProtocol.OPENAI || protocol == ApiProtocol.GEMINI) && (res.code == 404 || res.code == 405)) {
-                return@withContext
+                return@consumeCancellable
             }
-            val raw = res.body?.string().orEmpty()
+            val raw = res.peekBody(64 * 1024L).string()
             val mappedStatus = if (protocol == ApiProtocol.GEMINI && res.code == 400 &&
                 (raw.contains("API_KEY_INVALID", ignoreCase = true) || raw.contains("API key not valid", ignoreCase = true))
             ) 401 else res.code
@@ -360,12 +291,18 @@ class AiStreamClient internal constructor(
             .post(multipart.build())
             .build()
 
-        uploadClient.newCall(req).execute().use { res ->
-            val raw = res.body?.string().orEmpty()
+        uploadClient.newCall(req).consumeCancellable { res ->
+            val raw = res.peekBody(64 * 1024L).string()
             if (!res.isSuccessful) {
                 throw classifyHttpError(res.code, raw, settings.effectiveProtocol)
             }
-            val id = runCatching { JSONObject(raw).optString("id", "").trim() }.getOrDefault("")
+            val id = runCatching {
+                val reference = JSONObject(raw).opt("id")
+                when (reference) {
+                    is String, is Number -> reference.toString().trim()
+                    else -> ""
+                }
+            }.getOrDefault("")
             if (id.isEmpty() || id == "null") throw AiStreamException("文件上传成功但未返回 file_id")
             id
         }
@@ -383,7 +320,11 @@ class AiStreamClient internal constructor(
         val req = ProviderRequests.fileRequest(url, secret, useAccount, isOpenAI)
             .delete()
             .build()
-        runCatching { quickClient.newCall(req).execute().close() }
+        try {
+            quickClient.newCall(req).consumeCancellable { }
+        } catch (_: java.io.IOException) {
+            // Remote originals also expire. Never retry a delete with a different account.
+        }
     }
 
     fun streamChat(params: StreamChatParams): Flow<StreamEvent> = streamChat(params, null)
@@ -574,7 +515,7 @@ class AiStreamClient internal constructor(
 
         executeStreamWithPreHeaderRecovery(req, owner) { res ->
             if (!res.isSuccessful) {
-                throw classifyHttpError(res.code, res.body?.string().orEmpty(), ApiProtocol.ANTHROPIC)
+                throw classifyHttpError(res.code, res.peekBody(64 * 1024L).string(), ApiProtocol.ANTHROPIC)
             }
             val ct = res.header("Content-Type").orEmpty().lowercase()
             if (!ct.contains("text/event-stream")) {
@@ -585,266 +526,8 @@ class AiStreamClient internal constructor(
         }
     }
 
-    private fun streamFrame(raw: String): JSONObject? {
-        if (raw.equals("ping", true) || raw.equals("keep-alive", true)) return null
-        try {
-            return JSONObject(raw)
-        } catch (_: org.json.JSONException) {
-            // Never skip a damaged delta then accept a later marker as a complete reply/summary.
-            throw AiStreamException("回复中有无法读取的片段，请重试。", kind = AiFailureKind.InterruptedStream)
-        }
-    }
-
-    internal fun parseAnthropicSse(stream: java.io.InputStream, wantsTitle: Boolean, emit: (StreamEvent) -> Unit) {
-        var eventName = ""
-        val dataLines = mutableListOf<String>()
-        var gotStopReason = false
-        var lastStopReason: String? = null
-
-        fun flush() {
-            if (dataLines.isEmpty()) {
-                if (eventName == "error") throw ProviderRequests.gatewayError("")
-                eventName = ""
-                return
-            }
-            val raw = dataLines.joinToString("\n").trim()
-            val curEvent = eventName
-            dataLines.clear()
-            eventName = ""
-            val obj = when {
-                curEvent == "error" -> try {
-                    JSONObject(raw)
-                } catch (_: org.json.JSONException) {
-                    throw ProviderRequests.gatewayError(raw)
-                }
-                raw.isEmpty() -> return
-                raw == "[DONE]" -> {
-                    if (!gotStopReason) emit(StreamEvent.Meta(stopReason = "end_turn"))
-                    gotStopReason = true
-                    return
-                }
-                else -> streamFrame(raw) ?: return
-            }
-            val type = obj.optString("type", curEvent)
-
-            if (curEvent == "error" || type == "error" || obj.has("error")) {
-                val errObj = obj.optJSONObject("error")
-                val msg = errObj?.optString("message")?.takeIf { it.isNotBlank() }
-                    ?: obj.optString("message").takeIf { it.isNotBlank() }
-                    ?: "流式生成出错"
-                throw AiStreamException(msg)
-            }
-
-            when (type) {
-                "message_start" -> {
-                    obj.optJSONObject("message")?.optJSONObject("usage")?.let { u ->
-                        val inp = u.optInt("input_tokens", 0) + u.optInt("cache_creation_input_tokens", 0) + u.optInt("cache_read_input_tokens", 0)
-                        val cached = if (u.has("cache_read_input_tokens") && !u.isNull("cache_read_input_tokens")) {
-                            u.optInt("cache_read_input_tokens", 0).takeIf { it > 0 || inp > 0 }
-                        } else null
-                        val out = if (u.has("output_tokens") && !u.isNull("output_tokens")) u.optInt("output_tokens") else null
-                        emit(StreamEvent.Usage(inp.takeIf { it > 0 }, out, cached))
-                    }
-                }
-                "content_block_start" -> {
-                    val idx = obj.optInt("index", 0)
-                    val cb = obj.optJSONObject("content_block") ?: return
-                    val block = parseAnthropicContentBlock(cb)
-                    if (block != null) {
-                        emit(StreamEvent.BlockStart(idx, block))
-                    } else if (cb.optString("type") == "tool_use") {
-                        emit(StreamEvent.DisablePrefix)
-                    }
-                }
-                "content_block_delta" -> {
-                    val idx = obj.optInt("index", 0)
-                    val delta = obj.optJSONObject("delta") ?: return
-                    when (delta.optString("type")) {
-                        "text_delta" -> delta.optString("text", "").takeIf { it.isNotEmpty() }?.let {
-                            emit(StreamEvent.TextDelta(idx, it))
-                        }
-                        "thinking_delta" -> delta.optString("thinking", "").takeIf { it.isNotEmpty() }?.let {
-                            emit(StreamEvent.ThinkingDelta(idx, it))
-                        }
-                        "signature_delta" -> delta.optString("signature", "").takeIf { it.isNotEmpty() }?.let {
-                            emit(StreamEvent.SignatureDelta(idx, it))
-                        }
-                        "citations_delta" -> delta.optJSONObject("citation")?.let { c ->
-                            val cUrl = c.optString("url", "").trim()
-                            if (cUrl.isNotEmpty()) {
-                                emit(
-                                    StreamEvent.CitationDelta(
-                                        idx,
-                                        TextCitation(
-                                            url = cUrl,
-                                            title = c.optNullable("title"),
-                                            citedText = c.optNullable("cited_text"),
-                                        )
-                                    )
-                                )
-                            }
-                        }
-                    }
-                }
-                "content_block_stop" -> {
-                    emit(StreamEvent.BlockStop(obj.optInt("index", 0)))
-                }
-                "message_delta" -> {
-                    obj.optJSONObject("usage")?.let { u ->
-                        val inp = u.optInt("input_tokens", 0) + u.optInt("cache_creation_input_tokens", 0) + u.optInt("cache_read_input_tokens", 0)
-                        val cached = if (u.has("cache_read_input_tokens") && !u.isNull("cache_read_input_tokens")) {
-                            u.optInt("cache_read_input_tokens", 0).takeIf { it > 0 || inp > 0 }
-                        } else null
-                        val out = if (u.has("output_tokens") && !u.isNull("output_tokens")) u.optInt("output_tokens") else null
-                        emit(StreamEvent.Usage(inp.takeIf { it > 0 }, out, cached))
-                    }
-                    obj.optJSONObject("delta")?.let { d ->
-                        val stopReason = d.optNullable("stop_reason")
-                        if (stopReason != null) {
-                            gotStopReason = true
-                            lastStopReason = stopReason
-                        }
-                        val title = d.optNullable("title")?.takeIf {
-                            wantsTitle && (lastStopReason == null || lastStopReason == "end_turn" || lastStopReason == "max_tokens")
-                        }
-                        if (stopReason != null || title != null) {
-                            emit(StreamEvent.Meta(stopReason = stopReason, title = title))
-                        }
-                    }
-                }
-                "message_stop" -> {
-                    if (!gotStopReason) {
-                        gotStopReason = true
-                        emit(StreamEvent.Meta(stopReason = "end_turn"))
-                    }
-                }
-            }
-        }
-
-        BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { reader ->
-            while (true) {
-                val line = reader.readLine() ?: break
-                if (line.isEmpty()) {
-                    flush()
-                    continue
-                }
-                when {
-                    line.startsWith("event:") -> eventName = line.removePrefix("event:").trim()
-                    line.startsWith("data:") -> {
-                        val payload = line.removePrefix("data:").trimStart()
-                        if (payload == "[DONE]") {
-                            flush()
-                            if (!gotStopReason) emit(StreamEvent.Meta(stopReason = "end_turn"))
-                            gotStopReason = true
-                        } else {
-                            dataLines.add(payload)
-                        }
-                    }
-                }
-            }
-            flush()
-        }
-        if (!gotStopReason) {
-            throw AiStreamException("连接意外中断，未能完整接收回复。", kind = AiFailureKind.InterruptedStream)
-        }
-    }
-
-    private fun parseAnthropicContentBlock(cb: JSONObject): ReplyBlock? {
-        return when (cb.optString("type")) {
-            "text" -> {
-                val citArr = cb.optJSONArray("citations")
-                val cits = if (citArr != null) {
-                    List(citArr.length()) { i ->
-                        citArr.optJSONObject(i)?.let { c ->
-                            val u = c.optString("url", "").trim()
-                            if (u.isEmpty()) null else TextCitation(u, c.optNullable("title"), c.optNullable("cited_text"))
-                        }
-                    }.filterNotNull()
-                } else emptyList()
-                ReplyBlock.Text(
-                    text = cb.optString("text", ""),
-                    citations = cits,
-                    isTemplate = cb.optBoolean("is_template", false),
-                )
-            }
-            "thinking" -> ReplyBlock.Thinking(
-                text = cb.optString("thinking", ""),
-                signature = cb.optNullable("signature"),
-                startedAtMs = System.currentTimeMillis(),
-            )
-            "server_tool_use" -> {
-                val input = cb.optJSONObject("input")
-                val qArr = input?.optJSONArray("queries")
-                val queries = if (qArr != null) List(qArr.length()) { qArr.optString(it) }.filter { it.isNotBlank() } else emptyList()
-                val singleQuery = input?.optNullable("query")?.let { listOf(it) }.orEmpty()
-                ReplyBlock.ServerToolUse(
-                    info = ServerToolUseInfo(
-                        id = cb.optString("id", UUID.randomUUID().toString()),
-                        name = cb.optString("name", "deepseek_web_search"),
-                        kind = cb.optString("kind", "search").ifBlank { "search" },
-                        action = input?.optString("action", "")?.ifBlank {
-                            if (cb.optString("name") == "deepseek_read_url") "read_link" else "search"
-                        } ?: "search",
-                        queries = if (queries.isNotEmpty()) queries else singleQuery,
-                        url = input?.optNullable("url"),
-                        pattern = input?.optNullable("pattern"),
-                    )
-                )
-            }
-            "web_search_tool_result" -> {
-                val toolUseId = cb.optString("tool_use_id", "")
-                val kind = cb.optString("kind", "search")
-                var errCode: String? = null
-                val items = mutableListOf<WebSearchResultItem>()
-                val contentVal = cb.opt("content")
-                if (contentVal is JSONObject && contentVal.optString("type") == "web_search_tool_result_error") {
-                    errCode = contentVal.optString("error_code", "error")
-                } else if (contentVal is JSONArray) {
-                    for (i in 0 until contentVal.length()) {
-                        val entry = contentVal.optJSONObject(i) ?: continue
-                        if (entry.optString("type") == "web_search_tool_result_error") {
-                            errCode = entry.optString("error_code", "error")
-                        } else {
-                            val u = entry.optString("url", "").trim()
-                            if (u.isNotEmpty()) {
-                                items.add(
-                                    WebSearchResultItem(
-                                        url = u,
-                                        title = entry.optString("title", u).ifBlank { u },
-                                        snippet = entry.optNullable("snippet") ?: entry.optNullable("content"),
-                                        siteName = entry.optNullable("site_name") ?: entry.optNullable("siteName"),
-                                        siteIcon = entry.optNullable("site_icon") ?: entry.optNullable("favicon") ?: entry.optNullable("icon"),
-                                        pageAge = entry.optNullable("page_age") ?: entry.optNullable("published_at") ?: entry.optNullable("date"),
-                                    )
-                                )
-                            }
-                        }
-                    }
-                }
-                ReplyBlock.WebSearchResult(toolUseId = toolUseId, kind = kind, items = items, errorCode = errCode)
-            }
-            "web_fetch_tool_result" -> {
-                val toolUseId = cb.optString("tool_use_id", "")
-                val kind = cb.optString("kind", "open_page")
-                val sig = cb.optNullable("signature")
-                val cObj = cb.optJSONObject("content")
-                val info = if (cObj?.optString("type") == "web_fetch_tool_result_error") {
-                    WebFetchResultInfo(errorCode = cObj.optString("error_code", "error"))
-                } else {
-                    val inner = cObj?.optJSONObject("content")
-                    val docData = if (kind == "read_link") inner?.optJSONObject("source")?.optNullable("data") else null
-                    WebFetchResultInfo(
-                        url = cObj?.optNullable("url"),
-                        title = inner?.optNullable("title") ?: cObj?.optNullable("title"),
-                        publishedAt = cObj?.optNullable("published_at"),
-                        documentText = docData,
-                    )
-                }
-                ReplyBlock.WebFetchResult(toolUseId = toolUseId, kind = kind, result = info, signature = sig)
-            }
-            else -> null
-        }
-    }
+    internal fun parseAnthropicSse(stream: java.io.InputStream, wantsTitle: Boolean, emit: (StreamEvent) -> Unit) =
+        AnthropicStreamDecoder.decode(stream, wantsTitle, emit)
 
     private fun executeOpenAIStream(
         params: StreamChatParams,
@@ -1027,7 +710,7 @@ class AiStreamClient internal constructor(
             var retryWithoutUsage = false
             executeStreamWithPreHeaderRecovery(req, owner) { res ->
                 if (!res.isSuccessful) {
-                    val error = res.body?.string().orEmpty()
+                    val error = res.peekBody(64 * 1024L).string()
                     if (includeUsage && ProviderRequests.rejectsUsage(res.code, error)) {
                         retryWithoutUsage = true
                         return@executeStreamWithPreHeaderRecovery
@@ -1036,7 +719,7 @@ class AiStreamClient internal constructor(
                 }
                 val ct = res.header("Content-Type").orEmpty().lowercase()
                 if (ct.contains("application/json")) {
-                    throw classifyHttpError(res.code, res.body?.string().orEmpty(), ApiProtocol.OPENAI)
+                    throw classifyHttpError(res.code, res.peekBody(64 * 1024L).string(), ApiProtocol.OPENAI)
                 }
                 val stream = res.body?.byteStream() ?: throw AiStreamException("服务端未返回有效流")
                 parseOpenAISse(stream, emit)
@@ -1048,291 +731,8 @@ class AiStreamClient internal constructor(
         }
     }
 
-    internal fun parseOpenAISse(stream: java.io.InputStream, emit: (StreamEvent) -> Unit) {
-        var nextBlockIdx = 0
-        var activeThinkingIdx: Int? = null
-        var activeTextIdx: Int? = null
-        var sawDoneOrFinish = false
-        var emittedFinish = false
-        var syntheticToolSeq = 0
-        val pendingUrlCitations = mutableListOf<WebSearchResultItem>()
-        val fallbackSearchResults = mutableListOf<WebSearchResultItem>()
-        val fallbackIndexByUrl = HashMap<String, Int>()
-        val seenToolUseIds = HashSet<String>()
-        val emittedToolResultIds = HashSet<String>()
-        var emittedAnyText = false
-        val deferredToolBlocks = mutableListOf<ReplyBlock>()
-        val dataLines = mutableListOf<String>()
-
-        fun recordFallbackSources(items: List<WebSearchResultItem>) {
-            for (item in items) {
-                val existingIdx = fallbackIndexByUrl[item.url]
-                if (existingIdx != null) {
-                    val prev = fallbackSearchResults[existingIdx]
-                    fallbackSearchResults[existingIdx] = WebSearchResultItem(
-                        url = prev.url,
-                        title = if (prev.title == prev.url && item.title.isNotBlank()) item.title else prev.title,
-                        snippet = prev.snippet?.takeIf { it.isNotBlank() } ?: item.snippet,
-                        siteName = prev.siteName?.takeIf { it.isNotBlank() } ?: item.siteName,
-                        siteIcon = prev.siteIcon?.takeIf { it.isNotBlank() } ?: item.siteIcon,
-                        pageAge = prev.pageAge?.takeIf { it.isNotBlank() } ?: item.pageAge,
-                    )
-                } else {
-                    fallbackIndexByUrl[item.url] = fallbackSearchResults.size
-                    fallbackSearchResults.add(item)
-                }
-            }
-        }
-
-        fun closeThinking() {
-            activeThinkingIdx?.let {
-                emit(StreamEvent.BlockStop(it))
-                activeThinkingIdx = null
-            }
-        }
-
-        fun closeText() {
-            activeTextIdx?.let {
-                emit(StreamEvent.BlockStop(it))
-                activeTextIdx = null
-            }
-        }
-
-        fun emitOrDeferToolBlock(block: ReplyBlock) {
-            if (emittedAnyText) {
-                deferredToolBlocks.add(block)
-            } else {
-                closeThinking(); closeText()
-                val idx = nextBlockIdx++
-                emit(StreamEvent.BlockStart(idx, block))
-                emit(StreamEvent.BlockStop(idx))
-            }
-        }
-
-        fun emitToolEventObject(ev: JSONObject, forceComplete: Boolean = false) {
-            // Anthropic-style content_block inside server_tool_event
-            ev.optJSONObject("content_block")?.let { cb ->
-                val block = parseAnthropicContentBlock(cb) ?: return
-                when (block) {
-                    is ReplyBlock.ServerToolUse -> if (seenToolUseIds.add(block.info.id)) {
-                        emitOrDeferToolBlock(block)
-                    }
-                    is ReplyBlock.WebSearchResult -> if (emittedToolResultIds.add(block.toolUseId)) {
-                        emitOrDeferToolBlock(block)
-                    }
-                    is ReplyBlock.WebFetchResult -> if (emittedToolResultIds.add(block.toolUseId)) {
-                        emitOrDeferToolBlock(block)
-                    }
-                    else -> emitOrDeferToolBlock(block)
-                }
-                return
-            }
-            val call = ev.optJSONObject("call") ?: ev
-            val callIndex = if (call.has("index") && !call.isNull("index")) {
-                call.optInt("index", -1).takeIf { it >= 0 }
-            } else null
-            val id = call.optString("id", "").trim().ifEmpty {
-                if (callIndex != null) "srvtoolu_oai_$callIndex" else "srvtoolu_oai_${syntheticToolSeq++}"
-            }
-            val name = call.optString("name", "").ifBlank { call.optString("type", "deepseek_web_search") }
-            val actionObj = call.optJSONObject("action")
-            val rawAction = (actionObj?.optString("action", "")?.ifBlank { actionObj.optString("type", "") }
-                ?: call.optString("action", "")).lowercase()
-            val isReadUrl = name == "deepseek_read_url" || call.optString("type", "") == "deepseek_read_url" || rawAction == "read_link"
-            val validKinds = setOf("search", "deep_search", "image_search", "deep_image_search", "read_link")
-            val rawKind = call.optString("kind", "").ifBlank { ev.optString("kind", "") }
-            val kind = if (rawKind in validKinds) rawKind else if (isReadUrl) "read_link" else "search"
-            val action = when {
-                isReadUrl || rawAction == "read_link" -> "read_link"
-                rawAction == "open_page" -> "open_page"
-                rawAction == "find_in_page" -> "find_in_page"
-                else -> "search"
-            }
-            val queries = mutableListOf<String>()
-            (actionObj?.optJSONArray("queries") ?: call.optJSONArray("queries"))?.let { qa ->
-                for (i in 0 until qa.length()) qa.optString(i).trim().takeIf { it.isNotEmpty() }?.let { if (it !in queries) queries.add(it) }
-            }
-            (actionObj?.optNullable("query") ?: call.optNullable("query"))?.let { if (it !in queries) queries.add(it) }
-            val actionUrl = actionObj?.optNullable("url") ?: call.optNullable("url")
-            val actionPattern = actionObj?.optNullable("pattern") ?: call.optNullable("pattern")
-            val evType = ev.optString("type", "").lowercase()
-            val effectiveComplete = forceComplete || evType == "call_completed"
-            val rawStatus = (call.optString("status", "").ifBlank { ev.optString("status", "") }).lowercase()
-            val status = if (rawStatus.isEmpty() && effectiveComplete) "completed" else rawStatus
-
-            if (seenToolUseIds.add(id)) {
-                emitOrDeferToolBlock(
-                    ReplyBlock.ServerToolUse(
-                        info = ServerToolUseInfo(
-                            id = id,
-                            name = if (isReadUrl) "deepseek_read_url" else "deepseek_web_search",
-                            kind = kind,
-                            action = action,
-                            queries = queries,
-                            url = actionUrl,
-                            pattern = actionPattern,
-                        )
-                    )
-                )
-            }
-
-            if (action == "search") {
-                val searchKind = if (kind == "read_link") "search" else kind
-                val sourcesArr = call.optJSONArray("sources")
-                    ?: call.optJSONArray("results")
-                    ?: ev.optJSONArray("sources")
-                    ?: ev.optJSONArray("results")
-                if (status == "failed") {
-                    if (emittedToolResultIds.add(id)) {
-                        emitOrDeferToolBlock(ReplyBlock.WebSearchResult(toolUseId = id, kind = searchKind, items = emptyList(), errorCode = "unavailable"))
-                    }
-                } else if (sourcesArr != null || status == "completed") {
-                    val items = sourcesArr?.let { parseSearchItemsArray(it) }.orEmpty()
-                    if ((items.isNotEmpty() || status == "completed") && emittedToolResultIds.add(id)) {
-                        emitOrDeferToolBlock(ReplyBlock.WebSearchResult(toolUseId = id, kind = searchKind, items = items))
-                    }
-                }
-            } else {
-                val resObj = call.optJSONObject("result") ?: ev.optJSONObject("result")
-                if ((status == "completed" || status == "failed" || resObj != null) && emittedToolResultIds.add(id)) {
-                    val fetchKind = if (kind == "read_link") "read_link" else "deep_search"
-                    val errCode = resObj?.optNullable("error_code") ?: if (status == "failed") "unavailable" else null
-                    val info = if (errCode != null) {
-                        WebFetchResultInfo(errorCode = errCode)
-                    } else {
-                        WebFetchResultInfo(
-                            url = resObj?.optNullable("url") ?: actionUrl,
-                            title = resObj?.optNullable("title"),
-                            publishedAt = resObj?.optNullable("published_at"),
-                        )
-                    }
-                    emitOrDeferToolBlock(ReplyBlock.WebFetchResult(toolUseId = id, kind = fetchKind, result = info))
-                }
-            }
-        }
-
-        fun flush() {
-            if (dataLines.isEmpty()) return
-            val raw = dataLines.joinToString("\n").trim()
-            dataLines.clear()
-            if (raw.isEmpty()) return
-            if (raw == "[DONE]") {
-                sawDoneOrFinish = true
-                return
-            }
-            val obj = streamFrame(raw) ?: return
-            obj.optJSONObject("error")?.let { err ->
-                throw AiStreamException(err.optString("message", "流式接口返回错误"))
-            }
-            obj.optJSONObject("usage")?.let { u ->
-                emit(ProviderRequests.openAIUsage(u))
-            }
-            obj.optJSONObject("server_tool_event")?.let {
-                emitToolEventObject(it, forceComplete = it.optString("type").equals("call_completed", ignoreCase = true))
-            }
-            // Accumulate top-level search_results / citations across all chunks (synthesized at stream end if no tool results)
-            obj.optJSONArray("search_results")?.let { recordFallbackSources(parseSearchItemsArray(it)) }
-            obj.optJSONArray("citations")?.let { recordFallbackSources(parseSearchItemsArray(it)) }
-
-            val choice = obj.optJSONArray("choices")?.optJSONObject(0) ?: return
-            choice.optJSONObject("server_tool_event")?.let {
-                emitToolEventObject(it, forceComplete = it.optString("type").equals("call_completed", ignoreCase = true))
-            }
-            val delta = choice.optJSONObject("delta")
-            if (delta != null) {
-                delta.optJSONArray("server_tool_calls")?.let { arr ->
-                    for (i in 0 until arr.length()) arr.optJSONObject(i)?.let { emitToolEventObject(it, forceComplete = true) }
-                }
-                val reasoning = delta.optNullable("reasoning_content") ?: delta.optNullable("reasoning")
-                if (!reasoning.isNullOrEmpty()) {
-                    closeText()
-                    if (activeThinkingIdx == null) {
-                        activeThinkingIdx = nextBlockIdx++
-                        emit(StreamEvent.BlockStart(activeThinkingIdx!!, ReplyBlock.Thinking(startedAtMs = System.currentTimeMillis())))
-                    }
-                    emit(StreamEvent.ThinkingDelta(activeThinkingIdx!!, reasoning))
-                }
-                val content = delta.optNullable("content")
-                if (!content.isNullOrEmpty()) {
-                    emittedAnyText = true
-                    closeThinking()
-                    if (activeTextIdx == null) {
-                        activeTextIdx = nextBlockIdx++
-                        emit(StreamEvent.BlockStart(activeTextIdx!!, ReplyBlock.Text()))
-                    }
-                    emit(StreamEvent.TextDelta(activeTextIdx!!, content))
-                }
-                delta.optJSONArray("annotations")?.let { anns ->
-                    for (i in 0 until anns.length()) {
-                        val item = anns.optJSONObject(i) ?: continue
-                        val cit = item.optJSONObject("url_citation") ?: item
-                        val cUrl = cit.optString("url", "").trim()
-                        if (cUrl.isNotEmpty()) {
-                            val title = cit.optNullable("title")
-                            if (activeTextIdx == null) {
-                                activeTextIdx = nextBlockIdx++
-                                emit(StreamEvent.BlockStart(activeTextIdx!!, ReplyBlock.Text()))
-                            }
-                            emit(StreamEvent.CitationDelta(activeTextIdx!!, TextCitation(url = cUrl, title = title)))
-                            pendingUrlCitations.add(WebSearchResultItem(url = cUrl, title = title ?: cUrl))
-                        }
-                    }
-                }
-            }
-            val finish = choice.optNullable("finish_reason")
-            if (finish != null) {
-                sawDoneOrFinish = true
-                emittedFinish = true
-                val mapped = when (finish) {
-                    "length" -> "max_tokens"
-                    "content_filter" -> "refusal"
-                    "stop", "end_turn" -> "end_turn"
-                    "tool_calls", "function_call" -> "tool_use"
-                    else -> finish
-                }
-                emit(StreamEvent.Meta(stopReason = mapped))
-            }
-        }
-
-        BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { reader ->
-            while (true) {
-                val line = reader.readLine() ?: break
-                if (line.isEmpty()) {
-                    flush()
-                    continue
-                }
-                if (line.startsWith("data:")) {
-                    val payload = line.removePrefix("data:").trimStart()
-                    if (payload == "[DONE]") {
-                        flush()
-                        sawDoneOrFinish = true
-                    } else {
-                        dataLines.add(payload)
-                    }
-                }
-            }
-            flush()
-        }
-        closeThinking()
-        closeText()
-        if (emittedToolResultIds.isEmpty()) {
-            if (fallbackSearchResults.isEmpty() && pendingUrlCitations.isNotEmpty()) {
-                recordFallbackSources(pendingUrlCitations)
-            }
-            if (fallbackSearchResults.isNotEmpty()) {
-                val tid = "srvtoolu_oai_synth_${syntheticToolSeq++}"
-                deferredToolBlocks.add(ReplyBlock.ServerToolUse(info = ServerToolUseInfo(tid, "deepseek_web_search", "search", "search")))
-                deferredToolBlocks.add(ReplyBlock.WebSearchResult(toolUseId = tid, kind = "search", items = fallbackSearchResults.toList()))
-            }
-        }
-        if (deferredToolBlocks.isNotEmpty()) {
-            emit(StreamEvent.PrependToolBlocks(deferredToolBlocks.toList()))
-        }
-        if (!sawDoneOrFinish) {
-            throw AiStreamException("连接意外中断，未能完整接收回复。", kind = AiFailureKind.InterruptedStream)
-        }
-        if (!emittedFinish) emit(StreamEvent.Meta(stopReason = "end_turn"))
-    }
+    internal fun parseOpenAISse(stream: java.io.InputStream, emit: (StreamEvent) -> Unit) =
+        OpenAIStreamDecoder.decode(stream, emit)
 
     private fun executeGeminiStream(
         params: StreamChatParams,
@@ -1357,7 +757,7 @@ class AiStreamClient internal constructor(
             var shouldContinueAttempt = false
             executeStreamWithPreHeaderRecovery(req, owner) { res ->
                 if (!res.isSuccessful) {
-                    val raw = res.body?.string().orEmpty()
+                    val raw = res.peekBody(64 * 1024L).string()
                     if (attempt < 2) {
                         if (includeThinking && (res.code == 400 || res.code == 422) &&
                             Regex("thinkingConfig|includeThoughts|thinking_config|include_thoughts|thinking is not supported|thought summaries", RegexOption.IGNORE_CASE).containsMatchIn(raw)
@@ -1366,13 +766,11 @@ class AiStreamClient internal constructor(
                             shouldContinueAttempt = true
                             return@executeStreamWithPreHeaderRecovery
                         }
-                        if (includeSearch && (
-                                ((res.code == 400 || res.code == 422) &&
-                                    Regex("google_search|googleSearch|search grounding|grounding is not supported|tools.*not supported", RegexOption.IGNORE_CASE).containsMatchIn(raw)) ||
-                                    (res.code == 429 && Regex("exceeded your current quota|RESOURCE_EXHAUSTED", RegexOption.IGNORE_CASE).containsMatchIn(raw))
-                                )
-                        ) {
-                            includeSearch = false
+                        if (includeSearch && (res.code == 400 || res.code == 422) &&
+                        Regex("google_search|googleSearch|search grounding|grounding is not supported|tools.*not supported",
+                            RegexOption.IGNORE_CASE).containsMatchIn(raw)
+                    ) {
+                        includeSearch = false
                             shouldContinueAttempt = true
                             return@executeStreamWithPreHeaderRecovery
                         }
@@ -1517,115 +915,8 @@ class AiStreamClient internal constructor(
         }
     }
 
-    internal fun parseGeminiSse(stream: java.io.InputStream, emit: (StreamEvent) -> Unit) {
-        var finished = false
-        var nextBlockIdx = 0
-        var activeThinkingIdx: Int? = null
-        var activeTextIdx: Int? = null
-        val queries = LinkedHashSet<String>()
-        val results = LinkedHashMap<String, WebSearchResultItem>()
-        val dataLines = mutableListOf<String>()
-
-        fun closeThinking() {
-            activeThinkingIdx?.let { emit(StreamEvent.BlockStop(it)); activeThinkingIdx = null }
-        }
-        fun closeText() {
-            activeTextIdx?.let { emit(StreamEvent.BlockStop(it)); activeTextIdx = null }
-        }
-
-        fun flush() {
-            if (dataLines.isEmpty()) return
-            val raw = dataLines.joinToString("\n").trim()
-            dataLines.clear()
-            if (raw.isEmpty() || raw == "[DONE]") return
-            val obj = streamFrame(raw) ?: return
-            obj.optJSONObject("error")?.let { err ->
-                throw AiStreamException(err.optString("message", "Gemini 流式返回错误"))
-            }
-            obj.optJSONObject("usageMetadata")?.let { u ->
-                val inp = u.optInt("promptTokenCount", 0).takeIf { it > 0 }
-                val cached = u.optInt("cachedContentTokenCount", 0).takeIf { it > 0 }
-                val out = (u.optInt("candidatesTokenCount", 0) + u.optInt("thoughtsTokenCount", 0)).takeIf { it > 0 }
-                emit(StreamEvent.Usage(inp, out, cached))
-            }
-            val blockReason = obj.optJSONObject("promptFeedback")?.optNullable("blockReason")
-            if (blockReason != null) {
-                finished = true
-                emit(StreamEvent.Meta(stopReason = "refusal"))
-                return
-            }
-            val cand = obj.optJSONArray("candidates")?.optJSONObject(0) ?: return
-            cand.optJSONObject("groundingMetadata")?.let { gm ->
-                gm.optJSONArray("webSearchQueries")?.let { qa ->
-                    for (i in 0 until qa.length()) qa.optString(i).trim().takeIf { it.isNotEmpty() }?.let { queries.add(it) }
-                }
-                gm.optJSONArray("groundingChunks")?.let { ca ->
-                    for (i in 0 until ca.length()) {
-                        val web = ca.optJSONObject(i)?.optJSONObject("web") ?: continue
-                        val u = web.optString("uri", "").trim()
-                        if (u.isNotEmpty()) {
-                            results.putIfAbsent(u, WebSearchResultItem(url = u, title = web.optString("title", u).ifBlank { u }))
-                        }
-                    }
-                }
-            }
-            cand.optJSONObject("content")?.optJSONArray("parts")?.let { parts ->
-                for (i in 0 until parts.length()) {
-                    val p = parts.optJSONObject(i) ?: continue
-                    val text = p.optString("text", "")
-                    if (text.isEmpty()) continue
-                    if (p.optBoolean("thought", false)) {
-                        closeText()
-                        if (activeThinkingIdx == null) {
-                            activeThinkingIdx = nextBlockIdx++
-                            emit(StreamEvent.BlockStart(activeThinkingIdx!!, ReplyBlock.Thinking(startedAtMs = System.currentTimeMillis())))
-                        }
-                        emit(StreamEvent.ThinkingDelta(activeThinkingIdx!!, text))
-                    } else {
-                        closeThinking()
-                        if (activeTextIdx == null) {
-                            activeTextIdx = nextBlockIdx++
-                            emit(StreamEvent.BlockStart(activeTextIdx!!, ReplyBlock.Text()))
-                        }
-                        emit(StreamEvent.TextDelta(activeTextIdx!!, text))
-                    }
-                }
-            }
-            val fin = cand.optNullable("finishReason")
-            if (fin != null) {
-                finished = true
-                val mapped = when (fin) {
-                    "SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII", "IMAGE_SAFETY" -> "refusal"
-                    "MAX_TOKENS" -> "max_tokens"
-                    "STOP" -> "end_turn"
-                    else -> throw AiStreamException("模型未能正常完成回复", kind = AiFailureKind.InterruptedStream)
-                }
-                emit(StreamEvent.Meta(stopReason = mapped))
-            }
-        }
-
-        BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { reader ->
-            while (true) {
-                val line = reader.readLine() ?: break
-                if (line.isEmpty()) { flush(); continue }
-                if (line.startsWith("data:")) dataLines.add(line.removePrefix("data:").trimStart())
-            }
-            flush()
-        }
-        closeThinking(); closeText()
-        if (!finished) throw AiStreamException("连接意外中断，未能完整接收回复。", kind = AiFailureKind.InterruptedStream)
-        if (queries.isNotEmpty() || results.isNotEmpty()) {
-            val tid = "srvtoolu_gemini_search_0"
-            emit(
-                StreamEvent.PrependToolBlocks(
-                    listOf(
-                        ReplyBlock.ServerToolUse(info = ServerToolUseInfo(tid, "deepseek_web_search", "search", "search", queries.toList())),
-                        ReplyBlock.WebSearchResult(toolUseId = tid, kind = "search", items = results.values.toList()),
-                    )
-                )
-            )
-        }
-    }
+    internal fun parseGeminiSse(stream: java.io.InputStream, emit: (StreamEvent) -> Unit) =
+        GeminiStreamDecoder.decode(stream, emit)
 
     suspend fun fetchBalance(settings: AppSettings): AccountBalance? = withContext(Dispatchers.IO) {
         if (!settings.hasActiveCredential) return@withContext null
@@ -1638,7 +929,7 @@ class AiStreamClient internal constructor(
         val origin = normalizeOrigin(settings.effectiveBaseUrl)
         val preferCny = settings.locale == AppLocale.ZH_CN
 
-        fun getJson(url: String, useDshHeader: Boolean): JSONObject? {
+        suspend fun getJson(url: String, useDshHeader: Boolean): JSONObject? {
             val req = Request.Builder()
                 .url(url)
                 .header("Accept", "application/json")
@@ -1647,12 +938,16 @@ class AiStreamClient internal constructor(
                 }
                 .get()
                 .build()
-            return runCatching {
-                quickClient.newCall(req).execute().use { res ->
-                    if (!res.isSuccessful) return@use null
+            return try {
+                quickClient.newCall(req).consumeCancellable { res ->
+                    if (!res.isSuccessful) return@consumeCancellable null
                     JSONObject(res.body?.string().orEmpty())
                 }
-            }.getOrNull()
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                null
+            }
         }
 
         if (settings.isUsingDeepSeekAccount) {
@@ -1863,110 +1158,6 @@ class AiStreamClient internal constructor(
         } else {
             JSONObject().put("type", "file").put("file_id", fileId)
         }
-
-    private fun parseSearchItemsArray(arr: JSONArray): List<WebSearchResultItem> {
-        val out = mutableListOf<WebSearchResultItem>()
-        for (i in 0 until arr.length()) {
-            val raw = arr.opt(i) ?: continue
-            if (raw is String && raw.startsWith("http")) {
-                out.add(WebSearchResultItem(url = raw, title = raw))
-            } else if (raw is JSONObject) {
-                val u = raw.optString("url", "").trim()
-                if (u.isNotEmpty()) {
-                    out.add(
-                        WebSearchResultItem(
-                            url = u,
-                            title = raw.optString("title", u).ifBlank { u },
-                            snippet = raw.optNullable("snippet") ?: raw.optNullable("content"),
-                            siteName = raw.optNullable("site_name") ?: raw.optNullable("siteName"),
-                            siteIcon = raw.optNullable("site_icon") ?: raw.optNullable("favicon") ?: raw.optNullable("icon"),
-                            pageAge = raw.optNullable("page_age") ?: raw.optNullable("published_at") ?: raw.optNullable("date"),
-                        )
-                    )
-                }
-            }
-        }
-        return out
-    }
-
-    private fun classifyHttpError(status: Int, rawBody: String, protocol: ApiProtocol): AiStreamException {
-        val rawMsg = extractRawErrorMessage(rawBody)
-        if (Regex("""user input too long.*exceeds max 32768 tokens""", RegexOption.IGNORE_CASE).containsMatchIn(rawMsg)) {
-            return AiStreamException(rawMsg, status, AiFailureKind.Input32kLimit)
-        }
-        Regex("""Too many images:\s*max\s+(\d+)\s+images""", RegexOption.IGNORE_CASE).find(rawMsg)?.let { m ->
-            val cap = m.groupValues[1].toIntOrNull()
-            if (cap != null && cap >= 0) return AiStreamException(rawMsg, status, AiFailureKind.TooManyImages(cap))
-        }
-        if (status == 400) {
-            Regex("""messages\.(\d+)\.content\.(\d+):.*(?:unsupported image|invalid image|image is too large|too large to process)""", RegexOption.IGNORE_CASE)
-                .find(rawMsg)?.let { m ->
-                    val mi = m.groupValues[1].toIntOrNull()
-                    val bi = m.groupValues[2].toIntOrNull()
-                    if (mi != null && bi != null) {
-                        return AiStreamException(rawMsg, status, AiFailureKind.UnsupportedImage(mi, bi))
-                    }
-                }
-        }
-        if (status == 400 || status == 422) {
-            if (Regex("""file_ids? do(?:es)? not exist or (?:are|is) not created under your account|file data not found for file_id|(?:\.source)?\.?file_id[:\s]+invalid file_id|invalid file_id""", RegexOption.IGNORE_CASE)
-                    .containsMatchIn(rawMsg)
-            ) {
-                val ids = Regex("""file-(?:api|rk)-[\w-]+|\bfile-[a-zA-Z0-9_-]{12,}\b""")
-                    .findAll(rawMsg).map { it.value }.toSet()
-                return AiStreamException(rawMsg, status, AiFailureKind.InvalidatedFiles(ids))
-            }
-            if (protocol == ApiProtocol.OPENAI) {
-                if (Regex("""web_search_options|deepseek_web_search|deepseek_read_url|unknown.*tool|tools.*not supported""", RegexOption.IGNORE_CASE).containsMatchIn(rawMsg)) {
-                    return AiStreamException(rawMsg, status, AiFailureKind.OpenAISearchRejected)
-                }
-                if (Regex("""unknown.*thinking|unrecognized.*thinking|thinking.*not supported""", RegexOption.IGNORE_CASE).containsMatchIn(rawMsg)) {
-                    return AiStreamException(rawMsg, status, AiFailureKind.OpenAIThinkingRejected)
-                }
-                if (Regex("""type.*file.*not supported|invalid.*file_id|file_id.*required""", RegexOption.IGNORE_CASE).containsMatchIn(rawMsg)) {
-                    return AiStreamException(rawMsg, status, AiFailureKind.OpenAIFileBlockRejected)
-                }
-            }
-        }
-
-        val friendly = when {
-            status == 401 -> "API Key 无效或已过期，请检查后重试"
-            status == 402 -> "账户余额不足，请充值后重试"
-            status == 413 -> "文件体积超过服务端限制（HTTP 413），请压缩或精简后重试"
-            status == 429 -> "请求过于频繁（HTTP 429），请稍后再试"
-            status >= 500 -> "服务器繁忙（HTTP $status），请稍后再试"
-            Regex("""User file count limit exceeded.*?limit (\d+)""", RegexOption.IGNORE_CASE).containsMatchIn(rawMsg) -> {
-                val lim = Regex("""limit (\d+)""", RegexOption.IGNORE_CASE).find(rawMsg)?.groupValues?.get(1) ?: ""
-                "服务端文件数量已达上限（最多 $lim 个），请清理旧文件后重试"
-            }
-            Regex("""User storage quota exceeded.*?limit ([\d.]+) GB""", RegexOption.IGNORE_CASE).containsMatchIn(rawMsg) -> {
-                val lim = Regex("""limit ([\d.]+) GB""", RegexOption.IGNORE_CASE).find(rawMsg)?.groupValues?.get(1) ?: ""
-                "服务端文件存储空间已满（上限 $lim GB）"
-            }
-            Regex("""You have uploaded an (?:unsupported|invalid) (?:file|image)|The image is too large to process|password-protected|Failed to recognize the file""", RegexOption.IGNORE_CASE).containsMatchIn(rawMsg) -> {
-                "文件格式不受支持或无法解析（可能已加密或图片过大）"
-            }
-            rawMsg.isNotBlank() -> rawMsg
-            else -> "请求失败（HTTP $status）"
-        }
-        return AiStreamException(friendly, status, AiFailureKind.Generic)
-    }
-
-    private fun extractRawErrorMessage(raw: String): String {
-        val trimmed = raw.trim()
-        if (trimmed.isEmpty()) return ""
-        return runCatching {
-            val obj = JSONObject(trimmed)
-            val errObj = obj.optJSONObject("error")
-            errObj?.optString("message")?.takeIf { it.isNotBlank() }
-                ?: obj.optString("message").takeIf { it.isNotBlank() }
-                ?: obj.optString("error").takeIf { it.isNotBlank() }
-                ?: trimmed
-        }.getOrDefault(trimmed.take(400))
-    }
-
-    private fun JSONObject.optNullable(key: String): String? =
-        if (!has(key) || isNull(key)) null else optString(key).takeIf { it.isNotEmpty() }
 
     companion object {
         const val FILES_BETA_HEADER = "files-api-2025-04-14"

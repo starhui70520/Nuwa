@@ -1,5 +1,6 @@
 package com.rankchord.nuwa.nativeapp.service
 
+import com.rankchord.nuwa.nativeapp.network.consumeCancellable
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -44,7 +45,7 @@ class SpeechPlaybackTest {
             val call = offlineCall { if (!afterRead) block() }
             val plays = AtomicInteger()
             val worker = launch(Dispatchers.IO) {
-                call.readSpeechResponse { res ->
+                call.consumeCancellable { res ->
                     val pcm = checkNotNull(res.body).bytes()
                     if (afterRead) block()
                     pcm
@@ -97,7 +98,7 @@ class SpeechPlaybackTest {
 
     @Test fun normalReadKeepsBytesAndDoesNotCancelCall() = runBlocking(Dispatchers.IO) {
         val call = offlineCall()
-        val bytes = call.readSpeechResponse { checkNotNull(it.body).bytes() }
+        val bytes = call.consumeCancellable { checkNotNull(it.body).bytes() }
         assertArrayEquals(byteArrayOf(1, 2), bytes)
         assertFalse(call.isCanceled())
     }

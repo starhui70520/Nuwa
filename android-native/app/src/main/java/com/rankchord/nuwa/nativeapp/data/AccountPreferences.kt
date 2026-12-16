@@ -111,6 +111,15 @@ internal class AccountPreferences(
         return if (generation != null && generation != general.getString(GENERATION, null)) vault else general
     }
 
+    // Include unreadable ciphertext. A transient keystore failure is not permission to
+    // infer a different route or overwrite the original account during migration.
+    fun hasMaterial(mode: AuthMode): Boolean = owners.any { (key, owner) ->
+        owner == mode && !vault.getString(key, null).isNullOrBlank()
+    }
+
+    fun hasSavedCredentialsOrSelection(): Boolean =
+        source().contains("nuwa.authMode") || owners.keys.any { vault.contains(it) }
+
     fun load(): Map<String, String> {
         val upgrades = mutableMapOf<String, String>()
         val decoded = owners.keys.associateWith { key ->
@@ -139,6 +148,9 @@ internal class AccountPreferences(
         "nuwa.apiProtocol" to s.apiProtocol.key,
         "nuwa.apiBaseUrl" to s.apiBaseUrl,
         "nuwa.apiModel" to s.apiModel,
+        "nuwa.legacyFreeNoticeDismissed" to s.legacyFreeNoticeDismissed,
+        "nuwa.sponsoredSummaryScope" to s.sponsoredSummaryScope,
+        "nuwa.characterExtractionScope" to s.characterExtractionScope,
     )
 
     fun loaded(settings: AppSettings) {
@@ -149,6 +161,7 @@ internal class AccountPreferences(
         for ((key, value) in values) {
             when (value) {
                 is Long -> putLong(key, value)
+                is Boolean -> putBoolean(key, value)
                 is String -> putString(key, value)
                 null -> remove(key)
                 else -> error("Unexpected account preference type")

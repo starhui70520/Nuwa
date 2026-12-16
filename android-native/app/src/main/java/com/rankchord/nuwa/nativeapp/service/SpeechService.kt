@@ -1,5 +1,6 @@
 package com.rankchord.nuwa.nativeapp.service
 
+import com.rankchord.nuwa.nativeapp.network.consumeCancellable
 import android.annotation.SuppressLint
 import android.content.Context
 import android.media.AudioAttributes
@@ -165,7 +166,7 @@ class SpeechService(private val appContext: Context) {
                     .header("Content-Type", "application/json")
                     .post(body.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
                     .build()
-                val pcmBytes = client.newCall(req).readSpeechResponse { res ->
+                val pcmBytes = client.newCall(req).consumeCancellable { res ->
                     if (!res.isSuccessful) throw IllegalStateException("HTTP ${res.code}")
                     res.body?.bytes() ?: throw IllegalStateException("Empty PCM")
                 }
@@ -524,7 +525,7 @@ class SpeechService(private val appContext: Context) {
                 .header("Authorization", "Bearer $apiKey")
                 .post(mp)
                 .build()
-            return client.newCall(req).readSpeechResponse { res ->
+            return client.newCall(req).consumeCancellable { res ->
                 res.code to res.body?.string().orEmpty()
             }
         }

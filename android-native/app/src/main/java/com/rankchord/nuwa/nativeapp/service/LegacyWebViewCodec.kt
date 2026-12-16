@@ -1,6 +1,7 @@
 package com.rankchord.nuwa.nativeapp.service
 
 import com.rankchord.nuwa.nativeapp.data.SettingsPrefs
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import com.rankchord.nuwa.nativeapp.model.ApiProtocol
 import com.rankchord.nuwa.nativeapp.model.AppLocale
 import com.rankchord.nuwa.nativeapp.model.AppSettings
@@ -64,6 +65,7 @@ object LegacyWebViewCodec {
     fun mergeLegacySettings(
         current: AppSettings,
         legacyStorage: Map<String, String>,
+        hasNativeAccountProfile: Boolean = false,
     ): Pair<AppSettings, Boolean> {
         if (legacyStorage.isEmpty()) return current to false
 
@@ -86,33 +88,42 @@ object LegacyWebViewCodec {
         val legacyRcRankaiKeyId = str("chat-demo:rc-rankai-key-id")
         val legacyRcQuotaMode = str("chat-demo:rc-daily-quota-mode")
         val legacyRcDeviceId = str("chat-demo:rc-device-id")
-        val legacyApiKey = str("chat-demo:api-key")
         val legacyProtocolRaw = str("chat-demo:api-protocol")
         val legacyBaseUrl = str("chat-demo:api-base-url")
         val legacyModel = str("chat-demo:api-model")
-        val legacyAuthModeRaw = str("chat-demo:auth-mode")
 
-        val hasLegacyCredential = !legacyDshToken.isNullOrBlank() ||
-            !legacyApiKey.isNullOrBlank() ||
-            ((!legacyRcRefresh.isNullOrBlank() || !legacyRcAccess.isNullOrBlank()) && !legacyRcUser?.id.isNullOrBlank())
-
-        val importCredentials = !current.hasActiveCredential && hasLegacyCredential
+        // Import a credential together with its original route. An explicitly malformed URL
+        // must not silently select either the native profile's host or the web default.
+        val legacyEndpoint = if ("chat-demo:api-base-url" in legacyStorage) legacyBaseUrl
+            else NuwaDefaults.DEEPSEEK_ORIGIN
+        val safeEndpoint = legacyEndpoint?.toHttpUrlOrNull()?.takeIf {
+            it.isHttps && it.username.isEmpty() && it.password.isEmpty()
+        }
+        val legacyApiKey = str("chat-demo:api-key")?.takeIf { safeEndpoint != null }
+        val legacySignedIn = (legacyRcRefresh != null || legacyRcAccess != null) && !legacyRcUser?.id.isNullOrBlank()
+        val hasLegacyCredential = legacyDshToken != null || legacyApiKey != null || legacySignedIn
+        val acceptProfile = !hasNativeAccountProfile && !current.legacyFreeNoticeDismissed &&
+            current.apiKey.isBlank() && current.dshToken.isBlank() && current.rcUser == null &&
+            current.rcAccessToken.isBlank() && current.rcRefreshToken.isBlank() && current.rcRankaiApiKey.isBlank()
+        val importCredentials = acceptProfile && hasLegacyCredential
+        val importRank = importCredentials && legacySignedIn
+        val importProvider = importCredentials && legacyApiKey != null
 
         val nextDshToken = if (importCredentials && legacyDshToken != null) legacyDshToken else current.dshToken
         val nextDshLabel = if (importCredentials && legacyDshLabel != null) legacyDshLabel else current.dshAccountLabel
-        val nextRcAccess = if (importCredentials && legacyRcAccess != null) legacyRcAccess else current.rcAccessToken
-        val nextRcRefresh = if (importCredentials && legacyRcRefresh != null) legacyRcRefresh else current.rcRefreshToken
-        val nextRcExpires = if (importCredentials && legacyRcExpiresSec > 0L) legacyRcExpiresSec else current.rcAccessExpiresAtSec
-        val nextRcSessionId = if (importCredentials && legacyRcSessionId != null) legacyRcSessionId else current.rcSessionId
-        val nextRcUser = if (importCredentials && legacyRcUser != null) legacyRcUser else current.rcUser
-        val nextRcRankaiKey = if (importCredentials && legacyRcRankaiKey != null) legacyRcRankaiKey else current.rcRankaiApiKey
-        val nextRcRankaiKeyId = if (importCredentials && legacyRcRankaiKeyId != null) legacyRcRankaiKeyId else current.rcRankaiKeyId
-        val nextRcQuotaMode = if (importCredentials && legacyRcQuotaMode != null) legacyRcQuotaMode else current.rcDailyQuotaMode
-        val nextRcDeviceId = if (importCredentials && legacyRcDeviceId != null) legacyRcDeviceId else current.rcDeviceId
+        val nextRcAccess = if (importRank && legacyRcAccess != null) legacyRcAccess else current.rcAccessToken
+        val nextRcRefresh = if (importRank && legacyRcRefresh != null) legacyRcRefresh else current.rcRefreshToken
+        val nextRcExpires = if (importRank && legacyRcExpiresSec > 0L) legacyRcExpiresSec else current.rcAccessExpiresAtSec
+        val nextRcSessionId = if (importRank && legacyRcSessionId != null) legacyRcSessionId else current.rcSessionId
+        val nextRcUser = if (importRank && legacyRcUser != null) legacyRcUser else current.rcUser
+        val nextRcRankaiKey = if (importRank && legacyRcRankaiKey != null) legacyRcRankaiKey else current.rcRankaiApiKey
+        val nextRcRankaiKeyId = if (importRank && legacyRcRankaiKeyId != null) legacyRcRankaiKeyId else current.rcRankaiKeyId
+        val nextRcQuotaMode = if (importRank && legacyRcQuotaMode != null) legacyRcQuotaMode else current.rcDailyQuotaMode
+        val nextRcDeviceId = if (importRank && legacyRcDeviceId != null) legacyRcDeviceId else current.rcDeviceId
         val nextApiKey = if (importCredentials && legacyApiKey != null) legacyApiKey else current.apiKey
 
         // Match legacy chat-demo default (`openai`) when a legacy API key/baseUrl existed without explicit protocol key
-        val nextProtocol = if (importCredentials) {
+        val nextProtocol = if (importProvider) {
             when (legacyProtocolRaw?.lowercase()) {
                 "anthropic" -> ApiProtocol.ANTHROPIC
                 "gemini" -> ApiProtocol.GEMINI
@@ -121,37 +132,25 @@ object LegacyWebViewCodec {
             }
         } else current.apiProtocol
 
-        val nextBaseUrl = if (importCredentials && legacyBaseUrl != null) legacyBaseUrl else current.apiBaseUrl
+        val nextBaseUrl = if (importProvider) requireNotNull(legacyEndpoint) else current.apiBaseUrl
         val defaultModelForProtocol = when (nextProtocol) {
             ApiProtocol.OPENAI -> NuwaDefaults.DEFAULT_OPENAI_MODEL
             ApiProtocol.GEMINI -> NuwaDefaults.DEFAULT_GEMINI_MODEL
             ApiProtocol.ANTHROPIC -> NuwaDefaults.DEFAULT_ANTHROPIC_MODEL
         }
-        val nextModel = if (importCredentials) {
+        val nextModel = if (importProvider) {
             legacyModel ?: defaultModelForProtocol
         } else current.apiModel
 
-        val isNextRcSignedIn = (nextRcRefresh.isNotBlank() || nextRcAccess.isNotBlank()) && !nextRcUser?.id.isNullOrBlank()
-        val nextAuthMode = if (importCredentials) {
-            when (legacyAuthModeRaw) {
-                AuthMode.RANKAI_FREE.key -> if (isNextRcSignedIn) AuthMode.RANKAI_FREE else AuthMode.RANKAI_FREE
-                AuthMode.DEEPSEEK_ACCOUNT.key -> if (nextDshToken.isNotBlank()) AuthMode.DEEPSEEK_ACCOUNT else AuthMode.API_KEY
-                AuthMode.API_KEY.key -> AuthMode.API_KEY
-                else -> when {
-                    isNextRcSignedIn -> AuthMode.RANKAI_FREE
-                    nextDshToken.isNotBlank() -> AuthMode.DEEPSEEK_ACCOUNT
-                    else -> AuthMode.API_KEY
-                }
-            }
-        } else if (!current.hasActiveCredential && legacyAuthModeRaw == AuthMode.RANKAI_FREE.key) {
-            // Preserve legacy free-tier upgrade prompt state if old app had unauthenticated rankai-free mode
-            AuthMode.RANKAI_FREE
-        } else {
-            current.authMode
-        }
+        val nextAuthMode = if (!acceptProfile) current.authMode else AuthMode.restore(
+            raw = legacyStorage["chat-demo:auth-mode"]?.trim(),
+            rank = legacyRcUser != null || legacyRcRefresh != null || legacyRcAccess != null,
+            deepSeek = legacyDshToken != null,
+            custom = str("chat-demo:api-key") != null,
+        )
 
         // Import general UI/chat preferences if present in legacy localStorage (only when current hasn't diverged or credential imported)
-        val importPrefs = importCredentials || !current.hasActiveCredential
+        val importPrefs = acceptProfile
         val nextLocale = if (importPrefs && legacyStorage.containsKey("chat-demo:locale")) {
             AppLocale.fromKey(legacyStorage["chat-demo:locale"])
         } else current.locale
@@ -211,8 +210,8 @@ object LegacyWebViewCodec {
             rcDailyQuotaMode = nextRcQuotaMode,
             rcDeviceId = nextRcDeviceId,
             apiProtocol = nextProtocol,
-            apiBaseUrl = nextBaseUrl.ifBlank { NuwaDefaults.DEEPSEEK_ORIGIN },
-            apiModel = nextModel.ifBlank { defaultModelForProtocol },
+            apiBaseUrl = nextBaseUrl,
+            apiModel = nextModel,
             migrationPromptHandled = nextMigrationHandled,
             thinkingEnabled = nextThinking,
             searchEnabled = nextSearch,

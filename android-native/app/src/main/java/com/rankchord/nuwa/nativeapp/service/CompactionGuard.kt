@@ -4,7 +4,6 @@ import com.rankchord.nuwa.nativeapp.model.ChatSession
 import com.rankchord.nuwa.nativeapp.model.CompactionSource
 import com.rankchord.nuwa.nativeapp.model.CompactionSpan
 import com.rankchord.nuwa.nativeapp.model.ReplyBlock
-import com.rankchord.nuwa.nativeapp.network.AiFailureKind
 import com.rankchord.nuwa.nativeapp.network.AiStreamException
 import com.rankchord.nuwa.nativeapp.network.StreamEvent
 
@@ -24,9 +23,7 @@ internal class CompactionResponse {
         !received && attempt in 0..1 && error.httpStatus == 429
 
     companion object {
-        private val sizePattern = Regex("context[_ ]length|input too long|too many tokens|maximum context|上下文超限", RegexOption.IGNORE_CASE)
-        fun isSizeError(error: AiStreamException): Boolean = error.httpStatus == 413 ||
-            (error.httpStatus == 400 && (error.kind == AiFailureKind.Input32kLimit || sizePattern.containsMatchIn(error.message.orEmpty())))
+        fun isSizeError(error: AiStreamException) = error.sizeRejected
     }
 
     fun accept(event: StreamEvent) {

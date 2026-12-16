@@ -22,7 +22,7 @@ class DirectorTransportTest {
         val sent = mutableListOf<Pair<String, Boolean>>()
         var persisted = 0
         var actors = 0
-        val pipe = DirectorTransport(client, params, { _, _, _ -> error("unexpected") }, { persisted++ }, {}) { p ->
+        val pipe = TurnTransport(client, params, { _, _, _ -> error("unexpected") }, { persisted++ }, {}) { p ->
             flow {
                 sent += p.model to p.omitExtendedFor1M
                 if (p.model == "synthesis" && !p.omitExtendedFor1M) rejected(AiFailureKind.Input32kLimit)
@@ -37,10 +37,11 @@ class DirectorTransportTest {
     }
 
     @Test fun noRetryAfterOutputOrForAmbiguousGatewayFailures() = runBlocking {
-        for (event in listOf(null, StreamEvent.Usage(10, null), StreamEvent.TextDelta(0, "a"),
+        for (event in listOf(null, StreamEvent.Usage(10, null), StreamEvent.DisablePrefix,
+            StreamEvent.Meta(title = "started"), StreamEvent.TextDelta(0, "a"),
             StreamEvent.CitationDelta(0, com.rankchord.nuwa.nativeapp.model.TextCitation("https://unit.invalid")))) {
             var sent = 0
-            val pipe = DirectorTransport(client, params, { _, _, _ -> null }, {}, {}) {
+            val pipe = TurnTransport(client, params, { _, _, _ -> null }, {}, {}) {
                 flow {
                     sent++
                     if (event != null) {
@@ -62,7 +63,7 @@ class DirectorTransportTest {
             isImage = false, mimeType = "text/plain")
         val initial = params.copy(question = params.question.copy(files = listOf(file)))
         val seen = mutableListOf<Pair<String, String?>>()
-        val pipe = DirectorTransport(client, initial, { requestedScope, expired, attempt ->
+        val pipe = TurnTransport(client, initial, { requestedScope, expired, attempt ->
             assertEquals(scope, requestedScope)
             assertEquals(setOf(file), expired)
             assertEquals(1, attempt)

@@ -7,10 +7,10 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 
 /**
- * One transport per director turn. A retry recreates only the rejected stage, never
+ * One transport per ordinary or director turn. A retry recreates only the rejected stage, never
  * the previous plan or the actors. Refreshed file IDs remain available to synthesis.
  */
-internal class DirectorTransport(
+internal class TurnTransport(
     client: AiStreamClient,
     initial: StreamChatParams,
     private val refresh: suspend (String, Set<FileAttachment>, Int) -> Pair<List<ChatMessage>, ChatMessage>?,
@@ -22,6 +22,8 @@ internal class DirectorTransport(
     private val scope = initial.scope()
     private var history = initial.history
     private var question = initial.question
+    var lastAttachments: RequestAttachments? = null
+        private set
 
     private fun StreamChatParams.scope() = AiStreamClient.providerScope(protocol, baseUrl, secret, useAccount)
 
@@ -30,25 +32,25 @@ internal class DirectorTransport(
         repeat(RequestFallbacks.MAX_ATTEMPTS) { attempt ->
             currentCoroutineContext().ensureActive()
             var received = false
-            var sent: RequestAttachments? = null
+            lastAttachments = null
             val request = fallback.applyTo(params.copy(
                 history = history,
                 question = question.copy(content = params.question.content),
                 onAttachmentsBuilt = {
-                    sent = it
+                    lastAttachments = it
                     params.onAttachmentsBuilt?.invoke(it)
                 },
             ))
             try {
                 stream(request).collect { event ->
                     // A tool call or usage event may already incur cost, even before visible text.
-                    if (event !is StreamEvent.DisablePrefix) received = true
+                    received = true
                     accept(event)
                 }
-                return sent
+                return lastAttachments
             } catch (error: AiStreamException) {
                 if (attempt + 1 == RequestFallbacks.MAX_ATTEMPTS || !fallback.advance(
-                        error.kind, received, params.baseUrl, params.model, scope, sent,
+                        error.kind, received, params.baseUrl, params.model, scope, lastAttachments,
                         refresh = { expired, count ->
                             val refreshed = refresh(scope, expired, count)
                             if (refreshed == null || refreshed.second.id != question.id) {

@@ -525,7 +525,9 @@ object LegacyWebViewMigrator {
                     }
                     if (map.isNotEmpty()) {
                         val cur = prefs.load()
-                        val (merged, changed) = LegacyWebViewCodec.mergeLegacySettings(cur, map)
+                        val (merged, changed) = LegacyWebViewCodec.mergeLegacySettings(
+                            cur, map, hasNativeAccountProfile = prefs.hasNativeAccountProfile(),
+                        )
                         if (changed) {
                             check(prefs.save(merged, sync = true)) { "Settings migration deferred" }
                             settingsImportedFlag.set(true)

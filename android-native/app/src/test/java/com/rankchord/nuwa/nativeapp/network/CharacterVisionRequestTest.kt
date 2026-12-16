@@ -143,6 +143,7 @@ class CharacterVisionRequestTest {
                 val req = chain.request()
                 assertTrue(model.effectiveBaseUrl.startsWith("https://" + req.url.host))
                 when (model.authMode) {
+                    AuthMode.UNSELECTED -> error("No request is allowed before choosing a channel")
                     AuthMode.DEEPSEEK_ACCOUNT -> {
                         assertTrue(req.header("x-dsh-auth-token") == "fixture-account")
                         assertNull(req.header("x-api-key"))

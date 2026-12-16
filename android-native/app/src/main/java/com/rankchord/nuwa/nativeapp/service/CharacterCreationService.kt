@@ -542,7 +542,7 @@ object CharacterCreationService {
     }
 
     /**
-     * Resolves a character from [cast] by exact name, alias, or substring match.
+     * Resolves only an unambiguous name or alias in [cast].
      */
     fun matchCharacterInCast(rawName: String, cast: List<CharacterCard>): CharacterCard? {
         val clean = rawName.trim().removeSurrounding("「", "」").removeSurrounding("\"", "\"").trim()

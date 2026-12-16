@@ -1,6 +1,7 @@
 package com.rankchord.nuwa.nativeapp.ui.screens
 
 import com.rankchord.nuwa.nativeapp.service.CharacterCardImportOutcome
+import com.rankchord.nuwa.nativeapp.service.DraftPortraits
 import android.graphics.BitmapFactory
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -734,6 +735,7 @@ fun CharacterStudioSheet(
     onDeleteCharacter: (String) -> Unit,
     onImportAvatarUri: (Uri, (String) -> Unit) -> Unit,
     onCancelCardImport: () -> Unit,
+    onDiscardPortraits: (Set<String>) -> Unit,
     onImportCharacterCardUri: (
         Uri,
         (String) -> Unit,
@@ -1069,8 +1071,12 @@ fun CharacterStudioSheet(
                 var editingMemoryItem by remember { mutableStateOf<CharacterMemoryEntry?>(null) }
 
                 // Two-tier character card import state (PNG V1/V2/V3 + CHARX + JSON + AI Vision fallback)
+                val draftPortraits = remember(cardId) { DraftPortraits(onDiscardPortraits) }
                 androidx.compose.runtime.DisposableEffect(cardId) {
-                    onDispose { onCancelCardImport() }
+                    onDispose {
+                        onCancelCardImport()
+                        draftPortraits.close()
+                    }
                 }
                 var pendingVision by remember(cardId) { mutableStateOf<CharacterCardImportOutcome.AskVision?>(null) }
                 pendingVision?.let { request ->
@@ -1117,6 +1123,8 @@ fun CharacterStudioSheet(
                             when (outcome) {
                                 is CharacterCardImportOutcome.AskVision -> Unit
                                 is CharacterCardImportOutcome.Success -> {
+                                    draftPortraits.track(outcome.savedAvatarPath)
+                                    draftPortraits.track(outcome.candidateAvatarPath)
                                     val d = outcome.draft
                                     if (d.name.isNotBlank()) name = d.name
                                     if (d.aliases.isNotEmpty()) aliasesRaw = d.aliases.joinToString("、")
@@ -1157,7 +1165,10 @@ fun CharacterStudioSheet(
 
                 val photoPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
                     if (uri != null) {
-                        onImportAvatarUri(uri) { savedPath -> avatarUri = savedPath }
+                        onImportAvatarUri(uri) { savedPath ->
+                            draftPortraits.track(savedPath)
+                            avatarUri = savedPath
+                        }
                     }
                 }
                 val cardImportPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
@@ -1248,6 +1259,7 @@ fun CharacterStudioSheet(
                                         updatedAt = System.currentTimeMillis(),
                                     )
                                     val loreToSave = if (includeImportedLoreOnSave) importedEmbeddedLore else emptyList()
+                                    draftPortraits.handOff(built.avatarUri)
                                     onSaveCharacter(built, attachToGroupIdOnSave, loreToSave, importedLoreName)
                                     if (initialEditingCharacter != null || createNewImmediately) dismissSmooth() else editingCardId = null
                                 }

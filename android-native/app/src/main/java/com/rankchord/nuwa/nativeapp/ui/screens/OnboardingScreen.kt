@@ -52,6 +52,8 @@ import androidx.compose.ui.window.DialogProperties
 import com.rankchord.nuwa.nativeapp.R
 import com.rankchord.nuwa.nativeapp.i18n.L10n
 import com.rankchord.nuwa.nativeapp.model.ApiProtocol
+import com.rankchord.nuwa.nativeapp.model.AppLocale
+import com.rankchord.nuwa.nativeapp.model.AuthMode
 import com.rankchord.nuwa.nativeapp.model.ProviderDraft
 import com.rankchord.nuwa.nativeapp.ui.components.ApiVerification
 import com.rankchord.nuwa.nativeapp.model.NuwaDefaults
@@ -108,6 +110,26 @@ fun OnboardingScreen(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 modifier = Modifier.fillMaxWidth(),
             ) {
+                // Credentials for a different channel remain available only by explicit choice.
+                val en = locale == AppLocale.EN_US
+                if (state.settings.isRankChordSignedIn) {
+                    GlassActionCapsuleButton(
+                        label = if (en) "Use saved RankChord login" else "使用已登录的 RankChord 账号",
+                        onClick = { viewModel.switchAuthMode(AuthMode.RANKAI_FREE) },
+                    )
+                }
+                if (state.settings.dshToken.isNotBlank()) {
+                    GlassActionCapsuleButton(
+                        label = if (en) "Use saved DeepSeek login" else "使用已登录的 DeepSeek 账号",
+                        onClick = { viewModel.switchAuthMode(AuthMode.DEEPSEEK_ACCOUNT) },
+                    )
+                }
+                if (state.settings.apiKey.isNotBlank()) {
+                    GlassActionCapsuleButton(
+                        label = if (en) "Use saved API key" else "使用已保存的自定义 API Key",
+                        onClick = { viewModel.switchAuthMode(AuthMode.API_KEY) },
+                    )
+                }
                 PrimaryCapsuleButton(
                     label = L10n.t("onboardingLoginRankChordAccount", locale),
                     enabled = true,

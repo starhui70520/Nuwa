@@ -44,15 +44,19 @@ class SettingsPrefs(context: Context) {
         val isRcSignedIn = (rcRefreshToken.isNotBlank() || rcAccessToken.isNotBlank()) && !rcUser?.id.isNullOrBlank()
 
         val storedAuthModeRaw = profile.getString("nuwa.authMode", null)
-        val storedAuthMode = storedAuthModeRaw?.let { AuthMode.fromKey(it) }
-        val resolvedAuthMode = when {
-            storedAuthMode == AuthMode.RANKAI_FREE && isRcSignedIn -> AuthMode.RANKAI_FREE
-            storedAuthMode == AuthMode.DEEPSEEK_ACCOUNT && dshToken.isNotBlank() -> AuthMode.DEEPSEEK_ACCOUNT
-            storedAuthMode == AuthMode.API_KEY && apiKey.isNotBlank() -> AuthMode.API_KEY
-            storedAuthMode == AuthMode.RANKAI_FREE && !isRcSignedIn -> AuthMode.RANKAI_FREE // preserves legacy upgrade prompt
-            isRcSignedIn -> AuthMode.RANKAI_FREE
-            dshToken.isNotBlank() -> AuthMode.DEEPSEEK_ACCOUNT
-            else -> AuthMode.API_KEY
+        // A stored selection remains authoritative even if its token expired or was removed.
+        // Only pre-selector profiles have to infer their original route.
+        val resolvedAuthMode = AuthMode.restore(
+            storedAuthModeRaw,
+            rank = rcUser != null || accounts.hasMaterial(AuthMode.RANKAI_FREE),
+            deepSeek = accounts.hasMaterial(AuthMode.DEEPSEEK_ACCOUNT),
+            custom = accounts.hasMaterial(AuthMode.API_KEY),
+        )
+        val authenticated = when (resolvedAuthMode) {
+            AuthMode.RANKAI_FREE -> isRcSignedIn && rcRankaiApiKey.isNotBlank()
+            AuthMode.DEEPSEEK_ACCOUNT -> dshToken.isNotBlank()
+            AuthMode.API_KEY -> apiKey.isNotBlank()
+            AuthMode.UNSELECTED -> false
         }
 
         val fontSize = prefs.getFloat("nuwa.chatFontSize", 16f).coerceIn(12f, 22f)
@@ -84,8 +88,8 @@ class SettingsPrefs(context: Context) {
             speechEngine = SpeechEngine.fromKey(prefs.getString("nuwa.speechEngine", SpeechEngine.AUTO.key)),
             hapticFeedbackEnabled = prefs.getBoolean("nuwa.hapticFeedbackEnabled", false),
             autoCompactEnabled = prefs.getBoolean("nuwa.autoCompactEnabled", false),
-            sponsoredSummaryScope = prefs.getString("nuwa.sponsoredSummaryScope", null).orEmpty(),
-            characterExtractionScope = prefs.getString("nuwa.characterExtractionScope", null).orEmpty(),
+            sponsoredSummaryScope = profile.getString("nuwa.sponsoredSummaryScope", null).orEmpty(),
+            characterExtractionScope = profile.getString("nuwa.characterExtractionScope", null).orEmpty(),
             location = decodeLocation(prefs.getString("nuwa.location", null)),
             locale = AppLocale.fromKey(prefs.getString("nuwa.locale", AppLocale.ZH_CN.key)),
             themeMode = ThemeMode.fromKey(prefs.getString("nuwa.themePreference", ThemeMode.SYSTEM.key)),
@@ -97,10 +101,14 @@ class SettingsPrefs(context: Context) {
             alwaysExpandThinking = prefs.getBoolean("nuwa.alwaysExpandThinking", false),
             pullUpNewChatEnabled = prefs.getBoolean("nuwa.pullUpNewChatEnabled", true),
             // A stale ordinary mirror may still hold the previous account’s balance.
-            cachedBalance = decodeBalance(profile.getString("nuwa.cachedBalance", null)),
-            legacyFreeNoticeDismissed = prefs.getBoolean("nuwa.legacyFreeNoticeDismissed", false),
+            cachedBalance = if (authenticated) decodeBalance(profile.getString("nuwa.cachedBalance", null)) else null,
+            legacyFreeNoticeDismissed = profile.getBoolean("nuwa.legacyFreeNoticeDismissed", false),
         ).also(accounts::loaded)
     }
+
+    /** Never restore a signed-out account from a legacy web sandbox on a migration retry. */
+    @Synchronized
+    fun hasNativeAccountProfile(): Boolean = accounts.hasSavedCredentialsOrSelection()
 
     @Synchronized
     fun save(settings: AppSettings, sync: Boolean = false, clear: Set<AuthMode> = emptySet()): Boolean {
@@ -115,8 +123,6 @@ class SettingsPrefs(context: Context) {
             .putString("nuwa.speechEngine", settings.speechEngine.key)
             .putBoolean("nuwa.hapticFeedbackEnabled", settings.hapticFeedbackEnabled)
             .putBoolean("nuwa.autoCompactEnabled", settings.autoCompactEnabled)
-            .putString("nuwa.sponsoredSummaryScope", settings.sponsoredSummaryScope)
-            .putString("nuwa.characterExtractionScope", settings.characterExtractionScope)
             .putString("nuwa.location", encodeLocation(settings.location))
             .putString("nuwa.locale", settings.locale.key)
             .putString("nuwa.themePreference", settings.themeMode.key)
@@ -128,7 +134,6 @@ class SettingsPrefs(context: Context) {
             .putBoolean("nuwa.alwaysExpandThinking", settings.alwaysExpandThinking)
             .putBoolean("nuwa.pullUpNewChatEnabled", settings.pullUpNewChatEnabled)
             .putString("nuwa.cachedBalance", encodeBalance(settings.cachedBalance))
-            .putBoolean("nuwa.legacyFreeNoticeDismissed", settings.legacyFreeNoticeDismissed)
         if (!accounts.save(settings, prefsEditor, clear)) return false
         if (sync) return prefsEditor.commit()
         prefsEditor.apply()

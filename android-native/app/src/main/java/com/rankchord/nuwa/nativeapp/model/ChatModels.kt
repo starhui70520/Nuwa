@@ -60,10 +60,18 @@ enum class NuwaVisualTier {
 enum class AuthMode(val key: String) {
     DEEPSEEK_ACCOUNT("deepseek-account"),
     RANKAI_FREE("rankai-free"),
-    API_KEY("api-key");
+    API_KEY("api-key"),
+    UNSELECTED("unselected");
 
     companion object {
-        fun fromKey(key: String?): AuthMode = entries.firstOrNull { it.key == key } ?: API_KEY
+        /** Keep an explicit choice even when locked. Infer a pre-selector profile only if unique. */
+        fun restore(raw: String?, rank: Boolean, deepSeek: Boolean, custom: Boolean): AuthMode {
+            if (raw != null) return entries.firstOrNull { it.key == raw } ?: UNSELECTED
+            val candidates = listOfNotNull(
+                RANKAI_FREE.takeIf { rank }, DEEPSEEK_ACCOUNT.takeIf { deepSeek }, API_KEY.takeIf { custom },
+            )
+            return if (candidates.isEmpty()) API_KEY else candidates.singleOrNull() ?: UNSELECTED
+        }
     }
 }
 
@@ -911,6 +919,7 @@ data class AppSettings(
             AuthMode.DEEPSEEK_ACCOUNT -> dshToken.trim()
             AuthMode.RANKAI_FREE -> if (hasPersonalRankAIKey) rcRankaiApiKey.trim() else ""
             AuthMode.API_KEY -> apiKey.trim()
+            AuthMode.UNSELECTED -> ""
         }
 
     fun effectiveModel(thinking: Boolean = thinkingEnabled): String {
@@ -940,9 +949,9 @@ data class AppSettings(
         get() = when {
             isUsingRankAIFree && rcUser != null -> rcUser.displayName
             isUsingDeepSeekAccount -> dshAccountLabel.ifBlank { "DeepSeek API 账号" }
-            apiKey.isNotBlank() -> effectiveModel(false).ifBlank { "API Key" }
+            authMode == AuthMode.API_KEY && apiKey.isNotBlank() -> effectiveModel(false).ifBlank { "API Key" }
             rcUser != null -> rcUser.displayName
-            else -> "API Key"
+            else -> if (locale == AppLocale.EN_US) "Not signed in" else "未登录"
         }
 
     val visibleBalanceText: String?

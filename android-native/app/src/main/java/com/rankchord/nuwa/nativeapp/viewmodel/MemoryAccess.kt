@@ -16,6 +16,7 @@ internal object MemoryAccess {
             AuthMode.RANKAI_FREE -> settings.rcUser?.id.orEmpty()
             AuthMode.DEEPSEEK_ACCOUNT -> settings.dshToken
             AuthMode.API_KEY -> settings.apiKey
+            AuthMode.UNSELECTED -> ""
         }
         val route = listOf(
             "nuwa-memory-1", settings.authMode.name, settings.effectiveProtocol.name,

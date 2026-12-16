@@ -21,7 +21,7 @@ internal class CharacterCardReader(
             val draft = requireNotNull(CharacterCardImageCodec.parseCharxBytes(bytes)) { "无法读取 CHARX 角色卡" }
             return local(draft, draft.avatarImageBytes)
         } else if (bytes.size <= CharacterCardImageCodec.MAX_JSON_CARD_BYTES && couldBeJson(bytes)) {
-            val draft = requireNotNull(CharacterCardImageCodec.parseCharacterCardJson(bytes.toString(Charsets.UTF_8))) {
+            val draft = requireNotNull(CharacterCardImageCodec.parseCharacterCardJson(bytes.toString(Charsets.UTF_8).removePrefix("\uFEFF"))) {
                 "无法识别角色卡 JSON"
             }
             return local(draft, null)
@@ -35,7 +35,7 @@ internal class CharacterCardReader(
             bytes[1] == 0xbb.toByte() && bytes[2] == 0xbf.toByte()
         ) 3 else 0
         while (index < bytes.size && bytes[index].toInt().toChar().isWhitespace()) index++
-        return index < bytes.size && bytes[index].toInt().toChar() in charArrayOf('{', '[')
+        return index < bytes.size && bytes[index].toInt().toChar() in charArrayOf('{', '[', '`')
     }
 
     private fun local(draft: ImportedCharacterDraft, image: ByteArray?): Result.Local {
