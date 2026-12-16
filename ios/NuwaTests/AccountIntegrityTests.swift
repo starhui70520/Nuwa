@@ -216,6 +216,14 @@ final class AccountIntegrityTests: XCTestCase {
         XCTAssertNil(SponsoredCompaction(settings: settings, source: .auto, manualApproval: settings.providerGeneration))
         let once = try XCTUnwrap(SponsoredCompaction(settings: settings, source: .manual,
                                                      manualApproval: settings.providerGeneration))
+        XCTAssertFalse(once.includeImageText)
+        settings.allowCompactionImageText = true
+        XCTAssertFalse(once.includeImageText)
+        let withText = try XCTUnwrap(SponsoredCompaction(settings: settings, source: .manual,
+                                                         manualApproval: settings.providerGeneration))
+        XCTAssertTrue(withText.includeImageText)
+        settings.allowCompactionImageText = false
+        XCTAssertFalse(withText.isAllowed(settings))
         let request = once.request(prompt: "p", system: "s")
         XCTAssertEqual(request.baseUrl, SettingsStore.rankAIBaseUrl)
         XCTAssertTrue(request.secret != settings.activeSecret)
@@ -233,6 +241,7 @@ final class AccountIntegrityTests: XCTestCase {
         XCTAssertFalse(settings.shouldAutoCompact(session))
         try settings.installAPIKey(UUID().uuidString, api: .gemini, baseURL: "", model: "gemini")
         XCTAssertFalse(once.isAllowed(settings))
+        XCTAssertFalse(settings.allowCompactionImageText)
         XCTAssertFalse(settings.mayUseSponsoredCompaction)
         XCTAssertFalse(settings.mayExtractMemoryAutomatically)
         try login("A", settings: settings)

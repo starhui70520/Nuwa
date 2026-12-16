@@ -51,6 +51,9 @@ private struct NuwaRootView: View {
         .nuwaOnChange(of: settings.allowExternalCompaction) { allowed in
             if !allowed { chatStore.cancelAllCompactions() }
         }
+        .nuwaOnChange(of: settings.allowCompactionImageText) { allowed in
+            if !allowed { chatStore.cancelAllCompactions() }
+        }
         .nuwaOnChange(of: settings.allowAutomaticCharacterMemory) { allowed in
             if !allowed { chatStore.studioStore.cancelAutomaticMemoryExtraction() }
         }

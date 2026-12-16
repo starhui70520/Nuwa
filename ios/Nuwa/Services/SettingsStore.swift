@@ -91,6 +91,7 @@ final class SettingsStore: ObservableObject {
         static let speechEngine = "nuwa.speechEngine"
         static let icloudAutoBackup = "nuwa.icloudAutoBackup"
         static let autoCompactEnabled = "nuwa.autoCompactEnabled"
+        static let allowCompactionImageText = "nuwa.allowCompactionImageText"
         static let allowExternalCompaction = "nuwa.allowExternalCompaction"
         static let allowAutomaticCharacterMemory = "nuwa.allowAutomaticCharacterMemory"
         static let location = "nuwa.location"
@@ -196,8 +197,15 @@ final class SettingsStore: ObservableObject {
         didSet { defaults.set(icloudAutoBackup, forKey: Keys.icloudAutoBackup) }
     }
 
+    @Published var allowCompactionImageText: Bool {
+        didSet { defaults.set(allowCompactionImageText, forKey: Keys.allowCompactionImageText) }
+    }
+
     @Published var allowExternalCompaction: Bool {
-        didSet { defaults.set(allowExternalCompaction, forKey: Keys.allowExternalCompaction) }
+        didSet {
+            defaults.set(allowExternalCompaction, forKey: Keys.allowExternalCompaction)
+            if !allowExternalCompaction { allowCompactionImageText = false }
+        }
     }
 
     @Published var allowAutomaticCharacterMemory: Bool {
@@ -370,6 +378,7 @@ final class SettingsStore: ObservableObject {
         icloudAutoBackup = CloudBackupPolicy.configuredContainer != nil && defaults.bool(forKey: Keys.icloudAutoBackup)
         if CloudBackupPolicy.configuredContainer == nil { defaults.removeObject(forKey: Keys.icloudAutoBackup) }
         autoCompactEnabled = defaults.bool(forKey: Keys.autoCompactEnabled)
+        allowCompactionImageText = defaults.bool(forKey: Keys.allowCompactionImageText)
         allowExternalCompaction = defaults.bool(forKey: Keys.allowExternalCompaction)
         allowAutomaticCharacterMemory = defaults.bool(forKey: Keys.allowAutomaticCharacterMemory)
         if let locData = defaults.data(forKey: Keys.location),
@@ -590,6 +599,7 @@ final class SettingsStore: ObservableObject {
     private func invalidateProvider() {
         providerGeneration = UUID()
         allowExternalCompaction = false
+        allowCompactionImageText = false
         allowAutomaticCharacterMemory = false
         balanceRequest = UUID()
         postReplyBalanceTask?.cancel()

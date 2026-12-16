@@ -73,6 +73,7 @@ struct CompactionOutcome: Equatable, Sendable {
     let total: Int
     let errorCode: Int?
     let errorMessage: String?
+    let hasAttachmentLimits: Bool
 
     init(
         status: CompactionOutcomeStatus,
@@ -80,7 +81,8 @@ struct CompactionOutcome: Equatable, Sendable {
         failed: Int = 0,
         total: Int = 0,
         errorCode: Int? = nil,
-        errorMessage: String? = nil
+        errorMessage: String? = nil,
+        hasAttachmentLimits: Bool = false
     ) {
         self.status = status
         self.succeeded = succeeded
@@ -88,6 +90,7 @@ struct CompactionOutcome: Equatable, Sendable {
         self.total = total
         self.errorCode = errorCode
         self.errorMessage = errorMessage
+        self.hasAttachmentLimits = hasAttachmentLimits
     }
 }
 
@@ -204,6 +207,7 @@ enum ContextCompaction {
 
     static let systemPromptCreative = """
     你是一位专业的小说编辑与剧情档案员，擅长为长篇写作与角色扮演整理高保真、低幻觉的记忆档案。
+    记住叙述节奏、称呼、人物身份与情感边界，保留能代表说话方式的原句。只将用户明确提出的限制记为硬性规则，切勿把示例、意象或情绪推断升级为指令。情感陪伴需如实保留现实语境与边界，不擅自设定人物性别或虚构关系。
     你必须严格遵守以下规则：
     1. 忠实原文：严禁编造、脑补对话中未发生的事件、台词或心理活动。
     2. 保留专有名词：所有人名、昵称、地名、组织、招式、道具、特定称呼与角色口癖必须原样保留。
@@ -214,6 +218,7 @@ enum ContextCompaction {
 
     static let systemPromptGeneral = """
     你是一位严谨的对话上下文整理助手，擅长为长对话（日常咨询、学习、分析、技术协作等）提炼高保真、低冗余的阶段记忆。
+    记住叙述节奏、称呼、人物身份与情感边界，保留能代表说话方式的原句。只将用户明确提出的限制记为硬性规则，切勿把示例、意象或情绪推断升级为指令。情感陪伴需如实保留现实语境与边界，不擅自设定人物性别或虚构关系。
     你必须严格遵守以下规则：
     1. 忠实原文：严禁编造对话中未出现的结论、数字、参数或事实。
     2. 硬性规则零损耗：人名、项目名、文件路径、代码标识、明确的数字/日期、输出格式规范、字数/次数约束及附件里的要求，无论出现在开篇还是中途，必须逐条原样保留。
@@ -361,6 +366,7 @@ enum ContextCompaction {
             for i in 0..<headCount {
                 let text = "\(sample[i].question.content)\n\(sample[i].reply.fullTextContent)"
                 let range = NSRange(text.startIndex..., in: text)
+                if CompactionRules.styleSignal(text) { return 3 }
                 score += regex.numberOfMatches(in: text, options: [], range: range)
                 if score >= 3 { return score }
             }
@@ -369,6 +375,7 @@ enum ContextCompaction {
                 for i in tailStart..<sample.count {
                     let text = "\(sample[i].question.content)\n\(sample[i].reply.fullTextContent)"
                     let range = NSRange(text.startIndex..., in: text)
+                    if CompactionRules.styleSignal(text) { return 3 }
                     score += regex.numberOfMatches(in: text, options: [], range: range)
                     if score >= 3 { return score }
                 }
@@ -578,8 +585,18 @@ enum ContextCompaction {
             return lhs.fileOrder > rhs.fileOrder
         }
 
-        let chosenDocs = dedupedDocs.values.sorted(by: rankSort).prefix(maxCarriedCompactionDocs)
-        let chosenImgs = dedupedImgs.values.sorted(by: rankSort).prefix(maxCarriedCompactionImages)
+        func choose(_ candidates: [CarriedAttachmentCandidate], cap: Int) -> [CarriedAttachmentCandidate] {
+            var ordered = candidates.sorted(by: rankSort)
+            // Preserve the initial explicit rule even if six later screenshots
+            // also mention rules. Remaining slots still prefer recent updates.
+            if let anchor = ordered.lastIndex(where: { $0.priority >= 3 }) {
+                let initial = ordered.remove(at: anchor)
+                ordered.insert(initial, at: 0)
+            }
+            return Array(ordered.prefix(cap))
+        }
+        let chosenDocs = choose(Array(dedupedDocs.values), cap: maxCarriedCompactionDocs)
+        let chosenImgs = choose(Array(dedupedImgs.values), cap: maxCarriedCompactionImages)
 
         var buckets: [Int: [CarriedAttachmentCandidate]] = [:]
         for c in chosenDocs { buckets[c.spanIndex, default: []].append(c) }
@@ -600,15 +617,18 @@ enum ContextCompaction {
     static func shouldRelease1MMode(
         effectiveTokens: Int,
         questionTokens: Int,
-        projectedItems: [ProjectedContextItem]
+        projectedItems: [ProjectedContextItem],
+        currentFiles: [FileAttachment] = []
     ) -> Bool {
         if effectiveTokens + questionTokens >= proactive1MReleaseTokenThreshold { return false }
+        if currentFiles.contains(where: CompactionRules.needsLongContext) { return false }
         for item in projectedItems {
-            if case .compaction(_, let carriedFiles) = item {
-                if carriedFiles.contains(where: { !$0.isImage && $0.size > maxCarriedPlainTextDocBytes }) {
-                    return false
-                }
+            let files: [FileAttachment]
+            switch item {
+            case .compaction(_, let carried): files = carried
+            case .round(let question, _): files = question.files
             }
+            if files.contains(where: CompactionRules.needsLongContext) { return false }
         }
         return true
     }
@@ -949,13 +969,13 @@ enum ContextCompaction {
                     sessionRounds: rounds,
                     activeCompactions: active
                 )
-                let leftover = remaining.count - target.rounds.count
-                if leftover == 1 && target.rounds.count > manualMinCompactableRounds {
+                let balanced = CompactionRules.balancedCount(remaining: remaining.count, proposed: target.rounds.count)
+                if balanced < target.rounds.count {
                     target = buildTarget(
-                        rawSlice: Array(remaining.prefix(target.rounds.count - 1)),
+                        rawSlice: Array(remaining.prefix(balanced)),
                         startOffset: chunkStart,
                         previousSummaries: recentPreviousSummaries(active: active, beforeRoundIndex: chunkStart),
-                        maxRounds: target.rounds.count - 1,
+                        maxRounds: balanced,
                         maxTokens: maxCompactTokensPerSpan,
                         sessionRounds: rounds,
                         activeCompactions: active
@@ -1011,13 +1031,13 @@ enum ContextCompaction {
                     sessionRounds: rounds,
                     activeCompactions: active
                 )
-                let leftover = remaining.count - target.rounds.count
-                if leftover == 1 && target.rounds.count > manualMinCompactableRounds {
+                let balanced = CompactionRules.balancedCount(remaining: remaining.count, proposed: target.rounds.count)
+                if balanced < target.rounds.count {
                     target = buildTarget(
-                        rawSlice: Array(remaining.prefix(target.rounds.count - 1)),
+                        rawSlice: Array(remaining.prefix(balanced)),
                         startOffset: chunkStart,
                         previousSummaries: recentPreviousSummaries(active: active, beforeRoundIndex: chunkStart),
-                        maxRounds: target.rounds.count - 1,
+                        maxRounds: balanced,
                         maxTokens: batchMaxTokensPerSpan,
                         sessionRounds: rounds,
                         activeCompactions: active
@@ -1044,7 +1064,7 @@ enum ContextCompaction {
         let right = buildTarget(
             rawSlice: Array(target.rounds[mid...]),
             startOffset: startOffset + mid,
-            previousSummaries: [],
+            previousSummaries: target.previousSummaries,
             maxRounds: target.rounds.count - mid,
             maxTokens: Int.max
         )
@@ -1193,6 +1213,7 @@ enum ContextCompaction {
 
     static func formatTranscriptForCompaction(
         _ target: CompactionTarget,
+        includeImageText: Bool = false,
         attachmentTextResolver: ((FileAttachment) -> String?)? = nil
     ) -> String {
         var sections: [String] = []
@@ -1210,20 +1231,21 @@ enum ContextCompaction {
             let roundNo = target.startRoundNumber + idx
             let rawUser = round.question.content.trimmingCharacters(in: .whitespacesAndNewlines)
             var attachmentNotes: [String] = []
-            for file in round.question.files {
-                if !file.isImage, let resolver = attachmentTextResolver, remainingAttachmentBudget > 256,
+            for file in round.question.files where file.excludeFromMemory != true {
+                if (!file.isImage || includeImageText), let resolver = attachmentTextResolver, remainingAttachmentBudget > 256,
                    let extracted = resolver(file)?.trimmingCharacters(in: .whitespacesAndNewlines),
                    !extracted.isEmpty {
                     let cap = min(maxCompactionAttachmentCharsPerFile, remainingAttachmentBudget)
-                    let clamped = extracted.count <= cap ? extracted : String(extracted.prefix(cap)) + "\n...[已截断]"
+                    let clamped = CompactionRules.excerpt(extracted, limit: cap)
                     remainingAttachmentBudget = max(0, remainingAttachmentBudget - clamped.count)
-                    attachmentNotes.append("【附带文档：《\(file.name)》内容】\n\(clamped)")
+                    let kind = file.isImage ? "图片识别文字，可能有误" : "文档摘录"
+                    attachmentNotes.append("【附带\(kind)《\(file.name)》】\n\(clamped)")
                     continue
                 }
                 if file.isImage {
-                    attachmentNotes.append("【附带图片：《\(file.name)》（原图已随记忆保留，请结合对话记录其中提及的规则或要点）】")
+                    attachmentNotes.append("【附带图片：《\(file.name)》（本段未提供原图及识别文字，只记录对话明确提及的内容）】")
                 } else {
-                    attachmentNotes.append("【附带文档：《\(file.name)》（原文件已随记忆保留，请结合对话记录其中提及的规则或要点）】")
+                    attachmentNotes.append("【附带文档：《\(file.name)》（本段未提供文件正文，只记录对话明确提及的内容）】")
                 }
             }
             var userParts: [String] = []
@@ -1242,7 +1264,8 @@ enum ContextCompaction {
                 : "（仅记录本段新增或变更的设定）"
             sections.append("""
             请按以下结构输出整理后的记忆档案（无内容的条目可省略）：
-            ### 0. 硬性格式、篇幅与写作约束（逐条原样保留对话及附件中的对话格式、环境描写、字数/次数限制、视角与禁忌，无论首段或中途补发均禁止省略或改写）
+            ### 0. 明确约束与原文语气
+            仅逐条原样保留明确的格式、量化限制、视角与禁忌。叙述风格、节奏、称谓、情绪和陪伴边界用一小段自然语言与代表性原句说明，避免把文学意象写成命令。
             - ...
             ### 1. 核心设定与人设锚点\(anchorHint)
             - ...
@@ -1264,7 +1287,8 @@ enum ContextCompaction {
                 : "（仅记录本段新增或变更的要求）"
             sections.append("""
             请按以下结构输出整理后的阶段记忆（无内容的条目可省略）：
-            ### 0. 硬性格式、输出规范与约束（逐条原样保留对话及附件中的格式模板、字数/次数限制与禁止项，无论首段或中途补发均禁止省略或改写）
+            ### 0. 明确提出的格式与约束
+            原样保留明确要求的模板、量化限制与禁止项。示例和语气偏好另用自然语言描述，不添加原文中没有的限制。
             - ...
             ### 1. 核心目标与约束偏好\(goalHint)
             - ...
@@ -1447,7 +1471,8 @@ enum ContextCompaction {
 
         for item in active {
             for kw in item.span.keywords ?? [] {
-                allKeywords.insert(kw.lowercased())
+                let phrase = RecallIndex.normalize(kw)
+                if !phrase.isEmpty, !recallStopWords.contains(phrase) { allKeywords.insert(phrase) }
             }
             for i in item.startRoundIndex...item.endRoundIndex where i < rounds.count {
                 coveredIndexes.insert(i)
@@ -1458,7 +1483,7 @@ enum ContextCompaction {
                     spanTitle: item.span.title,
                     userText: userText,
                     replyText: replyText,
-                    docLower: "\(userText)\n\(replyText)".lowercased()
+                    docLower: RecallIndex.normalize("\(userText)\n\(replyText)")
                 ))
             }
         }
@@ -1483,15 +1508,11 @@ enum ContextCompaction {
             let range = NSRange(trimmedQuery.startIndex..., in: trimmedQuery)
             return regex.firstMatch(in: trimmedQuery, options: [], range: range) != nil
         }()
-        let queryTerms = extractRecallTerms(trimmedQuery)
+        let matches = RecallIndex.matches(query: trimmedQuery, tail: tailLower, keywords: allKeywords)
+        guard hasIntent || !matches.isEmpty else { return nil }
+        let indexed = Set(matches)
+        let queryTerms = matches + extractRecallTerms(trimmedQuery).filter { !indexed.contains($0.lowercased()) }
         guard !queryTerms.isEmpty else { return nil }
-
-        let hitIndexKeyword = queryTerms.contains { term in
-            let lower = term.lowercased()
-            return allKeywords.contains(lower) && !tailLower.contains(lower)
-        }
-
-        guard hasIntent || hitIndexKeyword else { return nil }
 
         let totalCovered = covered.count
         let maxDf = max(3, Int(floor(Double(totalCovered) * 0.12)))
@@ -1512,12 +1533,13 @@ enum ContextCompaction {
             }
         }
 
-        guard !usefulTerms.isEmpty else { return nil }
+        guard !usefulTerms.isEmpty || !indexed.isEmpty else { return nil }
 
         var scored: [(entry: CoveredEntry, score: Double)] = []
         for entry in covered {
             if alreadyRecalledInTail.contains(entry.roundNumber) { continue }
-            var score = 0.0
+            let direct = matches.contains { RecallIndex.contains(entry.docLower, term: $0) }
+            var score = direct ? 9.0 : 0.0
             for t in usefulTerms where entry.docLower.contains(t.lower) {
                 score += t.weight
             }

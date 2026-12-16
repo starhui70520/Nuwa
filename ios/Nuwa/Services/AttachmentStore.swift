@@ -429,7 +429,8 @@ enum AttachmentStore {
         for attachment: FileAttachment,
         maxChars: Int = maxCompactionExtractChars
     ) -> String? {
-        guard !attachment.isImage, maxChars > 0, let url = localURL(for: attachment) else { return nil }
+        guard !attachment.isImage, attachment.excludeFromMemory != true,
+              maxChars > 0, let url = localURL(for: attachment) else { return nil }
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
               let fileSizeNum = attrs[.size] as? NSNumber else { return nil }
         let fileSize = fileSizeNum.intValue
@@ -475,8 +476,7 @@ enum AttachmentStore {
         guard let trimmed = rawText?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
             return nil
         }
-        if trimmed.count <= maxChars { return trimmed }
-        return String(trimmed.prefix(maxChars)) + "\n...[已截断]"
+        return CompactionRules.excerpt(trimmed, limit: maxChars)
     }
 
     static func extractDocxPlainText(from data: Data, maxChars: Int = maxCompactionExtractChars) -> String? {
@@ -492,7 +492,8 @@ enum AttachmentStore {
         return extractPlainTextFromWordXml(String(decoding: xmlData, as: UTF8.self), maxChars: maxChars)
     }
 
-    /// Single-pass O(N) streaming XML text extractor with strict early-exit at `maxChars`.
+    /// The ZIP reader limits XML bytes before this scan. Keep both ends of
+    /// the extracted text so a final paragraph can contain binding rules.
     static func extractPlainTextFromWordXml(_ xml: String, maxChars: Int = maxCompactionExtractChars) -> String? {
         guard !xml.isEmpty, maxChars > 0 else { return nil }
         let scalars = Array(xml.unicodeScalars)
@@ -501,7 +502,6 @@ enum AttachmentStore {
         out.reserveCapacity(min(maxChars + 16, 4096))
         var outChars = 0
         var consecutiveNewlines = 0
-        var truncated = false
 
         @inline(__always)
         func appendNewline() {
@@ -541,10 +541,6 @@ enum AttachmentStore {
 
         var i = 0
         while i < n {
-            if outChars >= maxChars {
-                truncated = true
-                break
-            }
             let sc = scalars[i]
             if sc == "<" {
                 var closeIdx = i + 1
@@ -611,7 +607,7 @@ enum AttachmentStore {
         }
         let cleaned = out.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else { return nil }
-        return truncated ? "\(cleaned)\n...[已截断]" : cleaned
+        return CompactionRules.excerpt(cleaned, limit: maxChars)
     }
 
 }

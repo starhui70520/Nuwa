@@ -699,7 +699,8 @@ struct ContextMemorySheetView: View {
             case .busy:
                 break
             case .success:
-                chatStore.showToast(L10n.t("compactMemorySuccess", locale: loc))
+                let key = outcome.hasAttachmentLimits ? "compactionAttachmentLimits" : "compactMemorySuccess"
+                chatStore.showToast(L10n.t(key, locale: loc))
             case .empty:
                 chatStore.showToast(L10n.t("compactMemoryEmpty", locale: loc))
             case .aborted:

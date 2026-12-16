@@ -1390,6 +1390,21 @@ struct SettingsView: View {
                 .tint(Color.nuwaBrand)
                 rowDivider
             }
+            Toggle(isOn: $settings.allowCompactionImageText) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(loc == .zhCN ? "允许压缩使用图片文字" : "Include image text in compaction")
+                        .font(NuwaFont.rowTitleMedium(fontScale))
+                    Text(loc == .zhCN
+                         ? "在本机识别历史图片文字，并将摘录发送给 RankAI 压缩，费用由平台承担。压缩不上传原图，已排除的图片不会识别。手动和自动压缩均适用，切换渠道需重新授权。"
+                         : "Recognize text on this device and send excerpts to RankAI for platform-paid compaction. Original images stay local during compaction. Excluded images are skipped. Applies to manual and automatic compaction until you change providers.")
+                        .font(NuwaFont.caption(fontScale))
+                        .foregroundStyle(Color.nuwaLabelSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(16)
+            .tint(Color.nuwaBrand)
+            rowDivider
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(loc == .zhCN ? "自动上下文压缩" : "Auto Context Compaction")

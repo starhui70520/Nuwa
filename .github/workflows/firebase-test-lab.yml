@@ -326,14 +326,7 @@ jobs:
       - name: Resolve app version
         id: version
         shell: bash
-        run: |
-          if [ -f "chat-demo/package.json" ]; then
-            VER=$(node -p "require('./chat-demo/package.json').version")
-          else
-            VER="0.4.2"
-          fi
-          echo "name=${VER}" >> "$GITHUB_OUTPUT"
-          echo "build=${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+        run: node .github/scripts/resolve-release-version.mjs
 
       - name: Install Apple Distribution certificate & provisioning profiles
         id: apple_cert
@@ -396,6 +389,8 @@ jobs:
       - name: Build real-device XCUITest bundle (build-for-testing)
         shell: bash
         env:
+          VERSION_NAME: ${{ steps.version.outputs.name }}
+          VERSION_BUILD: ${{ steps.version.outputs.build }}
           STUDIO_LAB: ${{ inputs.run_mode == 'ios-studio' }}
           TEAM_ID: ${{ steps.apple_cert.outputs.team_id }}
           PROFILE_NAME: ${{ steps.apple_cert.outputs.profile_name }}
@@ -416,8 +411,8 @@ jobs:
             -sdk iphoneos \
             -configuration Release \
             -derivedDataPath ./DerivedData \
-            MARKETING_VERSION="${{ steps.version.outputs.name }}" \
-            CURRENT_PROJECT_VERSION="${{ steps.version.outputs.build }}" \
+            MARKETING_VERSION="$VERSION_NAME" \
+            CURRENT_PROJECT_VERSION="$VERSION_BUILD" \
             DEVELOPMENT_TEAM="$TEAM_ID" \
             NUWA_APP_SIGN_STYLE=Manual \
             NUWA_APP_SIGN_IDENTITY="Apple Distribution" \

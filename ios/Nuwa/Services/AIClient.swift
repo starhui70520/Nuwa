@@ -944,23 +944,23 @@ enum AIClient {
     // MARK: - Streaming Chat (Anthropic + DeepSeek Tools/Thinking + OpenAI Compatible)
 
     struct StreamParams {
-        let history: [ChatMessage]
+        var history: [ChatMessage]
         let compactions: [CompactionSpan]?
-        let question: ChatMessage
+        var question: ChatMessage
         let prefixReply: ChatMessage?
         let useAccount: Bool
         let apiProtocol: ApiProtocol
         let baseUrl: String
         let secret: String
-        let model: String
+        var model: String
         let customSystemPrompt: String
-        let thinkingEnabled: Bool
-        let searchEnabled: Bool
-        let wantsTitle: Bool
+        var thinkingEnabled: Bool
+        var searchEnabled: Bool
+        var wantsTitle: Bool
         let latestReminder: String?
-        let omitExtendedFor1M: Bool
-        let rejectedFileIds: Set<String>
-        let imageCap: Int
+        var omitExtendedFor1M: Bool
+        var rejectedFileIds: Set<String>
+        var imageCap: Int
         var openAIFileBlockStyle: OpenAIFileBlockStyle = .deepseekFlat
         var openAIForceInlineFallback: Bool = false
         var openAISearchMode: OpenAISearchMode = .none
@@ -1058,7 +1058,8 @@ enum AIClient {
     }
 
     static func contextRounds(_ history: [ChatMessage]) -> [(question: ChatMessage, reply: ChatMessage)] {
-        history.indices.dropLast().compactMap { index in
+        var opening = TurnContext.opening(in: history)
+        return history.indices.dropLast().compactMap { index in
             var question = history[index]
             let reply = history[index + 1]
             guard question.role == .user, reply.role == .assistant,
@@ -1070,6 +1071,8 @@ enum AIClient {
                   })
             else { return nil }
             question.files.removeAll { $0.excludeFromMemory == true }
+            question = TurnContext.question(question, opening: opening)
+            opening = nil
             return (question, reply)
         }
     }
@@ -1149,7 +1152,8 @@ enum AIClient {
 
         appendReminder(params.latestReminder)
         let (qObj, qHasFile) = try buildCurrentAnthropicTurn(
-            params.question, currentScope: currentScope, imageCap: params.imageCap
+            TurnContext.current(params, hasRounds: !projected.isEmpty, includeReminder: !isDeepSeekTarget),
+            currentScope: currentScope, imageCap: params.imageCap
         )
         hasAnyFile = hasAnyFile || qHasFile
         payloadMessages.append(qObj)
@@ -1705,7 +1709,7 @@ enum AIClient {
     }
 
     private static func streamOpenAI(
-        _ params: StreamParams,
+        _ params: StreamParams, includeUsage: Bool = true,
         continuation: AsyncThrowingStream<AIStreamEvent, Error>.Continuation
     ) async throws {
         guard let url = resolveOpenAIEndpoint(params.baseUrl, endpoint: "chat/completions") else {
@@ -1727,7 +1731,7 @@ enum AIClient {
         var usedFileBlocks = false
 
         let currentTurn = try buildOpenAIUserTurn(
-            params.question,
+            TurnContext.current(params, hasRounds: !projected.isEmpty, includeReminder: true),
             isHistory: false,
             currentScope: currentScope,
             allowFileBlocks: allowFileBlocks,
@@ -1828,6 +1832,7 @@ enum AIClient {
             "messages": payloadMessages,
             "stream": true,
         ]
+        if includeUsage { body["stream_options"] = ["include_usage": true] }
         if params.openAIIncludeThinking {
             body["thinking"] = ["type": params.thinkingEnabled ? "enabled" : "disabled"]
         }
@@ -1862,6 +1867,12 @@ enum AIClient {
         }
         if !(200...299).contains(http.statusCode) {
             let errText = try await collectErrorText(from: bytes)
+            // A legacy compatible server can explicitly reject this optional
+            // field before the stream starts. Never replay a successful stream.
+            if includeUsage, TurnContext.unsupportedStreamUsage(status: http.statusCode, body: errText) {
+                try Task.checkCancellation()
+                return try await streamOpenAI(params, includeUsage: false, continuation: continuation)
+            }
             let err = AIClientError.httpError(http.statusCode, errText)
             if let reportedCap = err.tooManyImagesLimit() {
                 throw AIClientError.tooManyImages(maxImages: reportedCap, message: errText)
@@ -2359,7 +2370,7 @@ enum AIClient {
         var remainingBytes = maxGeminiInlineFileBytes
 
         let currentParts = try buildGeminiUserParts(
-            params.question,
+            TurnContext.current(params, hasRounds: !projected.isEmpty, includeReminder: true),
             isHistory: false,
             remainingImages: &remainingImages,
             remainingBytes: &remainingBytes
@@ -2433,6 +2444,13 @@ enum AIClient {
         }
         guard !currentParts.isEmpty else { throw AIClientError.decodingError }
         appendTurn(role: "user", parts: currentParts)
+        if let prefix = params.prefixReply, prefix.canContinueReply {
+            let partial = prefix.fullTextContent
+            if !partial.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                appendTurn(role: "model", parts: [["text": partial]])
+                appendTurn(role: "user", parts: [["text": "Continue the preceding reply in the same language and style. Output only new text after its final character."]])
+            }
+        }
 
         let trimmedSystem = params.customSystemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         var includeThinking = params.thinkingEnabled

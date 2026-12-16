@@ -61,7 +61,7 @@ enum CharacterCreationService {
         options: [.caseInsensitive]
     )
     private static let nameAttrRegex = try? NSRegularExpression(
-        pattern: #"name\s*=\s*["'「]([^"'」]+)["'」]"#,
+        pattern: #"(?:^|\s)name\s*=\s*(?:"([^"]+)"|'([^']+)'|「([^」]+)」)(?=\s|$)"#,
         options: [.caseInsensitive]
     )
     private static let knowledgeTagRegex = try? NSRegularExpression(
@@ -368,6 +368,7 @@ enum CharacterCreationService {
         groupWorldbook: [WorldbookEntry],
         injectedKnowledge: String,
         promptToCharacter: String,
+        dialogueHistory: [ChatMessage] = [],
         onDelta: @escaping @Sendable (String) -> Void
     ) async throws -> CharacterDialogueOutcome {
         let startMs = Int64(Date().timeIntervalSince1970 * 1000)
@@ -395,7 +396,7 @@ enum CharacterCreationService {
         userContent += "【当前情境与对手戏输入】\n\(promptToCharacter.trimmingCharacters(in: .whitespacesAndNewlines))"
 
         let params = AIClient.StreamParams(
-            history: [],
+            history: dialogueHistory,
             compactions: nil,
             question: ChatMessage(role: .user, content: userContent),
             prefixReply: nil,
@@ -464,7 +465,7 @@ enum CharacterCreationService {
             s += """
             【角色对话接口调用协议（重要）】
             当剧情推进、场景描写或用户提问涉及到上述某个（或某几个）角色出场发言、做决策或产生心理/动作反应时（尤其是用户点名或使用 @角色名 时，务必先调用对应角色），请先调用该角色的对话接口获取其本色反应，不要直接越俎代庖替角色编造台词！
-            调用方式：在输出正文前，先严格按以下 XML 格式输出 1～2 个调用块，并在输出完 `</call_character>` 后立即停止本轮输出，等待系统返回 `<character_response>`：
+            调用方式：在输出正文前，先严格按以下 XML 格式输出 1～2 个调用块（确需多人对话时最多 4 个），并在输出完 `</call_character>` 后立即停止本轮输出，等待系统返回 `<character_response>`：
             <call_character name="角色精确名称">
             <knowledge>你选择性透露给该角色的当前环境、前情背景与线索（严禁把该角色不知情的「仅导演机密」透传给角色！）</knowledge>
             <prompt>当前向该角色抛出的具体情境、对手言行或需要TA回应的问题</prompt>
@@ -537,7 +538,7 @@ enum CharacterCreationService {
             if !attrName.isEmpty && !prompt.isEmpty {
                 calls.append(ParsedCharacterCall(characterName: attrName, injectedKnowledge: knowledge, promptToCharacter: prompt))
             }
-            if calls.count >= 3 { break }
+
         }
         return (preText, calls)
     }
@@ -562,24 +563,47 @@ enum CharacterCreationService {
     /// Both director passes must consume the full stream. A complete call tag is
     /// only a display boundary and cannot hide errors or later role calls.
     @MainActor
+    @discardableResult
     static func receiveDirectorResponse(
         _ request: AIClient.StreamParams,
+        validate: () -> Bool = { true },
+        refresh: (Set<String>, AIClient.StreamParams) async throws -> DirectorContext.Prepared? = { _, _ in nil },
         onEvent: (AIStreamEvent) throws -> Void
-    ) async throws {
-        var params = request
-        params.requiresStudioFinish = true
-        for try await event in AIClient.streamChat(params) {
+    ) async throws -> AIClient.StreamParams {
+        var attempt = DirectorAttempt(request)
+        while true {
+            guard validate() else { throw CancellationError() }
             try Task.checkCancellation()
-            try onEvent(event)
+            do {
+                for try await event in AIClient.streamChat(attempt.request) {
+                    guard validate() else { throw CancellationError() }
+                    try Task.checkCancellation()
+                    attempt.observe(event)
+                    try onEvent(event)
+                }
+                guard validate() else { throw CancellationError() }
+                try Task.checkCancellation()
+                return attempt.request
+            } catch let error as AIClientError {
+                guard validate() else { throw CancellationError() }
+                try Task.checkCancellation()
+                switch attempt.recover(error) {
+                case .stop: throw error
+                case .retry: continue
+                case .refresh(let ids):
+                    guard let result = try await refresh(ids, attempt.request) else { throw error }
+                    attempt.replaceAttachments(result)
+                }
+            }
         }
-        try Task.checkCancellation()
     }
 
     /// Parse only after the stream's natural finish.
     static func completedDirectorPlan(_ text: String) throws -> (preText: String, calls: [ParsedCharacterCall]) {
         let parsed = extractCharacterCalls(text)
         let lower = text.lowercased()
-        guard lower.components(separatedBy: openTagPrefix).count - 1 == parsed.calls.count,
+        guard parsed.calls.count <= DirectorContext.maxCalls,
+              lower.components(separatedBy: openTagPrefix).count - 1 == parsed.calls.count,
               lower.components(separatedBy: closeTag).count - 1 == parsed.calls.count,
               !lower.contains("<character_response") else { throw StudioResponseError.invalidCall }
         if parsed.calls.isEmpty {
@@ -899,10 +923,11 @@ enum CharacterCreationService {
     private static func firstCapture(_ regex: NSRegularExpression?, in text: String) -> String? {
         guard let regex, !text.isEmpty,
               let m = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
-              m.numberOfRanges >= 2,
-              let r = Range(m.range(at: 1), in: text)
-        else { return nil }
-        return String(text[r])
+              m.numberOfRanges >= 2 else { return nil }
+        for i in 1..<m.numberOfRanges {
+            if let r = Range(m.range(at: i), in: text) { return String(text[r]) }
+        }
+        return nil
     }
 }
 

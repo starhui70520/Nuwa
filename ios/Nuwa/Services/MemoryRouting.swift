@@ -4,11 +4,13 @@ import Foundation
 /// same provider generation. It never turns on automatic submission.
 struct SponsoredCompaction: Sendable {
     let generation: UUID
+    let includeImageText: Bool
     private let approvedOnce: Bool
 
     @MainActor
     init?(settings: SettingsStore, source: CompactionSource, manualApproval: UUID? = nil) {
         generation = settings.providerGeneration
+        includeImageText = settings.allowCompactionImageText
         approvedOnce = source == .manual && manualApproval == generation
         guard isAllowed(settings) else { return nil }
     }
@@ -17,6 +19,7 @@ struct SponsoredCompaction: Sendable {
     func isAllowed(_ settings: SettingsStore) -> Bool {
         generation == settings.providerGeneration && settings.hasActiveCredential
             && (approvedOnce || settings.mayUseSponsoredCompaction)
+            && (!includeImageText || settings.allowCompactionImageText)
     }
 
     /// This is the sole request builder using the platform-paid credential.

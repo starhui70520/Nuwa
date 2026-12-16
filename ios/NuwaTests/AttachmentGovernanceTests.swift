@@ -30,7 +30,8 @@ private final class FixtureSSE: URLProtocol {
                   let user = turns.last(where: { ($0["role"] as? String) == "user" }) else {
                 throw URLError(.cannotParseResponse)
             }
-            let echo = String(decoding: try JSONSerialization.data(withJSONObject: user), as: UTF8.self)
+            let echoRequest = host.hasPrefix("request.") || host.hasPrefix("legacyusage.")
+            let echo = String(decoding: try JSONSerialization.data(withJSONObject: echoRequest ? body : user), as: UTF8.self)
             func frame(_ json: [String: Any]) throws -> String {
                 let payload = try JSONSerialization.data(withJSONObject: json)
                 return "data: \(String(decoding: payload, as: UTF8.self))\n\n"
@@ -82,6 +83,10 @@ private final class FixtureSSE: URLProtocol {
                     if host.hasPrefix("blank.") {
                         stream += try frame(["choices": [["index": 0, "delta": [:], "finish_reason": "   "]]])
                     }
+                    if host.hasPrefix("usage."), let options = body["stream_options"] as? [String: Bool],
+                       options["include_usage"] == true {
+                        stream += try frame(["choices": [], "usage": ["prompt_tokens": 12, "completion_tokens": 23]])
+                    }
                     stream += "data: [DONE]\n\n"
                 }
             }
@@ -90,7 +95,9 @@ private final class FixtureSSE: URLProtocol {
                 stream = "{\"padding\":\"" + String(repeating: "前", count: 1200)
                     + "\",\n\"error\":{\"message\":\"file_id file-second expired\"}}"
             }
-            guard let response = HTTPURLResponse(url: url, statusCode: expired ? 410 : 200, httpVersion: nil,
+            let unsupported = host.hasPrefix("legacyusage.") && body["stream_options"] != nil
+            if unsupported { stream = #"{"error":{"message":"unknown parameter stream_options"}}"# }
+            guard let response = HTTPURLResponse(url: url, statusCode: expired ? 410 : (unsupported ? 400 : 200), httpVersion: nil,
                                                  headerFields: ["Content-Type": "text/event-stream"]) else {
                 throw URLError(.badServerResponse)
             }
@@ -110,7 +117,7 @@ final class AttachmentGovernanceTests: XCTestCase {
         _ api: ApiProtocol, files: [FileAttachment] = [], text: String = "question",
         mode: String = "complete", style: OpenAIFileBlockStyle = .deepseekFlat,
         inlineOnly: Bool = false, imageCap: Int = 2, history: [ChatMessage] = [], expectedOmissions: Int = 0,
-        collector: Collector = .summary
+        collector: Collector = .summary, reminder: String? = nil, prefix: ChatMessage? = nil
     ) async throws -> [String: Any] {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [FixtureSSE.self]
@@ -126,9 +133,9 @@ final class AttachmentGovernanceTests: XCTestCase {
         }
         let params = AIClient.StreamParams(
             history: history, compactions: nil, question: ChatMessage(role: .user, content: text, files: prepared),
-            prefixReply: nil, useAccount: false, apiProtocol: api, baseUrl: base, secret: nonce,
+            prefixReply: prefix, useAccount: false, apiProtocol: api, baseUrl: base, secret: nonce,
             model: "fixture", customSystemPrompt: "", thinkingEnabled: false, searchEnabled: false,
-            wantsTitle: false, latestReminder: nil, omitExtendedFor1M: true, rejectedFileIds: [], imageCap: imageCap,
+            wantsTitle: false, latestReminder: reminder, omitExtendedFor1M: true, rejectedFileIds: [], imageCap: imageCap,
             openAIFileBlockStyle: style, openAIForceInlineFallback: inlineOnly, requiresSummaryFinish: collector == .summary
         )
         let echo = try await AIClient.$streamSession.withValue(session) {
@@ -139,11 +146,15 @@ final class AttachmentGovernanceTests: XCTestCase {
             }
             let events = AIClient.streamChat(params)
             if collector == .chat {
-                var reason = ""
+                var result = [String: Any]()
                 for try await event in events {
-                    if case .messageDelta(let stop, _) = event, let stop { reason = stop }
+                    if case .messageDelta(let stop, _) = event, let stop { result["reason"] = stop }
+                    if case .usage(let input, let output, _) = event {
+                        result["input"] = input
+                        result["output"] = output
+                    }
                 }
-                return String(decoding: try JSONSerialization.data(withJSONObject: ["reason": reason]), as: UTF8.self)
+                return String(decoding: try JSONSerialization.data(withJSONObject: result), as: UTF8.self)
             }
             if expectedOmissions == 0 { return try await AIClient.collectSummary(events) }
             var result: [AIStreamEvent] = []
@@ -428,5 +439,58 @@ final class AttachmentGovernanceTests: XCTestCase {
             let content = try JSONSerialization.data(withJSONObject: user)
             XCTAssertTrue(String(decoding: content, as: UTF8.self).contains("current question"))
         }
+    }
+
+    func testOpeningAndCurrentReminderReachAllProtocolsExactlyOnce() async throws {
+        let opening = ChatMessage(role: .assistant, content: "opening-marker")
+        let first = ChatMessage(parentId: opening.id, role: .user, content: "first-question")
+        let answer = ChatMessage(parentId: first.id, role: .assistant, content: "first-answer")
+        let history = [opening, first, answer]
+        for api in [ApiProtocol.openai, .gemini, .anthropic] {
+            for messages in [[opening], history] {
+                let result = try await send(api, mode: "request", history: messages, reminder: "reminder-marker")
+                let data = try JSONSerialization.data(withJSONObject: result)
+                let text = String(decoding: data, as: UTF8.self)
+                XCTAssertEqual(text.components(separatedBy: "opening-marker").count, 2)
+                XCTAssertEqual(text.components(separatedBy: "reminder-marker").count, 2)
+                XCTAssertTrue(text.contains("question"))
+            }
+        }
+        let rounds = ContextCompaction.contextRounds(in: history)
+        XCTAssertEqual(rounds.count, 1)
+        XCTAssertEqual(rounds.first?.question.id, first.id)
+        XCTAssertTrue(rounds.first?.question.content.contains("opening-marker") == true)
+        XCTAssertEqual(history[1].content, "first-question")
+        var refused = opening
+        refused.stopReason = "refusal"
+        XCTAssertNil(TurnContext.opening(in: [refused]))
+    }
+
+    func testUsageTailAndExplicitLegacyRejection() async throws {
+        let body = try await send(.openai, mode: "request")
+        XCTAssertEqual((body["stream_options"] as? [String: Bool])?["include_usage"], true)
+        let chat = try await send(.openai, mode: "usage", collector: .chat)
+        XCTAssertEqual(chat["input"] as? Int, 12)
+        XCTAssertEqual(chat["output"] as? Int, 23)
+        let compatibility = try await send(.openai, mode: "legacyusage")
+        XCTAssertNil(compatibility["stream_options"])
+        XCTAssertNotNil(compatibility["messages"])
+        XCTAssertFalse(TurnContext.unsupportedStreamUsage(status: 500, body: "unknown stream_options"))
+        XCTAssertFalse(TurnContext.unsupportedStreamUsage(status: 400, body: "missing messages"))
+    }
+
+    func testGeminiContinuesOnlyTheEligibleModelPrefix() async throws {
+        var prefix = ChatMessage(role: .assistant, content: "partial-marker", status: .stopped)
+        prefix.prefixEnabled = true
+        let body = try await send(.gemini, mode: "request", prefix: prefix)
+        let turns = try XCTUnwrap(body["contents"] as? [[String: Any]])
+        XCTAssertEqual(turns.compactMap { $0["role"] as? String }, ["user", "model", "user"])
+        let middle = try XCTUnwrap(turns[1]["parts"] as? [[String: Any]])
+        XCTAssertEqual(middle.first?["text"] as? String, "partial-marker")
+        let instruction = try XCTUnwrap(turns[2]["parts"] as? [[String: Any]])
+        XCTAssertFalse((instruction.first?["text"] as? String ?? "").contains("partial-marker"))
+        prefix.stopReason = "refusal"
+        let refused = try await send(.gemini, mode: "request", prefix: prefix)
+        XCTAssertEqual((refused["contents"] as? [[String: Any]])?.count, 1)
     }
 }

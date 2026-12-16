@@ -1802,7 +1802,9 @@ final class ChatStore: ObservableObject {
                                     historyOverride: prepared.history
                                 )
                                 guard generationID == generation, !Task.isCancelled else { return }
-                                if outcome.status == .failed {
+                                if outcome.status == .success, outcome.hasAttachmentLimits {
+                                    showToast(L10n.t("compactionAttachmentLimits", locale: settings.locale))
+                                } else if outcome.status == .failed {
                                     let reason = outcome.errorMessage ?? L10n.t("compactMemoryFailed", locale: settings.locale)
                                     showToast(
                                         L10n.t("compactMemoryFailedDetail", locale: settings.locale)
@@ -1933,7 +1935,10 @@ final class ChatStore: ObservableObject {
                                         cast: cast,
                                         groupLore: groupLore,
                                         omitExtendedFor1M: omitExtendedFor1M,
-                                        imageCap: imageCap
+                                        imageCap: imageCap,
+                                        fileStyle: currentOpenAIFileStyle,
+                                        openAISearchMode: activeOpenAISearchMode,
+                                        openAIIncludeThinking: activeOpenAIIncludeThinking
                                     )
                                     return
                                 } else {
@@ -1970,6 +1975,7 @@ final class ChatStore: ObservableObject {
                         if !hasUrlInQuestion {
                             let historySnapshot = prepared.history
                             let questionText = requestQuestion.content
+                            let currentFiles = requestQuestion.files
                             let compactionsUpdatedAt = latestSessionForStats?.compactionsUpdatedAt
                             let isCurrently1M = sessionsRequiring1M.contains(sessionId)
                             let check1M = await Task.detached(priority: .userInitiated) { () -> (estimatedTokens: Int, shouldRelease: Bool) in
@@ -1985,7 +1991,7 @@ final class ChatStore: ObservableObject {
                                     release = ContextCompaction.shouldRelease1MMode(
                                         effectiveTokens: stats.effectiveTokens,
                                         questionTokens: qTok,
-                                        projectedItems: projected
+                                        projectedItems: projected, currentFiles: currentFiles
                                     )
                                 } else {
                                     release = false
@@ -2879,8 +2885,18 @@ final class ChatStore: ObservableObject {
                         let initialDelaySec = max(0.0, cooldownUntilTs - Date().timeIntervalSinceReferenceDate)
 
                         group.addTask {
-                            let promptText = ContextCompaction.formatTranscriptForCompaction(frozenTarget) { file in
-                                AttachmentStore.readTextForCompaction(for: file, maxChars: ContextCompaction.maxCompactionAttachmentCharsPerFile)
+                            guard !Task.isCancelled, await authorization.isAllowed(settings) else {
+                                return (frozenTarget, .cancelled)
+                            }
+                            let promptText = ContextCompaction.formatTranscriptForCompaction(
+                                frozenTarget, includeImageText: authorization.includeImageText
+                            ) { file in
+                                if file.isImage {
+                                    return CompactionRules.imageText(file, approved: authorization.includeImageText)
+                                }
+                                return AttachmentStore.readTextForCompaction(
+                                    for: file, maxChars: ContextCompaction.maxCompactionAttachmentCharsPerFile
+                                )
                             }
                             if initialDelaySec > 0 {
                                 try? await Task.sleep(nanoseconds: UInt64(initialDelaySec * 1_000_000_000))
@@ -3072,7 +3088,13 @@ final class ChatStore: ObservableObject {
                 return CompactionOutcome(status: .aborted, succeeded: succeeded, failed: failed, total: total)
             }
             if succeeded == total && failed == 0 && !circuitBroken {
-                return CompactionOutcome(status: .success, succeeded: succeeded, failed: 0, total: total)
+                let includesAttachments = initialTargets.contains { target in
+                    target.rounds.contains { !$0.question.files.isEmpty }
+                }
+                return CompactionOutcome(
+                    status: .success, succeeded: succeeded, failed: 0, total: total,
+                    hasAttachmentLimits: includesAttachments
+                )
             }
             if succeeded > 0 {
                 return CompactionOutcome(
@@ -4966,7 +4988,10 @@ final class ChatStore: ObservableObject {
         cast: [CharacterCard],
         groupLore: [WorldbookEntry],
         omitExtendedFor1M: Bool,
-        imageCap: Int
+        imageCap: Int,
+        fileStyle: OpenAIFileBlockStyle,
+        openAISearchMode: OpenAISearchMode,
+        openAIIncludeThinking: Bool
     ) async {
         defer {
             if generationID == generation {
@@ -5004,6 +5029,34 @@ final class ChatStore: ObservableObject {
         }.joined(separator: "\n")
 
         let db = studioStore.knowledgeDb
+        let provider = settings.providerGeneration
+        let attachmentContext = AttachmentRequestContext(settings: settings)
+        func validDirector() -> Bool {
+            generationID == generation && settings.providerGeneration == provider
+                && attachmentContext == AttachmentRequestContext(settings: settings)
+                && studioStore.activeBinding(for: sessionId)?.groupId == group.id
+                && studioStore.groupById(group.id) == group
+        }
+        func refreshDirectorFiles(_ ids: Set<String>, _ request: AIClient.StreamParams) async throws -> DirectorContext.Prepared? {
+            guard validDirector() else { throw CancellationError() }
+            return try await refreshSentFiles(
+                ids, in: (request.history, request.question), sessionId: sessionId,
+                context: attachmentContext, secret: secret, settings: settings
+            )
+        }
+        func recordOptions(_ request: AIClient.StreamParams) {
+            if request.omitExtendedFor1M && !omitExtendedFor1M {
+                sessionsRequiring1M.insert(sessionId)
+            }
+            if searchEnabled && !request.searchEnabled {
+                showToast(settings.locale == .enUS
+                    ? "Web search was unavailable for this turn."
+                    : "本轮请求未能使用联网搜索")
+            }
+            for id in request.rejectedFileIds.subtracting(rejectedHistoryImageIds) {
+                _ = markRejectedHistoryImage(id)
+            }
+        }
         let directorRetrieval = await Task.detached(priority: .userInitiated) {
             db.retrieveKnowledge(
                 queryText: rawQuestionText,
@@ -5028,6 +5081,7 @@ final class ChatStore: ObservableObject {
 
         let sessionCompactions = sessions.first(where: { $0.id == sessionId })?.compactions
         var reportedHistoryOmission = false
+        var evidence = DirectorEvidence()
         var pass1RawText = ""
         var pass1Thinking = ""
         var thinkingStartDate: Date?
@@ -5047,15 +5101,16 @@ final class ChatStore: ObservableObject {
                     .thinking(
                         id: thinkBlockId,
                         text: pass1Thinking,
-                        signature: nil,
+                        signature: evidence.signature.isEmpty ? nil : evidence.signature,
                         startedAt: thinkingStartDate,
                         endedAt: (!visibleText.isEmpty || status != .streaming) ? Date() : nil,
                         elapsedSeconds: thinkingElapsed
                     )
                 )
             }
+            blocks.append(contentsOf: evidence.tools)
             if !visibleText.isEmpty {
-                blocks.append(.text(id: textBlockId, text: visibleText, citations: [], isTemplate: false))
+                blocks.append(.text(id: textBlockId, text: visibleText, citations: evidence.citations, isTemplate: false))
             }
             var snap = initialDraft
             // A partial director turn cannot continue via the ordinary chat prefix path,
@@ -5084,6 +5139,7 @@ final class ChatStore: ObservableObject {
             let refused = (error as? StudioResponseError) == .refused
             if refused {
                 pass1Thinking = ""
+                evidence = DirectorEvidence()
                 lastStopReason = "refusal"
             }
             var failed = makeLiveSnapshot(visibleText: refused ? "" : visibleText, status: .error)
@@ -5109,13 +5165,20 @@ final class ChatStore: ObservableObject {
             latestReminder: latestReminder,
             omitExtendedFor1M: omitExtendedFor1M,
             rejectedFileIds: rejectedHistoryImageIds,
-            imageCap: imageCap
+            imageCap: imageCap,
+            openAIFileBlockStyle: fileStyle,
+            openAISearchMode: openAISearchMode,
+            openAIIncludeThinking: openAIIncludeThinking
         )
 
+        let accepted: AIClient.StreamParams
         let plan: (preText: String, calls: [ParsedCharacterCall])
         do {
-            try await CharacterCreationService.receiveDirectorResponse(pass1Params) { ev in
+            accepted = try await CharacterCreationService.receiveDirectorResponse(
+                pass1Params, validate: validDirector, refresh: refreshDirectorFiles
+            ) { ev in
                 guard generationID == generation else { throw CancellationError() }
+                evidence.observe(ev)
                 switch ev {
                 case .blockStart(_, let block):
                     if case .thinking(_, let t, _, _, _, _) = block {
@@ -5162,6 +5225,7 @@ final class ChatStore: ObservableObject {
                     liveReply.message = makeLiveSnapshot(visibleText: safeVisible)
                 }
             }
+            recordOptions(accepted)
             plan = try CharacterCreationService.completedDirectorPlan(pass1RawText)
         } catch is CancellationError {
             return
@@ -5197,6 +5261,15 @@ final class ChatStore: ObservableObject {
         let msgIdStr = assistantId.uuidString
         let sidStr = sessionId.uuidString
 
+        let savedCalls = await Task.detached(priority: .userInitiated) {
+            db.loadCharacterCalls(sessionId: sidStr)
+        }.value
+        guard validDirector(), !Task.isCancelled else { return }
+        var previous = savedCalls
+        for message in accepted.history where message.role == .assistant {
+            let key = message.id.uuidString
+            if let latest = studioStore.invocationsByMessageId[key] { previous[key] = latest }
+        }
         let matchedCast = parsedCalls.compactMap { CharacterCreationService.matchCharacterInCast($0.characterName, cast: cast) }
         guard matchedCast.count == parsedCalls.count else {
             failDirector(StudioResponseError.characterUnavailable, visibleText: preNarrative)
@@ -5237,7 +5310,10 @@ final class ChatStore: ObservableObject {
                     group: group,
                     groupWorldbook: groupLore,
                     injectedKnowledge: call.injectedKnowledge,
-                    promptToCharacter: call.promptToCharacter
+                    promptToCharacter: call.promptToCharacter,
+                    dialogueHistory: DirectorContext.dialogue(
+                        session: sessionId, character: matchedChar.id, visible: accepted.history, calls: previous
+                    )
                 ) { [weak self] partial in
                     Task { @MainActor [weak self] in
                         guard let self, self.generationID == generation else { return }
@@ -5275,7 +5351,8 @@ final class ChatStore: ObservableObject {
         let feedbackBlock = completedResponses.map { c, r in
             "<character_response name=\"\(c.name)\">\n\(r)\n</character_response>"
         }.joined(separator: "\n\n")
-        var synthesisPrompt = qPass1.content + "\n\n"
+        var synthesisPrompt = accepted.question.content + "\n\n"
+        synthesisPrompt += evidence.synthesisSources
         if !preNarrative.isEmpty {
             synthesisPrompt += "【你已写出的开场铺垫（请自然续接其后，不要重复抄写这段开场）】\n\(preNarrative)\n\n"
         }
@@ -5287,36 +5364,22 @@ final class ChatStore: ObservableObject {
         lastStopReason = nil
         let opening = preNarrative.isEmpty ? "" : "\(preNarrative)\n\n"
         var pass2Buf = ""
-        var qPass2 = currentQuestion
-        qPass2.content = synthesisPrompt
 
         materializeLiveReply = {
             makeLiveSnapshot(visibleText: opening + CharacterCreationService.visibleDirectorStreamPrefix(pass2Buf))
         }
-        let pass2Params = AIClient.StreamParams(
-            history: currentHistory,
-            compactions: sessionCompactions,
-            question: qPass2,
-            prefixReply: nil,
-            useAccount: useAccount,
-            apiProtocol: apiProtocol,
-            baseUrl: baseUrl,
-            secret: secret,
-            model: model,
-            customSystemPrompt: directorSysPrompt,
-            thinkingEnabled: false,
-            searchEnabled: false,
-            wantsTitle: wantsTitle && (pendingTitle ?? "").isEmpty,
-            latestReminder: latestReminder,
-            omitExtendedFor1M: omitExtendedFor1M,
-            rejectedFileIds: rejectedHistoryImageIds,
-            imageCap: imageCap
+        var pass2Params = DirectorContext.synthesis(
+            from: accepted, prompt: synthesisPrompt, model: llmConfig.modelNonThinking
         )
+        pass2Params.wantsTitle = wantsTitle && (pendingTitle ?? "").isEmpty
 
         let finalAnswer: String
         do {
-            try await CharacterCreationService.receiveDirectorResponse(pass2Params) { ev in
+            let finalRequest = try await CharacterCreationService.receiveDirectorResponse(
+                pass2Params, validate: validDirector, refresh: refreshDirectorFiles
+            ) { ev in
                 guard generationID == generation else { throw CancellationError() }
+                evidence.observe(ev)
                 switch ev {
                 case .blockStart(_, let block):
                     if case .text(_, let t, _, _) = block, !t.isEmpty { pass2Buf += t }
@@ -5346,6 +5409,9 @@ final class ChatStore: ObservableObject {
                     liveReply.revision &+= 1
                     liveReply.message = makeLiveSnapshot(visibleText: clean)
                 }
+            }
+            if !pass2Params.omitExtendedFor1M && finalRequest.omitExtendedFor1M {
+                sessionsRequiring1M.insert(sessionId)
             }
             finalAnswer = opening + (try CharacterCreationService.completedNarrative(pass2Buf))
         } catch is CancellationError {
