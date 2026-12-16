@@ -158,9 +158,15 @@ class LargeHistoryUiTest {
     private fun ids() = model.drawerState.value.snapshot.rows
         .filterIsInstance<DrawerRow.Session>().map { it.summary.id }
 
-    private fun page(zh: String, en: String, newer: Boolean): List<String> {
+    private fun page(
+        zh: String,
+        en: String,
+        newer: Boolean,
+        firstTurn: HistoryFrameSampler? = null,
+    ): List<String> {
         val button = drawerButton(zh, en)
         val version = model.drawerState.value.paging.positionVersion
+        firstTurn?.mark("firstPageWait")
         val start = clock
         click(button)
         await("page $en") {
@@ -168,12 +174,57 @@ class LargeHistoryUiTest {
             current.positionVersion > version && !current.loading && current.newer == newer &&
                 ids().size == PAGE_SIZE
         }
+        firstTurn?.mark("firstPageLayout")
         val rows = ids()
         assertEquals(PAGE_SIZE, rows.toSet().size)
         val firstTitle = "目录 第" + rows.first().removePrefix("scale-") + " 卷"
         visible("$en first row") { !it.isEditable && it.text?.contains(firstTitle) == true }
         report("stage=uiPage action=$en rows=" + rows.size + " visibleMs=" + (clock - start))
         return rows
+    }
+
+    private fun scrollDrawer(activity: MainActivity, first: List<String>, frames: HistoryFrameSampler) {
+        val version = model.drawerState.value.paging.positionVersion
+        val selected = model.uiState.value.activeSessionId
+        val titles = first.mapIndexed { index, id ->
+            "目录 第" + id.removePrefix("scale-") + " 卷" to index
+        }.toMap()
+        fun row(node: AccessibilityNodeInfo) = if (node.isEditable) null else titles[node.text?.toString()]
+        val origin = visible("first session before drag") { row(it) == 0 }.bounds()
+        val viewport = visible("expanded history list") { node ->
+            node.isScrollable && !node.isEditable && node.bounds().contains(origin.centerX(), origin.centerY()) &&
+                node.actionList.any { it.id == AccessibilityNodeInfo.ACTION_SCROLL_FORWARD }
+        }.bounds()
+        val driver = DrawerDrag(activity, viewport)
+        fun checkPage() {
+            assertEquals(first, ids())
+            assertEquals(version, model.drawerState.value.paging.positionVersion)
+            assertEquals(selected, model.uiState.value.activeSessionId)
+            assertTrue(model.drawerState.value.searchQuery.isEmpty())
+        }
+
+        // No accessibility traversal or database work from the test during either drag sequence.
+        frames.mark("scrollOlder")
+        repeat(4) { driver.drag(older = true) }
+        frames.mark("checkOlder")
+        val later = visible("later session from the same page") {
+            (row(it) ?: -1) >= 5 && viewport.contains(it.bounds().centerX(), it.bounds().centerY())
+        }
+        val reached = checkNotNull(row(later))
+        await("first session scrolled away") { find { row(it) == 0 } == null }
+        checkPage()
+
+        frames.mark("scrollNewer")
+        repeat(4) { driver.drag(older = false) }
+        frames.mark("checkNewer")
+        // A final unmeasured drag absorbs rounding differences and reaches the upper boundary.
+        driver.drag(older = false)
+        await("original first row at the same position") {
+            find { row(it) == 0 && kotlin.math.abs(it.bounds().top - origin.top) <= 2 } != null
+        }
+        checkPage()
+        report("stage=uiScroll rows=${first.size} reachedIndex=$reached viewportPx=${viewport.height()}" +
+            " olderDrags=4 newerDrags=4 homeDrags=1 restored=true")
     }
 
     private fun search(query: String, expectedId: String, expectedText: String): AccessibilityNodeInfo {
@@ -222,12 +273,12 @@ class LargeHistoryUiTest {
     }
 
     /** Firebase also runs this against the just-closed fixture within one instrumentation. */
-    internal fun exercise() {
+    internal fun exercise(scroll: Boolean = InstrumentationRegistry.getArguments().getString("uiScroll") == "true") {
         val times = InstrumentationRegistry.getArguments().getString("uiRepeats")?.toInt() ?: 1
         require(times in 1..5)
         for (attempt in 1..times) {
             iteration = attempt
-            exerciseOnce(awaitFinish = attempt < times ||
+            exerciseOnce(scroll = scroll, awaitFinish = attempt < times ||
                 InstrumentationRegistry.getArguments().getString("verifyStudio") == "true")
         }
     }
@@ -368,7 +419,7 @@ class LargeHistoryUiTest {
         await("project activity destruction") { activity.isDestroyed }
     }
 
-    private fun exerciseOnce(awaitFinish: Boolean) {
+    private fun exerciseOnce(scroll: Boolean, awaitFinish: Boolean) {
         val args = InstrumentationRegistry.getArguments()
         check(app.packageName == LAB)
         check(app.packageManager.checkPermission(Manifest.permission.INTERNET, LAB) == PackageManager.PERMISSION_DENIED)
@@ -385,7 +436,7 @@ class LargeHistoryUiTest {
         )
         val start = clock
         val activity = runner.startActivitySync(intent) as MainActivity
-        val frames = HistoryFrameSampler()
+        val frames = HistoryFrameSampler(splitPhases = scroll)
         var attached = false
         try {
             runner.runOnMainSync {
@@ -417,17 +468,24 @@ class LargeHistoryUiTest {
             report("stage=uiCold sessions=$size shape=$shape historyMs=$historyMs readyMs=" +
                 (clock - start) + " processAgeMs=" + (clock - Process.getStartElapsedRealtime()))
 
+            frames.mark("drawer")
             val open = clock
             if (menu != null) click(menu)
             visible("drawer search field", ::searchField)
             visible("first page row") { !it.isEditable && it.text?.contains("目录 第") == true }
             report("stage=uiDrawer wide=$wide visibleMs=" + (clock - open))
+            frames.mark("expand")
             click(drawerButton("展开", "Expand", forward = true))
-            val second = page("下一页", "Next", true)
+            val second = page("下一页", "Next", true, firstTurn = frames)
+            frames.mark("otherPages")
             assertTrue("Page boundary duplicated a record", first.intersect(second.toSet()).isEmpty())
             assertEquals(first, page("上一页", "Previous", false))
             assertEquals(second, page("下一页", "Next", true))
             assertEquals(first, page("返回最新", "Latest", false))
+            if (scroll) {
+                frames.mark("scrollSetup")
+                scrollDrawer(activity, first, frames)
+            }
 
             frames.samplePressure()
             // Optional deterministic test for devices that already report foreground
@@ -437,12 +495,15 @@ class LargeHistoryUiTest {
                 runner.runOnMainSync { activity.onTrimMemory(android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL) }
                 report("stage=uiTrim level=15 source=callback")
             }
+            frames.mark("titleSearch")
             search(TITLE, "scale-41", "$TITLE 第41 卷")
+            frames.mark("bodySearch")
             val body = search(BODY, "scale-1", "$BODY 记录1")
             val rounds = if (shape == "pairs") 1 else 50
             val target = "a1-$rounds"
             assertEquals(target, model.drawerState.value.searchHitsBySessionId.getValue("scale-1").messageId)
             val before = model.uiState.value.pendingJumpToken
+            frames.mark("jump")
             val jump = clock
             click(body)
             await("loaded timeline and consumed jump") {
@@ -452,6 +513,7 @@ class LargeHistoryUiTest {
                     s.pendingJumpToken > before && s.pendingJumpMessageId == null
             }
             val consumedMs = clock - jump
+            frames.mark("jumpVisibility")
             val session = checkNotNull(model.uiState.value.activeSession)
             assertEquals("scale-1", session.id)
             assertEquals(rounds * 2, session.messages.size)
@@ -466,6 +528,7 @@ class LargeHistoryUiTest {
                     (!wide || it.bounds().centerX() > screen.widthPixels * 0.35f)
             }
             val visibleMs = clock - jump
+            frames.mark("teardown")
             assertEquals(size, model.uiState.value.sessionCount)
             val memory = Debug.MemoryInfo().also { Debug.getMemoryInfo(it) }
             report("stage=uiJump target=$target messages=" + session.messages.size +
@@ -482,7 +545,14 @@ class LargeHistoryUiTest {
                     activity.finish()
                 }
             }
-            if (attached) report(frames.summary())
+            if (attached) {
+                report(frames.summary())
+                if (scroll) frames.reportPhases(::report)
+            }
+        }
+        if (scroll) {
+            frames.requireSamples("scrollOlder")
+            frames.requireSamples("scrollNewer")
         }
         // Later iterations are warm process reopens. Finish any prior Activity and
         // ViewModel before starting a new one and collecting an independent window.

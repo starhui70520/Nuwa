@@ -9,6 +9,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.rankchord.nuwa.nativeapp.data.ChatDatabase
 import com.rankchord.nuwa.nativeapp.data.SettingsPrefs
+import com.rankchord.nuwa.nativeapp.service.HistoryInputCache
 import com.rankchord.nuwa.nativeapp.viewmodel.ChatViewModel
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -67,10 +68,16 @@ class HistoryInputDeviceTest {
             waitFor("replace") { model.uiState.value.pendingIncomingFile?.fileName == second.name && !oldCopy.exists() }
             val pending = copies().single()
             runner.runOnMainSync {
-                model.importFromUri(uri(invalid))
-                assertTrue(model.uiState.value.importingHistory)
-                model.acceptPendingIncomingAsImport()
-                assertNotNull(model.uiState.value.pendingIncomingFile)
+                // create() takes this monitor on the IO dispatcher. Keep the picker in flight
+                // while the second handoff runs, even if the malformed input takes only a
+                // few microseconds to reject. Never wait for IO while holding the monitor.
+                synchronized(HistoryInputCache) {
+                    model.importFromUri(uri(invalid))
+                    assertTrue("picker did not reserve the import", model.uiState.value.importingHistory)
+                    model.acceptPendingIncomingAsImport()
+                    assertEquals(second.name, model.uiState.value.pendingIncomingFile?.fileName)
+                    assertTrue(pending.isFile)
+                }
             }
             waitFor("failed picker cleanup") { !model.uiState.value.importingHistory && copies() == listOf(pending) }
             assertEquals(count, model.uiState.value.sessionCount)

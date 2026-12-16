@@ -888,8 +888,11 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             ?: streamingSessions[id]?.takeIf { it.hasLoadedMessages }
             ?: persistence.peekLatestSession(id)
         val meta = catalogById[id]
-        val initialSession = alreadyLoaded?.let { loaded -> meta?.let { loaded.applyMetadataFrom(it.toMetadataSession()) } ?: loaded }
-            ?: meta?.toMetadataSession()
+        // A click can outlive its project page or search window. Until we recover the
+        // binding, even a queued payload must not be exposed as an ordinary chat.
+        val initialSession = meta?.toMetadataSession()?.let { summary ->
+            alreadyLoaded?.applyMetadataFrom(summary) ?: summary
+        }
         val nextTimeline = if (initialSession != null && initialSession.hasLoadedMessages) buildTimeline(initialSession) else null
 
         _drawerState.update { if (it.activeSessionId == id) it else it.copy(activeSessionId = id) }
@@ -911,16 +914,26 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
 
+        loadSessionJob?.cancel()
         if (initialSession == null || !initialSession.hasLoadedMessages) {
-            loadSessionJob?.cancel()
             loadSessionJob = viewModelScope.launch(Dispatchers.IO) {
                 try {
-                    val loaded = persistence.peekLatestSession(id)
-                        ?: persistence.runSerializedRead { db.loadSession(id) }
-                        ?: throw IllegalStateException("Session missing")
+                    val (loaded, links) = persistence.runSerializedRead {
+                        val session = persistence.peekLatestSession(id) ?: db.loadSession(id)
+                            ?: throw IllegalStateException("Session missing")
+                        session to if (meta == null) studioHistory.links(listOf(id)) else emptyMap()
+                    }
                     val merged = catalogById[id]?.let { loaded.applyMetadataFrom(it.toMetadataSession()) } ?: loaded
                     val timeline = buildTimeline(merged, prewarmInitialWindow = true)
                     withContext(Dispatchers.Main) {
+                        if (_uiState.value.activeSessionId != id) return@withContext
+                        if (meta == null) {
+                            // Install metadata before pruning old windows. Keep only the active
+                            // off-page selection, never append it to the ordinary chat page.
+                            if (id !in catalogById) catalogById = catalogById + (id to merged.toSummary())
+                            retainLinks(links)
+                            rebuildCatalogIndex(catalogSummaries)
+                        }
                         _uiState.update { cur ->
                             if (cur.activeSessionId != id) return@update cur
                             val latestMeta = catalogById[id]
@@ -1242,6 +1255,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             showToast("正在读取本地历史，请稍后再发送")
             return
         }
+        if (!canSubmitToSelection(state)) return
         val draft = _composerDraft.value
         if (draft.pendingReads > 0) {
             showToast("正在读取所选文件，请稍后发送")
@@ -1279,9 +1293,19 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         return false
     }
 
+    private fun canSubmitToSelection(state: ChatUiState): Boolean {
+        if (state.activeSessionId == null) return state.activeSession == null
+        val session = state.activeSession
+        if (!state.activeSessionLoadFailed && !state.activeSessionLoading &&
+            session?.id == state.activeSessionId && session.hasLoadedMessages
+        ) return true
+        showToast(if (state.activeSessionLoadFailed) "对话加载失败，请重试后再发送" else "对话加载中，请稍后发送")
+        return false
+    }
+
     private fun submitCheckedDraft() {
         val st = _uiState.value
-        if (st.activeSession?.hasLoadedMessages == false) return
+        if (!canSubmitToSelection(st)) return
         if ((st.activeSessionId != null || _creationStudioState.value.pendingNewSessionBinding != null) &&
             !requireStudioBindings()) return
         if (warnIfOtherSessionGenerating(st)) return

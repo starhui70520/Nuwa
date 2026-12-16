@@ -51,7 +51,7 @@ python scripts/probe-history.py --serial $Serial --avd $Avd --repeats 10 --resul
 
 ### 角色和项目专项
 
-另用一套全新、没有角色、项目和个人数据的隔离安装。首次构造 `pairs` 时加 `--studio`。该选项只接受 `--seed --shape pairs`。普通分页与回复跳转验证完成后增加 27 万条关联，其中两个项目各含 224,000 和 16,000 条会话，另有 30,000 条角色单聊和 30,000 条普通聊天。全局搜索应能在三类会话中找到页外内容。角色卡直接打开最近的独立单聊。核对真实界面里的项目翻页、返回和选中后的回答。
+另用一套全新、没有角色、项目和个人数据的隔离安装。首次构造 `pairs` 时加 `--studio`。该选项只接受 `--seed --shape pairs`。普通分页与回复跳转验证完成后增加 27 万条关联，其中两个项目各含 224,000 和 16,000 条会话，另有 30,000 条角色单聊和 30,000 条普通聊天。全局搜索应能在三类会话中找到页外内容。角色卡直接打开最近的独立单聊。核对真实界面里的项目翻页、返回和选中后的回答。收起项目后再按旧 ID 打开已经移出窗口的章节和角色单聊，检查项目与角色归属。对于已不存在的 ID，确认草稿仍在、会话数量不变且没有启动发送。
 
 普通分页最多 256 条，每个展开项目每页 48 条，同时最多展开四个项目。继续展开时收起最早展开的项目，记录仍保存在本地。一个项目或角色超过 1,024 条关联时，第一次读取会按需建时间索引。将该次耗时与后续翻页分开报告。合成用例只校验分页、身份和内容，不调用模型。
 
@@ -64,6 +64,18 @@ adb -s $Serial shell am instrument -w -r -e class $Target -e studioScale ui $Run
 ```
 
 专项结束后可在这套一次性安装上运行 `adb -s $Serial shell am instrument -w -r -e class $Target -e studioScale cleanup -e fixture pairs-300000 $Runner`。**此命令会删除隔离包内合成的 3 万条角色单聊，再清空其余 27 万条聊天。** 重开数据库后核对未丢失的两个项目、零会话、零关联、零索引和空清理队列。此操作不会自动用于其他测试。更换普通、项目或备份场景请使用独立安装。单独运行测试时确认目标方法已执行，不能只看退出码或被跳过的用例。
+
+### 抽屉滚动与帧时间
+
+在已有普通夹具的隔离安装上执行，按实际数据选择 `pairs` 或 `archive`。
+
+```powershell
+$ScrollTest = 'com.rankchord.nuwa.nativeapp.LargeHistoryDrawerScrollTest'
+$Runner = 'com.rankchord.nuwa.scalelab.test/androidx.test.runner.AndroidJUnitRunner'
+adb -s $Serial shell am instrument -w -r -e class $ScrollTest -e phase uiScroll -e sessions 300000 -e shape pairs -e uiRepeats 3 $Runner
+```
+
+每个窗口先翻页再回到最新页，向后连续拖动四次，再反向四次并校正顶部。核对首行移出后回到原处、页内 ID 没有变化、未误选会话，随后搜索并打开正确的回答。拖动期间不轮询无障碍树。查看 `uiScroll` 和按帧时间戳分段的 `uiPhase`，两个滚动方向都要有样本。没有采到帧的环节会标为不可用。窗口级指标覆盖搜索、等待、列表和跳转，不代表滚动期间的帧率。手势由测试在前台窗口内分发，未覆盖硬件输入延迟。
 
 ### 额外检查
 

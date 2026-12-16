@@ -280,7 +280,36 @@ class StudioHistoryScaleTest {
             assertTrue(final.projectWindows.isEmpty())
             assertTrue(final.bindingsBySessionId.size <= 2)
             assertEquals(character, final.activeBinding("scale-270000")?.characterId)
-            record("step=complete bindings=${final.bindingsBySessionId.size} ms=${clock - start}")
+            // A click can be delivered after its source window has been evicted. The row
+            // must still open in its own project. Also exercise a non-resident role thread.
+            for ((id, group) in listOf(first.first() to primary, "scale-240001" to null)) {
+                assertTrue(id !in model.creationStudioState.value.bindingsBySessionId)
+                runner.runOnMainSync { model.selectSession(id) }
+                waitUntil("evicted row $id") {
+                    val current = model.uiState.value
+                    check(!current.activeSessionLoadFailed)
+                    current.activeSession?.id == id && current.activeSession?.hasLoadedMessages == true
+                }
+                val studio = model.creationStudioState.value
+                val recovered = checkNotNull(studio.activeBinding(id)) { "Lost binding after window eviction: $id" }
+                assertEquals(group, recovered.groupId)
+                assertEquals(if (group == null) character else null, recovered.characterId)
+                assertTrue(studio.bindingsBySessionId.size <= 2)
+            }
+            // A missing row is not a blank chat. Sending before a retry must leave the
+            // original draft intact, without attempting authentication or starting a stream.
+            runner.runOnMainSync { model.selectSession("scale-no-such-row") }
+            waitUntil("missing detail") { model.uiState.value.activeSessionLoadFailed }
+            runner.runOnMainSync {
+                model.updateComposerText("留在原会话的草稿")
+                model.sendCurrentDraft()
+                assertEquals("对话加载失败，请重试后再发送", model.toastState.value?.message)
+                assertEquals("留在原会话的草稿", model.composerDraft.value.text)
+                assertEquals("scale-no-such-row", model.uiState.value.activeSessionId)
+                assertEquals(300_000, model.uiState.value.sessionCount)
+            }
+            val remaining = model.creationStudioState.value.bindingsBySessionId.size
+            record("step=complete bindings=$remaining ms=${clock - start}")
         } finally {
             runner.runOnMainSync { store.clear() }
         }
