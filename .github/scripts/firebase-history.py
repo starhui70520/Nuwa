@@ -219,7 +219,10 @@ def required_stages():
     if os.environ.get("ROUND_TRIP") == "true":
         return STAGES | {"exportChecked", "restoreReady", "restoreCommitted", "restored"}
     if os.environ.get("PROFILE") == "true":
-        return STAGES | {"uiFrames", "atomicRead", "payloadChecked", "adjacentMiss"}
+        return STAGES | {
+            "uiFrames", "atomicRead", "payloadChecked", "adjacentMiss",
+            "spread", "spreadDetail", "shortQuery", "catalogSweep",
+        }
     return STAGES
 
 
@@ -279,6 +282,26 @@ def validate_misses(records, stage):
         raise RuntimeError(f"Unexpected payload reads or incomplete search in {stage}")
 
 
+def validate_coverage(records, results, samples):
+    sweep = results.get("catalogSweep", {})
+    # 300000 entries, pages of 256 with 224 entries on the last page.
+    for key, expected in {
+        "sessions": "300000", "unique": "300000", "pinned": "17", "pages": "1172", "reverse": "1172",
+    }.items():
+        if sweep.get(key) != expected:
+            raise RuntimeError(f"Incomplete catalog traversal: {key}")
+    if any(int(sweep.get(key, 0)) <= 0 for key in ("forwardMs", "backwardMs")):
+        raise RuntimeError("Missing traversal timing")
+    terms = [r for r in records if r["stage"] == "shortQuery"]
+    if ({r.get("length") for r in terms} != {"1", "2", "3"}
+            or any(r.get("count") != "60" or int(r.get("ms", -1)) < 0 for r in terms)):
+        raise RuntimeError("Incomplete common short phrase results")
+    for stage in ("spread", "spreadDetail"):
+        row = results.get(stage, {})
+        if row.get("n") != str(samples) or not 0 <= int(row["p50Ms"]) <= int(row["p95Ms"]) <= int(row["maxMs"]):
+            raise RuntimeError(f"Invalid distributed search samples: {stage}")
+
+
 def validate_iterations(records, required):
     stages = {"uiCold", "uiDrawer", "uiPage", "uiSearch", "uiJump", "uiFrames"}
     rounds = {row.get("iteration") for row in records if row["stage"] in stages}
@@ -301,9 +324,17 @@ def validate_iterations(records, required):
                 raise RuntimeError(f"Incomplete {stage} in UI pass {iteration}")
 
 
-def validate(records, passed):
+def validate(records, passed, *, reuse_fixture=False, samples=24):
+    """Cloud runs always validate their own seed. Local AVDs can explicitly reuse a seeded DB."""
+    if not 3 <= samples <= 100:
+        raise ValueError("Invalid sample count")
+    if reuse_fixture and (os.environ.get("PROFILE") != "true"
+                          or os.environ.get("RECOVERY") == "true" or os.environ.get("ROUND_TRIP") == "true"):
+        raise ValueError("Only local profile runs can reuse an existing fixture")
     seen = {row["stage"] for row in records}
     missing = required_stages() - seen
+    if reuse_fixture:
+        missing.discard("seeded")
     if not passed or missing:
         raise RuntimeError(f"Missing passing target or measurements: passed={bool(passed)}, missing={missing}")
     results = {}
@@ -339,12 +370,17 @@ def validate(records, passed):
         "seeded": {"sessions": "300000", "messages": "600000" if dense else "300000",
                    "docs": "900000" if dense else "600000"},
         "cold": {"sessions": "300000", "visible": "256"},
-        "integrity": {"sessions": "300000", "latestQuery": "true", "checked": "24"},
+        "integrity": {"sessions": "300000", "latestQuery": "true", "checked": str(samples)},
         "uiCold": {"sessions": "300000", "shape": shape},
         "indexState": {"covered": "true", "firstTicket": "0", "backlog": "false"},
         "uiJump": {"messages": "2" if dense else "100", "target": "a1-1" if dense else "a1-50"},
-        **{stage: {"n": "24"} for stage in ("rare", "hot", "detail")},
+        **{stage: {"n": str(samples)} for stage in ("rare", "hot", "detail")},
     }
+    if reuse_fixture:
+        required.pop("seeded")
+        required["device"]["phase"] = "profile"
+        if "seeded" in results:
+            raise RuntimeError("Existing fixture was unexpectedly replaced")
     if os.environ.get("PROFILE") == "true" or results["device"].get("build") == "benchmark":
         required["device"].update(build="benchmark", debuggable="false")
         required["atomicRead"] = {"reads": "40", "writes": "36", "mixed": "0"}
@@ -356,6 +392,8 @@ def validate(records, passed):
         if not 0 < int(results.get("atomicRead", {}).get("concurrent", 0)) <= 40:
             raise RuntimeError("No reads during the write sequence")
         validate_iterations(records, required)
+        if os.environ.get("PROFILE") == "true" or "catalogSweep" in results:
+            validate_coverage(records, results, samples)
     if os.environ.get("ROUND_TRIP") == "true":
         required.update({
             "exportChecked": {"sessions": "300000", "dense": str(dense).lower()},

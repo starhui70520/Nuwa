@@ -76,6 +76,37 @@ class HistoryCatalogDeviceTest {
     }
 
     @Test
+    fun legacyUnpinnedTimestampsMergeAtBoundariesAndUpgradeWithoutChangingTheSource() {
+        val sessions = (1..937).map { n ->
+            session(n).copy(isPinned = false, pinnedAt = if (n % 3 == 1) 20_000L - n else null)
+        }
+        store.saveSessionsBatch(sessions, updateLegacySearchIndex = false)
+        val expected = sessions.sortedWith(compareByDescending<ChatSession> { it.updatedAt }
+            .thenByDescending { it.id })
+        store.writableDatabase.execSQL("DROP INDEX IF EXISTS idx_catalog_unpinned_time")
+        store.close()
+        val db = store.writableDatabase
+        db.rawQuery("SELECT count(*) FROM session_catalog INDEXED BY idx_catalog_unpinned_time " +
+            "WHERE is_pinned = 0 AND pinned_at IS NOT NULL", null).use {
+            assertTrue(it.moveToFirst())
+            assertEquals(sessions.count { row -> row.pinnedAt != null }, it.getInt(0))
+        }
+        var page = store.catalog.page(size = 49)
+        var position = 0
+        while (true) {
+            for (row in page.rows) {
+                assertEquals(expected[position].id, row.id)
+                assertEquals(expected[position++].pinnedAt, row.pinnedAt)
+            }
+            if (!page.hasOlder) break
+            val next = store.catalog.page(page.rows.last(), CatalogDirection.OLDER, size = 49)
+            assertEquals(page.rows, store.catalog.page(next.rows.first(), CatalogDirection.NEWER, size = 49).rows)
+            page = next
+        }
+        assertEquals(expected.size, position)
+    }
+
+    @Test
     fun cachedTotalsMatchTheTransactionAcrossReplaceDeleteRollbackAndReopen() {
         assertEquals(0, store.prepareCatalog())
         store.saveSessionsBatch((1..50).map { session(it) }, updateLegacySearchIndex = false)

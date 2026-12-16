@@ -21,7 +21,10 @@ def sample_profile():
         dict(stage="finished", heapHighKiB="40000", pssKiB="81000"),
         dict(stage="atomicRead", reads="40", writes="36", mixed="0", concurrent="1", walSnapshot="true"),
         dict(stage="payloadChecked", unicode="true"),
-        *(dict(stage=name, n="24", **durations) for name in ("rare", "hot", "detail")),
+        dict(stage="catalogSweep", sessions="300000", unique="300000", pages="1172", reverse="1172",
+             pinned="17", forwardMs="1700", backwardMs="1800"),
+        *(dict(stage="shortQuery", count="60", length=n, ms="15") for n in ("1", "2", "3")),
+        *(dict(stage=name, n="24", **durations) for name in ("rare", "hot", "detail", "spread", "spreadDetail")),
         *(dict(stage=name, kind=kind, reads="0", canceled="false", ms="2")
           for name in ("nearMiss", "adjacentMiss") for kind in ("title", "body")),
     ]
@@ -58,11 +61,26 @@ class AndroidProfileTest(unittest.TestCase):
             ("nearMiss", "reads", "7"), ("uiFrames", "frames", "0"),
             ("uiJump", "target", "other"), ("uiSearch", "target", "scale-1"),
             ("detail", "maxMs", "1"), ("payloadChecked", "unicode", "false"),
+            ("catalogSweep", "unique", "299999"), ("catalogSweep", "reverse", "1171"),
+            ("spread", "n", "3"), ("spreadDetail", "maxMs", "0"), ("shortQuery", "count", "59"),
         ]:
             with self.subTest(stage=stage, key=key), self.assertRaises(RuntimeError):
                 rows = sample_profile()
                 next(row for row in rows if row["stage"] == stage)[key] = bad
                 ANDROID["validate"](rows, [True])
+
+    def test_local_reopen_can_never_stand_in_for_a_cloud_run(self):
+        rows = [r for r in sample_profile() if r["stage"] != "seeded"]
+        with self.assertRaises(RuntimeError):
+            ANDROID["validate"](rows, [True])
+        with self.assertRaises(RuntimeError):
+            ANDROID["validate"](rows, [True], reuse_fixture=True)
+        rows[0]["phase"] = "profile"
+        ANDROID["validate"](rows, [True], reuse_fixture=True)
+        with self.assertRaises(RuntimeError):
+            ANDROID["validate"](rows, [True])
+        with self.assertRaises(RuntimeError):
+            ANDROID["validate"](rows, [True], reuse_fixture=True, samples=100)
 
     def test_missing_pass_or_marker(self):
         for field, target in [("iteration", "2"), ("stage", "adjacentMiss"), ("stage", "atomicRead")]:

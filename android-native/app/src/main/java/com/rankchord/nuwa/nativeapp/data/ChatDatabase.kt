@@ -58,6 +58,10 @@ class ChatDatabase(
     override fun onOpen(db: SQLiteDatabase) {
         super.onOpen(db)
         if (!db.isReadOnly) {
+            db.execSQL(
+                "CREATE INDEX IF NOT EXISTS idx_catalog_unpinned_time ON session_catalog(updated_at DESC, id DESC) " +
+                    "WHERE is_pinned = 0 AND pinned_at IS NOT NULL",
+            )
             CatalogCounts.install(db)
             SearchJournal.install(db)
         }

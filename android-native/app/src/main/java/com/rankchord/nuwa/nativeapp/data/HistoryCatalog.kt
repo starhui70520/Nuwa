@@ -76,10 +76,19 @@ internal class HistoryCatalog(private val store: ChatDatabase) {
     ) {
         val order = if (newer) "ASC" else "DESC"
         val cmp = if (newer) ">" else "<"
-        val args = arrayListOf(if (pinned) "1" else "0")
+        val args = ArrayList<String>(5)
         val sql = buildString {
-            append("SELECT $COLUMNS FROM session_catalog INDEXED BY idx_catalog_sort WHERE is_pinned = ?")
-            append(if (hasPinTime) " AND pinned_at IS NOT NULL" else " AND pinned_at IS NULL")
+            append("SELECT $COLUMNS FROM session_catalog INDEXED BY ")
+            // Some imported rows retain a timestamp after being unpinned. SQLite 3.19
+            // otherwise scans the entire unpinned range and sorts it on every page.
+            // A literal predicate lets the planner prove the partial index applies.
+            if (!pinned && hasPinTime && !db.isReadOnly) {
+                append("idx_catalog_unpinned_time WHERE is_pinned = 0 AND pinned_at IS NOT NULL")
+            } else {
+                append("idx_catalog_sort WHERE is_pinned = ?")
+                args.add(if (pinned) "1" else "0")
+                append(if (hasPinTime) " AND pinned_at IS NOT NULL" else " AND pinned_at IS NULL")
+            }
             if (anchor != null) {
                 if (pinned) {
                     // Both pin groups compare against the same logical tuple, even when the

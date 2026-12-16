@@ -256,6 +256,50 @@ class LargeHistoryDeviceTest {
         report("stage=$name n=" + sorted.size + " p50Ms=" + percentile(50) + " p95Ms=" + percentile(95) + " maxMs=" + sorted.last())
     }
 
+    private fun verifyDistributedHits(
+        model: ChatViewModel,
+        search: (String, String?) -> Long,
+    ) {
+        val targets = HistoryTraversalCheck.targets(size, dense, samples)
+        assertEquals(targets.size, targets.toSet().size)
+        val queries = mutableListOf<Long>()
+        val opening = mutableListOf<Long>()
+        for (i in targets) {
+            val id = "scale-$i"
+            val keyword = "记录$i"
+            queries.add(search(keyword, id))
+            val hits = model.drawerState.value.searchHitsBySessionId
+            assertEquals(setOf(id), hits.keys)
+            val hit = hits.getValue(id)
+            val target = checkNotNull(hit.messageId)
+            assertTrue(hit.snippetText.contains(keyword))
+            val start = clock
+            runner.runOnMainSync { model.selectSession(id, target, keyword) }
+            waitFor("distributed history selection") {
+                val state = model.uiState.value
+                state.activeSession?.id == id && state.activeSession?.hasLoadedMessages == true &&
+                    !state.activeSessionLoading && state.activeTimeline?.sessionId == id &&
+                    state.pendingJumpMessageId == target
+            }
+            opening.add(clock - start)
+            val session = checkNotNull(model.uiState.value.activeSession)
+            val message = session.messages.single { it.id == target }
+            assertEquals(if (dense) 2 else 100, session.messages.size)
+            assertEquals("assistant", message.role)
+            assertTrue(message.content.endsWith(keyword))
+            sampleHeap()
+        }
+        distribution("spread", queries)
+        distribution("spreadDetail", opening)
+        for (word in listOf("青", "青石", "青石街")) {
+            val ms = search(word, null)
+            val hits = model.drawerState.value.searchHitsBySessionId
+            assertEquals(SearchIndexDatabase.DEFAULT_SEARCH_LIMIT, hits.size)
+            assertTrue(hits.values.all { it.snippetText.contains(word) })
+            report("stage=shortQuery length=" + word.length + " count=" + hits.size + " ms=$ms")
+        }
+    }
+
     private fun verify() {
         val store = ViewModelStore()
         lateinit var model: ChatViewModel
@@ -321,6 +365,8 @@ class LargeHistoryDeviceTest {
             distribution("rare", queries)
             distribution("hot", hot)
             distribution("detail", opening)
+            val checkCoverage = args.getString("checkCoverage") == "true"
+            if (checkCoverage) verifyDistributedHits(model, ::search)
             val titleMs = search("青鸟藏书", "scale-41")
             assertTrue(model.drawerState.value.searchHitsBySessionId["scale-41"]?.matchedTitle == true)
             val missMs = search("幽兰银杏不存在")
@@ -360,6 +406,7 @@ class LargeHistoryDeviceTest {
             assertEquals(size, model.drawerState.value.totalSessionCount)
             report("stage=integrity sessions=$size titleMs=$titleMs missMs=$missMs checked=$samples latestQuery=true")
             reportMemory("finished")
+            if (checkCoverage) HistoryTraversalCheck(model.db.catalog, size, ::report).checkAllPages()
             val journal = model.db.searchJournal
             val firstTicket = journal.page(0).values.firstOrNull() ?: 0L
             report("stage=indexState covered=" + model.searchIndex.covers(journal.identity) +
