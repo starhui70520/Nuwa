@@ -205,6 +205,83 @@ final class StudioGovernanceTests: XCTestCase {
     }
 
     @MainActor
+    func testDrawerInvalidationFollowsCatalogAndBindingChangesWithoutReusingStaleRows() async throws {
+        let db = KnowledgeDatabase(url: try temporaryDatabase())
+        let direct = ChatSession(title: "role")
+        let other = ChatSession(title: "other")
+        let list = SessionListStore()
+        list.applySnapshot(SessionListStore.buildSnapshot(from: [direct, other]))
+        let role = SessionCreationBinding(sessionId: direct.id.uuidString, mode: .characterChat, characterId: "role")
+        try db.saveSessionBinding(role)
+        let studio = CharacterStudioStore(knowledgeDb: db)
+        // Leave the row in the database to simulate a deletion during the read.
+        studio.forgetSessions([direct.id])
+        await studio.waitForInitialLoad()
+        XCTAssertNil(studio.activeBinding(for: direct.id))
+        XCTAssertEqual(list.drawerSnapshot(for: studio)?.ordinaryCount, 2)
+
+        studio.allowImportedSessions([direct.id])
+        studio.loadAsync()
+        await studio.waitForInitialLoad()
+        XCTAssertEqual(studio.activeBinding(for: direct.id), role)
+        XCTAssertNil(list.drawerSnapshot(for: studio))
+        XCTAssertEqual(list.characterSessionId(for: "role", studio: studio), direct.id)
+        await list.prepareDrawer(for: studio)
+        let first = try XCTUnwrap(list.drawerSnapshot(for: studio))
+        XCTAssertEqual(first.ordinaryCount, 1)
+        XCTAssertEqual(list.characterSessionId(for: "role", studio: studio), direct.id)
+        studio.setPendingCreationSession(groupId: "draft")
+        XCTAssertEqual(list.drawerSnapshot(for: studio)?.revision, first.revision)
+
+        let project = SessionCreationBinding(sessionId: direct.id.uuidString, mode: .creationSession, groupId: "project")
+        try db.saveSessionBinding(project)
+        studio.publishBinding(project, consumePending: false)
+        XCTAssertNil(list.drawerSnapshot(for: studio))
+        XCTAssertNil(list.characterSessionId(for: "role", studio: studio))
+        await list.prepareDrawer(for: studio)
+        let second = try XCTUnwrap(list.drawerSnapshot(for: studio))
+        XCTAssertNotEqual(first.revision, second.revision)
+        XCTAssertEqual(second.projectCount("project"), 1)
+        XCTAssertEqual(first.existingCharacterSessionId(for: "role"), direct.id)
+        XCTAssertEqual(studio.pendingNewSessionBinding?.groupId, "draft")
+
+        list.applySnapshot(SessionListStore.buildSnapshot(from: [other]))
+        XCTAssertNil(list.drawerSnapshot(for: studio))
+        await list.prepareDrawer(for: studio)
+        let final = try XCTUnwrap(list.drawerSnapshot(for: studio))
+        XCTAssertEqual(final.ordinaryCount, 1)
+        XCTAssertEqual(final.projectCount("project"), 0)
+        XCTAssertEqual(second.projectRows("project", in: 0..<120).first?.id, direct.id)
+        XCTAssertEqual(try db.loadAllSessionBindings()[direct.id.uuidString], project)
+    }
+
+    func testSharedBindingIdentifiersPreserveLegacyBytesAndRoleFallbacks() throws {
+        let url = try temporaryDatabase()
+        let db = KnowledgeDatabase(url: url)
+        let first = "identifier-\u{00e9}-long-enough-to-share"
+        let second = "identifier-e\u{0301}-long-enough-to-share"
+        let role = SessionCreationBinding(
+            sessionId: "first", mode: .characterChat, groupId: first, characterId: second, createdAt: 1
+        )
+        try db.saveSessionBinding(role)
+        try sql("""
+            INSERT INTO session_creation_bindings VALUES
+            ('second','  character_chat  ','\(second)','\(first)',2),
+            ('third','legacy-mode',NULL,'',3);
+            """, at: url)
+        let result = try db.loadAllSessionBindings()
+        XCTAssertEqual(result.count, 3)
+        XCTAssertEqual(result["first"], role)
+        let other = try XCTUnwrap(result["second"])
+        XCTAssertEqual(other.mode, .characterChat)
+        XCTAssertEqual(Array(try XCTUnwrap(other.groupId).utf8), Array(second.utf8))
+        XCTAssertEqual(Array(try XCTUnwrap(other.characterId).utf8), Array(first.utf8))
+        XCTAssertEqual(result["third"]?.mode, .creationSession)
+        XCTAssertNil(result["third"]?.groupId)
+        XCTAssertEqual(result["third"]?.characterId, "")
+    }
+
+    @MainActor
     func testFailedBindingReadIsDistinguishableFromAnOrdinaryConversation() async throws {
         let url = try temporaryDatabase()
         let db = KnowledgeDatabase(url: url)

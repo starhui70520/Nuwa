@@ -529,14 +529,29 @@ final class KnowledgeDatabase: @unchecked Sendable {
         try openLocked()
         guard let db else { throw KnowledgeWriteError(code: SQLITE_CANTOPEN) }
         var map: [String: SessionCreationBinding] = [:]
+        let tx = KnowledgeWriteTransaction(db: db)
+        // Projects and characters share long identifiers across many bindings.
+        // Bound the cache for imports with mostly distinct IDs. Preserve exact
+        // bytes even if Swift considers two Unicode spellings equivalent.
+        var sharedIDs = Set<String>()
+        func sharedID(_ value: String?) -> String? {
+            guard let value else { return nil }
+            if let index = sharedIDs.firstIndex(of: value) {
+                let prior = sharedIDs[index]
+                return prior.utf8.elementsEqual(value.utf8) ? prior : value
+            }
+            if sharedIDs.count < 4096 { sharedIDs.insert(value) }
+            return value
+        }
         let sql = "SELECT session_id, mode, group_id, character_id, created_at FROM session_creation_bindings"
-        try KnowledgeWriteTransaction(db: db).rows(sql, []) { stmt in
+        try tx.rows(sql, []) { stmt in
             let sid = colText(stmt, 0)
+            let mode = colText(stmt, 1)
             map[sid] = SessionCreationBinding(
                 sessionId: sid,
-                mode: SessionRoleMode.fromKey(colText(stmt, 1)),
-                groupId: colOptText(stmt, 2),
-                characterId: colOptText(stmt, 3),
+                mode: SessionRoleMode(rawValue: mode) ?? SessionRoleMode.fromKey(mode),
+                groupId: sharedID(colOptText(stmt, 2)),
+                characterId: sharedID(colOptText(stmt, 3)),
                 createdAt: sqlite3_column_int64(stmt, 4)
             )
         }

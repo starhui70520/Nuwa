@@ -395,7 +395,40 @@ struct SessionListSnapshot: Sendable {
 final class SessionListStore: ObservableObject {
     @Published private(set) var summaries: [SessionSummaryItem] = []
     private(set) var defaultBucketSlices: [SessionBucketSlice] = []
-    @Published private(set) var revision: UInt64 = 0
+    @Published private(set) var revision: UInt64 = 0 {
+        didSet { if indexedDrawer != nil { indexedDrawer = nil } }
+    }
+    @Published private var indexedDrawer: SessionDrawerSnapshot?
+
+    func drawerRevision(for studio: CharacterStudioStore) -> SessionDrawerSnapshot.Revision {
+        .init(list: revision, bindings: studio.bindingsRevision)
+    }
+
+    func drawerSnapshot(for studio: CharacterStudioStore) -> SessionDrawerSnapshot? {
+        let current = drawerRevision(for: studio)
+        if studio.bindingsBySessionId.isEmpty || summaries.isEmpty {
+            return .unbound(revision: current, summaries: summaries, slices: defaultBucketSlices)
+        }
+        return indexedDrawer?.revision == current ? indexedDrawer : nil
+    }
+
+    func prepareDrawer(for studio: CharacterStudioStore) async {
+        guard drawerSnapshot(for: studio) == nil else { return }
+        let requested = drawerRevision(for: studio)
+        let snapshot = await SessionDrawerSnapshot.prepare(
+            revision: requested, summaries: summaries, slices: defaultBucketSlices,
+            bindings: studio.bindingsBySessionId
+        )
+        guard !Task.isCancelled, requested == drawerRevision(for: studio), let snapshot else { return }
+        indexedDrawer = snapshot
+    }
+
+    func characterSessionId(for characterId: String, studio: CharacterStudioStore) -> UUID? {
+        if let drawer = drawerSnapshot(for: studio) {
+            return drawer.existingCharacterSessionId(for: characterId)
+        }
+        return studio.existingCharacterSessionId(for: characterId, catalog: summaries)
+    }
 
     private var syncGeneration: UInt64 = 0
     private static let syncQueue = DispatchQueue(label: "com.rankchord.nuwa.sessionListSync", qos: .userInitiated)
@@ -5108,7 +5141,7 @@ final class ChatStore: ObservableObject {
 
     func openCharacterSession(_ characterId: String) {
         guard studioStore.characterById(characterId) != nil else { return }
-        if let existingId = studioStore.existingCharacterSessionId(for: characterId, catalog: listStore.summaries) {
+        if let existingId = listStore.characterSessionId(for: characterId, studio: studioStore) {
             selectSession(existingId)
             return
         }

@@ -10,7 +10,10 @@ final class CharacterStudioStore: ObservableObject {
     @Published var characters: [CharacterCard] = []
     @Published var creationGroups: [CreationGroup] = []
     @Published var worldbookByGroupId: [String: [WorldbookEntry]] = [:]
-    @Published var bindingsBySessionId: [String: SessionCreationBinding] = [:]
+    @Published private(set) var bindingsBySessionId: [String: SessionCreationBinding] = [:] {
+        didSet { bindingsRevision &+= 1 }
+    }
+    private(set) var bindingsRevision: UInt64 = 0
     @Published var pendingNewSessionBinding: SessionCreationBinding? = nil
     @Published var invocationsByMessageId: [String: [CharacterInvocationRecord]] = [:]
     @Published var extractingMemoryCharacterId: String? = nil
@@ -94,7 +97,12 @@ final class CharacterStudioStore: ObservableObject {
                     self.characters = snapshot.characters
                     self.creationGroups = snapshot.groups
                     self.worldbookByGroupId = snapshot.worldbook
-                    self.bindingsBySessionId = snapshot.bindings.filter { !self.removedSessionIds.contains($0.key) }
+                    // Share the loaded map unless a deletion raced this read.
+                    var bindings = snapshot.bindings
+                    for id in self.removedSessionIds where bindings[id] != nil {
+                        bindings.removeValue(forKey: id)
+                    }
+                    self.bindingsBySessionId = bindings
                     self.bindingsAvailable = true
                     self.studioRevision &+= 1
                 }) { db in
@@ -163,16 +171,18 @@ final class CharacterStudioStore: ObservableObject {
     }
 
     func existingCharacterSessionId(for characterId: String, catalog: [SessionSummaryItem]) -> UUID? {
-        let validById = Dictionary(uniqueKeysWithValues: catalog.map { ($0.id.uuidString, $0) })
-        let candidates = bindingsBySessionId.values.filter {
-            $0.mode == .characterChat && $0.characterId == characterId && ($0.groupId ?? "").isEmpty && validById[$0.sessionId] != nil
+        // Fallback while the drawer index is being rebuilt or when opened
+        // directly from the character hub. No second catalog dictionary.
+        guard !bindingsBySessionId.isEmpty else { return nil }
+        var best: SessionSummaryItem?
+        for item in catalog {
+            if let best, best.updatedAt >= item.updatedAt { continue }
+            guard let binding = bindingsBySessionId[item.id.uuidString],
+                  binding.mode == .characterChat, binding.characterId == characterId,
+                  (binding.groupId ?? "").isEmpty else { continue }
+            best = item
         }
-        let best = candidates.max { a, b in
-            let ta = validById[a.sessionId]?.updatedAt.timeIntervalSince1970 ?? Double(a.createdAt) / 1000.0
-            let tb = validById[b.sessionId]?.updatedAt.timeIntervalSince1970 ?? Double(b.createdAt) / 1000.0
-            return ta < tb
-        }
-        return best.flatMap { UUID(uuidString: $0.sessionId) }
+        return best?.id
     }
 
     /// A branch inherits its role and visibility, never the source's per-message invocation log.
@@ -261,7 +271,9 @@ final class CharacterStudioStore: ObservableObject {
     func forgetSessions(_ ids: Set<UUID>) {
         let keys = Set(ids.map(\.uuidString))
         removedSessionIds.formUnion(keys)
-        bindingsBySessionId = bindingsBySessionId.filter { !keys.contains($0.key) }
+        if keys.contains(where: { bindingsBySessionId[$0] != nil }) {
+            bindingsBySessionId = bindingsBySessionId.filter { !keys.contains($0.key) }
+        }
         lastAutoExtractMsgCount = lastAutoExtractMsgCount.filter { !keys.contains($0.key) }
         invocationsByMessageId = invocationsByMessageId.filter { _, list in
             !list.contains { keys.contains($0.sessionId) }

@@ -50,6 +50,7 @@ struct SessionDrawerView: View {
     @State private var renameDraft = ""
     @State private var charactersExpanded = false
     @State private var expandedGroupIds: Set<String> = []
+    @State private var visibleProjectRows: [String: Int] = [:]
 
     private static let initialVisibleRows = 120
     private static let visibleRowsStep = 120
@@ -81,6 +82,7 @@ struct SessionDrawerView: View {
         for item in listStore.summaries where selectedIds.contains(item.id) {
             valid.insert(item.id)
             if !item.isPinned { allPinned = false }
+            if valid.count == selectedIds.count { break }
         }
         return SelectionStateSnapshot(validIds: valid, allPinned: !valid.isEmpty && allPinned)
     }
@@ -91,46 +93,14 @@ struct SessionDrawerView: View {
         let totalCount: Int
     }
 
-    private func windowedOrdinaryGroups(
-        from slices: [SessionBucketSlice],
-        summaries: [SessionSummaryItem],
-        excludedIds: Set<String>
-    ) -> WindowedGroups {
-        guard !slices.isEmpty, !summaries.isEmpty else {
+    private func windowedOrdinaryGroups(_ drawer: SessionDrawerSnapshot?) -> WindowedGroups {
+        guard let drawer else {
             return WindowedGroups(buckets: [], renderedCount: 0, totalCount: 0)
         }
-        let cap = max(Self.initialVisibleRows, visibleRowLimit)
-        var result: [SessionRowBucket] = []
-        var remaining = cap
-        var rendered = 0
-        for slice in slices {
-            if remaining <= 0 { break }
-            let lower = max(0, min(slice.range.lowerBound, summaries.count))
-            let upper = max(lower, min(slice.range.upperBound, summaries.count))
-            guard upper > lower else { continue }
-            if excludedIds.isEmpty {
-                let take = min(remaining, upper - lower)
-                result.append(SessionRowBucket(kind: slice.kind, sessions: summaries[lower..<(lower + take)]))
-                remaining -= take
-                rendered += take
-            } else {
-                var filtered: [SessionSummaryItem] = []
-                for idx in lower..<upper {
-                    if remaining <= 0 { break }
-                    let s = summaries[idx]
-                    if !excludedIds.contains(s.id.uuidString) {
-                        filtered.append(s)
-                        remaining -= 1
-                        rendered += 1
-                    }
-                }
-                if !filtered.isEmpty {
-                    result.append(SessionRowBucket(kind: slice.kind, sessions: filtered[...]))
-                }
-            }
-        }
-        let totalUnbound = max(rendered, summaries.count - excludedIds.count)
-        return WindowedGroups(buckets: result, renderedCount: rendered, totalCount: totalUnbound)
+        let visible = min(max(Self.initialVisibleRows, visibleRowLimit), drawer.ordinaryCount)
+        return WindowedGroups(
+            buckets: drawer.ordinaryRows(in: 0..<visible), renderedCount: visible, totalCount: drawer.ordinaryCount
+        )
     }
 
     private var currentSearch: SessionSearchSnapshot? {
@@ -166,14 +136,9 @@ struct SessionDrawerView: View {
     }
 
     var body: some View {
-        let boundSessionIds: Set<String> = isSearchMode ? [] : Set(studioStore.bindingsBySessionId.keys)
-        let windowed: WindowedGroups = query.isEmpty
-            ? windowedOrdinaryGroups(
-                from: listStore.defaultBucketSlices,
-                summaries: listStore.summaries,
-                excludedIds: boundSessionIds
-            )
-            : windowedSearchGroups()
+        let drawer = isSearchMode ? nil : listStore.drawerSnapshot(for: studioStore)
+        let drawerInput = isOpen && !isSearchMode && drawer == nil ? listStore.drawerRevision(for: studioStore) : nil
+        let windowed = isSearchMode ? windowedSearchGroups() : windowedOrdinaryGroups(drawer)
         let groups = windowed.buckets
         let selection = computeSelectionSnapshot()
         let validSelectedIds = selection.validIds
@@ -208,9 +173,6 @@ struct SessionDrawerView: View {
             }
 
         let activeBinding = studioStore.activeBinding(for: activeSessionId)
-        let summaryById: [String: SessionSummaryItem] = studioStore.creationGroups.isEmpty
-            ? [:]
-            : Dictionary(uniqueKeysWithValues: listStore.summaries.filter { boundSessionIds.contains($0.id.uuidString) }.map { ($0.id.uuidString, $0) })
 
         VStack(spacing: 0) {
             // Top Header: Multi-Select Header OR Full-Capsule Search Bar
@@ -363,14 +325,7 @@ struct SessionDrawerView: View {
                                     projectRow(group, isExpanded: expanded)
 
                                     if expanded && !isSearchMode {
-                                        let groupSessions: [SessionSummaryItem] = studioStore.bindingsBySessionId.values
-                                            .filter { $0.groupId == group.id }
-                                            .compactMap { summaryById[$0.sessionId] }
-                                            .sorted { $0.updatedAt > $1.updatedAt }
-
-                                        ForEach(groupSessions) { session in
-                                            sessionRow(session, indented: true, showProjectIcon: true)
-                                        }
+                                        projectSessions(group.id, drawer: drawer)
 
                                         Button {
                                             dismissSearchFocus()
@@ -407,7 +362,10 @@ struct SessionDrawerView: View {
                                     }
                                 )
 
-                                if groups.isEmpty {
+                                if !isSearchMode && drawer == nil {
+                                    ProgressView().controlSize(.small)
+                                        .frame(maxWidth: .infinity)
+                                } else if groups.isEmpty {
                                     Text(
                                         isSearchMode
                                             ? L10n.t("emptySearch", locale: loc)
@@ -664,6 +622,10 @@ struct SessionDrawerView: View {
             .accessibilityIdentifier("nuwa.drawer.footerBar")
         }
         .background(Color.nuwaSidebarFill)
+        .task(id: drawerInput) {
+            guard drawerInput != nil, !Task.isCancelled else { return }
+            await listStore.prepareDrawer(for: studioStore)
+        }
         .task(id: searchInput) {
             guard !Task.isCancelled else { return }
             searchResult = nil
@@ -701,6 +663,7 @@ struct SessionDrawerView: View {
             } else {
                 dismissSearchFocus()
                 exitSelectMode()
+                visibleProjectRows.removeAll()
                 if visibleRowLimit != Self.initialVisibleRows {
                     visibleRowLimit = Self.initialVisibleRows
                 }
@@ -872,12 +835,45 @@ struct SessionDrawerView: View {
     }
 
     @ViewBuilder
+    private func projectSessions(_ groupId: String, drawer: SessionDrawerSnapshot?) -> some View {
+        if let drawer {
+            let count = drawer.projectCount(groupId)
+            let visible = min(visibleProjectRows[groupId] ?? Self.initialVisibleRows, count)
+            ForEach(drawer.projectRows(groupId, in: 0..<visible)) { session in
+                sessionRow(session, indented: true, showProjectIcon: true)
+            }
+            if visible < count {
+                Button {
+                    visibleProjectRows[groupId] = min(count, visible + Self.visibleRowsStep)
+                } label: {
+                    Text(loc == .enUS ? "Show more (\(visible) of \(count))" : "加载更多（\(visible) / \(count)）")
+                        .font(NuwaFont.caption(fontScale))
+                        .foregroundStyle(Color.nuwaLabelTertiary)
+                        .padding(.leading, 36)
+                        .padding(.vertical, 8)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("nuwa.drawer.moreProjectSessions")
+                .onAppear {
+                    guard isOpen, expandedGroupIds.contains(groupId) else { return }
+                    visibleProjectRows[groupId] = min(count, visible + Self.visibleRowsStep)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
     private func projectRow(_ group: CreationGroup, isExpanded: Bool) -> some View {
         Button {
             dismissSearchFocus()
             withAnimation(.easeInOut(duration: 0.16)) {
-                if isExpanded { expandedGroupIds.remove(group.id) }
-                else { expandedGroupIds.insert(group.id) }
+                if isExpanded {
+                    expandedGroupIds.remove(group.id)
+                    visibleProjectRows[group.id] = nil
+                } else {
+                    expandedGroupIds.insert(group.id)
+                }
             }
         } label: {
             HStack(spacing: 10) {
@@ -948,10 +944,10 @@ struct SessionDrawerView: View {
         let isActive = !selectMode && session.id == activeSessionId
         let isSelected = selectedIds.contains(session.id)
         let hit = currentSearch?.hit(for: session)
-        let bind = studioStore.bindingsBySessionId[session.id.uuidString]
         let charPrefix: String = {
-            guard isSearchMode, bind?.mode == .characterChat else { return "" }
-            if let c = studioStore.characterById(bind?.characterId) { return "\(c.name) · " }
+            guard isSearchMode, let bind = studioStore.bindingsBySessionId[session.id.uuidString],
+                  bind.mode == .characterChat else { return "" }
+            if let c = studioStore.characterById(bind.characterId) { return "\(c.name) · " }
             return "角色 · "
         }()
         let baseTitle = session.title.isEmpty ? L10n.t("untitledChat", locale: loc) : session.title
