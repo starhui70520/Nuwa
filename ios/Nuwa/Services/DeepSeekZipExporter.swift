@@ -17,86 +17,146 @@ enum DeepSeekZipExporter {
         let localURL: URL
     }
 
+    /// The central directory and session index can each span tens of megabytes.
+    /// Spool them beside the unpublished archive and copy them in bounded chunks.
+    private final class ScratchStream {
+        let url: URL
+        private let file: FileHandle
+        private var pending = Data()
+        var bufferedPayload: Data? { length == 0 ? pending : nil }
+        private(set) var length: UInt64 = 0
+        private(set) var checksum: UInt32 = 0
+
+        init(beside url: URL) throws {
+            self.url = url.deletingLastPathComponent().appendingPathComponent(".nuwa-\(UUID().uuidString)")
+            guard FileManager.default.createFile(atPath: self.url.path, contents: nil)
+            else { throw CocoaError(.fileWriteUnknown) }
+            do { file = try FileHandle(forUpdating: self.url) }
+            catch {
+                try? FileManager.default.removeItem(at: self.url)
+                throw error
+            }
+        }
+
+        deinit {
+            try? file.close()
+            try? FileManager.default.removeItem(at: url)
+        }
+
+        func append(_ bytes: Data) throws {
+            pending.append(bytes)
+            if pending.count >= 256 * 1024 { try flush() }
+        }
+
+        func flush() throws {
+            guard !pending.isEmpty else { return }
+            try file.write(contentsOf: pending)
+            checksum = pending.withUnsafeBytes { bytes in
+                UInt32(crc32_z(UInt(checksum), bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count))
+            }
+            length += UInt64(pending.count)
+            pending.removeAll(keepingCapacity: true)
+        }
+
+        func copy(to output: FileHandle) throws {
+            try flush()
+            try file.seek(toOffset: 0)
+            var copied: UInt64 = 0
+            while let bytes = try file.read(upToCount: 256 * 1024), !bytes.isEmpty {
+                try output.write(contentsOf: bytes)
+                copied += UInt64(bytes.count)
+            }
+            guard copied == length else { throw DeepSeekZipError.incompleteBackup }
+        }
+    }
+
     private final class StreamingZipWriter {
         private let handle: FileHandle
+        private let central: ScratchStream
         private var isClosed = false
         private var offset: UInt64 = 0
         private var entryCount: UInt64 = 0
-        private var centralDirectory = Data()
 
         init(url: URL) throws {
-            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            if FileManager.default.fileExists(atPath: url.path) {
-                try FileManager.default.removeItem(at: url)
-            }
-            guard FileManager.default.createFile(atPath: url.path, contents: nil) else {
-                throw CocoaError(.fileWriteUnknown)
-            }
+            let fm = FileManager.default
+            try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            central = try ScratchStream(beside: url)
+            guard fm.createFile(atPath: url.path, contents: nil) else { throw CocoaError(.fileWriteUnknown) }
             handle = try FileHandle(forWritingTo: url)
         }
 
         deinit {
-            if !isClosed {
-                try? handle.close()
-            }
+            if !isClosed { try? handle.close() }
         }
 
         func writeEntry(path: String, data: Data) throws {
-            let nameData = Data(path.utf8)
-            let crc = Self.crc32(data)
-            let uncompressedSize = UInt32(truncatingIfNeeded: data.count)
-            let localOffset = UInt32(truncatingIfNeeded: offset)
-
-            // Deflate-compress JSON entries >256B so iCloud Drive backups shrink 5–8x (avoiding `bird` daemon I/O thrash),
-            // while keeping pre-compressed media files in zero-overhead Store mode.
-            let shouldAttemptDeflate = data.count > 256 && path.lowercased().hasSuffix(".json")
-            var method: UInt16 = 0
-            var payloadToWrite = data
-            if shouldAttemptDeflate, let deflated = Self.deflateRaw(data), deflated.count < data.count {
-                method = 8
-                payloadToWrite = deflated
+            guard data.count <= DeepSeekZipImporter.maxSingleEntryUncompressedBytes
+            else { throw DeepSeekZipError.archiveTooLarge }
+            let compress = data.count > 256 && path.lowercased().hasSuffix(".json")
+            let deflated = compress ? Self.deflateRaw(data) : nil
+            let payload = deflated ?? data
+            try writeEntry(path: path, crc: Self.crc32(data), method: deflated == nil ? 0 : 8,
+                           stored: UInt64(payload.count), original: UInt64(data.count)) {
+                try handle.write(contentsOf: payload)
             }
-            let compressedSize = UInt32(truncatingIfNeeded: payloadToWrite.count)
+        }
 
-            var header = Data(capacity: 30 + nameData.count)
-            Self.appendUInt32(&header, 0x04034B50)
-            Self.appendUInt16(&header, 20)
-            Self.appendUInt16(&header, 0x0800)
-            Self.appendUInt16(&header, method)
-            Self.appendUInt16(&header, 0)
-            Self.appendUInt16(&header, 0)
-            Self.appendUInt32(&header, crc)
-            Self.appendUInt32(&header, compressedSize)
-            Self.appendUInt32(&header, uncompressedSize)
-            Self.appendUInt16(&header, UInt16(truncatingIfNeeded: nameData.count))
-            Self.appendUInt16(&header, 0)
-            header.append(nameData)
+        func writeIndex(_ index: ScratchStream) throws {
+            // Keep normal backups compressed without reloading a large spooled index.
+            if let data = index.bufferedPayload {
+                try writeEntry(path: "chat_session_index.json", data: data)
+                return
+            }
+            try index.flush()
+            try writeEntry(path: "chat_session_index.json", crc: index.checksum, method: 0,
+                           stored: index.length, original: index.length) {
+                try index.copy(to: handle)
+            }
+        }
 
+        private func writeEntry(
+            path: String, crc: UInt32, method: UInt16, stored: UInt64, original: UInt64,
+            writePayload: () throws -> Void
+        ) throws {
+            let name = Data(path.utf8)
+            guard let nameSize = UInt16(exactly: name.count),
+                  stored < UInt32.max, original < UInt32.max else { throw DeepSeekZipError.archiveTooLarge }
+            let extended = offset >= UInt32.max
+            let version: UInt16 = extended ? 45 : 20
+            var common = Data(capacity: 26)
+            common.appendZipLE(version)
+            common.appendZipLE(UInt16(0x0800))
+            common.appendZipLE(method)
+            common.appendZipLE(UInt32(0)) // MS-DOS timestamp
+            common.appendZipLE(crc)
+            common.appendZipLE(UInt32(stored))
+            common.appendZipLE(UInt32(original))
+            common.appendZipLE(nameSize)
+
+            var header = Data(capacity: 30 + name.count)
+            header.appendZipLE(UInt32(0x04034B50))
+            header.append(common)
+            header.appendZipLE(UInt16(0))
+            header.append(name)
             try handle.write(contentsOf: header)
-            if !payloadToWrite.isEmpty {
-                try handle.write(contentsOf: payloadToWrite)
-            }
-            offset += UInt64(header.count) + UInt64(payloadToWrite.count)
-            entryCount += 1
+            try writePayload()
 
-            Self.appendUInt32(&centralDirectory, 0x02014B50)
-            Self.appendUInt16(&centralDirectory, 20)
-            Self.appendUInt16(&centralDirectory, 20)
-            Self.appendUInt16(&centralDirectory, 0x0800)
-            Self.appendUInt16(&centralDirectory, method)
-            Self.appendUInt16(&centralDirectory, 0)
-            Self.appendUInt16(&centralDirectory, 0)
-            Self.appendUInt32(&centralDirectory, crc)
-            Self.appendUInt32(&centralDirectory, compressedSize)
-            Self.appendUInt32(&centralDirectory, uncompressedSize)
-            Self.appendUInt16(&centralDirectory, UInt16(truncatingIfNeeded: nameData.count))
-            Self.appendUInt16(&centralDirectory, 0)
-            Self.appendUInt16(&centralDirectory, 0)
-            Self.appendUInt16(&centralDirectory, 0)
-            Self.appendUInt16(&centralDirectory, 0)
-            Self.appendUInt32(&centralDirectory, 0)
-            Self.appendUInt32(&centralDirectory, localOffset)
-            centralDirectory.append(nameData)
+            var record = Data(capacity: 58 + name.count)
+            record.appendZipLE(UInt32(0x02014B50))
+            record.appendZipLE(version)
+            record.append(common)
+            record.appendZipLE(UInt16(extended ? 12 : 0))
+            record.append(Data(count: 10)) // comment length, disk, internal and external attributes
+            record.appendZipLE(UInt32(clamping: offset))
+            record.append(name)
+            if extended {
+                record.appendZipLE(UInt16(1))
+                record.appendZipLE(UInt16(8))
+                record.appendZipLE(offset)
+            }
+            try central.append(record)
+            offset += UInt64(header.count) + stored
+            entryCount += 1
         }
 
         private static func deflateRaw(_ data: Data) -> Data? {
@@ -125,48 +185,21 @@ enum DeepSeekZipExporter {
         }
 
         func finish() throws {
-            let cdOffset = UInt32(truncatingIfNeeded: offset)
-            let cdSize = UInt32(truncatingIfNeeded: centralDirectory.count)
-            if !centralDirectory.isEmpty {
-                try handle.write(contentsOf: centralDirectory)
-            }
-
-            var eocd = Data(capacity: 22)
-            Self.appendUInt32(&eocd, 0x06054B50)
-            Self.appendUInt16(&eocd, 0)
-            Self.appendUInt16(&eocd, 0)
-            Self.appendUInt16(&eocd, UInt16(truncatingIfNeeded: entryCount))
-            Self.appendUInt16(&eocd, UInt16(truncatingIfNeeded: entryCount))
-            Self.appendUInt32(&eocd, cdSize)
-            Self.appendUInt32(&eocd, cdOffset)
-            Self.appendUInt16(&eocd, 0)
-            try handle.write(contentsOf: eocd)
-            try? handle.synchronize()
-            isClosed = true
+            try central.copy(to: handle)
+            try handle.write(contentsOf: ArchiveZipDirectory.footer(count: entryCount, size: central.length, offset: offset))
+            try handle.synchronize()
             try handle.close()
+            isClosed = true
         }
 
         private static func crc32(_ data: Data) -> UInt32 {
-            guard !data.isEmpty else { return 0 }
-            let raw = data.withUnsafeBytes { bytes -> UInt in
-                guard let base = bytes.bindMemory(to: UInt8.self).baseAddress else { return 0 }
-                return crc32_z(0, base, bytes.count)
+            data.withUnsafeBytes { bytes in
+                UInt32(crc32_z(0, bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count))
             }
-            return UInt32(truncatingIfNeeded: raw)
-        }
-
-        private static func appendUInt16(_ data: inout Data, _ v: UInt16) {
-            var le = v.littleEndian
-            withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
-        }
-
-        private static func appendUInt32(_ data: inout Data, _ v: UInt32) {
-            var le = v.littleEndian
-            withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
         }
     }
 
-    /// Streams a full DeepSeek/Nuwa v3 ZIP archive directly to `destinationURL` with O(1) session RAM.
+    /// Only publish the archive once every referenced session and image is durable.
     static func exportSessionsToZipFile(
         at destinationURL: URL,
         sessions: [ChatSession],
@@ -177,12 +210,13 @@ enum DeepSeekZipExporter {
 
         let tempURL = destinationURL.deletingLastPathComponent()
             .appendingPathComponent(".tmp-\(UUID().uuidString)-\(destinationURL.lastPathComponent)")
-        let writer = try StreamingZipWriter(url: tempURL)
         defer {
             if FileManager.default.fileExists(atPath: tempURL.path) {
                 try? FileManager.default.removeItem(at: tempURL)
             }
         }
+        let writer = try StreamingZipWriter(url: tempURL)
+        let index = try ScratchStream(beside: tempURL)
         var imageRefs: [PendingImageRef] = []
         var addedImagePaths = Set<String>()
 
@@ -191,14 +225,15 @@ enum DeepSeekZipExporter {
         let manifestData = try JSONSerialization.data(withJSONObject: manifestObj, options: [.prettyPrinted])
         try writer.writeEntry(path: "manifest.json", data: manifestData)
 
-        // 2. chat_sessions/<id>.json (streamed one session at a time inside autoreleasepool; skip unreadable session instead of aborting whole backup)
-        var indexList: [[String: Any]] = []
-        indexList.reserveCapacity(sessions.count)
-
+        // 2. Abort the unpublished file on any loader, encoder or I/O failure.
+        try index.append(Data("[".utf8))
+        var seen = Set<UUID>()
         for record in sessions {
-            autoreleasepool {
-                do {
+            try Task.checkCancellation()
+            try autoreleasepool {
                 var session = try loadSession(record)
+                guard session.hasLoadedMessages, session.id == record.id, seen.insert(record.id).inserted
+                else { throw DeepSeekZipError.incompleteBackup }
                 session.ensureTreeNormalized()
                 let sessionIdStr = session.id.uuidString.lowercased()
                 let insertedStr = iso.string(from: session.createdAt)
@@ -206,24 +241,23 @@ enum DeepSeekZipExporter {
 
                 // Iterative topological parent-first ordering so parent_id < id always holds without stack overflow
                 let (ordered, numIdByUUID) = numberMessages(session.messages)
+                guard ordered.count == session.messages.count else { throw DeepSeekZipError.incompleteBackup }
 
                 var exportedMessages: [[String: Any]] = []
                 exportedMessages.reserveCapacity(ordered.count)
                 for msg in ordered {
-                    guard let numId = numIdByUUID[msg.id] else { continue }
+                    guard let numId = numIdByUUID[msg.id] else { throw DeepSeekZipError.incompleteBackup }
                     let parentNum: Any = msg.parentId.flatMap { numIdByUUID[$0] } ?? NSNull()
                     let msgTimeStr = iso.string(from: msg.createdAt)
                     var fragments: [[String: Any]] = []
 
                     if msg.role == .user {
                         if !msg.files.isEmpty {
-                            let fileObjs: [[String: Any]] = msg.files.map { f in
+                            let fileObjs: [[String: Any]] = try msg.files.map { f in
                                 var exportPath: Any = NSNull()
-                                if f.isImage,
-                                   let localURL = AttachmentStore.localURL(for: f),
-                                   let attrs = try? FileManager.default.attributesOfItem(atPath: localURL.path),
-                                   let fileSize = attrs[.size] as? NSNumber,
-                                   fileSize.intValue > 0 {
+                                if f.isImage, f.localFileName != nil {
+                                    guard let localURL = AttachmentStore.localURL(for: f)
+                                    else { throw DeepSeekZipError.incompleteBackup }
                                     let safeName = "\(f.id)_\(f.name)".replacingOccurrences(of: "/", with: "_")
                                     let zipPath = "chat_sessions/\(sessionIdStr)_files/\(safeName)"
                                     exportPath = zipPath
@@ -295,39 +329,41 @@ enum DeepSeekZipExporter {
                 let sData = try JSONSerialization.data(withJSONObject: sessionObj)
                 try writer.writeEntry(path: "chat_sessions/\(sessionIdStr).json", data: sData)
 
-                indexList.append([
+                if seen.count > 1 { try index.append(Data(",".utf8)) }
+                let summary: [String: Any] = [
                     "id": sessionIdStr,
                     "title": session.title.isEmpty ? NSNull() : session.title,
                     "pinned": session.isPinned,
                     "message_count": exportedMessages.count,
                     "inserted_at": insertedStr,
                     "updated_at": updatedStr,
-                ])
-                } catch {
-                    // Skip a single malformed/unreadable session so the rest of the user's backup always succeeds.
-                }
+                ]
+                try index.append(JSONSerialization.data(withJSONObject: summary))
             }
         }
+        try index.append(Data("]".utf8))
+        try writer.writeIndex(index)
 
-        // 3. chat_session_index.json
-        let indexData = try JSONSerialization.data(withJSONObject: indexList)
-        try writer.writeEntry(path: "chat_session_index.json", data: indexData)
-
-        // 4. Embedded session image files (streamed one image at a time after index)
         for ref in imageRefs {
+            try Task.checkCancellation()
             try autoreleasepool {
-                if let imgData = try? Data(contentsOf: ref.localURL, options: .mappedIfSafe), !imgData.isEmpty {
-                    try writer.writeEntry(path: ref.zipPath, data: imgData)
-                }
+                let bytes = try Data(contentsOf: ref.localURL, options: .mappedIfSafe)
+                guard !bytes.isEmpty else { throw DeepSeekZipError.incompleteBackup }
+                try writer.writeEntry(path: ref.zipPath, data: bytes)
             }
         }
 
         try writer.finish()
-        let fm = FileManager.default
-        if fm.fileExists(atPath: destinationURL.path) {
-            try fm.removeItem(at: destinationURL)
+        try Task.checkCancellation()
+        // The two paths are siblings. POSIX rename atomically publishes the
+        // completed file and leaves any old backup in place on failure.
+        let status = tempURL.withUnsafeFileSystemRepresentation { source in
+            destinationURL.withUnsafeFileSystemRepresentation { target -> Int32 in
+                guard let source, let target else { return -1 }
+                return rename(source, target)
+            }
         }
-        try fm.moveItem(at: tempURL, to: destinationURL)
+        if status != 0 { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
     }
 
     static func exportSessionsToZip(

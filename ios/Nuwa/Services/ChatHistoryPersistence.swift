@@ -244,7 +244,8 @@ final class ChatHistoryPersistence {
         _ sessions: [ChatSession],
         revisions: [UUID: UInt64],
         forcedDirtyIDs: Set<UUID> = [],
-        legacyURL: URL
+        legacyURL: URL,
+        archivePayload: ((UUID) throws -> Data?)? = nil
     ) throws {
         let next = Dictionary(sessions.lazy.map { ($0.id, $0.metadataOnly) }, uniquingKeysWith: { _, latest in latest })
         let changed = sessions.filter { session in
@@ -260,7 +261,7 @@ final class ChatHistoryPersistence {
         if !changed.isEmpty || !removed.isEmpty {
             let db = try Database(url: Self.databaseURL(for: legacyURL))
             try db.transaction {
-                try write(changed, removing: removed, to: db, updateCatalog: true)
+                try write(changed, removing: removed, to: db, updateCatalog: true, archivePayload: archivePayload)
             }
         }
         savedMetadata = next
@@ -636,7 +637,10 @@ final class ChatHistoryPersistence {
 
     private static let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
-    private func write(_ changed: [ChatSession], removing: [UUID], to db: Database, updateCatalog: Bool = false) throws {
+    private func write(
+        _ changed: [ChatSession], removing: [UUID], to db: Database, updateCatalog: Bool = false,
+        archivePayload: ((UUID) throws -> Data?)? = nil
+    ) throws {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         let transient = Self.transient
@@ -644,26 +648,31 @@ final class ChatHistoryPersistence {
         try db.statement("INSERT OR REPLACE INTO sessions (id, payload) VALUES (?, ?)") { statement in
             for record in changed {
                 try autoreleasepool {
-                    let session: ChatSession
+                    let data: Data
                     if record.hasLoadedMessages {
-                        session = record
+                        data = try encoder.encode(record)
+                    } else if let staged = try archivePayload?(record.id) {
+                        // Already encoded with the same date strategy and CRC-checked
+                        // by the archive reader. The surrounding transaction is unchanged.
+                        data = staged
                     } else {
+                        let original: ChatSession
                         do {
-                            var loaded = try Self.readSession(record.id, from: db)
-                            loaded.applyMetadata(from: record)
-                            session = loaded
+                            original = try Self.readSession(record.id, from: db)
                         } catch {
-                            // CRITICAL SAFETY GUARD: never overwrite an unreadable/corrupt payload with an empty shell
-                            // and never fail the batch for healthy sessions. Keep original blob intact; catalog updates below.
+                            // A strict archive transaction must not commit an empty catalog shell.
+                            if archivePayload != nil { throw error }
                             let sid = record.id.uuidString
                             Task { @MainActor in
                                 AppLogStore.shared.record(.warn, source: "chatPersistence.write", message: "Preserved original payload for unreadable metadata-only session \(sid)")
                             }
                             return
                         }
+                        var loaded = original
+                        loaded.applyMetadata(from: record)
+                        data = try encoder.encode(loaded)
                     }
-                    try db.check(sqlite3_bind_text(statement, 1, session.id.uuidString, -1, transient))
-                    let data = try encoder.encode(session)
+                    try db.check(sqlite3_bind_text(statement, 1, record.id.uuidString, -1, transient))
                     try data.withUnsafeBytes { buffer in
                         // SQLITE_STATIC avoids copying the BLOB; clear the binding before the buffer expires.
                         defer {

@@ -584,6 +584,7 @@ struct SessionImportOutcome: Equatable {
     let skippedCount: Int
     let focusSessionId: UUID?
     var studioSummary: String? = nil
+    var archiveRecovery: String? = nil
 
     var importedCount: Int { addedCount + updatedCount + branchedCount }
 }
@@ -3880,7 +3881,7 @@ final class ChatStore: ObservableObject {
             )
         }
 
-        let parsed: [ChatSession] = try await Task.detached(priority: .userInitiated) { [weak self] in
+        let parsed: ArchiveImportBatch = try await Task.detached(priority: .userInitiated) { [weak self] in
             let accessed = url.startAccessingSecurityScopedResource()
             defer { if accessed { url.stopAccessingSecurityScopedResource() } }
             let data = try Data(contentsOf: url, options: .mappedIfSafe)
@@ -3896,7 +3897,7 @@ final class ChatStore: ObservableObject {
                 case .sevenZip:
                     throw DeepSeekZipError.unsupportedArchiveFormat("7z")
                 case .zip, .zipWithPreamble:
-                    return try DeepSeekZipImporter.parseZipData(data) { sessionsCount, imagesCount in
+                    return try DeepSeekZipImporter.prepareArchive(data) { sessionsCount, imagesCount in
                         Task { @MainActor [weak self] in
                             self?.importProgress = ImportProgress(phase: .reading, sessions: sessionsCount, images: imagesCount)
                         }
@@ -3904,7 +3905,7 @@ final class ChatStore: ObservableObject {
                 case .json:
                     let direct = DeepSeekZipImporter.parseDirectJsonData(data)
                     guard !direct.isEmpty else { throw DeepSeekZipError.noSessionsFound }
-                    return direct
+                    return ArchiveImportBatch(records: direct)
                 case .unknown:
                     throw DeepSeekZipError.invalidArchive
                 }
@@ -3919,10 +3920,10 @@ final class ChatStore: ObservableObject {
         let current = importProgress
         importProgress = ImportProgress(
             phase: .merging,
-            sessions: max(parsed.count, current?.sessions ?? 0),
+            sessions: max(parsed.records.count, current?.sessions ?? 0),
             images: current?.images ?? 0
         )
-        return try await commitImportedSessions(parsed)
+        return try await commitImportedSessions(parsed.records, staging: parsed.staging)
     }
 
     func importFromFilePath(_ path: String, onFinished: ((Bool) -> Void)? = nil) {
@@ -4020,6 +4021,7 @@ final class ChatStore: ObservableObject {
                     var totalBranched = 0
                     var totalSkipped = 0
                     var lastFocus: UUID?
+                    var recovery: String?
                     var lastError: Error?
                     for fileURL in fileURLs {
                         do {
@@ -4028,6 +4030,7 @@ final class ChatStore: ObservableObject {
                             totalUpdated += outcome.updatedCount
                             totalBranched += outcome.branchedCount
                             totalSkipped += outcome.skippedCount
+                            recovery = outcome.archiveRecovery ?? recovery
                             if let focus = outcome.focusSessionId { lastFocus = focus }
                         } catch {
                             lastError = error
@@ -4039,7 +4042,8 @@ final class ChatStore: ObservableObject {
                         updatedCount: totalUpdated,
                         branchedCount: totalBranched,
                         skippedCount: totalSkipped,
-                        focusSessionId: lastFocus
+                        focusSessionId: lastFocus,
+                        archiveRecovery: lastError == nil ? recovery : "有备份文件导入失败"
                     )
                     let singleNuwa = fileURLs.count == 1
                         && fileURLs[0].pathExtension.lowercased() == NuwaShareTypes.sessionExtension
@@ -4417,6 +4421,9 @@ final class ChatStore: ObservableObject {
     }
 
     static func importSummaryToast(for outcome: SessionImportOutcome, singleShare: Bool) -> String {
+        if let recovery = outcome.archiveRecovery {
+            return "仅部分恢复，" + recovery + "。已导入 \(outcome.importedCount) 个会话，请重新获取完整备份。"
+        }
         if let studioMsg = outcome.studioSummary, !studioMsg.isEmpty {
             return studioMsg
         }
@@ -4465,9 +4472,9 @@ final class ChatStore: ObservableObject {
             case .archiveFile(let archiveURL, _):
                 defer { try? FileManager.default.removeItem(at: archiveURL) }
                 importProgress = ImportProgress(phase: .reading, sessions: 0, images: 0)
-                let parsed: [ChatSession] = try await Task.detached(priority: .userInitiated) { [weak self] in
+                let parsed: ArchiveImportBatch = try await Task.detached(priority: .userInitiated) { [weak self] in
                     let mappedData = try Data(contentsOf: archiveURL, options: [.mappedIfSafe])
-                    return try DeepSeekZipImporter.parseZipData(mappedData) { sessionsCount, imagesCount in
+                    return try DeepSeekZipImporter.prepareArchive(mappedData) { sessionsCount, imagesCount in
                         Task { @MainActor [weak self] in
                             self?.importProgress = ImportProgress(phase: .reading, sessions: sessionsCount, images: imagesCount)
                         }
@@ -4476,10 +4483,10 @@ final class ChatStore: ObservableObject {
                 let current = importProgress
                 importProgress = ImportProgress(
                     phase: .merging,
-                    sessions: max(parsed.count, current?.sessions ?? 0),
+                    sessions: max(parsed.records.count, current?.sessions ?? 0),
                     images: current?.images ?? 0
                 )
-                let outcome = try await commitImportedSessions(parsed)
+                let outcome = try await commitImportedSessions(parsed.records, staging: parsed.staging)
                 return .archive(outcome)
             }
         } catch {
@@ -4526,7 +4533,10 @@ final class ChatStore: ObservableObject {
         }
     }
 
-    private func commitImportedSessions(_ incoming: [ChatSession]) async throws -> SessionImportOutcome {
+    private func commitImportedSessions(
+        _ incoming: [ChatSession], staging: ArchiveImportStaging? = nil
+    ) async throws -> SessionImportOutcome {
+        try Task.checkCancellation()
         guard !committingImport else { throw HistoryImportInProgress() }
         if !pendingHistoryCleanup.isEmpty {
             await retryHistoryCleanup()
@@ -4560,27 +4570,36 @@ final class ChatStore: ObservableObject {
                 (continuation: CheckedContinuation<([ChatSession], SessionImportOutcome, [UUID: UInt64]), Error>) in
                 Self.persistenceQueue.async {
                     continuation.resume(with: Result {
-                        let merged = try ChatHistoryPersistence.withSessionLoader(legacyURL: targetURL) { read in
-                            try Self.mergeSessions(incoming, into: snapshot, read: read)
+                        // Tree comparison checks local image bytes, so publish staged
+                        // files for the comparison as well as for the SQLite transaction.
+                        func mergeAndSave() throws -> ([ChatSession], SessionImportOutcome, [UUID: UInt64]) {
+                            let merged = try ChatHistoryPersistence.withSessionLoader(legacyURL: targetURL) { read in
+                                try Self.mergeSessions(incoming, into: snapshot, staging: staging, read: read)
+                            }
+                            var nextRevs = baseRevisions
+                            var revCursor = importRevBase
+                            for id in merged.changed {
+                                nextRevs[id] = revCursor
+                                revCursor &+= 1
+                            }
+                            try Self.persistence.save(
+                                merged.sessions,
+                                revisions: nextRevs,
+                                forcedDirtyIDs: merged.changed.union(saveSnapshot.checkpointed),
+                                legacyURL: targetURL,
+                                archivePayload: staging.map { source in { try source.payload(for: $0) } }
+                            )
+                            Self.persistence.retainSavedRevision(for: selected)
+                            let changes = merged.sessions.compactMap { record -> ChatSession? in
+                                guard merged.changed.contains(record.id) else { return nil }
+                                return record.id == selected ? record : record.metadataOnly
+                            }
+                            return (changes, merged.outcome, nextRevs)
                         }
-                        var nextRevs = baseRevisions
-                        var revCursor = importRevBase
-                        for id in merged.changed {
-                            nextRevs[id] = revCursor
-                            revCursor &+= 1
+                        if let staging {
+                            return try staging.withPublishedImages(to: AttachmentStore.filesDirectory, commit: mergeAndSave)
                         }
-                        try Self.persistence.save(
-                            merged.sessions,
-                            revisions: nextRevs,
-                            forcedDirtyIDs: merged.changed.union(saveSnapshot.checkpointed),
-                            legacyURL: targetURL
-                        )
-                        Self.persistence.retainSavedRevision(for: selected)
-                        let changes = merged.sessions.compactMap { record -> ChatSession? in
-                            guard merged.changed.contains(record.id) else { return nil }
-                            return record.id == selected ? record : record.metadataOnly
-                        }
-                        return (changes, merged.outcome, nextRevs)
+                        return try mergeAndSave()
                     })
                 }
             }
@@ -4636,11 +4655,14 @@ final class ChatStore: ObservableObject {
     /// 3. Local behind Incoming (incoming has extra and local has no unique branch) -> import the extra messages.
     /// 4. Partially overlapping / diverged (both sides have distinct messages) -> do NOT merge; preserve local as
     ///    `N分支·` and create independent incoming branch with new ID as `D分支·`.
-    private nonisolated static func mergeSessions(
-        _ incoming: [ChatSession], into sessions: [ChatSession], read: (UUID) throws -> ChatSession
+    nonisolated static func mergeSessions(
+        _ incoming: [ChatSession], into sessions: [ChatSession], staging: ArchiveImportStaging? = nil,
+        read: (UUID) throws -> ChatSession
     ) throws -> (sessions: [ChatSession], outcome: SessionImportOutcome, changed: Set<UUID>) {
+        var changed = Set<UUID>()
         func materialize(_ record: ChatSession) throws -> ChatSession {
             if record.hasLoadedMessages { return record }
+            if changed.contains(record.id), let staging { return try staging.materialize(record) }
             var session = try read(record.id)
             session.applyMetadata(from: record)
             return session
@@ -4652,20 +4674,22 @@ final class ChatStore: ObservableObject {
         var branchedCount = 0
         var skippedCount = 0
         var focusSessionId: UUID?
-        var changed = Set<UUID>()
-
-        for item in incoming {
+        for record in incoming {
             try autoreleasepool {
-                guard let idx = existingById[item.id] else {
-                    existingById[item.id] = merged.count
-                    merged.append(item)
+                guard let idx = existingById[record.id] else {
+                    existingById[record.id] = merged.count
+                    merged.append(record)
                     addedCount += 1
-                    focusSessionId = item.id
-                    changed.insert(item.id)
+                    focusSessionId = record.id
+                    changed.insert(record.id)
                     return
                 }
 
                 let existing = try materialize(merged[idx])
+                // Only conflicting IDs need their bodies for tree comparison. Never
+                // give the original local ID a discarded or divergent payload.
+                let item = try staging?.materialize(record) ?? record
+                staging?.discard(record.id)
                 switch SessionTreeMerge.compare(local: existing, incoming: item) {
                 case .identical, .localAhead:
                     skippedCount += 1
@@ -4674,7 +4698,7 @@ final class ChatStore: ObservableObject {
                 case .divergent:
                     break
                 case .extended(let updated):
-                    merged[idx] = updated
+                    merged[idx] = try staging?.append(updated) ?? updated
                     updatedCount += 1
                     focusSessionId = existing.id
                     changed.insert(existing.id)
@@ -4708,7 +4732,7 @@ final class ChatStore: ObservableObject {
                     pinnedAt: item.pinnedAt
                 )
                 existingById[incomingBranched.id] = merged.count
-                merged.append(incomingBranched)
+                merged.append(try staging?.append(incomingBranched) ?? incomingBranched)
                 branchedCount += 1
                 focusSessionId = incomingBranched.id
                 changed.insert(existing.id)
@@ -4720,7 +4744,8 @@ final class ChatStore: ObservableObject {
             updatedCount: updatedCount,
             branchedCount: branchedCount,
             skippedCount: skippedCount,
-            focusSessionId: focusSessionId
+            focusSessionId: focusSessionId,
+            archiveRecovery: staging?.recoveryNote
         )
         return (merged, outcome, changed)
     }
