@@ -43,10 +43,10 @@ private struct NuwaRootView: View {
         .onAppear {
             NuwaApp.applyWindowUserInterfaceStyle(settings.themePreference)
         }
-        .nuwaOnChange(of: settings.providerGeneration) { _ in
+        .nuwaOnChange(of: settings.providerGeneration) { generation in
             speech.cancelRecording()
             speech.stopSpeaking()
-            chatStore.cancelProviderWork()
+            chatStore.cancelProviderWork(keeping: generation)
         }
         .nuwaOnChange(of: settings.allowExternalCompaction) { allowed in
             if !allowed { chatStore.cancelAllCompactions() }

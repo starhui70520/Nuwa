@@ -18,6 +18,42 @@ final class DraftStore: ObservableObject {
     @Published private var fileReads: [UUID: String] = [:]
     var onDiscardFiles: ((Set<String>) -> Void)?
     private var pendingVoice: (id: UUID, session: UUID?, draft: DraftEntry)?
+    private struct UploadKey: Hashable {
+        let draft: String
+        let file: String
+    }
+    private var uploads: [UploadKey: (ticket: UUID, generation: UUID, task: Task<Void, Never>)] = [:]
+    typealias Upload = @Sendable (FileAttachment, AttachmentRequestContext, String) async throws -> String
+    private let upload: Upload
+
+    init(upload: @escaping Upload = { file, context, secret in
+        try await AIClient.uploadFile(
+            fileURL: AttachmentStore.localURL(for: file), fileName: file.name, mimeType: file.mimeType,
+            purpose: AttachmentStore.uploadPurpose(fileName: file.name, isImage: file.isImage),
+            secret: secret, useAccount: context.useAccount, baseUrl: context.baseURL, apiProtocol: context.apiProtocol
+        )
+    }) {
+        self.upload = upload
+    }
+
+    func cancelProviderWork(keeping generation: UUID) {
+        invalidateVoiceInput()
+        for (key, job) in uploads where job.generation != generation {
+            job.task.cancel()
+            uploads.removeValue(forKey: key)
+            markForRetry(key)
+        }
+    }
+
+    private func markForRetry(_ key: UploadKey) {
+        guard var entry = drafts[key.draft],
+              let index = entry.attachments.firstIndex(where: { $0.id == key.file && $0.status == .uploading })
+        else { return }
+        entry.attachments[index].file.serverId = nil
+        entry.attachments[index].file.serverIdScope = nil
+        entry.attachments[index].status = .failed("当前渠道已改变，请确认后重试上传")
+        drafts[key.draft] = entry
+    }
 
     func beginVoiceInput(for sessionId: UUID?) -> UUID {
         let id = UUID()
@@ -207,7 +243,7 @@ final class DraftStore: ObservableObject {
                        current.attachments.contains(where: { $0.sourcePhotoAssetId == assetId }) {
                         return false
                     }
-                    guard AttachmentRequestContext(settings: settings) == expectedContext else {
+                    guard settings.hasActiveCredential, AttachmentRequestContext(settings: settings) == expectedContext else {
                         let reason = "当前渠道已改变，请确认后重试上传"
                         current.attachments.append(DraftAttachment(id: file.id, file: file, status: .failed(reason), sourcePhotoAssetId: sourcePhotoAssetId))
                         self.drafts[k] = current
@@ -247,27 +283,29 @@ final class DraftStore: ObservableObject {
         }
     }
 
+    @discardableResult
     func retryAttachment(
         fileId: String,
         for sessionId: UUID?,
         settings: SettingsStore,
         onToast: @escaping (String) -> Void
-    ) {
+    ) -> Task<Void, Never>? {
         let k = key(for: sessionId)
         guard var entry = drafts[k],
               let idx = entry.attachments.firstIndex(where: { $0.id == fileId })
-        else { return }
+        else { return nil }
+        guard settings.hasActiveCredential else { onToast("请先选择可用渠道"); return nil }
         let file = entry.attachments[idx].file
         do { try AttachmentPolicy(settings: settings).validateForDelivery(name: file.name, isImage: file.isImage, bytes: file.size) }
-        catch { onToast(error.localizedDescription); return }
+        catch { onToast(error.localizedDescription); return nil }
         guard let url = AttachmentStore.localURL(for: file), FileManager.default.isReadableFile(atPath: url.path) else {
             onToast("附件「\(file.name)」原件不可用，请重新选择")
-            return
+            return nil
         }
         if !settings.isUsingDeepSeekAccount && settings.effectiveProtocol == .gemini {
             entry.attachments[idx].status = .done
             drafts[k] = entry
-            return
+            return nil
         }
         let isOpenAIMode = !settings.isUsingDeepSeekAccount && settings.effectiveProtocol == .openai
         if isOpenAIMode {
@@ -278,7 +316,7 @@ final class DraftStore: ObservableObject {
         }
         entry.attachments[idx].status = .uploading
         drafts[k] = entry
-        uploadAttachment(fileId: fileId, file: file, draftKey: k, settings: settings, onToast: onToast)
+        return uploadAttachment(fileId: fileId, file: file, draftKey: k, settings: settings, onToast: onToast)
     }
 
     func removeAttachment(fileId: String, for sessionId: UUID?) {
@@ -293,6 +331,10 @@ final class DraftStore: ObservableObject {
     }
 
     private func discard(_ attachments: [DraftAttachment]) {
+        for (key, job) in uploads where drafts[key.draft]?.attachments.contains(where: { $0.id == key.file }) != true {
+            job.task.cancel()
+            uploads.removeValue(forKey: key)
+        }
         let names = Set(attachments.compactMap { $0.file.localFileName })
         guard !names.isEmpty else { return }
         let retained = Set(drafts.values.flatMap { $0.attachments.compactMap { $0.file.localFileName } })
@@ -300,66 +342,71 @@ final class DraftStore: ObservableObject {
         if !unused.isEmpty { onDiscardFiles?(unused) }
     }
 
+    @discardableResult
     private func uploadAttachment(
         fileId: String,
         file: FileAttachment,
         draftKey k: String,
         settings: SettingsStore,
         onToast: @escaping (String) -> Void
-    ) {
-        let secret = settings.activeSecret
-        let useAccount = settings.isUsingDeepSeekAccount
-        let apiProtocol = settings.effectiveProtocol
-        let isOpenAIMode = !useAccount && apiProtocol == .openai
-        let baseUrl = settings.effectiveBaseUrl
-        let purpose = AttachmentStore.uploadPurpose(fileName: file.name, isImage: file.isImage)
-        let scope = AIClient.providerScope(apiProtocol: apiProtocol, useAccount: useAccount, baseUrl: baseUrl, secret: secret)
-        let localURL = AttachmentStore.localURL(for: file)
-
-        Task {
+    ) -> Task<Void, Never> {
+        let key = UploadKey(draft: k, file: fileId)
+        let ticket = UUID()
+        let generation = settings.providerGeneration
+        let context = AttachmentRequestContext(settings: settings)
+        let baseUrl = context.baseURL
+        uploads[key]?.task.cancel()
+        let task = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if self.uploads[key]?.ticket == ticket { self.uploads.removeValue(forKey: key) }
+            }
+            @MainActor func mayContinue() -> Bool {
+                guard self.uploads[key]?.ticket == ticket else { return false }
+                guard !Task.isCancelled, settings.hasActiveCredential,
+                      AttachmentRequestContext(settings: settings) == context else {
+                    self.markForRetry(key)
+                    return false
+                }
+                return true
+            }
+            guard mayContinue() else { return }
             do {
-                let serverId = try await AIClient.uploadFile(
-                    fileURL: localURL,
-                    fileName: file.name,
-                    mimeType: file.mimeType,
-                    purpose: purpose,
-                    secret: secret,
-                    useAccount: useAccount,
-                    baseUrl: baseUrl,
-                    apiProtocol: apiProtocol
-                )
-                guard var entry = drafts[k],
+                let serverId = try await self.upload(file, context, settings.activeSecret)
+                guard mayContinue(), var entry = self.drafts[k],
                       let idx = entry.attachments.firstIndex(where: { $0.id == fileId })
                 else { return }
                 entry.attachments[idx].file.serverId = serverId
-                entry.attachments[idx].file.serverIdScope = scope
+                entry.attachments[idx].file.serverIdScope = context.scope
                 entry.attachments[idx].status = .done
-                drafts[k] = entry
+                self.drafts[k] = entry
             } catch {
-                guard var entry = drafts[k],
+                guard mayContinue(), var entry = self.drafts[k],
                       let idx = entry.attachments.firstIndex(where: { $0.id == fileId })
                 else { return }
-                if isOpenAIMode && AIClient.isOpenAIFilesEndpointUnsupportedError(error) {
+                if context.isOpenAI && AIClient.isOpenAIFilesEndpointUnsupportedError(error) {
                     AIClient.setOpenAIFileCapability(.unsupported, for: baseUrl)
                     if file.isImage || AIClient.canInlineTextFile(name: file.name, size: file.size) {
                         entry.attachments[idx].file.serverId = nil
                         entry.attachments[idx].file.serverIdScope = nil
                         entry.attachments[idx].status = .done
-                        drafts[k] = entry
+                        self.drafts[k] = entry
                         return
                     }
                     let msg = AIClientError.openAIFilesUnsupported.localizedDescription
                     entry.attachments[idx].status = .failed(msg)
-                    drafts[k] = entry
+                    self.drafts[k] = entry
                     onToast(msg)
                     return
                 }
                 entry.attachments[idx].status = .failed(error.localizedDescription)
-                drafts[k] = entry
+                self.drafts[k] = entry
                 let desc = error.localizedDescription
                 AppLogStore.shared.record(.error, source: "attachment.upload", message: ClientDiagnostics.failure(error))
                 onToast(desc.hasPrefix("附件上传失败") || desc.hasPrefix("上传失败") ? desc : "附件上传失败：\(desc)")
             }
         }
+        uploads[key] = (ticket, generation, task)
+        return task
     }
 }

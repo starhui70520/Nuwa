@@ -2710,8 +2710,8 @@ final class ChatStore: ObservableObject {
         for id in Array(compactionTasks.keys) { stopCompaction(id) }
     }
 
-    func cancelProviderWork() {
-        draftStore.invalidateVoiceInput()
+    func cancelProviderWork(keeping generation: UUID) {
+        draftStore.cancelProviderWork(keeping: generation)
         stopGenerating()
         cancelAllCompactions()
         studioStore.cancelMemoryExtraction()

@@ -3,6 +3,7 @@ import SwiftUI
 import UIKit
 
 enum AuthMode: String, Codable {
+    case unselected
     case deepseekAccount = "deepseek-account"
     case rankaiFree = "rankai-free"
     case apiKey = "api-key"
@@ -62,6 +63,9 @@ final class SettingsStore: ObservableObject {
         static let profile = "nuwa_provider_profile_v2"
         static let account = "nuwa_rc_session_v2"
         static let accountSignedOut = "nuwa.rcSignedOut"
+        static let accountRecordStored = "nuwa.rcRecordStored"
+        static let providerRecordStored = "nuwa.providerRecordStored"
+        static let legacyFreeNoticeHandled = "nuwa.legacyFreeNoticeHandled"
         static let providerSignedOut = "nuwa.providerSignedOut"
         static let deepSeekSignedOut = "nuwa.deepSeekSignedOut"
         static let dshTokenAccount = "nuwa_dsh_token"
@@ -143,7 +147,7 @@ final class SettingsStore: ObservableObject {
     var rcUser: RankChordAccountUser? { rankChord.user }
     var rcRankaiApiKey: String { rankChord.managedKey }
     var rcDailyQuotaMode: String { rankChord.quotaMode }
-    @Published var legacyRankAIFreeNotice: Bool = false
+    @Published private(set) var legacyRankAIFreeNotice: Bool = false
     let rcDeviceId: String
 
     @Published private(set) var providerProfile: ProviderProfile
@@ -302,23 +306,29 @@ final class SettingsStore: ObservableObject {
         self.vault = vault
         let loadedToken = defaults.bool(forKey: Keys.deepSeekSignedOut) ? "" : (vault.load(Keys.dshTokenAccount) ?? "")
         let providerAPI = ApiProtocol(rawValue: defaults.string(forKey: Keys.apiProtocol) ?? "") ?? .anthropic
-        let legacyProfile = ProviderProfile(
+        let savedProfile = vault.readRecord(ProviderProfile.self, account: Keys.profile)
+        if savedProfile.present { defaults.set(true, forKey: Keys.providerRecordStored) }
+        let useLegacyKey = !defaults.bool(forKey: Keys.providerRecordStored)
+            && !defaults.bool(forKey: Keys.providerSignedOut)
+        var profile = savedProfile.value ?? ProviderProfile(
             api: providerAPI, baseURL: ProviderRouting.baseURL(defaults.string(forKey: Keys.apiBaseUrl) ?? "", api: providerAPI),
             model: defaults.string(forKey: Keys.apiModel) ?? "deepseek-flash",
-            key: vault.load(Keys.apiKeyAccount) ?? ""
+            key: useLegacyKey ? (vault.load(Keys.apiKeyAccount) ?? "") : ""
         )
-        var profile = vault.restore(ProviderProfile.self, account: Keys.profile) ?? legacyProfile
         if defaults.bool(forKey: Keys.providerSignedOut) { profile.key = "" }
-        let loadedKey = profile.key
         providerProfile = profile
         dshToken = loadedToken
-        dshAccountLabel = defaults.string(forKey: Keys.dshAccountLabel) ?? ""
+        let loadedAccountLabel = defaults.string(forKey: Keys.dshAccountLabel) ?? ""
+        dshAccountLabel = loadedAccountLabel
 
         var account = RankChordSession()
         if !defaults.bool(forKey: Keys.accountSignedOut) {
-            if let saved = vault.restore(RankChordSession.self, account: Keys.account) {
+            let stored = vault.readRecord(RankChordSession.self, account: Keys.account)
+            if stored.present { defaults.set(true, forKey: Keys.accountRecordStored) }
+            if let saved = stored.value {
                 account = saved
-            } else if let data = defaults.data(forKey: Keys.rcUser),
+            } else if !defaults.bool(forKey: Keys.accountRecordStored),
+                      let data = defaults.data(forKey: Keys.rcUser),
                       let user = try? JSONDecoder().decode(RankChordAccountUser.self, from: data) {
                 // Older installations wrote these values separately. Require a fresh
                 // exchange rather than reusing a key with unverifiable ownership.
@@ -339,32 +349,31 @@ final class SettingsStore: ObservableObject {
             rcDeviceId = created
         }
 
-        let storedAuthMode = AuthMode(rawValue: defaults.string(forKey: Keys.authMode) ?? "")
+        let previous = defaults.string(forKey: Keys.authMode)
+        let previouslyPersonal = defaults.bool(forKey: Keys.accountRecordStored)
+            || defaults.bool(forKey: Keys.accountSignedOut)
+            || defaults.object(forKey: Keys.rcUser) != nil
+            || defaults.object(forKey: Keys.rcSessionId) != nil
         let hasToken = !loadedToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let hasKey = !loadedKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let hasRc = account.signedIn
-        legacyRankAIFreeNotice = (storedAuthMode == .rankaiFree && !hasRc)
-        if let storedAuthMode {
-            if storedAuthMode == .rankaiFree && hasRc {
-                authMode = .rankaiFree
-            } else if storedAuthMode == .deepseekAccount && hasToken {
-                authMode = .deepseekAccount
-            } else if storedAuthMode == .apiKey && hasKey {
-                authMode = .apiKey
-            } else if hasRc {
-                authMode = .rankaiFree
-            } else if hasToken {
-                authMode = .deepseekAccount
-            } else {
-                authMode = .apiKey
-            }
-        } else {
-            if hasRc {
-                authMode = .rankaiFree
-            } else {
-                authMode = hasToken ? .deepseekAccount : .apiKey
-            }
+        let hasKey = !profile.key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let identifiableKey = savedProfile.value != nil
+            || !(defaults.string(forKey: Keys.apiBaseUrl) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let uncertain = defaults.bool(forKey: Keys.accountSignedOut)
+            || defaults.bool(forKey: Keys.providerSignedOut)
+            || defaults.bool(forKey: Keys.deepSeekSignedOut)
+            || (previouslyPersonal && !account.signedIn)
+            || (!hasToken && !loadedAccountLabel.isEmpty)
+            || (hasKey && !identifiableKey)
+            || (!hasKey && (defaults.bool(forKey: Keys.providerRecordStored)
+                || defaults.object(forKey: Keys.apiBaseUrl) != nil))
+        let storedAuthMode = AuthMode.restored(raw: previous, rankChord: account.signedIn,
+                                               deepSeek: hasToken, apiKey: hasKey, uncertain: uncertain)
+        authMode = storedAuthMode
+        if previous == nil && (hasToken || hasKey || account.signedIn) {
+            defaults.set(storedAuthMode.rawValue, forKey: Keys.authMode)
         }
+        legacyRankAIFreeNotice = storedAuthMode == .rankaiFree && !previouslyPersonal
+            && !account.signedIn && !defaults.bool(forKey: Keys.legacyFreeNoticeHandled)
         migrationPromptHandled = defaults.bool(forKey: Keys.migrationPromptHandled)
         hasUsedOneClickMigration = defaults.bool(forKey: Keys.oneClickMigrationUsed)
         thinkingEnabled = defaults.object(forKey: Keys.thinkingEnabled) as? Bool ?? false
@@ -488,6 +497,7 @@ final class SettingsStore: ObservableObject {
 
     var activeSecret: String {
         switch authMode {
+        case .unselected: return ""
         case .deepseekAccount: return dshToken.trimmingCharacters(in: .whitespacesAndNewlines)
         case .rankaiFree: return hasPersonalRankAIKey ? rcRankaiApiKey.trimmingCharacters(in: .whitespacesAndNewlines) : ""
         case .apiKey: return apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -507,19 +517,20 @@ final class SettingsStore: ObservableObject {
     var isConfigured: Bool { hasActiveCredential }
 
     var effectiveBaseUrl: String {
-        if isUsingDeepSeekAccount {
-            return "https://api.deepseek.com"
+        switch authMode {
+        case .unselected: return ""
+        case .deepseekAccount: return AIClient.deepSeekOrigin
+        case .rankaiFree: return Self.rankAIBaseUrl
+        case .apiKey: return ProviderRouting.baseURL(apiBaseUrl, api: apiProtocol)
         }
-        if isUsingRankAIFree {
-            return Self.rankAIBaseUrl
-        }
-        return ProviderRouting.baseURL(apiBaseUrl, api: apiProtocol)
     }
 
     var effectiveProtocol: ApiProtocol {
-        if isUsingDeepSeekAccount { return .anthropic }
-        if isUsingRankAIFree { return .openai }
-        return apiProtocol
+        switch authMode {
+        case .unselected, .rankaiFree: return .openai
+        case .deepseekAccount: return .anthropic
+        case .apiKey: return apiProtocol
+        }
     }
 
     var isDeepSeekOfficial: Bool {
@@ -531,16 +542,17 @@ final class SettingsStore: ObservableObject {
     }
 
     func effectiveModel(thinkingEnabled isThinking: Bool) -> String {
-        if isUsingDeepSeekAccount {
-            return "deepseek-flash"
+        switch authMode {
+        case .unselected: return ""
+        case .deepseekAccount: return "deepseek-flash"
+        case .rankaiFree: return Self.rankAIModel
+        case .apiKey:
+            return ProviderRouting.model(apiModel, api: apiProtocol, baseURL: effectiveBaseUrl, thinking: isThinking)
         }
-        if isUsingRankAIFree {
-            return Self.rankAIModel
-        }
-        return ProviderRouting.model(apiModel, api: effectiveProtocol, baseURL: effectiveBaseUrl, thinking: isThinking)
     }
 
     var profileDisplayName: String {
+        guard hasActiveCredential else { return locale == .enUS ? "Select a provider" : "请选择渠道" }
         if isUsingDeepSeekAccount {
             return dshAccountLabel.isEmpty ? "DeepSeek API 账号" : dshAccountLabel
         }
@@ -553,18 +565,19 @@ final class SettingsStore: ObservableObject {
     }
 
     func dismissLegacyRankAIFreeNotice() {
+        defaults.set(true, forKey: Keys.legacyFreeNoticeHandled)
         legacyRankAIFreeNotice = false
-        if !isRankChordSignedIn && authMode != .rankaiFree {
-            defaults.set(authMode.rawValue, forKey: Keys.authMode)
-        }
     }
 
     func completeAuthentication() {
-        legacyRankAIFreeNotice = false
-        if !migrationPromptHandled {
-            showMigrationPrompt = true
+        dismissLegacyRankAIFreeNotice()
+        if !migrationPromptHandled { showMigrationPrompt = true }
+        guard hasActiveCredential else { return }
+        let expected = providerGeneration
+        Task { [weak self] in
+            guard let self, self.providerGeneration == expected else { return }
+            await self.refreshBalance(force: true)
         }
-        Task { await refreshBalance(force: true) }
     }
 
     @discardableResult
@@ -588,10 +601,6 @@ final class SettingsStore: ObservableObject {
         invalidateProvider()
         dshToken = ""
         dshAccountLabel = ""
-        if authMode == .deepseekAccount {
-            let hasKey = !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            authMode = (!hasKey && isRankChordSignedIn) ? .rankaiFree : .apiKey
-        }
         accountBalance = nil
         defaults.removeObject(forKey: Keys.cachedBalance)
     }
@@ -612,7 +621,7 @@ final class SettingsStore: ObservableObject {
     private func invalidateAccount() {
         rankChordGeneration = UUID()
         refreshCoordinator.invalidate()
-        invalidateProvider()
+        if authMode == .rankaiFree { invalidateProvider() }
     }
 
     private func discardLegacyAccount() {
@@ -622,6 +631,11 @@ final class SettingsStore: ObservableObject {
         for key in [Keys.rcUser, Keys.rcSessionId, Keys.rcRankaiKeyId, Keys.rcAccessExpiresAt, Keys.rcDailyQuotaMode] {
             defaults.removeObject(forKey: key)
         }
+    }
+
+    private func commitAccount(_ account: RankChordSession) throws {
+        try vault.commit(account, account: Keys.account)
+        defaults.set(true, forKey: Keys.accountRecordStored)
     }
 
     func requireAccount(_ generation: UUID) throws {
@@ -636,11 +650,12 @@ final class SettingsStore: ObservableObject {
             sessionId: result.sessionId ?? "", user: result.user
         )
         guard next.signedIn else { throw AIClientError.missingConfiguration }
-        try vault.commit(next, account: Keys.account)
+        try commitAccount(next)
         defaults.removeObject(forKey: Keys.accountSignedOut)
         discardLegacyAccount()
         invalidateAccount()
         rankChord = next
+        dismissLegacyRankAIFreeNotice()
         if activate {
             authMode = .rankaiFree
             completeAuthentication()
@@ -656,7 +671,7 @@ final class SettingsStore: ObservableObject {
         next.expiresAt = Date().timeIntervalSince1970 + Double(max(60, result.expiresIn))
         if let session = result.sessionId, !session.isEmpty { next.sessionId = session }
         next.user = result.user
-        try vault.commit(next, account: Keys.account)
+        try commitAccount(next)
         rankChord = next
         if defaults.object(forKey: Keys.rcUser) != nil { discardLegacyAccount() }
     }
@@ -666,7 +681,7 @@ final class SettingsStore: ObservableObject {
         guard user.id == rcUser?.id else { throw CancellationError() }
         var next = rankChord
         next.user = user
-        try vault.commit(next, account: Keys.account)
+        try commitAccount(next)
         rankChord = next
     }
 
@@ -676,7 +691,7 @@ final class SettingsStore: ObservableObject {
         next.managedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         next.managedKeyId = keyId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if let mode = dailyQuotaMode?.trimmingCharacters(in: .whitespacesAndNewlines), !mode.isEmpty { next.quotaMode = mode }
-        try vault.commit(next, account: Keys.account)
+        try commitAccount(next)
         if isUsingRankAIFree, next.managedKey != rcRankaiApiKey { invalidateProvider() }
         rankChord = next
     }
@@ -687,7 +702,7 @@ final class SettingsStore: ObservableObject {
         guard target != rcDailyQuotaMode, isRankChordSignedIn else { return }
         var next = rankChord
         next.quotaMode = target
-        guard (try? vault.commit(next, account: Keys.account)) != nil else { return }
+        guard (try? commitAccount(next)) != nil else { return }
         rankChord = next
     }
 
@@ -697,25 +712,17 @@ final class SettingsStore: ObservableObject {
         discardLegacyAccount()
         _ = vault.save("", Keys.account)
         rankChord = RankChordSession()
-        if authMode == .rankaiFree {
-            authMode = dshToken.isEmpty ? .apiKey : .deepseekAccount
-        }
+        dismissLegacyRankAIFreeNotice()
     }
 
     @discardableResult
     func enableRankAIFree() -> Bool {
         guard hasPersonalRankAIKey else { return false }
-        authMode = .rankaiFree
-        accountBalance = nil
-        defaults.removeObject(forKey: Keys.cachedBalance)
-        Task { await refreshBalance(force: true) }
-        return true
+        return selectSavedChannel(.rankaiFree)
     }
 
     func disableRankAIFree() {
-        let hasToken = !dshToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        authMode = hasToken ? .deepseekAccount : .apiKey
-        Task { await refreshBalance(force: true) }
+        if authMode == .rankaiFree { authMode = .unselected }
     }
 
     func signOutAll() {
@@ -725,7 +732,7 @@ final class SettingsStore: ObservableObject {
         _ = vault.save("", Keys.apiKeyAccount)
         _ = vault.save("", Keys.profile)
         providerProfile.key = ""
-        authMode = .apiKey
+        authMode = .unselected
     }
 
     func dismissMigrationPrompt() {
@@ -736,11 +743,13 @@ final class SettingsStore: ObservableObject {
     func installAPIKey(_ key: String, api: ApiProtocol, baseURL: String, model: String) throws {
         let profile = ProviderProfile(api: api, baseURL: ProviderRouting.baseURL(baseURL, api: api), model: model, key: key)
         try vault.commit(profile, account: Keys.profile)
+        defaults.set(true, forKey: Keys.providerRecordStored)
         defaults.removeObject(forKey: Keys.providerSignedOut)
         _ = vault.save("", Keys.apiKeyAccount)
         invalidateProvider()
         providerProfile = profile
         authMode = .apiKey
+        dismissLegacyRankAIFreeNotice()
     }
 
     func refreshBalance(force: Bool = false) async {

@@ -101,11 +101,15 @@ struct AttachmentRequestContext: Equatable, Sendable {
     let baseURL: String
     let scope: String
     let model: String
+    // The same endpoint and key can be selected again after a logout.
+    private let generation: UUID?
     var isOpenAI: Bool { !useAccount && apiProtocol == .openai }
     var isGemini: Bool { !useAccount && apiProtocol == .gemini }
     var policy: AttachmentPolicy { AttachmentPolicy(baseURL: baseURL, useAccount: useAccount) }
 
-    init(apiProtocol: ApiProtocol, useAccount: Bool, baseURL: String, secret: String, model: String) {
+    init(apiProtocol: ApiProtocol, useAccount: Bool, baseURL: String, secret: String, model: String,
+         generation: UUID? = nil) {
+        self.generation = generation
         self.apiProtocol = apiProtocol
         self.useAccount = useAccount
         self.baseURL = baseURL
@@ -115,7 +119,8 @@ struct AttachmentRequestContext: Equatable, Sendable {
 
     @MainActor init(settings: SettingsStore) {
         self.init(apiProtocol: settings.effectiveProtocol, useAccount: settings.isUsingDeepSeekAccount,
-                  baseURL: settings.effectiveBaseUrl, secret: settings.activeSecret, model: settings.effectiveModel)
+                  baseURL: settings.effectiveBaseUrl, secret: settings.activeSecret, model: settings.effectiveModel,
+                  generation: settings.providerGeneration)
     }
 }
 

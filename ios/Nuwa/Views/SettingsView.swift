@@ -98,7 +98,17 @@ struct SettingsView: View {
     @State private var apiProtocolDraft: ApiProtocol = .anthropic
     @State private var apiBaseUrlDraft = ""
     @State private var apiModelDraft = ""
-    @State private var apiKeyDraft = ""
+    @State private var providerKey: ProviderKeyDraft?
+    @State private var keyVerification: Task<Void, Never>?
+    private var apiKeyDraft: String {
+        providerKey?.text(api: apiProtocolDraft, baseURL: apiBaseUrlDraft, generation: settings.providerGeneration) ?? ""
+    }
+    private var apiKeyField: Binding<String> {
+        Binding(get: { apiKeyDraft }, set: {
+            providerKey = ProviderKeyDraft($0, api: apiProtocolDraft, baseURL: apiBaseUrlDraft,
+                                           generation: settings.providerGeneration)
+        })
+    }
     @State private var verifyingKey = false
     @State private var keyVerifyError: String?
 
@@ -230,7 +240,8 @@ struct SettingsView: View {
                                 switch page {
                                 case .root: rootPage
                                 case .account: accountPage
-                                case .balance: RankAIBalanceView(settings: settings, cardBg: cardBg, onToast: { chatStore.showToast($0) })
+                                case .balance: RankAIBalanceView(settings: settings, accountGeneration: settings.rankChordGeneration,
+                                                                cardBg: cardBg, onToast: { chatStore.showToast($0) })
                                     .id(settings.rankChordGeneration)
                                 case .data: dataPage
                                 case .location: locationPage
@@ -269,7 +280,9 @@ struct SettingsView: View {
             NuwaWindowStyleApplier(preference: settings.themePreference)
                 .frame(width: 0, height: 0)
         )
+        .onDisappear { keyVerification?.cancel() }
         .nuwaOnChange(of: page) { _ in
+            keyVerification?.cancel()
             activeDropdown = nil
         }
         .task {
@@ -838,8 +851,7 @@ struct SettingsView: View {
                             HStack(spacing: 8) {
                                 if !settings.isUsingDeepSeekAccount {
                                     Button("切换使用") {
-                                        settings.authMode = .deepseekAccount
-                                        Task { await settings.refreshBalance(force: true) }
+                                        _ = settings.selectSavedChannel(.deepseekAccount)
                                     }
                                     .font(NuwaFont.captionMedium(fontScale))
                                     .foregroundStyle(Color.nuwaBrandText)
@@ -973,9 +985,9 @@ struct SettingsView: View {
                     HStack {
                         Group {
                             if showApiKey {
-                                TextField("sk-...", text: $apiKeyDraft)
+                                TextField("sk-...", text: apiKeyField)
                             } else {
-                                SecureField("sk-...", text: $apiKeyDraft)
+                                SecureField("sk-...", text: apiKeyField)
                             }
                         }
                         .textInputAutocapitalization(.never)
@@ -1005,7 +1017,8 @@ struct SettingsView: View {
                 }
 
                 Button {
-                    Task { await verifyAndSaveApiKey() }
+                    keyVerification?.cancel()
+                    keyVerification = Task { await verifyAndSaveApiKey() }
                 } label: {
                     HStack(spacing: 8) {
                         if verifyingKey {
@@ -1030,9 +1043,10 @@ struct SettingsView: View {
 
                 if !settings.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && settings.authMode != .apiKey {
                     Button {
-                        settings.authMode = .apiKey
-                        Task { await settings.refreshBalance(force: true) }
-                        chatStore.showToast("已切换为自定义 API Key")
+                        if settings.selectSavedChannel(.apiKey) {
+                            syncAccountDrafts()
+                            chatStore.showToast("已切换为自定义 API Key")
+                        }
                     } label: {
                         Text("切换为已保存的 API Key")
                             .font(NuwaFont.captionMedium(fontScale))
@@ -2131,11 +2145,12 @@ struct SettingsView: View {
         apiProtocolDraft = settings.apiProtocol
         apiBaseUrlDraft = settings.apiBaseUrl
         apiModelDraft = settings.apiModel
-        apiKeyDraft = settings.apiKey
+        providerKey = ProviderKeyDraft(saved: settings)
         keyVerifyError = nil
     }
 
     private func verifyAndSaveApiKey() async {
+        guard !Task.isCancelled else { return }
         let trimmed = apiKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         let selectedAPI = apiProtocolDraft
@@ -2156,6 +2171,7 @@ struct SettingsView: View {
                   effectiveBase == ProviderRouting.baseURL(apiBaseUrlDraft, api: selectedAPI),
                   trimmedModel == apiModelDraft.trimmingCharacters(in: .whitespacesAndNewlines) else { return }
             try settings.installAPIKey(trimmed, api: selectedAPI, baseURL: effectiveBase, model: trimmedModel)
+            syncAccountDrafts()
             await settings.refreshBalance(force: true)
             chatStore.showToast("API Key 验证通过并已保存")
         } catch {

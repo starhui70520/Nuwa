@@ -42,8 +42,14 @@ struct CredentialVault {
         guard save(String(decoding: encoded, as: UTF8.self), account) else { throw Failure.unavailable }
     }
 
+    /// Distinguish an older installation with no combined record from a present
+    /// but unreadable record. The latter must not resurrect a different legacy key.
+    func readRecord<T: Decodable>(_ type: T.Type, account: String) -> (present: Bool, value: T?) {
+        guard let value = load(account), !value.isEmpty else { return (false, nil) }
+        return (true, try? JSONDecoder().decode(type, from: Data(value.utf8)))
+    }
+
     func restore<T: Decodable>(_ type: T.Type, account: String) -> T? {
-        guard let value = load(account) else { return nil }
-        return try? JSONDecoder().decode(type, from: Data(value.utf8))
+        readRecord(type, account: account).value
     }
 }

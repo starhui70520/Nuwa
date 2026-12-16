@@ -26,7 +26,12 @@ final class RankChordRefreshCoordinator {
         if !force, !snapshot.access.isEmpty, snapshot.expiresAt - Date().timeIntervalSince1970 > 60 {
             return snapshot.access
         }
-        guard !snapshot.refresh.isEmpty else { return nil }
+        guard !snapshot.refresh.isEmpty else {
+            if force || (snapshot.expiresAt > 0 && snapshot.expiresAt <= Date().timeIntervalSince1970) {
+                settings.clearRankChordAuthLocal()
+            }
+            return nil
+        }
         let task: Task<String?, Never>
         if let existing = refreshTask {
             task = existing

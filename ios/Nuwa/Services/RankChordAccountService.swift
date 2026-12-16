@@ -138,6 +138,7 @@ enum RankChordAccountService {
         activate: Bool = true
     ) async throws -> RankChordAuthOutcome {
         let expected = settings.rankChordGeneration
+        let provider = settings.providerGeneration
         let devName = await deviceName()
         let body = try JSONSerialization.data(withJSONObject: [
             "email": email.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -146,12 +147,16 @@ enum RankChordAccountService {
             "device_name": devName,
             "platform": "ios",
         ])
+        guard !Task.isCancelled, settings.rankChordGeneration == expected,
+              settings.providerGeneration == provider else { throw CancellationError() }
         let (status, data) = try await rawRequest(
             urlString: "\(SettingsStore.rankChordAccountOrigin)/api/v1/auth/email/verify",
             method: "POST",
             headers: ["Content-Type": "application/json"],
             body: body
         )
+        guard !Task.isCancelled, settings.rankChordGeneration == expected,
+              settings.providerGeneration == provider else { throw CancellationError() }
         guard (200...299).contains(status) else { throw parseApiError(status: status, data: data) }
         let outcome = try decodeAuthPayload(data)
         try settings.applyRankChordAuth(outcome, activate: activate, expected: expected)
@@ -166,6 +171,7 @@ enum RankChordAccountService {
         activate: Bool = true
     ) async throws -> RankChordPasswordLoginOutcome {
         let expected = settings.rankChordGeneration
+        let provider = settings.providerGeneration
         let devName = await deviceName()
         let body = try JSONSerialization.data(withJSONObject: [
             "identifier": identifier.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -174,12 +180,16 @@ enum RankChordAccountService {
             "device_name": devName,
             "platform": "ios",
         ])
+        guard !Task.isCancelled, settings.rankChordGeneration == expected,
+              settings.providerGeneration == provider else { throw CancellationError() }
         let (status, data) = try await rawRequest(
             urlString: "\(SettingsStore.rankChordAccountOrigin)/api/v1/auth/password/login",
             method: "POST",
             headers: ["Content-Type": "application/json"],
             body: body
         )
+        guard !Task.isCancelled, settings.rankChordGeneration == expected,
+              settings.providerGeneration == provider else { throw CancellationError() }
         guard (200...299).contains(status) else { throw parseApiError(status: status, data: data) }
         if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
            (obj["mfa_required"] as? Bool) == true {
@@ -217,17 +227,22 @@ enum RankChordAccountService {
         activate: Bool = true
     ) async throws -> RankChordAuthOutcome {
         let expected = settings.rankChordGeneration
+        let provider = settings.providerGeneration
         let body = try JSONSerialization.data(withJSONObject: [
             "mfa_token": mfaToken,
             "method": method,
             "code": code.trimmingCharacters(in: .whitespacesAndNewlines),
         ])
+        guard !Task.isCancelled, settings.rankChordGeneration == expected,
+              settings.providerGeneration == provider else { throw CancellationError() }
         let (status, data) = try await rawRequest(
             urlString: "\(SettingsStore.rankChordAccountOrigin)/api/v1/auth/mfa/verify",
             method: "POST",
             headers: ["Content-Type": "application/json"],
             body: body
         )
+        guard !Task.isCancelled, settings.rankChordGeneration == expected,
+              settings.providerGeneration == provider else { throw CancellationError() }
         guard (200...299).contains(status) else { throw parseApiError(status: status, data: data) }
         let outcome = try decodeAuthPayload(data)
         try settings.applyRankChordAuth(outcome, activate: activate, expected: expected)
@@ -264,6 +279,9 @@ enum RankChordAccountService {
             (status, data) = try await rawRequest(urlString: urlString, method: method, headers: merged, body: body)
         }
         try settings.requireAccount(expected)
+        // A second 401 from the account service rejects even the refreshed
+        // session. A wallet or model provider rejection has a different scope.
+        if status == 401 { settings.clearRankChordAuthLocal() }
         guard (200...299).contains(status) else {
             throw parseApiError(status: status, data: data)
         }
@@ -500,7 +518,7 @@ enum RankChordAccountService {
         } else {
             numeric = nil
         }
-        await settings.refreshBalance(force: true)
+        if settings.isUsingRankAIFree { await settings.refreshBalance(force: true) }
         guard settings.rankChordGeneration == expected, let amountVal = numeric, amountVal > 0 else { return nil }
         let formattedAmount: String
         if amountVal < 0.01 {
@@ -545,7 +563,7 @@ enum RankChordAccountService {
             onGiftToast?(toast)
         }
         guard settings.rankChordGeneration == expected else { return }
-        await settings.refreshBalance(force: true)
+        if settings.isUsingRankAIFree { await settings.refreshBalance(force: true) }
     }
 
     @MainActor

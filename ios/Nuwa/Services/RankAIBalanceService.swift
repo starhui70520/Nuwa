@@ -489,7 +489,7 @@ enum RankAIBalanceService {
         )
         let obj = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
         try settings.requireAccount(expected)
-        await settings.refreshBalance(force: true)
+        if settings.isUsingRankAIFree { await settings.refreshBalance(force: true) }
         try settings.requireAccount(expected)
         return RankAIRedeemResult(
             subscriptionId: strValue(obj["subscription_id"], fallback: ""),

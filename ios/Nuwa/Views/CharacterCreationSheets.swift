@@ -589,11 +589,8 @@ struct CharacterStudioSheet: View {
             cardImporter.cancel()
             if !savingCard { discardUncommittedAvatars() }
         }
-        .nuwaOnChange(of: settings.providerGeneration) { _ in
-            guard cardImporter.isBusy else { return }
-            cardImporter.cancel()
-            cardImportError = "账号或渠道已变更，请重新选择角色卡。"
-        }
+        .nuwaOnChange(of: settings.providerGeneration) { _ in invalidateCardRoute() }
+        .nuwaOnChange(of: settings.rankChordGeneration) { _ in invalidateCardRoute() }
         .nuwaOnChange(of: cardEditorState) { _ in
             guard cardImporter.isBusy else { return }
             cardImporter.cancel()
@@ -1246,6 +1243,12 @@ struct CharacterStudioSheet: View {
         importedEmbeddedLore = []
         importedLoreName = ""
         includeImportedLoreOnSave = true
+    }
+
+    private func invalidateCardRoute() {
+        guard cardImporter.isBusy else { return }
+        cardImporter.cancel()
+        cardImportError = "账号或渠道已变更，请重新选择角色卡。"
     }
 
     private var cardEditorState: CharacterCardImporter.EditorState {

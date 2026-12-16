@@ -21,7 +21,20 @@ struct OnboardingScreenView: View {
     @State private var protocolDraft: ApiProtocol = .anthropic
     @State private var baseUrlDraft: String = "https://api.deepseek.com"
     @State private var modelDraft: String = "deepseek-flash"
-    @State private var keyDraft = ""
+    @State private var providerKey: ProviderKeyDraft?
+    @State private var keyVerification: Task<Void, Never>?
+
+    private var keyDraft: String {
+        providerKey?.text(api: protocolDraft, baseURL: baseUrlDraft, generation: settings.providerGeneration) ?? ""
+    }
+
+    private var keyField: Binding<String> {
+        Binding(get: { keyDraft }, set: {
+            providerKey = ProviderKeyDraft($0, api: protocolDraft, baseURL: baseUrlDraft,
+                                           generation: settings.providerGeneration)
+        })
+    }
+
     @State private var verifying = false
     @State private var errorText: String?
     @State private var showDeepSeekAuth = false
@@ -112,6 +125,7 @@ struct OnboardingScreenView: View {
                                 }
                             }
                             if step == .home {
+                                savedChannelButtons
                                 Button {
                                     errorText = nil
                                     withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
@@ -147,7 +161,7 @@ struct OnboardingScreenView: View {
                                     protocolDraft = .anthropic
                                     baseUrlDraft = "https://api.deepseek.com"
                                     modelDraft = "deepseek-flash"
-                                    keyDraft = settings.apiKey
+                                    providerKey = ProviderKeyDraft(saved: settings)
                                     errorText = nil
                                     withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
                                         step = .deepseekKey
@@ -167,7 +181,7 @@ struct OnboardingScreenView: View {
                                     protocolDraft = settings.apiProtocol
                                     baseUrlDraft = settings.apiBaseUrl
                                     modelDraft = settings.apiModel
-                                    keyDraft = settings.apiKey
+                                    providerKey = ProviderKeyDraft(saved: settings)
                                     errorText = nil
                                     withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
                                         step = .thirdParty
@@ -248,7 +262,7 @@ struct OnboardingScreenView: View {
                                     inputField(
                                         label: "API Key",
                                         placeholder: "请输入 API Key",
-                                        text: $keyDraft,
+                                        text: keyField,
                                         secure: true
                                     )
 
@@ -259,7 +273,8 @@ struct OnboardingScreenView: View {
                                     }
 
                                     Button {
-                                        Task { await verifyAndContinue() }
+                                        keyVerification?.cancel()
+                                        keyVerification = Task { await verifyAndContinue() }
                                     } label: {
                                         HStack(spacing: 8) {
                                             if verifying {
@@ -322,6 +337,8 @@ struct OnboardingScreenView: View {
                 }
             }
         }
+        .onDisappear { keyVerification?.cancel() }
+        .nuwaOnChange(of: step) { _ in keyVerification?.cancel() }
         .sheet(isPresented: $showDeepSeekAuth) {
             DeepSeekAuthSheet { token, accountLabel, error in
                 showDeepSeekAuth = false
@@ -393,6 +410,26 @@ struct OnboardingScreenView: View {
     }
 
     @ViewBuilder
+    private var savedChannelButtons: some View {
+        ForEach(settings.savedChannels, id: \.rawValue) { mode in
+            Button {
+                errorText = nil
+                _ = settings.selectSavedChannel(mode)
+            } label: {
+                Text(settings.savedChannelLabel(mode))
+                    .font(NuwaFont.controlMedium(fontScale))
+                    .foregroundStyle(Color.nuwaBrandText)
+                    .frame(maxWidth: .infinity)
+                    .frame(minHeight: max(44, 30 + 14 * fontScale))
+                    .nuwaGlass(in: Capsule(), interactive: true)
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.97))
+            .accessibilityIdentifier("nuwa.onboarding.saved.\(mode.rawValue)")
+        }
+    }
+
+    @ViewBuilder
     private func inputField(label: String, placeholder: String, text: Binding<String>, secure: Bool) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             Text(label)
@@ -415,6 +452,7 @@ struct OnboardingScreenView: View {
     }
 
     private func verifyAndContinue() async {
+        guard !Task.isCancelled else { return }
         let trimmed = keyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             errorText = "请输入 API Key"

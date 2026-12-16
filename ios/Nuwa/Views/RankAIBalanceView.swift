@@ -21,6 +21,7 @@ private enum RankAIPdfRange: String, CaseIterable, Identifiable {
 /// Native in-app RankAI balance, subscriptions, journal, invocations, model pricing & PDF statement center (iOS 15.0+).
 struct RankAIBalanceView: View {
     @ObservedObject var settings: SettingsStore
+    let accountGeneration: UUID
     let cardBg: Color
     var onToast: (String) -> Void = { _ in }
 
@@ -948,13 +949,21 @@ struct RankAIBalanceView: View {
         return s
     }
 
+    // Button tasks may begin after SwiftUI has replaced the screen. Bind the
+    // intent to the account that was displayed, including before any side effect.
+    private var canUseAccount: Bool {
+        !Task.isCancelled && settings.isRankChordSignedIn && settings.rankChordGeneration == accountGeneration
+    }
+
     private func loadWallet() async {
+        guard canUseAccount else { return }
         walletLoading = true
         walletError = nil
         do {
             let loaded = try await RankAIBalanceService.fetchWallet(settings: settings)
+            guard canUseAccount else { return }
             wallet = loaded
-            Task { await settings.refreshBalance(force: false) }
+            if settings.isUsingRankAIFree { await settings.refreshBalance(force: false) }
         } catch {
             walletError = error.localizedDescription
         }
@@ -962,10 +971,12 @@ struct RankAIBalanceView: View {
     }
 
     private func triggerCheckin() async {
+        guard canUseAccount else { return }
         guard !checkingIn else { return }
         checkingIn = true
         let toast = await RankChordAccountService.runDailyCheckin(settings: settings, force: true)
         checkingIn = false
+        guard canUseAccount else { return }
         checkedInToday = true
         if let toast {
             onToast(toast)
@@ -976,6 +987,7 @@ struct RankAIBalanceView: View {
     }
 
     private func exportPdf(destination: ExportDestination) async {
+        guard canUseAccount else { return }
         guard !pdfBusy else { return }
         pdfBusy = true
         defer { pdfBusy = false }
@@ -1003,6 +1015,10 @@ struct RankAIBalanceView: View {
                 fileName: fileName,
                 settings: settings
             )
+            guard canUseAccount else {
+                try? FileManager.default.removeItem(at: url)
+                return
+            }
             ExportPresenter.present(fileURL: url, destination: destination) { completed in
                 Task.detached(priority: .utility) {
                     try? FileManager.default.removeItem(at: url)
@@ -1012,11 +1028,13 @@ struct RankAIBalanceView: View {
                 }
             }
         } catch {
+            guard canUseAccount else { return }
             onToast(isEn ? "Export failed: \(error.localizedDescription)" : "导出失败：\(error.localizedDescription)")
         }
     }
 
     private func loadSubscriptions() async {
+        guard canUseAccount else { return }
         subsLoading = true
         subsError = nil
         do {
@@ -1028,11 +1046,13 @@ struct RankAIBalanceView: View {
     }
 
     private func redeemCodeAction() async {
+        guard canUseAccount else { return }
         let code = redeemCode.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !code.isEmpty, !redeeming else { return }
         redeeming = true
         do {
             let res = try await RankAIBalanceService.redeemSubscription(code: code, settings: settings)
+            guard canUseAccount else { return }
             redeemCode = ""
             onToast(res.replayed
                 ? (isEn ? "This code was already activated" : "该激活码此前已在当前账号生效")
@@ -1040,12 +1060,14 @@ struct RankAIBalanceView: View {
             await loadSubscriptions()
             await loadWallet()
         } catch {
+            guard canUseAccount else { return }
             onToast(error.localizedDescription)
         }
         redeeming = false
     }
 
     private func toggleOverage(_ next: Bool) async {
+        guard canUseAccount else { return }
         guard !togglingOverage else { return }
         togglingOverage = true
         do {
@@ -1053,15 +1075,18 @@ struct RankAIBalanceView: View {
                 planAllowOverage: next,
                 settings: settings
             )
+            guard canUseAccount else { return }
             wallet?.planAllowOverage = confirmed
             onToast(isEn ? "Overage setting updated" : "超额顺延设置已更新")
         } catch {
+            guard canUseAccount else { return }
             onToast(error.localizedDescription)
         }
         togglingOverage = false
     }
 
     private func loadJournal() async {
+        guard canUseAccount else { return }
         journalLoading = true
         journalError = nil
         do {
@@ -1073,6 +1098,7 @@ struct RankAIBalanceView: View {
     }
 
     private func loadInvocations() async {
+        guard canUseAccount else { return }
         invLoading = true
         invError = nil
         do {
@@ -1087,6 +1113,7 @@ struct RankAIBalanceView: View {
     }
 
     private func loadMoreInvocations() async {
+        guard canUseAccount else { return }
         guard let cursor = invNextCursor, !invLoadingMore else { return }
         invLoadingMore = true
         do {
@@ -1094,12 +1121,14 @@ struct RankAIBalanceView: View {
             invItems = (invItems ?? []) + page.items
             invNextCursor = page.nextCursor
         } catch {
+            guard canUseAccount else { return }
             onToast(error.localizedDescription)
         }
         invLoadingMore = false
     }
 
     private func loadPrices() async {
+        guard canUseAccount else { return }
         pricesLoading = true
         pricesError = nil
         do {

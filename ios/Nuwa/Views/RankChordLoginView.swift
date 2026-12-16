@@ -63,6 +63,7 @@ struct RankChordAuthFormView: View {
     @State private var cooldown = 0
     @State private var sendingCode = false
     @State private var submitting = false
+    @State private var loginTask: Task<Void, Never>?
     @State private var errorText: String?
 
     @State private var mfaChallenge: RankChordMfaChallenge?
@@ -90,6 +91,10 @@ struct RankChordAuthFormView: View {
                 legalFooter
             }
         }
+        .onDisappear { loginTask?.cancel() }
+        .nuwaOnChange(of: tab) { _ in loginTask?.cancel() }
+        .nuwaOnChange(of: settings.providerGeneration) { _ in invalidateLogin() }
+        .nuwaOnChange(of: settings.rankChordGeneration) { _ in invalidateLogin() }
         .task(id: hasActiveCooldown) {
             guard hasActiveCooldown else { return }
             while !Task.isCancelled && (cooldown > 0 || mfaCooldown > 0) {
@@ -179,7 +184,8 @@ struct RankChordAuthFormView: View {
 
             let disabled = submitting || !email.trimmingCharacters(in: .whitespacesAndNewlines).contains("@") || otpCode.count < 6
             Button {
-                Task { await submitEmailLogin() }
+                loginTask?.cancel()
+                loginTask = Task { await submitEmailLogin() }
             } label: {
                 HStack(spacing: 8) {
                     if submitting { ProgressView().tint(.white).controlSize(.small) }
@@ -224,7 +230,8 @@ struct RankChordAuthFormView: View {
 
             let disabled = submitting || identifier.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || password.isEmpty
             Button {
-                Task { await submitPasswordLogin() }
+                loginTask?.cancel()
+                loginTask = Task { await submitPasswordLogin() }
             } label: {
                 HStack(spacing: 8) {
                     if submitting { ProgressView().tint(.white).controlSize(.small) }
@@ -323,7 +330,8 @@ struct RankChordAuthFormView: View {
 
             let disabled = submitting || mfaCode.count < 6
             Button {
-                Task { await submitMfa(token: challenge.mfaToken) }
+                loginTask?.cancel()
+                loginTask = Task { await submitMfa(token: challenge.mfaToken) }
             } label: {
                 HStack(spacing: 8) {
                     if submitting { ProgressView().tint(.white).controlSize(.small) }
@@ -374,6 +382,13 @@ struct RankChordAuthFormView: View {
         } catch {
             errorText = error.localizedDescription
         }
+    }
+
+    private func invalidateLogin() {
+        loginTask?.cancel()
+        mfaChallenge = nil
+        mfaCode = ""
+        mfaCooldown = 0
     }
 
     private func submitEmailLogin() async {
