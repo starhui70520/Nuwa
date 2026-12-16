@@ -28,6 +28,12 @@ def matrix(mode):
             ("aruba", "30", "moto e20", "pairs"),
             ("a10", "29", "Galaxy A10", "pairs"),
         ]
+    elif mode == "android-backup":
+        devices = [
+            ("shiba", "34", "Pixel 8", "pairs"),
+            ("aruba", "30", "moto e20", "pairs"),
+            ("F01L", "27", "F-01L", "archive"),
+        ]
     elif mode == "android-compat":
         devices = [
             ("RMX3231", "30", "RMX3231", "pairs"),
@@ -133,6 +139,12 @@ def inspect_previous_job(job):
         raise ValueError("This test job did not publish a test result XML file")
 
 
+def required_stages():
+    if os.environ.get("ROUND_TRIP") == "true":
+        return STAGES | {"exportChecked", "restoreReady", "restoreCommitted", "restored"}
+    return STAGES
+
+
 def collect(path):
     # One invocation = one device and one attempt. Never read unrelated result directories.
     match = BROWSER.search(Path(path).read_text(errors="replace"))
@@ -165,15 +177,16 @@ def collect(path):
         for record in sources:
             if record not in records:
                 records.append(record)
-        if passed and STAGES <= {x["stage"] for x in records}:
+        if passed and required_stages() <= {x["stage"] for x in records}:
             break
     return records, passed[:1]
 
 
 def validate(records, passed):
     seen = {row["stage"] for row in records}
-    if not passed or STAGES - seen:
-        raise RuntimeError(f"Missing passing target or measurements: passed={bool(passed)}, missing={STAGES - seen}")
+    missing = required_stages() - seen
+    if not passed or missing:
+        raise RuntimeError(f"Missing passing target or measurements: passed={bool(passed)}, missing={missing}")
     results = {}
     for row in records:
         results.setdefault(row["stage"], {}).update(row)
@@ -192,6 +205,19 @@ def validate(records, passed):
         "uiJump": {"messages": "2" if dense else "100", "target": "a1-1" if dense else "a1-50"},
         **{stage: {"n": "24"} for stage in ("rare", "hot", "detail")},
     }
+    if os.environ.get("ROUND_TRIP") == "true":
+        required.update({
+            "exportChecked": {"sessions": "300000", "dense": str(dense).lower()},
+            "restoreReady": {"count": "300000", "shape": shape},
+            "restoreCommitted": {"shape": shape},
+            "restored": {"sessions": "300000", "messages": "600000" if dense else "300000", "shape": shape},
+        })
+        for stage, fields in {
+            "exportChecked": ("bytes", "exportMs", "checkMs", "heapHighKiB", "pssKiB"),
+            "restored": ("prepareMs", "commitMs", "checkMs", "heapHighKiB", "pssKiB"),
+        }.items():
+            if any(int(results[stage][k]) <= 0 for k in fields):
+                raise RuntimeError(f"Missing archive timings in {stage}")
     misses = [r for r in records if r["stage"] == "nearMiss"]
     if ({r.get("kind") for r in misses} != {"title", "body"}
             or any(r.get("reads") != "0" or r.get("canceled") != "false" or int(r["ms"]) < 0 for r in misses)):

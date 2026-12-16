@@ -9,6 +9,7 @@ import com.rankchord.nuwa.nativeapp.data.ChatDatabase
 import com.rankchord.nuwa.nativeapp.data.HistoryImportWriter
 import com.rankchord.nuwa.nativeapp.data.SearchJournal
 import com.rankchord.nuwa.nativeapp.model.ChatSession
+import com.rankchord.nuwa.nativeapp.service.ArchiveSessionIdentity
 import com.rankchord.nuwa.nativeapp.service.AttachmentStore
 import com.rankchord.nuwa.nativeapp.service.DeepSeekArchiveCodec
 import com.rankchord.nuwa.nativeapp.service.HistoryImportSource
@@ -42,8 +43,13 @@ class LargeHistoryRestoreTest {
     }
 
     @Test
-    fun restoreAndReadEverySession() = runBlocking {
-        assumeTrue(app.packageName == "com.rankchord.nuwa.scalelab" && args.getString("phase") == "restore")
+    fun restoreAndReadEverySession() {
+        assumeTrue(args.getString("phase") == "restore")
+        checkRestore()
+    }
+
+    internal fun checkRestore() = runBlocking {
+        check(app.packageName == "com.rankchord.nuwa.scalelab")
         require(size in 10_000..500_000 && size % 1_000 == 0)
         require(crossPlatform || shape == "archive" || shape == "pairs")
         val archive = File(app.filesDir, "scale-roundtrip.zip")
@@ -73,6 +79,7 @@ class LargeHistoryRestoreTest {
                 assertEquals(0, chat.prepareCatalog())
                 HistoryImportSource.withFile(archive, app.cacheDir, AttachmentStore(app), { _, _ -> }) { source ->
                     assertEquals(size, source.count)
+                    if (shape == "legacy") assertTrue(source.note?.contains("索引为空") == true)
                     prepared = now
                     report("stage=restoreReady count=$size shape=$shape ms=" + (prepared - start))
                     var next = prepared + 30_000
@@ -103,13 +110,33 @@ class LargeHistoryRestoreTest {
                 assertTrue(sql.isDatabaseIntegrityOk)
                 verifyBodies(chat)
             }
+            val verified = now
+            if (args.getString("repeat") == "true") {
+                ChatDatabase(app, name).use { chat ->
+                    assertEquals(size, chat.prepareCatalog())
+                    val sql = chat.readableDatabase
+                    fun sequence() = sql.compileStatement("SELECT max(seq) FROM " + SearchJournal.TABLE)
+                        .use { it.simpleQueryForLong() }
+                    val before = sequence()
+                    HistoryImportSource.withFile(archive, app.cacheDir, AttachmentStore(app), { _, _ -> }) { source ->
+                        HistoryImportWriter(chat).write(source, null, emptySet(), checkCurrent = {}) { result ->
+                            assertEquals(size, result.outcome.skippedCount)
+                            assertEquals(0, result.outcome.totalChanged)
+                        }
+                    }
+                    assertEquals(before, sequence())
+                    assertEquals(size, chat.catalog.count())
+                    assertTrue(sql.isDatabaseIntegrityOk)
+                    report("stage=restoreRepeated shape=$shape skipped=$size changes=0 ms=" + (now - verified))
+                }
+            }
             monitor.cancel()
             monitor.join()
             assertEquals(if (shape == "archive") size else size * 2, messages)
             assertTrue(app.cacheDir.listFiles().orEmpty().none { it.name.startsWith("nuwa-zip-directory-") })
             report("stage=restored shape=$shape sessions=$size messages=$messages detectMs=" + (detected - start) +
                 " prepareMs=" + (prepared - detected) + " commitMs=" + (committed - prepared) +
-                " checkMs=" + (now - committed) + " heapHighKiB=" + peak / 1024 + " pssKiB=$pss")
+                " checkMs=" + (verified - committed) + " heapHighKiB=" + peak / 1024 + " pssKiB=$pss")
         } finally {
             monitor.cancel()
             app.deleteDatabase(name)
@@ -155,6 +182,7 @@ class LargeHistoryRestoreTest {
 
     private fun verifyAndroid(session: ChatSession): Int {
         val n = session.title.substringAfterLast('第').substringBefore(' ').toInt()
+        check(session.id == ArchiveSessionIdentity.fromExternal("scale-$n"))
         val prefix = if (n == 41) "青鸟藏书" else "目录"
         check(session.title == "$prefix 第$n 卷" && session.isPinned == (n % 16_777 == 0))
         val rounds = when {

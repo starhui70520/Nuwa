@@ -100,6 +100,7 @@ import com.rankchord.nuwa.nativeapp.service.CompactionTarget
 import com.rankchord.nuwa.nativeapp.service.ContextCompaction
 import com.rankchord.nuwa.nativeapp.service.ContextRound
 import com.rankchord.nuwa.nativeapp.service.ContextStats
+import com.rankchord.nuwa.nativeapp.service.ArchiveOutput
 import com.rankchord.nuwa.nativeapp.service.DeepSeekArchiveCodec
 import com.rankchord.nuwa.nativeapp.service.LegacyMigrationProgress
 import com.rankchord.nuwa.nativeapp.service.LegacyWebViewMigrator
@@ -639,7 +640,13 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 persistence.enqueueCheckpoint(snap, expectedCommitSeq = baseSeq)
             }
         }
-        persistence.flush(blocking = blocking, truncateWal = false)
+        // The writer keeps its own job. Do not park the main thread behind a long restore.
+        val onUi = android.os.Looper.myLooper() == android.os.Looper.getMainLooper()
+        persistence.flush(
+            blocking = blocking && _uiState.value.importProgress?.stage != "saving",
+            truncateWal = false,
+            timeoutMs = if (onUi) 350L else 4_500L,
+        )
     }
 
     init {
@@ -3591,9 +3598,16 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     suspend fun exportSessionsToTempZip(sessionIds: Set<String>? = null): Pair<String, File> = withContext(Dispatchers.IO) {
-        // Guarantee all in-flight turns & checkpoints hit SQLite before building the backup archive
-        persistence.flush(blocking = true, truncateWal = false)
-        check(!persistence.hasPendingOrFailedWrites()) { "仍有未保存的对话，请先完成保存再导出" }
+        val exportContext = kotlin.coroutines.coroutineContext
+        val revision = persistence.runSerializedRead {
+            check(!persistence.hasPendingOrFailedWrites()) { "仍有未保存的对话，请先完成保存再导出" }
+            catalogChange
+        }
+        fun checkSource() {
+            exportContext.ensureActive()
+            check(catalogChange == revision && !persistence.hasPendingOrFailedWrites() &&
+                _uiState.value.importProgress?.stage != "saving") { "导出期间历史记录发生变化，请重试" }
+        }
         val active = _uiState.value.activeSession
         val selected = sessionIds?.let { sortSummaries(db.catalog.find(it)) }
         val count = selected?.size ?: db.catalog.count()
@@ -3608,18 +3622,18 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
         val dir = File(appContext.cacheDir, "exports").apply { mkdirs() }
         val outFile = File(dir, fileName)
-        var summary = com.rankchord.nuwa.nativeapp.service.ArchiveExportSummary()
-        writeFileAtomically(outFile) { fos ->
-            summary = DeepSeekArchiveCodec.exportSessionsToZipStream(
+        val summary = ArchiveOutput.publish(outFile, ::checkSource) { fos ->
+            val source = db.exportSessions(targets, persistence::peekLatestSession).onEachIndexed { index, _ ->
+                if (index % 128 == 0) checkSource()
+            }
+            DeepSeekArchiveCodec.exportSessionsToZipStream(
                 output = fos,
-                sessions = db.exportSessions(targets, persistence::peekLatestSession).asIterable(),
+                sessions = source.asIterable(),
                 attachmentStore = attachmentStore,
                 cacheDirectory = appContext.cacheDir,
-            )
-        }
-        if (summary.exportedSessions <= 0 || !DeepSeekArchiveCodec.verifyZipArchiveIntegrity(outFile)) {
-            runCatching { outFile.delete() }
-            throw IllegalStateException("导出文件校验失败，请检查设备剩余存储空间后重试")
+            ).also { result ->
+                check(result.exportedSessions + result.skippedSessions == count) { "导出期间对话数量变化，请重试" }
+            }
         }
         if (summary.skippedSessions > 0 || summary.skippedAttachments > 0) {
             withContext(Dispatchers.Main) {
@@ -3646,14 +3660,11 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             val subset = DeepSeekArchiveCodec.exportSelectedRoundsToSession(session, rounds)
             val name = DeepSeekArchiveCodec.singleSessionFileName(subset.title)
             val f = File(dir, name)
-            writeFileAtomically(f) { fos ->
+            val exportContext = kotlin.coroutines.coroutineContext
+            ArchiveOutput.publish(f, { exportContext.ensureActive() }) { fos ->
                 DeepSeekArchiveCodec.exportSessionsToZipStream(
                     fos, listOf(subset), attachmentStore, cacheDirectory = appContext.cacheDir,
                 )
-            }
-            if (!DeepSeekArchiveCodec.verifyZipArchiveIntegrity(f)) {
-                runCatching { f.delete() }
-                throw IllegalStateException("导出备份包校验失败，请检查存储空间后重试")
             }
             name to f
         }

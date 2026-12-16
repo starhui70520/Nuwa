@@ -366,6 +366,15 @@ class LargeHistoryDeviceTest {
         if (phase == "all") {
             verifyNearMiss()
             if (args.getString("runUi") == "true") LargeHistoryUiTest().exercise()
+            if (args.getString("roundTrip") == "true") {
+                val archive = java.io.File(app.filesDir, "scale-roundtrip.zip")
+                try {
+                    LargeHistoryExportTest().checkExport(retain = true)
+                    LargeHistoryRestoreTest().checkRestore()
+                } finally {
+                    archive.delete()
+                }
+            }
         }
     }
 }

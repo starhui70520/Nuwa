@@ -127,8 +127,13 @@ class LargeHistoryExportTest {
     }
 
     @Test
-    fun verifyFullExportOnDisk() = runBlocking {
-        assumeTrue(app.packageName == "com.rankchord.nuwa.scalelab" && args.getString("phase") == "export")
+    fun verifyFullExportOnDisk() {
+        assumeTrue(args.getString("phase") == "export")
+        checkExport(args.getString("retain") == "true")
+    }
+
+    internal fun checkExport(retain: Boolean) = runBlocking {
+        check(app.packageName == "com.rankchord.nuwa.scalelab")
         val store = ViewModelStore()
         lateinit var model: ChatViewModel
         runner.runOnMainSync {
@@ -168,7 +173,7 @@ class LargeHistoryExportTest {
                 report("stage=exportChecked sessions=$size dense=$dense bytes=" + file.length() +
                     " exportMs=" + (written - exportStart) + " checkMs=" + (verified - written) +
                     " heapHighKiB=" + high / 1024 + " pssKiB=$peakPss")
-                if (args.getString("retain") == "true") {
+                if (retain) {
                     check(file.renameTo(File(app.filesDir, "scale-roundtrip.zip")))
                 }
             } finally {

@@ -255,30 +255,18 @@ class SessionPersistenceCoordinator(
             walDirty.get()
         if (!needsWork) return
 
-        if (blocking) {
-            runBlocking {
-                withTimeoutOrNull(timeoutMs) {
-                    withContext(writerDispatcher) {
-                        requeueRetriesIntoPending()
-                        drainPendingNow()
-                        if (walDirty.compareAndSet(true, false)) {
-                            runCatching { checkpointWal(truncateWal) }.onFailure {
-                                walDirty.set(true)
-                            }
-                        }
-                    }
-                }
+        // Queue the work in the writer's scope. A timeout around withContext(writerDispatcher)
+        // still waits for that child to leave a stalled disk call or a long import transaction.
+        // Only the caller's wait is bounded here. Its deadline never cancels queued writes.
+        val checkpoint = scope.launch {
+            requeueRetriesIntoPending()
+            drainPendingNow()
+            if (walDirty.compareAndSet(true, false)) {
+                runCatching { checkpointWal(truncateWal) }.onFailure { walDirty.set(true) }
             }
-        } else {
-            scope.launch {
-                requeueRetriesIntoPending()
-                drainPendingNow()
-                if (walDirty.compareAndSet(true, false)) {
-                    runCatching { checkpointWal(truncateWal) }.onFailure {
-                        walDirty.set(true)
-                    }
-                }
-            }
+        }
+        if (blocking && timeoutMs > 0) {
+            runBlocking { withTimeoutOrNull(timeoutMs) { checkpoint.join() } }
         }
     }
 

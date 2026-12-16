@@ -126,11 +126,17 @@ class HistoryImportWriterDeviceTest {
         assertEquals(132, store.catalog.count())
     }
 
-    private fun zip(rows: Int = 270, damage: Boolean = false, attach: Boolean = true): File {
+    private fun zip(
+        rows: Int = 270,
+        damage: Boolean = false,
+        attach: Boolean = true,
+        index: String? = null,
+        lastId: String? = null,
+    ): File {
         val archive = File(sandbox, "sample.zip")
         // The production reader orders by path, not by the integer or ZIP insertion order.
         val last = (1..rows).maxBy { "scale-$it.json" }
-        val finalBody = """{"id":"scale-$last","title":"last $rows","messages":[]}"""
+        val finalBody = """{"id":"${lastId ?: "scale-$last"}","title":"last $rows","messages":[]}"""
         ZipOutputStream(archive.outputStream().buffered()).use { output ->
             fun entry(name: String, data: ByteArray) {
                 output.putNextEntry(ZipEntry(name).apply {
@@ -143,6 +149,7 @@ class HistoryImportWriterDeviceTest {
                 output.closeEntry()
             }
             entry("manifest.json", """{"export_format_version":3}""".toByteArray())
+            if (index != null) entry("chat_session_index.json", index.toByteArray())
             val files = """{"type":"FILE","files":[{"file_name":"a.jpg","is_image":true,"export_path":"$imageEntry"}]}"""
             for (n in 1..rows) {
                 val messages = if (n == 10) """{"id":1,"role":"USER","fragments":[$files]}""" else ""
@@ -167,6 +174,24 @@ class HistoryImportWriterDeviceTest {
         var result: ImportedHistory? = null
         HistoryImportSource.withFile(archive, sandbox, images, { _, _ -> }) { result = write(it, check = check) }
         checkNotNull(result)
+    }
+
+    @Test
+    fun emptyLegacyIndexIsRecoverableOnlyAfterBodyChecksAndPartialIndexesAreRejected() {
+        fun index(rows: Int = 270, last: Int = rows, expected: Int = 1) =
+            (1..rows).joinToString(",", "[", "]") { n ->
+                """{"id":"scale-${if (n == rows) last else n}","message_count":${if (n == 10) expected else 0}}"""
+            }
+        for (invalid in listOf(index(269), index(last = 1), index(last = 999), index(expected = 0), "[", "null")) {
+            assertTrue(runCatching { fromZip(zip(index = invalid)) }.isFailure)
+            verifyEmpty()
+        }
+        assertTrue(runCatching { fromZip(zip(index = "[]", damage = true)) }.isFailure)
+        verifyEmpty()
+        assertTrue(runCatching { fromZip(zip(index = "[]", lastId = "foreign")) }.isFailure)
+        verifyEmpty()
+        assertEquals(270, fromZip(zip(index = "[]")).outcome.addedCount)
+        assertEquals(270, fromZip(zip(index = index())).outcome.skippedCount)
     }
 
     @Test

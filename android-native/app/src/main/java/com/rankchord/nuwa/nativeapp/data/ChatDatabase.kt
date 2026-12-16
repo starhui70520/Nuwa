@@ -277,7 +277,7 @@ class ChatDatabase(
         pending: (String) -> ChatSession?,
     ): Sequence<ChatSession> = sequence {
         for (page in records.chunked(EXPORT_PAGE_ROWS)) {
-            val bodies = smallExportPayloads(page)
+            val bodies = smallPayloads(page)
             for (record in page) {
                 if (record.hasLoadedMessages) {
                     yield(record)
@@ -296,8 +296,19 @@ class ChatDatabase(
         }
     }
 
-    /** At most 512 KiB of UTF-8 JSON per page. Oversized rows use the original safe reader. */
-    private fun smallExportPayloads(page: List<ChatSession>): MutableMap<String, String> {
+    /** Existing records are decoded only if needed. One 128-row import batch can cache at most 1 MiB. */
+    internal fun importLoader(page: List<ChatSession>): (ChatSession) -> ChatSession {
+        require(page.size <= 128)
+        val bodies = smallPayloads(page)
+        return { meta ->
+            val raw = bodies.remove(meta.id)
+            val session = if (raw != null) decodeStoredSession(meta.id, raw) else loadSession(meta.id)
+            session?.applyMetadataFrom(meta) ?: error("本地对话正文读取失败，已取消合并，原记录未改动")
+        }
+    }
+
+    /** At most 512 KiB of UTF-8 JSON per export page. Oversized rows use the original safe reader. */
+    private fun smallPayloads(page: List<ChatSession>): MutableMap<String, String> {
         val ids = page.mapNotNull { if (it.hasLoadedMessages) null else it.id }
         val result = HashMap<String, String>(ids.size * 2)
         if (ids.isEmpty()) return result
@@ -355,7 +366,10 @@ class ChatDatabase(
     private fun hasSessionRow(db: SQLiteDatabase, id: String): Boolean =
         db.rawQuery("SELECT 1 FROM sessions WHERE id = ? LIMIT 1", arrayOf(id)).use { it.moveToFirst() }
 
-    private fun saveSingleSessionInTx(db: SQLiteDatabase, session: ChatSession): ChatSession? {
+    private fun saveSingleSessionInTx(
+        db: SQLiteDatabase, session: ChatSession, mustBeNew: Boolean = false,
+    ): ChatSession? {
+        if (mustBeNew) require(session.hasLoadedMessages) { "导入记录缺少正文" }
         val resolved = if (session.hasLoadedMessages) {
             session
         } else {
@@ -385,8 +399,18 @@ class ChatDatabase(
             put("updated_at", resolved.updatedAt)
             put("payload_json", encodeSession(resolved))
         }
-        check(db.insertWithOnConflict("sessions", null, values, SQLiteDatabase.CONFLICT_REPLACE) != -1L) {
-            "Failed to write session body"
+        if (mustBeNew) {
+            // Let the primary key enforce insert-only semantics. No per-item SELECT or overwrite
+            // of a payload whose catalog row is absent or corrupt.
+            try {
+                check(db.insertOrThrow("sessions", null, values) != -1L)
+            } catch (conflict: android.database.sqlite.SQLiteConstraintException) {
+                throw IllegalStateException("本地已有同 ID 对话，已取消导入，请重新加载后再合并", conflict)
+            }
+        } else {
+            check(db.insertWithOnConflict("sessions", null, values, SQLiteDatabase.CONFLICT_REPLACE) != -1L) {
+                "Failed to write session body"
+            }
         }
         upsertCatalogRow(db, resolved)
         return resolved
@@ -431,12 +455,10 @@ class ChatDatabase(
         val committed = if (updateLegacySearchIndex) ArrayList<ChatSession>(sessions.size) else null
         db.transaction(exclusive = false) {
             for (session in sessions) {
-                if (session.id in mustBeNew) {
-                    check(!hasSessionRow(db, session.id)) { "本地已有同 ID 对话，已取消导入，请重新加载后再合并" }
-                } else if (!session.hasLoadedMessages) {
+                if (!session.hasLoadedMessages) {
                     check(hasSessionRow(db, session.id)) { "对话已不存在，已取消批量操作" }
                 }
-                saveSingleSessionInTx(db, session)?.let { committed?.add(it) }
+                saveSingleSessionInTx(db, session, session.id in mustBeNew)?.let { committed?.add(it) }
             }
         }
         if (committed != null && committed.isNotEmpty()) {

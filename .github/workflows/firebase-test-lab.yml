@@ -14,6 +14,7 @@ on:
           - device-catalog
           - android-scale
           - android-compat
+          - android-backup
           - android-diagnostics
           - ios-recollect
       ios_job_id:
@@ -134,7 +135,7 @@ jobs:
         run: python3 .github/scripts/firebase-history.py --inspect "$ANDROID_JOB"
 
   android-scale-build:
-    if: inputs.run_mode == 'android-scale' || inputs.run_mode == 'android-compat'
+    if: inputs.run_mode == 'android-scale' || inputs.run_mode == 'android-compat' || inputs.run_mode == 'android-backup'
     name: Build and test isolated Android history fixture
     outputs:
       devices: ${{ steps.matrix.outputs.devices }}
@@ -178,7 +179,7 @@ jobs:
           retention-days: 1
 
   android-scale:
-    if: inputs.run_mode == 'android-scale' || inputs.run_mode == 'android-compat'
+    if: inputs.run_mode == 'android-scale' || inputs.run_mode == 'android-compat' || inputs.run_mode == 'android-backup'
     needs: android-scale-build
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -189,6 +190,7 @@ jobs:
     name: 'Android 300k / ${{ matrix.name }} / API ${{ matrix.api }} / ${{ matrix.shape }}'
     env:
       SHAPE: ${{ matrix.shape }}
+      ROUND_TRIP: ${{ inputs.run_mode == 'android-backup' }}
       DEVICE_ID: ${{ matrix.id }}
       DEVICE_API: ${{ matrix.api }}
       LAB_TIMEOUT: ${{ inputs.timeout || '40m' }}
@@ -215,11 +217,11 @@ jobs:
           # Video post-processing on the 128 MiB heap device repeatedly failed after
           # instrumentation had passed. Keep device metrics and strict XML checks.
           media=()
-          if [[ "$DEVICE_ID" == "aruba" ]]; then media+=(--no-record-video); fi
+          if [[ "$DEVICE_ID" == "aruba" || "$ROUND_TRIP" == "true" ]]; then media+=(--no-record-video); fi
           gcloud firebase test android run "${media[@]}" --project nuwa-app --type instrumentation \
             --app packages/app.apk --test packages/tests.apk \
             --test-targets "class com.rankchord.nuwa.nativeapp.LargeHistoryDeviceTest" \
-            --environment-variables "sessions=300000,samples=24,phase=all,shape=$SHAPE,runUi=true" \
+            --environment-variables "sessions=300000,samples=24,phase=all,shape=$SHAPE,runUi=true,roundTrip=$ROUND_TRIP" \
             --device "model=$DEVICE_ID,version=$DEVICE_API,locale=zh_CN,orientation=portrait" \
             --timeout="$LAB_TIMEOUT" --results-dir="$RESULT_DIR" 2>&1 | tee "$RUNNER_TEMP/android-ftl.log"
       - name: Require real test execution, full row counts and all measurements

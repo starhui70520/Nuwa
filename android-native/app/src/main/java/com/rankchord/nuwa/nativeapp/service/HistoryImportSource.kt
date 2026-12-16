@@ -65,7 +65,7 @@ internal class HistoryImportSource(
                                         context.ensureActive()
                                         onProgress(sessions, images)
                                     }
-                                    consume(HistoryImportSource(layout.sessions, images = images, read = reader::read))
+                                    consume(HistoryImportSource(layout.sessions, reader.note, images, reader::read))
                                 }
                             } finally {
                                 SQLiteDatabase.deleteDatabase(directory)
@@ -99,18 +99,20 @@ private class LargeZipReader(
     private val db: SQLiteDatabase,
     private val store: AttachmentStore,
 ) {
+    var note: String? = null
+        private set
+
     fun prepare(progress: (Int, Int) -> Unit) {
-        layout.index?.let { verifyIndex(it) }
         var sessions = 0
         var images = 0
-        db.execSQL("CREATE TABLE entries(path TEXT PRIMARY KEY, original TEXT, local TEXT) WITHOUT ROWID")
+        db.execSQL("CREATE TABLE entries(path TEXT PRIMARY KEY, original TEXT, local TEXT, expected INTEGER) WITHOUT ROWID")
         db.transaction {
-            db.compileStatement("INSERT INTO entries VALUES(?, ?, ?)").use { put ->
+            db.compileStatement("INSERT INTO entries(path,original,local) VALUES(?, ?, ?)").use { put ->
                 for (entry in DeepSeekArchiveCodec.files(zip)) {
                     val path = entry.name.trimStart('/').removePrefix(layout.prefix)
-                    put.bindString(1, path)
                     when {
                         DeepSeekArchiveCodec.isSessionPath(path) -> {
+                            put.bindString(1, sessionKey(path.removePrefix("chat_sessions/").removeSuffix(".json")))
                             put.bindString(2, entry.name)
                             put.bindNull(3)
                             sessions++
@@ -119,6 +121,7 @@ private class LargeZipReader(
                             val bytes = DeepSeekArchiveCodec.readBoundedBytes(zip, entry, 64L * 1024 * 1024)
                             check(bytes.isNotEmpty()) { "备份中的附件为空，已取消导入" }
                             val local = store.saveImageContentAddressed(bytes, path.substringAfterLast('/'))
+                            put.bindString(1, path)
                             put.bindNull(2)
                             put.bindString(3, local)
                             images++
@@ -130,42 +133,93 @@ private class LargeZipReader(
                     if ((sessions + images) % 256 == 0) progress(sessions, images)
                 }
             }
+            // Keyset reads keep each CursorWindow small even for a 300k-entry archive.
+            db.execSQL("CREATE UNIQUE INDEX by_original ON entries(original) WHERE original IS NOT NULL")
+            layout.index?.let { verifyIndex(it) { progress(sessions, images) } }
         }
         check(sessions == layout.sessions) { "备份目录与会话数量不符，已取消导入" }
         progress(sessions, images)
     }
 
-    private fun verifyIndex(entry: ZipEntry) {
+    // Only UUIDs are case-insensitive. Legacy IDs retain case and share a namespace
+    // with real UUIDs, so also reject ambiguous aliases in an archive.
+    private fun sessionKey(id: String): String {
+        check(id.isNotBlank()) { "备份中的会话标识为空，已取消导入" }
+        return ArchiveSessionIdentity.fromExternal(id)
+    }
+
+    private fun verifyIndex(entry: ZipEntry, checkActive: () -> Unit) {
         val crc = CRC32()
         var count = 0
         CheckedInputStream(zip.getInputStream(entry), crc).use { input ->
             JsonReader(input.bufferedReader(Charsets.UTF_8)).use { json ->
                 json.beginArray()
-                while (json.hasNext()) {
-                    json.skipValue()
-                    count++
+                db.compileStatement(
+                    "UPDATE entries SET expected=? WHERE path=? AND original IS NOT NULL AND expected IS NULL",
+                ).use { mark ->
+                    while (json.hasNext()) {
+                        var id: String? = null
+                        var messages: Int? = null
+                        json.beginObject()
+                        while (json.hasNext()) {
+                            when (json.nextName()) {
+                                "id" -> {
+                                    check(id == null) { "备份中的会话标识重复，已取消导入" }
+                                    id = sessionKey(json.nextString())
+                                }
+                                "message_count" -> {
+                                    check(messages == null) { "备份消息数量重复，已取消导入" }
+                                    messages = json.nextInt().also { check(it >= 0) { "备份消息数量无效，已取消导入" } }
+                                }
+                                else -> json.skipValue()
+                            }
+                        }
+                        json.endObject()
+                        mark.bindLong(1, messages?.toLong() ?: -1)
+                        mark.bindString(2, checkNotNull(id) { "备份索引缺少会话标识，已取消导入" })
+                        check(mark.executeUpdateDelete() == 1) { "备份索引有重复或缺失的会话，已取消导入" }
+                        if (++count % 256 == 0) checkActive()
+                    }
                 }
                 json.endArray()
                 check(json.peek() == JsonToken.END_DOCUMENT)
             }
         }
-        check(count == layout.sessions && (entry.crc < 0 || crc.value == entry.crc)) {
-            "备份索引损坏或不完整，已取消导入"
+        check(entry.crc < 0 || crc.value == entry.crc) { "备份索引校验失败，已取消导入" }
+        // A legacy writer emitted a valid [] placeholder. Check each real body and
+        // its CRC against the directory. Never treat a partial list as this case.
+        if (count == 0) {
+            note = "备份索引为空，已按文件目录逐条核验并重建"
+        } else {
+            check(count == layout.sessions) { "备份索引不完整，已取消导入" }
         }
     }
 
     fun read(accept: (ChatSession) -> Unit) {
+        val timestamps = ArchiveTimestamps()
         val image: (String) -> String? = { path ->
             db.rawQuery("SELECT local FROM entries WHERE path=?", arrayOf(path)).use { c ->
                 check(c.moveToFirst() && !c.isNull(0)) { "备份缺少已引用的附件，已取消导入" }
                 c.getString(0)
             }
         }
-        db.rawQuery("SELECT original FROM entries WHERE original IS NOT NULL ORDER BY path", null).use { c ->
-            while (c.moveToNext()) {
-                val entry = checkNotNull(zip.getEntry(c.getString(0))) { "备份目录不完整，已取消导入" }
-                accept(DeepSeekArchiveCodec.readZipSession(zip, entry, image))
+        var after = ""
+        do {
+            var rows = 0
+            db.rawQuery(
+                "SELECT original, path, expected FROM entries WHERE original > ? ORDER BY original LIMIT 512",
+                arrayOf(after),
+            ).use { c ->
+                while (c.moveToNext()) {
+                    after = c.getString(0)
+                    val entry = checkNotNull(zip.getEntry(after)) { "备份目录不完整，已取消导入" }
+                    val messages = if (c.isNull(2)) -1 else c.getInt(2)
+                    val session = DeepSeekArchiveCodec.readZipSession(zip, entry, image, timestamps, messages)
+                    check(session.id == c.getString(1)) { "备份中的会话标识与目录不符，已取消导入" }
+                    accept(session)
+                    rows++
+                }
             }
-        }
+        } while (rows == 512)
     }
 }

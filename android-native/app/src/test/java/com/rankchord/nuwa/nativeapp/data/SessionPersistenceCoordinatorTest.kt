@@ -28,6 +28,36 @@ import java.util.concurrent.atomic.AtomicReference
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class SessionPersistenceCoordinatorTest {
+    @Test
+    fun lifecycleTimeoutBoundsOnlyTheWaitAndLeavesTheQueuedFlushIntact() {
+        val writer = Dispatchers.IO.limitedParallelism(1)
+        val started = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val checked = CountDownLatch(1)
+        val saves = AtomicInteger()
+        val coord = SessionPersistenceCoordinator(writer, { _, _ ->
+            started.countDown()
+            check(release.await(10, TimeUnit.SECONDS))
+            saves.incrementAndGet()
+        }, { checked.countDown() })
+        val caller = Executors.newSingleThreadExecutor()
+        try {
+            coord.enqueueCommit(makeSession("slow-writer", 1))
+            assertTrue(started.await(3, TimeUnit.SECONDS))
+            val wait = caller.submit { coord.flush(blocking = true, timeoutMs = 45L) }
+            wait.get(2, TimeUnit.SECONDS)
+            assertTrue(coord.hasPendingOrFailedWrites())
+            assertEquals(0, saves.get())
+            release.countDown()
+            assertTrue(checked.await(3, TimeUnit.SECONDS))
+            assertEquals(1, saves.get())
+            assertFalse(coord.hasPendingOrFailedWrites())
+        } finally {
+            release.countDown()
+            caller.shutdownNow()
+        }
+    }
+
     @Test fun confirmationIsScopedAndNeverAcknowledgesDeletedOrFailedSessions() = runBlocking {
         val fail = AtomicBoolean(true)
         val coordinator = SessionPersistenceCoordinator(Dispatchers.IO.limitedParallelism(1), { session, _ ->

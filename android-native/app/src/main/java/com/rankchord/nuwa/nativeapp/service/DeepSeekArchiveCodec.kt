@@ -112,32 +112,11 @@ object DeepSeekArchiveCodec {
         return "nuwa-$clean-${SimpleDateFormat("yyyy-MM-dd", Locale.US).format(now)}.zip"
     }
 
-    /**
-     * Verifies a written ZIP archive on disk is non-empty and ends with a valid ZIP EOCD signature
-     * (`0x06054b50`) within the trailing 65,557 bytes (max 64KB comment + 22B EOCD).
-     */
-    fun verifyZipArchiveIntegrity(file: File): Boolean {
-        if (!file.exists() || !file.isFile) return false
-        val len = file.length()
-        if (len < 22L) return false
-        return runCatching {
-            val tailLen = minOf(len, 65_557L).toInt()
-            val tail = ByteArray(tailLen)
-            java.io.RandomAccessFile(file, "r").use { raf ->
-                raf.seek(len - tailLen)
-                raf.readFully(tail)
-            }
-            for (i in tail.size - 22 downTo 0) {
-                if (tail[i] == 0x50.toByte() &&
-                    tail[i + 1] == 0x4B.toByte() &&
-                    tail[i + 2] == 0x05.toByte() &&
-                    tail[i + 3] == 0x06.toByte()
-                ) {
-                    return@runCatching true
-                }
-            }
-            false
-        }.getOrDefault(false)
+    fun verifyZipArchiveIntegrity(file: File): Boolean = try {
+        ArchiveOutput.verify(file)
+        true
+    } catch (_: Exception) {
+        false
     }
 
     /**
@@ -250,10 +229,14 @@ object DeepSeekArchiveCodec {
     private fun encodeArchiveSession(
         session: ChatSession, attachmentStore: AttachmentStore?, timestamp: SimpleDateFormat,
     ): ArchiveSessionEntry {
-        fun formatIso(ms: Long) = timestamp.format(Date(ms))
         val sidLower = session.id.lowercase()
-        val insertedIso = formatIso(session.createdAt)
-        val updatedIso = formatIso(session.updatedAt)
+        val insertedIso = timestamp.format(Date(session.createdAt))
+        val updatedIso = if (session.updatedAt == session.createdAt) insertedIso else timestamp.format(Date(session.updatedAt))
+        fun formatIso(ms: Long) = when (ms) {
+            session.createdAt -> insertedIso
+            session.updatedAt -> updatedIso
+            else -> timestamp.format(Date(ms))
+        }
         val (ordered, numIdById) = numberMessagesIterative(session.messages)
 
         val exportedMsgs = JSONArray()
@@ -1606,14 +1589,15 @@ object DeepSeekArchiveCodec {
         obj: JSONObject,
         savedImageByZipPath: Map<String, String>,
         lookupImage: (String) -> String? = savedImageByZipPath::get,
+        timestamps: ArchiveTimestamps = ArchiveTimestamps(),
     ): ChatSession {
         val rawId = if (obj.isNull("id")) "" else obj.optString("id", "").trim()
         val sessionId = ArchiveSessionIdentity.fromExternal(rawId)
         val title = if (obj.isNull("title")) "" else obj.optString("title", "")
         val pinned = obj.optBoolean("pinned", false)
-        val createdAt = parseTimestampMs(obj.opt("inserted_at") ?: obj.opt("created_at")) ?: System.currentTimeMillis()
-        val updatedAt = parseTimestampMs(obj.opt("updated_at")) ?: createdAt
-        val pinnedAt = if (pinned) parseTimestampMs(obj.opt("pinned_at")) ?: updatedAt else null
+        val createdAt = timestamps.parse(obj.opt("inserted_at") ?: obj.opt("created_at")) ?: System.currentTimeMillis()
+        val updatedAt = timestamps.parse(obj.opt("updated_at")) ?: createdAt
+        val pinnedAt = if (pinned) timestamps.parse(obj.opt("pinned_at")) ?: updatedAt else null
 
         // Support both `messages` array AND DeepSeek `mapping` object
         val rawMsgs = mutableListOf<JSONObject>()
@@ -1673,7 +1657,7 @@ object DeepSeekArchiveCodec {
             } else null
             parentKeyByUuid[uuid] = parentUuid
 
-            val msgTs = parseTimestampMs(m.opt("inserted_at") ?: m.opt("created_at")) ?: createdAt
+            val msgTs = timestamps.parse(m.opt("inserted_at") ?: m.opt("created_at")) ?: createdAt
 
             if (isUser) {
                 val textParts = mutableListOf<String>()
@@ -1944,13 +1928,19 @@ object DeepSeekArchiveCodec {
         zip: ZipFile,
         entry: ZipEntry,
         lookupImage: (String) -> String?,
+        timestamps: ArchiveTimestamps,
+        expectedMessages: Int,
     ): ChatSession {
         val bytes = readBoundedBytes(zip, entry, MAX_SINGLE_ENTRY_BYTES)
         val raw = JSONObject(decodeUtf8NoBom(bytes))
         check(raw.optJSONArray("messages") != null || raw.optJSONObject("mapping") != null) {
             "备份中的会话缺少消息列表，已取消导入"
         }
-        return parseDeepSeekSessionJson(raw, emptyMap(), lookupImage)
+        val session = parseDeepSeekSessionJson(raw, emptyMap(), lookupImage, timestamps)
+        check(expectedMessages < 0 || session.messages.size == expectedMessages) {
+            "备份会话的消息数与索引不符，已取消导入"
+        }
+        return session
     }
 
     internal fun readBoundedBytes(zf: ZipFile, entry: ZipEntry, maxBytes: Long): ByteArray {
@@ -1993,33 +1983,5 @@ object DeepSeekArchiveCodec {
 
     private fun writeZipEntry(zos: ArchiveZipWriter, name: String, data: ByteArray) {
         zos.write(ZipEntry(name)) { it.write(data) }
-    }
-
-    private fun parseTimestampMs(raw: Any?): Long? {
-        if (raw == null || raw == JSONObject.NULL) return null
-        if (raw is Number) {
-            val d = raw.toDouble()
-            return if (d > 1e12) d.toLong() else (d * 1000.0).toLong()
-        }
-        val s = raw.toString().trim()
-        if (s.isEmpty()) return null
-        s.toDoubleOrNull()?.let { d ->
-            return if (d > 1e12) d.toLong() else (d * 1000.0).toLong()
-        }
-        val patterns = listOf(
-            "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'",
-            "yyyy-MM-dd'T'HH:mm:ss'Z'",
-            "yyyy-MM-dd'T'HH:mm:ss.SSSXXX",
-            "yyyy-MM-dd'T'HH:mm:ssXXX",
-            "yyyy-MM-dd HH:mm:ss",
-        )
-        for (p in patterns) {
-            runCatching {
-                val df = SimpleDateFormat(p, Locale.US)
-                df.timeZone = TimeZone.getTimeZone("UTC")
-                df.parse(s)?.time
-            }.getOrNull()?.let { return it }
-        }
-        return null
     }
 }

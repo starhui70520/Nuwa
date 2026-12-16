@@ -42,16 +42,14 @@ internal class HistoryImportWriter(private val store: ChatDatabase) {
             if (pending.isEmpty()) return
             checkCurrent()
             val existing = store.catalog.find(pending.map { it.id }.distinct())
+            val records = existing.map(::current)
             val merged = DeepSeekArchiveCodec.mergeSessionBatch(
                 incoming = pending,
-                existing = existing.map(::current),
+                existing = records,
                 previousBranch = { matches ->
                     store.catalog.findBranch { matches(current(it)) }?.let(::current)
                 },
-                loadExisting = { meta ->
-                    store.loadSession(meta.id)?.applyMetadataFrom(meta)
-                        ?: error("本地对话正文读取失败，已取消合并，原记录未改动")
-                },
+                loadExisting = store.importLoader(records),
             )
             if (merged.changedIds.isNotEmpty()) {
                 val changed = merged.mergedSessions.filter { it.id in merged.changedIds }
