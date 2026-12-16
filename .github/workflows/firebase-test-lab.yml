@@ -1,16 +1,17 @@
-name: iOS Firebase Test Lab Stress Tests
+name: Nuwa Firebase Test Lab Stress Tests
 
 on:
   workflow_dispatch:
     inputs:
       run_mode:
-        description: 'Execution mode: staged-downgrade (Tier 1 -> Tier 2 -> Tier 3) or single-device'
+        description: 'iOS staged or single-device tests, or inspect available Android and iOS devices'
         required: false
         default: 'staged-downgrade'
         type: choice
         options:
           - staged-downgrade
           - single-device
+          - device-catalog
       device_model:
         description: 'Optional custom model ID (used in single-device mode; blank = auto-pick flagship)'
         required: false
@@ -31,11 +32,40 @@ permissions:
   contents: read
 
 concurrency:
-  group: ios-firebase-test-lab-${{ github.ref }}
-  cancel-in-progress: true
+  group: nuwa-firebase-${{ github.ref }}-${{ inputs.run_mode }}
+  cancel-in-progress: false
 
 jobs:
+  device-catalog:
+    if: inputs.run_mode == 'device-catalog'
+    name: Discover available Test Lab devices
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+          create_credentials_file: true
+      - uses: google-github-actions/setup-gcloud@v2
+        with:
+          project_id: nuwa-app
+      - name: Query model and version combinations before choosing a test tier
+        run: |
+          mkdir -p catalog
+          for os in android ios; do
+            gcloud firebase test "$os" models list --project nuwa-app --format=json > "catalog/$os.json"
+            gcloud firebase test "$os" versions list --project nuwa-app --format=json > "catalog/$os-versions.json"
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: device-catalog
+          path: catalog/*.json
+          if-no-files-found: error
+          retention-days: 7
+
   build-xcuitest:
+    if: inputs.run_mode == 'staged-downgrade' || inputs.run_mode == 'single-device'
     name: Build & Package XCUITest Bundle (macos-latest)
     runs-on: macos-latest
     timeout-minutes: 35
@@ -209,6 +239,7 @@ jobs:
           fi
 
   ios-unit-perf-tests:
+    if: inputs.run_mode == 'staged-downgrade' || inputs.run_mode == 'single-device'
     name: iOS Unit & Single-Feature Perf Tests (Simulator)
     runs-on: macos-latest
     timeout-minutes: 25
@@ -301,6 +332,7 @@ jobs:
             if [ -n "${INPUT_VERSION}" ]; then OS_VERSION="${INPUT_VERSION}"; fi
           fi
 
+          if [ "${REQ_MODE}" = 'single-device' ]; then TIER_LABEL="Selected device · ${MODEL_ID} / ${OS_VERSION}"; fi
           echo "Running ${TIER_LABEL} -> model=${MODEL_ID}, version=${OS_VERSION}, timeout=${TIMEOUT}"
           set +e
           gcloud firebase test ios run \
@@ -610,7 +642,7 @@ jobs:
   downgrade-report:
     name: Cross-Tier Degradation Summary Report
     needs: [tier1-flagship, tier2-downgrade-4gb-ios18, tier3-extreme-4gb-ios26]
-    if: always()
+    if: always() && (inputs.run_mode == 'staged-downgrade' || inputs.run_mode == 'single-device')
     runs-on: ubuntu-latest
 
     steps:
