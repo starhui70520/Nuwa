@@ -24,6 +24,7 @@ def arguments():
     parser.add_argument("--shape", required=True, choices=["pairs", "archive"])
     parser.add_argument("--seed", action="store_true", help="Recreate only the two synthetic scalelab databases")
     parser.add_argument("--studio", action="store_true", help="Add 270000 synthetic links on a fresh pairs install")
+    parser.add_argument("--timeline", action="store_true", help="Traverse 2,000 rounds and verify a live reply jump")
     parser.add_argument("--scroll", action="store_true", help="Require drag frames and navigation from the bottom")
     parser.add_argument("--samples", type=int, default=24)
     parser.add_argument("--max-ram-mib", type=int, help="Fail if the emulator silently inflated RAM")
@@ -108,6 +109,7 @@ def main():
     phase = "all" if args.seed else "profile"
     params = dict(sessions=300000, samples=args.samples, shape=args.shape, phase=phase,
                   runUi="true", uiRepeats=3, verifyAtomic="true", checkCoverage="true", verifyStudio=str(args.studio).lower(),
+                  verifyTimeline=str(args.timeline).lower(), timelineRounds=2000,
                   uiScroll=str(args.scroll).lower(), uiBottomPage=str(args.scroll).lower())
     flags = [value for name, data in params.items() for value in ("-e", name, str(data))]
     begin = time.monotonic()
@@ -116,7 +118,7 @@ def main():
 
     def save(path, status, **details):
         output = dict(api=api, shape=args.shape, seconds=round(time.monotonic() - begin, 3), phase=phase,
-                      status=status, samples=args.samples, studio=args.studio, scroll=args.scroll,
+                      status=status, samples=args.samples, studio=args.studio, scroll=args.scroll, timeline=args.timeline,
                       results=records, **details)
         with path.open("x", encoding="utf-8") as f:
             json.dump(output, f, indent=2)
@@ -136,6 +138,7 @@ def main():
         step = "validation"
         os.environ.update(STUDIO=str(args.studio).lower(), DEVICE_API=api, SHAPE=args.shape,
                           PROFILE="true", SCROLL=str(args.scroll).lower(), ROUND_TRIP="false", RECOVERY="false",
+                          LAB_TIMELINE=str(args.timeline).lower(),
                           LAB_MODE="android-scroll" if args.scroll else "android-profile")
         CHECKS["validate"](records, [True], reuse_fixture=not args.seed, samples=args.samples)
     except (Exception, KeyboardInterrupt) as error:

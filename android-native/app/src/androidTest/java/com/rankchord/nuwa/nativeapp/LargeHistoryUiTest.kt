@@ -43,6 +43,7 @@ class LargeHistoryUiTest {
     private lateinit var model: ChatViewModel
     private var iteration = 1
     private var pageOrdinal = 0
+    private lateinit var probe: HistoryVisibilityProbe
 
     private companion object {
         const val LAB = "com.rankchord.nuwa.scalelab"
@@ -67,7 +68,10 @@ class LargeHistoryUiTest {
 
     private fun AccessibilityNodeInfo.bounds() = Rect().also { getBoundsInScreen(it) }
 
-    private fun find(match: (AccessibilityNodeInfo) -> Boolean): AccessibilityNodeInfo? {
+    private fun find(
+        refreshDescendants: Boolean = false,
+        match: (AccessibilityNodeInfo) -> Boolean,
+    ): AccessibilityNodeInfo? {
         if (Build.VERSION.SDK_INT >= 34) automation.clearCache()
         val root = automation.rootInActiveWindow ?: return null
         if (root.packageName?.toString() != LAB || !root.refresh()) return null
@@ -82,6 +86,9 @@ class LargeHistoryUiTest {
             ) return node
             for (i in 0 until node.childCount) {
                 val child = node.getChild(i) ?: continue
+                // API 33 and earlier lack UiAutomation.clearCache(). A stale non-matching
+                // child can hide the updated subtree even if root.refresh() succeeded.
+                if (refreshDescendants && Build.VERSION.SDK_INT < 34 && !child.refresh()) continue
                 visit(child)?.let { return it }
             }
             return null
@@ -94,8 +101,11 @@ class LargeHistoryUiTest {
         match: (AccessibilityNodeInfo) -> Boolean,
     ): AccessibilityNodeInfo {
         val deadline = clock + 30_000
+        var refreshAt = clock + 500
         do {
-            find(match)?.let { return it }
+            val refresh = clock >= refreshAt
+            find(refresh, match)?.let { return it }
+            if (refresh) refreshAt = clock + 500
             SystemClock.sleep(65)
         } while (clock < deadline)
         throw AssertionError("No visible $label in the isolated test app")
@@ -133,8 +143,11 @@ class LargeHistoryUiTest {
         val deadline = clock + 30_000
         val labels = setOf(zh, en)
         var before: Rect? = null
+        var refreshAt = clock + 500
         do {
-            val button = find { it.isEnabled && it.text?.toString() in labels }
+            val refresh = clock >= refreshAt
+            val button = find(refresh) { it.isEnabled && it.text?.toString() in labels }
+            if (refresh) refreshAt = clock + 500
             if (button != null) {
                 val bounds = button.bounds()
                 if (before == bounds) return button
@@ -145,7 +158,7 @@ class LargeHistoryUiTest {
             }
             if (clock >= nextScroll && attempts < 5) {
                 val list = find { node ->
-                    node.isScrollable && node.bounds().centerX() < screen.widthPixels / 2 &&
+                    node.isScrollable && !node.isEditable && node.bounds().centerX() < screen.widthPixels / 2 &&
                         node.actionList.any { it.id == action }
                 }
                 if (list?.performAction(action) == true) attempts++
@@ -167,7 +180,9 @@ class LargeHistoryUiTest {
         verifiedButton: AccessibilityNodeInfo? = null,
     ): List<String> {
         val button = verifiedButton ?: drawerButton(zh, en)
+        if (firstTurn != null) probe.finish(completed = true)
         val version = model.drawerState.value.paging.positionVersion
+        probe.start(en, pageOrdinal + 1)
         firstTurn?.mark("firstPageWait")
         val start = clock
         click(button)
@@ -182,6 +197,7 @@ class LargeHistoryUiTest {
         assertEquals(PAGE_SIZE, rows.toSet().size)
         fun title(id: String) = "目录 第" + id.removePrefix("scale-") + " 卷"
         val firstTitle = title(rows.first())
+        probe.expect(firstTitle)
         try {
             visible("$en first row") { !it.isEditable && it.text?.contains(firstTitle) == true }
         } catch (failure: AssertionError) {
@@ -197,6 +213,7 @@ class LargeHistoryUiTest {
         }
         pageOrdinal++
         report("stage=uiPage action=$en ordinal=$pageOrdinal rows=" + rows.size + " modelMs=$modelMs visibleMs=" + (clock - start))
+        probe.finish(completed = true)
         return rows
     }
 
@@ -353,7 +370,8 @@ class LargeHistoryUiTest {
             iteration = attempt
             pageOrdinal = 0
             exerciseOnce(scroll = scroll, awaitFinish = attempt < times ||
-                InstrumentationRegistry.getArguments().getString("verifyStudio") == "true")
+                InstrumentationRegistry.getArguments().getString("verifyStudio") == "true" ||
+                InstrumentationRegistry.getArguments().getString("verifyTimeline") == "true")
         }
     }
 
@@ -522,6 +540,8 @@ class LargeHistoryUiTest {
                 activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 model = ViewModelProvider(activity)[ChatViewModel::class.java]
                 frames.start(activity.window)
+                probe = HistoryVisibilityProbe(activity, ::report)
+                probe.attach()
                 attached = true
             }
             await("cold history", 90_000) {
@@ -548,13 +568,17 @@ class LargeHistoryUiTest {
                 (clock - start) + " processAgeMs=" + (clock - Process.getStartElapsedRealtime()))
 
             frames.mark("drawer")
+            probe.start("Open", 0)
             val open = clock
             if (menu != null) click(menu)
             visible("drawer search field", ::searchField)
             visible("first page row") { !it.isEditable && it.text?.contains("目录 第") == true }
             report("stage=uiDrawer wide=$wide visibleMs=" + (clock - open))
+            probe.finish(completed = true)
             frames.mark("expand")
-            click(drawerButton("展开", "Expand", forward = true))
+            val expand = drawerButton("展开", "Expand", forward = true)
+            probe.start("Expand", 0)
+            click(expand)
             val second = page("下一页", "Next", true, firstTurn = frames)
             frames.mark("otherPages")
             assertTrue("Page boundary duplicated a record", first.intersect(second.toSet()).isEmpty())
@@ -615,12 +639,16 @@ class LargeHistoryUiTest {
                 " consumedMs=$consumedMs visibleMs=$visibleMs pssKiB=" + memory.totalPss)
             frames.samplePressure()
         } catch (failure: Throwable) {
+            if (attached) probe.finish(completed = false)
             reportWindowFailure(activity)
             throw failure
         } finally {
             runner.runOnMainSync {
                 try {
-                    if (attached) frames.detach(activity.window)
+                    if (attached) {
+                        probe.detach()
+                        frames.detach(activity.window)
+                    }
                 } finally {
                     activity.finish()
                 }

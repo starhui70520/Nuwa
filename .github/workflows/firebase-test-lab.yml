@@ -33,7 +33,7 @@ on:
         required: false
         default: ''
       device_model:
-        description: 'Optional custom model ID (used in single-device mode; blank = auto-pick flagship)'
+        description: 'Optional model ID for iOS single-device or Studio, or one Android matrix model'
         required: false
         default: ''
         type: string
@@ -178,6 +178,7 @@ jobs:
         id: matrix
         env:
           MODE: ${{ inputs.run_mode }}
+          FOCUS_MODEL: ${{ inputs.device_model }}
         run: python3 .github/scripts/firebase-history.py --matrix >> "$GITHUB_OUTPUT"
       - name: Test and build isolated APKs with no Internet or backup
         working-directory: android-native
@@ -223,6 +224,7 @@ jobs:
       RECOVERY: ${{ inputs.run_mode == 'android-recovery' }}
       PROFILE: ${{ inputs.run_mode == 'android-profile' || inputs.run_mode == 'android-scroll' }}
       SCROLL: ${{ inputs.run_mode == 'android-scroll' }}
+      LAB_TIMELINE: ${{ inputs.run_mode == 'android-scroll' }}
       STUDIO: ${{ inputs.run_mode == 'android-profile' && matrix.shape == 'pairs' }}
       ROUND_TRIP: ${{ inputs.run_mode == 'android-backup' }}
       DEVICE_ID: ${{ matrix.id }}
@@ -262,7 +264,7 @@ jobs:
           gcloud firebase test android run "${media[@]}" --project nuwa-app --type instrumentation \
             --app packages/app.apk --test packages/tests.apk \
             --test-targets "class com.rankchord.nuwa.nativeapp.LargeHistoryDeviceTest" \
-            --environment-variables "sessions=300000,samples=24,phase=$phase,shape=$SHAPE,runUi=true,uiRepeats=$repeats,uiScroll=$SCROLL,uiBottomPage=$SCROLL,verifyAtomic=$PROFILE,verifyStudio=$STUDIO,checkCoverage=$PROFILE,roundTrip=$ROUND_TRIP,repeat=$RECOVERY" \
+            --environment-variables "sessions=300000,samples=24,phase=$phase,shape=$SHAPE,runUi=true,uiRepeats=$repeats,uiScroll=$SCROLL,uiBottomPage=$SCROLL,verifyTimeline=$LAB_TIMELINE,timelineRounds=2000,verifyAtomic=$PROFILE,verifyStudio=$STUDIO,checkCoverage=$PROFILE,roundTrip=$ROUND_TRIP,repeat=$RECOVERY" \
             --device "model=$DEVICE_ID,version=$DEVICE_API,locale=zh_CN,orientation=portrait" \
             --timeout="$LAB_TIMEOUT" --results-dir="$RESULT_DIR" 2>&1 | tee "$RUNNER_TEMP/android-ftl.log"
       - name: Require real test execution, full row counts and all measurements

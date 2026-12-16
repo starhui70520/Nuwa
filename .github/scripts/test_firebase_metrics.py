@@ -79,6 +79,33 @@ def android_log(rows):
 @patch.dict("os.environ", SHAPE="pairs", DEVICE_API="27", PROFILE="true", RECOVERY="false", ROUND_TRIP="false",
             STUDIO="false", SCROLL="false", LAB_MODE="")
 class AndroidProfileTest(unittest.TestCase):
+    def test_android_focus_uses_only_devices_in_the_workload(self):
+        select = ANDROID["selected_devices"]
+        self.assertEqual(select("android-scale"), ANDROID["matrix"]("android-scale"))
+        self.assertEqual({d["shape"] for d in select("android-scale", "a10")}, {"pairs", "archive"})
+        self.assertEqual([d["id"] for d in select("android-scroll", "a03sutfn")], ["a03sutfn"])
+        for unknown in ("*", "a10,aruba", "a10\n", "a03", "../test"):
+            with self.assertRaises(ValueError):
+                select("android-scale", unknown)
+
+    def test_require_all_timeline_pages_and_live_jump(self):
+        rows = [dict(stage="timeline", step=direction, pages=str(n), messages="4000", ms=str(n * 90),
+                     maximum="80" if direction == "earlier" and n == 1 else "120",
+                     maxHeapMiB="64", heapKiB="27000", pssKiB="86000")
+                for direction, final in (("earlier", 99), ("later", 97)) for n in (1, 20, 40, 60, 80, final)]
+        rows.append(dict(stage="timelineLive", ms="521", settled="true", messages="24"))
+        validate = ANDROID["validate_timeline"]
+        validate(rows)
+        for broken in ([], rows[:-1], rows[1:], rows + rows[-1:], rows[:4] + rows[3:]):
+            with self.assertRaises(RuntimeError):
+                validate(broken)
+        for index, change in ((2, {"maximum": "4000"}), (1, {"ms": "0"}), (4, {"heapKiB": "999999"}),
+                              (6, {"messages": "3999"}), (-2, {"pages": "96"}), (-1, {"settled": "false"})):
+            broken = rows.copy()
+            broken[index] = {**broken[index], **change}
+            with self.assertRaises(RuntimeError):
+                validate(broken)
+
     def test_complete_workload(self):
         ANDROID["validate"](sample_profile(), [True])
 

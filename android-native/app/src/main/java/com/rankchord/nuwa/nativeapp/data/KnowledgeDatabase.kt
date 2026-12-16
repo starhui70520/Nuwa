@@ -953,6 +953,7 @@ class KnowledgeDatabase(
     }
 
     fun importStudioPackage(payload: StudioPackagePayload, overrideGroupId: String? = null) {
+        val allGroups = payload.groupsForImport()
         val db = writableDatabase
         db.transaction(exclusive = false) {
             for (card in payload.characters) {
@@ -971,12 +972,6 @@ class KnowledgeDatabase(
                 check(db.insertWithOnConflict("characters", null, cv, SQLiteDatabase.CONFLICT_REPLACE) != -1L)
                 for (mem in card.memories) {
                     upsertMemoryInTx(db, mem.copy(characterId = card.id))
-                }
-            }
-            val allGroups = buildList {
-                payload.group?.let { add(it) }
-                for (g in payload.groups) {
-                    if (none { it.id == g.id }) add(g)
                 }
             }
             for (grp in allGroups) {

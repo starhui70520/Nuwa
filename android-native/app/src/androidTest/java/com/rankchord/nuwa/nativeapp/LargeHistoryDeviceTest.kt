@@ -466,6 +466,11 @@ class LargeHistoryDeviceTest {
         if (phase == "all" || phase == "profile") {
             verifyNearMiss()
             if (args.getString("runUi") == "true") LargeHistoryUiTest().exercise()
+            if (args.getString("verifyTimeline") == "true") {
+                require(size == 300_000 && args.getString("timelineRounds") == "2000")
+                TimelinePagingDeviceTest().entireConversationCanBeReadInBothDirectionsWithBoundedRows()
+                TimelinePagingDeviceTest().continuingLastReplyCanBeOpenedBeforeStreamingFinishes()
+            }
             if (args.getString("verifyAtomic") == "true") {
                 verifyAdjacentMiss()
                 val payload = SessionPayloadReadDeviceTest()

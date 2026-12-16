@@ -95,6 +95,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.State
@@ -236,7 +237,6 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlin.math.PI
 import kotlin.math.abs
@@ -384,6 +384,7 @@ private class CachedStaticMessageRows(
     val compactionSpan: CompactionSpan?,
     val isFirst: Boolean,
     val isLast: Boolean,
+    val presentation: ReplyPresentation?,
     val compactProgress: CompactionProgress?,
     val thinkingExpanded: Boolean,
     val classicUi: Boolean,
@@ -419,8 +420,11 @@ private fun buildFlatChatRowsMemoized(
         val versionInfo = timeline?.versions?.get(msg.id)
         val compactionSpan = timeline?.compactionAfterMessage?.get(msg.id)
         val effectiveCompact = if (isLast && msg.isStreaming) compactProgress else null
+        val cached = cache[msg.id]
         val pres = if (msg.role == "user") null else {
-            timeline?.prebuiltPresentations?.get(msg.id) ?: ReplyPresentation.build(msg)
+            timeline?.prebuiltPresentations?.get(msg.id)
+                ?: cached?.takeIf { it.message === msg }?.presentation
+                ?: ReplyPresentation.build(msg)
         }
         val thinkingExpanded = if (pres != null && pres.steps.isNotEmpty()) {
             resolveThinkingDisplayMode(
@@ -434,7 +438,6 @@ private fun buildFlatChatRowsMemoized(
         }
 
         val hasCharCalls = msg.id in hasCharacterCallMessageIds
-        val cached = cache[msg.id]
         if (cached != null &&
             cached.message === msg &&
             cached.versionInfo == versionInfo &&
@@ -596,6 +599,7 @@ private fun buildFlatChatRowsMemoized(
             isFirst = isFirst,
             isLast = isLast,
             compactProgress = effectiveCompact,
+            presentation = pres,
             thinkingExpanded = thinkingExpanded,
             classicUi = classicUi,
             hasCharCalls = hasCharCalls,
@@ -604,7 +608,7 @@ private fun buildFlatChatRowsMemoized(
         )
         rows.addAll(msgRows)
     }
-    if (cache.size > seenIds.size + 16) {
+    if (cache.size > seenIds.size) {
         cache.keys.retainAll(seenIds)
     }
     return rows
@@ -1604,7 +1608,10 @@ private fun ChatMainSurface(
         if (last != null && last.isStreaming) (msgs.size - 1).coerceAtLeast(0) else msgs.size
     }
     val displayStaticCountState = rememberUpdatedState(displayStaticCount)
-    var jumpScrollJob by remember(displaySessionId) { mutableStateOf<Job?>(null) }
+    var jumpScrollJob by remember(windowState) { mutableStateOf<Job?>(null) }
+    DisposableEffect(windowState) {
+        onDispose { jumpScrollJob?.cancel() }
+    }
     var jumpScrollToken by remember(displaySessionId) { mutableIntStateOf(0) }
 
     fun triggerJumpToVeryTop() {
@@ -1614,21 +1621,12 @@ private fun ChatMainSurface(
         jumpScrollJob = scope.launch {
             windowState.isProgrammaticJumping = true
             try {
-                val range = computeHistoryWindow(
-                    totalCount = displayStaticCountState.value,
-                    tailAnchored = windowState.tailAnchored,
-                    tailVisibleCount = windowState.tailVisibleCount,
-                    headVisibleCount = windowState.headVisibleCount,
-                    customStartIndex = windowState.customStartIndex,
-                    customEndIndexExclusive = windowState.customEndIndexExclusive,
-                )
+                val range = windowState.range(displayStaticCountState.value)
                 if (range.hiddenBefore > 0) {
                     if (listState.canScrollBackward) {
                         listState.glideUpLaunch(durationSec = 0.085f)
                     }
-                    val prevGen = windowState.appliedWindowGeneration
-                    windowState.jumpToHeadWindow()
-                    snapshotFlow { windowState.appliedWindowGeneration }.first { it != prevGen }
+                    windowState.jumpToHead(displayStaticCountState.value)
                     withFrameNanos { }
                     val totalAfter = listState.layoutInfo.totalItemsCount
                     val landingIdx = minOf(10, (totalAfter - 1).coerceAtLeast(0))
@@ -1660,21 +1658,12 @@ private fun ChatMainSurface(
         jumpScrollJob = scope.launch {
             windowState.isProgrammaticJumping = true
             try {
-                val range = computeHistoryWindow(
-                    totalCount = displayStaticCountState.value,
-                    tailAnchored = windowState.tailAnchored,
-                    tailVisibleCount = windowState.tailVisibleCount,
-                    headVisibleCount = windowState.headVisibleCount,
-                    customStartIndex = windowState.customStartIndex,
-                    customEndIndexExclusive = windowState.customEndIndexExclusive,
-                )
+                val range = windowState.range(displayStaticCountState.value)
                 if (range.hiddenAfter > 0) {
                     if (listState.canScrollForward) {
                         listState.glideDownLaunch(durationSec = 0.085f)
                     }
-                    val prevGen = windowState.appliedWindowGeneration
-                    windowState.jumpToTailWindow()
-                    snapshotFlow { windowState.appliedWindowGeneration }.first { it != prevGen }
+                    windowState.jumpToTail(displayStaticCountState.value)
                     withFrameNanos { }
                     val totalAfter = listState.layoutInfo.totalItemsCount
                     val landingIdx = (totalAfter - 11).coerceAtLeast(0)
@@ -1693,16 +1682,9 @@ private fun ChatMainSurface(
         }
     }
 
-    val isAtBottom = remember(windowState) {
+    val isAtBottom = remember(windowState, listState) {
         derivedStateOf {
-            val range = computeHistoryWindow(
-                totalCount = displayStaticCountState.value,
-                tailAnchored = windowState.tailAnchored,
-                tailVisibleCount = windowState.tailVisibleCount,
-                headVisibleCount = windowState.headVisibleCount,
-                customStartIndex = windowState.customStartIndex,
-                customEndIndexExclusive = windowState.customEndIndexExclusive,
-            )
+            val range = windowState.range(displayStaticCountState.value)
             if (range.hiddenAfter > 0) return@derivedStateOf false
             val info = listState.layoutInfo
             val total = info.totalItemsCount
@@ -2546,155 +2528,23 @@ private class LiveStreamUiState {
     var footerRow by mutableStateOf<ChatListRow.AssistantFooter?>(null)
 }
 
-private const val VISIBLE_HISTORY_INITIAL = 40
-private const val VISIBLE_HISTORY_PAGE_SIZE = 40
-
-internal data class ChatHistoryWindowRange(
-    val startIndex: Int,
-    val endIndexExclusive: Int,
-    val hiddenBefore: Int,
-    val hiddenAfter: Int,
-)
-
-internal fun computeHistoryWindow(
-    totalCount: Int,
-    tailAnchored: Boolean,
-    tailVisibleCount: Int,
-    headVisibleCount: Int,
-    customStartIndex: Int? = null,
-    customEndIndexExclusive: Int? = null,
-): ChatHistoryWindowRange {
-    val safeTotal = totalCount.coerceAtLeast(0)
-    if (safeTotal == 0) {
-        return ChatHistoryWindowRange(0, 0, 0, 0)
-    }
-    if (customStartIndex != null && customEndIndexExclusive != null) {
-        val start = customStartIndex.coerceIn(0, safeTotal - 1)
-        val end = customEndIndexExclusive.coerceIn(start + 1, safeTotal)
-        return ChatHistoryWindowRange(
-            startIndex = start,
-            endIndexExclusive = end,
-            hiddenBefore = start,
-            hiddenAfter = (safeTotal - end).coerceAtLeast(0),
-        )
-    }
-    return if (tailAnchored) {
-        val count = tailVisibleCount.coerceAtLeast(1).coerceAtMost(safeTotal)
-        val start = (safeTotal - count).coerceAtLeast(0)
-        ChatHistoryWindowRange(
-            startIndex = start,
-            endIndexExclusive = safeTotal,
-            hiddenBefore = start,
-            hiddenAfter = 0,
-        )
-    } else {
-        val count = headVisibleCount.coerceAtLeast(1).coerceAtMost(safeTotal)
-        val hiddenAfter = (safeTotal - count).coerceAtLeast(0)
-        ChatHistoryWindowRange(
-            startIndex = 0,
-            endIndexExclusive = count,
-            hiddenBefore = 0,
-            hiddenAfter = hiddenAfter,
-        )
-    }
-}
-
-@Stable
-private class ChatHistoryWindowState(
-    openingTimeline: ActiveTimeline?,
-    openingTarget: String?,
+// On same-chat jumps the first composition can still contain the old
+// window. Wait until this target belongs to the incoming set of rows.
+private fun ChatHistoryWindowState.requestJumpPosition(
+    token: Long,
+    list: LazyListState,
+    rows: List<ChatListRow>,
+    targetId: String,
+    clauses: List<String>,
+    headerSlots: Int,
+    offset: Int,
 ) {
-    /** True = tail-anchored [max(0, N - tailVisibleCount), N); False = head-anchored [0, min(N, headVisibleCount)). */
-    var tailAnchored by mutableStateOf(true)
-    var tailVisibleCount by mutableIntStateOf(VISIBLE_HISTORY_INITIAL)
-    var headVisibleCount by mutableIntStateOf(VISIBLE_HISTORY_INITIAL)
-    /** Optional centered O(1) window used when jumping directly to a matched search round in a mega-novel. */
-    var customStartIndex by mutableStateOf<Int?>(null)
-    var customEndIndexExclusive by mutableStateOf<Int?>(null)
-    var isProgrammaticJumping by mutableStateOf(false)
-    var appliedWindowGeneration by mutableIntStateOf(0)
-    private var positionedToken: Long? = null
-
-    // On same-chat jumps the first composition can still contain the old
-    // window. Wait until this target belongs to the incoming set of rows.
-    fun requestJumpPosition(
-        token: Long,
-        list: LazyListState,
-        rows: List<ChatListRow>,
-        targetId: String,
-        clauses: List<String>,
-        headerSlots: Int,
-        offset: Int,
-    ) {
-        if (positionedToken == token) return
-        val row = findBestSearchJumpRowIndex(rows, targetId, clauses)
-        if (row < 0) return
-        positionedToken = token
-        if (list.isScrollInProgress || list.layoutInfo.visibleItemsInfo.any { it.key == rows[row].key }) return
-        list.requestScrollToItem(row + headerSlots, offset)
-    }
-
-    // Avoid building the newest 40 messages only to discard them for a distant
-    // match. Live sessions keep the existing streaming and tail-scroll behavior.
-    private val openingIndex = if (openingTarget != null && openingTimeline != null &&
-        openingTimeline.messages.size > VISIBLE_HISTORY_INITIAL && !openingTimeline.messages.last().isStreaming
-    ) {
-        openingTimeline.messages.indexOfFirst { it.id == openingTarget }
-    } else -1
-
-    init {
-        if (openingIndex >= 0 && openingTimeline != null &&
-            openingIndex < openingTimeline.messages.size - VISIBLE_HISTORY_INITIAL
-        ) {
-            jumpToCenterAround(openingIndex, openingTimeline.messages.size)
-        }
-    }
-
-    fun jumpIndex(messages: List<ChatMessage>, targetId: String): Int {
-        if (openingIndex >= 0 && messages.getOrNull(openingIndex)?.id == targetId) return openingIndex
-        return messages.indexOfFirst { it.id == targetId }
-    }
-
-    fun resetToTail() {
-        customStartIndex = null
-        customEndIndexExclusive = null
-        tailAnchored = true
-        tailVisibleCount = VISIBLE_HISTORY_INITIAL
-        headVisibleCount = VISIBLE_HISTORY_INITIAL
-    }
-
-    fun jumpToHeadWindow() {
-        customStartIndex = null
-        customEndIndexExclusive = null
-        tailAnchored = false
-        headVisibleCount = VISIBLE_HISTORY_INITIAL
-    }
-
-    fun jumpToTailWindow() {
-        customStartIndex = null
-        customEndIndexExclusive = null
-        tailAnchored = true
-        tailVisibleCount = VISIBLE_HISTORY_INITIAL
-    }
-
-    fun jumpToCenterAround(targetIndex: Int, totalCount: Int) {
-        if (totalCount <= VISIBLE_HISTORY_INITIAL) {
-            resetToTail()
-            return
-        }
-        val half = VISIBLE_HISTORY_INITIAL / 2
-        val start = (targetIndex - half).coerceIn(0, (totalCount - VISIBLE_HISTORY_INITIAL).coerceAtLeast(0))
-        val end = (start + VISIBLE_HISTORY_INITIAL).coerceAtMost(totalCount)
-        if (end >= totalCount) {
-            customStartIndex = null
-            customEndIndexExclusive = null
-            tailAnchored = true
-            tailVisibleCount = (totalCount - start).coerceAtLeast(VISIBLE_HISTORY_INITIAL)
-        } else {
-            customStartIndex = start
-            customEndIndexExclusive = end
-        }
-    }
+    if (positionedToken == token) return
+    val row = findBestSearchJumpRowIndex(rows, targetId, clauses)
+    if (row < 0) return
+    positionedToken = token
+    if (list.isScrollInProgress || list.layoutInfo.visibleItemsInfo.any { it.key == rows[row].key }) return
+    list.requestScrollToItem(row + headerSlots, offset)
 }
 
 private fun nuwaMdBlockSearchText(block: NuwaMdBlock): String = when (block) {
@@ -2803,17 +2653,15 @@ private suspend fun LazyListState.centerSearchRow(index: Int, key: String, offse
     scrollToItem(index, scrollOffset = offset)
 }
 
-private data class ExpandEarlierAnchor(
+private data class HistoryPageAnchor(
     val key: String,
     val scrollOffset: Int,
-    val prevFirstKey: String?,
-    val prevHiddenBefore: Int,
-    val fromUserClick: Boolean,
-    val requestId: Long,
+    val revealEarlier: Boolean,
+    val expected: ChatHistoryWindowRange,
 )
 
 @Composable
-private fun ChatTimelinePane(
+internal fun ChatTimelinePane(
     viewModel: ChatViewModel,
     studioState: CreationStudioUiState,
     listState: LazyListState,
@@ -2873,9 +2721,7 @@ private fun ChatTimelinePane(
     // Bidirectional O(1) windowed rendering for ultra-scale sessions (1,500+ rounds / 3,000+ messages):
     // Opening a session renders the newest 40 messages (<20ms); double-tapping the top bar leaps O(1)
     // straight to Message #1..#40 without blocking Main Thread or spiking RAM, and tapping ↓ leaps right back!
-    var pendingExpandAnchor by remember(activeSessionId) { mutableStateOf<ExpandEarlierAnchor?>(null) }
-    var isExpandingHistory by remember(activeSessionId) { mutableStateOf(false) }
-    var expandEarlierRequestSeq by remember(activeSessionId) { mutableLongStateOf(0L) }
+    var pendingPageAnchor by remember(windowState) { mutableStateOf<HistoryPageAnchor?>(null) }
     var initialBottomSettled by remember(activeSessionId) { mutableStateOf(false) }
 
     // Per-message memoized static rows: previous chapters hit referential O(1) cache on every turn!
@@ -2883,14 +2729,7 @@ private fun ChatTimelinePane(
     val staticMessages = remember(baseMessages, liveId) {
         if (liveId != null && baseMessages.isNotEmpty()) baseMessages.dropLast(1) else baseMessages
     }
-    val windowRange = computeHistoryWindow(
-        totalCount = staticMessages.size,
-        tailAnchored = windowState.tailAnchored,
-        tailVisibleCount = windowState.tailVisibleCount,
-        headVisibleCount = windowState.headVisibleCount,
-        customStartIndex = windowState.customStartIndex,
-        customEndIndexExclusive = windowState.customEndIndexExclusive,
-    )
+    val windowRange = windowState.range(staticMessages.size)
     val hiddenBeforeCount = windowRange.hiddenBefore
     val hiddenAfterCount = windowRange.hiddenAfter
     val windowedStaticMessages = remember(staticMessages, windowRange.startIndex, windowRange.endIndexExclusive) {
@@ -2949,130 +2788,62 @@ private fun ChatTimelinePane(
         }
     }
 
-    LaunchedEffect(windowRange.startIndex, windowRange.endIndexExclusive, staticRows.firstOrNull()?.key, staticRows.lastOrNull()?.key) {
-        windowState.appliedWindowGeneration += 1
-    }
+    SideEffect { windowState.onComposed(windowRange) }
 
     val liveHiddenBeforeState = rememberUpdatedState(hiddenBeforeCount)
     val liveHiddenAfterState = rememberUpdatedState(hiddenAfterCount)
-    val liveStaticRowsForExpandState = rememberUpdatedState(staticRows)
-    val liveStaticMessagesSizeState = rememberUpdatedState(staticMessages.size)
+    val liveRange = rememberUpdatedState(windowRange)
+    val liveRows = rememberUpdatedState(staticRows)
+
+    fun moveHistoryPage(earlier: Boolean, fromUserClick: Boolean = false) {
+        if (pendingPageAnchor != null) return
+        val from = liveRange.value
+        val next = windowState.page(from, earlier) ?: return
+        if (next.startIndex == from.startIndex) return
+
+        // Keys outside LazyColumn's nearest range may disappear during a page shift.
+        // Capture the first real row before either prepending or trimming the front.
+        val first = listState.layoutInfo.visibleItemsInfo.firstOrNull {
+            val key = it.key as? String
+            key != null && !key.startsWith("__")
+        }
+        val key = first?.key as? String ?: if (earlier) liveRows.value.firstOrNull()?.key
+            else liveRows.value.lastOrNull()?.key
+        if (key != null) {
+            pendingPageAnchor = HistoryPageAnchor(
+                key = key,
+                scrollOffset = -(first?.offset ?: 0),
+                revealEarlier = earlier && fromUserClick,
+                expected = next,
+            )
+        }
+    }
 
     fun requestExpandEarlierHistory(fromUserClick: Boolean = false) {
-        val curHiddenBefore = liveHiddenBeforeState.value
-        if (curHiddenBefore <= 0 || windowState.isProgrammaticJumping) return
-        if (isExpandingHistory && !fromUserClick) return
-        val curRows = liveStaticRowsForExpandState.value
-        val firstRealVisible = listState.layoutInfo.visibleItemsInfo
-            .firstOrNull { (it.key as? String) != "__load_earlier__" }
-        val anchorKey = (firstRealVisible?.key as? String) ?: curRows.firstOrNull()?.key
-        val anchorScrollOffset = if (firstRealVisible != null) -firstRealVisible.offset else 0
-
-        val cStart = windowState.customStartIndex
-        if (cStart != null) {
-            val nextStart = (cStart - VISIBLE_HISTORY_PAGE_SIZE).coerceAtLeast(0)
-            if (nextStart == cStart) return
-            if (anchorKey != null) {
-                isExpandingHistory = true
-                expandEarlierRequestSeq += 1L
-                pendingExpandAnchor = ExpandEarlierAnchor(
-                    key = anchorKey,
-                    scrollOffset = anchorScrollOffset,
-                    prevFirstKey = curRows.firstOrNull()?.key,
-                    prevHiddenBefore = curHiddenBefore,
-                    fromUserClick = fromUserClick,
-                    requestId = expandEarlierRequestSeq,
-                )
-            }
-            windowState.customStartIndex = nextStart
-        } else {
-            val curTotal = liveStaticMessagesSizeState.value
-            val curRange = computeHistoryWindow(
-                totalCount = curTotal,
-                tailAnchored = windowState.tailAnchored,
-                tailVisibleCount = windowState.tailVisibleCount,
-                headVisibleCount = windowState.headVisibleCount,
-            )
-            if (curRange.hiddenBefore <= 0) return
-            if (anchorKey != null) {
-                isExpandingHistory = true
-                expandEarlierRequestSeq += 1L
-                pendingExpandAnchor = ExpandEarlierAnchor(
-                    key = anchorKey,
-                    scrollOffset = anchorScrollOffset,
-                    prevFirstKey = curRows.firstOrNull()?.key,
-                    prevHiddenBefore = curHiddenBefore,
-                    fromUserClick = fromUserClick,
-                    requestId = expandEarlierRequestSeq,
-                )
-            }
-            windowState.tailVisibleCount = (windowState.tailVisibleCount + VISIBLE_HISTORY_PAGE_SIZE).coerceAtMost(curTotal)
-        }
+        moveHistoryPage(earlier = true, fromUserClick = fromUserClick)
     }
 
     fun requestExpandLaterHistory() {
-        val curHiddenAfter = liveHiddenAfterState.value
-        val curTotal = liveStaticMessagesSizeState.value
-        if (curHiddenAfter <= 0 || windowState.isProgrammaticJumping) return
-        val cEnd = windowState.customEndIndexExclusive
-        if (cEnd != null) {
-            val nextEnd = (cEnd + VISIBLE_HISTORY_PAGE_SIZE).coerceAtMost(curTotal)
-            if (nextEnd >= curTotal) {
-                val keepCount = (curTotal - (windowState.customStartIndex ?: 0))
-                    .coerceAtLeast(VISIBLE_HISTORY_INITIAL)
-                windowState.customStartIndex = null
-                windowState.customEndIndexExclusive = null
-                windowState.tailAnchored = true
-                windowState.tailVisibleCount = keepCount
-            } else {
-                windowState.customEndIndexExclusive = nextEnd
-            }
-        } else {
-            val nextCount = windowState.headVisibleCount + VISIBLE_HISTORY_PAGE_SIZE
-            if (nextCount >= curTotal) {
-                windowState.tailAnchored = true
-                windowState.tailVisibleCount = curTotal.coerceAtLeast(VISIBLE_HISTORY_INITIAL)
-            } else {
-                windowState.headVisibleCount = nextCount
-            }
-        }
+        moveHistoryPage(earlier = false)
     }
 
-    // Restore visual anchor after prepending earlier history rows.
-    // Uses non-suspending `requestScrollToItem` + `try/finally` so active user drags/flings
-    // NEVER throw MutationInterruptedException and NEVER deadlock `isExpandingHistory`!
-    LaunchedEffect(staticRows.firstOrNull()?.key, hiddenBeforeCount, expandEarlierRequestSeq) {
-        val anchor = pendingExpandAnchor ?: return@LaunchedEffect
-        val windowActuallyShrank = hiddenBeforeCount < anchor.prevHiddenBefore ||
-            staticRows.firstOrNull()?.key != anchor.prevFirstKey
-        if (!windowActuallyShrank) {
-            withFrameNanos { }
-            if (liveHiddenBeforeState.value >= anchor.prevHiddenBefore &&
-                liveStaticRowsForExpandState.value.firstOrNull()?.key == anchor.prevFirstKey
-            ) {
-                pendingExpandAnchor = null
-                isExpandingHistory = false
-            }
-            return@LaunchedEffect
-        }
-        try {
-            if (!windowState.isProgrammaticJumping) {
-                val targetRowIdx = staticRows.indexOfFirst { it.key == anchor.key }
-                if (targetRowIdx >= 0) {
-                    val headerSlots = if (hiddenBeforeCount > 0) 1 else 0
-                    val targetLazyIdx = targetRowIdx + headerSlots
-                    if (anchor.fromUserClick) {
-                        // Reveal ~160dp of the newly loaded earlier message immediately above the prior top item
-                        val revealPx = with(density) { 160.dp.roundToPx() }
-                        listState.requestScrollToItem(targetLazyIdx, anchor.scrollOffset - revealPx)
-                    } else {
-                        listState.requestScrollToItem(targetLazyIdx, anchor.scrollOffset)
-                    }
+    // Request a non-suspending reposition before measure and suppress edge triggers
+    // until the new layout has had a frame to replace the old visible indices.
+    val anchor = pendingPageAnchor
+    if (anchor != null) {
+        LaunchedEffect(anchor, windowRange) {
+            try {
+                if (windowState.isProgrammaticJumping || anchor.expected != windowRange) return@LaunchedEffect
+                val row = staticRows.indexOfFirst { it.key == anchor.key }
+                if (row >= 0) {
+                    val marker = if (hiddenBeforeCount > 0) 1 else 0
+                    val reveal = if (anchor.revealEarlier) with(density) { 160.dp.roundToPx() } else 0
+                    listState.requestScrollToItem(row + marker, anchor.scrollOffset - reveal)
+                    withFrameNanos { }
                 }
+            } finally {
+                if (pendingPageAnchor === anchor) pendingPageAnchor = null
             }
-        } finally {
-            pendingExpandAnchor = null
-            isExpandingHistory = false
         }
     }
 
@@ -3521,10 +3292,8 @@ private fun ChatTimelinePane(
             return@LaunchedEffect
         }
 
-        if (!windowState.tailAnchored || windowState.customStartIndex != null || windowState.customEndIndexExclusive != null) {
-            val prevGen = windowState.appliedWindowGeneration
-            windowState.resetToTail()
-            snapshotFlow { windowState.appliedWindowGeneration }.first { it != prevGen }
+        if (!windowState.followsTail) {
+            windowState.jumpToTail(staticMessages.size)
         }
         stickyAtBottom = true
         try {
@@ -3568,25 +3337,14 @@ private fun ChatTimelinePane(
         jumpSettleUntilMs = System.currentTimeMillis() + 750L
         try {
             if (liveId != null && targetId == liveId) {
-                val prevGen = windowState.appliedWindowGeneration
-                windowState.resetToTail()
-                snapshotFlow { windowState.appliedWindowGeneration }.first { it != prevGen }
+                windowState.jumpToTail(staticMessages.size)
                 withFrameNanos { }
                 val total = listState.layoutInfo.totalItemsCount
                 if (total > 0) listState.scrollToItem(total - 1)
             } else {
-                val curRange = computeHistoryWindow(
-                    totalCount = staticMessages.size,
-                    tailAnchored = windowState.tailAnchored,
-                    tailVisibleCount = windowState.tailVisibleCount,
-                    headVisibleCount = windowState.headVisibleCount,
-                    customStartIndex = windowState.customStartIndex,
-                    customEndIndexExclusive = windowState.customEndIndexExclusive,
-                )
+                val curRange = windowState.range(staticMessages.size)
                 if (targetIdx !in curRange.startIndex until curRange.endIndexExclusive) {
-                    val prevGen = windowState.appliedWindowGeneration
-                    windowState.jumpToCenterAround(targetIdx, staticMessages.size)
-                    snapshotFlow { windowState.appliedWindowGeneration }.first { it != prevGen }
+                    windowState.jumpToHit(targetIdx, staticMessages.size)
                 }
                 withFrameNanos { }
 
@@ -3665,12 +3423,12 @@ private fun ChatTimelinePane(
     }
 
     // Automatically expand earlier history pages when scrolling near the top of the current window.
-    // Tracks (firstIdx, isScrollInProgress, isExpandingHistory) and waits out any post-jump settle window
+    // Tracks the first row, gesture and pending page anchor and waits out any post-jump settle window
     // so reaching index 0 during a search-jump settle NEVER drops the expansion trigger!
     LaunchedEffect(activeSessionId, hiddenBeforeCount, initialBottomSettled) {
         if (hiddenBeforeCount <= 0 || !initialBottomSettled) return@LaunchedEffect
         snapshotFlow {
-            Triple(listState.firstVisibleItemIndex, listState.isScrollInProgress, isExpandingHistory)
+            Triple(listState.firstVisibleItemIndex, listState.isScrollInProgress, pendingPageAnchor != null)
         }.collect { (firstIdx, _, expanding) ->
             if (firstIdx <= 3 && !expanding && !windowState.isProgrammaticJumping && liveHiddenBeforeState.value > 0) {
                 val settleWait = jumpSettleUntilMsState.value - System.currentTimeMillis()
@@ -3678,7 +3436,7 @@ private fun ChatTimelinePane(
                     kotlinx.coroutines.delay(settleWait + 16L)
                 }
                 if (listState.firstVisibleItemIndex <= 3 &&
-                    !isExpandingHistory &&
+                    pendingPageAnchor == null &&
                     !windowState.isProgrammaticJumping &&
                     liveHiddenBeforeState.value > 0
                 ) {
@@ -3694,9 +3452,9 @@ private fun ChatTimelinePane(
         snapshotFlow {
             val info = listState.layoutInfo
             val lastIdx = info.visibleItemsInfo.lastOrNull()?.index ?: -1
-            Triple(lastIdx, info.totalItemsCount, listState.isScrollInProgress)
-        }.collect { (lastIdx, total, _) ->
-            if (total > 0 && lastIdx >= total - 5 && !windowState.isProgrammaticJumping && liveHiddenAfterState.value > 0) {
+            Triple(lastIdx, info.totalItemsCount, pendingPageAnchor != null)
+        }.collect { (lastIdx, total, moving) ->
+            if (!moving && total > 0 && lastIdx >= total - 5 && !windowState.isProgrammaticJumping && liveHiddenAfterState.value > 0) {
                 val settleWait = jumpSettleUntilMsState.value - System.currentTimeMillis()
                 if (settleWait > 0L) {
                     kotlinx.coroutines.delay(settleWait + 16L)
@@ -3705,6 +3463,7 @@ private fun ChatTimelinePane(
                 val lastNow = infoNow.visibleItemsInfo.lastOrNull()?.index ?: -1
                 if (infoNow.totalItemsCount > 0 &&
                     lastNow >= infoNow.totalItemsCount - 5 &&
+                    pendingPageAnchor == null &&
                     !windowState.isProgrammaticJumping &&
                     liveHiddenAfterState.value > 0
                 ) {

@@ -225,6 +225,7 @@ def inspect_previous_job(job):
     os.environ.update(DEVICE_API=device["api"], SHAPE=device["shape"], **mode_flags(mode, device["shape"]))
     # A legacy run can be validated only to its recorded level of evidence.
     os.environ["LAB_MODE"] = mode if current else ""
+    os.environ["LAB_TIMELINE"] = "true" if re.search(r"(?m)\bLAB_TIMELINE:\s+true\s*$", log) else "false"
     records, passed = collect_prefix("gs://" + "/".join(parts) + "/")
     validate(records, passed)
     steps = [s for s in meta.get("steps", []) if s.get("name") ==
@@ -457,6 +458,39 @@ def validate_iterations(records, required, profile=True):
                 raise RuntimeError(f"Incomplete {stage} in UI pass {iteration}")
 
 
+def validate_timeline(records):
+    """Require both ends, bounded intermediate pages and a live jump with no new tokens."""
+    expected = [(direction, n) for direction, final in (("earlier", 99), ("later", 97))
+                for n in (1, 20, 40, 60, 80, final)]
+    rows = [r for r in records if r["stage"] == "timeline"]
+    if [(r.get("step"), int(r.get("pages", -1))) for r in rows] != expected:
+        raise RuntimeError("Timeline traversal missing, duplicated or out of order")
+    elapsed = {}
+    for r in rows:
+        maximum = 80 if (r["step"], r["pages"]) == ("earlier", "1") else 120
+        duration = int(r.get("ms", -1))
+        heap, used = int(r.get("maxHeapMiB", -1)), int(r.get("heapKiB", -1))
+        if (r.get("messages") != "4000" or int(r.get("maximum", -1)) != maximum
+                or duration <= elapsed.get(r["step"], 0) or not 0 < used <= heap * 1024
+                or int(r.get("pssKiB", -1)) <= 0):
+            raise RuntimeError("Invalid history window or traversal measurement")
+        elapsed[r["step"]] = duration
+    live = [r for r in records if r["stage"] == "timelineLive"]
+    if (len(live) != 1 or live[0].get("messages") != "24" or live[0].get("settled") != "true"
+            or int(live[0].get("ms", 0)) <= 0):
+        raise RuntimeError("Live search did not settle before the next stream event")
+
+
+def selected_devices(mode, model=""):
+    devices = matrix(mode)
+    if not model:
+        return devices
+    selected = [entry for entry in devices if entry["id"] == model]
+    if not selected:
+        raise ValueError("Model is not part of the selected Android workload")
+    return selected
+
+
 def validate(records, passed, *, reuse_fixture=False, samples=24):
     """Cloud runs always validate their own seed. Local AVDs can explicitly reuse a seeded DB."""
     if not 3 <= samples <= 100:
@@ -465,6 +499,8 @@ def validate(records, passed, *, reuse_fixture=False, samples=24):
                           or os.environ.get("RECOVERY") == "true" or os.environ.get("ROUND_TRIP") == "true"):
         raise ValueError("Only local profile runs can reuse an existing fixture")
     seen = {row["stage"] for row in records}
+    if os.environ.get("LAB_TIMELINE") == "true" or {"timeline", "timelineLive"} & seen:
+        validate_timeline(records)
     missing = required_stages() - seen
     if reuse_fixture:
         missing.discard("seeded")
@@ -636,6 +672,6 @@ if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] == "--inspect":
         inspect_previous_job(sys.argv[2])
     elif sys.argv[1:] == ["--matrix"]:
-        print("devices=" + json.dumps(matrix(os.environ["MODE"]), separators=(",", ":")))
+        print("devices=" + json.dumps(selected_devices(os.environ["MODE"], os.environ.get("FOCUS_MODEL")), separators=(",", ":")))
     else:
         main()

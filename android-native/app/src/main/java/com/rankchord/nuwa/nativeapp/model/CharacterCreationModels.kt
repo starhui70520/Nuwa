@@ -75,7 +75,15 @@ data class StudioPackagePayload(
     val characters: List<CharacterCard> = emptyList(),
     val worldbook: List<WorldbookEntry> = emptyList(),
     val sourceFormat: String = "nuwa",
-)
+) {
+    /** A full package can also repeat its leading group in the groups array. First ID wins. */
+    internal fun groupsForImport(): Collection<CreationGroup> = buildMap {
+        group?.let { put(it.id, it) }
+        for (item in groups) {
+            if (item.id !in this) put(item.id, item)
+        }
+    }.values
+}
 
 enum class LoreActivationMode(val key: String, val labelZh: String, val descZh: String) {
     ALWAYS("always", "常驻生效", "作为底层法则固定注入（高缓存命中）"),
