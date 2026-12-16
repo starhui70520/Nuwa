@@ -1,7 +1,7 @@
 import Foundation
 
 enum CompactionRejection: String, LocalizedError, Sendable {
-    case incomplete, truncated, invalid, noSavings, changed
+    case incomplete, truncated, invalid, noSavings, requestNotSmaller, changed
 
     static func requireNormalFinish(_ reason: String?) throws {
         switch reason?.lowercased() {
@@ -20,6 +20,9 @@ enum CompactionRejection: String, LocalizedError, Sendable {
         case .truncated: return english ? "Summary was truncated" : "摘要被截断"
         case .invalid: return english ? "Summary has no usable text" : "未获得有效摘要正文"
         case .noSavings: return english ? "Summary would not reduce input" : "摘要加上消息包装后未减少输入"
+        case .requestNotSmaller:
+            return english ? "The replacement request was not smaller. This segment was not sent."
+                : "拆分后的请求没有变小，已停止发送这一段"
         case .changed: return english ? "This branch or its memory changed" : "对话分支或记忆已改变"
         }
     }
@@ -187,7 +190,7 @@ extension ContextCompaction {
 /// A timeout or an interrupted stream may already have consumed the request.
 /// Only an explicit size rejection permits resubmission with a smaller input.
 enum CompactionRecovery: Equatable {
-    case resize, pauseQueue, fail
+    case resize, pauseQueue, stopBatch, fail
 
     static func action(for error: Error) -> Self {
         if error is URLError || (error as? CompactionRejection) == .incomplete { return .pauseQueue }
@@ -195,6 +198,7 @@ enum CompactionRecovery: Equatable {
         switch failure {
         case .interruptedStream, .streamError: return .pauseQueue
         case .httpError(let code, let detail):
+            if code == 401 || code == 402 || code == 403 { return .stopBatch }
             if code == 429 || code == 408 || (500...599).contains(code) { return .pauseQueue }
             if code == 413 { return .resize }
             guard code == 400 || code == 422 else { return .fail }

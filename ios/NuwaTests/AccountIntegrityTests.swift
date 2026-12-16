@@ -228,6 +228,7 @@ final class AccountIntegrityTests: XCTestCase {
         XCTAssertEqual(request.baseUrl, SettingsStore.rankAIBaseUrl)
         XCTAssertTrue(request.secret != settings.activeSecret)
         XCTAssertTrue(request.requiresSummaryFinish)
+        XCTAssertNotNil(request.compactionLimit)
         XCTAssertFalse(settings.shouldAutoCompact(session))
         settings.allowExternalCompaction = true
         XCTAssertTrue(settings.shouldAutoCompact(session))

@@ -23,14 +23,16 @@ struct SponsoredCompaction: Sendable {
     }
 
     /// This is the sole request builder using the platform-paid credential.
-    func request(prompt: String, system: String) -> AIClient.StreamParams {
+    func request(
+        prompt: String, system: String, limit: CompactionRequestLimit = CompactionRequestLimit()
+    ) -> AIClient.StreamParams {
         AIClient.StreamParams(
             history: [], compactions: nil, question: ChatMessage(role: .user, content: prompt),
             prefixReply: nil, useAccount: false, apiProtocol: .openai,
             baseUrl: SettingsStore.rankAIBaseUrl, secret: SettingsStore.rankAIKey, model: SettingsStore.rankAIModel,
             customSystemPrompt: system, thinkingEnabled: false, searchEnabled: false, wantsTitle: false,
             latestReminder: nil, omitExtendedFor1M: true, rejectedFileIds: [], imageCap: 0,
-            openAIIncludeThinking: true, requiresSummaryFinish: true
+            openAIIncludeThinking: true, requiresSummaryFinish: true, compactionLimit: limit
         )
     }
 }

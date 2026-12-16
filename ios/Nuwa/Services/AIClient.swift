@@ -940,6 +940,7 @@ enum AIClient {
         var requiresSummaryFinish: Bool = false
         var requiresStudioFinish: Bool = false
         var requestScope: StreamRequestScope? = nil
+        var compactionLimit: CompactionRequestLimit? = nil
 
         /// Inspect the provider's reason before mapping it to the chat UI's stop reasons.
         func validateFinish(_ reason: String?) throws {
@@ -963,14 +964,6 @@ enum AIClient {
             if requiresSummaryFinish { throw CompactionRejection.invalid }
             if requiresStudioFinish { throw StudioResponseError.refused }
         }
-    }
-
-    static func generateCompactionSummary(
-        promptText: String, systemPrompt: String, authorization: SponsoredCompaction
-    ) async throws -> String {
-        try Task.checkCancellation()
-        let params = authorization.request(prompt: promptText, system: systemPrompt)
-        return try await collectSummary(streamChat(params))
     }
 
     static func collectSummary(_ events: AsyncThrowingStream<AIStreamEvent, Error>) async throws -> String {
@@ -1512,13 +1505,15 @@ enum AIClient {
     /// temporary file via `httpBodyStream` so multimodal base64 payloads aren't duplicated in URLSession RAM.
     private static func attachStreamingJSONBody(
         _ jsonObject: [String: Any], to request: inout URLRequest, scope: StreamRequestScope,
-        images: StreamImageSelection, canDropExtendedFields: Bool
+        images: StreamImageSelection, canDropExtendedFields: Bool, compactionLimit: CompactionRequestLimit? = nil
     ) throws -> URL? {
         var tempURL: URL?
         var inlineData: Data?
         var serializedCount = 0
         try autoreleasepool {
             let encoded = try scope.encode(jsonObject, images: images, canDropExtendedFields: canDropExtendedFields)
+            // Check the exact bytes used for either the in-memory or file-backed POST.
+            try compactionLimit?.admit(encoded.count)
             serializedCount = encoded.count
             if encoded.count > 512 * 1024 {
                 let spill = FileManager.default.temporaryDirectory
@@ -1694,7 +1689,8 @@ enum AIClient {
         request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
         let bodySpillURL = try attachStreamingJSONBody(
             body, to: &request, scope: scope, images: images,
-            canDropExtendedFields: body["tools"] != nil || body["web_search_options"] != nil
+            canDropExtendedFields: body["tools"] != nil || body["web_search_options"] != nil,
+            compactionLimit: params.compactionLimit
         )
         defer {
             if let bodySpillURL {
@@ -1708,6 +1704,11 @@ enum AIClient {
         }
         if !(200...299).contains(http.statusCode) {
             let errText = try await collectErrorText(from: bytes)
+            // Platform-paid compaction allows only a smaller replacement after
+            // an explicit input-size refusal. Never negotiate optional fields.
+            if params.compactionLimit != nil {
+                throw AIClientError.httpError(http.statusCode, errText)
+            }
             // A legacy compatible server can explicitly reject this optional
             // field before the stream starts. Never replay a successful stream.
             if includeUsage, TurnContext.unsupportedStreamUsage(status: http.statusCode, body: errText) {
@@ -2097,7 +2098,10 @@ enum AIClient {
             }
         }
 
-        guard frames.sawDone || finishReason?.isEmpty == false else { throw AIClientError.interruptedStream }
+        guard frames.sawDone || finishReason?.isEmpty == false else {
+            if params.compactionLimit != nil { throw CompactionRejection.incomplete }
+            throw AIClientError.interruptedStream
+        }
         try params.validateFinish(finishReason)
         if let thIdx = thinkingIdx { continuation.yield(.blockStop(index: thIdx)) }
         if let tIdx = textIdx { continuation.yield(.blockStop(index: tIdx)) }

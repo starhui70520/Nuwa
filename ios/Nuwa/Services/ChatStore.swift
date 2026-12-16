@@ -2613,54 +2613,6 @@ final class ChatStore: ObservableObject {
         compactionTasks[sessionId]?.cancel()
     }
 
-    private nonisolated static func describeCompactionError(
-        _ error: Error,
-        locale: AppLocale
-    ) -> (status: Int?, message: String) {
-        if let reason = error as? CompactionRejection {
-            return (nil, reason.message(english: locale == .enUS))
-        }
-        if let apiError = error as? AIClientError {
-            switch apiError {
-            case .httpError(let code, _):
-                if code == 401 || code == 402 {
-                    return (
-                        code,
-                        L10n.t("compactErrorQuota", locale: locale)
-                            .replacingOccurrences(of: "{status}", with: String(code))
-                    )
-                }
-                if code == 429 {
-                    return (429, L10n.t("compactErrorRateLimit", locale: locale))
-                }
-                if CompactionRecovery.action(for: error) == .resize {
-                    return (
-                        code,
-                        L10n.t("compactErrorTooLarge", locale: locale)
-                            .replacingOccurrences(of: "{status}", with: String(code))
-                    )
-                }
-                if code >= 500 {
-                    return (
-                        code,
-                        L10n.t("compactErrorServerBusy", locale: locale)
-                            .replacingOccurrences(of: "{status}", with: String(code))
-                    )
-                }
-                return (code, L10n.t("compactMemoryFailed", locale: locale))
-            case .interruptedStream:
-                return (nil, L10n.t("compactErrorInterrupted", locale: locale))
-            default:
-                return (nil, apiError.localizedDescription)
-            }
-        }
-        if error is URLError {
-            return (nil, L10n.t("compactErrorNetwork", locale: locale))
-        }
-        let desc = error.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
-        return (nil, desc.isEmpty ? L10n.t("compactMemoryFailed", locale: locale) : desc)
-    }
-
     @discardableResult
     func compactSession(
         _ sessionId: UUID,
@@ -2702,18 +2654,14 @@ final class ChatStore: ObservableObject {
 
         let initialRevision = sessionRevisions[sessionId]
         let batchID = String(UUID().uuidString.prefix(8))
-        let model = SettingsStore.rankAIModel
         let locale = settings.locale
+        let worker = SponsoredCompactionWorker(
+            source: source, locale: locale, includeImageText: authorization.includeImageText,
+            isAllowed: { await authorization.isAllowed(settings) },
+            makeRequest: { authorization.request(prompt: $0, system: $1, limit: $2) }
+        )
 
         compactingProgress[sessionId] = CompactionProgress(done: 0, total: initialTargets.count)
-
-        enum ChunkResult {
-            case success(CompactionSpan)
-            case split([CompactionTarget])
-            case circuitBreaker(status: Int, message: String, detail: String)
-            case failed(status: Int?, message: String, detail: String, pause: Bool)
-            case cancelled
-        }
 
         let workerTask = Task<CompactionOutcome, Never> { @MainActor in
             self.beginNetworkKeepAlive()
@@ -2723,7 +2671,7 @@ final class ChatStore: ObservableObject {
                 self.compactingProgress.removeValue(forKey: sessionId)
             }
 
-            var queue = initialTargets
+            var queue = initialTargets.map { SponsoredCompactionWorker.Item($0) }
             var completed = 0
             var succeeded = 0
             var failed = 0
@@ -2743,84 +2691,17 @@ final class ChatStore: ObservableObject {
             let baseConcurrency = initialTargets.count <= 3 ? 1 : ContextCompaction.batchCompactConcurrency
             var openingAnchorBarrier = initialTargets.count > 3 && initialTargets.first?.startRoundNumber == 1
 
-            await withTaskGroup(of: (CompactionTarget, ChunkResult).self) { group in
+            await withTaskGroup(of: (CompactionTarget, SponsoredCompactionWorker.Result).self) { group in
                 func enqueueUpToCapacity(liveSpans: [CompactionSpan]?) {
                     let allowedConcurrency = openingAnchorBarrier ? 1 : baseConcurrency
                     while !Task.isCancelled
                             && !circuitBroken && !queuePaused
                             && inFlight < allowedConcurrency
                             && !queue.isEmpty {
-                        var target = queue.removeFirst()
-                        if !target.strippedPreviousSummaries {
-                            target.previousSummaries = ContextCompaction.recentPreviousSummariesForMessages(
-                                visibleMessages: visible,
-                                compactions: liveSpans,
-                                beforeRoundIndex: target.startRoundNumber - 1
-                            )
-                        }
+                        let item = queue.removeFirst().resolvingPrevious(in: visible, spans: liveSpans)
                         inFlight += 1
-                        let frozenTarget = target
-                        let systemPrompt = ContextCompaction.systemPrompt(for: frozenTarget.scene)
-
                         group.addTask {
-                            guard !Task.isCancelled, await authorization.isAllowed(settings) else {
-                                return (frozenTarget, .cancelled)
-                            }
-                            let promptText = ContextCompaction.formatTranscriptForCompaction(
-                                frozenTarget, includeImageText: authorization.includeImageText
-                            ) { file in
-                                if file.isImage {
-                                    return CompactionRules.imageText(file, approved: authorization.includeImageText)
-                                }
-                                return AttachmentStore.readTextForCompaction(
-                                    for: file, maxChars: ContextCompaction.maxCompactionAttachmentCharsPerFile
-                                )
-                            }
-                            if Task.isCancelled { return (frozenTarget, .cancelled) }
-                            do {
-                                guard await authorization.isAllowed(settings) else { return (frozenTarget, .cancelled) }
-                                let raw = try await AIClient.generateCompactionSummary(
-                                    promptText: promptText,
-                                    systemPrompt: systemPrompt,
-                                    authorization: authorization
-                                )
-                                let span = try ContextCompaction.validateSummary(
-                                    raw, target: frozenTarget, source: source, model: model
-                                )
-                                return (frozenTarget, .success(span))
-                            } catch {
-                                if Task.isCancelled || error is CancellationError {
-                                    return (frozenTarget, .cancelled)
-                                }
-                                let info = Self.describeCompactionError(error, locale: locale)
-                                let detail = (error as? CompactionRejection)?.rawValue ?? ClientDiagnostics.failure(error)
-                                if let code = info.status, code == 401 || code == 402 {
-                                    return (frozenTarget, .circuitBreaker(status: code, message: info.message, detail: detail))
-                                }
-                                let action = CompactionRecovery.action(for: error)
-                                if action == .resize {
-                                    if let (left, right) = ContextCompaction.splitCompactionTarget(frozenTarget) {
-                                        return (frozenTarget, .split([left, right]))
-                                    }
-                                    if !frozenTarget.strippedPreviousSummaries && !frozenTarget.previousSummaries.isEmpty {
-                                        let stripped = CompactionTarget(
-                                            rounds: frozenTarget.rounds,
-                                            startMessageId: frozenTarget.startMessageId,
-                                            endMessageId: frozenTarget.endMessageId,
-                                            startRoundNumber: frozenTarget.startRoundNumber,
-                                            endRoundNumber: frozenTarget.endRoundNumber,
-                                            scene: frozenTarget.scene,
-                                            title: frozenTarget.title,
-                                            originalTokensEstimate: frozenTarget.originalTokensEstimate,
-                                            previousSummaries: [],
-                                            strippedPreviousSummaries: true
-                                        )
-                                        return (frozenTarget, .split([stripped]))
-                                    }
-                                }
-                                return (frozenTarget, .failed(status: info.status, message: info.message,
-                                                              detail: detail, pause: action == .pauseQueue))
-                            }
+                            (item.target, await worker.run(item))
                         }
                     }
                 }
@@ -2870,7 +2751,7 @@ final class ChatStore: ObservableObject {
                         completed += 1
                     case .split(let parts):
                         if !Task.isCancelled && !circuitBroken {
-                            retry.split(target, into: parts)
+                            retry.split(target, into: parts.map(\.target))
                             queue.insert(contentsOf: parts, at: 0)
                             if parts.count > 1 {
                                 total += (parts.count - 1)

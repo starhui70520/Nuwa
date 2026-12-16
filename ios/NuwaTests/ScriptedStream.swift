@@ -8,22 +8,33 @@ import FoundationNetworking
 /// additional attempts. No request header, query string or body is recorded.
 final class ScriptedStream: URLProtocol {
     struct Observation: Sendable {
+        let byteCount: Int
         let files: [String]
         let hasUsage: Bool
         let hasThinking: Bool
         let hasSearch: Bool
 
         init(_ request: URLRequest) throws {
-            let json: Any
+            let data: Data
             if let bytes = request.httpBody {
-                json = try JSONSerialization.jsonObject(with: bytes)
+                data = bytes
             } else if let stream = request.httpBodyStream {
                 stream.open()
                 defer { stream.close() }
-                json = try JSONSerialization.jsonObject(with: stream)
+                var bytes = Data()
+                var buffer = [UInt8](repeating: 0, count: 8192)
+                while true {
+                    let count = stream.read(&buffer, maxLength: 8192)
+                    guard count >= 0 else { throw URLError(.cannotParseResponse) }
+                    if count == 0 { break }
+                    bytes.append(contentsOf: buffer.prefix(count))
+                }
+                data = bytes
             } else {
                 throw URLError(.zeroByteResource)
             }
+            byteCount = data.count
+            let json = try JSONSerialization.jsonObject(with: data)
             guard let body = json as? [String: Any] else { throw URLError(.cannotParseResponse) }
             let messages = body["messages"] as? [[String: Any]] ?? []
             var detected = [String]()
