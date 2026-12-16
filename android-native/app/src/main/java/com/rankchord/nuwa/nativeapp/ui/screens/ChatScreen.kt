@@ -94,6 +94,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
@@ -151,6 +152,7 @@ import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
@@ -1644,7 +1646,14 @@ private fun ChatMainSurface(
 
     val displayTimeline = if (isPushingUpNewChat) frozenOutgoingTimeline else timeline
     val displaySessionId = if (isPushingUpNewChat) frozenOutgoingSessionId else state.activeSessionId
-    val windowState = remember(displaySessionId) { ChatHistoryWindowState() }
+    // A search can select the id before its messages arrive. Set up the
+    // opening window once the matching timeline becomes available.
+    val windowState = remember(displaySessionId, displayTimeline?.sessionId) {
+        ChatHistoryWindowState(
+            openingTimeline = displayTimeline?.takeIf { it.sessionId == displaySessionId },
+            openingTarget = if (isPushingUpNewChat) null else state.pendingJumpMessageId,
+        )
+    }
     val displayStaticCount = remember(displayTimeline) {
         val msgs = displayTimeline?.messages.orEmpty()
         val last = msgs.lastOrNull()
@@ -2495,7 +2504,10 @@ internal fun computeHistoryWindow(
 }
 
 @Stable
-private class ChatHistoryWindowState {
+private class ChatHistoryWindowState(
+    openingTimeline: ActiveTimeline?,
+    openingTarget: String?,
+) {
     /** True = tail-anchored [max(0, N - tailVisibleCount), N); False = head-anchored [0, min(N, headVisibleCount)). */
     var tailAnchored by mutableStateOf(true)
     var tailVisibleCount by mutableIntStateOf(VISIBLE_HISTORY_INITIAL)
@@ -2505,6 +2517,47 @@ private class ChatHistoryWindowState {
     var customEndIndexExclusive by mutableStateOf<Int?>(null)
     var isProgrammaticJumping by mutableStateOf(false)
     var appliedWindowGeneration by mutableIntStateOf(0)
+    private var positionedToken: Long? = null
+
+    // On same-chat jumps the first composition can still contain the old
+    // window. Wait until this target belongs to the incoming set of rows.
+    fun requestJumpPosition(
+        token: Long,
+        list: LazyListState,
+        rows: List<ChatListRow>,
+        targetId: String,
+        clauses: List<String>,
+        headerSlots: Int,
+        offset: Int,
+    ) {
+        if (positionedToken == token) return
+        val row = findBestSearchJumpRowIndex(rows, targetId, clauses)
+        if (row < 0) return
+        positionedToken = token
+        if (list.isScrollInProgress || list.layoutInfo.visibleItemsInfo.any { it.key == rows[row].key }) return
+        list.requestScrollToItem(row + headerSlots, offset)
+    }
+
+    // Avoid building the newest 40 messages only to discard them for a distant
+    // match. Live sessions keep the existing streaming and tail-scroll behavior.
+    private val openingIndex = if (openingTarget != null && openingTimeline != null &&
+        openingTimeline.messages.size > VISIBLE_HISTORY_INITIAL && !openingTimeline.messages.last().isStreaming
+    ) {
+        openingTimeline.messages.indexOfFirst { it.id == openingTarget }
+    } else -1
+
+    init {
+        if (openingIndex >= 0 && openingTimeline != null &&
+            openingIndex < openingTimeline.messages.size - VISIBLE_HISTORY_INITIAL
+        ) {
+            jumpToCenterAround(openingIndex, openingTimeline.messages.size)
+        }
+    }
+
+    fun jumpIndex(messages: List<ChatMessage>, targetId: String): Int {
+        if (openingIndex >= 0 && messages.getOrNull(openingIndex)?.id == targetId) return openingIndex
+        return messages.indexOfFirst { it.id == targetId }
+    }
 
     fun resetToTail() {
         customStartIndex = null
@@ -2631,6 +2684,27 @@ private fun findBestSearchJumpRowIndex(
             else -> false
         }
     }
+}
+
+private fun Density.estimatedSearchOffset(height: Int, top: Int, bottom: Int): Int {
+    // A dismissing drawer IME can temporarily inflate the bottom padding.
+    val usable = (height - top - bottom.coerceAtMost(180.dp.roundToPx())).coerceAtLeast(0)
+    return -(usable * 0.42f).toInt().coerceAtLeast(24.dp.roundToPx())
+}
+
+private suspend fun LazyListState.centerSearchRow(index: Int, key: String, offset: Int) {
+    // Both settling passes use the latest measured row. A boundary can make
+    // a requested center unreachable even on a long timeline.
+    val row = layoutInfo.visibleItemsInfo.firstOrNull { it.index == index && it.key == key }
+    if (row != null && !isScrollInProgress) {
+        val desiredTop = -offset
+        when {
+            row.offset == desiredTop -> return
+            row.offset > desiredTop && !canScrollForward -> return
+            row.offset < desiredTop && !canScrollBackward -> return
+        }
+    }
+    scrollToItem(index, scrollOffset = offset)
 }
 
 private data class ExpandEarlierAnchor(
@@ -2760,6 +2834,23 @@ private fun ChatTimelinePane(
             hasCharacterCallMessageIds = hasCharCallMsgIds,
             isCharacterSession = isCharacterSession,
         )
+    }
+
+    val jumpClauses = if (pendingJumpMessageId == null) emptyList() else remember(pendingJumpQuery) {
+        pendingJumpQuery?.let { SearchTokenizer.parseQuery(it)?.clauses }.orEmpty()
+    }
+    // Position the first measure of a fresh static window near the hit.
+    // Retain both settling passes for disclosure, IME and exact row height.
+    if (pendingJumpMessageId != null && timeline?.sessionId == activeSessionId && liveId == null) {
+        SideEffect {
+            val offset = with(density) {
+                estimatedSearchOffset(contentAreaHeightPx, topContentPadding.roundToPx(), bottomContentPadding.roundToPx())
+            }
+            windowState.requestJumpPosition(
+                pendingJumpToken, listState, staticRows, pendingJumpMessageId, jumpClauses,
+                headerSlots = if (hiddenBeforeCount > 0) 1 else 0, offset = offset,
+            )
+        }
     }
 
     LaunchedEffect(windowRange.startIndex, windowRange.endIndexExclusive, staticRows.firstOrNull()?.key, staticRows.lastOrNull()?.key) {
@@ -3370,12 +3461,12 @@ private fun ChatTimelinePane(
         if (timeline == null || timeline.sessionId != activeSessionId || baseMessages.isEmpty()) {
             return@LaunchedEffect
         }
-        val targetIdx = baseMessages.indexOfFirst { it.id == targetId }
+        val targetIdx = windowState.jumpIndex(baseMessages, targetId)
         if (targetIdx < 0) {
             viewModel.consumePendingJump()
             return@LaunchedEffect
         }
-        val clauses = pendingJumpQuery?.let { SearchTokenizer.parseQuery(it)?.clauses }.orEmpty()
+        val clauses = jumpClauses
         stickyAtBottom = false
         windowState.isProgrammaticJumping = true
         jumpSettleUntilMs = System.currentTimeMillis() + 750L
@@ -3434,14 +3525,10 @@ private fun ChatTimelinePane(
                     // (cap afterContentPadding so a dismissing sidebar IME never skews the center upward!)
                     val initInfo = listState.layoutInfo
                     val initFullH = (initInfo.viewportEndOffset - initInfo.viewportStartOffset).coerceAtLeast(0)
-                    val initRestingBottom = initInfo.afterContentPadding.coerceAtMost(maxRestingBottomPx)
-                    val initUsableH = (initFullH - initInfo.beforeContentPadding - initRestingBottom).coerceAtLeast(0)
-                    val estimatedCenterOffset = if (initUsableH > 0) {
-                        -((initUsableH * 0.42f).toInt().coerceAtLeast(minTopMarginPx))
-                    } else {
-                        -minTopMarginPx
-                    }
-                    listState.scrollToItem(lazyIdx, scrollOffset = estimatedCenterOffset)
+                    val estimatedCenterOffset = density.estimatedSearchOffset(
+                        initFullH, initInfo.beforeContentPadding, initInfo.afterContentPadding,
+                    )
+                    listState.centerSearchRow(lazyIdx, targetRowKey, estimatedCenterOffset)
 
                     // Wait 2 frames for newly composed Markdown blocks & drawer/IME layout to settle,
                     // then center using the paragraph's EXACT measured pixel height!
@@ -3465,7 +3552,7 @@ private fun ChatTimelinePane(
                         } else {
                             -minTopMarginPx
                         }
-                        listState.scrollToItem(settledLazyIdx, scrollOffset = exactCenterOffset)
+                        listState.centerSearchRow(settledLazyIdx, settledKey, exactCenterOffset)
                         blinkingRowKey = settledKey
                         blinkTriggerToken += 1L
                     } else {

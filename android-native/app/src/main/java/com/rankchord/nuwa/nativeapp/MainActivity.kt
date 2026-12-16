@@ -95,6 +95,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Establish the window geometry before the first Compose measurement. Theme
+        // changes below only update system bar appearance.
+        enableEdgeToEdge()
         // openUrl initializes Custom Tabs on demand. Browsing local history
         // should not start or hold a separate browser service.
         handleIncomingIntent(intent, initial = true)

@@ -73,7 +73,12 @@ class LargeHistoryUiTest {
         val viewport = Rect(0, 0, screen.widthPixels, screen.heightPixels)
         fun visit(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
             if (node.packageName?.toString() != LAB) return null
-            if (node.isVisibleToUser && match(node) && Rect.intersects(viewport, node.bounds())) return node
+            // Older UiAutomation caches descendants even after root.refresh(). A recycled
+            // LazyColumn row must still expose the requested label and screen bounds.
+            if (node.isVisibleToUser && match(node) && node.refresh() &&
+                node.packageName?.toString() == LAB && node.isVisibleToUser && match(node) &&
+                Rect.intersects(viewport, node.bounds())
+            ) return node
             for (i in 0 until node.childCount) {
                 val child = node.getChild(i) ?: continue
                 visit(child)?.let { return it }
@@ -102,8 +107,12 @@ class LargeHistoryUiTest {
         repeat(5) {
             check(current.packageName?.toString() == LAB && current.isVisibleToUser)
             if (current.isClickable) {
-                check(current.isEnabled && current.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
-                    "Lab UI rejected click"
+                check(current.refresh() && current.packageName?.toString() == LAB &&
+                    current.isVisibleToUser && current.isClickable && current.isEnabled) {
+                    "Lab UI lost the enabled click target"
+                }
+                check(current.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                    "Lab UI rejected an enabled click"
                 }
                 return
             }
@@ -121,8 +130,18 @@ class LargeHistoryUiTest {
         var nextScroll = clock + 700
         var attempts = 0
         val deadline = clock + 30_000
+        val labels = setOf(zh, en)
+        var before: Rect? = null
         do {
-            find { it.isEnabled && it.text?.toString() in setOf(zh, en) }?.let { return it }
+            val button = find { it.isEnabled && it.text?.toString() in labels }
+            if (button != null) {
+                val bounds = button.bounds()
+                if (before == bounds) return button
+                before = bounds
+                nextScroll = clock + 700
+            } else {
+                before = null
+            }
             if (clock >= nextScroll && attempts < 5) {
                 val list = find { node ->
                     node.isScrollable && node.bounds().centerX() < screen.widthPixels / 2 &&
@@ -245,6 +264,47 @@ class LargeHistoryUiTest {
         }
     }
 
+    private fun checkComposer(activity: MainActivity) {
+        fun insets(): Pair<Int, Int> {
+            val frame = Rect()
+            var height = 0
+            runner.runOnMainSync {
+                val decor = activity.window.decorView
+                decor.getWindowVisibleDisplayFrame(frame)
+                height = decor.height
+            }
+            return height to frame.bottom
+        }
+        fun sample(label: String): Boolean {
+            val (height, bottom) = insets()
+            val input = find { it.isEditable && it.text?.contains(BODY) != true }
+            val center = input?.bounds()?.centerY() ?: -1
+            var top = -1
+            var available = 0
+            runner.runOnMainSync {
+                val content = activity.findViewById<android.view.View>(android.R.id.content)
+                val location = IntArray(2)
+                content.getLocationInWindow(location)
+                top = location[1]
+                available = content.height
+            }
+            report("stage=uiInput step=$label screenPx=$height visiblePx=$bottom topPx=$top" +
+                " contentPx=$available centerPx=$center")
+            return center in bottom / 2 until bottom
+        }
+        // Explicit software-keyboard devices only. No input, coordinates or shell key injection.
+        SystemClock.sleep(550)
+        sample("settled")
+        val composer = visible("composer") { it.isEditable && it.text?.contains(BODY) != true }
+        click(composer)
+        await("visible software keyboard", 5_000) {
+            val (height, bottom) = insets()
+            height - bottom > 96 * screen.density
+        }
+        SystemClock.sleep(500)
+        assertTrue("Composer must stay close to the keyboard without hiding the conversation", sample("editing"))
+    }
+
     private fun exerciseOnce(awaitFinish: Boolean) {
         val args = InstrumentationRegistry.getArguments()
         check(app.packageName == LAB)
@@ -334,7 +394,10 @@ class LargeHistoryUiTest {
             assertEquals(rounds * 2, session.messages.size)
             assertEquals(target, session.messages.last().id)
             assertTrue(session.messages.last().content.contains("$BODY 记录1"))
-            if (!wide) await("closed drawer") { find(::searchField) == null }
+            if (!wide) await("closed drawer") {
+                find { searchField(it) && it.text?.contains(BODY) == true } == null
+            }
+            if (!wide && args.getString("imeProbe") == "true") checkComposer(activity)
             visible("target answer in timeline") {
                 !it.isEditable && it.text?.contains("$BODY 记录1") == true &&
                     (!wide || it.bounds().centerX() > screen.widthPixels * 0.35f)
