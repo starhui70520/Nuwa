@@ -5,9 +5,28 @@ import type { Session } from '../types.js'
 import { EXPORT_FORMAT_VERSION, type Manifest, type SessionIndexEntry } from './format.js'
 import { INDEX_PATH, MANIFEST_PATH, imagePath, sessionPath } from './paths.js'
 import { toIndexEntry, toSessionFile } from './toArchive.js'
-import { writeArchive } from './zipWriter.js'
+import { ArchiveParts, writeArchive } from './zipWriter.js'
 
-const json = (value: unknown) => new Blob([JSON.stringify(value)], { type: 'application/json' })
+const encoder = new TextEncoder()
+const json = (value: unknown) => encoder.encode(JSON.stringify(value))
+
+// Emit the index at the end of the sessions, without holding the full object
+// array and its JSON string together. Only the current row is serialized in JS.
+const archiveIndex = () => {
+  const parts = new ArchiveParts()
+  let first = true
+  parts.append(encoder.encode('['))
+  return {
+    add: (row: SessionIndexEntry) => {
+      parts.append(encoder.encode((first ? '' : ',') + JSON.stringify(row)))
+      first = false
+    },
+    finish: () => {
+      parts.append(encoder.encode(']'))
+      return parts.finish('application/json')
+    },
+  }
+}
 
 /** 单次写入原生桥接的文本分片（字符数）与二进制分片（字节数，384KB -> 512KB Base64） */
 const NATIVE_TEXT_CHUNK_CHARS = 192 * 1024
@@ -27,11 +46,13 @@ const writeNativeTextEntry = async (
   text: string
 ): Promise<void> => {
   await DeepSeekMigration.exportZipOpenEntry({ exportId, entryName, compress: true })
-  for (let offset = 0; offset < text.length; offset += NATIVE_TEXT_CHUNK_CHARS) {
-    await DeepSeekMigration.exportZipWriteChunk({
-      exportId,
-      dataUtf8: text.slice(offset, offset + NATIVE_TEXT_CHUNK_CHARS),
-    })
+  for (let offset = 0; offset < text.length; ) {
+    let end = Math.min(text.length, offset + NATIVE_TEXT_CHUNK_CHARS)
+    if (end < text.length && (text.charCodeAt(end - 1) & 0xfc00) === 0xd800) {
+      end--
+    }
+    await DeepSeekMigration.exportZipWriteChunk({ exportId, dataUtf8: text.slice(offset, end) })
+    offset = end
   }
   await DeepSeekMigration.exportZipCloseEntry({ exportId })
 }
@@ -108,21 +129,21 @@ export const exportArchiveToNativeAndroid = async (
     const manifest: Manifest = { export_format_version: EXPORT_FORMAT_VERSION }
     await writeNativeTextEntry(exportId, MANIFEST_PATH, JSON.stringify(manifest))
 
-    const index: SessionIndexEntry[] = []
+    const index = archiveIndex()
     const images = archiveImages(pending)
     let sessionCount = 0
 
     for await (const session of sessions) {
       const data = await images.encodeSession(session)
       await writeNativeTextEntry(exportId, sessionPath(session.id), JSON.stringify(data))
-      index.push(toIndexEntry(data))
+      index.add(toIndexEntry(data))
       sessionCount += 1
       if (sessionCount % 4 === 0) {
         await yieldToMain()
       }
     }
 
-    await writeNativeTextEntry(exportId, INDEX_PATH, JSON.stringify(index))
+    await writeNativeBlobEntry(exportId, INDEX_PATH, index.finish(), true)
 
     let imageCount = 0
     for await (const { name, blob } of images.entries()) {
@@ -151,19 +172,17 @@ export const exportArchive = async (
   pending?: ReadonlyMap<string, Blob>
 ): Promise<Blob> => {
   const manifest: Manifest = { export_format_version: EXPORT_FORMAT_VERSION }
-  const entries = [{ name: MANIFEST_PATH, blob: json(manifest) }]
-  const images = archiveImages(pending)
-  const index: SessionIndexEntry[] = []
-
-  for await (const session of sessions) {
-    const data = await images.encodeSession(session)
-    entries.push({ name: sessionPath(session.id), blob: json(data) })
-    index.push(toIndexEntry(data))
+  async function* entries() {
+    yield { name: MANIFEST_PATH, blob: json(manifest) }
+    const images = archiveImages(pending)
+    const index = archiveIndex()
+    for await (const session of sessions) {
+      const data = await images.encodeSession(session)
+      index.add(toIndexEntry(data))
+      yield { name: sessionPath(session.id), sessionId: session.id, blob: json(data) }
+    }
+    yield { name: INDEX_PATH, blob: index.finish() }
+    yield* images.entries()
   }
-  entries.push({ name: INDEX_PATH, blob: json(index) })
-
-  for await (const entry of images.entries()) {
-    entries.push(entry)
-  }
-  return writeArchive(entries)
+  return writeArchive(entries())
 }

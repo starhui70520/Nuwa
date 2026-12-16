@@ -171,6 +171,7 @@ export const planHistoryMerge = (
             },
           }
         : {}),
+      ...(existing.archiveForkIds ? { archiveForkIds: existing.archiveForkIds } : {}),
       ...(existing.pinnedAt && !incoming.pinnedAt ? { pinnedAt: existing.pinnedAt } : {}),
       ...(existing.autoCompact !== undefined ? { autoCompact: existing.autoCompact } : {}),
       ...(compactions.length ? { compactions } : {}),
@@ -182,12 +183,13 @@ export const planHistoryMerge = (
 }
 
 /** Blob 异步读取不能放在 IndexedDB 写事务中。按块逐字节比较，文件再大也无需一次展开。 */
-export const sameFileContents = async (a: Blob, b: Blob) => {
+export const sameFileContents = async (a: Blob, b: Blob, signal?: AbortSignal) => {
   if (a.size !== b.size) {
     return false
   }
   const chunk = 1024 * 1024
   for (let offset = 0; offset < a.size; offset += chunk) {
+    signal?.throwIfAborted()
     const left = new Uint8Array(await a.slice(offset, offset + chunk).arrayBuffer())
     const right = new Uint8Array(await b.slice(offset, offset + chunk).arrayBuffer())
     for (let i = 0; i < left.length; i++) {

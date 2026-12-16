@@ -189,12 +189,21 @@ export type Session = {
   autoCompact?: boolean
   /** undefined 表示线性消息列表；null 表示空会话。 */
   rootMessageId?: string | null
+  /** 同一原会话已接纳的分叉，仅本地保存，用于重复导入去重。 */
+  archiveForkIds?: string[]
   /** 置顶时间戳（毫秒）；缺省或 undefined 表示未置顶。 */
   pinnedAt?: number
 }
 
 /** 会话列表元数据；消息只在打开会话时加载。 */
 export type SessionSummary = Pick<Session, 'id' | 'title' | 'createdAt' | 'updatedAt' | 'pinnedAt'>
+
+export const sameSummary = (a: SessionSummary, b: SessionSummary) =>
+  a.id === b.id &&
+  a.title === b.title &&
+  a.createdAt === b.createdAt &&
+  a.updatedAt === b.updatedAt &&
+  a.pinnedAt === b.pinnedAt
 
 /** 显式提取字段，避免将完整会话的消息带进列表。 */
 export const toSessionSummary = (session: SessionSummary): SessionSummary => ({

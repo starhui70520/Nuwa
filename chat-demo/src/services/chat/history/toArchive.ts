@@ -3,6 +3,7 @@ import { getVisibleMessages, normalizeSession } from '../branches.js'
 import { describeReply } from '../describe.js'
 import type { AssistantMessage, Message, ReplyBlock, Session, UserMessage } from '../types.js'
 import { fail } from './errors.js'
+import { isSessionId } from './paths.js'
 import type {
   ChatMessage,
   ChatMessageStatus,
@@ -211,22 +212,38 @@ const numberMessages = (messages: Message[]) => {
   const byId = new Map(messages.map((message) => [message.id, message]))
   const ids = new Map<string, number>()
   const ordered: Message[] = []
-  const visit = (message: Message, depth: number) => {
-    if (ids.has(message.id)) {
-      return
-    }
-    if (message.parentId) {
-      const parent = byId.get(message.parentId)
-      // 父节点缺失或成环时数据已损坏。
-      visit(parent && depth < messages.length ? parent : fail('backupInvalidBranches'), depth + 1)
-    }
-    ids.set(message.id, ordered.push(message))
+  if (byId.size !== messages.length || byId.has('')) {
+    fail('backupInvalidBranches')
   }
-  messages.forEach((message) => visit(message, 0))
+  // Imported messages can arrive in reverse order. A long single branch should
+  // not depend on the browser recursion limit or silently collapse duplicate IDs.
+  const pending: Message[] = []
+  const visiting = new Set<string>()
+  for (const message of messages) {
+    let current: Message | undefined = message
+    while (current && !ids.has(current.id)) {
+      if (visiting.has(current.id)) {
+        fail('backupInvalidBranches')
+      }
+      visiting.add(current.id)
+      pending.push(current)
+      current = current.parentId
+        ? (byId.get(current.parentId) ?? fail('backupInvalidBranches'))
+        : undefined
+    }
+    while (pending.length) {
+      const next = pending.pop() ?? fail('backupInvalidBranches')
+      ids.set(next.id, ordered.push(next))
+      visiting.delete(next.id)
+    }
+  }
   return { ordered, ids }
 }
 
 export const toSessionFile = (original: Session, exportImage: ExportImage): SessionFile => {
+  if (!isSessionId(original.id)) {
+    fail('backupIncomplete')
+  }
   const session = normalizeSession(original)
   const { ordered, ids } = numberMessages(session.messages)
   const id = (message: Message) => ids.get(message.id) ?? fail('backupInvalidBranches')
@@ -259,7 +276,8 @@ export const toSessionFile = (original: Session, exportImage: ExportImage): Sess
   return {
     id: session.id,
     title: session.title || null,
-    pinned: false,
+    pinned: session.pinnedAt !== undefined,
+    ...(session.pinnedAt !== undefined ? { pinned_at: iso(session.pinnedAt) } : {}),
     // 格式要求非空；空会话没有消息可指向，写 0。
     current_message_id: current ? id(current) : 0,
     inserted_at: iso(session.createdAt),
@@ -271,7 +289,8 @@ export const toSessionFile = (original: Session, exportImage: ExportImage): Sess
 export const toIndexEntry = (file: SessionFile): SessionIndexEntry => ({
   id: file.id,
   title: file.title,
-  pinned: false,
+  pinned: file.pinned,
+  ...(file.pinned_at ? { pinned_at: file.pinned_at } : {}),
   message_count: file.messages.length,
   inserted_at: file.inserted_at,
   updated_at: file.updated_at,

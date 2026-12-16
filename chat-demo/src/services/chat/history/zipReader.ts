@@ -1,5 +1,8 @@
-import { Inflate } from 'fflate'
+import { Inflate, inflateSync } from 'fflate'
 import { isLowPerfDevice, yieldToMain } from '../../../app/devicePerf.js'
+import { archiveDirectory, checkExtra, invalid, updateCrc32 } from './zipFormat.js'
+
+export { ArchiveError } from './zipFormat.js'
 
 const READ_CHUNK_BYTES = 256 * 1024
 // 低性能设备用较小解压步进降低单帧延迟，常规设备放大步进减少生成器调度开销。
@@ -8,18 +11,6 @@ const NORMAL_INFLATE_CHUNK_BYTES = 16 * 1024
 const LOCAL_HEADER_PREFETCH_EXTRA = 64
 // 图片拼装成 Blob 时的合并分片上限：既将 JS 堆峰值锁在 256KB 内，又把 Blob 句柄数降低 32 倍。
 const BLOB_COALESCE_BYTES = 256 * 1024
-
-/** ZIP 结构损坏或使用了不支持的特性 */
-export class ArchiveError extends Error {
-  constructor() {
-    super('Invalid or unsupported history archive')
-    this.name = 'ArchiveError'
-  }
-}
-
-const invalid = (): never => {
-  throw new ArchiveError()
-}
 
 /** 本地文件头签名 PK\x03\x04，用于在解析前区分 ZIP 与其他文件。 */
 export const isZipFile = async (file: File) => {
@@ -35,46 +26,6 @@ export const isZipFile = async (file: File) => {
 
 const viewOf = (bytes: Uint8Array) => new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
 
-// Slice-by-4 CRC32 查表：4KB 常量表换取约 3-4 倍校验吞吐提升，结果与逐字节 IEEE 802.3 完全一致。
-const crcTable0 = new Uint32Array(256)
-const crcTable1 = new Uint32Array(256)
-const crcTable2 = new Uint32Array(256)
-const crcTable3 = new Uint32Array(256)
-for (let i = 0; i < 256; i++) {
-  let c = i
-  for (let bit = 0; bit < 8; bit++) {
-    c = (c >>> 1) ^ (c & 1 ? 0xedb88320 : 0)
-  }
-  crcTable0[i] = c >>> 0
-}
-for (let i = 0; i < 256; i++) {
-  const t1 = (crcTable0[i] >>> 8) ^ crcTable0[crcTable0[i] & 0xff]
-  const t2 = (t1 >>> 8) ^ crcTable0[t1 & 0xff]
-  const t3 = (t2 >>> 8) ^ crcTable0[t2 & 0xff]
-  crcTable1[i] = t1 >>> 0
-  crcTable2[i] = t2 >>> 0
-  crcTable3[i] = t3 >>> 0
-}
-
-const updateCrc32 = (crc: number, chunk: Uint8Array): number => {
-  let c = crc
-  let i = 0
-  const end4 = chunk.length - 3
-  while (i < end4) {
-    c ^= chunk[i] | (chunk[i + 1] << 8) | (chunk[i + 2] << 16) | (chunk[i + 3] << 24)
-    c =
-      crcTable3[c & 0xff] ^
-      crcTable2[(c >>> 8) & 0xff] ^
-      crcTable1[(c >>> 16) & 0xff] ^
-      crcTable0[c >>> 24]
-    i += 4
-  }
-  while (i < chunk.length) {
-    c = (c >>> 8) ^ crcTable0[(c ^ chunk[i++]) & 0xff]
-  }
-  return c
-}
-
 const utf8FatalDecoder = new TextDecoder('utf-8', { fatal: true })
 
 const readBytes = async (file: File, start: number, length: number) => {
@@ -89,24 +40,6 @@ const readBytes = async (file: File, start: number, length: number) => {
     invalid()
   }
   return bytes
-}
-
-/** ZIP64、分卷与加密文件不属于导出格式，一律拒绝。 */
-const checkExtra = (bytes: Uint8Array) => {
-  if (bytes.length === 0) {
-    return
-  }
-  const view = viewOf(bytes)
-  let offset = 0
-  while (offset < bytes.length) {
-    if (offset + 4 > bytes.length || view.getUint16(offset, true) === 1) {
-      invalid()
-    }
-    offset += 4 + view.getUint16(offset + 2, true)
-    if (offset > bytes.length) {
-      invalid()
-    }
-  }
 }
 
 const decodePath = (bytes: Uint8Array, flags: number) => {
@@ -140,6 +73,7 @@ const decodePath = (bytes: Uint8Array, flags: number) => {
 
 type Entry = {
   path: string
+  wide: boolean
   name: Uint8Array
   flags: number
   method: number
@@ -149,129 +83,154 @@ type Entry = {
   offset: number
 }
 
-const readDirectory = async (file: File): Promise<{ entries: Entry[]; offset: number }> => {
-  if (file.size < 22) {
-    invalid()
-  }
-  const tailStart = Math.max(0, file.size - 22 - 0xffff)
-  const tail = await readBytes(file, tailStart, file.size - tailStart)
-  const tailView = viewOf(tail)
-  let end = tail.length - 22
-  while (
-    end >= 0 &&
-    (tailView.getUint32(end, true) !== 0x06054b50 ||
-      end + 22 + tailView.getUint16(end + 20, true) !== tail.length)
-  ) {
-    end--
-  }
-  if (end < 0) {
-    invalid()
-  }
-  const count = tailView.getUint16(end + 10, true)
-  const size = tailView.getUint32(end + 12, true)
-  const offset = tailView.getUint32(end + 16, true)
-  if (
-    tailView.getUint16(end + 4, true) !== 0 ||
-    tailView.getUint16(end + 6, true) !== 0 ||
-    tailView.getUint16(end + 8, true) !== count ||
-    count === 0xffff ||
-    size === 0xffffffff ||
-    offset === 0xffffffff ||
-    offset + size !== tailStart + end
-  ) {
-    invalid()
-  }
-  // 256KB 窗口顺序缓冲读取 Central Directory，把数千次 WebView ContentResolver IPC 降为个位数。
-  let bufStart = 0
-  let buf = new Uint8Array(0)
-  const readDirSlice = async (relOffset: number, length: number): Promise<Uint8Array> => {
-    if (length === 0) {
-      return new Uint8Array(0)
-    }
-    if (relOffset < bufStart || relOffset + length > bufStart + buf.length) {
-      const readLen = Math.min(size - relOffset, Math.max(READ_CHUNK_BYTES, length))
-      buf = await readBytes(file, offset + relOffset, readLen)
-      bufStart = relOffset
-    }
-    const localStart = relOffset - bufStart
-    return buf.subarray(localStart, localStart + length)
-  }
-
-  const entries: Entry[] = []
-  const paths = new Set<string>()
-  let cursor = 0
-  let lastYield = Date.now()
-  for (let index = 0; index < count; index++) {
-    if ((index & 0xff) === 0 && index > 0 && Date.now() - lastYield >= 16) {
-      await yieldToMain()
-      lastYield = Date.now()
-    }
-    if (cursor + 46 > size) {
+/** Separate windows keep headers, payloads and data descriptors in one physical read. */
+const windowReader = (file: File) => {
+  let buffer = new Uint8Array(0)
+  let base = 0
+  return async (start: number, length: number) => {
+    if (start < 0 || length < 0 || start + length > file.size) {
       invalid()
     }
-    const header = await readDirSlice(cursor, 46)
-    const view = viewOf(header)
-    if (view.getUint32(0, true) !== 0x02014b50) {
-      invalid()
+    if (start < base || start + length > base + buffer.length) {
+      base = start
+      buffer = await readBytes(
+        file,
+        base,
+        Math.min(file.size - base, Math.max(READ_CHUNK_BYTES, length))
+      )
     }
-    const flags = view.getUint16(8, true)
-    const method = view.getUint16(10, true)
-    const crc = view.getUint32(16, true)
-    const compressedSize = view.getUint32(20, true)
-    const entrySize = view.getUint32(24, true)
-    const nameLength = view.getUint16(28, true)
-    const extraLength = view.getUint16(30, true)
-    const commentLength = view.getUint16(32, true)
-    const diskStart = view.getUint16(34, true)
-    const externalAttr = view.getUint32(38, true)
-    const entryOffset = view.getUint32(42, true)
-    const next = cursor + 46 + nameLength + extraLength + commentLength
-    // 只允许 deflate 选项、data descriptor 与 UTF-8 标志。
-    if (
-      flags & ~0x80e ||
-      (method !== 0 && method !== 8) ||
-      compressedSize === 0xffffffff ||
-      entrySize === 0xffffffff ||
-      (method === 0 && compressedSize !== entrySize) ||
-      entryOffset >= offset ||
-      diskStart !== 0 ||
-      ((externalAttr >>> 16) & 0xf000) === 0xa000 ||
-      next > size
-    ) {
-      invalid()
-    }
-    const nameView = await readDirSlice(cursor + 46, nameLength)
-    // 仅复制几十字节文件名，避免条目数组持有整个 256KB 目录缓冲区。
-    const name = nameView.slice()
-    const path = decodePath(name, flags)
-    // 目录和同名文件也不能互相覆盖。
-    const identity = path.endsWith('/') ? path.slice(0, -1) : path
-    if (paths.has(identity) || (path.endsWith('/') && entrySize !== 0)) {
-      invalid()
-    }
-    paths.add(identity)
-    if (extraLength > 0) {
-      checkExtra(await readDirSlice(cursor + 46 + nameLength, extraLength))
-    }
-    entries.push({
-      path,
-      name,
-      flags,
-      method,
-      crc,
-      compressedSize,
-      size: entrySize,
-      offset: entryOffset,
-    })
-    cursor = next
+    return buffer.subarray(start - base, start - base + length)
   }
-  if (cursor !== size) {
-    invalid()
-  }
-  return { entries: entries.sort((a, b) => a.offset - b.offset), offset }
 }
 
-const readEntryOffset = async (file: File, entry: Entry, boundary: number) => {
+type ReadWindow = ReturnType<typeof windowReader>
+
+const centralEntry = async (read: ReadWindow, cursor: number, limit: number, localEnd: number) => {
+  if (cursor + 46 > limit) {
+    invalid()
+  }
+  const view = viewOf(await read(cursor, 46))
+  if (view.getUint32(0, true) !== 0x02014b50) {
+    invalid()
+  }
+  const flags = view.getUint16(8, true)
+  const method = view.getUint16(10, true)
+  const nameLength = view.getUint16(28, true)
+  const extraLength = view.getUint16(30, true)
+  const next = cursor + 46 + nameLength + extraLength + view.getUint16(32, true)
+  const externalAttr = view.getUint32(38, true)
+  if (
+    next > limit ||
+    flags & ~0x80e ||
+    (method !== 0 && method !== 8) ||
+    ((externalAttr >>> 16) & 0xf000) === 0xa000
+  ) {
+    invalid()
+  }
+  const name = await read(cursor + 46, nameLength)
+  const path = decodePath(name, flags)
+  const { size, compressed, position, wide } = checkExtra(
+    await read(cursor + 46 + nameLength, extraLength),
+    view.getUint32(24, true),
+    view.getUint32(20, true),
+    view.getUint32(42, true),
+    view.getUint16(34, true)
+  )
+  if (
+    (method === 0 && compressed !== size) ||
+    position + 30 + nameLength + compressed > localEnd ||
+    (path.endsWith('/') && size !== 0)
+  ) {
+    invalid()
+  }
+  return {
+    next,
+    path,
+    name,
+    flags,
+    method,
+    crc: view.getUint32(16, true),
+    compressedSize: compressed,
+    size,
+    offset: position,
+    wide,
+  }
+}
+
+// Keep just two 32-bit offsets per entry. A 300k directory then costs 2.3 MiB
+// after the temporary path uniqueness check, without retaining any filename views.
+const readDirectory = async (file: File, signal?: AbortSignal) => {
+  const { count, offset, size } = await archiveDirectory(file.size, (start, length) =>
+    readBytes(file, start, length)
+  )
+  const read = windowReader(file)
+  const limit = offset + size
+  const paths = new Set<string>()
+  let capacity = Math.min(count, 8192)
+  let central = new Uint32Array(capacity)
+  let local = new Uint32Array(capacity)
+  let cursor = offset
+  let lastYield = Date.now()
+  let sorted = true
+  for (let index = 0; index < count; index++) {
+    if ((index & 0xff) === 0) {
+      if (Date.now() - lastYield >= 16) {
+        await yieldToMain()
+        lastYield = Date.now()
+      }
+      signal?.throwIfAborted()
+    }
+    const entry = await centralEntry(read, cursor, limit, offset)
+    const path = entry.path.endsWith('/') ? entry.path.slice(0, -1) : entry.path
+    if (paths.has(path)) {
+      invalid()
+    }
+    paths.add(path)
+    if (index === capacity) {
+      capacity = Math.min(count, capacity * 2)
+      const newCentral = new Uint32Array(capacity)
+      const newLocal = new Uint32Array(capacity)
+      newCentral.set(central)
+      newLocal.set(local)
+      central = newCentral
+      local = newLocal
+    }
+    central[index] = cursor
+    local[index] = entry.offset
+    if (index && entry.offset <= local[index - 1]) {
+      sorted = false
+    }
+    cursor = entry.next
+  }
+  paths.clear()
+  if (cursor !== limit) {
+    invalid()
+  }
+  const order = sorted ? null : new Uint32Array(count)
+  if (order) {
+    for (let i = 0; i < count; i++) {
+      order[i] = i
+    }
+    order.sort((a, b) => local[a] - local[b])
+    for (let i = 1; i < count; i++) {
+      if (local[order[i - 1]] === local[order[i]]) {
+        invalid()
+      }
+    }
+  }
+  const index = (i: number) => order?.[i] ?? i
+  const get = async (i: number) => {
+    const n = index(i)
+    const entry = await centralEntry(read, central[n], limit, offset)
+    if (entry.offset !== local[n] || entry.next !== (central[n + 1] ?? limit)) {
+      invalid()
+    }
+    return { entry, boundary: i + 1 < count ? local[index(i + 1)] : offset }
+  }
+  return { count, get }
+}
+
+const readEntryOffset = async (read: ReadWindow, entry: Entry, boundary: number) => {
   if (entry.offset + 30 > boundary) {
     invalid()
   }
@@ -280,7 +239,7 @@ const readEntryOffset = async (file: File, entry: Entry, boundary: number) => {
     boundary - entry.offset,
     30 + entry.name.length + LOCAL_HEADER_PREFETCH_EXTRA
   )
-  const head = await readBytes(file, entry.offset, prefetchLen)
+  const head = await read(entry.offset, prefetchLen)
   const view = viewOf(head)
   const nameLength = view.getUint16(26, true)
   const extraLength = view.getUint16(28, true)
@@ -297,40 +256,45 @@ const readEntryOffset = async (file: File, entry: Entry, boundary: number) => {
   }
   const hasDescriptor = (entry.flags & 8) !== 0
   const localCrc = view.getUint32(14, true)
-  const localComp = view.getUint32(18, true)
-  const localSize = view.getUint32(22, true)
-  if (
-    (localCrc !== entry.crc && (!hasDescriptor || localCrc !== 0)) ||
-    (localComp !== entry.compressedSize && (!hasDescriptor || localComp !== 0)) ||
-    (localSize !== entry.size && (!hasDescriptor || localSize !== 0))
-  ) {
-    invalid()
-  }
   const metaLen = nameLength + extraLength
   const metadata =
     30 + metaLen <= head.length
       ? head.subarray(30, 30 + metaLen)
-      : await readBytes(file, entry.offset + 30, metaLen)
+      : await read(entry.offset + 30, metaLen)
   for (let i = 0; i < entry.name.length; i++) {
     if (entry.name[i] !== metadata[i]) {
       invalid()
     }
   }
-  if (extraLength > 0) {
-    checkExtra(metadata.subarray(nameLength))
+  const local = checkExtra(
+    metadata.subarray(nameLength),
+    view.getUint32(22, true),
+    view.getUint32(18, true)
+  )
+  if (
+    (localCrc !== entry.crc && (!hasDescriptor || localCrc !== 0)) ||
+    (local.compressed !== entry.compressedSize && (!hasDescriptor || local.compressed !== 0)) ||
+    (local.size !== entry.size && (!hasDescriptor || local.size !== 0))
+  ) {
+    invalid()
   }
   if (hasDescriptor) {
-    if (end + 12 > boundary) {
+    const wide = local.wide || entry.wide
+    const bytes = wide ? 20 : 12
+    if (end + bytes > boundary) {
       invalid()
     }
-    const descriptor = viewOf(await readBytes(file, end, Math.min(16, boundary - end)))
-    const shift = descriptor.getUint32(0, true) === 0x08074b50 ? 4 : 0
-    if (
-      shift + 12 > descriptor.byteLength ||
-      descriptor.getUint32(shift, true) !== entry.crc ||
-      descriptor.getUint32(shift + 4, true) !== entry.compressedSize ||
-      descriptor.getUint32(shift + 8, true) !== entry.size
-    ) {
+    const descriptor = viewOf(await read(end, Math.min(bytes + 4, boundary - end)))
+    const matches = (shift: number) =>
+      shift + bytes <= descriptor.byteLength &&
+      descriptor.getUint32(shift, true) === entry.crc &&
+      descriptor.getUint32(shift + 4, true) === entry.compressedSize &&
+      descriptor.getUint32(shift + (wide ? 12 : 8), true) === entry.size &&
+      (!wide ||
+        (descriptor.getUint32(shift + 8, true) === 0 &&
+          descriptor.getUint32(shift + 16, true) === 0))
+    // Without a signature an actual CRC can itself equal the optional signature.
+    if (!matches(0) && !(descriptor.getUint32(0, true) === 0x08074b50 && matches(4))) {
       invalid()
     }
   }
@@ -347,21 +311,55 @@ export type ArchiveEntry = {
  * 按条目在文件中的物理顺序逐条、逐块解压，跳过目录条目。
  * 调用方必须消费完当前条目的数据，再请求下一个条目。
  */
-export async function* readArchive(file: File): AsyncGenerator<ArchiveEntry> {
-  const directory = await readDirectory(file)
+export async function* readArchive(file: File, signal?: AbortSignal): AsyncGenerator<ArchiveEntry> {
+  const directory = await readDirectory(file, signal)
+  const read = windowReader(file)
   const lowPerf = isLowPerfDevice()
   const inflateChunkBytes = lowPerf ? LOW_PERF_INFLATE_CHUNK_BYTES : NORMAL_INFLATE_CHUNK_BYTES
   const yieldBudgetMs = lowPerf ? 12 : 20
   let lastYieldAt = Date.now()
-  for (let index = 0; index < directory.entries.length; index++) {
-    const entry = directory.entries[index]
-    const boundary = directory.entries[index + 1]?.offset ?? directory.offset
-    const start = await readEntryOffset(file, entry, boundary)
-    if (entry.path.endsWith('/')) {
-      continue
+  for (let index = 0; index < directory.count; index++) {
+    signal?.throwIfAborted()
+    const { entry, boundary } = await directory.get(index)
+    const start = await readEntryOffset(read, entry, boundary)
+    if ((index & 0xff) === 0 && Date.now() - lastYieldAt >= yieldBudgetMs) {
+      await yieldToMain()
+      lastYieldAt = Date.now()
     }
     let completed = false
     const stream = async function* (): AsyncGenerator<Uint8Array> {
+      if (
+        entry.method === 8 &&
+        entry.size <= 64 * 1024 &&
+        entry.compressedSize <= inflateChunkBytes
+      ) {
+        // Avoid allocating a streaming dictionary for each of 300k tiny chats.
+        // One spare byte exposes output beyond the declared size even when the
+        // inflater truncates its return value to fit the caller's buffer.
+        if (!entry.compressedSize) {
+          invalid()
+        }
+        const encoded = await read(start, entry.compressedSize)
+        let decoded: Uint8Array
+        try {
+          decoded = inflateSync(encoded, { out: new Uint8Array(entry.size + 1) })
+        } catch {
+          return invalid()
+        }
+        if (
+          decoded.length !== entry.size ||
+          (updateCrc32(0xffffffff, decoded) ^ 0xffffffff) >>> 0 !== entry.crc
+        ) {
+          invalid()
+        }
+        yield decoded
+        if (Date.now() - lastYieldAt >= yieldBudgetMs) {
+          await yieldToMain()
+          lastYieldAt = Date.now()
+        }
+        completed = true
+        return
+      }
       let written = 0
       let crc = 0xffffffff
       const pending: Uint8Array[] = []
@@ -377,8 +375,8 @@ export async function* readArchive(file: File): AsyncGenerator<ArchiveEntry> {
       }
       const inflate = entry.method === 8 ? new Inflate(append) : null
       for (let offset = 0; offset < entry.compressedSize; offset += READ_CHUNK_BYTES) {
-        const chunk = await readBytes(
-          file,
+        signal?.throwIfAborted()
+        const chunk = await read(
           start + offset,
           Math.min(READ_CHUNK_BYTES, entry.compressedSize - offset)
         )
@@ -396,7 +394,12 @@ export async function* readArchive(file: File): AsyncGenerator<ArchiveEntry> {
         }
         for (let cursor = 0; cursor < chunk.length; cursor += inflateChunkBytes) {
           const end = Math.min(cursor + inflateChunkBytes, chunk.length)
-          inflate.push(chunk.subarray(cursor, end), offset + end === entry.compressedSize)
+          signal?.throwIfAborted()
+          try {
+            inflate.push(chunk.subarray(cursor, end), offset + end === entry.compressedSize)
+          } catch {
+            invalid()
+          }
           // yield 暂停解压，等待调用方完成异步写入；不缓存整个条目。
           for (let i = 0; i < pending.length; i++) {
             yield pending[i]
@@ -408,19 +411,17 @@ export async function* readArchive(file: File): AsyncGenerator<ArchiveEntry> {
           }
         }
       }
-      if (inflate && entry.compressedSize === 0) {
-        inflate.push(new Uint8Array(0), true)
-        for (let i = 0; i < pending.length; i++) {
-          yield pending[i]
-        }
-        pending.length = 0
-      }
       if (written !== entry.size || (crc ^ 0xffffffff) >>> 0 !== entry.crc) {
         invalid()
       }
       completed = true
     }
-    yield { path: entry.path, size: entry.size, stream: stream() }
+    const item = { path: entry.path, size: entry.size, stream: stream() }
+    if (entry.path.endsWith('/')) {
+      await skipEntry(item)
+    } else {
+      yield item
+    }
     if (!completed) {
       invalid()
     }
@@ -429,7 +430,7 @@ export async function* readArchive(file: File): AsyncGenerator<ArchiveEntry> {
 
 /** 读出整个文本条目：直接流式 UTF-8 解码，跳过中间 Blob 包装与 Storage IPC 往返。 */
 export const readEntryText = async (entry: ArchiveEntry): Promise<string> => {
-  const decoder = new TextDecoder('utf-8')
+  const decoder = new TextDecoder('utf-8', { fatal: true })
   const parts: string[] = []
   for await (const chunk of entry.stream) {
     parts.push(decoder.decode(chunk, { stream: true }))

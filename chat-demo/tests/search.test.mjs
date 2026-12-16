@@ -169,3 +169,129 @@ test('large searches only preview a verified prefix in sidebar order and cancel 
   assert.equal(cancelled.size, 0)
   assert.equal(pages, 0)
 })
+
+test('large scans cover each stored key once across the split and shrink slow pages', async (t) => {
+  useLowTier(t)
+  const rows = await db.loadSessionSummaries()
+  // The in-memory order and membership may differ from the current database.
+  const directory = Array.from({ length: 5000 }, (_, n) => ({ id: id((n * 7919) % 5000) }))
+  const original = IDBObjectStore.prototype.getAll
+  const pages = []
+  const seen = []
+  const perTransaction = new Map()
+  let now = 0
+  let outstanding = 0
+  let peak = 0
+  t.mock.method(performance, 'now', () => now)
+  t.mock.method(IDBObjectStore.prototype, 'getAll', function (range, size) {
+    const req = original.call(this, range, size)
+    if (this.name === 'sessions') {
+      pages.push({ range, size })
+      perTransaction.set(this.transaction, (perTransaction.get(this.transaction) ?? 0) + 1)
+      peak = Math.max(peak, ++outstanding)
+      req.addEventListener('success', () => {
+        outstanding--
+        if (!seen.length) now += 50
+        for (const row of req.result) seen.push(row.id)
+      })
+    }
+    return req
+  })
+  const skip = new Set([id(40)])
+  const hits = await db.searchSessionIdsByContent(' AnSwEr ', undefined, skip, directory)
+  const expected = rows.map((s) => s.id).sort()
+  assert.deepEqual(seen.sort(), expected)
+  assert.deepEqual(
+    [...hits],
+    expected.filter((key) => key !== id(41) && !skip.has(key))
+  )
+  assert.equal(peak, 2)
+  assert.ok([...perTransaction.values()].every((count) => count <= 4))
+  assert.equal(pages[0].range.upper, pages[1].range.lower)
+  assert.equal(pages[0].range.upperOpen, true)
+  assert.equal(pages[1].range.lowerOpen, false)
+  assert.ok(pages.every(({ size }) => size > 0 && size <= 24))
+  assert.ok(pages.some(({ size }) => size < pages[0].size))
+  assert.ok(pages.slice(-5).some(({ size }) => size === pages[0].size))
+})
+
+test('both ranges stop after cancellation or a read error', async (t) => {
+  const directory = Array.from({ length: 5000 }, (_, n) => ({ id: id(n) }))
+  const original = IDBObjectStore.prototype.getAll
+  let controller = new AbortController()
+  let reads = 0
+  const inFlight = []
+  t.mock.method(IDBObjectStore.prototype, 'getAll', function (...args) {
+    if (this.name !== 'sessions') return original.apply(this, args)
+    if (++reads === 2 && !controller) throw new Error('injected read failure')
+    const req = original.apply(this, args)
+    inFlight.push(
+      new Promise((resolve) =>
+        req.addEventListener('success', () => {
+          controller?.abort()
+          resolve()
+        })
+      )
+    )
+    return req
+  })
+  const cancelled = await db.searchSessionIdsByContent(
+    'question',
+    controller.signal,
+    undefined,
+    directory
+  )
+  assert.equal(cancelled.size, 0)
+  assert.equal(reads, 2)
+
+  reads = 0
+  controller = null
+  await assert.rejects(
+    db.searchSessionIdsByContent('question', undefined, undefined, directory),
+    /injected read failure/
+  )
+  await Promise.all(inFlight)
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(reads, 2)
+})
+
+test('an aborted page, even after request success, rejects and allows a retry', async (t) => {
+  const original = IDBObjectStore.prototype.getAll
+  let fault
+  t.mock.method(IDBObjectStore.prototype, 'getAll', function (...args) {
+    const req = original.apply(this, args)
+    if (this.name === 'sessions' && fault) {
+      if (fault === 'early') this.transaction.abort()
+      else req.addEventListener('success', () => this.transaction.abort(), { once: true })
+      fault = null
+    }
+    return req
+  })
+  for (const timing of ['early', 'late']) {
+    fault = timing
+    await assert.rejects(
+      db.searchSessionIdsByContent('question'),
+      (error) => error.name === 'AbortError' || error.name === 'TransactionInactiveError'
+    )
+  }
+  assert.deepEqual([...(await db.searchSessionIdsByContent('answer 2081'))], [id(2081)])
+})
+
+test('both sides of a stale directory find new Unicode text and ignore templates and thinking', async (t) => {
+  const directory = Array.from({ length: 5000 }, (_, n) => ({ id: id(n) }))
+  const low = conversation('A-early', 1)
+  const high = conversation('🌱-late', 1)
+  low.messages[0].content = '问 İΣ'
+  high.messages[1].blocks = [
+    { type: 'text', text: '答 İΣ' },
+    { type: 'text', text: 'hidden text', isTemplate: true },
+    { type: 'thinking', thinking: 'hidden text' },
+  ]
+  for (const row of [high, low]) {
+    await db.saveSession(row)
+    t.after(() => db.deleteSession(row.id))
+  }
+  const search = (query) => db.searchSessionIdsByContent(query, undefined, undefined, directory)
+  assert.deepEqual([...(await search('  i\u0307ς  '))], [low.id, high.id])
+  assert.equal((await search('hidden text')).size, 0)
+})

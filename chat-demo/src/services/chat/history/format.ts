@@ -19,6 +19,7 @@ export type SessionIndexEntry = {
   id: string
   title: string | null
   pinned: boolean
+  pinned_at?: Iso8601Utc
   message_count: number
   inserted_at: Iso8601Utc
   updated_at: Iso8601Utc
@@ -29,6 +30,7 @@ export type SessionFile = {
   id: string
   title: string | null
   pinned: boolean
+  pinned_at?: Iso8601Utc
   /** 用户当前停留的消息，线性化消息树的唯一依据 */
   current_message_id: number
   inserted_at: Iso8601Utc

@@ -10,7 +10,7 @@ import {
   readSessionFromNativeVault,
   saveSessionToNativeVault,
 } from '../nativeBridge.js'
-import { toSessionSummary, type Session, type SessionSummary } from './types.js'
+import { sameSummary, toSessionSummary, type Session, type SessionSummary } from './types.js'
 import { planHistoryMerge, sameFileContents } from './history/merge.js'
 
 /** IndexedDB 存储结构版本；新增或调整存储、索引时递增。 */
@@ -685,9 +685,8 @@ export const addStagingSessions = async (sessions: Session[]): Promise<void> => 
   await Promise.all([
     (async () => {
       try {
-        for (const session of sessions) {
-          await tx.store.add(session)
-        }
+        // Keep the small, byte-bounded staging batch in flight together.
+        await Promise.all(sessions.map(async (session) => tx.store.add(session)))
       } catch (error) {
         abortTransaction(tx)
         throw error
@@ -725,7 +724,8 @@ const applyFileTypesToSession = (
 /** 图片位于会话 JSON 之后；全部读完后回填具体 MIME，保留归档给出的 isImage 标识。传入 targetSessionIds 时仅定向更新含图会话。 */
 export const updateStagingFileTypes = async (
   types: ReadonlyMap<string, string>,
-  targetSessionIds?: ReadonlySet<string>
+  targetSessionIds?: ReadonlySet<string>,
+  signal?: AbortSignal
 ): Promise<void> => {
   if (types.size === 0 || (targetSessionIds && targetSessionIds.size === 0)) {
     return
@@ -736,6 +736,7 @@ export const updateStagingFileTypes = async (
       try {
         if (targetSessionIds) {
           for (const id of targetSessionIds) {
+            signal?.throwIfAborted()
             const session = await tx.store.get(id)
             if (session && applyFileTypesToSession(session, types)) {
               await tx.store.put(session)
@@ -744,6 +745,7 @@ export const updateStagingFileTypes = async (
           return
         }
         for (let cursor = await tx.store.openCursor(); cursor; cursor = await cursor.continue()) {
+          signal?.throwIfAborted()
           const session = cursor.value
           if (applyFileTypesToSession(session, types)) {
             await cursor.update(session)
@@ -824,47 +826,71 @@ export const loadStagingFile = async (id: string): Promise<Blob | undefined> =>
   (await (await getDB()).get('filesStaging', id))?.blob
 
 // 保存相同字节的两端版本，不持有 Blob。跨会话复用还需要双方都有版本，旧记录保守改号。
-const compareOriginals = async (db: IDBPDatabase<ChatDB>) => {
+const compareOriginals = async (db: IDBPDatabase<ChatDB>, signal?: AbortSignal) => {
   const matches = new Map<string, { local?: string; staged?: string }>()
   const key = (local: string, source: string) => JSON.stringify([local, source])
   const candidates = new Map<string, Set<string>>()
-  for (const source of await db.getAllKeys('filesStaging')) {
-    candidates.set(source, new Set([source]))
+  let range: IDBKeyRange | undefined
+  for (;;) {
+    signal?.throwIfAborted()
+    const keys = await db.getAllKeys('filesStaging', range, 512)
+    for (const source of keys) {
+      candidates.set(source, new Set([source]))
+    }
+    if (keys.length < 512) {
+      break
+    }
+    range = IDBKeyRange.lowerBound(keys[keys.length - 1], true)
   }
   if (candidates.size) {
     // 改号后的 B 要与 B 的本地原件比较，不能拿占用归档 ID 的 A 作证。
-    const existing = new Set(await db.getAllKeys('sessions'))
-    for (const id of await db.getAllKeys('sessionsStaging')) {
-      if (!existing.has(id)) {
-        continue
-      }
-      const session = await db.get('sessions', id)
-      for (const message of session?.messages ?? []) {
-        if (message.role === 'user') {
-          for (const file of message.files) {
-            if (file.archiveSourceId) {
-              candidates.get(file.archiveSourceId)?.add(file.id)
+    // 一张图片不应导致读取两侧全部会话 ID 和每个重叠会话的正文。
+    const tx = db.transaction(['sessionSummaries', 'sessionsStaging', 'sessions'])
+    const index = tx.objectStore('sessionSummaries').index('fileIds')
+    const seen = new Set<string>()
+    const collect = async () => {
+      for (let cursor = await index.openKeyCursor(); cursor; cursor = await cursor.continue()) {
+        signal?.throwIfAborted()
+        const id = cursor.primaryKey
+        if (seen.has(id)) {
+          continue
+        }
+        seen.add(id)
+        if ((await tx.objectStore('sessionsStaging').getKey(id)) === undefined) {
+          continue
+        }
+        const session = await tx.objectStore('sessions').get(id)
+        for (const message of session?.messages ?? []) {
+          if (message.role === 'user') {
+            for (const file of message.files) {
+              if (file.archiveSourceId) {
+                candidates.get(file.archiveSourceId)?.add(file.id)
+              }
             }
           }
         }
       }
     }
+    await Promise.all([collect(), tx.done])
   }
   for (const [source, localIds] of candidates) {
+    signal?.throwIfAborted()
     const staged = await db.get('filesStaging', source)
     if (!staged) {
       continue
     }
     for (const local of localIds) {
       const original = await db.get('files', local)
-      if (original && await sameFileContents(original.blob, staged.blob)) {
+      if (original && (await sameFileContents(original.blob, staged.blob, signal))) {
         matches.set(key(local, source), { local: original.revision, staged: staged.revision })
       }
     }
   }
   return (original: StoredFile, staged: StoredFile) => {
     const match = matches.get(key(original.id, staged.id))
-    return match !== undefined && original.revision === match.local && staged.revision === match.staged
+    return (
+      match !== undefined && original.revision === match.local && staged.revision === match.staged
+    )
   }
 }
 
@@ -881,16 +907,25 @@ const withBranchPrefix = (title: string, prefix: 'N分支·' | 'D分支·'): str
  * 3. 本地与 DeepSeek 各自均有新增（产生分叉）：保留本地并加「N分支·」前缀，DeepSeek 记录另存新 ID 并加「D分支·」前缀。
  * 返回本次实际写入/更新/分叉的会话数与合并后的全部会话摘要。
  */
-export const mergeStaging = async (): Promise<{
+export const mergeStaging = async (
+  pageSize = 1,
+  signal?: AbortSignal,
+  previous: readonly SessionSummary[] = []
+): Promise<{
   importedCount: number
   changedSessionIds: string[]
   summaries: SessionSummary[]
 }> => {
   let importedCount = 0
-  let stored: StoredSessionSummary[] = []
+  const committedSummaries: SessionSummary[] = []
+  // Reuse immutable summaries on repeat imports. The transaction still reads
+  // every current row, including updates and deletes from other tabs. Sorting
+  // references avoids a second 300k-key map and leaves the visible order intact.
+  const prior = [...previous].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
   const changedSessionIds: string[] = []
   const db = await getDB()
-  const bytesMatch = await compareOriginals(db)
+  const bytesMatch = await compareOriginals(db, signal)
+  signal?.throwIfAborted()
   const tx = db.transaction(
     ['sessions', 'sessionSummaries', 'files', 'sessionsStaging', 'filesStaging'],
     'readwrite'
@@ -919,7 +954,7 @@ export const mergeStaging = async (): Promise<{
           const original = await files.get(source)
           id = source
           if (!(original?.revision && staged?.revision && bytesMatch(original, staged))) {
-            if (original || await summaries.index('fileIds').getKey(source) !== undefined) {
+            if (original || (await summaries.index('fileIds').getKey(source)) !== undefined) {
               id = createId()
             }
             if (staged) {
@@ -944,7 +979,7 @@ export const mergeStaging = async (): Promise<{
     const verified = new Map<string, string>()
     for (const [local, source] of pairs) {
       const staged = await stagedFiles.get(source)
-      const original = staged && await files.get(local)
+      const original = staged && (await files.get(local))
       if (original && staged) {
         if (!bytesMatch(original, staged)) {
           return null
@@ -956,57 +991,120 @@ export const mergeStaging = async (): Promise<{
     }
     return verified
   }
-  const mergeSessions = async () => {
-    for (
-      let cursor = await tx.objectStore('sessionsStaging').openCursor();
-      cursor;
-      cursor = await cursor.continue()
-    ) {
-      const incoming = cursor.value
-      const existing = await target.get(incoming.id)
-      if (!existing) {
-        await importAttachments(incoming)
-        await storeSession(incoming)
+  const mergeOne = async (incoming: Session) => {
+    const existing = await target.get(incoming.id)
+    if (!existing) {
+      await importAttachments(incoming)
+      await storeSession(incoming)
+    } else {
+      const plan = planHistoryMerge(existing, incoming)
+      if (plan.kind === 'skip') {
+        return
+      }
+      const verified = plan.kind === 'extend' && (await verifySharedFiles(plan.sharedFiles))
+      if (plan.kind === 'extend' && verified) {
+        await importAttachments(plan.session, plan.sharedIds, verified)
+        await storeSession(plan.session)
       } else {
-        const plan = planHistoryMerge(existing, incoming)
-        if (plan.kind === 'skip') {
-          continue
+        // Replaying an already forked archive must not create another D branch.
+        for (const id of existing.archiveForkIds ?? []) {
+          const branch = await target.get(id)
+          if (branch && planHistoryMerge(branch, incoming).kind === 'skip') {
+            return
+          }
         }
-        const verified = plan.kind === 'extend' && await verifySharedFiles(plan.sharedFiles)
-        if (plan.kind === 'extend' && verified) {
-          await importAttachments(plan.session, plan.sharedIds, verified)
-          await storeSession(plan.session)
-        } else {
-          await importAttachments(incoming)
-          await storeSession({ ...existing, title: withBranchPrefix(existing.title, 'N分支·') })
-          await storeSession({
-            ...incoming,
-            id: createId(),
-            title: withBranchPrefix(incoming.title, 'D分支·'),
-          })
-        }
+        const branchId = createId()
+        await importAttachments(incoming)
+        await storeSession({
+          ...existing,
+          archiveForkIds: [...(existing.archiveForkIds ?? []), branchId],
+          title: withBranchPrefix(existing.title, 'N分支·'),
+        })
+        await storeSession({
+          ...incoming,
+          id: branchId,
+          title: withBranchPrefix(incoming.title, 'D分支·'),
+        })
       }
-      importedCount += 1
     }
-    await tx.objectStore('sessionsStaging').clear()
-    await stagedFiles.clear()
+    importedCount++
   }
-  await Promise.all([
-    (async () => {
-      try {
-        await mergeSessions()
-        stored = (await tx.objectStore('sessionSummaries').getAll()) as StoredSessionSummary[]
-      } catch (error) {
-        abortTransaction(tx)
-        throw error
+
+  const mergeSessions = async () => {
+    const staged = tx.objectStore('sessionsStaging')
+    const batch = Number.isInteger(pageSize) && pageSize > 0 ? Math.min(pageSize, 192) : 1
+    let range: IDBKeyRange | undefined
+    for (;;) {
+      const page = await staged.getAll(range, batch)
+      if (!page.length) {
+        break
       }
-    })(),
-    tx.done,
-  ])
+      const last = page[page.length - 1].id
+      // Only pipeline new, text-only rows. Existing sessions and shared files
+      // must see previous writes and use the same conflict handling as a single import.
+      if (
+        page.length > 1 &&
+        page.every((row) => !row.messages.some((m) => m.role === 'user' && m.files.length)) &&
+        (await target.count(IDBKeyRange.bound(page[0].id, last))) === 0
+      ) {
+        await Promise.all(
+          page.map(async (row) => {
+            await target.add(row)
+            await summaries.put(storedSummary(row))
+          })
+        )
+        for (const row of page) {
+          changedSessionIds.push(row.id)
+        }
+        importedCount += page.length
+      } else {
+        for (const row of page) {
+          await mergeOne(row)
+        }
+      }
+      if (page.length < batch) {
+        break
+      }
+      range = IDBKeyRange.lowerBound(last, true)
+    }
+    await staged.clear()
+    await stagedFiles.clear()
+
+    // Build the UI result before committing, without getAll() over the complete
+    // summary store and a second resident copy containing every attachment ID.
+    range = undefined
+    const count = isLowPerfDevice() ? 512 : 4096
+    let pos = 0
+    for (;;) {
+      const page = await summaries.getAll(range, count)
+      for (const row of page) {
+        while (pos < prior.length && prior[pos].id < row.id) {
+          pos++
+        }
+        const old = prior[pos]
+        committedSummaries.push(old && sameSummary(old, row) ? old : toSessionSummary(row))
+      }
+      if (page.length < count) {
+        break
+      }
+      range = IDBKeyRange.lowerBound(page[page.length - 1].id, true)
+    }
+  }
+  const cancel = () => abortTransaction(tx)
+  signal?.addEventListener('abort', cancel, { once: true })
+  try {
+    await Promise.all([mergeSessions(), tx.done])
+  } catch (error) {
+    abortTransaction(tx)
+    signal?.throwIfAborted()
+    throw error
+  } finally {
+    signal?.removeEventListener('abort', cancel)
+  }
   if (changedSessionIds.length > 0) {
     void backfillVaultFromDb(changedSessionIds, vaultEpoch)
   }
-  return { importedCount, changedSessionIds, summaries: stored.map(toSessionSummary) }
+  return { importedCount, changedSessionIds, summaries: committedSummaries }
 }
 
 /** 本地存储失败不打断对话，只在控制台留痕 */
@@ -1158,23 +1256,87 @@ export const searchSessionIdsByContent = async (
     }
   }
 
-  const batchSize = isLowPerfDevice() ? 24 : 40
-  let range: IDBKeyRange | undefined
-  while (!signal?.aborted) {
-    // 每页一次异步读取，允许在两页间响应输入和取消，无需先拉取全库主键。
-    const sessions = await db.getAll('sessions', range, batchSize)
-    if (signal?.aborted) {
-      break
-    }
-    for (const session of sessions) {
-      if (!skipIds?.has(session.id) && sessionMatchesKeyword(session, q)) {
-        matched.add(session.id)
+  const maxPage = isLowPerfDevice() ? 16 : 24
+  let stopped = false
+  const scanRange = async (initial?: IDBKeyRange, later?: string[]) => {
+    const upper = initial?.upper
+    let range = initial
+    let size = maxPage
+    while (!stopped && !signal?.aborted) {
+      const tx = db.transaction('sessions', 'readonly')
+      // 快页共用短事务。每页都可取消，定期结束事务，让写入有机会执行。
+      const readPages = async () => {
+        const store = tx.store
+        const start = performance.now()
+        for (let i = 0; i < 4; i++) {
+          const before = performance.now()
+          const page = await store.getAll(range, size)
+          if (stopped || signal?.aborted) {
+            return true
+          }
+          for (const session of page) {
+            if (!skipIds?.has(session.id) && sessionMatchesKeyword(session, q)) {
+              if (later) {
+                later.push(session.id)
+              } else {
+                matched.add(session.id)
+              }
+            }
+          }
+          if (page.length < size) {
+            return true
+          }
+          const last = page[page.length - 1].id
+          // 等下一页时释放已经处理的正文。慢页后缩小批次，随后逐步恢复。
+          page.length = 0
+          range =
+            upper === undefined
+              ? IDBKeyRange.lowerBound(last, true)
+              : IDBKeyRange.bound(last, upper, true, true)
+          const now = performance.now()
+          if (now - before > 12) {
+            size = 4
+          } else if (now - before < 4) {
+            size = Math.min(maxPage, size + 4)
+          }
+          if (now - start >= 8) {
+            break
+          }
+        }
+        return false
+      }
+      const [done] = await Promise.all([readPages(), tx.done])
+      if (done) {
+        return
       }
     }
-    if (sessions.length < batchSize) {
-      break
+  }
+  if (!summaries) {
+    await scanRange()
+    return matched
+  }
+
+  // 目录样本只用于估算分界。即使目录已变，两个区间仍覆盖全部实际主键且互不重叠。
+  const sample = Array.from(
+    { length: 31 },
+    (_, i) => summaries[Math.floor(((i + 1) * summaries.length) / 32)].id
+  )
+  const pivot = sample.sort()[15]
+  const later: string[] = []
+  try {
+    await Promise.all([
+      scanRange(IDBKeyRange.upperBound(pivot, true)),
+      scanRange(IDBKeyRange.lowerBound(pivot), later),
+    ])
+  } finally {
+    // 任一区间失败后，另一区间不再发起新的读取。
+    stopped = true
+  }
+  // 后半区仅暂存命中 ID，按原主键顺序合并。
+  if (!signal?.aborted) {
+    for (const id of later) {
+      matched.add(id)
     }
-    range = IDBKeyRange.lowerBound(sessions[sessions.length - 1].id, true)
   }
   return matched
 }

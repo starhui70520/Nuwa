@@ -4,10 +4,21 @@ export const MANIFEST_PATH = 'manifest.json'
 export const USER_PATH = 'user.json'
 export const INDEX_PATH = 'chat_session_index.json'
 
-export const sessionPath = (sessionId: string) => `chat_sessions/${sessionId}.json`
+/** 会话 ID 同时用作 ZIP 路径和数据库键。保留非 UUID 字符串，禁止歧义片段。 */
+export const isSessionId = (id: string) =>
+  id.length > 0 &&
+  id !== '.' &&
+  id !== '..' &&
+  !id.includes('/') &&
+  !id.includes('\\') &&
+  !id.includes('\0') &&
+  !/[\ud800-\udfff]/u.test(id)
+
+export const sessionPath = (sessionId: string) => `chat_sessions/${sessionId.normalize('NFC')}.json`
 
 /** 会话自己的图片目录，带结尾斜杠 */
-export const sessionFilesDir = (sessionId: string) => `chat_sessions/${sessionId}_files/`
+export const sessionFilesDir = (sessionId: string) =>
+  `chat_sessions/${sessionId.normalize('NFC')}_files/`
 
 /** 会话 JSON 条目对应的会话 ID；其他条目返回 null */
 export const parseSessionPath = (path: string): string | null =>

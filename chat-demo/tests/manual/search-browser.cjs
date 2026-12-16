@@ -244,7 +244,11 @@ async function exercise(page) {
     const opened = Date.now() - start
     if (!n)
       assert.equal((await snapshot()).firstCommon, old.done, 'Common hit waited for full scan')
-    await page.waitForFunction((old) => window.probe.done > old, old.done)
+    // A short page only ends its own key range. Wait for the entire fixture.
+    await page.waitForFunction(
+      ({ done, rows }) => window.probe.done > done && window.probe.rows >= rows,
+      { done: old.done, rows: old.rows + count }
+    )
     const state = await snapshot()
     assert.equal(state.rows - old.rows, count)
     assert.ok(await clicked.evaluate((node, sel) => node === document.querySelector(sel), selector))

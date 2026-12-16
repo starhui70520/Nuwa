@@ -127,10 +127,16 @@ const TOP_UP_URL = 'https://platform.deepseek.com/top_up'
  */
 export const SettingsDialog = () => {
   const open = useSettingsDialog((state) => state.open)
-  return open ? <SettingsContent /> : null
+  // Keep the cancel handle and completion status when the dialog is reopened.
+  const historyImport = useHistoryImport()
+  return open ? <SettingsContent historyImport={historyImport} /> : null
 }
 
-const SettingsContent = () => {
+const SettingsContent = ({
+  historyImport,
+}: {
+  historyImport: ReturnType<typeof useHistoryImport>
+}) => {
   const t = useTranslate()
   const isMobile = useIsMobile()
   const initialSection = useSettingsDialog.getState().section
@@ -138,7 +144,6 @@ const SettingsContent = () => {
     initialSection === 'general' ? 'root' : initialSection
   )
   const apiKeyEditor = useApiKeyEditor()
-  const historyImport = useHistoryImport()
   const historyDelete = useHistoryDelete()
   const vaultCleanupPending = useChatStore((state) => state.vaultCleanupPending)
   const replacingHistory = useChatStore((state) => state.importingHistory)
@@ -1736,28 +1741,39 @@ const useHistoryImport = () => {
   const [file, setFile] = useState<File | null>(null)
   const [busy, setBusy] = useState(false)
   const [status, setStatus] = useState<Status>(null)
-  const importing = useRef(false)
+  const importing = useRef<AbortController | null>(null)
 
   const confirm = async () => {
     if (!file || importing.current) {
       return
     }
-    importing.current = true
+    const controller = new AbortController()
+    importing.current = controller
     setFile(null)
     setBusy(true)
     setStatus(null)
     try {
-      const count = await importHistory(file)
+      const count = await importHistory(file, controller.signal)
       setStatus({ key: count === 1 ? 'historyImportedOne' : 'historyImported', params: { count } })
     } catch {
-      setStatus({ key: 'historyImportFailed', error: true })
+      if (!controller.signal.aborted) {
+        setStatus({ key: 'historyImportFailed', error: true })
+      }
     } finally {
-      importing.current = false
+      importing.current = null
       setBusy(false)
     }
   }
 
-  return { file, busy, status, select: setFile, cancel: () => setFile(null), confirm }
+  return {
+    file,
+    busy,
+    status,
+    select: setFile,
+    cancel: () => setFile(null),
+    abort: () => importing.current?.abort(),
+    confirm,
+  }
 }
 
 /** 通过 DeepSeek 分享链接或官方数据导出 ZIP 下载链接直接导入对话 */
@@ -1906,11 +1922,11 @@ const ImportHistory = ({
             variant="outlined"
             size="m"
             className={clsx(styles.cellButton, styles.uploadButton)}
-            disabled={disabled}
-            onClick={() => inputRef.current?.click()}
+            disabled={disabled && !historyImport.busy}
+            onClick={historyImport.busy ? historyImport.abort : () => inputRef.current?.click()}
           >
-            <IconUploadOutline14 />
-            {importingHistory ? '导入中…' : t('upload')}
+            {!historyImport.busy && <IconUploadOutline14 />}
+            {historyImport.busy ? t('cancel') : importingHistory ? '导入中…' : t('upload')}
           </Button>
           <input
             ref={inputRef}

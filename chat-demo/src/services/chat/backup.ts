@@ -43,12 +43,12 @@ const sanitizeExportTitle = (title: string): string => {
 /** 只保留已加载的会话与待写 Blob 的引用。已落盘的原件仍分两阶段按需读取。 */
 const captureExport = (selected?: ReadonlySet<string>) => {
   const { sessions, sessionCache } = useChatStore.getState()
-  const summaries = new Map(
-    sessions.filter((item) => !selected || selected.has(item.id)).map((item) => [item.id, item])
-  )
+  // The store replaces its summary array on edits. Keeping that snapshot avoids
+  // building a second 300k-key directory for every full export.
+  const summaries = selected ? sessions.filter((row) => selected.has(row.id)) : sessions
   const cached = new Map<string, Session>()
   const originals = new Map<string, Blob>()
-  for (const id of selected ?? summaries.keys()) {
+  const snapshot = (id: string) => {
     const pending = pendingSessionSnapshot(id)
     const session = Object.hasOwn(sessionCache, id) ? sessionCache[id] : pending?.session
     if (session) {
@@ -58,20 +58,33 @@ const captureExport = (selected?: ReadonlySet<string>) => {
       originals.set(file.id, file.blob)
     }
   }
-  const readSession = async (id: string): Promise<Session> => {
+  if (selected) {
+    for (const id of selected) {
+      snapshot(id)
+    }
+  } else {
+    for (const summary of summaries) {
+      snapshot(summary.id)
+    }
+  }
+  const readSession = async (
+    id: string,
+    summary = summaries.find((row) => row.id === id)
+  ): Promise<Session> => {
     const session = cached.get(id) ?? (await db.loadSession(id))
     if (!session) {
       throw new Error('History session disappeared during export')
     }
-    const summary = summaries.get(id)
-    return summary ? { ...session, ...toSessionSummary(summary) } : session
+    return summary
+      ? { ...session, ...toSessionSummary(summary), pinnedAt: summary.pinnedAt }
+      : session
   }
   async function* readSessions(): AsyncGenerator<Session> {
-    if (selected && selected.size !== summaries.size) {
+    if (selected && selected.size !== summaries.length) {
       throw new Error('Selected session disappeared during export')
     }
-    for (const id of summaries.keys()) {
-      yield await readSession(id)
+    for (const summary of summaries) {
+      yield await readSession(summary.id, summary)
     }
   }
   return { summaries, originals, readSession, readSessions }
@@ -158,7 +171,7 @@ export const exportAndSaveSession = (
   mode: ExportDestination = 'save'
 ): Promise<{ savedPath?: string }> => {
   const source = captureExport(new Set([sessionId]))
-  const summary = source.summaries.get(sessionId)
+  const summary = source.summaries[0]
   const safeTitle = sanitizeExportTitle(summary?.title ?? '')
   const fileName = `nuwa-${safeTitle}-${formatDate(new Date())}.zip`
   return exportSessionList(source, fileName, mode)
@@ -173,7 +186,7 @@ export const exportAndSaveSessions = (
     return exportAndSaveSession(sessionIds[0], mode)
   }
   const source = captureExport(new Set(sessionIds))
-  const fileName = `nuwa-selected-${source.summaries.size}-${formatDate(new Date())}.zip`
+  const fileName = `nuwa-selected-${source.summaries.length}-${formatDate(new Date())}.zip`
   return exportSessionList(source, fileName, mode)
 }
 
@@ -294,22 +307,19 @@ let importRunning = false
  * 通过后从 ZIP 流式写入暂存，成功按 ID 合并进本地会话与图片原件。返回本次导入的会话数。
  * 已有导入进行中时直接拒绝重复排队，避免误操作连续触发两次导入。
  */
-export const importHistory = (file: File): Promise<number> => {
+export const importHistory = (file: File, signal?: AbortSignal): Promise<number> => {
   if (importRunning || useChatStore.getState().importingHistory) {
     return Promise.reject(new Error('History import is already in progress'))
   }
   importRunning = true
   return enqueueBackup(async () => {
     const { checkArchiveFormat, importArchive } = await import('./history/importArchive.js')
-    await checkArchiveFormat(file)
-    return mergeHistory(() =>
-      importArchive(file, (progress) =>
-        setImportProgress({
-          phase: 'reading',
-          sessions: progress.sessions,
-          images: progress.images,
-        })
-      )
+    const archive = await checkArchiveFormat(file, signal)
+    signal?.throwIfAborted()
+    return mergeHistory(
+      () =>
+        importArchive(archive, (progress) => setImportProgress({ phase: 'reading', ...progress })),
+      signal
     )
   }).finally(() => {
     // Web Locks 也可能在进入回调之前失败，此时仍须释放本页的导入标志。
@@ -384,9 +394,14 @@ export const maybeAutoBackupToIcloud = (): Promise<void> => {
     const source = captureExport()
     // 单条导入也可能让界面先于完整列表就绪，不能用部分列表覆盖唯一的云端快照。
     const durable = await db.loadSessionSummaries()
-    if (durable.some((item) => !source.summaries.has(item.id))) {
+    const capturedIds = new Set<string>()
+    for (const row of source.summaries) {
+      capturedIds.add(row.id)
+    }
+    if (durable.some((item) => !capturedIds.has(item.id))) {
       return
     }
+    capturedIds.clear()
     const { blob } = await buildHistoryArchive(source)
     const data = await blobToBase64(blob)
     if (!canAutoBackup()) {

@@ -8,6 +8,7 @@ import {
   type SessionFile,
   type SessionIndexEntry,
 } from './format.js'
+import { isSessionId } from './paths.js'
 
 /**
  * 按格式定义校验，返回只含已定义字段的新对象：容器与元数据严格校验，无法解析的内容片段丢弃。
@@ -337,9 +338,7 @@ const messageList = list(message)
 /** 会话 ID 用于拼接条目名，不能含路径分隔符 */
 const sessionId: Read<string> = (value) => {
   const id = string(value)
-  return id && !id.includes('/') && !id.includes('\\') && id !== '.' && id !== '..'
-    ? id
-    : invalid()
+  return isSessionId(id) ? id : invalid()
 }
 
 /** 版本号用于校验归档格式兼容性；字段结构由各字段的校验函数保证。 */
@@ -353,24 +352,31 @@ export const checkManifest = (value: unknown): void => {
   }
 }
 
-export const readSessionIndex: Read<SessionIndexEntry[]> = list((value) => {
+const pin = (item: Record<string, unknown>) => ({
+  pinned: item.pinned === true,
+  ...(item.pinned === true && item.pinned_at != null ? { pinned_at: time(item.pinned_at) } : {}),
+})
+
+export const readSessionIndexEntry: Read<SessionIndexEntry> = (value) => {
   const item = record(value)
   return {
     id: sessionId(item.id),
     title: nullableString(item.title),
-    pinned: false,
+    ...pin(item),
     message_count: count(item.message_count),
     inserted_at: time(item.inserted_at),
     updated_at: time(item.updated_at),
   }
-})
+}
+
+export const readSessionIndex: Read<SessionIndexEntry[]> = list(readSessionIndexEntry)
 
 export const readSessionFile: Read<SessionFile> = (value) => {
   const item = record(value)
   return {
     id: sessionId(item.id),
     title: nullableString(item.title),
-    pinned: false,
+    ...pin(item),
     current_message_id: count(item.current_message_id),
     inserted_at: time(item.inserted_at),
     updated_at: time(item.updated_at),

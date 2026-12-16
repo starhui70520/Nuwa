@@ -133,6 +133,7 @@ import {
   type CompactionTarget,
 } from './compaction.js'
 import {
+  sameSummary,
   toSessionSummary,
   type AssistantMessage,
   type CompactionFailure,
@@ -373,12 +374,6 @@ const getStreamController = (id: string) => {
   const streams = get().streaming
   return Object.hasOwn(streams, id) ? streams[id] : undefined
 }
-
-const sameSummary = (a: SessionSummary, b: SessionSummary) =>
-  a.title === b.title &&
-  a.createdAt === b.createdAt &&
-  a.updatedAt === b.updatedAt &&
-  a.pinnedAt === b.pinnedAt
 
 const sessionAccess = new Map<string, number>()
 let replacingHistory = false
@@ -767,7 +762,10 @@ export const replaceHistory = async (write: () => Promise<void>): Promise<number
 /**
  * 增量合并历史对话：先写入暂存，成功后按会话 ID 合并进本地记录，保留已有对话。
  */
-export const mergeHistory = async (write: () => Promise<void>): Promise<number> => {
+export const mergeHistory = async (
+  write: () => Promise<void> | Promise<number>,
+  signal?: AbortSignal
+): Promise<number> => {
   if (get().importingHistory) {
     throw new Error('History import is already in progress')
   }
@@ -788,7 +786,7 @@ export const mergeHistory = async (write: () => Promise<void>): Promise<number> 
     await db.clearStaging()
     let result: Awaited<ReturnType<typeof db.mergeStaging>>
     try {
-      await write()
+      const pageSize = await write()
       const current = get().importProgress
       set({
         importProgress: {
@@ -797,7 +795,7 @@ export const mergeHistory = async (write: () => Promise<void>): Promise<number> 
           images: current?.images ?? 0,
         },
       })
-      result = await db.mergeStaging()
+      result = await db.mergeStaging(pageSize ?? 1, signal, get().sessions)
     } catch (error) {
       await db.clearStaging().catch(db.reportStorageError('clear unfinished history merge'))
       throw error
