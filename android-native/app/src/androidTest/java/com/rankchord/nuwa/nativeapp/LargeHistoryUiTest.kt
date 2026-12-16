@@ -1,15 +1,19 @@
 package com.rankchord.nuwa.nativeapp
 
 import android.Manifest
+import android.app.KeyguardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Rect
 import android.os.Build
 import android.os.Bundle
 import android.os.Debug
+import android.os.ParcelFileDescriptor
+import android.os.PowerManager
 import android.os.Process
 import android.os.SystemClock
 import android.util.Log
+import android.view.WindowManager
 import android.view.accessibility.AccessibilityNodeInfo
 import androidx.lifecycle.ViewModelProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -37,6 +41,7 @@ class LargeHistoryUiTest {
     private val wide get() = app.resources.configuration.screenWidthDp >= 680
     private val clock get() = SystemClock.elapsedRealtime()
     private lateinit var model: ChatViewModel
+    private var iteration = 1
 
     private companion object {
         const val LAB = "com.rankchord.nuwa.scalelab"
@@ -46,7 +51,7 @@ class LargeHistoryUiTest {
     }
 
     private fun report(fields: String) {
-        val line = "NW_SCALE $fields"
+        val line = "NW_SCALE $fields iteration=$iteration"
         Log.i("NuwaScale", line)
         println(line)
     }
@@ -199,6 +204,48 @@ class LargeHistoryUiTest {
 
     /** Firebase also runs this against the just-closed fixture within one instrumentation. */
     internal fun exercise() {
+        val times = InstrumentationRegistry.getArguments().getString("uiRepeats")?.toInt() ?: 1
+        require(times in 1..5)
+        for (attempt in 1..times) {
+            iteration = attempt
+            exerciseOnce(awaitFinish = attempt < times)
+        }
+    }
+
+    // A long synthetic import can outlast the lab screen timeout. Connect the
+    // accessibility service before launch. Never dismiss the lock or tap another app.
+    private fun prepareWindow() {
+        val power = app.getSystemService(PowerManager::class.java)
+        val service = automation
+        if (!power.isInteractive) {
+            ParcelFileDescriptor.AutoCloseInputStream(
+                service.executeShellCommand("input keyevent KEYCODE_WAKEUP"),
+            ).use { it.readBytes() }
+            await("interactive display", 5_000) { power.isInteractive }
+        }
+    }
+
+    // Report categories only. Never publish on-screen text, other package names
+    // or a screen dump. Preserve the original assertion if the probe itself fails.
+    private fun reportWindowFailure(activity: MainActivity) {
+        runCatching {
+            val root = automation.rootInActiveWindow
+            val owner = when (root?.packageName?.toString()) {
+                null -> "none"
+                LAB -> "app"
+                else -> "other"
+            }
+            val power = app.getSystemService(PowerManager::class.java)
+            val keyguard = app.getSystemService(KeyguardManager::class.java)
+            var focused = false
+            runner.runOnMainSync { focused = activity.hasWindowFocus() }
+            report("stage=uiUnavailable owner=$owner focused=$focused wide=$wide" +
+                " interactive=" + power.isInteractive + " locked=" + keyguard.isKeyguardLocked +
+                " children=" + (root?.childCount ?: 0))
+        }
+    }
+
+    private fun exerciseOnce(awaitFinish: Boolean) {
         val args = InstrumentationRegistry.getArguments()
         check(app.packageName == LAB)
         check(app.packageManager.checkPermission(Manifest.permission.INTERNET, LAB) == PackageManager.PERMISSION_DENIED)
@@ -209,6 +256,7 @@ class LargeHistoryUiTest {
             check(app.getDatabasePath(name).isFile) { "Seed the scale lab before UI verification" }
         }
 
+        prepareWindow()
         val intent = Intent(app, MainActivity::class.java).addFlags(
             Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK,
         )
@@ -218,6 +266,7 @@ class LargeHistoryUiTest {
         var attached = false
         try {
             runner.runOnMainSync {
+                activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 model = ViewModelProvider(activity)[ChatViewModel::class.java]
                 frames.start(activity.window)
                 attached = true
@@ -296,6 +345,9 @@ class LargeHistoryUiTest {
             report("stage=uiJump target=$target messages=" + session.messages.size +
                 " consumedMs=$consumedMs visibleMs=$visibleMs pssKiB=" + memory.totalPss)
             frames.samplePressure()
+        } catch (failure: Throwable) {
+            reportWindowFailure(activity)
+            throw failure
         } finally {
             runner.runOnMainSync {
                 try {
@@ -306,5 +358,8 @@ class LargeHistoryUiTest {
             }
             if (attached) report(frames.summary())
         }
+        // Later iterations are warm process reopens. Finish any prior Activity and
+        // ViewModel before starting a new one and collecting an independent window.
+        if (awaitFinish) await("prior activity destruction") { activity.isDestroyed }
     }
 }

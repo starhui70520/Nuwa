@@ -13,6 +13,7 @@ import androidx.lifecycle.ViewModelStore
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.rankchord.nuwa.nativeapp.data.ChatDatabase
+import com.rankchord.nuwa.nativeapp.data.SessionPayloadReadDeviceTest
 import com.rankchord.nuwa.nativeapp.data.HistoryIndexer
 import com.rankchord.nuwa.nativeapp.data.SearchIndexDatabase
 import com.rankchord.nuwa.nativeapp.data.SettingsPrefs
@@ -354,10 +355,11 @@ class LargeHistoryDeviceTest {
         val info = ActivityManager.MemoryInfo().also { manager.getMemoryInfo(it) }
         val cpu = Runtime.getRuntime().availableProcessors()
         val shape = if (phase == "recover") checkNotNull(args.getString("shape")) else if (dense) "pairs" else "archive"
+        val debug = (app.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
         report("stage=device model=" + Build.MODEL.replace(' ', '_') + " sdk=" + Build.VERSION.SDK_INT +
             " ramMiB=" + info.totalMem / 1_048_576 + " heapMiB=" + manager.memoryClass +
             " maxHeapMiB=" + Runtime.getRuntime().maxMemory() / 1_048_576 + " lowRam=" + manager.isLowRamDevice +
-            " cores=$cpu sessions=$size shape=$shape phase=$phase")
+            " cores=$cpu sessions=$size shape=$shape phase=$phase build=${BuildConfig.BUILD_TYPE} debuggable=$debug")
         if (phase == "recover") {
             require(shape in setOf("array", "rescue"))
             val archive = java.io.File.createTempFile("lab-legacy-", ".zip", app.cacheDir)
@@ -380,6 +382,16 @@ class LargeHistoryDeviceTest {
         if (phase == "all") {
             verifyNearMiss()
             if (args.getString("runUi") == "true") LargeHistoryUiTest().exercise()
+            if (args.getString("verifyAtomic") == "true") {
+                val payload = SessionPayloadReadDeviceTest()
+                try {
+                    payload.concurrentReadsNeverSpliceTwoVersionsOfTheSameLength()
+                    payload.readsFullUnicodeSessionLargerThanCursorWindow()
+                    report("stage=payloadChecked unicode=true")
+                } finally {
+                    payload.close()
+                }
+            }
             if (args.getString("roundTrip") == "true") {
                 val archive = java.io.File(app.filesDir, "scale-roundtrip.zip")
                 try {

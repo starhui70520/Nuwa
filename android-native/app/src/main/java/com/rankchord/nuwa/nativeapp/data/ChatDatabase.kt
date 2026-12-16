@@ -3,8 +3,9 @@ package com.rankchord.nuwa.nativeapp.data
 import android.content.ContentValues
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
-import androidx.core.database.sqlite.transaction
+import android.database.sqlite.SQLiteDoneException
 import android.database.sqlite.SQLiteOpenHelper
+import androidx.core.database.sqlite.transaction
 import com.rankchord.nuwa.nativeapp.model.ChatMessage
 import com.rankchord.nuwa.nativeapp.model.ChatSession
 import com.rankchord.nuwa.nativeapp.model.CompactionSource
@@ -150,47 +151,19 @@ class ChatDatabase(
     }
 
     /**
-     * Reads `payload_json` safely regardless of size:
-     * - Fast path (<= 700K chars): single SQL query.
-     * - Large novel path (> 700K chars): reads in 450K-char SQLite `substr()` chunks so Android's
-     *   2MB CursorWindow limit NEVER throws `SQLiteBlobTooBigException` even on 500,000-word novels!
+     * Read one committed revision in one SQL statement. Separate substr queries can
+     * splice successive WAL snapshots when an edit or streaming save interleaves.
+     * A scalar query returns the string directly without a CursorWindow row limit.
      */
-    private fun readPayloadJsonSafe(db: SQLiteDatabase, id: String): String? {
-        val totalLen = db.rawQuery(
-            "SELECT length(payload_json) FROM sessions WHERE id = ? LIMIT 1",
-            arrayOf(id)
-        ).use { c ->
-            if (!c.moveToFirst() || c.isNull(0)) return null
-            c.getInt(0)
+    private fun readPayloadJsonSafe(db: SQLiteDatabase, id: String): String? =
+        db.compileStatement("SELECT payload_json FROM sessions WHERE id = ?").use { statement ->
+            statement.bindString(1, id)
+            try {
+                statement.simpleQueryForString()?.takeIf { it.isNotEmpty() }
+            } catch (_: SQLiteDoneException) {
+                null // Missing row. Preserve actual I/O and database errors for the caller.
+            }
         }
-        if (totalLen <= 0) return null
-        if (totalLen <= 700_000) {
-            return runCatching {
-                db.rawQuery("SELECT payload_json FROM sessions WHERE id = ? LIMIT 1", arrayOf(id)).use { c ->
-                    if (c.moveToFirst()) c.getString(0) else null
-                }
-            }.getOrNull() ?: readPayloadJsonChunked(db, id, totalLen)
-        }
-        return readPayloadJsonChunked(db, id, totalLen)
-    }
-
-    private fun readPayloadJsonChunked(db: SQLiteDatabase, id: String, totalLen: Int): String? {
-        val chunkSize = 400_000
-        val sb = StringBuilder(totalLen)
-        var pos = 1 // SQLite substr() is 1-indexed
-        while (pos <= totalLen) {
-            val part = db.rawQuery(
-                "SELECT substr(payload_json, ?, ?) FROM sessions WHERE id = ? LIMIT 1",
-                arrayOf(pos.toString(), chunkSize.toString(), id)
-            ).use { c ->
-                if (c.moveToFirst()) c.getString(0) else null
-            } ?: break
-            sb.append(part)
-            if (part.length < chunkSize) break
-            pos += chunkSize
-        }
-        return if (sb.isNotEmpty()) sb.toString() else null
-    }
 
     private fun upsertCatalogRow(db: SQLiteDatabase, session: ChatSession) {
         val cv = ContentValues().apply {
@@ -323,7 +296,7 @@ class ChatDatabase(
         return result
     }
 
-    /** Primary-key raw JSON fetch for O(1) verified snippet extraction without full session decode. */
+    /** Primary-key lookup for verified search snippets without decoding the session graph. */
     fun readRawSessionJson(id: String): String? =
         readPayloadJsonSafe(readableDatabase, id)
 

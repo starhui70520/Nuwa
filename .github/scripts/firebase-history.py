@@ -30,6 +30,13 @@ def matrix(mode):
             ("a06", "35", "Galaxy A06", "pairs"),
             ("a15x", "36", "Galaxy A15 5G", "pairs"),
         ]
+    elif mode == "android-profile":
+        # Compare identical workloads and model IDs with the debug runs.
+        return [d for d in matrix("android-scale") + matrix("android-compat")
+                if (d["id"], d["shape"]) in {
+                    ("shiba", "pairs"), ("aruba", "pairs"), ("a10", "pairs"),
+                    ("a15x", "pairs"), ("F01L", "archive"), ("a03sutfn", "archive"),
+                }]
     elif mode == "android-backup":
         devices = [
             ("shiba", "34", "Pixel 8", "pairs"),
@@ -115,6 +122,30 @@ def diagnostics(xml):
     return failures
 
 
+def window_events(log):
+    """Count fixed signals inside the lab UI interval. Return no free-form log data."""
+    start = log.rfind("NW_SCALE stage=nearMiss")
+    if start < 0:
+        return {"interval": False}
+    window = log[start:].split("NW_SCALE stage=uiFrames", 1)[0]
+    app = r"com\.rankchord\.nuwa\.scalelab\b"
+    signals = {
+        "started": r"(?:START u\d+|wm_create_activity|am_create_activity).*" + app,
+        "displayed": r"(?:Displayed|wm_activity_launch_time|am_activity_launch_time).*" + app,
+        "focusGained": r"(?:Focus entering|Focus request|Gaining focus|Focus moving to).*" + app,
+        "focusLost": r"(?:Focus leaving|Losing focus|Removing focus from).*" + app,
+        "screenOff": r"(?:Going to sleep|Turning off display|Screen turned off|Display state changed to OFF)",
+        "wake": r"(?:Waking up from|Turning on display|Screen turned on|Display state changed to ON)",
+        "keyguard": r"(?:keyguardShowing=true|mShowingLockscreen=true|showingKeyguard=true)",
+        "permission": r"GrantPermissionsActivity",
+        "anr": r"(?:ANR in|am_anr).*" + app,
+        "crash": r"(?:am_crash|AndroidRuntime.*Process:).*" + app,
+    }
+    return {"interval": True, **{
+        key: len(re.findall(pattern, window, re.I)) for key, pattern in signals.items()
+    }}
+
+
 def inspect_previous_job(job):
     """Read only instrumented history results for a previous run on this same branch."""
     if not re.fullmatch(r"[0-9]{6,18}", job):
@@ -128,7 +159,7 @@ def inspect_previous_job(job):
     # Restrict collection to the exact device and shape printed by a known matrix job.
     allowed = {
         d["id"] + "-" + d["shape"]: d
-        for mode in ("android-scale", "android-compat", "android-recovery", "android-backup")
+        for mode in ("android-scale", "android-compat", "android-recovery", "android-backup", "android-profile")
         for d in matrix(mode)
         if meta["name"] == f"Android 300k / {d['name']} / API {d['api']} / {d['shape']}"
     }
@@ -146,13 +177,17 @@ def inspect_previous_job(job):
     prefix = "gs://" + "/".join(parts) + "/"
     count = 0
     successful = False
-    for entry in storage("ls", prefix + "**").splitlines():
+    entries = storage("ls", prefix + "**").splitlines()
+    for entry in entries:
         if not entry.startswith(prefix) or not re.fullmatch(r"test_result(?:_\d+)?\.xml", entry.split("/")[-1]):
             continue
         xml = storage("cat", entry)
         failed, passed = diagnostics(xml), list(passed_cases(xml))
         print(json.dumps({"job": job, "failed": failed, "passed": passed}))
         if failed:
+            for obj in entries:
+                if obj.startswith(prefix) and obj.rsplit("/", 1)[-1] in {"logcat", "logcat.txt"}:
+                    print("UI interval event counts", json.dumps(window_events(storage("cat", obj))))
             return
         successful |= bool(passed)
         count += 1
@@ -167,6 +202,8 @@ def inspect_previous_job(job):
                       RECOVERY=str(device["shape"] in ("array", "rescue")).lower(),
                       ROUND_TRIP="false")
     records, passed = collect_prefix(prefix)
+    if any(row.get("build") == "benchmark" for row in records):
+        os.environ["PROFILE"] = "true"
     if any(row.get("stage") == "exportChecked" for row in records):
         os.environ["ROUND_TRIP"] = "true"
     validate(records, passed)
@@ -183,6 +220,8 @@ def required_stages():
         return {"device", "fixture", "restoreReady", "restoreCommitted", "restored", "restoreRepeated"}
     if os.environ.get("ROUND_TRIP") == "true":
         return STAGES | {"exportChecked", "restoreReady", "restoreCommitted", "restored"}
+    if os.environ.get("PROFILE") == "true":
+        return STAGES | {"uiFrames", "atomicRead", "payloadChecked"}
     return STAGES
 
 
@@ -202,7 +241,8 @@ def collect_prefix(prefix):
     for attempt in range(4):
         if attempt:
             time.sleep(5 * attempt)
-        sources = []
+        sources, signals = [], []
+        failed = False
         try:
             entries = storage("ls", prefix + "**").splitlines()
             for obj in entries:
@@ -213,18 +253,47 @@ def collect_prefix(prefix):
                     xml = storage("cat", obj)
                     passed.extend(passed_cases(xml))
                     if failures := diagnostics(xml):
+                        failed = True
                         print("Target test diagnostics", json.dumps(failures))
                     sources.extend(extract_markers(xml))
                 elif name in {"logcat", "logcat.txt", "instrumentation.results", "instrumentation_result.txt"}:
-                    sources.extend(extract_markers(storage("cat", obj)))
+                    text = storage("cat", obj)
+                    sources.extend(extract_markers(text))
+                    if name in {"logcat", "logcat.txt"}:
+                        signals.append(window_events(text))
         except (ET.ParseError, subprocess.CalledProcessError) as error:
             print("Artifacts still incomplete:", type(error).__name__)
         for record in sources:
             if record not in records:
                 records.append(record)
+        if failed:
+            print("UI interval event counts", json.dumps(signals))
+            return records, []
         if passed and required_stages() <= {x["stage"] for x in records}:
             break
     return records, passed[:1]
+
+
+def validate_iterations(records, required):
+    stages = {"uiCold", "uiDrawer", "uiPage", "uiSearch", "uiJump", "uiFrames"}
+    rounds = {row.get("iteration") for row in records if row["stage"] in stages}
+    if rounds != {"1", "2", "3"}:
+        raise RuntimeError("Expected three independent windows")
+    for iteration in sorted(rounds):
+        rows = [r for r in records if r.get("iteration") == iteration and r["stage"] in stages]
+        if {r["stage"] for r in rows} != stages:
+            raise RuntimeError(f"Incomplete UI pass {iteration}")
+        for row in rows:
+            if any(row.get(k) != v for k, v in required.get(row["stage"], {}).items()):
+                raise RuntimeError(f"Incorrect UI pass {iteration}")
+            if row["stage"] == "uiFrames" and int(row["frames"]) <= 0:
+                raise RuntimeError(f"Missing frame samples in UI pass {iteration}")
+        for stage, key, expected in (
+            ("uiPage", "action", {"Next", "Previous", "Latest"}),
+            ("uiSearch", "target", {"scale-41", "scale-1"}),
+        ):
+            if {r.get(key) for r in rows if r["stage"] == stage} != expected:
+                raise RuntimeError(f"Incomplete {stage} in UI pass {iteration}")
 
 
 def validate(records, passed):
@@ -271,6 +340,13 @@ def validate(records, passed):
         "uiJump": {"messages": "2" if dense else "100", "target": "a1-1" if dense else "a1-50"},
         **{stage: {"n": "24"} for stage in ("rare", "hot", "detail")},
     }
+    if os.environ.get("PROFILE") == "true" or results["device"].get("build") == "benchmark":
+        required["device"].update(build="benchmark", debuggable="false")
+        required["atomicRead"] = {"reads": "40", "writes": "36", "mixed": "0"}
+        required["payloadChecked"] = {"unicode": "true"}
+        if not 0 < int(results.get("atomicRead", {}).get("concurrent", 0)) <= 40:
+            raise RuntimeError("No reads during the write sequence")
+        validate_iterations(records, required)
     if os.environ.get("ROUND_TRIP") == "true":
         required.update({
             "exportChecked": {"sessions": "300000", "dense": str(dense).lower()},

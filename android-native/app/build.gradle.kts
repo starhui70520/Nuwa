@@ -63,6 +63,20 @@ android {
         }
     }
 
+    // Instrument UI performance without debug tooling. AndroidJUnitRunner needs
+    // symbols removed by R8, so compare with the external probe on the release APK.
+    if (scaleLab && System.getenv("NUWA_SCALE_PROFILE") == "true") {
+        buildTypes.create("benchmark") {
+            initWith(buildTypes.getByName("release"))
+            isDebuggable = false
+            isMinifyEnabled = false
+            isShrinkResources = false
+            matchingFallbacks += "release"
+        }
+        sourceSets.getByName("benchmark").manifest.srcFile("src/scaleLab/AndroidManifest.xml")
+        testBuildType = "benchmark"
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17

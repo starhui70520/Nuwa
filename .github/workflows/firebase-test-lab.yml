@@ -13,6 +13,7 @@ on:
           - single-device
           - device-catalog
           - android-scale
+          - android-profile
           - android-compat
           - android-backup
           - android-recovery
@@ -142,7 +143,7 @@ jobs:
           retention-days: 14
 
   android-scale-build:
-    if: inputs.run_mode == 'android-scale' || inputs.run_mode == 'android-compat' || inputs.run_mode == 'android-backup' || inputs.run_mode == 'android-recovery'
+    if: inputs.run_mode == 'android-scale' || inputs.run_mode == 'android-profile' || inputs.run_mode == 'android-compat' || inputs.run_mode == 'android-backup' || inputs.run_mode == 'android-recovery'
     name: Build and test isolated Android history fixture
     outputs:
       devices: ${{ steps.matrix.outputs.devices }}
@@ -151,6 +152,7 @@ jobs:
     env:
       NUWA_APPLICATION_ID: com.rankchord.nuwa.scalelab
       NUWA_APP_LABEL: Nuwa scale test
+      NUWA_SCALE_PROFILE: ${{ inputs.run_mode == 'android-profile' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -165,18 +167,25 @@ jobs:
         env:
           MODE: ${{ inputs.run_mode }}
         run: python3 .github/scripts/firebase-history.py --matrix >> "$GITHUB_OUTPUT"
-      - name: Test and build debug APKs with no Internet or backup
+      - name: Test and build isolated APKs with no Internet or backup
         working-directory: android-native
         run: |
-          bash ./gradlew :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest --console=plain
+          variant=debug
+          if [[ "$NUWA_SCALE_PROFILE" == "true" ]]; then variant=benchmark; fi
+          bash ./gradlew :app:testDebugUnitTest ":app:assemble${variant^}" ":app:assemble${variant^}AndroidTest" --console=plain
           mkdir -p ../packages
-          cp app/build/outputs/apk/debug/app-debug.apk ../packages/app.apk
-          cp app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk ../packages/tests.apk
+          cp "app/build/outputs/apk/$variant/app-$variant.apk" ../packages/app.apk
+          cp "app/build/outputs/apk/androidTest/$variant/app-$variant-androidTest.apk" ../packages/tests.apk
           AAPT=$(find "$ANDROID_HOME/build-tools" -name aapt -type f | sort -V | tail -1)
           "$AAPT" dump badging ../packages/app.apk > "$RUNNER_TEMP/app.txt"
           grep -F "package: name='com.rankchord.nuwa.scalelab'" "$RUNNER_TEMP/app.txt"
           "$AAPT" dump permissions ../packages/app.apk > "$RUNNER_TEMP/permissions.txt"
           if grep -F 'android.permission.INTERNET' "$RUNNER_TEMP/permissions.txt"; then exit 1; fi
+          if [[ "$variant" == "benchmark" ]] && grep -F 'application-debuggable' "$RUNNER_TEMP/app.txt"; then exit 1; fi
+          "$AAPT" dump xmltree ../packages/app.apk AndroidManifest.xml > "$RUNNER_TEMP/tree.txt"
+          for attr in allowBackup largeHeap; do
+            grep -Eq "android:${attr}.*0x0$" "$RUNNER_TEMP/tree.txt"
+          done
           sha256sum ../packages/*.apk
       - uses: actions/upload-artifact@v4
         with:
@@ -186,7 +195,7 @@ jobs:
           retention-days: 1
 
   android-scale:
-    if: inputs.run_mode == 'android-scale' || inputs.run_mode == 'android-compat' || inputs.run_mode == 'android-backup' || inputs.run_mode == 'android-recovery'
+    if: inputs.run_mode == 'android-scale' || inputs.run_mode == 'android-profile' || inputs.run_mode == 'android-compat' || inputs.run_mode == 'android-backup' || inputs.run_mode == 'android-recovery'
     needs: android-scale-build
     runs-on: ubuntu-latest
     # Hardware queues on the 2 GB tier have exceeded 70 min before device execution starts.
@@ -199,6 +208,7 @@ jobs:
     env:
       SHAPE: ${{ matrix.shape }}
       RECOVERY: ${{ inputs.run_mode == 'android-recovery' }}
+      PROFILE: ${{ inputs.run_mode == 'android-profile' }}
       ROUND_TRIP: ${{ inputs.run_mode == 'android-backup' }}
       DEVICE_ID: ${{ matrix.id }}
       DEVICE_API: ${{ matrix.api }}
@@ -227,14 +237,16 @@ jobs:
           # instrumentation had passed. Keep device metrics and strict XML checks.
           media=()
           phase=all
+          repeats=1
+          if [[ "$PROFILE" == "true" ]]; then repeats=3; fi
           if [[ "$RECOVERY" == "true" ]]; then phase=recover; fi
-          if [[ "$DEVICE_ID" == "aruba" || "$ROUND_TRIP" == "true" || "$RECOVERY" == "true" ]]; then
+          if [[ "$DEVICE_ID" == "aruba" || "$ROUND_TRIP" == "true" || "$RECOVERY" == "true" || "$PROFILE" == "true" ]]; then
             media+=(--no-record-video)
           fi
           gcloud firebase test android run "${media[@]}" --project nuwa-app --type instrumentation \
             --app packages/app.apk --test packages/tests.apk \
             --test-targets "class com.rankchord.nuwa.nativeapp.LargeHistoryDeviceTest" \
-            --environment-variables "sessions=300000,samples=24,phase=$phase,shape=$SHAPE,runUi=true,roundTrip=$ROUND_TRIP,repeat=$RECOVERY" \
+            --environment-variables "sessions=300000,samples=24,phase=$phase,shape=$SHAPE,runUi=true,uiRepeats=$repeats,verifyAtomic=$PROFILE,roundTrip=$ROUND_TRIP,repeat=$RECOVERY" \
             --device "model=$DEVICE_ID,version=$DEVICE_API,locale=zh_CN,orientation=portrait" \
             --timeout="$LAB_TIMEOUT" --results-dir="$RESULT_DIR" 2>&1 | tee "$RUNNER_TEMP/android-ftl.log"
       - name: Require real test execution, full row counts and all measurements
