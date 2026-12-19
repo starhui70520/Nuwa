@@ -591,11 +591,12 @@ test('FIX-06: group-creation retry rollback restores exact invocation count for 
       page.replies[0].invocationRetrySnapshot.map((r) => r.id),
       priorRecords.map((r) => r.id),
     )
-    // Pre-delete write occurs ONLY when initialCount > 0.
-    assert.equal(studioWrites.length, initialCount > 0 ? 1 : 0)
+    // Crash-safe staged commit: neither pre-delete nor unverified Stage-2 actor writes touch disk before synthesis commits.
+    assert.equal(studioWrites.length, 0)
 
     directorGate.resolve()
     await page.replies[0].completion
+    assert.equal(studioWrites.length, 0)
     const forMsg = page.studioSnapshot.invocations.filter((r) => r.assistantMessageId === original.id)
     assert.equal(forMsg.length, initialCount)
     assert.deepEqual(forMsg.map((r) => r.id), priorRecords.map((r) => r.id))
@@ -657,4 +658,100 @@ test('FIX-07: re-importing equivalent worldbook entries preserves local createdA
   assert.equal(localW2.createdAt, 200)
   assert.equal(localW2.updatedAt, 2000)
   assert.equal(withDerived.worldbookEntries.some((w) => w.id !== 'w2' && w.content === '已被改写的新内容'), true)
+})
+
+test('FIX-08: imported sessions with colliding message IDs isolate invocations, crash-safe retry keeps old rows on disk until commit, and handoff waits for rule priming', async () => {
+  const { api, fileIo } = sandbox({ './NativeReadLinks': undefined, './NativeToolTimeline': undefined, './NativeChatSources': undefined })
+  const ctx = context()
+  const imported = api.mergeChatBackup({ sessions: [], activeId: null },
+    await api.decodeChatBackup(api.encodeChatBackup([
+      conversation(api, 1, 'COMPLETE'),
+      conversation(api, 1, 'CHAT_B'),
+    ]))).history.sessions
+  const chatA = imported.find((r) => r.messages[1].content === 'COMPLETE')
+  const chatB = imported.find((r) => r.messages[1].content === 'CHAT_B')
+  assert.equal(chatA.messages[1].id, chatB.messages[1].id)
+  chatA.messages[1].stopReason = 'end_turn'
+  const snapshot = {
+    ...api.createEmptyStudioSnapshot(),
+    invocations: [{
+      id: 'inv-a', assistantMessageId: chatA.messages[1].id, sessionId: chatA.id, characterId: 'c1',
+      characterName: '旅者', avatarPreset: 'ink_sword', injectedKnowledge: '', status: 'done',
+      promptToCharacter: 'p', characterReply: 'A_ACTOR', recalledMemoriesUsed: 0,
+      triggeredLoreTitles: [], seqOrder: 0, createdAt: 10, elapsedMs: 1,
+    }],
+  }
+  const storage = new api.NativeChatStorage()
+  const studioStorage = new api.NativeCharacterStudioStorage()
+  await studioStorage.load(ctx)
+  await studioStorage.save(ctx, snapshot)
+  await storage.saveConversations(ctx, { sessions: [chatA, chatB], activeId: chatB.id })
+  const page = pageMethods({
+    ...api, canRequestNativeModel: () => true, resolveNativeBillingSource: () => 'fixture',
+    recallNativeRelevantHistory: () => undefined, nativeAutomaticCompactionEnabled: () => false,
+  }, ['replaceReply', 'receive', 'save', 'historyWithPartialReplies', 'streamMessage', 'saveStudioSnapshot', 'invocationsForMessage'])
+  Object.assign(page, {
+    storage, studioStorage, studioSnapshot: snapshot, studioWrites: Promise.resolve(), studioReadError: false,
+    history: { sessions: [chatA, chatB], activeId: chatB.id }, loaded: true, replies: [], liveInvocations: [],
+    host: () => ctx, settings: { attachmentBinding: 'fixture' }, historySaveSequence: 0, historyWritesPending: 0,
+    historyFullSaveSequence: 0, conversationCache: { confirm() {} }, hasPendingHistorySave: () => false,
+    trimConversationCache() {}, acknowledgeSentDrafts() {}, cancelHistorySaveRetry() {}, scheduleHistorySaveRetry() {},
+    searchIndex: { indexSessionIncremental() {} }, session: (id = page.history.activeId) => page.history.sessions.find((r) => r.id === id),
+    messages: () => api.visibleMessages(page.session()), canModifyHistory: () => true, reply: () => undefined,
+    characterOpeningReply: () => false, requestConfig: () => ({ ...config }), isUsingRankAIFree: () => false,
+    wide: () => true, syncReplyKeepAlive() {}, jumpToNewestMessages() {}, deletingSessionIds: new Set(),
+    studioActiveTurnPrefix: new Map(), cancelStreamCheckpoint() {}, queueBalanceRefresh() {}, toast() {}, label: (zh) => zh,
+    bindingForSession: () => undefined,
+    requestReply: async (_ctx, _cfg, _chat, reply) => { reply.message.content = 'NEW_B'; reply.message.stopReason = 'end_turn' },
+  })
+  // B 不得看到 A 的调用卡片，重试 B 也不得删除 A 的调用记录。
+  assert.deepEqual(page.invocationsForMessage(chatB.messages[1].id), [])
+  assert.equal(page.replaceReply(chatB, chatB.messages[1]), true)
+  await page.replies[0].completion
+  await page.studioWrites
+  const reloadedStudio = await new api.NativeCharacterStudioStorage().load(ctx)
+  assert.deepEqual(reloadedStudio.invocations.map((r) => r.characterReply), ['A_ACTOR'])
+
+  // 接力操作必须等待正在进行的规则原件预热完成后再构造文本。
+  const handoffChat = conversation(api, 3)
+  const rawRule = 'SYNTHETIC_RULE_'.repeat(8)
+  const file = fixtureAttachment(randomUUID(), { size: rawRule.length, name: 'rules.txt' })
+  handoffChat.messages[0].files = [file]
+  handoffChat.compactions = [{
+    id: 'memory', startMessageId: handoffChat.messages[0].id, endMessageId: handoffChat.messages[1].id,
+    coveredRounds: 1, originalTokensEstimate: 1000, summaryTokensEstimate: 20, title: '记忆', summary: 'SUMMARY_ONLY',
+    createdAt: 1, updatedAt: 2, source: 'manual', docTypes: { [file.id]: 'rule_or_persona' },
+  }]
+  const attachments = new api.NativeChatAttachments()
+  const rulePath = attachments.originalPath(ctx, file)
+  fileIo.data.set(rulePath, Buffer.from(rawRule))
+  const entered = Promise.withResolvers()
+  const allowRead = Promise.withResolvers()
+  const origRead = fileIo.read
+  fileIo.read = async (fd, ...args) => {
+    if (fd === rulePath) { entered.resolve(); await allowRead.promise }
+    return origRead(fd, ...args)
+  }
+  let copied = ''
+  let priming
+  const handoffPage = pageMethods({
+    ...api, pasteboard: { createData: (_, data) => data, getSystemPasteboard: () => ({ setData: (v) => { copied = v } }) },
+  }, ['primeActiveContextRuleDocs', 'openContextSheet', 'copySessionHandoff', 'startSessionHandoffNewChat'])
+  const origPrime = handoffPage.primeActiveContextRuleDocs.bind(handoffPage)
+  Object.assign(handoffPage, {
+    settings: { attachmentBinding: 'fixture' }, history: { activeId: handoffChat.id, sessions: [handoffChat] },
+    host: () => ctx, attachments, session: () => (handoffPage.history.activeId === handoffChat.id ? handoffChat : undefined),
+    anchorPrimeToken: 0, contextAnchorRevision: 0, dismissComposerTooltip() {},
+    getUIContext: () => ({ getFocusController: () => ({ clearFocus() {} }) }),
+    activate(id) { handoffPage.history.activeId = id }, rememberCurrentDraft() {}, scheduleDraftSave() {},
+    syncContinuationState() {}, toast() {}, label: (zh) => zh,
+    primeActiveContextRuleDocs() { return (priming = origPrime()) },
+  })
+  handoffPage.openContextSheet()
+  await entered.promise
+  const copyDone = handoffPage.copySessionHandoff()
+  allowRead.resolve()
+  await Promise.all([priming, copyDone])
+  assert.equal(copied.includes('SUMMARY_ONLY'), true)
+  assert.equal(copied.includes(rawRule), true)
 })

@@ -352,6 +352,103 @@ export abstract class StorageBackend {
     return codes;
   }
 
+  /** 将未决上传补偿操作持久化到独立操作日志 `metadata/pending-uploads/<hash>.json`（不依赖清单锁，跨进程重启可恢复） */
+  protected async writePendingUploadRecord(idHash: string, data: unknown): Promise<void> {
+    assertMetadata(/^[a-f0-9]{16,64}$/.test(idHash));
+    const payload = JSON.stringify(data, null, 2);
+    const client = this.backend;
+    if (client) {
+      await client.putObject(this.bucket, `metadata/pending-uploads/${idHash}.json`, Buffer.from(payload, 'utf-8'));
+      return;
+    }
+    const dir = path.join(this.dir, 'pending-uploads');
+    await fsp.mkdir(dir, { recursive: true });
+    const target = path.join(dir, `${idHash}.json`);
+    const tmp = path.join(dir, `${idHash}.${crypto.randomUUID()}.tmp`);
+    const file = await fsp.open(tmp, 'wx', 0o600);
+    try {
+      try {
+        await file.writeFile(payload, 'utf-8');
+        await file.sync();
+      } finally {
+        await file.close();
+      }
+      await fsp.rename(tmp, target);
+    } catch (error) {
+      await fsp.unlink(tmp).catch(() => {});
+      throw error;
+    }
+  }
+
+  /** 删除已完成或已确认终结的未决上传补偿日志对象（幂等，缺失视为成功） */
+  protected async removePendingUploadRecord(idHash: string): Promise<void> {
+    assertMetadata(/^[a-f0-9]{16,64}$/.test(idHash));
+    const client = this.backend;
+    if (client) {
+      try {
+        await client.removeObject(this.bucket, `metadata/pending-uploads/${idHash}.json`);
+      } catch (error) {
+        if (errorCode(error) !== 'NoSuchKey' &&
+          !(errorCode(error) === 'NotFound' && await client.bucketExists(this.bucket))) {
+          throw error;
+        }
+      }
+      return;
+    }
+    try {
+      await fsp.unlink(path.join(this.dir, 'pending-uploads', `${idHash}.json`));
+    } catch (error) {
+      if (errorCode(error) !== 'ENOENT') throw error;
+    }
+  }
+
+  /** 枚举并读取独立操作日志 `metadata/pending-uploads/` 中所有未决上传补偿记录（用于服务重启后自动续清迟到对象） */
+  protected async listPendingUploadRecords(): Promise<Array<{ idHash: string; value: unknown }>> {
+    const records: Array<{ idHash: string; value: unknown }> = [];
+    const client = this.backend;
+    if (client) {
+      const prefix = 'metadata/pending-uploads/';
+      for await (const item of client.listObjectsV2(this.bucket, prefix, true)) {
+        if (!item.name?.startsWith(prefix)) continue;
+        const match = /^([a-f0-9]{16,64})\.json$/.exec(item.name.slice(prefix.length));
+        if (!match) continue;
+        const res = await readObject(client, this.bucket, item.name);
+        if (res.text === undefined) continue;
+        try {
+          records.push({ idHash: match[1], value: JSON.parse(res.text) as unknown });
+        } catch {
+          records.push({ idHash: match[1], value: null });
+        }
+      }
+      return records;
+    }
+    const dir = path.join(this.dir, 'pending-uploads');
+    let names: string[];
+    try {
+      names = await fsp.readdir(dir);
+    } catch (error) {
+      if (errorCode(error) === 'ENOENT') return records;
+      throw error;
+    }
+    for (const name of names) {
+      const match = /^([a-f0-9]{16,64})\.json$/.exec(name);
+      if (!match) continue;
+      let raw: string;
+      try {
+        raw = await fsp.readFile(path.join(dir, name), 'utf-8');
+      } catch (error) {
+        if (errorCode(error) === 'ENOENT') continue;
+        throw error;
+      }
+      try {
+        records.push({ idHash: match[1], value: JSON.parse(raw) as unknown });
+      } catch {
+        records.push({ idHash: match[1], value: null });
+      }
+    }
+    return records;
+  }
+
   /** 检查 `releases/` 前缀下是否已存在任何安装包文件（防止在 `releases.json` 意外丢失时误执行空库初始化） */
   protected async hasReleaseFiles(): Promise<boolean> {
     const client = this.backend;

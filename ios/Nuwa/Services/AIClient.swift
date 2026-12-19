@@ -583,15 +583,42 @@ enum AIClient {
         return !ext.isEmpty && inlineTextExtensions.contains(ext)
     }
 
-    /// 读取 ≤200 KiB 的非二进制 UTF-8 文本/代码附件并包装为 `<attached_file name="...">` 标签，供不支持 `/files` 上传的渠道直接内联进提示词。
+    /// 统一解码本地可内联纯文本（支持 UTF-8 与带 BOM 的 UTF-16LE/BE，拒绝含 NUL 字节或无法解码的二进制内容）。
+    static func decodeInlineText(_ data: Data) -> String? {
+        guard !data.isEmpty else { return nil }
+        let hasUTF16BOM = data.count >= 2 && ((data[0] == 0xFF && data[1] == 0xFE) || (data[0] == 0xFE && data[1] == 0xFF))
+        let decoded: String
+        if hasUTF16BOM {
+            guard let text = String(data: data, encoding: .utf16),
+                  !text.unicodeScalars.contains("\0")
+            else { return nil }
+            decoded = text.hasPrefix("\u{FEFF}") ? String(text.dropFirst()) : text
+        } else {
+            guard !data.contains(0),
+                  let text = String(data: data, encoding: .utf8)
+            else { return nil }
+            decoded = text.hasPrefix("\u{FEFF}") ? String(text.dropFirst()) : text
+        }
+        return decoded.isEmpty ? nil : decoded
+    }
+
+    /// 判断附件是否满足内联纯文本规则且本地原件（若已落盘）确实可无损解码，确保上传跳过判定与实际内联读取口径一致。
+    static func canReadInlineTextFile(for file: FileAttachment) -> Bool {
+        guard !file.isImage, canInlineTextFile(name: file.name, size: file.size) else { return false }
+        guard let url = AttachmentStore.localURL(for: file),
+              FileManager.default.isReadableFile(atPath: url.path) else {
+            return true
+        }
+        return readInlineTextFile(for: file) != nil
+    }
+
+    /// 读取 ≤200 KiB 的可解码纯文本/代码附件并包装为 `<attached_file name="...">` 标签，供不支持 `/files` 上传的渠道直接内联进提示词。
     static func readInlineTextFile(for file: FileAttachment) -> String? {
         guard !file.isImage,
               canInlineTextFile(name: file.name, size: file.size),
               let url = AttachmentStore.localURL(for: file),
               let data = try? AttachmentPolicy.standard.read(url, name: file.name, isImage: false, tighterLimit: maxInlineTextFileBytes),
-              !data.isEmpty,
-              !data.contains(0),
-              let text = String(data: data, encoding: .utf8)
+              let text = decodeInlineText(data)
         else { return nil }
         let safeName = file.name.replacingOccurrences(of: "\"", with: "'")
         return "<attached_file name=\"\(safeName)\">\n\(text)\n</attached_file>"
@@ -1162,10 +1189,17 @@ enum AIClient {
             baseUrl: params.baseUrl,
             secret: params.secret
         )
+        var anthropicRuleTextCache: [String: String?] = [:]
+        let cachedAnthropicRuleText: (FileAttachment) -> String? = { file in
+            if let existing = anthropicRuleTextCache[file.id] { return existing }
+            let loaded = AttachmentStore.readCompleteRuleOriginal(for: file)
+            anthropicRuleTextCache[file.id] = loaded
+            return loaded
+        }
         let projected = ContextCompaction.projectContextItems(
             history: params.history,
             compactions: params.compactions,
-            readRuleText: { AttachmentStore.readCompleteRuleOriginal(for: $0) }
+            readRuleText: cachedAnthropicRuleText
         )
 
         let currentEffectiveQuestion = TurnContext.current(
@@ -1178,6 +1212,7 @@ enum AIClient {
             allowInlineFallback: allowInlineFallback
         )
         var inlineImageBudget = maxOpenAIInlineImages
+        var inlinePayloadBytesBudget = maxOpenAIInlineImageBytes
         guard let currentBuiltTurn = buildAnthropicUserTurnDetails(
             currentEffectiveQuestion,
             rejectedFileIds: [],
@@ -1185,12 +1220,14 @@ enum AIClient {
             projectedIndex: projected.count,
             allowInlineFallback: allowInlineFallback,
             inlineImageBudget: &inlineImageBudget,
+            inlinePayloadBytesBudget: &inlinePayloadBytesBudget,
             isCurrentTurn: true
         ) else {
             throw AIClientError.decodingError
         }
         let currentDeliveredCount = currentBuiltTurn.deliveredCount
         let currentWireSlots = currentBuiltTurn.wireSlots
+        var fullyDeliveredFileIds = currentBuiltTurn.deliveredFileIds
 
         var historyTurnsByIndex = [Int: AnthropicUserTurnDetails]()
         for index in stride(from: projected.count - 1, through: 0, by: -1) {
@@ -1205,9 +1242,11 @@ enum AIClient {
                     projectedIndex: index,
                     allowInlineFallback: allowInlineFallback,
                     inlineImageBudget: &inlineImageBudget,
+                    inlinePayloadBytesBudget: &inlinePayloadBytesBudget,
                     isCurrentTurn: false
                 ) {
                     historyTurnsByIndex[index] = turn
+                    fullyDeliveredFileIds.formUnion(turn.deliveredFileIds)
                 }
 
             case .round(let question, let reply):
@@ -1224,11 +1263,34 @@ enum AIClient {
                     projectedIndex: index,
                     allowInlineFallback: allowInlineFallback,
                     inlineImageBudget: &inlineImageBudget,
+                    inlinePayloadBytesBudget: &inlinePayloadBytesBudget,
                     isCurrentTurn: false
                 ) {
                     historyTurnsByIndex[index] = turn
+                    fullyDeliveredFileIds.formUnion(turn.deliveredFileIds)
                 }
             }
+        }
+
+        let postBudgetAnthropicAnchor: CompactionSpan? = (params.compactions?.contains(where: { $0.disabled != true }) == true)
+            ? ContextCompaction.buildAnchoredRuleSpan(
+                history: params.history,
+                compactions: params.compactions,
+                readRuleText: cachedAnthropicRuleText,
+                isTailFileDelivered: { fullyDeliveredFileIds.contains($0.id) }
+            )
+            : nil
+        let hasTopAnthropicAnchor: Bool = {
+            if case .compaction(let firstSpan, _) = projected.first,
+               firstSpan.title == "全局规则与设定原文锚定", firstSpan.coveredRounds == 0 {
+                return true
+            }
+            return false
+        }()
+        if let anchor = postBudgetAnthropicAnchor, !hasTopAnthropicAnchor {
+            let pair = ContextCompaction.toCompactionMessagePair(anchor)
+            payloadMessages.append(["role": "user", "content": pair.userText])
+            payloadMessages.append(["role": "assistant", "content": [["type": "text", "text": pair.assistantText]]])
         }
 
         var totalBuiltDelivered = currentDeliveredCount
@@ -1237,7 +1299,8 @@ enum AIClient {
         for (index, item) in projected.enumerated() {
             switch item {
             case .compaction(let span, let carriedFiles):
-                let pair = ContextCompaction.toCompactionMessagePair(span, carriedFiles: carriedFiles)
+                let effectiveSpan = (index == 0 && hasTopAnthropicAnchor) ? (postBudgetAnthropicAnchor ?? span) : span
+                let pair = ContextCompaction.toCompactionMessagePair(effectiveSpan, carriedFiles: carriedFiles)
                 if !carriedFiles.isEmpty, let turn = historyTurnsByIndex[index] {
                     let msgIdx = payloadMessages.count
                     if !turn.images.isEmpty {
@@ -1789,16 +1852,24 @@ enum AIClient {
         let currentCap = openAIFileCapability(for: params.baseUrl)
         let allowFileBlocks = !params.openAIForceInlineFallback && currentCap != .unsupported
 
+        var openAIRuleTextCache: [String: String?] = [:]
+        let cachedOpenAIRuleText: (FileAttachment) -> String? = { file in
+            if let existing = openAIRuleTextCache[file.id] { return existing }
+            let loaded = AttachmentStore.readCompleteRuleOriginal(for: file)
+            openAIRuleTextCache[file.id] = loaded
+            return loaded
+        }
         let projected = ContextCompaction.projectContextItems(
             history: params.history,
             compactions: params.compactions,
-            readRuleText: { AttachmentStore.readCompleteRuleOriginal(for: $0) }
+            readRuleText: cachedOpenAIRuleText
         )
         let images = scope.beginImages()
         let includeUsage = scope.allows(.usage)
         var totalImageBudget = max(0, params.imageCap)
         var inlineImageBudget = min(maxOpenAIInlineImages, totalImageBudget)
         var usedFileBlocks = false
+        var fullyDeliveredFileIds = Set<String>()
 
         let currentTurn = try buildOpenAIUserTurn(
             TurnContext.current(params, hasRounds: !projected.isEmpty, includeReminder: true),
@@ -1809,7 +1880,8 @@ enum AIClient {
             fileBlockStyle: params.openAIFileBlockStyle,
             rejectedFileIds: [],
             totalImageBudget: &totalImageBudget,
-            inlineImageBudget: &inlineImageBudget
+            inlineImageBudget: &inlineImageBudget,
+            onDeliveredFile: { fullyDeliveredFileIds.insert($0) }
         )
         usedFileBlocks = usedFileBlocks || currentTurn.usedFileBlock
 
@@ -1832,7 +1904,8 @@ enum AIClient {
                     totalImageBudget: &totalImageBudget,
                     inlineImageBudget: &inlineImageBudget,
                     historyImages: images.turn(idx),
-                    onHistoryOmitted: { omittedHistory += $0 }
+                    onHistoryOmitted: { omittedHistory += $0 },
+                    onDeliveredFile: { fullyDeliveredFileIds.insert($0) }
                 )
                 usedFileBlocks = usedFileBlocks || built.usedFileBlock
                 if let content = built.content {
@@ -1860,7 +1933,8 @@ enum AIClient {
                     totalImageBudget: &totalImageBudget,
                     inlineImageBudget: &inlineImageBudget,
                     historyImages: images.turn(idx),
-                    onHistoryOmitted: { omittedHistory += $0 }
+                    onHistoryOmitted: { omittedHistory += $0 },
+                    onDeliveredFile: { fullyDeliveredFileIds.insert($0) }
                 )
                 usedFileBlocks = usedFileBlocks || built.usedFileBlock
                 if let content = built.content {
@@ -1872,6 +1946,22 @@ enum AIClient {
             }
         }
 
+        let postBudgetOpenAIAnchor: CompactionSpan? = (params.compactions?.contains(where: { $0.disabled != true }) == true)
+            ? ContextCompaction.buildAnchoredRuleSpan(
+                history: params.history,
+                compactions: params.compactions,
+                readRuleText: cachedOpenAIRuleText,
+                isTailFileDelivered: { fullyDeliveredFileIds.contains($0.id) }
+            )
+            : nil
+        let hasTopOpenAIAnchor: Bool = {
+            if case .compaction(let firstSpan, _) = projected.first,
+               firstSpan.title == "全局规则与设定原文锚定", firstSpan.coveredRounds == 0 {
+                return true
+            }
+            return false
+        }()
+
         var payloadMessages: [[String: Any]] = []
         var wireImages: [Int: [Int: HistoryImageRejection.WireImageSlot]] = [:]
         let trimmedSystem = params.customSystemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1881,10 +1971,16 @@ enum AIClient {
         if !effectiveSystem.isEmpty {
             payloadMessages.append(["role": "system", "content": effectiveSystem])
         }
+        if let anchor = postBudgetOpenAIAnchor, !hasTopOpenAIAnchor {
+            let pair = ContextCompaction.toCompactionMessagePair(anchor)
+            payloadMessages.append(["role": "user", "content": pair.userText])
+            payloadMessages.append(["role": "assistant", "content": pair.assistantText])
+        }
         for (idx, item) in projected.enumerated() {
             switch item {
             case .compaction(let span, let carriedFiles):
-                let pair = ContextCompaction.toCompactionMessagePair(span, carriedFiles: carriedFiles)
+                let effectiveSpan = (idx == 0 && hasTopOpenAIAnchor) ? (postBudgetOpenAIAnchor ?? span) : span
+                let pair = ContextCompaction.toCompactionMessagePair(effectiveSpan, carriedFiles: carriedFiles)
                 let msgIdx = payloadMessages.count
                 payloadMessages.append(["role": "user", "content": historyContentByItem[idx] ?? pair.userText])
                 if let slots = historyImageSlotsByItem[idx] {

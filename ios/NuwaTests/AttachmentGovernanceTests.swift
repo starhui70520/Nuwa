@@ -530,4 +530,46 @@ final class AttachmentGovernanceTests: XCTestCase {
         let refused = try await send(.gemini, mode: "request", prefix: prefix)
         XCTAssertEqual((refused["contents"] as? [[String: Any]])?.count, 1)
     }
+
+    /// 验证标准 Anthropic 代理对 UTF-16LE BOM 文本与含 NUL 二进制伪文本的本地内联跳过判定与实际解码严格一致，且多份 PDF 受整次请求 20 MiB 累计字节预算约束。
+    func testProxyInlineTextConsistencyAndCumulativeAnthropicPDFBudget() throws {
+        let proxyCtx = AttachmentRequestContext(
+            apiProtocol: .anthropic, useAccount: false,
+            baseURL: "https://proxy.anthropic.test.invalid", secret: "sk-test", model: "claude-sonnet-4-6"
+        )
+        // 1. 带 BOM 的 UTF-16LE 小文本：可内联判定为真，且实际解码成功。
+        let utf16Name = "utf16-\(UUID().uuidString).txt"
+        let utf16Url = AttachmentStore.filesDirectory.appendingPathComponent(utf16Name)
+        var utf16Data = Data([0xFF, 0xFE])
+        utf16Data.append(try XCTUnwrap("古风写作规则约束".data(using: .utf16LittleEndian)))
+        try utf16Data.write(to: utf16Url)
+        addTeardownBlock { try? FileManager.default.removeItem(at: utf16Url) }
+        let utf16File = FileAttachment(name: utf16Name, size: utf16Data.count, isImage: false, mimeType: "text/plain", localFileName: utf16Name)
+        XCTAssertTrue(AIClient.shouldPrepareAttachmentLocally(utf16File, in: proxyCtx))
+        XCTAssertTrue(AIClient.readInlineTextFile(for: utf16File)?.contains("古风写作规则约束") == true)
+
+        // 2. 无 BOM 且含 NUL 字节的伪 `.txt` 二进制文件：跳过上传与内联读取必须双双拒绝，绝不跳过上传后静默丢弃。
+        let binName = "bin-\(UUID().uuidString).txt"
+        let binUrl = AttachmentStore.filesDirectory.appendingPathComponent(binName)
+        let binData = Data([0x41, 0x00, 0x42, 0x00, 0xFF])
+        try binData.write(to: binUrl)
+        addTeardownBlock { try? FileManager.default.removeItem(at: binUrl) }
+        let binFile = FileAttachment(name: binName, size: binData.count, isImage: false, mimeType: "text/plain", localFileName: binName)
+        XCTAssertFalse(AIClient.shouldPrepareAttachmentLocally(binFile, in: proxyCtx))
+        XCTAssertNil(AIClient.readInlineTextFile(for: binFile))
+
+        // 3. 多份 PDF 累计超过 20 MiB 预算时在 Base64 编码前拒绝，单份 12 MiB 通过，两份 12 MiB 拒绝在第二份上。
+        let pdf1 = try localPDF(Data(repeating: 0x25, count: 12 * AttachmentPolicy.mib))
+        let pdf2 = try localPDF(Data(repeating: 0x26, count: 12 * AttachmentPolicy.mib))
+        XCTAssertNoThrow(try AIClient.buildCurrentAnthropicTurn(
+            ChatMessage(role: .user, content: "单份", files: [pdf1]),
+            currentScope: proxyCtx.scope, imageCap: 8, allowInlineFallback: true
+        ))
+        XCTAssertThrowsError(try AIClient.buildCurrentAnthropicTurn(
+            ChatMessage(role: .user, content: "双份超预算", files: [pdf1, pdf2]),
+            currentScope: proxyCtx.scope, imageCap: 8, allowInlineFallback: true
+        )) { error in
+            XCTAssertEqual((error as? AttachmentDeliveryError)?.fileName, pdf2.name)
+        }
+    }
 }

@@ -198,4 +198,51 @@ final class CompactionGovernanceTests: XCTestCase {
         )
         XCTAssertEqual(Set(updated.map(\.id)), [manual.id, overlap.id, fresh.id])
     }
+
+    /// 验证旧规则在不同消息 ID 下存在重复别名副本时，新规则替换在预算截取前即一并消除全部旧别名；
+    /// 且尾部重发 `.docx` 切到仅内联 Messages 代理导致尾部无法投递时，`buildAnchoredRuleSpan` 自动将其恢复到顶部锚定。
+    func testRuleReplaceEliminatesAliasesBeforeCarriedBudgetAndRestoresUndeliveredDocxTail() {
+        let oldCopy1 = FileAttachment(id: "old-1", name: "rules-v1.docx", size: 400, isImage: false, mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document", localFileName: "old_same.docx")
+        let oldCopy2 = FileAttachment(id: "old-2", name: "rules-v1.docx", size: 400, isImage: false, mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document", localFileName: "old_same.docx")
+        let newDocx = FileAttachment(id: "new-1", name: "rules-v2.docx", size: 450, isImage: false, mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document", localFileName: "new_v2.docx")
+        let tailDocx = FileAttachment(id: "new-tail", name: "rules-v2.docx", size: 450, isImage: false, mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document", localFileName: "new_v2.docx")
+        let u1 = ChatMessage(role: .user, content: "发初版规则", files: [oldCopy1])
+        let a1 = ChatMessage(parentId: u1.id, role: .assistant, content: "已收到初版")
+        let u2 = ChatMessage(parentId: a1.id, role: .user, content: "重复发初版副本", files: [oldCopy2])
+        let a2 = ChatMessage(parentId: u2.id, role: .assistant, content: "已收到副本")
+        let u3 = ChatMessage(parentId: a2.id, role: .user, content: "新版覆盖初版", files: [newDocx])
+        let a3 = ChatMessage(parentId: u3.id, role: .assistant, content: "已切换新版")
+        let u4 = ChatMessage(parentId: a3.id, role: .user, content: "尾部重申新版", files: [tailDocx])
+        let a4 = ChatMessage(parentId: u4.id, role: .assistant, content: "继续遵循")
+        let history = [u1, a1, u2, a2, u3, a3, u4, a4]
+        let span = CompactionSpan(
+            startMessageId: u1.id, endMessageId: a3.id,
+            title: "前三轮记忆", summary: "摘要内容",
+            source: .manual, coveredRounds: 3,
+            originalTokensEstimate: 900, summaryTokensEstimate: 60,
+            docTypes: ["old-1": "rule_or_persona", "old-2": "rule_or_persona", "new-1": "rule_replace:old-1"]
+        )
+        let readRule: (FileAttachment) -> String? = { file in
+            file.id.hasPrefix("old")
+                ? String(repeating: "旧版规则正文内容。", count: 12)
+                : String(repeating: "新版核心规则原文。", count: 12)
+        }
+
+        // 1. 常规投影下：old-1 与异 ID 别名 old-2 均不得出现在 carriedFiles 或顶部锚定中。
+        let projected = ContextCompaction.projectContextItems(history: history, compactions: [span], readRuleText: readRule)
+        for item in projected {
+            if case .compaction(let sp, let files) = item {
+                XCTAssertFalse(sp.summary.contains("旧版规则"))
+                XCTAssertFalse(files.contains(where: { $0.id == "old-1" || $0.id == "old-2" }))
+            }
+        }
+
+        // 2. 切到仅内联 Messages 代理后尾部 `.docx` 无法随消息发出 -> buildAnchoredRuleSpan 必须恢复新版规则原文且绝不复活旧版。
+        let fallback = ContextCompaction.buildAnchoredRuleSpan(
+            history: history, compactions: [span], readRuleText: readRule, isTailFileDelivered: { _ in false }
+        )
+        XCTAssertNotNil(fallback)
+        XCTAssertTrue(fallback?.summary.contains("新版核心规则原文") == true)
+        XCTAssertFalse(fallback?.summary.contains("旧版规则") == true)
+    }
 }

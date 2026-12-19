@@ -205,3 +205,75 @@ test('withdraw ticket with an already absent object is forgotten immediately', a
   assert.equal(minio.objects.has(objectKey), false);
   assert.ok(Date.now() - started < 5000, 'withdraw 票据不得进入 upload 宽限保留路径');
 });
+
+/** 验证原上传进程在首读清单瞬态失败后、重试定时器触发前提前退出重启，新实例仍能凭独立操作日志回收迟到对象 */
+test('minio early restart after transient recovery read failure still reclaims late uploaded blob from durable journal', async (t) => {
+  const { storage, service, minio, sample, get } = await fixture(t, 'minio');
+  await storage.init();
+  const peer = service();
+  await peer.init();
+  const item = await sample('early-restart');
+  const key = item.release.objectKey;
+  const lockKey = 'metadata/locks/' + packageScope(key) + '.json';
+
+  storage.leaseMs = 200;
+  peer.uploadOrphanGraceMs = 30;
+  peer.cleanupRetryDelayMs = 40;
+  const uploadStarted = Promise.withResolvers();
+  const resumeUpload = Promise.withResolvers();
+  let paused = false;
+  replace(t, minio, 'fPutObject', (write) => async (bucket, objectKey, file, meta) => {
+    if (objectKey === key && !paused) {
+      paused = true;
+      uploadStarted.resolve();
+      await resumeUpload.promise;
+    }
+    return write(bucket, objectKey, file, meta);
+  });
+  let oldOwner = '';
+  let failOldRenewal = false;
+  replace(t, minio, 'makeRequestAsyncOmit', (orig) => async (request, data) => {
+    if (failOldRenewal && request.objectName === lockKey && request.headers['if-match']) {
+      let owner = '';
+      try { owner = JSON.parse(String(data)).owner; } catch {}
+      if (owner === oldOwner) throw fault('ECONNRESET');
+    }
+    return orig(request, data);
+  });
+  const publishing = storage.publishRelease(item.release, item.file, 'application/octet-stream');
+  await Promise.race([uploadStarted.promise, publishing.then(() => assert.fail('upload never started'))]);
+  const lease = JSON.parse(String(minio.objects.get(lockKey)));
+  oldOwner = lease.owner;
+  failOldRenewal = true;
+  minio.objects.set(lockKey, Buffer.from(JSON.stringify({ ...lease, until: Date.now() - 1 })));
+  await sleep(420);
+
+  assert.equal(await peer.retryPackageCleanup(), 1);
+  await waitFor(async () => (await peer.readManifest()).pendingPackages === undefined, '孤儿 upload 票据被遗忘');
+  assert.equal(await get(key), undefined);
+
+  let inRecovery = false;
+  let reads = 0;
+  replace(t, storage, 'recoverFailedPublish', (recover) => async (...args) => {
+    inRecovery = true;
+    return recover(...args);
+  });
+  replace(t, storage, 'readManifest', (read) => async (...args) => {
+    if (inRecovery && reads++ === 0) throw fault('ECONNRESET');
+    return read(...args);
+  });
+  storage.cleanupRetryDelayMs = 60_000;
+  resumeUpload.resolve();
+  await assert.rejects(publishing);
+  // 模拟原进程在首次退避定时器触发前直接退出重启。
+  clearTimeout(storage.cleanupRetry);
+
+  const restarted = service();
+  await restarted.init();
+  await restarted.retryPackageCleanup();
+  const manifest = await restarted.readManifest();
+  assert.equal(reads, 1);
+  assert.equal(manifest.releases.length, 0);
+  assert.equal(manifest.pendingPackages, undefined);
+  assert.equal(await get(key), undefined, '重启后的新实例必须凭持久化操作日志回收迟到对象');
+});

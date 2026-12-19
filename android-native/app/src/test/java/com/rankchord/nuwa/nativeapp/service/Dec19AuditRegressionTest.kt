@@ -653,4 +653,54 @@ class Dec19AuditRegressionTest {
         assertEquals(1024, attempts)
         assertTrue(error.message.orEmpty().contains("上限"))
     }
+
+    /**
+     * 验证最终协议投递预算耗尽导致尾部重发规则文件被跳过或截断时，
+     * `ContextCompaction.buildAnchoredRuleSpan` 自动将该规则恢复至顶部静态锚定块，确保规则不会在最终请求里消失。
+     */
+    @Test
+    fun postBudgetAnchorFallbackRestoresTailRuleWhenWireDeliveryDropsOrTruncatesIt() {
+        val ruleText = "写作硬性规则：禁止出现现代词汇，保持古风第一人称叙事。".repeat(8)
+        val ruleCompacted = FileAttachment(
+            id = "rule-r1", name = "writing-rules.txt", size = ruleText.length.toLong(),
+            isImage = false, mimeType = "text/plain", localFileName = "rule_v1.txt",
+        )
+        val ruleTail = ruleCompacted.copy(id = "rule-r3")
+        val messages = listOf(
+            ChatMessage(id = "u1", role = "user", content = "先发规则", files = listOf(ruleCompacted), selectedChildId = "a1"),
+            ChatMessage(id = "a1", parentId = "u1", role = "assistant", content = "已记住规则", status = ReplyStatus.DONE, selectedChildId = "u2"),
+            ChatMessage(id = "u2", parentId = "a1", role = "user", content = "继续写", selectedChildId = "a2"),
+            ChatMessage(id = "a2", parentId = "u2", role = "assistant", content = "第二段正文", status = ReplyStatus.DONE, selectedChildId = "u3"),
+            ChatMessage(id = "u3", parentId = "a2", role = "user", content = "重申规则", files = listOf(ruleTail), selectedChildId = "a3"),
+            ChatMessage(id = "a3", parentId = "u3", role = "assistant", content = "收到", status = ReplyStatus.DONE),
+        )
+        val span = CompactionSpan(
+            id = "sp-1", startMessageId = "u1", endMessageId = "a2", coveredRounds = 2,
+            originalTokensEstimate = 1000, summaryTokensEstimate = 80,
+            title = "前两轮记忆", summary = "摘要正文",
+            docTypes = mapOf("rule-r1" to "rule_or_persona"),
+            createdAt = 1L, updatedAt = 2L, source = CompactionSource.MANUAL,
+        )
+        val reader: (FileAttachment) -> String? = { ruleText }
+
+        // 当尾部副本确认完整送达时，顶部不重复锚定。
+        val deliveredAnchor = ContextCompaction.buildAnchoredRuleSpan(
+            visibleMessages = messages,
+            compactions = listOf(span),
+            readRuleText = reader,
+            isTailFileDelivered = { it.id == "rule-r3" },
+        )
+        assertNull("Delivered tail rule must not be duplicated into top anchor", deliveredAnchor)
+
+        // 当尾部副本因 OpenAI 内联预算耗尽/截断而未能完整送达时，顶部必须恢复完整规则锚定。
+        val fallbackAnchor = ContextCompaction.buildAnchoredRuleSpan(
+            visibleMessages = messages,
+            compactions = listOf(span),
+            readRuleText = reader,
+            isTailFileDelivered = { false },
+        )
+        assertNotNull("Dropped tail rule must be re-anchored at top of request", fallbackAnchor)
+        assertTrue(fallbackAnchor!!.summary.contains("禁止出现现代词汇"))
+        assertEquals("全局规则与设定原文锚定", fallbackAnchor.title)
+    }
 }

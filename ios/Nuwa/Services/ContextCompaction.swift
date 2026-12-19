@@ -544,7 +544,9 @@ enum ContextCompaction {
     /// compacted spans. Keep uncovered user references in their original positions.
     static func selectCarriedAttachmentsBySpan(
         rounds: [(question: ChatMessage, reply: ChatMessage)],
-        active: [ResolvedCompaction]
+        active: [ResolvedCompaction],
+        excludedFileIds: Set<String> = [],
+        excludedDedupKeys: Set<String> = []
     ) -> [Int: [FileAttachment]] {
         guard !active.isEmpty, !rounds.isEmpty else { return [:] }
         // An explicit original in the uncovered history wins over a carried copy.
@@ -577,13 +579,17 @@ enum ContextCompaction {
                     roundPriority = 1
                 }
                 for (fIdx, f) in files.enumerated() {
+                    if excludedFileIds.contains(f.id) { continue }
                     var filePriority = matchesRegex(ruleAttachmentSignalRegex, in: f.name) ? 3 : roundPriority
                     if let cls = lookupDocType(resolved.span.docTypes, file: f) {
                         if cls == "one_off" { continue }
                         if cls == "rule_or_persona" || cls.hasPrefix("rule_replace:") { filePriority = 3 }
                     }
                     if !f.isImage && !isEligibleCarriedDoc(f, priority: filePriority) { continue }
-                    guard let key = attachmentDedupKey(f), !uncoveredFiles.contains(key) else { continue }
+                    guard let key = attachmentDedupKey(f),
+                          !uncoveredFiles.contains(key),
+                          !excludedDedupKeys.contains(key)
+                    else { continue }
                     if f.isImage {
                         let merged = max(dedupedImgs[key]?.priority ?? 0, filePriority)
                         dedupedImgs[key] = CarriedAttachmentCandidate(
@@ -686,13 +692,41 @@ enum ContextCompaction {
             return rounds.map { .round(question: $0.question, reply: $0.reply) }
         }
         let active = deduplicateOralRuleSections(rawActive)
-        let carriedBySpanIdx = selectCarriedAttachmentsBySpan(rounds: rounds, active: active)
-        let ruleResolution = resolveRuleDocuments(
-            rounds: rounds,
-            active: active,
-            carriedBySpanIdx: carriedBySpanIdx,
-            readRuleText: readRuleText
-        )
+        let ruleResolution: RuleDocumentResolution
+        let carriedBySpanIdx: [Int: [FileAttachment]]
+        if readRuleText != nil {
+            ruleResolution = resolveRuleDocuments(
+                rounds: rounds,
+                active: active,
+                carriedBySpanIdx: [:],
+                readRuleText: readRuleText
+            )
+            let excludedIds = Set(ruleResolution.anchored.map(\.fileId)).union(ruleResolution.supersededIds)
+            carriedBySpanIdx = selectCarriedAttachmentsBySpan(
+                rounds: rounds,
+                active: active,
+                excludedFileIds: excludedIds,
+                excludedDedupKeys: ruleResolution.supersededDedupKeys
+            )
+        } else {
+            let initialCarried = selectCarriedAttachmentsBySpan(rounds: rounds, active: active)
+            ruleResolution = resolveRuleDocuments(
+                rounds: rounds,
+                active: active,
+                carriedBySpanIdx: initialCarried,
+                readRuleText: nil
+            )
+            if ruleResolution.supersededIds.isEmpty && ruleResolution.supersededDedupKeys.isEmpty {
+                carriedBySpanIdx = initialCarried
+            } else {
+                carriedBySpanIdx = selectCarriedAttachmentsBySpan(
+                    rounds: rounds,
+                    active: active,
+                    excludedFileIds: ruleResolution.supersededIds,
+                    excludedDedupKeys: ruleResolution.supersededDedupKeys
+                )
+            }
+        }
         let anchored = ruleResolution.anchored
         let excludedCarriedIds = Set(anchored.map(\.fileId)).union(ruleResolution.supersededIds)
         var byStart = [Int: (ResolvedCompaction, Int)](minimumCapacity: active.count)
@@ -702,28 +736,7 @@ enum ContextCompaction {
 
         var projected: [ProjectedContextItem] = []
         if !anchored.isEmpty, let first = active.first?.span {
-            let summary = anchored.map { "【《\($0.name)》原文】\n\($0.text.trimmingCharacters(in: .whitespacesAndNewlines))" }
-                .joined(separator: "\n\n")
-            let tokens = estimateTextTokens(summary)
-            let anchor = CompactionSpan(
-                id: deterministicUUID(named: "rule-anchor-\(first.id.uuidString.lowercased())"),
-                startMessageId: first.startMessageId,
-                endMessageId: first.endMessageId,
-                title: "全局规则与设定原文锚定",
-                summary: summary,
-                keywords: nil,
-                editedByUser: nil,
-                disabled: false,
-                source: .auto,
-                coveredRounds: 0,
-                originalTokensEstimate: tokens,
-                summaryTokensEstimate: tokens,
-                model: nil,
-                createdAt: first.createdAt,
-                updatedAt: first.updatedAt,
-                docTypes: nil
-            )
-            projected.append(.compaction(anchor, carriedFiles: []))
+            projected.append(.compaction(makeAnchoredRuleSpan(anchored, first: first), carriedFiles: []))
         }
         var i = 0
         while i < rounds.count {
@@ -737,6 +750,52 @@ enum ContextCompaction {
             }
         }
         return projected
+    }
+
+    private static func makeAnchoredRuleSpan(_ anchored: [AnchoredRuleDoc], first: CompactionSpan) -> CompactionSpan {
+        let summary = anchored.map { "【《\($0.name)》原文】\n\($0.text.trimmingCharacters(in: .whitespacesAndNewlines))" }
+            .joined(separator: "\n\n")
+        let tokens = estimateTextTokens(summary)
+        return CompactionSpan(
+            id: deterministicUUID(named: "rule-anchor-\(first.id.uuidString.lowercased())"),
+            startMessageId: first.startMessageId,
+            endMessageId: first.endMessageId,
+            title: "全局规则与设定原文锚定",
+            summary: summary,
+            keywords: nil,
+            editedByUser: nil,
+            disabled: false,
+            source: .auto,
+            coveredRounds: 0,
+            originalTokensEstimate: tokens,
+            summaryTokensEstimate: tokens,
+            model: nil,
+            createdAt: first.createdAt,
+            updatedAt: first.updatedAt,
+            docTypes: nil
+        )
+    }
+
+    /// 按最终协议真实投递结果重建顶部「全局规则与设定原文锚定」跨度（如切到仅支持 Messages 内联的代理后，尾部 `.docx` 无法随消息发出时自动兜底回到顶部锚定）。
+    static func buildAnchoredRuleSpan(
+        history: [ChatMessage],
+        compactions: [CompactionSpan]?,
+        readRuleText: @escaping (FileAttachment) -> String?,
+        isTailFileDelivered: @escaping (FileAttachment) -> Bool
+    ) -> CompactionSpan? {
+        let rounds = AIClient.contextRounds(history)
+        let rawActive = resolveActiveCompactions(rounds: rounds, compactions: compactions)
+        guard !rawActive.isEmpty, let first = rawActive.first?.span else { return nil }
+        let active = deduplicateOralRuleSections(rawActive)
+        let resolution = resolveRuleDocuments(
+            rounds: rounds,
+            active: active,
+            carriedBySpanIdx: [:],
+            readRuleText: readRuleText,
+            isTailFileDeliverable: isTailFileDelivered
+        )
+        guard !resolution.anchored.isEmpty else { return nil }
+        return makeAnchoredRuleSpan(resolution.anchored, first: first)
     }
 
     /// 将单个压缩跨度包装为注入模型上下文的合成用户 `<context_memory>` 消息与助手确认回复对。
@@ -822,11 +881,13 @@ enum ContextCompaction {
     private struct RuleDocumentResolution {
         let anchored: [AnchoredRuleDoc]
         let supersededIds: Set<String>
+        let supersededDedupKeys: Set<String>
     }
 
     private struct SeenRuleDoc {
         let fileId: String
         let name: String
+        let dedupKey: String?
         let keys: Set<String>
     }
 
@@ -847,10 +908,11 @@ enum ContextCompaction {
         rounds: [(question: ChatMessage, reply: ChatMessage)],
         active: [ResolvedCompaction],
         carriedBySpanIdx: [Int: [FileAttachment]],
-        readRuleText: ((FileAttachment) -> String?)?
+        readRuleText: ((FileAttachment) -> String?)?,
+        isTailFileDeliverable: ((FileAttachment) -> Bool) = { _ in true }
     ) -> RuleDocumentResolution {
         guard active.contains(where: { $0.span.docTypes?.isEmpty == false }) else {
-            return RuleDocumentResolution(anchored: [], supersededIds: [])
+            return RuleDocumentResolution(anchored: [], supersededIds: [], supersededDedupKeys: [])
         }
         var covered = Set<Int>()
         for item in active {
@@ -862,6 +924,7 @@ enum ContextCompaction {
         var explicitEligibleTexts = Set<String>()
         for index in rounds.indices where !covered.contains(index) {
             for file in rounds[index].question.files where !file.isImage && file.excludeFromMemory != true {
+                guard isTailFileDeliverable(file) else { continue }
                 explicitByKey[file.id, default: []].append(file)
                 if let key = attachmentDedupKey(file) {
                     explicitByKey[key, default: []].append(file)
@@ -879,12 +942,35 @@ enum ContextCompaction {
         var order: [String] = []
         var seenDocs: [SeenRuleDoc] = []
         var supersededIds = Set<String>()
+        var supersededDedupKeys = Set<String>()
 
-        func removeReplaced(_ target: String, replacingFileId: String) {
+        func removeReplaced(_ target: String, replacingFileId: String, replacingDedupKey: String?) {
             let clean = target.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !clean.isEmpty else { return }
+            // Expand replacement across all aliases (fileId / dedupKey / fileName) of any matched old rule document
+            // so duplicate copies of the superseded rule uploaded under different IDs are eliminated together.
+            var aliasKeys: Set<String> = [clean]
+            var expanded = true
+            while expanded {
+                expanded = false
+                for (_, doc) in anchored where doc.fileId != replacingFileId {
+                    if !aliasKeys.isDisjoint(with: doc.keys) || aliasKeys.contains(doc.fileId) || aliasKeys.contains(doc.name) {
+                        for k in doc.keys where !k.isEmpty && k != replacingFileId && k != replacingDedupKey {
+                            if aliasKeys.insert(k).inserted { expanded = true }
+                        }
+                    }
+                }
+                for doc in seenDocs where doc.fileId != replacingFileId {
+                    if !aliasKeys.isDisjoint(with: doc.keys) || aliasKeys.contains(doc.fileId) || aliasKeys.contains(doc.name) {
+                        for k in doc.keys where !k.isEmpty && k != replacingFileId && k != replacingDedupKey {
+                            if aliasKeys.insert(k).inserted { expanded = true }
+                        }
+                    }
+                }
+            }
             let staleAnchored = anchored.filter { _, doc in
-                doc.fileId != replacingFileId && (doc.fileId == clean || doc.name == clean || doc.keys.contains(clean))
+                doc.fileId != replacingFileId &&
+                    (!aliasKeys.isDisjoint(with: doc.keys) || aliasKeys.contains(doc.fileId) || aliasKeys.contains(doc.name))
             }.map(\.key)
             for key in staleAnchored {
                 if let removed = anchored.removeValue(forKey: key) {
@@ -893,8 +979,11 @@ enum ContextCompaction {
                 order.removeAll { $0 == key }
             }
             for doc in seenDocs where doc.fileId != replacingFileId {
-                if doc.fileId == clean || doc.name == clean || doc.keys.contains(clean) {
+                if !aliasKeys.isDisjoint(with: doc.keys) || aliasKeys.contains(doc.fileId) || aliasKeys.contains(doc.name) {
                     supersededIds.insert(doc.fileId)
+                    if let dKey = doc.dedupKey, dKey != replacingDedupKey {
+                        supersededDedupKeys.insert(dKey)
+                    }
                 }
             }
         }
@@ -920,7 +1009,7 @@ enum ContextCompaction {
                     var docKeys: Set<String> = [file.id, file.name]
                     if let dedup { docKeys.insert(dedup) }
                     defer {
-                        seenDocs.append(SeenRuleDoc(fileId: file.id, name: file.name, keys: docKeys))
+                        seenDocs.append(SeenRuleDoc(fileId: file.id, name: file.name, dedupKey: dedup, keys: docKeys))
                     }
 
                     guard let docTypes, let cls = lookupDocType(docTypes, file: file) else { continue }
@@ -941,7 +1030,7 @@ enum ContextCompaction {
                             tailDeliverable = true
                         }
                         if tailDeliverable, let replaceTarget {
-                            removeReplaced(replaceTarget, replacingFileId: file.id)
+                            removeReplaced(replaceTarget, replacingFileId: file.id, replacingDedupKey: dedup)
                         }
                         continue
                     }
@@ -950,7 +1039,7 @@ enum ContextCompaction {
                         let text = (readRuleText(file) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                         guard isEligibleRuleOriginal(file, text: text) else { continue }
                         if let replaceTarget {
-                            removeReplaced(replaceTarget, replacingFileId: file.id)
+                            removeReplaced(replaceTarget, replacingFileId: file.id, replacingDedupKey: dedup)
                         }
                         if explicitEligibleTexts.contains(text) {
                             supersededIds.insert(file.id)
@@ -965,14 +1054,15 @@ enum ContextCompaction {
                         anchored[file.id] = AnchoredRuleDoc(fileId: file.id, name: file.name, text: text, keys: docKeys)
                         order.append(file.id)
                     } else if let replaceTarget, carriedIds.contains(file.id) {
-                        removeReplaced(replaceTarget, replacingFileId: file.id)
+                        removeReplaced(replaceTarget, replacingFileId: file.id, replacingDedupKey: dedup)
                     }
                 }
             }
         }
         return RuleDocumentResolution(
             anchored: order.compactMap { anchored[$0] },
-            supersededIds: supersededIds
+            supersededIds: supersededIds,
+            supersededDedupKeys: supersededDedupKeys
         )
     }
 

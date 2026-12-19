@@ -824,6 +824,43 @@ object ContextCompaction {
         return nonWs in 50..15_000
     }
 
+    /**
+     * 按最终协议真实投递结果（[isTailFileDelivered]）重新构建顶部「全局规则与设定原文锚定」跨度。
+     * 当未压缩尾部规则副本因协议内联预算耗尽、被截断或代理不支持内联该格式而未能完整进入请求体时，
+     * 自动恢复至顶部静态锚定，确保规则文档在最终消息体中至少存在一种完整投递方式。
+     */
+    internal fun buildAnchoredRuleSpan(
+        visibleMessages: List<ChatMessage>,
+        compactions: List<CompactionSpan>?,
+        readRuleText: (FileAttachment) -> String?,
+        isTailFileDelivered: (FileAttachment) -> Boolean,
+    ): CompactionSpan? {
+        val rounds = contextRounds(visibleMessages)
+        val rawActive = resolveActiveCompactions(rounds, compactions)
+        if (rawActive.isEmpty()) return null
+        val active = deduplicateOralRuleSections(rawActive)
+        val projection = resolveRuleProjection(
+            rounds = rounds,
+            active = active,
+            readRuleText = readRuleText,
+            excludeExplicitTail = true,
+            isTailFileDeliverable = isTailFileDelivered,
+        )
+        if (projection.anchored.isEmpty()) return null
+        val summary = projection.anchored.joinToString("\n\n") { "【《${it.name}》原文】\n${it.text.trim()}" }
+        val tokens = estimateTextTokens(summary)
+        val first = active.first().span
+        return first.copy(
+            id = "rule-anchor-${first.id}",
+            title = "全局规则与设定原文锚定",
+            summary = summary,
+            coveredRounds = 0,
+            originalTokensEstimate = tokens,
+            summaryTokensEstimate = tokens,
+            docTypes = null,
+        )
+    }
+
     private fun collectAnchoredRuleDocs(
         rounds: List<ContextRound>,
         active: List<ResolvedCompactionSpan>,
@@ -837,6 +874,7 @@ object ContextCompaction {
         active: List<ResolvedCompactionSpan>,
         readRuleText: (FileAttachment) -> String?,
         excludeExplicitTail: Boolean,
+        isTailFileDeliverable: (FileAttachment) -> Boolean = { true },
     ): ResolvedRuleProjection {
         val empty = ResolvedRuleProjection(
             anchored = emptyList(),
@@ -880,6 +918,7 @@ object ContextCompaction {
                 val matchesCandidate = file.id in ruleIds || dedup in ruleDedupKeys ||
                     (file.name.isNotBlank() && file.name in ruleNames)
                 if (!matchesCandidate) continue
+                if (!isTailFileDeliverable(file)) continue
                 val text = runCatching { readRuleText(file) }.getOrNull()?.trim().orEmpty()
                 if (!isEligibleRuleOriginal(file, text)) continue
                 tailRules.add(TailRuleFile(file, dedup, text))

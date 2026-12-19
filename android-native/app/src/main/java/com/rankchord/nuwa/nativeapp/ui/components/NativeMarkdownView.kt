@@ -98,10 +98,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import com.rankchord.nuwa.nativeapp.model.NuwaVisualTier
 import com.rankchord.nuwa.nativeapp.model.TextCitation
 import com.rankchord.nuwa.nativeapp.ui.theme.LocalNuwaClassicUi
 import com.rankchord.nuwa.nativeapp.ui.theme.LocalNuwaFontScale
 import com.rankchord.nuwa.nativeapp.ui.theme.LocalNuwaPalette
+import com.rankchord.nuwa.nativeapp.ui.theme.LocalNuwaVisualTier
 import com.rankchord.nuwa.nativeapp.ui.theme.LocalUseClassicTextView
 import com.rankchord.nuwa.nativeapp.ui.theme.NuwaPalette
 import com.rankchord.nuwa.nativeapp.ui.theme.NuwaSystemThemeFonts
@@ -354,83 +356,328 @@ fun parseMarkdownBlocksCached(rawInput: String): List<NuwaMdBlock> {
     return parsed
 }
 
+private fun lineContainsPipe(raw: String, start: Int, end: Int): Boolean {
+    var k = start
+    while (k < end) {
+        if (raw[k] == '|') return true
+        k += 1
+    }
+    return false
+}
+
+private fun isStandaloneSafeBlockLine(raw: String, s: Int, e: Int): Boolean {
+    if (s >= e || lineContainsPipe(raw, s, e)) return false
+    val first = raw[s]
+    // Bullet list item (`- `, `* `, `• `)
+    if ((first == '-' || first == '*' || first == '•') && s + 1 < e && raw[s + 1] == ' ') return true
+    // Ordered list item (`1. `, `10. `, ...)
+    if (first in '0'..'9') {
+        var k = s
+        while (k < e && raw[k] in '0'..'9') k += 1
+        if (k + 1 < e && raw[k] == '.' && (raw[k + 1] == ' ' || raw[k + 1] == '\t')) return true
+    }
+    // ATX Heading (`# `..`###### `)
+    if (first == '#') {
+        var level = 0
+        while (s + level < e && raw[s + level] == '#' && level < 7) level += 1
+        if (level in 1..6 && s + level < e && (raw[s + level] == ' ' || raw[s + level] == '\t')) return true
+    }
+    // Horizontal rule (`---`, `___`, `***`)
+    if ((first == '-' || first == '_' || first == '*') && e - s >= 3) {
+        var k = s
+        while (k < e && raw[k] == first) k += 1
+        if (k == e) return true
+    }
+    return false
+}
+
+/**
+ * Stateful incremental splitter for streaming Markdown replies (`O(Δ)` per append instead of rescanning from 0).
+ * Keeps complete blocks — separated by blank lines, closed code fences, or standalone lines such as compact list items,
+ * ATX headings, and horizontal rules (outside open code fences / display math / table headers) — in `stablePrefix`
+ * while strictly guaranteeing `parseMarkdownBlocks(prefix) + parseMarkdownBlocks(tail) == parseMarkdownBlocks(raw)`.
+ */
+internal class StreamingMarkdownPrefixSplitter {
+    private var scannedLineOffset = 0
+    private var scannedTailSig = ""
+    private var inCode = false
+    private var fenceChar = ' '
+    private var fenceLen = 0
+    private var displayCloser: String? = null
+    private var lastSafeSplit = 0
+    private var pendingBlankSplit = -1
+    private var pendingStandaloneSplit = -1
+
+    fun reset() {
+        scannedLineOffset = 0
+        scannedTailSig = ""
+        inCode = false
+        fenceChar = ' '
+        fenceLen = 0
+        displayCloser = null
+        lastSafeSplit = 0
+        pendingBlankSplit = -1
+        pendingStandaloneSplit = -1
+    }
+
+    fun findSplitIndex(raw: String): Int {
+        val n = raw.length
+        if (n == 0) {
+            reset()
+            return 0
+        }
+        val canResume = scannedLineOffset in 1..n &&
+            scannedTailSig.isNotEmpty() &&
+            raw.regionMatches(
+                scannedLineOffset - scannedTailSig.length,
+                scannedTailSig,
+                0,
+                scannedTailSig.length,
+            )
+        if (!canResume) {
+            reset()
+        }
+
+        // Resolve any pending split boundary from a previously scanned trailing newline once follow-up chars arrive.
+        if (pendingStandaloneSplit in 1 until n) {
+            lastSafeSplit = pendingStandaloneSplit
+            pendingStandaloneSplit = -1
+        }
+        if (pendingBlankSplit in 1 until n) {
+            var ns = pendingBlankSplit
+            while (ns < n && (raw[ns] == ' ' || raw[ns] == '\t')) ns += 1
+            if (ns < n) {
+                if (raw[ns] != '|') {
+                    lastSafeSplit = pendingBlankSplit
+                }
+                pendingBlankSplit = -1
+            }
+        }
+
+        var i = scannedLineOffset
+        while (i < n) {
+            val lineStart = i
+            while (i < n && raw[i] != '\n') i += 1
+            if (i >= n) {
+                // Incomplete trailing line: stop here so next append resumes from `lineStart`.
+                break
+            }
+            val lineEnd = if (i > lineStart && raw[i - 1] == '\r') i - 1 else i
+            val nextLineStart = i + 1
+
+            var s = lineStart
+            while (s < lineEnd && (raw[s] == ' ' || raw[s] == '\t')) s += 1
+            var e = lineEnd
+            while (e > s && (raw[e - 1] == ' ' || raw[e - 1] == '\t')) e -= 1
+
+            if (s == e) {
+                if (!inCode && displayCloser == null) {
+                    if (nextLineStart < n) {
+                        var ns = nextLineStart
+                        while (ns < n && (raw[ns] == ' ' || raw[ns] == '\t')) ns += 1
+                        if (ns < n) {
+                            if (raw[ns] != '|') lastSafeSplit = nextLineStart
+                        } else {
+                            pendingBlankSplit = nextLineStart
+                        }
+                    } else {
+                        pendingBlankSplit = nextLineStart
+                    }
+                }
+                i = nextLineStart
+                scannedLineOffset = nextLineStart
+                continue
+            }
+
+            val firstCh = raw[s]
+            if (!inCode && displayCloser == null && (firstCh == '`' || firstCh == '~')) {
+                var count = 0
+                while (s + count < e && raw[s + count] == firstCh) count += 1
+                if (count >= 3) {
+                    val after = raw.substring(s + count, e)
+                    val token = firstCh.toString().repeat(count)
+                    val isSingleLineClosed = after.endsWith(token) && after.length > count
+                    if (isSingleLineClosed) {
+                        if (nextLineStart < n) lastSafeSplit = nextLineStart else pendingStandaloneSplit = nextLineStart
+                    } else if (firstCh == '~' || !after.contains('`')) {
+                        inCode = true
+                        fenceChar = firstCh
+                        fenceLen = count
+                    }
+                    i = nextLineStart
+                    scannedLineOffset = nextLineStart
+                    continue
+                }
+            } else if (inCode && firstCh == fenceChar) {
+                var count = 0
+                while (s + count < e && raw[s + count] == fenceChar) count += 1
+                if (count >= fenceLen && s + count == e) {
+                    inCode = false
+                    fenceLen = 0
+                    if (displayCloser == null) {
+                        if (nextLineStart < n) lastSafeSplit = nextLineStart else pendingStandaloneSplit = nextLineStart
+                    }
+                }
+                i = nextLineStart
+                scannedLineOffset = nextLineStart
+                continue
+            }
+
+            if (!inCode) {
+                val hadMath = displayCloser != null
+                displayCloser = MarkdownDelimiters.remainingMath(raw, s, e, displayCloser)
+                if (!hadMath && displayCloser == null && isStandaloneSafeBlockLine(raw, s, e)) {
+                    if (nextLineStart < n) {
+                        lastSafeSplit = nextLineStart
+                    } else {
+                        pendingStandaloneSplit = nextLineStart
+                    }
+                }
+            }
+
+            i = nextLineStart
+            scannedLineOffset = nextLineStart
+        }
+
+        if (scannedLineOffset > 0) {
+            val sigStart = (scannedLineOffset - 48).coerceAtLeast(0)
+            scannedTailSig = raw.substring(sigStart, scannedLineOffset)
+        } else {
+            scannedTailSig = ""
+        }
+        return if (lastSafeSplit in 1 until n) lastSafeSplit else 0
+    }
+}
+
+/**
+ * Finds a safe sentence/line split offset within `[minChars, maxChars]` of an ultra-long streaming plain paragraph
+ * so `LiveReplyRows` can freeze completed chunks into `LazyColumn` without breaking inline Markdown delimiters.
+ * Returns `0` if no balanced boundary exists in that window.
+ */
+internal fun findSafeStreamingParagraphSplit(text: String, minChars: Int = 480, maxChars: Int = 640): Int {
+    val n = text.length
+    if (n < minChars + 64) return 0
+    val limit = minOf(maxChars, n - 32)
+    if (limit < minChars) return 0
+
+    var inBacktick = false
+    var backtickLen = 0
+    var inDollarMath = false
+    var dollarMathLen = 0
+    var inParenMath = false
+    var inBracketMath = false
+    var boldStar = false
+    var boldUnder = false
+    var strike = false
+    var singleStar = false
+    var bracketDepth = 0
+    var parenDepth = 0
+    var bestSplit = 0
+
+    var i = 0
+    while (i < limit) {
+        val c = text[i]
+        if (c == '\\' && !inBacktick && i + 1 < n) {
+            val next = text[i + 1]
+            if (!inDollarMath) {
+                if (next == '(' && !inBracketMath) inParenMath = true
+                else if (next == ')' && inParenMath) inParenMath = false
+                else if (next == '[' && !inParenMath) inBracketMath = true
+                else if (next == ']' && inBracketMath) inBracketMath = false
+            }
+            i += 2
+            continue
+        }
+        if (c == '`') {
+            var count = 0
+            while (i + count < n && text[i + count] == '`') count += 1
+            if (!inBacktick) {
+                inBacktick = true
+                backtickLen = count
+            } else if (count == backtickLen) {
+                inBacktick = false
+                backtickLen = 0
+            }
+            i += count
+            continue
+        }
+        if (!inBacktick) {
+            if (c == '$' && !inParenMath && !inBracketMath) {
+                val count = if (i + 1 < n && text[i + 1] == '$') 2 else 1
+                if (!inDollarMath) {
+                    inDollarMath = true
+                    dollarMathLen = count
+                } else if (count == dollarMathLen) {
+                    inDollarMath = false
+                    dollarMathLen = 0
+                }
+                i += count
+                continue
+            }
+            val inMath = inDollarMath || inParenMath || inBracketMath
+            if (!inMath) {
+                if (c == '*' && i + 1 < n && text[i + 1] == '*') {
+                    boldStar = !boldStar
+                    i += 2
+                    continue
+                }
+                if (c == '_' && i + 1 < n && text[i + 1] == '_') {
+                    boldUnder = !boldUnder
+                    i += 2
+                    continue
+                }
+                if (c == '~' && i + 1 < n && text[i + 1] == '~') {
+                    strike = !strike
+                    i += 2
+                    continue
+                }
+                if (c == '*') {
+                    singleStar = !singleStar
+                    i += 1
+                    continue
+                }
+                if (c == '[') bracketDepth += 1
+                else if (c == ']' && bracketDepth > 0) bracketDepth -= 1
+                else if (c == '(' && bracketDepth == 0) parenDepth += 1
+                else if (c == ')' && parenDepth > 0) parenDepth -= 1
+            }
+        }
+
+        val nextPos = i + 1
+        if (nextPos >= minChars &&
+            !inBacktick && !inDollarMath && !inParenMath && !inBracketMath &&
+            !boldStar && !boldUnder && !strike && !singleStar &&
+            bracketDepth == 0 && parenDepth == 0
+        ) {
+            val isBoundary = when (c) {
+                '\n', '。', '！', '？', '；' -> true
+                '.', '!', '?' -> nextPos < n && (text[nextPos] == ' ' || text[nextPos] == '\n')
+                else -> false
+            }
+            if (isBoundary) {
+                bestSplit = if ((c == '.' || c == '!' || c == '?') && nextPos < n && text[nextPos] == ' ') {
+                    nextPos + 1
+                } else {
+                    nextPos
+                }
+            }
+        }
+        i = nextPos
+    }
+    return bestSplit
+}
+
 /**
  * Splits an actively streaming Markdown reply into:
- * - `first` (`stablePrefix`): immutable completed blocks before the last top-level blank line
- *   (outside open code fences / display math blocks / tables), so they are parsed once and never re-parsed.
- * - `second` (`activeTail`): only the currently growing last paragraph or open block (typically < 200 chars).
+ * - `first` (`stablePrefix`): immutable completed blocks before the last safe split boundary
+ *   (outside open code fences / display math blocks / table headers), so they are parsed once and never re-parsed.
+ * - `second` (`activeTail`): only the currently growing last block (typically < 200 chars).
  */
 fun splitStreamingMarkdownPrefix(raw: String): Pair<String, String> {
     if (raw.isEmpty()) return "" to ""
-    val n = raw.length
-    var i = 0
-    var inCode = false
-    var fenceChar = ' '
-    var fenceLen = 0
-    var displayCloser: String? = null
-    var lastSafeSplit = 0
-
-    while (i < n) {
-        val lineStart = i
-        while (i < n && raw[i] != '\n') i += 1
-        val lineEnd = if (i > lineStart && raw[i - 1] == '\r') i - 1 else i
-        val nextLineStart = if (i < n && raw[i] == '\n') i + 1 else i
-
-        // Trim leading/trailing spaces on this line without allocating substrings unless needed
-        var s = lineStart
-        while (s < lineEnd && (raw[s] == ' ' || raw[s] == '\t')) s += 1
-        var e = lineEnd
-        while (e > s && (raw[e - 1] == ' ' || raw[e - 1] == '\t')) e -= 1
-
-        if (s == e) {
-            // Blank line: safe split boundary if outside code fence & display math and next line isn't a table row
-            if (!inCode && displayCloser == null && nextLineStart < n) {
-                var ns = nextLineStart
-                while (ns < n && (raw[ns] == ' ' || raw[ns] == '\t')) ns += 1
-                if (ns < n && raw[ns] != '|') {
-                    lastSafeSplit = nextLineStart
-                }
-            }
-            i = nextLineStart
-            continue
-        }
-
-        val firstCh = raw[s]
-        if (!inCode && displayCloser == null && (firstCh == '`' || firstCh == '~')) {
-            var count = 0
-            while (s + count < e && raw[s + count] == firstCh) count += 1
-            if (count >= 3) {
-                val after = raw.substring(s + count, e)
-                val token = firstCh.toString().repeat(count)
-                val isSingleLineClosed = after.endsWith(token) && after.length > count
-                if (!isSingleLineClosed && (firstCh == '~' || !after.contains('`'))) {
-                    inCode = true
-                    fenceChar = firstCh
-                    fenceLen = count
-                }
-                i = nextLineStart
-                continue
-            }
-        } else if (inCode && firstCh == fenceChar) {
-            var count = 0
-            while (s + count < e && raw[s + count] == fenceChar) count += 1
-            if (count >= fenceLen && s + count == e) {
-                inCode = false
-                fenceLen = 0
-            }
-            i = nextLineStart
-            continue
-        }
-
-        if (!inCode) {
-            displayCloser = MarkdownDelimiters.remainingMath(raw, s, e, displayCloser)
-        }
-
-        i = nextLineStart
-    }
-
-    return if (lastSafeSplit in 1 until n) {
-        raw.substring(0, lastSafeSplit) to raw.substring(lastSafeSplit)
+    val split = StreamingMarkdownPrefixSplitter().findSplitIndex(raw)
+    return if (split in 1 until raw.length) {
+        raw.substring(0, split) to raw.substring(split)
     } else {
         "" to raw
     }
@@ -1438,6 +1685,7 @@ internal fun InlineMarkdownText(
 ) {
     val palette = LocalNuwaPalette.current
     val classicUi = LocalNuwaClassicUi.current
+    val visualTier = LocalNuwaVisualTier.current
     val context = LocalContext.current
     val fallbackUriHandler = LocalUriHandler.current
     val safeUriHandler = remember(onOpenUrl, fallbackUriHandler) {
@@ -1453,7 +1701,7 @@ internal fun InlineMarkdownText(
         }
     }
     val effectiveLineHeightMult = if (classicUi) 1.75f else 1.62f
-    val effectiveStreamingFade = streamingFade && !classicUi
+    val effectiveStreamingFade = streamingFade && !classicUi && visualTier != NuwaVisualTier.SMOOTH
     if (useClassicTextView) {
         val density = context.resources.displayMetrics.density
         val spanned = remember(raw, palette.isDark, classicUi, textColor, bold, validCitationCount, density) {
@@ -1554,8 +1802,8 @@ internal fun InlineMarkdownText(
             )
         }
     } else {
-        val built = remember(raw, palette.isDark, bold, validCitationCount) {
-            buildInlineAnnotatedWithCitations(raw, palette, bold, validCitationCount, useCache = true)
+        val built = remember(raw, palette.isDark, bold, validCitationCount, streamingFade) {
+            buildInlineAnnotatedWithCitations(raw, palette, bold, validCitationCount, useCache = !streamingFade)
         }
         val inlineContentMap = remember(built.citationNumbers, palette.isDark, classicUi, onCitationClick) {
             buildCitationInlineContentMap(built.citationNumbers, palette, classicUi, onCitationClick)

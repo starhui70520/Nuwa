@@ -11,10 +11,13 @@ import com.rankchord.nuwa.nativeapp.model.MessageVersionInfo
 import com.rankchord.nuwa.nativeapp.model.ReplyPresentation
 import com.rankchord.nuwa.nativeapp.model.ReplyStep
 import com.rankchord.nuwa.nativeapp.model.ToolStepStatus
+import com.rankchord.nuwa.nativeapp.model.WebSearchResultItem
 import com.rankchord.nuwa.nativeapp.service.CharacterCreationService
 import com.rankchord.nuwa.nativeapp.service.CompactionProgress
+import com.rankchord.nuwa.nativeapp.ui.components.NuwaMdBlock
+import com.rankchord.nuwa.nativeapp.ui.components.StreamingMarkdownPrefixSplitter
+import com.rankchord.nuwa.nativeapp.ui.components.findSafeStreamingParagraphSplit
 import com.rankchord.nuwa.nativeapp.ui.components.parseMarkdownBlocks
-import com.rankchord.nuwa.nativeapp.ui.components.splitStreamingMarkdownPrefix
 
 /**
  * 模块职责：正在流式生成的最后一条助手回复的自适应追帧吐字配速器（Adaptive Token Pacer）与细粒度 `LazyColumn` 槽位状态容器。
@@ -114,9 +117,17 @@ internal class LiveReplyRows(private val isCharacterSession: Boolean) {
     var footerRow by mutableStateOf<ChatListRow.AssistantFooter?>(null)
         private set
 
+    private val prefixSplitter = StreamingMarkdownPrefixSplitter()
     private var stablePrefixLen = 0
     private var stablePrefixTailSig = ""
+    private var stableEndedMidParagraph = false
     private var lastHasCharCalls = false
+    private var lastBlocksMessageId: String? = null
+    private var lastBlocksAnswer: String? = null
+    private var lastBlocksSources: List<WebSearchResultItem>? = null
+    private var lastBlocksFirstPadding: Dp = (-1).dp
+    private var lastBlocksClassicUi: Boolean = false
+    private var lastBlocksStreaming: Boolean = false
 
     fun publish(
         msg: ChatMessage,
@@ -171,7 +182,7 @@ internal class LiveReplyRows(private val isCharacterSession: Boolean) {
             )
         }
 
-        publishBlocks(msg.id, pres, if (showHeader) 12.dp else msgTopPad, classicUi)
+        publishBlocks(msg.id, pres, if (showHeader) 12.dp else msgTopPad, classicUi, msg.isStreaming)
 
         val showFooter = pres.citations.isNotEmpty() || !msg.errorMessage.isNullOrBlank() || !msg.isStreaming
         val previousFooter = footerRow
@@ -192,42 +203,175 @@ internal class LiveReplyRows(private val isCharacterSession: Boolean) {
         }
     }
 
-    private fun publishBlocks(messageId: String, pres: ReplyPresentation, firstPadding: Dp, classicUi: Boolean) {
-        val (stablePrefix, activeTail) = splitStreamingMarkdownPrefix(pres.answer)
-        if (stablePrefix.length != stablePrefixLen) {
-            val canAppendDelta = stablePrefixLen > 0 &&
-                stablePrefix.length > stablePrefixLen &&
-                stablePrefixTailSig.isNotEmpty() &&
-                stablePrefix.regionMatches(
-                    stablePrefixLen - stablePrefixTailSig.length,
-                    stablePrefixTailSig,
-                    0,
-                    stablePrefixTailSig.length,
-                )
-            val kept = if (canAppendDelta) stableBlockRows else emptyList()
-            val delta = if (canAppendDelta) stablePrefix.substring(stablePrefixLen) else stablePrefix
-            if (delta.isBlank()) {
-                stableBlockRows = kept
-            } else {
-                val blocks = parseMarkdownBlocks(delta)
-                stableBlockRows = buildList(kept.size + blocks.size) {
-                    addAll(kept)
-                    appendAnswerBlocks(messageId, blocks, pres.sources, firstPadding, classicUi, kept.lastOrNull())
-                }
-            }
-            stablePrefixLen = stablePrefix.length
-            stablePrefixTailSig = stablePrefix.takeLast(48)
+    private fun publishBlocks(
+        messageId: String,
+        pres: ReplyPresentation,
+        firstPadding: Dp,
+        classicUi: Boolean,
+        isStreaming: Boolean,
+    ) {
+        val answer = pres.answer
+        if (lastBlocksMessageId == messageId &&
+            lastBlocksAnswer == answer &&
+            lastBlocksFirstPadding == firstPadding &&
+            lastBlocksClassicUi == classicUi &&
+            lastBlocksStreaming == isStreaming &&
+            (lastBlocksSources === pres.sources || lastBlocksSources == pres.sources)
+        ) {
+            return
+        }
+        val sourcesChanged = lastBlocksSources !== pres.sources && lastBlocksSources != pres.sources
+        val layoutChanged = lastBlocksMessageId != messageId ||
+            lastBlocksFirstPadding != firstPadding ||
+            lastBlocksClassicUi != classicUi ||
+            sourcesChanged
+        lastBlocksMessageId = messageId
+        lastBlocksAnswer = answer
+        lastBlocksSources = pres.sources
+        lastBlocksFirstPadding = firstPadding
+        lastBlocksClassicUi = classicUi
+        lastBlocksStreaming = isStreaming
+
+        val structuralSplit = prefixSplitter.findSplitIndex(answer)
+        val canKeepCommitted = !layoutChanged &&
+            stablePrefixLen > 0 &&
+            answer.length >= stablePrefixLen &&
+            stablePrefixTailSig.isNotEmpty() &&
+            answer.regionMatches(
+                stablePrefixLen - stablePrefixTailSig.length,
+                stablePrefixTailSig,
+                0,
+                stablePrefixTailSig.length,
+            ) &&
+            (isStreaming || !stableEndedMidParagraph)
+
+        if (!canKeepCommitted && (stablePrefixLen > 0 || stableEndedMidParagraph)) {
+            stableBlockRows = emptyList()
+            stablePrefixLen = 0
+            stablePrefixTailSig = ""
+            stableEndedMidParagraph = false
         }
 
+        // 1. Commit any newly completed structural Markdown blocks (blank lines, compact list items, headings, fences).
+        if (structuralSplit > stablePrefixLen) {
+            val delta = answer.substring(stablePrefixLen, structuralSplit)
+            if (delta.isNotBlank()) {
+                val kept = stableBlockRows
+                val blocks = parseMarkdownBlocks(delta)
+                val continued = stableEndedMidParagraph && blocks.firstOrNull() is NuwaMdBlock.Paragraph
+                stableBlockRows = buildList(kept.size + blocks.size) {
+                    addAll(kept)
+                    appendAnswerBlocksWithContinuation(
+                        messageId = messageId,
+                        blocks = blocks,
+                        sources = pres.sources,
+                        firstPadding = firstPadding,
+                        classicUi = classicUi,
+                        previousRow = kept.lastOrNull(),
+                        streaming = false,
+                        firstContinuesParagraph = continued,
+                    )
+                }
+            }
+            stablePrefixLen = structuralSplit
+            stablePrefixTailSig = answer.substring((structuralSplit - 48).coerceAtLeast(0), structuralSplit)
+            stableEndedMidParagraph = false
+        }
+
+        // 2. While streaming an ultra-long single paragraph without blank lines (e.g. 6,000-char continuous prose),
+        // freeze completed ~480-char balanced-delimiter sentence chunks into LazyColumn with 0.dp continuation gap
+        // so the active Text composable only shapes & lays out the last < 500 chars!
+        if (isStreaming && answer.length - stablePrefixLen >= 544) {
+            val initialRemaining = answer.substring(stablePrefixLen)
+            val parsedCheck = parseMarkdownBlocks(initialRemaining)
+            if (parsedCheck.size == 1 && parsedCheck[0] is NuwaMdBlock.Paragraph) {
+                var remainingStart = stablePrefixLen
+                var appended: MutableList<ChatListRow.AssistantBlock>? = null
+                while (answer.length - remainingStart >= 544) {
+                    val remaining = if (remainingStart == stablePrefixLen) initialRemaining else answer.substring(remainingStart)
+                    val splitRel = findSafeStreamingParagraphSplit(remaining)
+                    if (splitRel <= 0) break
+                    val chunkText = remaining.substring(0, splitRel).trimEnd()
+                    if (chunkText.isEmpty()) break
+                    val targetList = appended ?: ArrayList(stableBlockRows).also { appended = it }
+                    val prevRow = targetList.lastOrNull()
+                    val pad = when {
+                        prevRow == null -> firstPadding
+                        stableEndedMidParagraph -> 0.dp
+                        else -> com.rankchord.nuwa.nativeapp.ui.components.markdownBlockTopGapDp(
+                            NuwaMdBlock.Paragraph(chunkText), prevRow.block, muted = false, classicUi = classicUi,
+                        ).dp
+                    }
+                    targetList.add(
+                        ChatListRow.AssistantBlock(
+                            messageId = messageId,
+                            blockIndex = (prevRow?.blockIndex ?: -1) + 1,
+                            block = NuwaMdBlock.Paragraph(chunkText),
+                            topPadding = pad,
+                            isStreamingTail = false,
+                            searchSources = pres.sources,
+                        )
+                    )
+                    remainingStart += splitRel
+                    stableEndedMidParagraph = true
+                }
+                if (appended != null) {
+                    stableBlockRows = appended!!
+                    stablePrefixLen = remainingStart
+                    stablePrefixTailSig = answer.substring((remainingStart - 48).coerceAtLeast(0), remainingStart)
+                }
+            }
+        }
+
+        val activeTail = if (stablePrefixLen > 0) answer.substring(stablePrefixLen) else answer
         tailBlockRows = if (activeTail.isEmpty()) emptyList() else buildList {
-            appendAnswerBlocks(
+            val tailBlocks = parseMarkdownBlocks(activeTail)
+            val continued = stableEndedMidParagraph && tailBlocks.firstOrNull() is NuwaMdBlock.Paragraph
+            appendAnswerBlocksWithContinuation(
                 messageId = messageId,
-                blocks = parseMarkdownBlocks(activeTail),
+                blocks = tailBlocks,
                 sources = pres.sources,
                 firstPadding = firstPadding,
                 classicUi = classicUi,
                 previousRow = stableBlockRows.lastOrNull(),
-                streaming = true,
+                streaming = isStreaming,
+                firstContinuesParagraph = continued,
+            )
+        }
+    }
+
+    private fun MutableList<ChatListRow.AssistantBlock>.appendAnswerBlocksWithContinuation(
+        messageId: String,
+        blocks: List<NuwaMdBlock>,
+        sources: List<WebSearchResultItem>,
+        firstPadding: Dp,
+        classicUi: Boolean,
+        previousRow: ChatListRow.AssistantBlock?,
+        streaming: Boolean,
+        firstContinuesParagraph: Boolean,
+    ) {
+        if (!firstContinuesParagraph || blocks.isEmpty() || previousRow == null) {
+            appendAnswerBlocks(messageId, blocks, sources, firstPadding, classicUi, previousRow, streaming)
+            return
+        }
+        val firstRow = ChatListRow.AssistantBlock(
+            messageId = messageId,
+            blockIndex = previousRow.blockIndex + 1,
+            block = blocks[0],
+            topPadding = 0.dp,
+            isStreamingTail = streaming && blocks.size == 1,
+            searchSources = sources,
+        )
+        add(firstRow)
+        if (blocks.size > 1) {
+            appendAnswerBlocks(
+                messageId = messageId,
+                blocks = blocks.subList(1, blocks.size),
+                sources = sources,
+                firstPadding = firstPadding,
+                classicUi = classicUi,
+                previousRow = firstRow,
+                streaming = streaming,
             )
         }
     }

@@ -222,6 +222,7 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.exp
@@ -2158,6 +2159,8 @@ private data class HistoryPageAnchor(
     val scrollOffset: Int,
     val revealEarlier: Boolean,
     val expected: ChatHistoryWindowRange,
+    val previousFirstVisibleIndex: Int,
+    val firstVisibleIsAnchor: Boolean,
 )
 
 /**
@@ -2314,11 +2317,14 @@ internal fun ChatTimelinePane(
         val key = first?.key as? String ?: if (earlier) liveRows.value.firstOrNull()?.key
             else liveRows.value.lastOrNull()?.key
         if (key != null) {
+            val prevFirstIdx = listState.firstVisibleItemIndex
             pendingPageAnchor = HistoryPageAnchor(
                 key = key,
                 scrollOffset = -(first?.offset ?: 0),
                 revealEarlier = earlier && fromUserClick,
                 expected = next,
+                previousFirstVisibleIndex = prevFirstIdx,
+                firstVisibleIsAnchor = first != null && first.index == prevFirstIdx,
             )
         }
     }
@@ -2331,8 +2337,9 @@ internal fun ChatTimelinePane(
         moveHistoryPage(earlier = false)
     }
 
-    // Request a non-suspending reposition before measure and suppress edge triggers
-    // until the new layout has had a frame to replace the old visible indices.
+    // Preserve active scroll/fling animations when Compose's LazyListScrollPosition can natively
+    // keep the first visible item key inside NearestRangeKeyIndexMap ([base - 100, base + 130)).
+    // Only issue requestScrollToItem for manual click reveals or when the key shifts outside nearest range.
     val anchor = pendingPageAnchor
     if (anchor != null) {
         LaunchedEffect(anchor, windowRange) {
@@ -2341,9 +2348,21 @@ internal fun ChatTimelinePane(
                 val row = staticRows.indexOfFirst { it.key == anchor.key }
                 if (row >= 0) {
                     val marker = if (hiddenBeforeCount > 0) 1 else 0
-                    val reveal = if (anchor.revealEarlier) with(density) { 160.dp.roundToPx() } else 0
-                    listState.requestScrollToItem(row + marker, anchor.scrollOffset - reveal)
-                    withFrameNanos { }
+                    val targetIndex = row + marker
+                    val windowBase = (anchor.previousFirstVisibleIndex / 30) * 30
+                    val inNearestRange = targetIndex in (windowBase - 100).coerceAtLeast(0) until (windowBase + 130)
+                    if (!anchor.revealEarlier && anchor.firstVisibleIsAnchor && inNearestRange) {
+                        withFrameNanos { }
+                        val stillVisible = listState.layoutInfo.visibleItemsInfo.any { it.key == anchor.key }
+                        if (!stillVisible && !windowState.isProgrammaticJumping) {
+                            listState.requestScrollToItem(targetIndex, anchor.scrollOffset)
+                            withFrameNanos { }
+                        }
+                    } else {
+                        val reveal = if (anchor.revealEarlier) with(density) { 160.dp.roundToPx() } else 0
+                        listState.requestScrollToItem(targetIndex, anchor.scrollOffset - reveal)
+                        withFrameNanos { }
+                    }
                 }
             } finally {
                 if (pendingPageAnchor === anchor) pendingPageAnchor = null
@@ -2378,16 +2397,45 @@ internal fun ChatTimelinePane(
 
         val wakeChannel = Channel<Unit>(Channel.CONFLATED)
 
+        var lastPublishedMsg: ChatMessage? = null
+        var lastPublishedAnswerLen = -1
+        var lastPublishedThoughtLen = -1
+        var lastPublishedCompact: CompactionProgress? = null
+        var lastPublishedHasCalls = false
+        var lastPublishedIsFirst = false
+        var lastPublishedVersion: MessageVersionInfo? = null
+
         fun publishPacedFrame() {
+            val curCompact = compactProgressState.value
+            val curHasCalls = liveHasCharCallsState.value
+            val curIsFirst = isFirstLiveState.value
+            val curVersion = timelineState.value?.versions?.get(targetMsg.id)
+            if (targetMsg === lastPublishedMsg &&
+                displayedAnswerLen == lastPublishedAnswerLen &&
+                displayedThoughtLen == lastPublishedThoughtLen &&
+                curCompact == lastPublishedCompact &&
+                curHasCalls == lastPublishedHasCalls &&
+                curIsFirst == lastPublishedIsFirst &&
+                curVersion == lastPublishedVersion
+            ) {
+                return
+            }
+            lastPublishedMsg = targetMsg
+            lastPublishedAnswerLen = displayedAnswerLen
+            lastPublishedThoughtLen = displayedThoughtLen
+            lastPublishedCompact = curCompact
+            lastPublishedHasCalls = curHasCalls
+            lastPublishedIsFirst = curIsFirst
+            lastPublishedVersion = curVersion
             liveStreamState.publish(
                 msg = targetMsg,
                 pres = buildPacedReplyPresentation(targetPres, displayedAnswerLen, displayedThoughtLen),
-                isFirst = isFirstLiveState.value,
+                isFirst = curIsFirst,
                 locale = locale,
                 classicUi = settings.isClassicUi,
-                compactProgress = compactProgressState.value,
-                versionInfo = timelineState.value?.versions?.get(targetMsg.id),
-                hasCharCalls = liveHasCharCallsState.value,
+                compactProgress = curCompact,
+                versionInfo = curVersion,
+                hasCharCalls = curHasCalls,
             )
         }
 
@@ -2397,7 +2445,7 @@ internal fun ChatTimelinePane(
         coroutineScope {
             val collectorJob = launch {
                 viewModel.liveReply.collect { incoming ->
-                    if (incoming != null && incoming.id == liveId) {
+                    if (incoming != null && incoming.id == liveId && incoming !== targetMsg) {
                         targetMsg = incoming
                         targetPres = ReplyPresentation.build(incoming)
                         targetAnswer = targetPres.answer
@@ -2712,12 +2760,12 @@ internal fun ChatTimelinePane(
         snapshotFlow {
             Triple(listState.firstVisibleItemIndex, listState.isScrollInProgress, pendingPageAnchor != null)
         }.collect { (firstIdx, _, expanding) ->
-            if (firstIdx <= 3 && !expanding && !windowState.isProgrammaticJumping && liveHiddenBeforeState.value > 0) {
+            if (firstIdx <= 5 && !expanding && !windowState.isProgrammaticJumping && liveHiddenBeforeState.value > 0) {
                 val settleWait = jumpSettleUntilMsState.value - System.currentTimeMillis()
                 if (settleWait > 0L) {
                     kotlinx.coroutines.delay(settleWait + 16L)
                 }
-                if (listState.firstVisibleItemIndex <= 3 &&
+                if (listState.firstVisibleItemIndex <= 5 &&
                     pendingPageAnchor == null &&
                     !windowState.isProgrammaticJumping &&
                     liveHiddenBeforeState.value > 0
@@ -2755,26 +2803,47 @@ internal fun ChatTimelinePane(
         }
     }
 
-    // Oil-smooth VSync auto-scroll follower during streaming (glides upward frame-by-frame instead of jarring line teleports!)
+    // Event-driven VSync auto-scroll follower during streaming: suspends at 0% CPU whenever layout height
+    // has not grown past the bottom edge, and smoothly glides frame-by-frame only while overflow > 1px.
     LaunchedEffect(liveId, stickyAtBottom) {
         if (liveId == null || !stickyAtBottom) return@LaunchedEffect
-        while (true) {
-            withFrameNanos { }
-            if (!stickyAtBottomState.value) break
-            if (userScrollActiveState.value) continue
-            val info = listState.layoutInfo
-            val total = info.totalItemsCount
-            if (total == 0) continue
-            val visibleBottom = info.viewportEndOffset - info.afterContentPadding
-            val lastVisible = info.visibleItemsInfo.lastOrNull()
-            if (lastVisible != null && lastVisible.index >= total - 1) {
-                val overflow = (lastVisible.offset + lastVisible.size) - visibleBottom
-                if (overflow > 1) {
-                    val step = (overflow * 0.25f).coerceAtLeast(1.5f).coerceAtMost(overflow.toFloat())
-                    listState.dispatchRawDelta(step)
+        while (stickyAtBottomState.value) {
+            snapshotFlow {
+                if (!stickyAtBottomState.value) return@snapshotFlow true
+                if (userScrollActiveState.value) return@snapshotFlow false
+                val info = listState.layoutInfo
+                val total = info.totalItemsCount
+                if (total == 0) return@snapshotFlow false
+                val visibleBottom = info.viewportEndOffset - info.afterContentPadding
+                val lastVisible = info.visibleItemsInfo.lastOrNull()
+                if (lastVisible != null && lastVisible.index >= total - 1) {
+                    ((lastVisible.offset + lastVisible.size) - visibleBottom) > 1
+                } else {
+                    listState.canScrollForward
                 }
-            } else if (listState.canScrollForward) {
-                listState.scrollToItem(total - 1)
+            }.first { it }
+            if (!stickyAtBottomState.value) break
+            while (stickyAtBottomState.value) {
+                withFrameNanos { }
+                if (!stickyAtBottomState.value || userScrollActiveState.value) break
+                val info = listState.layoutInfo
+                val total = info.totalItemsCount
+                if (total == 0) break
+                val visibleBottom = info.viewportEndOffset - info.afterContentPadding
+                val lastVisible = info.visibleItemsInfo.lastOrNull()
+                if (lastVisible != null && lastVisible.index >= total - 1) {
+                    val overflow = (lastVisible.offset + lastVisible.size) - visibleBottom
+                    if (overflow > 1) {
+                        val step = (overflow * 0.25f).coerceAtLeast(1.5f).coerceAtMost(overflow.toFloat())
+                        listState.dispatchRawDelta(step)
+                    } else {
+                        break
+                    }
+                } else if (listState.canScrollForward) {
+                    listState.scrollToItem(total - 1)
+                } else {
+                    break
+                }
             }
         }
     }

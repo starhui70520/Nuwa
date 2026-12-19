@@ -612,7 +612,7 @@ test('FL-41/44/47 lore_array import creates a group, open-roster projects stay o
   assert.deepEqual(collideLocal.creationGroups[0], localG1)
 })
 
-test('FL-42 in-place retry clears old CharacterInvocationRecords before regeneration and snapshots them for rollback', () => {
+test('FL-42 in-place retry stages replacement invocations without touching disk until commit and isolates by sessionId', () => {
   const env = sandbox()
   const { api } = env
   const session = conversation(api, 1)
@@ -621,14 +621,15 @@ test('FL-42 in-place retry clears old CharacterInvocationRecords before regenera
   const oldRecords = [
     { id: 'inv-old-1', sessionId: session.id, assistantMessageId: original.id, characterId: 'character', characterName: '旅者', avatarPreset: 'ink_sword', injectedKnowledge: '旧知识', promptToCharacter: '旧问题', characterReply: '旧角色一', recalledMemoriesUsed: 0, triggeredLoreTitles: [], status: 'done', seqOrder: 0, createdAt: 1, elapsedMs: 5 },
     { id: 'inv-old-2', sessionId: session.id, assistantMessageId: original.id, characterId: 'character', characterName: '旅者', avatarPreset: 'ink_sword', injectedKnowledge: '旧知识', promptToCharacter: '旧问题二', characterReply: '旧角色二', recalledMemoriesUsed: 0, triggeredLoreTitles: [], status: 'done', seqOrder: 1, createdAt: 2, elapsedMs: 5 },
+    { id: 'inv-other-session', sessionId: 'foreign-session', assistantMessageId: original.id, characterId: 'character', characterName: '旅者', avatarPreset: 'ink_sword', injectedKnowledge: '', promptToCharacter: 'foreign', characterReply: 'foreign', recalledMemoriesUsed: 0, triggeredLoreTitles: [], status: 'done', seqOrder: 0, createdAt: 3, elapsedMs: 1 },
     { id: 'inv-other', sessionId: session.id, assistantMessageId: 'other-message', characterId: 'character', characterName: '旅者', avatarPreset: 'ink_sword', injectedKnowledge: '', promptToCharacter: 'x', characterReply: 'y', recalledMemoriesUsed: 0, triggeredLoreTitles: [], status: 'done', seqOrder: 0, createdAt: 3, elapsedMs: 1 },
   ]
   const snapshot = { ...api.createEmptyStudioSnapshot(), invocations: oldRecords }
   let captured
   let persisted = []
-  const page = pageMethods({ ...api, canRequestNativeModel: () => true, resolveNativeBillingSource: () => 'fixture' }, ['replaceReply'])
+  const page = pageMethods({ ...api, canRequestNativeModel: () => true, resolveNativeBillingSource: () => 'fixture' }, ['replaceReply', 'invocationsForMessage'])
   Object.assign(page, {
-    loaded: true, history: { sessions: [session], activeId: session.id }, replies: [], settings: { attachmentBinding: 'binding' },
+    loaded: true, history: { sessions: [session], activeId: session.id }, replies: [], liveInvocations: [], settings: { attachmentBinding: 'binding' },
     rcSession: null, status: '', compactToolsOpen: false, studioSnapshot: snapshot, studioReadError: false,
     messages: () => [session.messages[0], original], canModifyHistory: () => true, reply: () => undefined,
     characterOpeningReply: () => false, requestConfig: () => ({ ...config }), isUsingRankAIFree: () => false,
@@ -637,14 +638,18 @@ test('FL-42 in-place retry clears old CharacterInvocationRecords before regenera
     receive: async (_ctx, _cfg, _session, created) => { captured = created },
   })
   assert.equal(page.replaceReply(session, original), true)
-  assert.deepEqual(page.studioSnapshot.invocations.map(i => i.id), ['inv-other'])
+  // 磁盘快照在正式提交前保持旧记录完好无损，避免中途重启造成“旧正文 + 0 条调用”不一致；且仅快照同 sessionId 记录。
+  assert.deepEqual(page.studioSnapshot.invocations.map(i => i.id), ['inv-old-1', 'inv-old-2', 'inv-other-session', 'inv-other'])
   assert.deepEqual(captured.invocationRetrySnapshot.map(i => i.id), ['inv-old-1', 'inv-old-2'])
   assert.notEqual(captured.invocationRetrySnapshot, oldRecords)
-  assert.equal(persisted.length, 1)
-  // 旧记录已从持久化队列中先行移除，避免旧子角色卡片与后续合成混入。
-  assert.deepEqual(persisted[0], ['inv-other'])
-  // 接线：回滚路径移除本次重生成记录并按快照恢复旧记录。
-  assert.match(pageSource, /if \(reply\.invocationRetrySnapshot && restoredRetry\) \{[\s\S]{0,620}item\.assistantMessageId !== messageId\),\s*\.\.\.oldInvocations,/)
+  assert.equal(captured.replacingInvocations, true)
+  assert.deepEqual(captured.stagedInvocations, [])
+  assert.equal(persisted.length, 0)
+  // 重试进行中界面隐藏本会话旧调用，绝不把旧卡片与新调用混排，也不泄露他会话同 ID 记录。
+  assert.deepEqual(page.invocationsForMessage(original.id, session.id), [])
+  assert.deepEqual(page.invocationsForMessage(original.id, 'foreign-session').map(i => i.id), ['inv-other-session'])
+  // 接线：提交路径按 `(sessionId, assistantMessageId)` 原子替换。
+  assert.match(pageSource, /if \(reply\.replacingInvocations\) \{[\s\S]{0,900}item\.sessionId === targetSessionId && item\.assistantMessageId === targetMessageId/)
 })
 
 test('FL-43/58 Stage-2 actor retrieval ignores director-only recent context; actor control tags are XML-escaped in Pass 2 synthesis', async () => {

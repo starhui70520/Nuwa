@@ -162,4 +162,60 @@ class ChatTimelineRowsTest {
         assertEquals("tho", (paced.steps.single() as ReplyStep.Thought).text)
         assertSame(target, buildPacedReplyPresentation(target, target.answer.length, 7))
     }
+
+    /**
+     * 验证紧凑无空行列表（100 项 + 活跃末项）能增量沉淀前 100 项至 `stableBlockRows`，仅留 1 项在 `tailBlockRows`，
+     * 且流式/静态块序列完全一致；重复发布相同帧为无分配空操作（保持原列表引用）。
+     */
+    @Test fun compactListStreamsIncrementallyIntoStableRowsAndSkipsDuplicatePublish() {
+        val live = LiveReplyRows(isCharacterSession = false)
+        val body = (1..100).joinToString("\n") { "- 第 $it 项要点说明。" } + "\n- 尾项进行中"
+        val streaming = reply.copy(status = ReplyStatus.STREAMING, content = body)
+        live.frame(streaming)
+        assertEquals(100, live.stableBlockRows.size)
+        assertEquals(1, live.tailBlockRows.size)
+        val stableBefore = live.stableBlockRows
+        val tailBefore = live.tailBlockRows
+
+        // 相同快照重复发布必须直接短路，零重解析、零替换列表引用。
+        live.frame(streaming)
+        assertSame(stableBefore, live.stableBlockRows)
+        assertSame(tailBefore, live.tailBlockRows)
+
+        val static = ChatTimelineRows("session").project(listOf(user, streaming.copy(status = ReplyStatus.DONE)))
+        assertEquals(
+            static.filterIsInstance<ChatListRow.AssistantBlock>(),
+            live.stableBlockRows + live.tailBlockRows.map { it.copy(isStreamingTail = false) },
+        )
+    }
+
+    /**
+     * 验证超长无空行单段（6,000 字）在流式阶段按平衡句界切分为零间距稳定块（活跃尾块严格有界），
+     * 绝不切开未闭合 `**加粗**` 或 `$公式$`，并在流结束转静后还原与静态解析一致的块序列。
+     */
+    @Test fun ultraLongSingleParagraphChunksSafelyWhileStreamingAndRespectsInlineDelimiters() {
+        val live = LiveReplyRows(isCharacterSession = false)
+        val prose = "夜间古桥旁传来回声。".repeat(600)
+        val streaming = reply.copy(status = ReplyStatus.STREAMING, content = prose)
+        live.frame(streaming)
+        assertTrue("Expected stable chunks for 6000-char streaming prose", live.stableBlockRows.size >= 8)
+        val tailText = (live.tailBlockRows.single().block as com.rankchord.nuwa.nativeapp.ui.components.NuwaMdBlock.Paragraph).text
+        assertTrue("Active streaming tail must stay bounded (< 700 chars), got ${tailText.length}", tailText.length < 700)
+        assertEquals(0.dp, live.tailBlockRows.single().topPadding)
+        assertEquals(0.dp, live.stableBlockRows[1].topPadding)
+        val rejoined = live.stableBlockRows.joinToString("") { (it.block as com.rankchord.nuwa.nativeapp.ui.components.NuwaMdBlock.Paragraph).text } + tailText
+        assertEquals(prose, rejoined)
+
+        // 流结束后切换为静态规范块
+        live.frame(streaming.copy(status = ReplyStatus.DONE))
+        assertTrue(live.stableBlockRows.isEmpty())
+        assertEquals(1, live.tailBlockRows.size)
+
+        // 未闭合加粗定界符内部严禁切分
+        val openBold = "**" + "夜间古桥旁传来回声。".repeat(80)
+        val boldLive = LiveReplyRows(isCharacterSession = false)
+        boldLive.frame(reply.copy(status = ReplyStatus.STREAMING, content = openBold))
+        assertTrue("Must not split inside an unclosed **bold** span", boldLive.stableBlockRows.isEmpty())
+        assertEquals(1, boldLive.tailBlockRows.size)
+    }
 }

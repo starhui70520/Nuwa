@@ -376,9 +376,11 @@ fun ContextMemorySheet(
                                     modifier = Modifier
                                         .nuwaPillSurface(palette)
                                         .clickable {
-                                            viewModel.buildHandoffText(session.id)?.let {
-                                                copyToClipboard(context, it)
-                                                viewModel.showToast(L10n.t("handoffCopiedToast", locale))
+                                            viewModel.buildHandoffTextAsync(session.id) { text ->
+                                                if (!text.isNullOrBlank()) {
+                                                    copyToClipboard(context, text)
+                                                    viewModel.showToast(L10n.t("handoffCopiedToast", locale))
+                                                }
                                             }
                                         }
                                         .padding(horizontal = 14.dp, vertical = 7.dp),

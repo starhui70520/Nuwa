@@ -8,6 +8,7 @@
  *   4. 上传/撤回票据区分与迟到上传回收：`withdraw` 票据在对象不存在时可直接遗忘；`upload` 票据在多分片尚未可见（摘要为 `null`）时不可立即遗忘，接管租约的清理者只记录首次缺失时间 `absentSince` 并在一个租约宽限期内延迟重试，宽限期满仍不可见才遗忘崩溃残留票据。上传失败后原上传者会在原守卫释放后重新取得 `packageScope` 守卫执行 `reclaimEndedUpload`：票据仍在则核对删除/进入宽限流程，票据已被遗忘则重新登记并回收刚写入的对象，确保旧上传迟到完成也不会留下无引用对象。
  *   5. 失败补偿的未决票据不丢失：原上传者进入 `recoverFailedPublish` 时先在进程内 `endedUploadTickets` 队列登记票据身份；即使补偿首读清单因瞬态故障抛错、且接管方已在宽限期后遗忘清单中的旧票据，实例后台退避重扫仍会按原票据走 `ensureUploadTicket`（除非对象已被合法版本引用或被其他票据占用，否则经清单 CAS 重新登记）+ `cleanupTicket`（删除前二次确认无引用且摘要一致），最终回收迟到对象并清空票据。终态 `done`/`blocked` 或二次确认已提交后才把该身份移出队列。
  */
+import crypto from 'node:crypto';
 import { assertMetadata, StorageBackend, StorageFailure, validObjectKey } from './storageBackend.js';
 import { AsyncMutex, LEASE_MS, packageScope, retryConflicts } from './storageLocks.js';
 import { parseManifest, type PackageCleanup, type StoredManifest } from './storageSchemas.js';
@@ -49,6 +50,19 @@ function withdrawTicketFor(ticket: PackageCleanup): PackageCleanup {
  */
 function uploadIdentity(ticket: PackageCleanup) {
   return ticket.id + '\u0000' + ticket.objectKey + '\u0000' + ticket.sha256;
+}
+
+function pendingUploadHash(ticket: PackageCleanup): string {
+  return crypto.createHash('sha256').update(uploadIdentity(ticket)).digest('hex').slice(0, 32);
+}
+
+function parsePendingUploadTicket(raw: unknown): PackageCleanup | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj.id !== 'string' || !obj.id.trim()) return null;
+  if (typeof obj.objectKey !== 'string' || !validObjectKey(obj.objectKey)) return null;
+  if (typeof obj.sha256 !== 'string' || !/^[a-f0-9]{64}$/i.test(obj.sha256)) return null;
+  return { id: obj.id, objectKey: obj.objectKey, sha256: obj.sha256.toLowerCase(), action: 'upload' };
 }
 
 /** 版本清单、文章列表与安装包两阶段生命周期管理抽象层 */
@@ -181,32 +195,51 @@ export abstract class ReleaseStorage extends StorageBackend {
    * 1. 先重读远端清单确认提交是否已成功（PUT 后超时不得误删新版本引用对象）；
    * 2. 未提交时重新获取有效 `packageScope` 守卫，由已结束传输的原上传者回收对象/核对票据；恢复期间暂不可用则保留（或重新登记）票据并安排后台重试。
    */
+  private async persistEndedUpload(ticket: PackageCleanup): Promise<void> {
+    const normalized: PackageCleanup = { id: ticket.id, objectKey: ticket.objectKey, sha256: ticket.sha256.toLowerCase(), action: 'upload' };
+    this.endedUploadTickets.set(uploadIdentity(normalized), normalized);
+    try {
+      await this.writePendingUploadRecord(pendingUploadHash(normalized), normalized);
+    } catch {
+      // Storage may be momentarily unreachable; keep in-memory tracking + backoff retry so recovery still proceeds.
+    }
+  }
+
+  private async clearEndedUpload(ticket: PackageCleanup): Promise<void> {
+    const normalized: PackageCleanup = { id: ticket.id, objectKey: ticket.objectKey, sha256: ticket.sha256.toLowerCase(), action: 'upload' };
+    this.endedUploadTickets.delete(uploadIdentity(normalized));
+    try {
+      await this.removePendingUploadRecord(pendingUploadHash(normalized));
+    } catch {
+      // Deleting the journal is best-effort; a later scan will see the object is gone/referenced and remove it cleanly.
+    }
+  }
+
   private async recoverFailedPublish(ticket: PackageCleanup, original: unknown): Promise<ReleaseItem> {
-    // Register the ended uploader's ticket identity before touching storage: if the compensation read fails and a peer
-    // later forgets the persisted ticket after its grace window, the background retry pass must still re-register and
-    // reclaim any late-materialized object for this attempt.
-    const identity = uploadIdentity(ticket);
-    this.endedUploadTickets.set(identity, { ...ticket, action: 'upload' });
+    // Persist the ended uploader's ticket identity to an independent recovery journal before touching the manifest:
+    // even if the compensation read fails, a peer forgets the manifest ticket, and THIS process restarts before its
+    // retry timer fires, the restarted instance reloads the journal and reclaims any late-materialized object.
+    await this.persistEndedUpload(ticket);
     let actual: StoredManifest;
     try {
       actual = await this.readManifest();
     } catch {
-      // Durable state is unknown: never delete; keep the ticket for retry and preserve the original failure.
+      // Durable state is unknown: never delete; keep the durable journal for retry/restart and preserve the original failure.
       this.scheduleCleanupBackoff();
       throw original;
     }
     const committed = actual.releases.find((item) =>
       item.id === ticket.id && item.objectKey === ticket.objectKey && item.sha256 === ticket.sha256);
     if (committed) {
-      this.endedUploadTickets.delete(identity);
+      await this.clearEndedUpload(ticket);
       return committed;
     }
     try {
       const outcome = await this.guarded(packageScope(ticket.objectKey), async () => this.reclaimEndedUpload(ticket));
       if (outcome === 'deferred') this.scheduleCleanupRetry();
       else if (outcome === 'retry') this.scheduleCleanupBackoff();
-      // Terminal outcomes end in-process tracking: done = consumed/referenced, blocked = ticket retained in manifest for manual review.
-      else this.endedUploadTickets.delete(identity);
+      // Terminal outcomes clear both in-process and durable journal tracking: done = consumed/referenced, blocked = retained in manifest.
+      else await this.clearEndedUpload(ticket);
     } catch {
       // Cleanup storage or the fresh scope guard is temporarily unavailable. Even without the guard, re-register a forgotten
       // upload ticket through the manifest CAS so a later retry can still discover and remove any late-materialized object.
@@ -220,7 +253,7 @@ export abstract class ReleaseStorage extends StorageBackend {
       const committed = refreshed.releases.find((item) =>
         item.id === ticket.id && item.objectKey === ticket.objectKey && item.sha256 === ticket.sha256);
       if (committed) {
-        this.endedUploadTickets.delete(identity);
+        await this.clearEndedUpload(ticket);
         return committed;
       }
     } catch {
@@ -444,18 +477,31 @@ export abstract class ReleaseStorage extends StorageBackend {
     const snapshot = await this.readManifest();
     let needsRetry = false;
     let needsDeferred = false;
+    // Merge in-memory ended upload records with the durable recovery journal so restarts never orphan late uploads.
+    const pendingEnded = new Map<string, PackageCleanup>(this.endedUploadTickets);
+    try {
+      const durable = await this.listPendingUploadRecords();
+      for (const entry of durable) {
+        const parsed = parsePendingUploadTicket(entry.value);
+        if (!parsed) continue;
+        const identity = uploadIdentity(parsed);
+        if (!pendingEnded.has(identity)) pendingEnded.set(identity, parsed);
+      }
+    } catch {
+      needsRetry = true;
+    }
     /** 本轮清单快照已覆盖的补偿票据身份：这些票据直接走常规清理，不重复执行恢复登记 */
     const covered = new Set<string>();
     for (const ticket of snapshot.pendingPackages || []) {
       if (id && ticket.id !== id) continue;
       const identity = uploadIdentity(ticket);
       covered.add(identity);
-      const ended = this.endedUploadTickets.get(identity);
+      const ended = pendingEnded.get(identity);
       let outcome: CleanupOutcome | undefined;
       try {
         outcome = await this.guarded(packageScope(ticket.objectKey), async () => {
-          // If this ticket also belongs to an ended local upload, go through reclaimEndedUpload so a peer forgetting
-          // the ticket between the snapshot read and guard acquisition cannot cause cleanupTicket to return 'done' early.
+          // If this ticket also belongs to an ended upload (local or persisted pre-restart), go through reclaimEndedUpload
+          // so a peer forgetting the ticket between the snapshot read and guard acquisition cannot skip reclamation.
           return ended ? await this.reclaimEndedUpload(ended) : await this.cleanupTicket(ticket);
         }, true);
       } catch {
@@ -465,15 +511,14 @@ export abstract class ReleaseStorage extends StorageBackend {
       }
       if (outcome === undefined || outcome === 'deferred') needsDeferred = true;
       else if (outcome === 'retry') needsRetry = true;
-      // Terminal outcomes end in-process compensation tracking; retry/deferred keep the identity queued for the next pass.
+      // Terminal outcomes clear both in-process and durable journal tracking; retry/deferred keep it queued.
       if (ended && (outcome === 'done' || outcome === 'blocked')) {
-        this.endedUploadTickets.delete(identity);
+        await this.clearEndedUpload(ended);
       }
     }
-    // Recovery pass for ended uploads whose persisted ticket is no longer in the manifest snapshot (e.g. the peer's
-    // orphan grace forgot it while the compensation read was failing). Re-register the original ticket unless the object
-    // is referenced/owned elsewhere, then let cleanupTicket re-verify references and digest before any deletion.
-    for (const ticket of [...this.endedUploadTickets.values()]) {
+    // Recovery pass for ended uploads (in-memory or recovered from durable journal after restart) whose manifest ticket
+    // was forgotten after grace elapsed. Re-register via CAS unless referenced/owned elsewhere, then verify & reclaim.
+    for (const ticket of [...pendingEnded.values()]) {
       if (id && ticket.id !== id) continue;
       const identity = uploadIdentity(ticket);
       if (covered.has(identity)) continue;
@@ -483,13 +528,13 @@ export abstract class ReleaseStorage extends StorageBackend {
           return await this.reclaimEndedUpload(ticket);
         }, true);
       } catch {
-        // Scope guard acquisition or release failed transiently; keep the identity queued and retry with backoff.
+        // Scope guard acquisition or release failed transiently; keep the journal queued and retry with backoff.
         needsRetry = true;
         continue;
       }
       if (outcome === undefined || outcome === 'deferred') needsDeferred = true;
       else if (outcome === 'retry') needsRetry = true;
-      else this.endedUploadTickets.delete(identity);
+      else await this.clearEndedUpload(ticket);
     }
     if (needsRetry) {
       this.scheduleCleanupBackoff();

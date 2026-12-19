@@ -2779,21 +2779,44 @@ class ChatViewModel @JvmOverloads internal constructor(
         }
     }
 
-    /** 生成当前会话的跨窗口记忆接力提示词文本（Handoff Prompt）。 */
+    /** 生成当前会话的跨窗口记忆接力提示词文本（Handoff Prompt，调用方在 IO 线程或挂起入口使用以避免阻塞主线程）。 */
     fun buildHandoffText(sessionId: String): String? {
         val session = loadedSessionById(sessionId) ?: return null
-        return ContextCompaction.buildHandoffPrompt(
-            title = session.title,
-            visibleMessages = session.visibleMessages(),
-            compactions = session.compactions,
-            readRuleText = { file -> attachmentStore.readTextForCompaction(file, 16_000) },
-        )
+        return buildHandoffTextFromSnapshot(session.title, session.visibleMessages(), session.compactions)
     }
 
-    /** 将指定会话的记忆摘要接力至新对话（若原会话属于某创作项目分组则自动在同一项目下新建接力会话，且绝不覆盖已有新草稿）。 */
+    private fun buildHandoffTextFromSnapshot(
+        title: String,
+        visibleMessages: List<ChatMessage>,
+        compactions: List<CompactionSpan>?,
+    ): String = ContextCompaction.buildHandoffPrompt(
+        title = title,
+        visibleMessages = visibleMessages,
+        compactions = compactions,
+        readRuleText = { file -> attachmentStore.readTextForCompaction(file, 16_000) },
+    )
+
+    /** 异步在 IO 线程读取规则附件并构造接力文本，完成后在主线程回调（不阻塞 UI 帧）。 */
+    fun buildHandoffTextAsync(sessionId: String, onReady: (String?) -> Unit) {
+        val session = loadedSessionById(sessionId) ?: run {
+            onReady(null)
+            return
+        }
+        val title = session.title
+        val visible = session.visibleMessages()
+        val compactions = session.compactions
+        viewModelScope.launch {
+            val prompt = withContext(Dispatchers.IO) {
+                buildHandoffTextFromSnapshot(title, visible, compactions)
+            }
+            onReady(prompt.takeIf { it.isNotBlank() })
+        }
+    }
+
+    /** 将指定会话的记忆摘要接力至新对话（IO 线程读规则原件后在主线程重校验状态并创建新对话，绝不阻塞 UI 也不覆盖已有草稿）。 */
     fun handoffToNewChat(sessionId: String) {
         if (historyMutationBusy() || !requireStudioBindings()) return
-        val prompt = buildHandoffText(sessionId) ?: return
+        val session = loadedSessionById(sessionId) ?: return
         val binding = _creationStudioState.value.bindingsBySessionId[sessionId]
         val groupId = binding?.takeIf { it.mode == SessionRoleMode.CREATION_SESSION }?.groupId
         val draftKey = DraftReads.key(null, binding?.takeIf { groupId != null })
@@ -2803,15 +2826,39 @@ class ChatViewModel @JvmOverloads internal constructor(
             showToast("新对话已有未发送的草稿，请先保存或发送后再接力")
             return
         }
-        if (groupId != null) {
-            if (_creationStudioState.value.groupById(groupId) == null) {
-                showToast("原项目不存在，未创建接力对话")
-                return
+        if (groupId != null && _creationStudioState.value.groupById(groupId) == null) {
+            showToast("原项目不存在，未创建接力对话")
+            return
+        }
+        val title = session.title
+        val visible = session.visibleMessages()
+        val compactions = session.compactions
+        viewModelScope.launch {
+            val prompt = withContext(Dispatchers.IO) {
+                buildHandoffTextFromSnapshot(title, visible, compactions)
             }
-            startNewCreationSession(groupId)
-        } else newChat(silentIfAlreadyNew = true)
-        updateComposerText(prompt)
-        showToast(L10n.t("handoffNewChatToast", _uiState.value.settings.locale))
+            if (prompt.isBlank()) return@launch
+            if (historyMutationBusy() || !requireStudioBindings()) return@launch
+            val currentBinding = _creationStudioState.value.bindingsBySessionId[sessionId]
+            val currentGroupId = currentBinding?.takeIf { it.mode == SessionRoleMode.CREATION_SESSION }?.groupId
+            val currentDraftKey = DraftReads.key(null, currentBinding?.takeIf { currentGroupId != null })
+            if (!draftTextBySession[currentDraftKey].isNullOrEmpty() ||
+                !draftFilesBySession[currentDraftKey].isNullOrEmpty() ||
+                draftReads.pending(currentDraftKey) > 0
+            ) {
+                showToast("新对话已有未发送的草稿，请先保存或发送后再接力")
+                return@launch
+            }
+            if (currentGroupId != null) {
+                if (_creationStudioState.value.groupById(currentGroupId) == null) {
+                    showToast("原项目不存在，未创建接力对话")
+                    return@launch
+                }
+                startNewCreationSession(currentGroupId)
+            } else newChat(silentIfAlreadyNew = true)
+            updateComposerText(prompt)
+            showToast(L10n.t("handoffNewChatToast", _uiState.value.settings.locale))
+        }
     }
 
     // MARK: - Session Management & Drawer Search

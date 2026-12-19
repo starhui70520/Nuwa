@@ -1,12 +1,25 @@
 package com.rankchord.nuwa.nativeapp.network
 
+import android.content.ContextWrapper
 import com.rankchord.nuwa.nativeapp.model.ApiProtocol
 import com.rankchord.nuwa.nativeapp.model.AppLocale
 import com.rankchord.nuwa.nativeapp.model.ChatMessage
+import com.rankchord.nuwa.nativeapp.model.CompactionSource
+import com.rankchord.nuwa.nativeapp.model.CompactionSpan
+import com.rankchord.nuwa.nativeapp.model.FileAttachment
 import com.rankchord.nuwa.nativeapp.model.ReplyBlock
 import com.rankchord.nuwa.nativeapp.model.ReplyStatus
 import com.rankchord.nuwa.nativeapp.model.ServerToolUseInfo
 import com.rankchord.nuwa.nativeapp.model.WebFetchResultInfo
+import com.rankchord.nuwa.nativeapp.service.AttachmentStore
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.runBlocking
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
+import okio.Buffer
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -14,7 +27,9 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayInputStream
 import java.io.EOFException
+import java.io.File
 import java.io.IOException
+import java.nio.file.Files
 import java.net.SocketException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
@@ -351,5 +366,134 @@ class AiStreamClientTest {
             errorMessage = preMsg,
         )
         assertFalse(emptyErrorMsg.canContinueReply)
+    }
+
+    /**
+     * 最终请求报文级验证（OpenAI / Anthropic 代理 / Gemini 三协议）：
+     * 当历史尾部重发了规则文档（`writing-rules.txt`），但当前轮携带的大文档在逆序预算分配中耗尽 320K 字符内联上限、
+     * 导致尾部规则文档在网络组装阶段被跳过或截断时，实际发往 OkHttp 的最终序列化 JSON 请求体中必须包含顶部
+     * `<context_memory title="全局规则与设定原文锚定">` 原文锚定，确保规则不会在最终消息体里丢失。
+     */
+    @Test
+    fun postBudgetWirePayloadRestoresDroppedTailRuleAcrossAllThreeProtocols() = runBlocking {
+        val tempRoot = Files.createTempDirectory("nuwa-wire-rule-test").toFile()
+        try {
+            val fakeContext = object : ContextWrapper(null) {
+                override fun getFilesDir(): File = tempRoot
+                override fun getCacheDir(): File = tempRoot
+            }
+            val store = AttachmentStore(fakeContext)
+            val ruleMarker = "STRICT_WIRE_RULE_TOKEN_98765_禁止出现现代网络用语"
+            val ruleText = "写作规则说明：\n" + "请严格遵守历史设定与语气约束。\n".repeat(160) + "终条铁律：$ruleMarker\n"
+            val ruleFile = File(store.filesDirectory, "rule_v1.txt").apply { writeText(ruleText, Charsets.UTF_8) }
+            val bigTextA = "A".repeat(159_500)
+            val bigFileA = File(store.filesDirectory, "big_a.txt").apply { writeText(bigTextA, Charsets.UTF_8) }
+            val bigTextB = "B".repeat(159_500)
+            val bigFileB = File(store.filesDirectory, "big_b.txt").apply { writeText(bigTextB, Charsets.UTF_8) }
+
+            val ruleCompacted = FileAttachment(
+                id = "rule-r1", name = "writing-rules.txt", size = ruleFile.length(),
+                isImage = false, mimeType = "text/plain", localFileName = ruleFile.name,
+            )
+            val ruleTail = ruleCompacted.copy(id = "rule-r3")
+            val bigAttA = FileAttachment(
+                id = "big-a", name = "novel-part-1.txt", size = bigFileA.length(),
+                isImage = false, mimeType = "text/plain", localFileName = bigFileA.name,
+            )
+            val bigAttB = FileAttachment(
+                id = "big-b", name = "novel-part-2.txt", size = bigFileB.length(),
+                isImage = false, mimeType = "text/plain", localFileName = bigFileB.name,
+            )
+
+            val history = listOf(
+                ChatMessage(id = "u1", role = "user", content = "先记住规则", files = listOf(ruleCompacted), selectedChildId = "a1"),
+                ChatMessage(id = "a1", parentId = "u1", role = "assistant", content = "已记住", status = ReplyStatus.DONE, selectedChildId = "u2"),
+                ChatMessage(id = "u2", parentId = "a1", role = "user", content = "继续", selectedChildId = "a2"),
+                ChatMessage(id = "a2", parentId = "u2", role = "assistant", content = "正文第二段", status = ReplyStatus.DONE, selectedChildId = "u3"),
+                ChatMessage(id = "u3", parentId = "a2", role = "user", content = "尾部重发规则", files = listOf(ruleTail), selectedChildId = "a3"),
+                ChatMessage(id = "a3", parentId = "u3", role = "assistant", content = "收到规则", status = ReplyStatus.DONE),
+            )
+            val compactions = listOf(
+                CompactionSpan(
+                    id = "sp-1", startMessageId = "u1", endMessageId = "a2", coveredRounds = 2,
+                    originalTokensEstimate = 1200, summaryTokensEstimate = 80,
+                    title = "前两轮记忆", summary = "摘要正文",
+                    docTypes = mapOf("rule-r1" to "rule_or_persona"),
+                    createdAt = 1L, updatedAt = 2L, source = CompactionSource.MANUAL,
+                ),
+            )
+            val currentQuestion = ChatMessage(
+                id = "u4", parentId = "a3", role = "user",
+                content = "结合两个大文档继续写下一幕",
+                files = listOf(bigAttA, bigAttB),
+            )
+
+            fun runAndCaptureWireBody(protocol: ApiProtocol, baseUrl: String, ssePayload: String): String {
+                var captured = ""
+                val client = AiStreamClient(store) {
+                    OkHttpClient.Builder()
+                        .addInterceptor { chain ->
+                            val req = chain.request()
+                            val buf = Buffer()
+                            req.body?.writeTo(buf)
+                            captured = buf.readUtf8()
+                            Response.Builder()
+                                .request(req)
+                                .protocol(Protocol.HTTP_1_1)
+                                .code(200)
+                                .message("OK")
+                                .header("Content-Type", "text/event-stream")
+                                .body(ssePayload.toResponseBody("text/event-stream".toMediaType()))
+                                .build()
+                        }
+                        .build()
+                }
+                runBlocking {
+                    client.streamChat(
+                        StreamChatParams(
+                            protocol = protocol,
+                            baseUrl = baseUrl,
+                            secret = "sk-test-wire",
+                            useAccount = false,
+                            model = "test-model",
+                            systemPrompt = "",
+                            history = history,
+                            compactions = compactions,
+                            question = currentQuestion,
+                            openAIForceInlineFallback = true,
+                        ),
+                    ).collect()
+                }
+                return captured
+            }
+
+            val openAiWire = runAndCaptureWireBody(
+                ApiProtocol.OPENAI,
+                "https://proxy.example.com/v1",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+            )
+            assertTrue("OpenAI wire JSON must re-anchor dropped tail rule", openAiWire.contains(ruleMarker))
+            assertTrue("OpenAI wire JSON must include top rule-anchor tag", openAiWire.contains("全局规则与设定原文锚定"))
+
+            val anthropicWire = runAndCaptureWireBody(
+                ApiProtocol.ANTHROPIC,
+                "https://proxy.example.com",
+                "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10}}}\n\n" +
+                    "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n" +
+                    "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+            )
+            assertTrue("Anthropic proxy wire JSON must re-anchor dropped tail rule", anthropicWire.contains(ruleMarker))
+            assertTrue("Anthropic proxy wire JSON must include top rule-anchor tag", anthropicWire.contains("全局规则与设定原文锚定"))
+
+            val geminiWire = runAndCaptureWireBody(
+                ApiProtocol.GEMINI,
+                "https://generativelanguage.googleapis.com",
+                "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}]}\n\n",
+            )
+            assertTrue("Gemini wire JSON must re-anchor dropped tail rule", geminiWire.contains(ruleMarker))
+            assertTrue("Gemini wire JSON must include top rule-anchor tag", geminiWire.contains("全局规则与设定原文锚定"))
+        } finally {
+            tempRoot.deleteRecursively()
+        }
     }
 }

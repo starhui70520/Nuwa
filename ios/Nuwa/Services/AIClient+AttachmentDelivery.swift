@@ -33,9 +33,9 @@ extension AIClient {
 
     static let anthropicProxyFilesUnsupportedReason = "当前 Anthropic 兼容代理不支持文件上传接口，仅支持图片、PDF 及 200KB 以内纯文本"
 
-    /// 判断非图片文档是否可在标准第三方 Anthropic 兼容代理下走内联投递（≤200KB 纯文本或 ≤20MiB PDF）。
+    /// 判断非图片文档是否可在标准第三方 Anthropic 兼容代理下走内联投递（≤200KB 可解码纯文本或 ≤20MiB PDF）。
     static func canInlineAnthropicProxyDocument(_ file: FileAttachment) -> Bool {
-        if canInlineTextFile(name: file.name, size: file.size) { return true }
+        if canReadInlineTextFile(for: file) { return true }
         let mime = file.mimeType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let isPDF = mime == "application/pdf" || (file.name as NSString).pathExtension.lowercased() == "pdf"
         return isPDF && file.size > 0 && file.size <= maxOpenAIInlineImageBytes
@@ -43,7 +43,7 @@ extension AIClient {
 
     /// 判断附件在当前请求上下文下是否可直接本地内联就绪（无需调用 `/files` 预上传）。
     /// - Gemini 原生协议：所有附件走 `inlineData` / 纯文本直传；
-    /// - 标准第三方 Anthropic 代理：图片、≤20MiB PDF 及 ≤200KB 纯文本走本地内联；
+    /// - 标准第三方 Anthropic 代理：图片、≤20MiB PDF 及 ≤200KB 可解码纯文本走本地内联；
     /// - OpenAI 兼容协议：已确认不支持 `/files` 的可内联附件或未知端点的图片走本地内联。
     static func shouldPrepareAttachmentLocally(_ file: FileAttachment, in context: AttachmentRequestContext) -> Bool {
         if context.isGemini { return true }
@@ -53,16 +53,20 @@ extension AIClient {
         if context.isOpenAI {
             let cap = openAIFileCapability(for: context.baseURL)
             if cap == .unsupported {
-                return file.isImage || canInlineTextFile(name: file.name, size: file.size)
+                return file.isImage || canReadInlineTextFile(for: file)
             }
             return cap == .unknown && file.isImage
         }
         return false
     }
 
-    /// 将本地图片归一化后编码为标准 Anthropic `source: { type: "base64", media_type, data }` 内联内容块（单图上限 20 MiB）。
-    private static func buildAnthropicInlineImageBlock(for file: FileAttachment) -> [String: Any]? {
+    /// 将本地图片归一化后编码为标准 Anthropic `source: { type: "base64", media_type, data }` 内联内容块（在 Base64 编码前校验剩余字节预算）。
+    private static func buildAnthropicInlineImageBlock(
+        for file: FileAttachment,
+        maxBytes: Int = maxOpenAIInlineImageBytes
+    ) -> (block: [String: Any], rawBytes: Int)? {
         guard file.isImage,
+              maxBytes > 0,
               let url = AttachmentStore.localURL(for: file)
         else { return nil }
         return autoreleasepool {
@@ -70,11 +74,12 @@ extension AIClient {
                   !rawData.isEmpty
             else { return nil }
             let normalized = AttachmentStore.normalizeImageForUpload(data: rawData, fileName: file.name)
-            guard !normalized.data.isEmpty, normalized.data.count <= maxOpenAIInlineImageBytes else {
+            let limit = min(maxOpenAIInlineImageBytes, maxBytes)
+            guard !normalized.data.isEmpty, normalized.data.count <= limit else {
                 return nil
             }
             let mime = normalized.mimeType.isEmpty ? "image/jpeg" : normalized.mimeType
-            return [
+            let block: [String: Any] = [
                 "type": "image",
                 "source": [
                     "type": "base64",
@@ -82,21 +87,26 @@ extension AIClient {
                     "data": normalized.data.base64EncodedString(),
                 ],
             ]
+            return (block, normalized.data.count)
         }
     }
 
-    /// 将本地 PDF 文档编码为标准 Anthropic `document`（`source: { type: "base64", media_type: "application/pdf", data }`）块。
-    private static func buildAnthropicInlinePDFBlock(for file: FileAttachment) -> [String: Any]? {
+    /// 将本地 PDF 文档编码为标准 Anthropic `document`（`source: { type: "base64", media_type: "application/pdf", data }`）块（在 Base64 编码前按整次请求剩余字节预算校验）。
+    private static func buildAnthropicInlinePDFBlock(
+        for file: FileAttachment,
+        maxBytes: Int = maxOpenAIInlineImageBytes
+    ) -> (block: [String: Any], rawBytes: Int)? {
         let mime = file.mimeType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let isPDF = mime == "application/pdf" || (file.name as NSString).pathExtension.lowercased() == "pdf"
-        guard !file.isImage, isPDF, let url = AttachmentStore.localURL(for: file) else { return nil }
+        guard !file.isImage, isPDF, maxBytes > 0, let url = AttachmentStore.localURL(for: file) else { return nil }
+        let limit = min(maxOpenAIInlineImageBytes, maxBytes)
         return autoreleasepool {
             guard let rawData = try? AttachmentPolicy.standard.read(
-                url, name: file.name, isImage: false, tighterLimit: maxOpenAIInlineImageBytes
-            ), !rawData.isEmpty, rawData.count <= maxOpenAIInlineImageBytes else {
+                url, name: file.name, isImage: false, tighterLimit: limit
+            ), !rawData.isEmpty, rawData.count <= limit else {
                 return nil
             }
-            return [
+            let block: [String: Any] = [
                 "type": "document",
                 "source": [
                     "type": "base64",
@@ -104,6 +114,7 @@ extension AIClient {
                     "data": rawData.base64EncodedString(),
                 ],
             ]
+            return (block, rawData.count)
         }
     }
 
@@ -184,6 +195,7 @@ extension AIClient {
     ) throws -> ([String: Any], Bool) {
         var images = 0
         var inlineImages = 0
+        var remainingInlineBytes = maxOpenAIInlineImageBytes
         for file in question.files {
             if file.isImage {
                 images += 1
@@ -195,9 +207,10 @@ extension AIClient {
                     guard inlineImages <= maxOpenAIInlineImages else {
                         throw AttachmentDeliveryError(fileName: file.name, reason: "本轮可内联的图片数量已达上限")
                     }
-                    guard buildAnthropicInlineImageBlock(for: file) != nil else {
-                        throw AttachmentDeliveryError(fileName: file.name, reason: "图片原件不可用或处理后超过 20 MiB，请重新选择")
+                    guard let encoded = buildAnthropicInlineImageBlock(for: file, maxBytes: remainingInlineBytes) else {
+                        throw AttachmentDeliveryError(fileName: file.name, reason: "图片原件不可用或本轮内联附件总大小超过 20 MiB，请重新选择")
                     }
+                    remainingInlineBytes -= encoded.rawBytes
                     continue
                 }
             }
@@ -205,13 +218,23 @@ extension AIClient {
                 continue
             }
             if allowInlineFallback, !file.isImage {
-                if readInlineTextFile(for: file) != nil || buildAnthropicInlinePDFBlock(for: file) != nil {
+                if readInlineTextFile(for: file) != nil {
+                    continue
+                }
+                let mime = file.mimeType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let isPDF = mime == "application/pdf" || (file.name as NSString).pathExtension.lowercased() == "pdf"
+                if isPDF {
+                    guard let pdf = buildAnthropicInlinePDFBlock(for: file, maxBytes: remainingInlineBytes) else {
+                        throw AttachmentDeliveryError(fileName: file.name, reason: "PDF 原件不可用或本轮内联附件总大小超过 20 MiB，请减少附件或分批发送")
+                    }
+                    remainingInlineBytes -= pdf.rawBytes
                     continue
                 }
             }
             throw AttachmentDeliveryError(fileName: file.name, reason: "没有当前渠道可用的文件引用，请重新选择")
         }
         var inlineBudget = maxOpenAIInlineImages
+        var payloadBytesBudget = maxOpenAIInlineImageBytes
         guard let turn = buildAnthropicUserTurnDetails(
             question,
             rejectedFileIds: [],
@@ -219,6 +242,7 @@ extension AIClient {
             projectedIndex: 0,
             allowInlineFallback: allowInlineFallback,
             inlineImageBudget: &inlineBudget,
+            inlinePayloadBytesBudget: &payloadBytesBudget,
             isCurrentTurn: true
         ) else {
             throw AIClientError.decodingError
@@ -232,6 +256,7 @@ extension AIClient {
         let images: [Int: StreamImageSelection.Position]
         let wireSlots: [Int: HistoryImageRejection.WireImageSlot]
         let deliveredCount: Int
+        let deliveredFileIds: Set<String>
     }
 
     struct GeminiUserTurnDetails {
@@ -269,12 +294,36 @@ extension AIClient {
         inlineImageBudget: inout Int,
         isCurrentTurn: Bool = false
     ) -> AnthropicUserTurnDetails? {
+        var bytesBudget = maxOpenAIInlineImageBytes
+        return buildAnthropicUserTurnDetails(
+            message,
+            rejectedFileIds: rejectedFileIds,
+            currentScope: currentScope,
+            projectedIndex: projectedIndex,
+            allowInlineFallback: allowInlineFallback,
+            inlineImageBudget: &inlineImageBudget,
+            inlinePayloadBytesBudget: &bytesBudget,
+            isCurrentTurn: isCurrentTurn
+        )
+    }
+
+    static func buildAnthropicUserTurnDetails(
+        _ message: ChatMessage,
+        rejectedFileIds: Set<String>,
+        currentScope: String,
+        projectedIndex: Int = 0,
+        allowInlineFallback: Bool,
+        inlineImageBudget: inout Int,
+        inlinePayloadBytesBudget: inout Int,
+        isCurrentTurn: Bool = false
+    ) -> AnthropicUserTurnDetails? {
         var positions = [Int: StreamImageSelection.Position]()
         var wireSlots = [Int: HistoryImageRejection.WireImageSlot]()
         var blocks = [[String: Any]]()
         var inlineTextParts = [String]()
         var usedFileReference = false
         var deliveredCount = 0
+        var deliveredFileIds = Set<String>()
         var hasRejectedImage = false
 
         for (offset, file) in message.files.enumerated() {
@@ -289,13 +338,16 @@ extension AIClient {
                     continue
                 }
                 if allowInlineFallback, AttachmentStore.localURL(for: file) != nil {
-                    if inlineImageBudget > 0, let inlineBlock = buildAnthropicInlineImageBlock(for: file) {
+                    if inlineImageBudget > 0, inlinePayloadBytesBudget > 0,
+                       let encoded = buildAnthropicInlineImageBlock(for: file, maxBytes: inlinePayloadBytesBudget) {
                         let blockIdx = blocks.count
                         positions[blockIdx] = .init(item: projectedIndex, offset: offset, id: file.id)
                         wireSlots[blockIdx] = .init(rejectionKey: file.id, fileName: file.name, isCurrentTurn: isCurrentTurn)
-                        blocks.append(inlineBlock)
+                        blocks.append(encoded.block)
                         inlineImageBudget -= 1
+                        inlinePayloadBytesBudget -= encoded.rawBytes
                         deliveredCount += 1
+                        deliveredFileIds.insert(file.id)
                     }
                     continue
                 }
@@ -309,6 +361,7 @@ extension AIClient {
                     ])
                     usedFileReference = true
                     deliveredCount += 1
+                    deliveredFileIds.insert(file.id)
                 }
                 continue
             }
@@ -320,17 +373,22 @@ extension AIClient {
                 ])
                 usedFileReference = true
                 deliveredCount += 1
+                deliveredFileIds.insert(file.id)
                 continue
             }
             if allowInlineFallback {
                 if let inlineText = readInlineTextFile(for: file) {
                     inlineTextParts.append(inlineText)
                     deliveredCount += 1
+                    deliveredFileIds.insert(file.id)
                     continue
                 }
-                if let pdfBlock = buildAnthropicInlinePDFBlock(for: file) {
-                    blocks.append(pdfBlock)
+                if inlinePayloadBytesBudget > 0,
+                   let pdf = buildAnthropicInlinePDFBlock(for: file, maxBytes: inlinePayloadBytesBudget) {
+                    blocks.append(pdf.block)
+                    inlinePayloadBytesBudget -= pdf.rawBytes
                     deliveredCount += 1
+                    deliveredFileIds.insert(file.id)
                     continue
                 }
             }
@@ -350,7 +408,8 @@ extension AIClient {
                 hasFile: false,
                 images: [:],
                 wireSlots: [:],
-                deliveredCount: deliveredCount
+                deliveredCount: deliveredCount,
+                deliveredFileIds: deliveredFileIds
             )
         }
         if !combinedText.isEmpty {
@@ -361,7 +420,8 @@ extension AIClient {
             hasFile: usedFileReference,
             images: positions,
             wireSlots: wireSlots,
-            deliveredCount: deliveredCount
+            deliveredCount: deliveredCount,
+            deliveredFileIds: deliveredFileIds
         )
     }
 
@@ -409,7 +469,8 @@ extension AIClient {
         totalImageBudget: inout Int,
         inlineImageBudget: inout Int,
         historyImages: StreamImageSelection.Turn? = nil,
-        onHistoryOmitted: ((Int) -> Void)? = nil
+        onHistoryOmitted: ((Int) -> Void)? = nil,
+        onDeliveredFile: ((String) -> Void)? = nil
     ) throws -> (content: Any?, usedFileBlock: Bool, imageSlots: [Int: HistoryImageRejection.WireImageSlot]) {
         var mediaParts: [[String: Any]] = []
         var imageSlots: [Int: HistoryImageRejection.WireImageSlot] = [:]
@@ -470,11 +531,13 @@ extension AIClient {
                isServerIdUsable(sid, scope: file.serverIdScope, currentScope: currentScope) {
                 mediaParts.append(makeOpenAIFilePart(fileId: sid, style: fileBlockStyle))
                 usedFileBlock = true
+                onDeliveredFile?(file.id)
                 continue
             }
 
             if let inlineText = readInlineTextFile(for: file) {
                 inlineTextParts.append(inlineText)
+                onDeliveredFile?(file.id)
                 continue
             }
             if isHistory {

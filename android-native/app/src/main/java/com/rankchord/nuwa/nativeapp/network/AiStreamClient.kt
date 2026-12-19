@@ -415,10 +415,14 @@ class AiStreamClient internal constructor(
         val useInlineProxyAttachments = wireMode == AnthropicWireMode.STANDARD_PROXY && inlineVision == null
         val url = resolveAnthropicEndpoint(params.baseUrl, params.useAccount, "messages", isRankAi)
 
+        val anthropicRuleTextCache = HashMap<String, String?>()
+        val cachedAnthropicRuleText: (FileAttachment) -> String? = { file ->
+            anthropicRuleTextCache.getOrPut(file.id) { attachmentStore?.readTextForCompaction(file, 16_000) }
+        }
         val projected = ContextCompaction.projectContextItems(
             params.history,
             params.compactions,
-            readRuleText = { file -> attachmentStore?.readTextForCompaction(file, 16_000) },
+            readRuleText = cachedAnthropicRuleText,
         ) { file ->
             attachmentStore?.localFile(file)?.length()
         }
@@ -469,6 +473,7 @@ class AiStreamClient internal constructor(
             var inlineBytes = inlineImageBudgetBytes()
             var inlineTextBudgetChars = MAX_TOTAL_OPENAI_INLINE_TEXT_CHARS
             val builtUserContents = arrayOfNulls<Any>(userTurns.size)
+            val fullyDeliveredFileIds = HashSet<String>()
 
             for (idx in userTurns.indices.reversed()) {
                 val turn = userTurns[idx]
@@ -513,6 +518,7 @@ class AiStreamClient internal constructor(
                             .put("source", JSONObject().put("type", "base64").put("media_type", "application/pdf").put("data", encoded.second))
                         blocks.put(trace.bind(block, f, current, reference = false))
                         inlineBytes -= (encoded.second.length / 4) * 3
+                        fullyDeliveredFileIds.add(f.id)
                     } else {
                         val perFileBytes = minOf(AttachmentStore.MAX_INLINE_TEXT_FILE_BYTES, inlineTextBudgetChars.toLong() * 2L)
                         val inlined = if (AttachmentPolicy.inlineTextReadAllowed(
@@ -525,9 +531,12 @@ class AiStreamClient internal constructor(
                             if (!current) trace.omittedHistory()
                             continue
                         }
+                        val wasTruncated = inlined.length > inlineTextBudgetChars ||
+                            inlined.substringBefore('>').contains(" truncated=\"true\"")
                         val clamped = if (inlined.length > inlineTextBudgetChars) {
                             inlined.take(inlineTextBudgetChars) + "\n...[已达单次内联上限]"
                         } else inlined
+                        if (!wasTruncated) fullyDeliveredFileIds.add(f.id)
                         inlineTextBudgetChars = (inlineTextBudgetChars - clamped.length).coerceAtLeast(0)
                         if (extraText.isNotEmpty()) extraText.append("\n\n")
                         extraText.append(clamped)
@@ -549,6 +558,24 @@ class AiStreamClient internal constructor(
                     builtUserContents[idx] = blocks
                 } else {
                     builtUserContents[idx] = combinedText.ifBlank { "[附件未发送]" }
+                }
+            }
+
+            if (params.compactions?.any { it.disabled != true } == true) {
+                val postBudgetAnchor = ContextCompaction.buildAnchoredRuleSpan(
+                    visibleMessages = params.history,
+                    compactions = params.compactions,
+                    readRuleText = cachedAnthropicRuleText,
+                    isTailFileDelivered = { it.id in fullyDeliveredFileIds },
+                )
+                if (postBudgetAnchor != null) {
+                    val (anchorUser, anchorAssistant) = ContextCompaction.toCompactionMessagePair(postBudgetAnchor)
+                    if (userTurns.firstOrNull()?.span?.id?.startsWith("rule-anchor-") == true) {
+                        builtUserContents[0] = anchorUser
+                    } else {
+                        rawMessages.add(JSONObject().put("role", "user").put("content", anchorUser))
+                        rawMessages.add(JSONObject().put("role", "assistant").put("content", anchorAssistant))
+                    }
                 }
             }
 
@@ -591,11 +618,30 @@ class AiStreamClient internal constructor(
                     is ProjectedContextItem.Round -> referenceParts(trace.historyFiles(item), current = false, carried = false)
                 }
             }.asReversed()
+            val refDeliveredFileIds = HashSet<String>()
+            currentFiles.forEach { refDeliveredFileIds.add(it.id) }
+            selected.forEach { list -> list.forEach { refDeliveredFileIds.add(it.id) } }
+            val refPostAnchor = if (params.compactions?.any { it.disabled != true } == true) {
+                ContextCompaction.buildAnchoredRuleSpan(
+                    visibleMessages = params.history,
+                    compactions = params.compactions,
+                    readRuleText = cachedAnthropicRuleText,
+                    isTailFileDelivered = { it.id in refDeliveredFileIds },
+                )
+            } else null
+            val hasTopAnchorItem = (projected.firstOrNull() as? ProjectedContextItem.Compaction)
+                ?.span?.id?.startsWith("rule-anchor-") == true
+            if (refPostAnchor != null && !hasTopAnchorItem) {
+                val (anchorUser, anchorAssistant) = ContextCompaction.toCompactionMessagePair(refPostAnchor)
+                rawMessages.add(JSONObject().put("role", "user").put("content", anchorUser))
+                rawMessages.add(JSONObject().put("role", "assistant").put("content", anchorAssistant))
+            }
             for ((index, item) in projected.withIndex()) {
                 val files = selected[index]
                 when (item) {
                     is ProjectedContextItem.Compaction -> {
-                        val (uText, aText) = ContextCompaction.toCompactionMessagePair(item.span, files)
+                        val effectiveSpan = if (index == 0 && hasTopAnchorItem && refPostAnchor != null) refPostAnchor else item.span
+                        val (uText, aText) = ContextCompaction.toCompactionMessagePair(effectiveSpan, files)
                         if (files.isNotEmpty()) {
                             val (uContent, usedFile) = buildAnthropicUserContent(files, uText, trace, false)
                             if (usedFile) hasFileBlocks = true
@@ -741,10 +787,14 @@ class AiStreamClient internal constructor(
         val searchMode = params.openAISearchModeOverride ?: openAISearchModeFor(params.baseUrl, params.model)
         val includeThinking = params.openAIIncludeThinkingOverride ?: shouldIncludeOpenAIThinking(params.baseUrl)
 
+        val openAIRuleTextCache = HashMap<String, String?>()
+        val cachedOpenAIRuleText: (FileAttachment) -> String? = { file ->
+            openAIRuleTextCache.getOrPut(file.id) { attachmentStore?.readTextForCompaction(file, 16_000) }
+        }
         val projected = ContextCompaction.projectContextItems(
             params.history,
             params.compactions,
-            readRuleText = { file -> attachmentStore?.readTextForCompaction(file, 16_000) },
+            readRuleText = cachedOpenAIRuleText,
         ) { file ->
             attachmentStore?.localFile(file)?.length()
         }
@@ -793,6 +843,7 @@ class AiStreamClient internal constructor(
         val isRankAI = AttachmentPolicy.isRankAI(params.protocol, params.baseUrl, params.useAccount)
         var inlineBytes = inlineImageBudgetBytes()
         val builtTurnContents = arrayOfNulls<Any>(rawTurns.size)
+        val fullyDeliveredFileIds = HashSet<String>()
 
         for (idx in rawTurns.indices.reversed()) {
             val turn = rawTurns[idx]
@@ -818,6 +869,7 @@ class AiStreamClient internal constructor(
                 val oversizeVision = isRankAI && f.isImage && f.size > AttachmentPolicy.RANKAI_VISION_BYTES
                 if (allowFileBlocks && usableServerId && !oversizeVision) {
                     parts.put(trace.bind(makeOpenAIFilePart(f.serverId!!, fileStyle), f, current, reference = true))
+                    fullyDeliveredFileIds.add(f.id)
                 } else if (f.isImage) {
                     val dataUrl = if (inlineImgBudget > 0 && inlineBytes > 0) {
                         attachmentStore?.readImageAsDataUrl(f, minOf(inlineBytes, AttachmentStore.MAX_OPENAI_INLINE_IMAGE_BYTES))
@@ -842,9 +894,12 @@ class AiStreamClient internal constructor(
                         if (!current) trace.omittedHistory()
                         continue
                     }
+                    val wasTruncated = inlined.length > inlineTextBudgetChars ||
+                        inlined.substringBefore('>').contains(" truncated=\"true\"")
                     val clamped = if (inlined.length > inlineTextBudgetChars) {
                         inlined.take(inlineTextBudgetChars) + "\n...[已达单次内联上限]"
                     } else inlined
+                    if (!wasTruncated) fullyDeliveredFileIds.add(f.id)
                     inlineTextBudgetChars = (inlineTextBudgetChars - clamped.length).coerceAtLeast(0)
                     if (extraText.isNotEmpty()) extraText.append("\n\n")
                     extraText.append(clamped)
@@ -869,12 +924,34 @@ class AiStreamClient internal constructor(
             }
         }
 
+        var prependedAnchorPair: Pair<String, String>? = null
+        if (params.compactions?.any { it.disabled != true } == true) {
+            val postBudgetAnchor = ContextCompaction.buildAnchoredRuleSpan(
+                visibleMessages = params.history,
+                compactions = params.compactions,
+                readRuleText = cachedOpenAIRuleText,
+                isTailFileDelivered = { it.id in fullyDeliveredFileIds },
+            )
+            if (postBudgetAnchor != null) {
+                val pair = ContextCompaction.toCompactionMessagePair(postBudgetAnchor)
+                if (rawTurns.firstOrNull()?.span?.id?.startsWith("rule-anchor-") == true) {
+                    builtTurnContents[0] = pair.first
+                } else {
+                    prependedAnchorPair = pair
+                }
+            }
+        }
+
         val msgArray = JSONArray()
         val sys = params.systemPrompt.trim().ifEmpty {
             if (isDeepSeekHost(origin) || isRankAIHost(origin)) NuwaDefaults.DEFAULT_SYSTEM_PROMPT else ""
         }
         if (sys.isNotEmpty()) {
             msgArray.put(JSONObject().put("role", "system").put("content", sys))
+        }
+        if (prependedAnchorPair != null) {
+            msgArray.put(JSONObject().put("role", "user").put("content", prependedAnchorPair.first))
+            msgArray.put(JSONObject().put("role", "assistant").put("content", prependedAnchorPair.second))
         }
         for (idx in rawTurns.indices) {
             val msgObj = JSONObject()
@@ -1019,10 +1096,14 @@ class AiStreamClient internal constructor(
         includeSearch: Boolean,
         inlineVision: CharacterVisionImage?,
     ): JSONObject {
+        val geminiRuleTextCache = HashMap<String, String?>()
+        val cachedGeminiRuleText: (FileAttachment) -> String? = { file ->
+            geminiRuleTextCache.getOrPut(file.id) { attachmentStore?.readTextForCompaction(file, 16_000) }
+        }
         val projected = ContextCompaction.projectContextItems(
             params.history,
             params.compactions,
-            readRuleText = { file -> attachmentStore?.readTextForCompaction(file, 16_000) },
+            readRuleText = cachedGeminiRuleText,
         ) { file ->
             attachmentStore?.localFile(file)?.length()
         }
@@ -1060,6 +1141,7 @@ class AiStreamClient internal constructor(
         var remBytes = AttachmentStore.MAX_GEMINI_INLINE_FILE_BYTES
         var remText = MAX_TOTAL_OPENAI_INLINE_TEXT_CHARS
         val partsByTurn = arrayOfNulls<JSONArray>(rawTurns.size)
+        val fullyDeliveredFileIds = HashSet<String>()
         for (idx in rawTurns.indices.reversed()) {
             val t = rawTurns[idx]
             if (idx == currentIndex && inlineVision != null) {
@@ -1090,6 +1172,7 @@ class AiStreamClient internal constructor(
                     arr.put(trace.bind(block, f, current, reference = false))
                     remBytes -= length.toInt()
                     if (f.isImage) remImgs--
+                    fullyDeliveredFileIds.add(f.id)
                 } else {
                     val inline = if (AttachmentPolicy.inlineTextReadAllowed(
                             f, length, current, remText, AttachmentStore.MAX_INLINE_TEXT_FILE_BYTES,
@@ -1102,6 +1185,9 @@ class AiStreamClient internal constructor(
                     if (extra.isNotEmpty()) extra.append("\n\n")
                     extra.append(inline)
                     remText -= inline.length
+                    if (!inline.substringBefore('>').contains(" truncated=\"true\"")) {
+                        fullyDeliveredFileIds.add(f.id)
+                    }
                     trace.inlineText(f, current)
                 }
                 included.add(f)
@@ -1119,10 +1205,36 @@ class AiStreamClient internal constructor(
             partsByTurn[idx] = arr
         }
 
+        var prependedAnchorPair: Pair<String, String>? = null
+        if (params.compactions?.any { it.disabled != true } == true) {
+            val postBudgetAnchor = ContextCompaction.buildAnchoredRuleSpan(
+                visibleMessages = params.history,
+                compactions = params.compactions,
+                readRuleText = cachedGeminiRuleText,
+                isTailFileDelivered = { it.id in fullyDeliveredFileIds },
+            )
+            if (postBudgetAnchor != null) {
+                val pair = ContextCompaction.toCompactionMessagePair(postBudgetAnchor)
+                if (rawTurns.firstOrNull()?.span?.id?.startsWith("rule-anchor-") == true) {
+                    partsByTurn[0] = JSONArray().put(JSONObject().put("text", pair.first))
+                } else {
+                    prependedAnchorPair = pair
+                }
+            }
+        }
+
         // Merge adjacent same-role turns (Gemini rejects consecutive identical roles)
         val contents = JSONArray()
         var lastRole: String? = null
         var lastParts: JSONArray? = null
+        if (prependedAnchorPair != null) {
+            val uParts = JSONArray().put(JSONObject().put("text", prependedAnchorPair.first))
+            contents.put(JSONObject().put("role", "user").put("parts", uParts))
+            val mParts = JSONArray().put(JSONObject().put("text", prependedAnchorPair.second))
+            contents.put(JSONObject().put("role", "model").put("parts", mParts))
+            lastRole = "model"
+            lastParts = mParts
+        }
         for (idx in rawTurns.indices) {
             val role = rawTurns[idx].role
             val p = partsByTurn[idx] ?: continue

@@ -265,8 +265,11 @@ interface NativeReply {
   retrySnapshot?: NativeConversationMessage;
   /** 原位重试开始前会话的原 `updatedAt`，确保落盘保护快照保持重试前的精确时间戳。 */
   retryUpdatedAt?: number;
-  /** FL-42：原位重试前快照的旧 `CharacterInvocationRecord`；重试失败回滚正文时一并恢复，成功后由新记录替代。 */
+  /** FL-42：原位重试前快照的旧 `CharacterInvocationRecord`；保留于磁盘直至新回复正式提交。 */
   invocationRetrySnapshot?: CharacterInvocationRecord[];
+  /** 原位重生成期间为 `true`：阶段二演员调用先暂存于 `stagedInvocations`，待新正文正式落盘时才按 `(sessionId, assistantMessageId)` 原子替换，防止崩溃或拒答污染旧调用记录。 */
+  replacingInvocations?: boolean;
+  stagedInvocations?: CharacterInvocationRecord[];
   completion?: Promise<void>;
 }
 
@@ -731,6 +734,8 @@ struct NativeChat {
   private cachedContextStats?: NativeContextStats;
   @State private contextAnchorRevision: number = 0;
   private anchorPrimeToken: number = 0;
+  private activeAnchorPrimePromise: Promise<void> | undefined = undefined;
+  private activeAnchorPrimeSessionId: string = '';
   private cachedCompactionEndSession?: NativeConversation;
   private cachedCompactionEndSpans?: NativeCompactionSpan[];
   private cachedCompactionEndPath?: NativeConversationMessage[];
@@ -4348,11 +4353,34 @@ struct NativeChat {
     }
   }
 
-  private invocationsForMessage(messageId: string): CharacterInvocationRecord[] {
-    const out = this.liveInvocations.filter((item: CharacterInvocationRecord): boolean => item.assistantMessageId === messageId);
-    for (let i = 0; i < this.studioSnapshot.invocations.length; i++) {
-      if (this.studioSnapshot.invocations[i].assistantMessageId === messageId) {
-        out.push(this.studioSnapshot.invocations[i]);
+  private invocationsForMessage(messageId: string, sessionId: string = this.history.activeId ?? ''): CharacterInvocationRecord[] {
+    const out: CharacterInvocationRecord[] = [];
+    const seen = new Set<string>();
+    for (let i = 0; i < this.liveInvocations.length; i++) {
+      const item = this.liveInvocations[i];
+      if (item.sessionId === sessionId && item.assistantMessageId === messageId && !seen.has(item.id)) {
+        seen.add(item.id);
+        out.push(item);
+      }
+    }
+    const activeRetry = this.replies.find((item: NativeReply): boolean =>
+      item.sessionId === sessionId && item.message.id === messageId && item.replacingInvocations === true);
+    if (activeRetry) {
+      const staged = activeRetry.stagedInvocations ?? [];
+      for (let i = 0; i < staged.length; i++) {
+        const item = staged[i];
+        if (!seen.has(item.id)) {
+          seen.add(item.id);
+          out.push(item);
+        }
+      }
+    } else if (this.studioSnapshot) {
+      for (let i = 0; i < this.studioSnapshot.invocations.length; i++) {
+        const item = this.studioSnapshot.invocations[i];
+        if (item.sessionId === sessionId && item.assistantMessageId === messageId && !seen.has(item.id)) {
+          seen.add(item.id);
+          out.push(item);
+        }
       }
     }
     out.sort((a: CharacterInvocationRecord, b: CharacterInvocationRecord): number => a.seqOrder - b.seqOrder);
@@ -4360,6 +4388,15 @@ struct NativeChat {
   }
 
   private upsertInvocationRecord(rec: CharacterInvocationRecord, reply: NativeReply): Promise<boolean> {
+    if (reply.replacingInvocations === true) {
+      if (reply.stopped || this.deletingSessionIds.has(reply.sessionId) || !this.session(reply.sessionId)) {
+        return Promise.resolve(false);
+      }
+      const next = (reply.stagedInvocations ?? []).filter((item: CharacterInvocationRecord): boolean => item.id !== rec.id);
+      next.push(rec);
+      reply.stagedInvocations = next;
+      return Promise.resolve(true);
+    }
     return this.saveStudioSnapshot((current: CharacterStudioSnapshot): CharacterStudioSnapshot | undefined => {
       if (reply.stopped || this.deletingSessionIds.has(reply.sessionId) || !this.session(reply.sessionId)) return undefined;
       const records = current.invocations.filter((item: CharacterInvocationRecord): boolean => item.id !== rec.id);
@@ -6754,22 +6791,37 @@ struct NativeChat {
           void this.save(context);
         }
       }
-      // FL-42：重试失败/中止/拒答并回滚旧正文时，移除本次重生成写入的任何记录并恢复旧调用快照；成功后旧记录已由新记录替代。
-      if (reply.invocationRetrySnapshot && restoredRetry) {
-        const messageId = reply.message.id;
-        const oldInvocations = JSON.parse(JSON.stringify(reply.invocationRetrySnapshot)) as CharacterInvocationRecord[];
-        const restoreInvocations = (snapshot: CharacterStudioSnapshot): CharacterStudioSnapshot => ({
-          version: snapshot.version, characters: snapshot.characters, creationGroups: snapshot.creationGroups,
-          worldbookEntries: snapshot.worldbookEntries, bindings: snapshot.bindings,
-          invocations: [
-            ...snapshot.invocations.filter((item: CharacterInvocationRecord): boolean =>
-              item.assistantMessageId !== messageId),
-            ...oldInvocations,
-          ],
-        });
-        if (this.studioSnapshot) {
-          this.studioSnapshot = restoreInvocations(this.studioSnapshot);
-          if (this.loaded && !this.studioReadError) void this.saveStudioSnapshot(restoreInvocations);
+      // FL-42：原位重试期间旧调用记录保留于磁盘，新演员调用仅暂存于 `reply.stagedInvocations`；
+      // 仅当新正文正式提交（`!restoredRetry`）时才按 `(sessionId, assistantMessageId)` 原子替换为新调用集合；
+      // 若失败/中止/拒答回滚旧正文或中途重启，磁盘旧调用记录天然完好无损且不串扰其他同消息 ID 会话。
+      if (reply.replacingInvocations) {
+        const targetSessionId = session.id;
+        const targetMessageId = reply.message.id;
+        if (!restoredRetry) {
+          const committedInvocations = (reply.stagedInvocations ?? []).slice();
+          const hasPrevious = this.studioSnapshot ? this.studioSnapshot.invocations.some(
+            (item: CharacterInvocationRecord): boolean =>
+              item.sessionId === targetSessionId && item.assistantMessageId === targetMessageId) : false;
+          if (hasPrevious || committedInvocations.length > 0) {
+            const commitInvocations = (snapshot: CharacterStudioSnapshot): CharacterStudioSnapshot => ({
+              version: snapshot.version, characters: snapshot.characters, creationGroups: snapshot.creationGroups,
+              worldbookEntries: snapshot.worldbookEntries, bindings: snapshot.bindings,
+              invocations: [
+                ...snapshot.invocations.filter((item: CharacterInvocationRecord): boolean =>
+                  !(item.sessionId === targetSessionId && item.assistantMessageId === targetMessageId)),
+                ...committedInvocations,
+              ],
+            });
+            if (this.studioSnapshot) {
+              this.studioSnapshot = commitInvocations(this.studioSnapshot);
+              if (this.loaded && !this.studioReadError) void this.saveStudioSnapshot(commitInvocations);
+            }
+          }
+        }
+        reply.stagedInvocations = undefined;
+        if (this.liveInvocations) {
+          this.liveInvocations = this.liveInvocations.filter((item: CharacterInvocationRecord): boolean =>
+            !(item.sessionId === targetSessionId && item.assistantMessageId === targetMessageId));
         }
       }
       this.replies = this.replies.filter((item: NativeReply): boolean => item.sessionId !== reply.sessionId);
@@ -6939,30 +6991,43 @@ struct NativeChat {
    * FL-29：为当前活跃分支的已压缩规则附件预热完整原文缓存（本地草稿箱/导入归档原件），
    * 使冷启动后的上下文状态栏、手动压缩 `before` 统计与交接/投影都按同一批锚定 Token 计算。
    */
-  private async primeActiveContextRuleDocs(): Promise<void> {
+  private primeActiveContextRuleDocs(): Promise<void> {
     const current = this.session();
-    if (!current || current.unloaded || current.unreadable || this.signingOut || this.settings.signedOut) return;
+    if (!current || current.unloaded || current.unreadable || this.signingOut || this.settings.signedOut) {
+      return Promise.resolve();
+    }
     const token = ++this.anchorPrimeToken;
     const sessionId = current.id;
     const binding = this.settings.attachmentBinding;
-    try {
-      await primeNativeCompactionRuleDocCache(current,
-        (file: NativeAttachment): Promise<NativeDocumentTextReadResult> => file.local ?
-          this.attachments.readTextForCompactionDetailed(this.host(), file, MAX_COMPACTION_DOC_SOURCE_CHARS) :
-          readImportedCompactionDocumentResult(this.host(), current, file, MAX_COMPACTION_DOC_SOURCE_CHARS),
-        undefined, [],
-        (file: NativeAttachment): Promise<string> => file.local ?
-          this.attachments.localAttachmentContentVersion(this.host(), file) :
-          importedAttachmentLiveVersion(this.host(), current, file));
-    } catch {
-      return;
-    }
-    if (token !== this.anchorPrimeToken || this.history.activeId !== sessionId ||
-      this.settings.attachmentBinding !== binding) return;
-    this.cachedContextStats = undefined;
-    this.cachedContextSession = undefined;
-    this.cachedContextPath = undefined;
-    this.contextAnchorRevision += 1;
+    const task: Promise<void> = (async (): Promise<void> => {
+      try {
+        await primeNativeCompactionRuleDocCache(current,
+          (file: NativeAttachment): Promise<NativeDocumentTextReadResult> => file.local ?
+            this.attachments.readTextForCompactionDetailed(this.host(), file, MAX_COMPACTION_DOC_SOURCE_CHARS) :
+            readImportedCompactionDocumentResult(this.host(), current, file, MAX_COMPACTION_DOC_SOURCE_CHARS),
+          undefined, [],
+          (file: NativeAttachment): Promise<string> => file.local ?
+            this.attachments.localAttachmentContentVersion(this.host(), file) :
+            importedAttachmentLiveVersion(this.host(), current, file));
+      } catch {
+        return;
+      }
+      if (token !== this.anchorPrimeToken || this.history.activeId !== sessionId ||
+        this.settings.attachmentBinding !== binding) return;
+      this.cachedContextStats = undefined;
+      this.cachedContextSession = undefined;
+      this.cachedContextPath = undefined;
+      this.contextAnchorRevision += 1;
+    })();
+    this.activeAnchorPrimeSessionId = sessionId;
+    this.activeAnchorPrimePromise = task;
+    void task.finally((): void => {
+      if (this.activeAnchorPrimePromise === task) {
+        this.activeAnchorPrimePromise = undefined;
+        this.activeAnchorPrimeSessionId = '';
+      }
+    });
+    return task;
   }
 
   private currentSessionAutoCompact(): boolean {
@@ -7266,11 +7331,21 @@ struct NativeChat {
     }
   }
 
-  private copySessionHandoff(): void {
+  private async copySessionHandoff(): Promise<void> {
+    const initial = this.session();
+    if (!initial) return;
+    const targetId = initial.id;
+    const initialPathKey = (initial.messages ? visibleMessages(initial) : [])
+      .map((item: NativeConversationMessage): string => item.id).join(',');
+    const inFlight = this.activeAnchorPrimeSessionId === targetId ? this.activeAnchorPrimePromise : undefined;
+    await (inFlight ?? this.primeActiveContextRuleDocs());
     const current = this.session();
-    const handoffPath = current && current.messages ? visibleMessages(current) : [];
+    if (!current || current.id !== targetId) return;
+    const handoffPath = current.messages ? visibleMessages(current) : [];
+    const latestPathKey = handoffPath.map((item: NativeConversationMessage): string => item.id).join(',');
+    if (latestPathKey !== initialPathKey) return;
     const handoffRoot = handoffPath[0];
-    const handoffOpening = current && handoffRoot?.role === 'assistant' && handoffRoot.parentId === null &&
+    const handoffOpening = handoffRoot?.role === 'assistant' && handoffRoot.parentId === null &&
       usableNativeContextReply(current, handoffRoot) && this.bindingForSession?.(current.id)?.mode === 'character_chat' ?
       handoffRoot : undefined;
     const text = buildNativeSessionHandoffText(current, handoffOpening);
@@ -7284,11 +7359,21 @@ struct NativeChat {
     }
   }
 
-  private startSessionHandoffNewChat(): void {
+  private async startSessionHandoffNewChat(): Promise<void> {
+    const initial = this.session();
+    if (!initial) return;
+    const targetId = initial.id;
+    const initialPathKey = (initial.messages ? visibleMessages(initial) : [])
+      .map((item: NativeConversationMessage): string => item.id).join(',');
+    const inFlight = this.activeAnchorPrimeSessionId === targetId ? this.activeAnchorPrimePromise : undefined;
+    await (inFlight ?? this.primeActiveContextRuleDocs());
     const current = this.session();
-    const handoffPath = current && current.messages ? visibleMessages(current) : [];
+    if (!current || current.id !== targetId) return;
+    const handoffPath = current.messages ? visibleMessages(current) : [];
+    const latestPathKey = handoffPath.map((item: NativeConversationMessage): string => item.id).join(',');
+    if (latestPathKey !== initialPathKey) return;
     const handoffRoot = handoffPath[0];
-    const handoffOpening = current && handoffRoot?.role === 'assistant' && handoffRoot.parentId === null &&
+    const handoffOpening = handoffRoot?.role === 'assistant' && handoffRoot.parentId === null &&
       usableNativeContextReply(current, handoffRoot) && this.bindingForSession?.(current.id)?.mode === 'character_chat' ?
       handoffRoot : undefined;
     const text = buildNativeSessionHandoffText(current, handoffOpening);
@@ -7656,31 +7741,17 @@ struct NativeChat {
       reply.retrySnapshot = JSON.parse(JSON.stringify(previous)) as NativeConversationMessage;
       reply.retryUpdatedAt = session.updatedAt;
     }
-    // FL-42：群像导演原地重生成会复用旧 `message.id`；必须在新生成开始前移走该消息名下的旧角色调用记录，
-    // 否则每次重生成都会叠加幽灵子角色卡片并把废弃与新生发言一起注入后续轮次。旧记录先快照在 reply 上，失败回滚时恢复。
+    // FL-42：群像导演原地重生成会复用旧 `message.id`；标记 `replacingInvocations = true` 让界面与阶段二新演员调用隔离于
+    // `stagedInvocations` 中，磁盘上的旧 `(sessionId, assistantMessageId)` 记录保持原样不提前删除也不提前混写，
+    // 直到新正文正式落盘提交时才一次性原子替换，杜绝跨会话同 ID 误删与中途重启破坏调用一致性。
     const previousInvocations = this.studioSnapshot ?
       this.studioSnapshot.invocations.filter((item: CharacterInvocationRecord): boolean =>
-        item.assistantMessageId === previous.id) : [];
+        item.sessionId === session.id && item.assistantMessageId === previous.id) : [];
     if (reply.retrySnapshot !== undefined) {
       reply.invocationRetrySnapshot = JSON.parse(JSON.stringify(previousInvocations)) as CharacterInvocationRecord[];
     }
-    if (previousInvocations.length > 0) {
-      const snapshot = this.studioSnapshot;
-      this.studioSnapshot = {
-        version: snapshot.version, characters: snapshot.characters, creationGroups: snapshot.creationGroups,
-        worldbookEntries: snapshot.worldbookEntries, bindings: snapshot.bindings,
-        invocations: snapshot.invocations.filter((item: CharacterInvocationRecord): boolean =>
-          item.assistantMessageId !== previous.id),
-      };
-      if (this.loaded && !this.studioReadError) {
-        void this.saveStudioSnapshot((current: CharacterStudioSnapshot): CharacterStudioSnapshot => ({
-          version: current.version, characters: current.characters, creationGroups: current.creationGroups,
-          worldbookEntries: current.worldbookEntries, bindings: current.bindings,
-          invocations: current.invocations.filter((item: CharacterInvocationRecord): boolean =>
-            item.assistantMessageId !== previous.id),
-        }));
-      }
-    }
+    reply.replacingInvocations = true;
+    reply.stagedInvocations = [];
     this.replies = [...this.replies, reply];
     this.syncReplyKeepAlive();
     this.history = upsertConversation(this.history, next, true);
@@ -13497,8 +13568,8 @@ struct NativeChat {
       onToggleAutoCompact: (enabled: boolean): void => { this.toggleActiveSessionAutoCompact(enabled); },
       onManualCompact: (): void => { this.startManualCompaction(); },
       onStopCompact: (): void => { this.stopActiveCompaction(); },
-      onCopyHandoff: (): void => { this.copySessionHandoff(); },
-      onStartHandoffChat: (): void => { this.startSessionHandoffNewChat(); },
+      onCopyHandoff: (): void => { void this.copySessionHandoff(); },
+      onStartHandoffChat: (): void => { void this.startSessionHandoffNewChat(); },
       onExportRounds: (indices: number[], asMd: boolean, viaShare: boolean): void => {
         void this.exportSelectedSessionRounds(indices, asMd, viaShare);
       },
