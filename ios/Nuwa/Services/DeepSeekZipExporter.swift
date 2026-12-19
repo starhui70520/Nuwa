@@ -681,7 +681,7 @@ enum DeepSeekZipExporter {
     static func writeTemporaryMarkdownFile(
         fileName: String,
         sessions: [ChatSession],
-        loadSession: ((ChatSession) throws -> ChatSession)? = nil
+        loadSession: (ChatSession) throws -> ChatSession = { $0 }
     ) throws -> URL {
         let outURL = FileManager.default.temporaryDirectory.appendingPathComponent(fileName)
         let tempURL = FileManager.default.temporaryDirectory.appendingPathComponent(".nuwa-md-\(UUID().uuidString).tmp")
@@ -696,7 +696,7 @@ enum DeepSeekZipExporter {
         do {
             for record in sessions {
                 try Task.checkCancellation()
-                let session = try loadSession?(record) ?? record
+                let session = try loadSession(record)
                 let visible = session.visibleMessages()
                 guard !visible.isEmpty else { continue }
                 var chunk = ""
