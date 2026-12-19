@@ -79,7 +79,7 @@ struct SessionDrawerSnapshot: Sendable {
                 if index.isMultiple(of: 256), Task.isCancelled { return nil }
                 let item = summaries[index]
                 guard sparseIDs?.contains(item.id) != false,
-                      let binding = bindings[item.id.uuidString] ?? bindings[item.id.uuidString.lowercased()] else {
+                      let binding = bindings[item.id.uuidString] else {
                     ordinary.append(index)
                     continue
                 }
