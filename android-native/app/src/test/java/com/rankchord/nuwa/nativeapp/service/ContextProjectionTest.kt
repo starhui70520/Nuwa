@@ -120,6 +120,27 @@ class ContextProjectionTest {
         assertTrue(prompt.count { it == '甲' } < 16_000)
     }
 
+    /** 模型遗漏可选 doc_types 时，文件名明确标记为规则的附件仍应形成顶部原文锚定。 */
+    @Test fun namedRuleAttachmentFallsBackToDeterministicAnchor() {
+        val rule = file("创作规则.md", 1_024).copy(id = "rule-file")
+        val messages = listOf(
+            ChatMessage(id = "u1", role = "user", content = "请严格执行附件规则", files = listOf(rule)),
+            ChatMessage(id = "a1", role = "assistant", content = "已载入"),
+            ChatMessage(id = "u2", role = "user", content = "继续写下一段"),
+            ChatMessage(id = "a2", role = "assistant", content = "继续"),
+        )
+        val span = CompactionSpan(
+            id = "sp1", startMessageId = "u1", endMessageId = "a1", title = "第 1–1 轮剧情记忆",
+            summary = "已加载规则", coveredRounds = 1, originalTokensEstimate = 100, summaryTokensEstimate = 20,
+        )
+        val projected = CC.projectContextItems(messages, listOf(span), readRuleText = { attachment ->
+            if (attachment.id == rule.id) "### 0. 硬性规则\n- 每次回复保留地点时间，且必须从当前动作继续。".repeat(3) else null
+        })
+        val anchor = projected.first() as ProjectedContextItem.Compaction
+        assertEquals("全局规则与设定原文锚定", anchor.span.title)
+        assertTrue(anchor.span.summary.contains("每次回复保留地点时间"))
+    }
+
     /**
      * 验证重叠的 `### 0.` 口头规则从最新压缩块向旧块认领：旧块重复副本被移除，新块保留自身原始排版且整段投影只出现一次。
      */

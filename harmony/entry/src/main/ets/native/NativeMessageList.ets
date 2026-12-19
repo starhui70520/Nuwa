@@ -14,7 +14,10 @@ export const CHAT_PAGE_SIZE = 40;
 @Observed
 export class NativeMessageRow {
   readonly key: number;
-  readonly index: number;
+  // The absolute index changes when an earlier page is prepended. Keep the row
+  // identity stable while updating this position so LazyForEach can retain the
+  // mounted Markdown/image subtree.
+  index: number;
   message: NativeConversationMessage;
 
   constructor(key: number, index: number, message: NativeConversationMessage) {
@@ -81,10 +84,14 @@ export class NativeMessageList implements IDataSource {
         ((isGeneratingReply(prior.message) && isSettledReply(message)) ||
           (isSettledReply(prior.message) && isGeneratingReply(message)));
       let row: NativeMessageRow;
-      if (prior && prior.index === index && (prior.message === message || replyTransition)) {
+      if (prior) {
         row = prior;
-        // Updating the observed row preserves Markdown state across continuation and completion.
-        if (replyTransition) row.message = message;
+        row.index = index;
+        // Reuse by stable message id even when the storage layer materializes a
+        // fresh object during prepend or an SSE delta. Assignment keeps the
+        // observed row current while preserving the mounted Markdown/image
+        // subtree and its LazyForEach key.
+        if (prior.message !== message || replyTransition) row.message = message;
       } else {
         row = new NativeMessageRow(++this.sequence, index, message);
       }

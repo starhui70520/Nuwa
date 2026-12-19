@@ -21,6 +21,29 @@ import com.rankchord.nuwa.nativeapp.service.ContextCompaction as CC
  *   3. 多阶段请求（如规划+合成）将各次 `inputTokens` 累加用于账单统计，而 `measuredInput` 仅记录最后一次单次调用窗口并在 `compactionsUpdatedAt` 变动后自动判定过期回退至本地投影估算。
  */
 class CompactionSafetyTest {
+    /** 分类协议混入非法值时不得静默剥掉整行，避免摘要正文与附件映射同时损坏。 */
+    @Test fun malformedDocTypesHeaderIsKeptVerbatim() {
+        val raw = """{"doc_types":{"good":"rule_or_persona","bad":"invalid"}}
+            ### 0. 硬性规则账本
+            - 每次回复保留格式
+        """.trimIndent()
+        val parsed = CC.parseCompactionModelText(raw)
+        assertNull(parsed.docTypes)
+        assertEquals(raw, parsed.summary)
+    }
+
+    /** fenced JSON 与正文之间存在空白行时仍应按协议剥离，不把协议头当作创作记忆。 */
+    @Test fun fencedDocTypesHeaderAllowsBlankLineBeforeFence() {
+        val raw = buildString {
+            append("```json\n")
+            append("""{"doc_types":{"rule-id":"rule_or_persona"}}""")
+            append("\n\n```\n### 0. 硬性规则账本\n- 规则正文")
+        }
+        val parsed = CC.parseCompactionModelText(raw)
+        assertEquals(mapOf("rule-id" to "rule_or_persona"), parsed.docTypes)
+        assertTrue(parsed.summary.startsWith("### 0."))
+    }
+
     /**
      * 验证人为构造的等长且 `hashCode()` 完全相同的两条中英混排字符串在连续查询缓存时仍各自返回精确的 Token 估算值。
      */

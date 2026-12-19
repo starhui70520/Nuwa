@@ -96,6 +96,18 @@ class CompactionPromptTest {
         assertTrue(text.contains("不猜测图片内容"))
     }
 
+    /** 同源规则文件以新附件 ID 重传时，分类清单必须指向最新出现的附件。 */
+    @Test fun repeatedRuleWithSameDedupKeyUsesLatestClassificationId() {
+        val old = file("规则手册.md").copy(id = "old-id", localFileName = "same-content.md")
+        val latest = file("规则手册.md").copy(id = "latest-id", localFileName = "same-content.md")
+        val text = prompt(listOf(
+            turn("按规则手册执行，继续写这个故事", listOf(old)),
+            turn("继续按规则手册执行，推进剧情", listOf(latest)),
+        )) { "规则正文${it.id}".repeat(12) }
+        assertTrue(text.contains("\"latest-id\": 《规则手册.md》"))
+        assertFalse(text.contains("\"old-id\": 《规则手册.md》"))
+    }
+
     /**
      * 验证单个规则文件抛出 `IOException` 时标记「不猜测文档内容」并把摘录配额让给同轮其他可读文档，而 `CancellationException` 绝不被吞掉。
      */
@@ -156,4 +168,15 @@ class CompactionPromptTest {
         assertTrue(ContextCompaction.compactionSystemPrompt(CompactionScene.GENERAL)
             .contains("只有用户明确要求遵守的约束"))
     }
-}
+
+    /** 有明确规则附件时，压缩指令必须要求逐条生成硬性规则账本。 */
+    @Test fun explicitRuleAttachmentRequiresRuleLedger() {
+        val text = prompt(listOf(turn("请严格执行附件中的规则，继续写这个故事", listOf(file("创作规则.md"))))) {
+            "每次回复先写地点和时间，末尾保留动作。".repeat(4)
+        }
+        assertTrue(text.contains("### 0. 硬性规则账本"))
+        assertTrue(text.contains("逐条记录用户明确要求的原文规则"))
+        assertTrue(ContextCompaction.compactionSystemPrompt(CompactionScene.CREATIVE)
+            .contains("不能只写“遵循此前规则”"))
+    }
+}`r`n

@@ -719,7 +719,7 @@ class ContextAndArchiveTest {
             val promptWithDocs = ContextCompaction.buildCompactionUserPrompt(CompactionScene.CREATIVE, midTarget) { f ->
                 if (f.id == "f-rule-docx") extractedDocx else null
             }
-            assertTrue(promptWithDocs.contains("### 0. 硬性格式、篇幅与写作约束"))
+            assertTrue(promptWithDocs.contains("### 0. 硬性规则账本"))
             assertTrue(promptWithDocs.contains("【附带文档：《写作格式规范.docx》内容】"))
             assertTrue(promptWithDocs.contains("规则一：每轮必须包含环境描写 & 心理细节"))
             assertTrue(promptWithDocs.contains("【附带图片：《格式截图_重发.png》"))

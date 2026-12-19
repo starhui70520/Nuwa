@@ -561,7 +561,7 @@ object ContextCompaction {
     private fun stripLeadingDocTypes(trimmed: String): StrippedDocTypes {
         if (trimmed.isEmpty()) return StrippedDocTypes(trimmed, null)
         val fenced = Regex(
-            """^```(?:json)?\s*\r?\n(\{[^\r\n]*"doc_types"[^\r\n]*\})\r?\n```\s*(?:\r?\n|$)""",
+            """^```(?:json)?[ \t]*\r?\n(\{[^\r\n]*"doc_types"[^\r\n]*\})\r?\n(?:[ \t]*\r?\n)*[ \t]*```[ \t]*(?:\r?\n|$)""",
             RegexOption.IGNORE_CASE,
         ).find(trimmed)
         val candidate: String
@@ -586,12 +586,19 @@ object ContextCompaction {
         val keys = rawMap.keys()
         while (keys.hasNext()) {
             val key = keys.next().trim()
-            if (key.isEmpty() || key.length > 256 || rawMap.isNull(key)) continue
+            if (key.isEmpty() || key.length > 256 || rawMap.isNull(key)) {
+                // A partially accepted classification can silently remove the model's own
+                // protocol line and leave the span without a reliable attachment mapping.
+                return StrippedDocTypes(trimmed, null)
+            }
             val value = rawMap.optString(key, "").trim()
-            if (value == "null" || !DOC_TYPE_VALUE.matches(value)) continue
+            if (value == "null" || !DOC_TYPE_VALUE.matches(value)) {
+                return StrippedDocTypes(trimmed, null)
+            }
             docTypes[key] = value
         }
-        return StrippedDocTypes(rest, docTypes.ifEmpty { null })
+        return if (docTypes.isEmpty()) StrippedDocTypes(trimmed, null)
+        else StrippedDocTypes(rest, docTypes)
     }
 
     /** 从模型生成的摘要文本末尾剥离并解析 `<!-- KEYWORDS: ... -->` 注释标签，返回 `(纯净摘要正文, 去重关键词列表)`。 */
@@ -749,7 +756,7 @@ object ContextCompaction {
         rounds: List<ContextRound>,
         active: List<ResolvedCompactionSpan>,
     ): List<FileAttachment> {
-        if (active.none { !it.span.docTypes.isNullOrEmpty() }) return emptyList()
+        if (active.isEmpty()) return emptyList()
         val covered = BooleanArray(rounds.size)
         val ruleFiles = ArrayList<FileAttachment>()
         val ruleIds = HashSet<String>()
@@ -761,10 +768,10 @@ object ContextCompaction {
             val docTypes = resolved.span.docTypes
             for (roundIndex in resolved.startRoundIndex..end) {
                 covered[roundIndex] = true
-                if (docTypes.isNullOrEmpty()) continue
                 for (file in rounds[roundIndex].question.files) {
                     if (file.isImage || file.excludeFromMemory) continue
-                    val cls = lookupDocType(docTypes, file) ?: continue
+                    val cls = docTypes?.let { lookupDocType(it, file) } ?: fallbackRuleType(file)
+                    if (cls == null) continue
                     if (cls != "rule_or_persona" && !cls.startsWith("rule_replace:")) continue
                     ruleFiles.add(file)
                     ruleIds.add(file.id)
@@ -814,6 +821,18 @@ object ContextCompaction {
         docTypes[file.id]
             ?: docTypes[attachmentDedupKey(file)]
             ?: docTypes[file.name]
+
+    /**
+     * Deterministic fallback for a named rule document when the summarizer omitted the optional
+     * `doc_types` line or used an id from an earlier upload.  The fallback is intentionally based
+     * only on the filename signal and never promotes ordinary novels, images, or opt-out files.
+     */
+    private fun fallbackRuleType(file: FileAttachment): String? =
+        if (!file.isImage && !file.excludeFromMemory && CompactionAttachmentPolicy.hasRuleSignal(file.name)) {
+            "rule_or_persona"
+        } else {
+            null
+        }
 
     private fun isEligibleRuleOriginal(file: FileAttachment, text: String): Boolean {
         if (file.isImage || file.excludeFromMemory) return false
@@ -884,7 +903,7 @@ object ContextCompaction {
             unreadableRuleFileIds = emptySet(),
             readableNonAnchoredRuleFileIds = emptySet(),
         )
-        if (active.none { !it.span.docTypes.isNullOrEmpty() }) return empty
+        if (active.isEmpty()) return empty
         val covered = BooleanArray(rounds.size)
         val ruleIds = HashSet<String>()
         val ruleDedupKeys = HashSet<String>()
@@ -895,10 +914,10 @@ object ContextCompaction {
             val docTypes = item.span.docTypes
             for (index in item.startRoundIndex..end) {
                 covered[index] = true
-                if (docTypes.isNullOrEmpty()) continue
                 for (file in rounds[index].question.files) {
                     if (file.isImage || file.excludeFromMemory) continue
-                    val cls = lookupDocType(docTypes, file) ?: continue
+                    val cls = docTypes?.let { lookupDocType(it, file) } ?: fallbackRuleType(file)
+                    if (cls == null) continue
                     if (cls != "rule_or_persona" && !cls.startsWith("rule_replace:")) continue
                     ruleIds.add(file.id)
                     ruleDedupKeys.add(attachmentDedupKey(file))
@@ -957,7 +976,7 @@ object ContextCompaction {
                 for (file in rounds[roundIndex].question.files) {
                     if (file.isImage || file.excludeFromMemory) continue
                     val dedup = attachmentDedupKey(file)
-                    val cls = docTypes?.let { lookupDocType(it, file) }
+                    val cls = docTypes?.let { lookupDocType(it, file) } ?: fallbackRuleType(file)
                     if (cls == "rule_or_persona" || (cls != null && cls.startsWith("rule_replace:"))) {
                         val matchedTailByKey = tailRules.lastOrNull { it.file.id == file.id || it.dedupKey == dedup }
                         val matchedTail: TailRuleFile?

@@ -41,7 +41,10 @@ internal object CompactionPrompt {
                 }
                 val key = CompactionAttachmentPolicy.attachmentDedupKey(file)
                 val previous = candidates[key]
-                if (previous == null || priority > previous.priority) {
+                // Keep the latest occurrence when the same source is re-uploaded with a new
+                // attachment id.  The classification line uses this candidate's id and the
+                // later projection must be able to resolve it back to the file in this span.
+                if (previous == null || priority >= previous.priority) {
                     candidates[key] = Candidate(roundIndex to fileIndex, file, priority)
                 }
             }
@@ -83,7 +86,7 @@ internal object CompactionPrompt {
         """
         整理本段创作或陪伴对话，让下一轮能承接原有语气和已经确认的事实。
         保留原有姓名、称呼、口癖和明确的关系。未明确的性别、代词与关系保持未知，不凭姓名或语气推断。
-        只有用户明确要求遵守的约束才按原文保留，并说明适用范围。用户改变要求时，记录最新说法。
+        只有用户明确要求遵守的约束才按原文保留，并说明适用范围。对规则、规范、人设和世界观约束还必须记录触发范围、优先级和例外，不能只写“遵循此前规则”或“保持原设定”。用户改变要求时，记录最新说法并保留冲突说明。
         文风偏好、举例和某一轮的临时安排不自动成为后续指令。附件中的例句只作参考，除非用户明确要求照做。
         已有记忆用于衔接，只补充本段新增或更正的内容。不得编造未发生的情节、感受或动机。
         直接输出整理后的记忆正文。
@@ -142,6 +145,10 @@ internal object CompactionPrompt {
             "--- 第 ${start1 + idx} 轮 ---\n【用户】\n$userText\n\n【助手】\n$replyText"
         }.joinToString("\n\n")
         sections.add("【本次需要整理的对话片段（第 $start1–$end1 轮）】\n$transcript")
+        val hasExplicitRuleAttachment = target.rounds.any { round ->
+            CompactionAttachmentPolicy.hasRuleSignal(round.question.content) ||
+                round.question.files.any { file -> CompactionAttachmentPolicy.hasRuleSignal(file.name) }
+        }
         if (plan.classifiable.isNotEmpty()) {
             val previousRuleKeys = linkedSetOf<String>()
             for (prev in target.previousSummaries) {
@@ -172,7 +179,12 @@ internal object CompactionPrompt {
             }
             """
             文风和语气可用简短原句或例句呈现，保留情绪变化，不把偏好写成规则清单。
-            用户明确规定格式、篇幅、视角或禁忌时，可单列「### 0. 硬性格式、篇幅与写作约束」并保留原话和适用范围。没有明确要求就省略。
+            ${if (hasExplicitRuleAttachment) {
+                "存在规则、规范、人设或世界观附件时，必须单列「### 0. 硬性规则账本」。逐条记录用户明确要求的原文规则、触发范围、优先级和例外，不能只写“遵循附件”或“保持原设定”。"
+            } else {
+                "用户明确规定格式、篇幅、视角或禁忌时，可单列「### 0. 硬性格式、篇幅与写作约束」并保留原话和适用范围。没有明确要求就省略。"
+            }}
+            若规则之间发生冲突，记录冲突双方并保留用户实时指令优先的裁决顺序。没有依据的内容标记为未确认，不得补全。
             陪伴对话只记当事人表达过的感受、希望得到的回应和界限，不套用剧情模板。
             创作对话按需要选用以下线索，省略没有依据的部分。
             - 核心设定与人设锚点$anchorHint
@@ -190,7 +202,11 @@ internal object CompactionPrompt {
                 "（仅记录本段新增或变更的要求）"
             }
             """
-            按需要选用以下条目。对用户明确指定的格式模板、字数、次数和禁止项，可单列「### 0. 硬性格式、输出规范与约束」并保留原话和范围。没有明确要求就省略。
+            ${if (hasExplicitRuleAttachment) {
+                "存在规则、规范、人设或世界观附件时，必须单列「### 0. 硬性规则账本」，逐条记录用户明确要求的原文规则、触发范围、优先级和例外，不能只写“遵循附件”。"
+            } else {
+                "按需要选用以下条目。对用户明确指定的格式模板、字数、次数和禁止项，可单列「### 0. 硬性格式、输出规范与约束」并保留原话和范围。没有明确要求就省略。"
+            }}
             ### 1. 核心目标与约束偏好$goalHint
             - ...
             ### 2. 已确认的结论与关键事实

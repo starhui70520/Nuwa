@@ -4288,7 +4288,10 @@ class ChatViewModel @JvmOverloads internal constructor(
             streamingSessions[updated.id] = updated
         }
         val isTargetActive = makeActive || _uiState.value.activeSessionId == updated.id
-        val timeline = if (updated.hasLoadedMessages && isTargetActive) {
+        // Title/metadata updates do not change the visible message branch, context statistics,
+        // or compaction anchors. Rebuilding the full projection here walks the entire history
+        // on the caller thread and made automatic title generation compete with list scrolling.
+        val timeline = if (updated.hasLoadedMessages && isTargetActive && !metadataOnly) {
             timelineProjection.build(updated)
         } else null
 
